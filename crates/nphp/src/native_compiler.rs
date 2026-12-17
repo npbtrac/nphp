@@ -33,6 +33,7 @@ use crate::native_layout::{
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
+use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout, InlineSite,
     InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand,
@@ -543,7 +544,7 @@ struct NativeCompiler<'program> {
     slot_base: u32,
     /// How many of the frame's slots are variables, and their names.
     frame_variable_count: u32,
-    variable_names: &'program [String],
+    variable_names: &'program ScopeNames,
     /// Each block's file, by the block's index, for messages.
     block_file_items: Vec<usize>,
     /// Where `return` goes in the function's block being written.
@@ -4197,6 +4198,12 @@ impl NativeCompiler<'_> {
 
     /// The warning that the variable in `slot_index` has no value, read
     /// at `line_number`; then `return_label`.
+    fn find_variable_name(&self, slot_index: u32) -> &str {
+        self.variable_names
+            .find_name(slot_index as usize)
+            .unwrap_or("?")
+    }
+
     fn add_warning_stub(
         &mut self,
         block_index: usize,
@@ -4206,7 +4213,7 @@ impl NativeCompiler<'_> {
     ) -> CodeLabel {
         let warning_text = format!(
             "Undefined variable ${}",
-            self.variable_names[slot_index as usize]
+            self.find_variable_name(slot_index)
         );
         let message_offset = self.add_constant(warning_text.as_bytes());
         let place_offset = self.add_place_record(block_index, line_number);
@@ -4366,7 +4373,7 @@ impl NativeCompiler<'_> {
             .map(|value_operand| match value_operand {
                 ValueOperand::SlotValue(slot_index) => {
                     let variable_name = if slot_index < self.frame_variable_count {
-                        self.variable_names[slot_index as usize].as_bytes()
+                        self.find_variable_name(slot_index).as_bytes()
                     } else {
                         b""
                     };
@@ -4413,7 +4420,7 @@ impl NativeCompiler<'_> {
     fn emit_offset_names(&mut self, operand_items: [ValueOperand; 2]) {
         let [key_name, source_name] = operand_items.map(|value_operand| match value_operand {
             ValueOperand::SlotValue(slot_index) if slot_index < self.frame_variable_count => {
-                self.variable_names[slot_index as usize].as_bytes()
+                self.find_variable_name(slot_index).as_bytes()
             }
             _ => b"",
         });
@@ -4982,9 +4989,9 @@ fn emit_number_search(
 /// of the frame's hidden store, then for each name, sorted by its bytes,
 /// where its bytes are from the table's start, their length and its
 /// slot; then the names' bytes.
-fn create_name_table(variable_names: &[String], store_slot: u32) -> Vec<u8> {
+fn create_name_table(variable_names: &ScopeNames, store_slot: u32) -> Vec<u8> {
     let mut sorted_names: Vec<(&[u8], u32)> = variable_names
-        .iter()
+        .list_names()
         .enumerate()
         .map(|(variable_slot, variable_name)| (variable_name.as_bytes(), variable_slot as u32))
         .collect();

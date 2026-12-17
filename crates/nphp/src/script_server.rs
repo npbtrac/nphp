@@ -105,6 +105,7 @@ pub fn serve_folder(
 
 /// A worker: runs the scripts of requests, one after another.
 fn run_worker(job_receiver: &Mutex<Receiver<ScriptJob>>, folder_path: &Path) {
+    crate::script_allocator::keep_thread_blocks();
     loop {
         let Ok(script_job) = job_receiver
             .lock()

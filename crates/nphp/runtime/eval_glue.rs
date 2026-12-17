@@ -33,6 +33,7 @@ use crate::native_layout::{
     FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use crate::php_messages::{ReportHead, ThrownClass, write_fatal_report, write_lossy_path};
+use crate::scope_names::ScopeNames;
 use crate::script_error::ScriptError;
 use crate::script_program::IncludeKind;
 use crate::script_interpreter::{
@@ -112,7 +113,7 @@ struct EvalState {
     running_kind: Cell<u64>,
     /// The names of each name table's variables, by the table's address:
     /// a table is a part of the program, which never changes.
-    table_name_items: RefCell<Vec<(*const u8, Rc<[String]>, Rc<[u32]>)>>,
+    table_name_items: RefCell<Vec<(*const u8, Rc<ScopeNames>, Rc<[u32]>)>>,
     /// The file's name and path of each site, by its address.
     site_text_items: RefCell<Vec<(*const EvalSite, Rc<str>, Rc<str>)>>,
     /// The length of the message a compiled function the code called
@@ -149,35 +150,52 @@ pub(crate) struct IncludedStore {
 impl IncludedStore {
     /// Notes that a file is included; whether it was already.
     pub(crate) fn mark_included(&mut self, canonical_path: &str) -> bool {
-        let program_links = find_links();
-        let include_table = program_links.include_table;
-        let read_number =
-            // Safety: nphp wrote the include table in the constant data
-            // (`create_include_table`), and every offset read is inside it.
-            |byte_offset: usize| unsafe { core::ptr::read_unaligned(include_table.add(byte_offset) as *const u32) } as usize;
-        for file_place in 0..read_number(0) {
-            let entry_offset = 8 + 8 * file_place;
-            // Safety: the entry's start and length are those nphp wrote
-            // for the path's bytes, inside the table.
-            let path_bytes = unsafe {
-                core::slice::from_raw_parts(
-                    include_table.add(read_number(entry_offset)),
-                    read_number(entry_offset + 4),
-                )
-            };
-            if create_site_path(path_bytes).as_bytes() == canonical_path.as_bytes() {
-                // Safety: the program keeps one mark byte for each file of
-                // the table, and `file_place` is below the table's count.
-                let include_mark = unsafe { program_links.include_marks.add(file_place) };
+        match find_include_mark(canonical_path) {
+            Some(include_mark) => {
                 // Safety: the mark is a byte of the program's memory.
                 let was_included = unsafe { *include_mark } != 0;
                 // Safety: as above.
                 unsafe { *include_mark = 1 };
-                return was_included;
+                was_included
             }
+            None => !self.other_paths.insert(canonical_path.into()),
         }
-        !self.other_paths.insert(canonical_path.into())
     }
+
+    pub(crate) fn is_included(&self, canonical_path: &str) -> bool {
+        match find_include_mark(canonical_path) {
+            // Safety: the mark is a byte of the program's memory.
+            Some(include_mark) => (unsafe { *include_mark }) != 0,
+            None => self.other_paths.contains(canonical_path),
+        }
+    }
+}
+
+/// The program's mark for a file it carries; `None` for another file.
+fn find_include_mark(canonical_path: &str) -> Option<*mut u8> {
+    let program_links = find_links();
+    let include_table = program_links.include_table;
+    let read_number =
+        // Safety: nphp wrote the include table in the constant data
+        // (`create_include_table`), and every offset read is inside it.
+        |byte_offset: usize| unsafe { core::ptr::read_unaligned(include_table.add(byte_offset) as *const u32) } as usize;
+    for file_place in 0..read_number(0) {
+        let entry_offset = 8 + 8 * file_place;
+        // Safety: the entry's start and length are those nphp wrote
+        // for the path's bytes, inside the table.
+        let path_bytes = unsafe {
+            core::slice::from_raw_parts(
+                include_table.add(read_number(entry_offset)),
+                read_number(entry_offset + 4),
+            )
+        };
+        if create_site_path(path_bytes).as_bytes() == canonical_path.as_bytes() {
+            // Safety: the program keeps one mark byte for each file of
+            // the table, and `file_place` is below the table's count.
+            return Some(unsafe { program_links.include_marks.add(file_place) });
+        }
+    }
+    None
 }
 
 /// The constants of a compiled program, in its cell for constants.
@@ -718,7 +736,7 @@ fn find_script_function(lower_name: &[u8]) -> Option<i64> {
 
 /// The names of the variables of `name_table`, and their slots in the
 /// frame, in the table's order; read once.
-fn find_table_names(eval_state: &EvalState, name_table: *const u8) -> (Rc<[String]>, Rc<[u32]>) {
+fn find_table_names(eval_state: &EvalState, name_table: *const u8) -> (Rc<ScopeNames>, Rc<[u32]>) {
     let mut table_name_items = eval_state.table_name_items.borrow_mut();
     if let Some((_, variable_names, slot_items)) = table_name_items
         .iter()
@@ -726,9 +744,11 @@ fn find_table_names(eval_state: &EvalState, name_table: *const u8) -> (Rc<[Strin
     {
         return (Rc::clone(variable_names), Rc::clone(slot_items));
     }
-    let variable_names: Rc<[String]> = list_table_variables(name_table)
-        .map(|(variable_name, _)| String::from_utf8_lossy(variable_name).into_owned())
-        .collect();
+    let mut variable_names = ScopeNames::default();
+    for (variable_name, _) in list_table_variables(name_table) {
+        variable_names.add_name(&String::from_utf8_lossy(variable_name));
+    }
+    let variable_names = Rc::new(variable_names);
     let slot_items: Rc<[u32]> = list_table_variables(name_table)
         .map(|(_, variable_slot)| variable_slot)
         .collect();

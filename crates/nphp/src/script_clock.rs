@@ -175,6 +175,23 @@ fn arm_timer(timer_number: i32, limit_seconds: i64) {
     }
 }
 
+/// How far the processor's counter goes in a part of a millisecond.
+const TIMER_SLACK_TICKS: u64 = 1_000_000;
+
+/// The processor's counter of time, which takes no system call to read.
+fn read_tick_count() -> u64 {
+    // Safety: every x86-64 processor has the instruction.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// Whether a timer that was set at `start_ticks` with the same limit may
+/// go on: it was a moment ago, less than anyone can see in a limit of
+/// seconds. A script that sets its limit in each turn of a loop makes
+/// fewer system calls then.
+fn is_timer_fresh(start_ticks: u64, now_ticks: u64) -> bool {
+    start_ticks != 0 && now_ticks.wrapping_sub(start_ticks) < TIMER_SLACK_TICKS
+}
+
 /// The time limit of the thread a script runs on.
 #[cfg(not(nphp_runtime))]
 mod thread_clock {
@@ -194,6 +211,9 @@ mod thread_clock {
         /// `max_execution_time` as the script set it last, for the
         /// error's message.
         limit_seconds: Cell<i64>,
+        /// When the timer was set last ([`super::read_tick_count`]); 0
+        /// when it isn't running.
+        start_ticks: Cell<u64>,
     }
 
     impl Drop for ThreadClock {
@@ -217,6 +237,7 @@ mod thread_clock {
                 timer_number: Cell::new(-1),
                 is_timed_out: AtomicBool::new(false),
                 limit_seconds: Cell::new(0),
+                start_ticks: Cell::new(0),
             }
         };
     }
@@ -258,10 +279,19 @@ mod thread_clock {
     /// counted from now.
     pub fn start_time_limit(limit_seconds: i64) {
         let _ = THREAD_CLOCK.try_with(|thread_clock| {
-            thread_clock.limit_seconds.set(limit_seconds);
-            if thread_clock.is_timed_out.swap(false, Ordering::Relaxed) {
+            let last_seconds = thread_clock.limit_seconds.replace(limit_seconds);
+            if thread_clock.is_timed_out.load(Ordering::Relaxed) {
+                thread_clock.is_timed_out.store(false, Ordering::Relaxed);
                 PENDING_COUNT.fetch_sub(1, Ordering::Relaxed);
+                thread_clock.start_ticks.set(0);
             }
+            let now_ticks = super::read_tick_count();
+            if last_seconds == limit_seconds
+                && super::is_timer_fresh(thread_clock.start_ticks.get(), now_ticks)
+            {
+                return;
+            }
+            thread_clock.start_ticks.set(0);
             if limit_seconds <= 0 {
                 if thread_clock.timer_number.get() >= 0 {
                     super::arm_timer(thread_clock.timer_number.get(), 0);
@@ -280,6 +310,7 @@ mod thread_clock {
                 thread_clock.timer_number.set(timer_number);
             }
             super::arm_timer(thread_clock.timer_number.get(), limit_seconds);
+            thread_clock.start_ticks.set(now_ticks);
         });
     }
 
@@ -306,6 +337,7 @@ mod thread_clock {
 mod program_clock {
     use crate::native_layout::{
         DATA_ADDRESS, STACK_LIMIT_FIELD, TIME_LIMIT_ADDRESS, TIME_PENDING_ADDRESS, TIMER_ADDRESS,
+        TIMER_START_ADDRESS,
     };
 
     /// Whether the script passed its limit.
@@ -333,11 +365,20 @@ mod program_clock {
     /// The script's limit is now `limit_seconds` (none at 0 or less),
     /// counted from now.
     pub fn start_time_limit(limit_seconds: i64) {
+        let last_seconds = read_field(TIME_LIMIT_ADDRESS) as i64;
         write_field(TIME_LIMIT_ADDRESS, limit_seconds as u64);
         if is_time_pending() {
             write_field(TIME_PENDING_ADDRESS, 0);
+            write_field(TIMER_START_ADDRESS, 0);
             crate::script_memory::update_stack_limit();
         }
+        let now_ticks = super::read_tick_count();
+        if last_seconds == limit_seconds
+            && super::is_timer_fresh(read_field(TIMER_START_ADDRESS), now_ticks)
+        {
+            return;
+        }
+        write_field(TIMER_START_ADDRESS, 0);
         // The field keeps the timer's number plus 1: 0 is none yet.
         let mut timer_field = read_field(TIMER_ADDRESS);
         if limit_seconds <= 0 {
@@ -356,6 +397,7 @@ mod program_clock {
             write_field(TIMER_ADDRESS, timer_field);
         }
         super::arm_timer((timer_field - 1) as i32, limit_seconds);
+        write_field(TIMER_START_ADDRESS, now_ticks);
     }
 
     /// The timer's signal: the mark, and a stack limit no call passes,

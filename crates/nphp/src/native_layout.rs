@@ -151,7 +151,15 @@ pub const POWER_PATH_FIELD: u32 = MEMORY_LIMIT_FIELD + 56;
 /// The exit status the program ends with: 0, 255 after an error of
 /// PHP's, or what `exit` gave last (epic 17, story 7).
 pub const EXIT_STATUS_FIELD: u32 = MEMORY_LIMIT_FIELD + 64;
-const _: () = assert!(EXIT_STATUS_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// Where the lists of small pieces of memory of the interpreter for code
+/// from `eval` are (`src/small_blocks.rs`); 0 until it asks for one.
+pub const SMALL_BLOCKS_FIELD: u32 = MEMORY_LIMIT_FIELD + 72;
+pub const SMALL_BLOCKS_ADDRESS: u64 = DATA_ADDRESS + SMALL_BLOCKS_FIELD as u64;
+/// When the program's timer was set last, as the processor's counter
+/// says (`src/script_clock.rs`); 0 when it isn't running.
+pub const TIMER_START_FIELD: u32 = MEMORY_LIMIT_FIELD + 80;
+pub const TIMER_START_ADDRESS: u64 = DATA_ADDRESS + TIMER_START_FIELD as u64;
+const _: () = assert!(TIMER_START_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 pub const EXIT_STATUS_ADDRESS: u64 = DATA_ADDRESS + EXIT_STATUS_FIELD as u64;
 pub const POWER_PATH_ADDRESS: u64 = DATA_ADDRESS + POWER_PATH_FIELD as u64;
 pub const TIME_PENDING_ADDRESS: u64 = DATA_ADDRESS + TIME_PENDING_FIELD as u64;

@@ -16,6 +16,7 @@
 //! runs the function.
 
 use crate::php_messages::NoticeList;
+use crate::scope_names::ScopeNames;
 use crate::script_program::{
     AssignTarget, CombineOperator, FixedKind, IncludeKind, LogicOperator, MatchArm, NameMap,
     ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement, SwitchCase, TemplatePart,
@@ -31,6 +32,7 @@ use crate::value_rules::{
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -598,7 +600,7 @@ impl BytecodeProgram {
         &self,
         script_program: &'program ScriptProgram,
         frame_index: usize,
-    ) -> &'program [String] {
+    ) -> &'program Rc<ScopeNames> {
         match self.frame_items[frame_index].function_index {
             None => &script_program.variable_names,
             Some(function_index) => {
@@ -640,7 +642,7 @@ impl BytecodeProgram {
 
 /// Turns `script_program` into instructions.
 pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
-    let variable_count = script_program.variable_names.len() as u32;
+    let variable_count = script_program.variable_names.count_names() as u32;
     let mut block_compiler = BlockCompiler {
         text_items: Vec::new(),
         constant_items: Vec::new(),
@@ -655,7 +657,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         place_path_items: Vec::new(),
         inline_site_items: Vec::new(),
         level_items: Vec::new(),
-        label_place_map: NameMap::new(),
+        label_place_map: NameMap::default(),
         surely_set_slots: Vec::new(),
         unset_scope: script_program.unset_scope.clone(),
         by_name_function_items: script_program
@@ -699,7 +701,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         let Some(function_body) = &script_function.function_body else {
             continue;
         };
-        let variable_count = function_body.variable_names.len() as u32;
+        let variable_count = function_body.variable_names.count_names() as u32;
         let frame_index = frame_items.len();
         block_compiler.slot_count = variable_count;
         block_compiler.unset_scope = function_body.unset_scope.clone();
@@ -897,10 +899,10 @@ fn find_inline_bodies(
         .enumerate()
         .map(|(function_index, script_function)| {
             let function_body = script_function.function_body.as_ref()?;
-            if function_body.file_index != 0 {
+            if function_body.file_index != 0 || !script_function.is_called {
                 return None;
             }
-            let variable_count = function_body.variable_names.len() as u32;
+            let variable_count = function_body.variable_names.count_names() as u32;
             block_compiler.slot_count = variable_count;
             block_compiler.unset_scope = function_body.unset_scope.clone();
             block_compiler.is_compiling_body = true;
@@ -1697,6 +1699,11 @@ impl BlockCompiler {
             if script_file.frame_function != frame_function {
                 continue;
             }
+            // Room for what most code needs, so that the lists don't grow
+            // many times.
+            let instruction_count = script_file.statement_list.len() * 4;
+            self.instruction_items.reserve(instruction_count);
+            self.place_items.reserve(instruction_count);
             self.current_file_index = file_index;
             self.current_frame_index = frame_index as u32;
             for source_notice in &script_file.notice_items {
@@ -1815,16 +1822,35 @@ impl BlockCompiler {
     /// The constant item of a value written in the script, made when
     /// there is none yet.
     fn find_constant_index(&mut self, script_constant: ScriptConstant) -> u32 {
-        let constant_key = find_constant_key(&script_constant);
-        if let Some(&constant_index) = self.constant_index_map.get(&constant_key)
-            && is_same_constant(
-                &self.constant_items[constant_index as usize],
-                &script_constant,
-            )
-        {
+        let constant_index = self.constant_items.len() as u32;
+        // A few are compared one by one, which takes less than a map.
+        if self.constant_items.len() < MAPPED_CONSTANT_COUNT {
+            if let Some(same_index) = self
+                .constant_items
+                .iter()
+                .position(|known_constant| is_same_constant(known_constant, &script_constant))
+            {
+                return same_index as u32;
+            }
+            self.constant_items.push(script_constant);
             return constant_index;
         }
-        let constant_index = self.constant_items.len() as u32;
+        if self.constant_index_map.is_empty() {
+            self.constant_index_map = self
+                .constant_items
+                .iter()
+                .zip(0..)
+                .map(|(known_constant, known_index)| {
+                    (find_constant_key(known_constant), known_index)
+                })
+                .collect();
+        }
+        let constant_key = find_constant_key(&script_constant);
+        if let Some(&same_index) = self.constant_index_map.get(&constant_key)
+            && is_same_constant(&self.constant_items[same_index as usize], &script_constant)
+        {
+            return same_index;
+        }
         self.constant_items.push(script_constant);
         self.constant_index_map.insert(constant_key, constant_index);
         constant_index
@@ -4504,6 +4530,10 @@ pub fn view_constant(script_constant: &ScriptConstant) -> ValueView<'_> {
     }
 }
 
+/// How many different constants a program has before they are found by a
+/// map.
+const MAPPED_CONSTANT_COUNT: usize = 24;
+
 /// A constant's kind and its number, or a hash of its bytes: two strings
 /// may have the same key, and then the second is a new item each time.
 fn find_constant_key(script_constant: &ScriptConstant) -> (u8, u64) {
@@ -4933,8 +4963,7 @@ mod script_bytecode_tests {
         let find_slot = |variable_name: &str| {
             script_program
                 .variable_names
-                .iter()
-                .position(|known_name| known_name == variable_name)
+                .find_slot(variable_name)
                 .expect("a variable of the script") as u32
         };
         let find_function = |function_name: &str| {

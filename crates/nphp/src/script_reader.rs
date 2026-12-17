@@ -19,11 +19,13 @@
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::php_messages::{E_DEPRECATED, E_WARNING};
+use crate::scope_names::ScopeNames;
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
     AssignTarget, CombineOperator, ConditionBranch, FixedKind, FunctionBody, IncludeKind,
@@ -33,6 +35,7 @@ use crate::script_program::{
 use crate::source_lexer::{
     SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
 };
+use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, StepDirection, ValueView,
     find_sorted_line,
@@ -58,123 +61,6 @@ const PHP_FUNCTION_NAMES: &str = include_str!("php_function_names.txt");
 /// what `php -n` lists with `get_defined_constants()`. They exist, so
 /// `define` can't make them, and nphp doesn't have their values yet.
 const PHP_CONSTANT_NAMES: &str = include_str!("php_constant_names.txt");
-/// PHP's magic constants, which are not constants a script can read by
-/// their names (in lower case).
-const MAGIC_CONSTANT_NAMES: [&str; 9] = [
-    "__line__",
-    "__file__",
-    "__dir__",
-    "__function__",
-    "__class__",
-    "__trait__",
-    "__method__",
-    "__namespace__",
-    "__property__",
-];
-
-/// PHP's keywords, which nphp names as keywords when it refuses them.
-const PHP_KEYWORD_ITEMS: &[&str] = &[
-    "abstract",
-    "and",
-    "array",
-    "as",
-    "break",
-    "callable",
-    "case",
-    "catch",
-    "class",
-    "clone",
-    "const",
-    "continue",
-    "declare",
-    "default",
-    "die",
-    "do",
-    "else",
-    "elseif",
-    "empty",
-    "enddeclare",
-    "endfor",
-    "endforeach",
-    "endif",
-    "endswitch",
-    "endwhile",
-    "enum",
-    "eval",
-    "exit",
-    "extends",
-    "false",
-    "final",
-    "finally",
-    "fn",
-    "foreach",
-    "function",
-    "global",
-    "goto",
-    "if",
-    "implements",
-    "include_once",
-    "instanceof",
-    "insteadof",
-    "interface",
-    "isset",
-    "list",
-    "match",
-    "namespace",
-    "new",
-    "null",
-    "or",
-    "parent",
-    "print",
-    "private",
-    "protected",
-    "public",
-    "readonly",
-    "require",
-    "require_once",
-    "return",
-    "self",
-    "static",
-    "switch",
-    "throw",
-    "trait",
-    "true",
-    "try",
-    "unset",
-    "use",
-    "var",
-    "while",
-    "xor",
-    "yield",
-];
-
-/// The words that start a statement, or go on with or end one begun
-/// before them: anywhere else they are mistakes.
-const BLOCK_WORD_ITEMS: &[&str] = &[
-    "break",
-    "const",
-    "continue",
-    "declare",
-    "do",
-    "echo",
-    "for",
-    "goto",
-    "if",
-    "match",
-    "return",
-    "switch",
-    "while",
-    "case",
-    "default",
-    "else",
-    "elseif",
-    "enddeclare",
-    "endfor",
-    "endif",
-    "endswitch",
-    "endwhile",
-];
-
 /// Reads the script at `script_path` (named `file_name` in messages)
 /// and every file it includes.
 #[cfg(not(nphp_runtime))]
@@ -213,14 +99,14 @@ pub fn read_eval_code(
     code_bytes: &[u8],
     code_name: &str,
     code_path: &str,
-    variable_names: &[String],
+    variable_names: &Rc<ScopeNames>,
 ) -> Result<ScriptProgram, ScriptError> {
     let mut source_bytes = b"<?php ".to_vec();
     source_bytes.extend_from_slice(code_bytes);
     let mut program_reader = ProgramReader::create_reader();
     // Its path names no file, and the file's part is already its real
     // path: nothing to look for on the disk.
-    program_reader.is_path_canonical = true;
+    program_reader.first_real_path = Some(code_path.to_string());
     read_arriving_code(
         program_reader,
         &source_bytes,
@@ -230,17 +116,20 @@ pub fn read_eval_code(
 }
 
 /// Reads a file an include with a worked-out path names (at
-/// `file_path`, named `file_name` in messages), when the include runs:
+/// `file_path`, whose real path is `real_path`, named `file_name` in
+/// messages), when the include runs:
 /// as [`read_eval_code`], but the file starts outside the tags, as every
 /// file does.
 pub fn read_included_code(
     source_bytes: &[u8],
     file_name: &str,
-    file_path: &str,
-    variable_names: &[String],
+    (file_path, real_path): (&str, &str),
+    variable_names: &Rc<ScopeNames>,
 ) -> Result<ScriptProgram, ScriptError> {
+    let mut program_reader = ProgramReader::create_reader();
+    program_reader.first_real_path = Some(real_path.to_string());
     read_arriving_code(
-        ProgramReader::create_reader(),
+        program_reader,
         source_bytes,
         (file_name, file_path),
         variable_names,
@@ -253,14 +142,12 @@ fn read_arriving_code(
     mut program_reader: ProgramReader,
     source_bytes: &[u8],
     (code_name, code_path): (&str, &str),
-    variable_names: &[String],
+    variable_names: &Rc<ScopeNames>,
 ) -> Result<ScriptProgram, ScriptError> {
     program_reader.is_eval_code = true;
-    for variable_name in variable_names {
-        program_reader.find_variable_slot(variable_name);
-    }
-    program_reader.shared_variable_count = variable_names.len();
-    program_reader.named_shared_items = vec![false; variable_names.len()];
+    program_reader.scope_items[0].variable_names = ScopeNames::share_names(variable_names);
+    program_reader.shared_variable_count = variable_names.count_names();
+    program_reader.named_shared_items = vec![false; variable_names.count_names()];
     program_reader.scope_items[0].finds_variables_by_name = true;
     program_reader.load_file(code_path, code_name, source_bytes)?;
     program_reader.finish_program()
@@ -281,8 +168,7 @@ pub fn is_php_function(function_name: &str) -> bool {
 /// The variables of one scope: the script's own, or a function's.
 #[derive(Default)]
 struct VariableScope {
-    variable_names: Vec<String>,
-    variable_slot_map: NameMap<String, usize>,
+    variable_names: ScopeNames,
     /// The function whose scope it is; `None` for the script's.
     scope_function: Option<usize>,
     /// Whether the scope finds a variable by name (`$$name`).
@@ -292,6 +178,17 @@ struct VariableScope {
     /// Whether the scope asks for the values of its call
     /// (`func_num_args`, `func_get_arg`).
     keeps_argument_list: bool,
+}
+
+impl VariableScope {
+    /// The names of its variables, once its code is read.
+    fn take_names(&mut self) -> Rc<ScopeNames> {
+        let mut variable_names = core::mem::take(&mut self.variable_names);
+        if !self.finds_variables_by_name {
+            variable_names.forget_slots();
+        }
+        Rc::new(variable_names)
+    }
 }
 
 /// Where a function is first called: the file's name and the line.
@@ -330,9 +227,9 @@ struct ProgramReader {
     /// Whether the program is code that arrives while the script runs
     /// (from `eval`, or an include with a worked-out path).
     is_eval_code: bool,
-    /// Whether the path of the first file is already its real path (code
-    /// from `eval`), so that it needs no look on the disk.
-    is_path_canonical: bool,
+    /// The real path of the first file, when it is known, so that it needs
+    /// no look on the disk.
+    first_real_path: Option<String>,
     /// For code that arrives while the script runs: how many of the top
     /// scope's variables are the scope's that runs it, and which of them
     /// the code names (by slot).
@@ -371,14 +268,14 @@ impl ProgramReader {
                 ));
             }
         }
-        let script_scope = self.scope_items.swap_remove(0);
+        let mut script_scope = self.scope_items.swap_remove(0);
         Ok(ScriptProgram {
             file_items: self
                 .file_items
                 .into_iter()
                 .map(|file_item| file_item.expect("every file is read before the program is"))
                 .collect(),
-            variable_names: script_scope.variable_names,
+            variable_names: script_scope.take_names(),
             function_items: self.function_items,
             finds_variables_by_name: script_scope.finds_variables_by_name,
             unset_scope: script_scope.unset_scope,
@@ -402,6 +299,7 @@ impl ProgramReader {
         self.function_items.push(ScriptFunction {
             function_name: function_name.to_string(),
             function_body: None,
+            is_called: false,
         });
         self.first_call_items.push(None);
         self.function_index_map.insert(lower_name, function_index);
@@ -419,11 +317,10 @@ impl ProgramReader {
             token_items,
             notice_items,
         } = read_source_tokens(source_bytes, file_name)?;
-        let canonical_path = if self.is_path_canonical && self.file_items.is_empty() {
-            file_path.to_string()
-        } else {
-            find_canonical_path(file_path)
-        };
+        let canonical_path = self
+            .first_real_path
+            .take()
+            .unwrap_or_else(|| find_canonical_path(file_path));
         let file_index = self.file_items.len();
         let frame_function = self.find_scope_function();
         self.file_items.push(None);
@@ -431,7 +328,7 @@ impl ProgramReader {
             .insert((file_path.to_string(), frame_function), file_index);
         self.reading_path_items.push(file_path.to_string());
         let mut file_parser = FileParser {
-            token_items,
+            token_items: &token_items,
             token_offset: 0,
             file_path,
             file_name,
@@ -504,7 +401,7 @@ impl ProgramReader {
             .scope_items
             .last_mut()
             .expect("the script's scope is always there");
-        if let Some(&variable_slot) = variable_scope.variable_slot_map.get(variable_name) {
+        if let Some(variable_slot) = variable_scope.variable_names.find_slot(variable_name) {
             if self.scope_items.len() == 1
                 && let Some(named_shared) = self.named_shared_items.get_mut(variable_slot)
             {
@@ -512,14 +409,7 @@ impl ProgramReader {
             }
             return variable_slot;
         }
-        let variable_slot = variable_scope.variable_names.len();
-        variable_scope
-            .variable_names
-            .push(variable_name.to_string());
-        variable_scope
-            .variable_slot_map
-            .insert(variable_name.to_string(), variable_slot);
-        variable_slot
+        variable_scope.variable_names.add_name(variable_name)
     }
 }
 
@@ -564,7 +454,7 @@ enum ListEnd {
     /// `}`, which is taken.
     CloseBrace,
     /// One of these words, which is left (`endif`, `else`).
-    EndWords(&'static [&'static str]),
+    EndWords(&'static [WordKind]),
     /// `case`, `default` or what ends the `switch` (`}`, or `endswitch`),
     /// which is left.
     CaseEnd {
@@ -573,7 +463,7 @@ enum ListEnd {
 }
 
 struct FileParser<'reader> {
-    token_items: Vec<SourceToken>,
+    token_items: &'reader [SourceToken<'reader>],
     token_offset: usize,
     file_path: &'reader str,
     file_name: &'reader str,
@@ -605,13 +495,13 @@ struct FileParser<'reader> {
     program_reader: &'reader mut ProgramReader,
 }
 
-impl FileParser<'_> {
-    fn peek_token(&self) -> &SourceToken {
+impl<'reader> FileParser<'reader> {
+    fn peek_token(&self) -> &'reader SourceToken<'reader> {
         // The last token is always FileEnd, and nothing moves past it.
-        &self.token_items[self.token_offset.min(self.token_items.len() - 1)]
+        &self.token_items[self.token_offset]
     }
 
-    fn peek_next_token(&self) -> &SourceToken {
+    fn peek_next_token(&self) -> &'reader SourceToken<'reader> {
         &self.token_items[(self.token_offset + 1).min(self.token_items.len() - 1)]
     }
 
@@ -622,7 +512,7 @@ impl FileParser<'_> {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, source_token)| source_token.token_kind != TokenKind::PunctuationMark(")"))
+            .find(|(_, source_token)| !source_token.is_mark(mark!(")")))
             .map_or(0, |(token_index, source_token)| {
                 if self.last_match.0 == token_index && token_index > 0 {
                     self.last_match.1
@@ -632,16 +522,29 @@ impl FileParser<'_> {
             })
     }
 
-    fn take_token(&mut self) -> SourceToken {
-        let source_token = self.peek_token().clone();
+    /// Moves past the next token.
+    fn skip_token(&mut self) {
+        // The last token is always FileEnd, and nothing moves past it.
         if self.token_offset < self.token_items.len() - 1 {
             self.token_offset += 1;
         }
+    }
+
+    /// Moves past the next token; gives its line.
+    fn take_line(&mut self) -> u32 {
+        let line_number = self.peek_token().line_number;
+        self.skip_token();
+        line_number
+    }
+
+    fn take_token(&mut self) -> &'reader SourceToken<'reader> {
+        let source_token = self.peek_token();
+        self.skip_token();
         source_token
     }
 
-    fn is_mark_next(&self, mark_text: &str) -> bool {
-        matches!(self.peek_token().token_kind, TokenKind::PunctuationMark(next_mark) if next_mark == mark_text)
+    fn is_mark_next(&self, mark_kind: MarkKind) -> bool {
+        self.peek_token().is_mark(mark_kind)
     }
 
     fn create_error(
@@ -663,11 +566,12 @@ impl FileParser<'_> {
         let line_number = source_token.line_number;
         match &source_token.token_kind {
             // Where a value starts, it is an array's (epic 18).
-            TokenKind::PunctuationMark("[") if expected_text == "a value" => self.create_error(
-                ErrorKind::NotSupported,
-                "the operator \"[\"".to_string(),
-                line_number,
-            ),
+            TokenKind::PunctuationMark(mark!("[")) if expected_text == "a value" => self
+                .create_error(
+                    ErrorKind::NotSupported,
+                    "the operator \"[\"".to_string(),
+                    line_number,
+                ),
             TokenKind::UnknownOperator(operator_text) => self.create_error(
                 ErrorKind::NotSupported,
                 format!("the operator \"{operator_text}\""),
@@ -675,7 +579,7 @@ impl FileParser<'_> {
             ),
             TokenKind::NameWord(name_word)
                 if !matches!(expected_text, "\":\"" | "\"(\"" | "\"while\"")
-                    || name_word.eq_ignore_ascii_case("instanceof") =>
+                    || source_token.word_kind == word!("instanceof") =>
             {
                 self.create_name_error(name_word, line_number)
             }
@@ -693,24 +597,24 @@ impl FileParser<'_> {
     /// The error for a name nphp doesn't understand (the next token): a
     /// keyword, a function, or a constant.
     fn create_name_error(&self, name_word: &str, line_number: u32) -> ScriptError {
-        let lower_name = name_word.to_ascii_lowercase();
-        if matches!(lower_name.as_str(), "and" | "or" | "xor") {
+        let word_kind = WordKind::find_kind(name_word);
+        if matches!(word_kind.find_text(), "and" | "or" | "xor") {
             return self.create_error(
                 ErrorKind::SyntaxMistake,
                 format!("unexpected \"{name_word}\", expecting a value"),
                 line_number,
             );
         }
-        if BLOCK_WORD_ITEMS.contains(&lower_name.as_str()) {
+        if word_kind.starts_block() {
             return self.create_error(
                 ErrorKind::SyntaxMistake,
                 format!("unexpected \"{name_word}\""),
                 line_number,
             );
         }
-        let error_message = if PHP_KEYWORD_ITEMS.contains(&lower_name.as_str()) {
+        let error_message = if word_kind.is_keyword() {
             format!("the keyword \"{name_word}\"")
-        } else if self.peek_next_token().token_kind == TokenKind::PunctuationMark("(") {
+        } else if self.peek_next_token().is_mark(mark!("(")) {
             format!("the function \"{name_word}()\" here")
         } else {
             format!("the name \"{name_word}\"")
@@ -718,11 +622,14 @@ impl FileParser<'_> {
         self.create_error(ErrorKind::NotSupported, error_message, line_number)
     }
 
-    fn expect_mark(&mut self, mark_text: &str) -> Result<SourceToken, ScriptError> {
-        if self.is_mark_next(mark_text) {
-            Ok(self.take_token())
+    fn expect_mark(&mut self, mark_kind: MarkKind) -> Result<u32, ScriptError> {
+        if self.is_mark_next(mark_kind) {
+            Ok(self.take_line())
         } else {
-            Err(self.create_unexpected_error(self.peek_token(), &format!("\"{mark_text}\"")))
+            Err(self.create_unexpected_error(
+                self.peek_token(),
+                &format!("\"{}\"", mark_kind.find_text()),
+            ))
         }
     }
 
@@ -749,13 +656,23 @@ impl FileParser<'_> {
         list_end: ListEnd,
     ) -> Result<Vec<ScriptStatement>, ScriptError> {
         let mut statement_list = Vec::new();
+        self.add_statements(list_end, &mut statement_list)?;
+        Ok(statement_list)
+    }
+
+    /// Adds the statements up to `list_end` to `statement_list`.
+    fn add_statements(
+        &mut self,
+        list_end: ListEnd,
+        statement_list: &mut Vec<ScriptStatement>,
+    ) -> Result<(), ScriptError> {
         loop {
             let source_token = self.peek_token();
             match (&source_token.token_kind, list_end) {
-                (TokenKind::FileEnd, ListEnd::FileEnd) => return Ok(statement_list),
+                (TokenKind::FileEnd, ListEnd::FileEnd) => return Ok(()),
                 (TokenKind::FileEnd, _) => {
                     let expected_text = match list_end {
-                        ListEnd::EndWords(end_words) => end_words[end_words.len() - 1],
+                        ListEnd::EndWords(end_words) => end_words[end_words.len() - 1].find_text(),
                         ListEnd::CaseEnd { has_braces: false } => "endswitch",
                         _ => "}",
                     };
@@ -765,185 +682,194 @@ impl FileParser<'_> {
                         source_token.line_number,
                     ));
                 }
-                (TokenKind::PunctuationMark("}"), ListEnd::CloseBrace) => {
-                    self.take_token();
-                    return Ok(statement_list);
+                (TokenKind::PunctuationMark(mark!("}")), ListEnd::CloseBrace) => {
+                    self.skip_token();
+                    return Ok(());
                 }
-                (TokenKind::PunctuationMark("}"), ListEnd::CaseEnd { has_braces: true }) => {
-                    return Ok(statement_list);
+                (TokenKind::PunctuationMark(mark!("}")), ListEnd::CaseEnd { has_braces: true }) => {
+                    return Ok(());
                 }
-                (TokenKind::NameWord(name_word), ListEnd::EndWords(end_words))
-                    if end_words
-                        .iter()
-                        .any(|end_word| name_word.eq_ignore_ascii_case(end_word)) =>
+                (TokenKind::NameWord(_), ListEnd::EndWords(end_words))
+                    if end_words.contains(&source_token.word_kind) =>
                 {
-                    return Ok(statement_list);
+                    return Ok(());
                 }
-                (TokenKind::NameWord(name_word), ListEnd::CaseEnd { has_braces })
-                    if name_word.eq_ignore_ascii_case("case")
-                        || name_word.eq_ignore_ascii_case("default")
-                        || (!has_braces && name_word.eq_ignore_ascii_case("endswitch")) =>
+                (TokenKind::NameWord(_), ListEnd::CaseEnd { has_braces })
+                    if source_token.word_kind == word!("case")
+                        || source_token.word_kind == word!("default")
+                        || (!has_braces && source_token.word_kind == word!("endswitch")) =>
                 {
-                    return Ok(statement_list);
+                    return Ok(());
                 }
-                _ => statement_list.extend(self.parse_statement()?),
+                _ => self.parse_statement(statement_list)?,
             }
         }
     }
 
     /// One statement, as the statements it stands for: none for an empty
     /// one (`;`, or `?>` alone), one `echo` for each value of an `echo`.
-    fn parse_statement(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
-        let source_token = self.peek_token().clone();
+    fn parse_statement(
+        &mut self,
+        statement_list: &mut Vec<ScriptStatement>,
+    ) -> Result<(), ScriptError> {
+        let source_token = self.peek_token();
+        let word_kind = source_token.word_kind;
         let is_at_start = self.is_at_start
             && match &source_token.token_kind {
-                TokenKind::CloseTag | TokenKind::PunctuationMark(";") => true,
-                TokenKind::NameWord(name_word) => name_word.eq_ignore_ascii_case("declare"),
+                TokenKind::CloseTag | TokenKind::PunctuationMark(mark!(";")) => true,
+                TokenKind::NameWord(_) => word_kind == word!("declare"),
                 _ => false,
             };
         self.is_at_start = is_at_start;
         match &source_token.token_kind {
             TokenKind::NameWord(name_word)
-                if self.peek_next_token().token_kind == TokenKind::PunctuationMark(":")
-                    && is_free_name(name_word) =>
+                if self.peek_next_token().is_mark(mark!(":")) && word_kind.is_free() =>
             {
-                self.take_token();
-                self.take_token();
-                Ok(vec![self.place_label(name_word, source_token.line_number)?])
+                self.skip_token();
+                self.skip_token();
+                statement_list.push(self.place_label(name_word, source_token.line_number)?);
+                Ok(())
             }
             TokenKind::InlineText(text_bytes) => {
                 let text_bytes = text_bytes.clone();
-                self.take_token();
-                Ok(vec![ScriptStatement::PrintText(text_bytes)])
+                self.skip_token();
+                statement_list.push(ScriptStatement::PrintText(text_bytes));
+                Ok(())
             }
-            TokenKind::CloseTag | TokenKind::PunctuationMark(";") => {
-                self.take_token();
-                Ok(Vec::new())
+            TokenKind::CloseTag | TokenKind::PunctuationMark(mark!(";")) => {
+                self.skip_token();
+                Ok(())
             }
-            TokenKind::PunctuationMark("{") => {
-                self.take_token();
+            TokenKind::PunctuationMark(mark!("{")) => {
+                self.skip_token();
                 self.enter_nesting(source_token.line_number)?;
                 self.block_depth += 1;
-                let statement_list = self.parse_statement_list(ListEnd::CloseBrace)?;
+                self.add_statements(ListEnd::CloseBrace, statement_list)?;
                 self.block_depth -= 1;
                 self.leave_nesting();
-                Ok(statement_list)
+                Ok(())
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("echo") => {
-                self.take_token();
-                let mut echo_items = Vec::new();
+            TokenKind::NameWord(_) if word_kind == word!("echo") => {
+                self.skip_token();
                 loop {
                     let echo_value = self.parse_expression()?;
                     // PHP names the line of the value's last token.
                     let line_number =
                         self.token_items[self.token_offset.saturating_sub(1)].line_number;
-                    echo_items.push(ScriptStatement::EchoValue {
+                    statement_list.push(ScriptStatement::EchoValue {
                         echo_value,
                         line_number,
                     });
-                    if !self.is_mark_next(",") {
+                    if !self.is_mark_next(mark!(",")) {
                         break;
                     }
-                    self.take_token();
+                    self.skip_token();
                 }
                 self.expect_statement_end()?;
-                Ok(echo_items)
+                Ok(())
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("for") => {
-                self.take_token();
-                Ok(vec![self.parse_for_loop(source_token.line_number)?])
+            TokenKind::NameWord(_) if word_kind == word!("for") => {
+                self.skip_token();
+                statement_list.push(self.parse_for_loop(source_token.line_number)?);
+                Ok(())
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("if") => {
-                self.take_token();
-                Ok(vec![self.parse_if_branch(source_token.line_number)?])
+            TokenKind::NameWord(_) if word_kind == word!("if") => {
+                self.skip_token();
+                statement_list.push(self.parse_if_branch(source_token.line_number)?);
+                Ok(())
             }
-            TokenKind::NameWord(name_word)
-                if name_word.eq_ignore_ascii_case("function")
-                    && self.peek_next_token().token_kind != TokenKind::PunctuationMark("(") =>
+            TokenKind::NameWord(_)
+                if word_kind == word!("function")
+                    && !self.peek_next_token().is_mark(mark!("(")) =>
             {
-                self.take_token();
+                self.skip_token();
                 self.parse_function_declaration(source_token.line_number)?;
-                Ok(Vec::new())
+                Ok(())
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("return") => {
-                self.take_token();
-                Ok(vec![self.parse_return()?])
+            TokenKind::NameWord(_) if word_kind == word!("return") => {
+                self.skip_token();
+                statement_list.push(self.parse_return()?);
+                Ok(())
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("unset") => {
-                self.take_token();
-                let statement_list = self.parse_unset()?;
-                self.expect_statement_end()?;
-                Ok(statement_list)
+            TokenKind::NameWord(_) if word_kind == word!("unset") => {
+                self.skip_token();
+                statement_list.extend(self.parse_unset()?);
+                self.expect_statement_end()
             }
             TokenKind::CastMark("void") => {
-                self.take_token();
+                self.skip_token();
                 let script_expression = self.parse_expression()?;
                 self.expect_statement_end()?;
-                Ok(vec![ScriptStatement::EvaluateExpression(script_expression)])
+                statement_list.push(ScriptStatement::EvaluateExpression(script_expression));
+                Ok(())
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("while") => {
-                self.take_token();
+            TokenKind::NameWord(_) if word_kind == word!("while") => {
+                self.skip_token();
                 self.enter_nesting(source_token.line_number)?;
                 let condition_value = self.parse_condition()?;
-                let body_list = self.parse_loop_body(&["endwhile"])?;
+                let body_list = self.parse_loop_body(const { &[word!("endwhile")] })?;
                 self.leave_nesting();
-                Ok(vec![ScriptStatement::WhileLoop {
+                statement_list.push(ScriptStatement::WhileLoop {
                     condition_value,
                     body_list,
                     line_number: source_token.line_number,
-                }])
+                });
+                Ok(())
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("do") => {
-                self.take_token();
-                Ok(vec![self.parse_do_loop(source_token.line_number)?])
+            TokenKind::NameWord(_) if word_kind == word!("do") => {
+                self.skip_token();
+                statement_list.push(self.parse_do_loop(source_token.line_number)?);
+                Ok(())
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("switch") => {
-                self.take_token();
-                Ok(vec![self.parse_switch(source_token.line_number)?])
+            TokenKind::NameWord(_) if word_kind == word!("switch") => {
+                self.skip_token();
+                statement_list.push(self.parse_switch(source_token.line_number)?);
+                Ok(())
             }
-            TokenKind::NameWord(name_word)
-                if name_word.eq_ignore_ascii_case("break")
-                    || name_word.eq_ignore_ascii_case("continue") =>
+            TokenKind::NameWord(_)
+                if word_kind == word!("break") || word_kind == word!("continue") =>
             {
-                self.take_token();
-                Ok(vec![self.parse_level_jump(
-                    name_word.eq_ignore_ascii_case("continue"),
-                )?])
+                self.skip_token();
+                statement_list.push(self.parse_level_jump(word_kind == word!("continue"))?);
+                Ok(())
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("goto") => {
-                self.take_token();
-                Ok(vec![self.parse_goto()?])
+            TokenKind::NameWord(_) if word_kind == word!("goto") => {
+                self.skip_token();
+                statement_list.push(self.parse_goto()?);
+                Ok(())
             }
-            TokenKind::NameWord(name_word)
-                if name_word.eq_ignore_ascii_case("const")
+            TokenKind::NameWord(_)
+                if word_kind == word!("const")
                     && self.block_depth == 0
                     && self.running_function.is_none() =>
             {
-                self.take_token();
-                self.parse_const_list()
+                self.skip_token();
+                statement_list.extend(self.parse_const_list()?);
+                Ok(())
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("const") => Err(self
+            TokenKind::NameWord(name_word) if word_kind == word!("const") => Err(self
                 .create_error(
                     ErrorKind::SyntaxMistake,
                     format!("unexpected \"{name_word}\""),
                     source_token.line_number,
                 )),
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("declare") => {
-                self.take_token();
+            TokenKind::NameWord(_) if word_kind == word!("declare") => {
+                self.skip_token();
                 self.parse_declare(is_at_start && self.running_function.is_none())?;
-                Ok(Vec::new())
+                Ok(())
             }
             _ => {
                 let script_expression = self.parse_expression()?;
                 self.expect_statement_end()?;
-                Ok(vec![ScriptStatement::EvaluateExpression(script_expression)])
+                statement_list.push(ScriptStatement::EvaluateExpression(script_expression));
+                Ok(())
             }
         }
     }
 
     /// After `unset`: `(<variable>, <variable>)`, as one statement each.
     fn parse_unset(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
-        self.expect_mark("(")?;
+        self.expect_mark(mark!("("))?;
         let mut statement_list = Vec::new();
         loop {
             let (assign_target, line_number) = self.parse_unset_target()?;
@@ -962,20 +888,20 @@ impl FileParser<'_> {
                 assign_target,
                 line_number,
             });
-            if self.is_mark_next(",") {
-                self.take_token();
-                if !self.is_mark_next(")") {
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+                if !self.is_mark_next(mark!(")")) {
                     continue;
                 }
             }
-            self.expect_mark(")")?;
+            self.expect_mark(mark!(")"))?;
             return Ok(statement_list);
         }
     }
 
     /// A variable `unset` names, with its offsets, and its line.
     fn parse_unset_target(&mut self) -> Result<(AssignTarget, u32), ScriptError> {
-        let start_token = self.peek_token().clone();
+        let start_token = self.peek_token();
         let refuse_target = |file_parser: &Self, error_message: &str| {
             file_parser.create_error(
                 ErrorKind::DeclarationMistake,
@@ -983,21 +909,21 @@ impl FileParser<'_> {
                 start_token.line_number,
             )
         };
-        let is_bare_value = !self.is_mark_next("(");
+        let is_bare_value = !self.is_mark_next(mark!("("));
         if matches!(
             start_token.token_kind,
             TokenKind::IntegerLiteral(_)
                 | TokenKind::FloatLiteral(_)
-                | TokenKind::PunctuationMark("++" | "--" | ")" | ",")
+                | TokenKind::PunctuationMark(mark!("++") | mark!("--") | mark!(")") | mark!(","))
         ) {
-            return Err(self.create_unexpected_error(&start_token, "a variable"));
+            return Err(self.create_unexpected_error(start_token, "a variable"));
         }
         let primary_value = self.parse_primary()?;
         let key_items = self.parse_key_list()?;
-        if self.is_mark_next("(") {
+        if self.is_mark_next(mark!("(")) {
             // `unset($name())`: of what a call gives.
             self.parse_argument_list()?;
-            return Err(if self.is_mark_next("[") {
+            return Err(if self.is_mark_next(mark!("[")) {
                 self.create_error(
                     ErrorKind::NotSupported,
                     "unset of an offset of what a call gives".to_string(),
@@ -1038,7 +964,7 @@ impl FileParser<'_> {
                     "unset of an offset of what a call gives".to_string(),
                     start_token.line_number,
                 ),
-                (false, true) => self.create_unexpected_error(&start_token, "a variable"),
+                (false, true) => self.create_unexpected_error(start_token, "a variable"),
                 (false, false) => {
                     refuse_target(self, "Cannot use temporary expression in write context")
                 }
@@ -1048,7 +974,7 @@ impl FileParser<'_> {
 
     /// After `isset`: `(<variable>, <variable>)`.
     fn parse_isset(&mut self) -> Result<ScriptExpression, ScriptError> {
-        let start_line = self.expect_mark("(")?.line_number;
+        let start_line = self.expect_mark(mark!("("))?;
         self.enter_nesting(start_line)?;
         let mut checked_items = Vec::new();
         loop {
@@ -1067,13 +993,13 @@ impl FileParser<'_> {
                 ));
             }
             checked_items.push(checked_value);
-            if self.is_mark_next(",") {
-                self.take_token();
-                if !self.is_mark_next(")") {
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+                if !self.is_mark_next(mark!(")")) {
                     continue;
                 }
             }
-            self.expect_mark(")")?;
+            self.expect_mark(mark!(")"))?;
             self.leave_nesting();
             return Ok(ScriptExpression::CheckPresent { checked_items });
         }
@@ -1081,9 +1007,9 @@ impl FileParser<'_> {
 
     /// After `empty`: `(<value>)`.
     fn parse_empty(&mut self) -> Result<ScriptExpression, ScriptError> {
-        self.expect_mark("(")?;
+        self.expect_mark(mark!("("))?;
         let checked_value = self.parse_expression()?;
-        self.expect_mark(")")?;
+        self.expect_mark(mark!(")"))?;
         Ok(ScriptExpression::CheckEmpty(Box::new(checked_value)))
     }
 
@@ -1125,7 +1051,7 @@ impl FileParser<'_> {
     /// the file (the script, for its own file).
     fn parse_return(&mut self) -> Result<ScriptStatement, ScriptError> {
         let return_value = match self.peek_token().token_kind {
-            TokenKind::PunctuationMark(";") | TokenKind::CloseTag => None,
+            TokenKind::PunctuationMark(mark!(";")) | TokenKind::CloseTag => None,
             _ => Some(self.parse_expression()?),
         };
         // PHP names the line of the value's last token.
@@ -1140,8 +1066,8 @@ impl FileParser<'_> {
     /// `;` or `?>`, which ends a statement too.
     fn expect_statement_end(&mut self) -> Result<(), ScriptError> {
         match self.peek_token().token_kind {
-            TokenKind::PunctuationMark(";") | TokenKind::CloseTag => {
-                self.take_token();
+            TokenKind::PunctuationMark(mark!(";")) | TokenKind::CloseTag => {
+                self.skip_token();
                 Ok(())
             }
             _ => Err(self.create_unexpected_error(self.peek_token(), "\";\"")),
@@ -1152,7 +1078,8 @@ impl FileParser<'_> {
     /// braces, or one statement without.
     fn parse_body(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
         self.block_depth += 1;
-        let statement_list = self.parse_statement()?;
+        let mut statement_list = Vec::new();
+        self.parse_statement(&mut statement_list)?;
         self.block_depth -= 1;
         Ok(statement_list)
     }
@@ -1160,9 +1087,9 @@ impl FileParser<'_> {
     /// After the `:` of a head: the statements up to one of `end_words`.
     fn parse_colon_body(
         &mut self,
-        end_words: &'static [&'static str],
+        end_words: &'static [WordKind],
     ) -> Result<Vec<ScriptStatement>, ScriptError> {
-        self.expect_mark(":")?;
+        self.expect_mark(mark!(":"))?;
         self.block_depth += 1;
         let statement_list = self.parse_statement_list(ListEnd::EndWords(end_words))?;
         self.block_depth -= 1;
@@ -1172,12 +1099,12 @@ impl FileParser<'_> {
     /// A loop's body: [`Self::parse_body`], or `: ... <end word>;`.
     fn parse_loop_body(
         &mut self,
-        end_words: &'static [&'static str],
+        end_words: &'static [WordKind],
     ) -> Result<Vec<ScriptStatement>, ScriptError> {
         self.enter_level(false);
-        let body_list = if self.is_mark_next(":") {
+        let body_list = if self.is_mark_next(mark!(":")) {
             let body_list = self.parse_colon_body(end_words)?;
-            self.take_token();
+            self.skip_token();
             self.expect_statement_end()?;
             body_list
         } else {
@@ -1209,7 +1136,7 @@ impl FileParser<'_> {
         let mut may_use_colon = true;
         loop {
             let condition_value = self.parse_condition()?;
-            if may_use_colon && self.is_mark_next(":") {
+            if may_use_colon && self.is_mark_next(mark!(":")) {
                 let colon_branch = self.parse_colon_branch(condition_value)?;
                 if branch_items.is_empty() {
                     self.leave_nesting();
@@ -1223,17 +1150,17 @@ impl FileParser<'_> {
                 condition_value,
                 body_list,
             });
-            if self.is_word_next("elseif") {
-                self.take_token();
+            if self.is_word_next(word!("elseif")) {
+                self.skip_token();
                 may_use_colon = false;
                 continue;
             }
-            if !self.is_word_next("else") {
+            if !self.is_word_next(word!("else")) {
                 break;
             }
-            self.take_token();
-            if self.is_word_next("if") {
-                self.take_token();
+            self.skip_token();
+            if self.is_word_next(word!("if")) {
+                self.skip_token();
                 may_use_colon = true;
                 continue;
             }
@@ -1256,21 +1183,22 @@ impl FileParser<'_> {
         let mut branch_items = Vec::new();
         let mut else_list = Vec::new();
         loop {
-            let body_list = self.parse_colon_body(&["elseif", "else", "endif"])?;
+            let body_list =
+                self.parse_colon_body(const { &[word!("elseif"), word!("else"), word!("endif")] })?;
             branch_items.push(ConditionBranch {
                 condition_value: next_condition,
                 body_list,
             });
-            if self.is_word_next("elseif") {
-                self.take_token();
+            if self.is_word_next(word!("elseif")) {
+                self.skip_token();
                 next_condition = self.parse_condition()?;
                 continue;
             }
-            if self.is_word_next("else") {
-                self.take_token();
-                else_list = self.parse_colon_body(&["endif"])?;
+            if self.is_word_next(word!("else")) {
+                self.skip_token();
+                else_list = self.parse_colon_body(const { &[word!("endif")] })?;
             }
-            self.take_token();
+            self.skip_token();
             self.expect_statement_end()?;
             return Ok(ScriptStatement::IfBranch {
                 branch_items,
@@ -1281,14 +1209,14 @@ impl FileParser<'_> {
 
     /// `(condition)` after `if`, `elseif`, `while` or `switch`.
     fn parse_condition(&mut self) -> Result<ScriptExpression, ScriptError> {
-        self.expect_mark("(")?;
+        self.expect_mark(mark!("("))?;
         let condition_value = self.parse_expression()?;
-        self.expect_mark(")")?;
+        self.expect_mark(mark!(")"))?;
         Ok(condition_value)
     }
 
-    fn is_word_next(&self, keyword_text: &str) -> bool {
-        matches!(&self.peek_token().token_kind, TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case(keyword_text))
+    fn is_word_next(&self, word_kind: WordKind) -> bool {
+        self.peek_token().word_kind == word_kind
     }
 
     /// After `do`: a body, then `while (condition);`.
@@ -1297,10 +1225,10 @@ impl FileParser<'_> {
         self.enter_level(false);
         let body_list = self.parse_body()?;
         self.control_scope.level_items.pop();
-        if !self.is_word_next("while") {
+        if !self.is_word_next(word!("while")) {
             return Err(self.create_unexpected_error(self.peek_token(), "\"while\""));
         }
-        self.take_token();
+        self.skip_token();
         let condition_value = self.parse_condition()?;
         self.expect_statement_end()?;
         self.leave_nesting();
@@ -1314,11 +1242,11 @@ impl FileParser<'_> {
     /// After `for`: `(<start>; <condition>; <step>)` and the body.
     fn parse_for_loop(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
         self.enter_nesting(line_number)?;
-        self.expect_mark("(")?;
-        let start_items = self.parse_loop_part(";", false)?;
-        let condition_items = self.parse_loop_part(";", true)?;
-        let step_items = self.parse_loop_part(")", false)?;
-        let body_list = self.parse_loop_body(&["endfor"])?;
+        self.expect_mark(mark!("("))?;
+        let start_items = self.parse_loop_part(mark!(";"), false)?;
+        let condition_items = self.parse_loop_part(mark!(";"), true)?;
+        let step_items = self.parse_loop_part(mark!(")"), false)?;
+        let body_list = self.parse_loop_body(const { &[word!("endfor")] })?;
         self.leave_nesting();
         Ok(ScriptStatement::ForLoop {
             start_items,
@@ -1333,20 +1261,20 @@ impl FileParser<'_> {
     /// one of the condition (`is_condition`) is used: it can't be `(void)`.
     fn parse_loop_part(
         &mut self,
-        end_mark: &str,
+        end_mark: MarkKind,
         is_condition: bool,
     ) -> Result<Vec<ScriptExpression>, ScriptError> {
         let mut part_items = Vec::new();
         if !self.is_mark_next(end_mark) {
             loop {
                 // `(void)` may come before a value that isn't used.
-                let first_token = self.peek_token().clone();
+                let first_token = self.peek_token();
                 let is_value_dropped = first_token.token_kind == TokenKind::CastMark("void");
                 if is_value_dropped {
-                    self.take_token();
+                    self.skip_token();
                 }
                 part_items.push(self.parse_expression()?);
-                if !self.is_mark_next(",") {
+                if !self.is_mark_next(mark!(",")) {
                     if is_value_dropped && is_condition {
                         return Err(self.create_error(
                             ErrorKind::SyntaxMistake,
@@ -1356,7 +1284,7 @@ impl FileParser<'_> {
                     }
                     break;
                 }
-                self.take_token();
+                self.skip_token();
             }
         }
         self.expect_mark(end_mark)?;
@@ -1369,13 +1297,13 @@ impl FileParser<'_> {
         self.enter_nesting(line_number)?;
         let subject_value = self.parse_condition()?;
         let mut ahead_line = Some(self.find_value_end_line());
-        let has_braces = !self.is_mark_next(":");
-        self.expect_mark(if has_braces { "{" } else { ":" })?;
+        let has_braces = !self.is_mark_next(mark!(":"));
+        self.expect_mark(if has_braces { mark!("{") } else { mark!(":") })?;
         self.enter_level(true);
         self.block_depth += 1;
         // A `;` may come first.
-        if self.is_mark_next(";") || self.peek_token().token_kind == TokenKind::CloseTag {
-            self.take_token();
+        if self.is_mark_next(mark!(";")) || self.peek_token().token_kind == TokenKind::CloseTag {
+            self.skip_token();
         }
         // PHP reads every case's value before what the cases run: so come
         // its warnings.
@@ -1383,9 +1311,9 @@ impl FileParser<'_> {
         let mut case_items: Vec<SwitchCase> = Vec::new();
         let mut is_text_case = None;
         loop {
-            let case_token = self.peek_token().clone();
-            let case_value = if self.is_word_next("case") {
-                self.take_token();
+            let case_token = self.peek_token();
+            let case_value = if self.is_word_next(word!("case")) {
+                self.skip_token();
                 let start_line = self.peek_token().line_number;
                 let (case_value, value_line) = self.parse_compared_value(&mut ahead_line)?;
                 // PHP looks no further than the first case of another type.
@@ -1394,14 +1322,14 @@ impl FileParser<'_> {
                     ahead_line = None;
                 }
                 Some((start_line, case_value, value_line))
-            } else if self.is_word_next("default") {
-                self.take_token();
+            } else if self.is_word_next(word!("default")) {
+                self.skip_token();
                 None
-            } else if has_braces && self.is_mark_next("}") {
-                self.take_token();
+            } else if has_braces && self.is_mark_next(mark!("}")) {
+                self.skip_token();
                 break;
-            } else if !has_braces && self.is_word_next("endswitch") {
-                self.take_token();
+            } else if !has_braces && self.is_word_next(word!("endswitch")) {
+                self.skip_token();
                 self.expect_statement_end()?;
                 break;
             } else {
@@ -1419,7 +1347,8 @@ impl FileParser<'_> {
             let start_line = case_value
                 .as_ref()
                 .map_or(mark_line, |(start_line, ..)| *start_line);
-            if self.is_mark_next(";") || self.peek_token().token_kind == TokenKind::CloseTag {
+            if self.is_mark_next(mark!(";")) || self.peek_token().token_kind == TokenKind::CloseTag
+            {
                 self.notice_items.insert(
                     notice_place,
                     SourceNotice {
@@ -1429,9 +1358,9 @@ impl FileParser<'_> {
                     },
                 );
                 notice_place += 1;
-                self.take_token();
+                self.skip_token();
             } else {
-                self.expect_mark(":")?;
+                self.expect_mark(mark!(":"))?;
             }
             if case_value.is_none()
                 && case_items
@@ -1483,7 +1412,7 @@ impl FileParser<'_> {
                 .all(|source_token| {
                     matches!(
                         source_token.token_kind,
-                        TokenKind::PunctuationMark("(" | ")" | ".")
+                        TokenKind::PunctuationMark(mark!("(") | mark!(")") | mark!("."))
                             | TokenKind::IntegerLiteral(_)
                             | TokenKind::FloatLiteral(_)
                             | TokenKind::QuotedString(_)
@@ -1504,12 +1433,12 @@ impl FileParser<'_> {
     /// nothing.
     fn parse_level_jump(&mut self, is_continue: bool) -> Result<ScriptStatement, ScriptError> {
         let word_text = if is_continue { "continue" } else { "break" };
-        let operand_token = self.peek_token().clone();
+        let operand_token = self.peek_token();
         let line_number = operand_token.line_number;
         let mut level_count: u64 = 1;
         if !matches!(
             operand_token.token_kind,
-            TokenKind::PunctuationMark(";") | TokenKind::CloseTag
+            TokenKind::PunctuationMark(mark!(";")) | TokenKind::CloseTag
         ) {
             let start_offset = self.token_offset;
             let level_value = self.parse_expression()?;
@@ -1647,24 +1576,24 @@ impl FileParser<'_> {
     fn parse_goto(&mut self) -> Result<ScriptStatement, ScriptError> {
         let label_token = self.take_token();
         let line_number = label_token.line_number;
-        let label_name = match label_token.token_kind {
-            TokenKind::NameWord(name_word) if is_free_name(&name_word) => name_word,
+        let label_name = match &label_token.token_kind {
+            TokenKind::NameWord(name_word) if label_token.word_kind.is_free() => name_word,
             other_kind => {
                 return Err(self.create_error(
                     ErrorKind::SyntaxMistake,
                     format!(
                         "unexpected {}, expecting a label",
-                        describe_token(&other_kind)
+                        describe_token(other_kind)
                     ),
                     line_number,
                 ));
             }
         };
         self.expect_statement_end()?;
-        let label_index = self.find_label_index(&label_name);
+        let label_index = self.find_label_index(label_name);
         let level_numbers = self.list_level_numbers();
         self.control_scope.jump_items.push(LabelJump {
-            label_name,
+            label_name: label_name.to_string(),
             line_number,
             level_numbers,
         });
@@ -1707,11 +1636,9 @@ impl FileParser<'_> {
         let line_number = self.peek_token().line_number;
         loop {
             let name_token = self.take_token();
-            let constant_name = match name_token.token_kind {
+            let constant_name = match &name_token.token_kind {
                 TokenKind::NameWord(name_word)
-                    if is_free_name(&name_word)
-                        && !MAGIC_CONSTANT_NAMES
-                            .contains(&name_word.to_ascii_lowercase().as_str()) =>
+                    if name_token.word_kind.is_free() && !name_token.word_kind.is_magic() =>
                 {
                     name_word
                 }
@@ -1720,17 +1647,17 @@ impl FileParser<'_> {
                         ErrorKind::SyntaxMistake,
                         format!(
                             "unexpected {}, expecting a constant's name",
-                            describe_token(&other_kind)
+                            describe_token(other_kind)
                         ),
                         name_token.line_number,
                     ));
                 }
             };
-            self.expect_mark("=")?;
+            self.expect_mark(mark!("="))?;
             let mut constant_value = self.parse_expression()?;
             let error_message = if !constant_value.settle_constant_form(line_number) {
                 Some("Constant expression contains invalid operations".to_string())
-            } else if find_constant_word(&constant_name).is_some() {
+            } else if find_constant_word(name_token.word_kind).is_some() {
                 Some(format!("Cannot redeclare constant '{constant_name}'"))
             } else {
                 None
@@ -1745,15 +1672,15 @@ impl FileParser<'_> {
             statement_list.push(ScriptStatement::EvaluateExpression(
                 ScriptExpression::CallByName {
                     name_value: Box::new(create_text_constant("define")),
-                    argument_items: vec![create_text_constant(&constant_name), constant_value],
+                    argument_items: vec![create_text_constant(constant_name), constant_value],
                     find_kind: FindKind::VariableCall,
                     line_number,
                 },
             ));
-            if !self.is_mark_next(",") {
+            if !self.is_mark_next(mark!(",")) {
                 break;
             }
-            self.take_token();
+            self.skip_token();
         }
         self.expect_statement_end()?;
         Ok(statement_list)
@@ -1762,13 +1689,12 @@ impl FileParser<'_> {
     /// After `declare`: `(strict_types=1);`, which may only come first
     /// (`may_come`). What it changes comes with types (epic 19).
     fn parse_declare(&mut self, may_come: bool) -> Result<(), ScriptError> {
-        self.expect_mark("(")?;
+        self.expect_mark(mark!("("))?;
         let line_number = self.peek_token().line_number;
         loop {
             let name_token = self.take_token();
             match &name_token.token_kind {
-                TokenKind::NameWord(name_word)
-                    if name_word.eq_ignore_ascii_case("strict_types") => {}
+                TokenKind::NameWord(_) if name_token.word_kind == word!("strict_types") => {}
                 TokenKind::NameWord(name_word) => {
                     return Err(self.create_error(
                         ErrorKind::NotSupported,
@@ -1787,7 +1713,7 @@ impl FileParser<'_> {
                     ));
                 }
             }
-            self.expect_mark("=")?;
+            self.expect_mark(mark!("="))?;
             let start_offset = self.token_offset;
             let declared_value = self.parse_expression()?;
             let names_constant = self.token_items[start_offset..self.token_offset]
@@ -1813,12 +1739,12 @@ impl FileParser<'_> {
                     line_number,
                 ));
             }
-            if !self.is_mark_next(",") {
+            if !self.is_mark_next(mark!(",")) {
                 break;
             }
-            self.take_token();
+            self.skip_token();
         }
-        self.expect_mark(")")?;
+        self.expect_mark(mark!(")"))?;
         if self.expect_statement_end().is_err() {
             return Err(self.create_error(
                 ErrorKind::DeclarationMistake,
@@ -1833,21 +1759,50 @@ impl FileParser<'_> {
     fn parse_expression(&mut self) -> Result<ScriptExpression, ScriptError> {
         let line_number = self.peek_token().line_number;
         self.enter_nesting(line_number)?;
-        let script_expression = self.parse_word_logic(WORD_OR_LEVEL)?;
+        let first_value = self.parse_unary()?;
+        // Most values end there, and the others look for what goes on.
+        let script_expression = if self.ends_value_next() {
+            first_value
+        } else {
+            let left_value = self.continue_binary(first_value, OR_LEVEL)?;
+            let left_value = self.continue_fallback(left_value)?;
+            let left_value = self.continue_choice(left_value, line_number)?;
+            self.continue_word_logic(left_value, WORD_OR_LEVEL)?
+        };
         self.leave_nesting();
         Ok(script_expression)
+    }
+
+    /// Whether the next token is a mark that only comes after a whole
+    /// value.
+    fn ends_value_next(&self) -> bool {
+        matches!(
+            self.peek_token().token_kind,
+            TokenKind::PunctuationMark(
+                mark!(";") | mark!(")") | mark!(",") | mark!("]") | mark!("}")
+            )
+        )
     }
 
     /// Values joined by `or`, `xor` and `and`, which bind less tightly
     /// than anything else, giving a value included: `$a = true and false`
     /// gives `$a` `true`.
     fn parse_word_logic(&mut self, min_level: u8) -> Result<ScriptExpression, ScriptError> {
+        let left_value = self.parse_choice()?;
+        self.continue_word_logic(left_value, min_level)
+    }
+
+    /// The same, after its first value.
+    fn continue_word_logic(
+        &mut self,
+        mut left_value: ScriptExpression,
+        min_level: u8,
+    ) -> Result<ScriptExpression, ScriptError> {
         let start_depth = self.nesting_depth;
-        let mut left_value = self.parse_choice()?;
         while let Some((word_operator, operator_level)) = self.peek_word_operator()
             && operator_level >= min_level
         {
-            let operator_line = self.take_token().line_number;
+            let operator_line = self.take_line();
             self.enter_nesting(operator_line)?;
             let left_side = Box::new(left_value);
             let right_side = Box::new(self.parse_word_logic(operator_level + 1)?);
@@ -1892,12 +1847,12 @@ impl FileParser<'_> {
     /// The next token, if it is `or`, `xor` or `and` (in any case), and
     /// how tightly it binds.
     fn peek_word_operator(&self) -> Option<(WordOperator, u8)> {
-        if self.is_word_next("or") {
+        if self.is_word_next(word!("or")) {
             let logic_operator = WordOperator::ShortLogic(LogicOperator::LogicalOr);
             Some((logic_operator, WORD_OR_LEVEL))
-        } else if self.is_word_next("xor") {
+        } else if self.is_word_next(word!("xor")) {
             Some((WordOperator::LogicXor, WORD_XOR_LEVEL))
-        } else if self.is_word_next("and") {
+        } else if self.is_word_next(word!("and")) {
             let logic_operator = WordOperator::ShortLogic(LogicOperator::LogicalAnd);
             Some((logic_operator, WORD_AND_LEVEL))
         } else {
@@ -1909,21 +1864,30 @@ impl FileParser<'_> {
     /// or a value with none of them. Two in a row need parentheses, but
     /// for `a ?: b ?: c`; PHP refuses the others before the script runs.
     fn parse_choice(&mut self) -> Result<ScriptExpression, ScriptError> {
-        let start_depth = self.nesting_depth;
         let start_line = self.peek_token().line_number;
-        let mut left_value = self.parse_fallback()?;
+        let left_value = self.parse_fallback()?;
+        self.continue_choice(left_value, start_line)
+    }
+
+    /// The same, after its first value, which starts on `start_line`.
+    fn continue_choice(
+        &mut self,
+        mut left_value: ScriptExpression,
+        start_line: u32,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let start_depth = self.nesting_depth;
         // Whether the choice before this one has a chosen value.
         let mut last_choice: Option<bool> = None;
-        while self.is_mark_next("?") {
+        while self.is_mark_next(mark!("?")) {
             let condition_line = self.find_value_end_line();
-            let choice_line = self.take_token().line_number;
+            let choice_line = self.take_line();
             self.enter_nesting(choice_line)?;
-            let chosen_value = if self.is_mark_next(":") {
+            let chosen_value = if self.is_mark_next(mark!(":")) {
                 None
             } else {
                 Some(Box::new(self.parse_expression()?))
             };
-            self.expect_mark(":")?;
+            self.expect_mark(mark!(":"))?;
             let refused_forms = match (last_choice, chosen_value.is_some()) {
                 (Some(true), true) => Some((
                     "a ? b : c ? d : e",
@@ -1963,10 +1927,18 @@ impl FileParser<'_> {
     /// none.
     fn parse_fallback(&mut self) -> Result<ScriptExpression, ScriptError> {
         let checked_value = self.parse_binary(OR_LEVEL)?;
-        if !self.is_mark_next("??") {
+        self.continue_fallback(checked_value)
+    }
+
+    /// The same, after its first value.
+    fn continue_fallback(
+        &mut self,
+        checked_value: ScriptExpression,
+    ) -> Result<ScriptExpression, ScriptError> {
+        if !self.is_mark_next(mark!("??")) {
             return Ok(checked_value);
         }
-        let fallback_line = self.take_token().line_number;
+        let fallback_line = self.take_line();
         self.enter_nesting(fallback_line)?;
         let other_value = self.parse_fallback()?;
         self.leave_nesting();
@@ -1979,13 +1951,25 @@ impl FileParser<'_> {
     /// Values joined by operators of `min_level` or higher, each binding
     /// as in PHP 8 (`*` before `+`), left to right.
     fn parse_binary(&mut self, min_level: u8) -> Result<ScriptExpression, ScriptError> {
+        let left_value = self.parse_unary()?;
+        if self.ends_value_next() {
+            return Ok(left_value);
+        }
+        self.continue_binary(left_value, min_level)
+    }
+
+    /// The same, after its first value.
+    fn continue_binary(
+        &mut self,
+        mut left_value: ScriptExpression,
+        min_level: u8,
+    ) -> Result<ScriptExpression, ScriptError> {
         let start_depth = self.nesting_depth;
-        let mut left_value = self.parse_unary()?;
         while let Some((binary_operator, operator_level)) = self.peek_binary_operator() {
             if operator_level < min_level {
                 break;
             }
-            let operator_line = self.take_token().line_number;
+            let operator_line = self.take_line();
             // Each operator is a level deeper for the left side.
             if let Err(nesting_error) = self.enter_nesting(operator_line) {
                 self.nesting_depth = start_depth;
@@ -2061,67 +2045,111 @@ impl FileParser<'_> {
             ))
         };
         match mark_text {
-            "||" => Some((
+            mark!("||") => Some((
                 BinaryOperator::LogicOperation(LogicOperator::LogicalOr),
                 OR_LEVEL,
             )),
-            "&&" => Some((
+            mark!("&&") => Some((
                 BinaryOperator::LogicOperation(LogicOperator::LogicalAnd),
                 AND_LEVEL,
             )),
-            "==" => comparison_sign(ComparisonOperator::IsEqual, EQUALITY_LEVEL),
-            "<=>" => arithmetic_sign(ArithmeticOperator::OrderOperator, EQUALITY_LEVEL),
-            "!=" | "<>" => comparison_sign(ComparisonOperator::NotEqual, EQUALITY_LEVEL),
-            "===" => comparison_sign(ComparisonOperator::IsIdentical, EQUALITY_LEVEL),
-            "!==" => comparison_sign(ComparisonOperator::NotIdentical, EQUALITY_LEVEL),
-            "<" => comparison_sign(ComparisonOperator::IsLess, ORDER_LEVEL),
-            "<=" => comparison_sign(ComparisonOperator::IsLessOrEqual, ORDER_LEVEL),
-            ">" => comparison_sign(ComparisonOperator::IsGreater, ORDER_LEVEL),
-            ">=" => comparison_sign(ComparisonOperator::IsGreaterOrEqual, ORDER_LEVEL),
-            "|" => arithmetic_sign(ArithmeticOperator::BitOrOperator, BIT_OR_LEVEL),
-            "^" => arithmetic_sign(ArithmeticOperator::BitXorOperator, BIT_XOR_LEVEL),
-            "&" => arithmetic_sign(ArithmeticOperator::BitAndOperator, BIT_AND_LEVEL),
-            "." => Some((BinaryOperator::JoinMark, JOIN_LEVEL)),
-            "<<" => arithmetic_sign(ArithmeticOperator::ShiftLeftOperator, SHIFT_LEVEL),
-            ">>" => arithmetic_sign(ArithmeticOperator::ShiftRightOperator, SHIFT_LEVEL),
-            "+" => arithmetic_sign(ArithmeticOperator::AddOperator, ADDITION_LEVEL),
-            "-" => arithmetic_sign(ArithmeticOperator::SubtractOperator, ADDITION_LEVEL),
-            "*" => arithmetic_sign(ArithmeticOperator::MultiplyOperator, MULTIPLICATION_LEVEL),
-            "/" => arithmetic_sign(ArithmeticOperator::DivideOperator, MULTIPLICATION_LEVEL),
-            "%" => arithmetic_sign(ArithmeticOperator::ModuloOperator, MULTIPLICATION_LEVEL),
+            mark!("==") => comparison_sign(ComparisonOperator::IsEqual, EQUALITY_LEVEL),
+            mark!("<=>") => arithmetic_sign(ArithmeticOperator::OrderOperator, EQUALITY_LEVEL),
+            mark!("!=") | mark!("<>") => {
+                comparison_sign(ComparisonOperator::NotEqual, EQUALITY_LEVEL)
+            }
+            mark!("===") => comparison_sign(ComparisonOperator::IsIdentical, EQUALITY_LEVEL),
+            mark!("!==") => comparison_sign(ComparisonOperator::NotIdentical, EQUALITY_LEVEL),
+            mark!("<") => comparison_sign(ComparisonOperator::IsLess, ORDER_LEVEL),
+            mark!("<=") => comparison_sign(ComparisonOperator::IsLessOrEqual, ORDER_LEVEL),
+            mark!(">") => comparison_sign(ComparisonOperator::IsGreater, ORDER_LEVEL),
+            mark!(">=") => comparison_sign(ComparisonOperator::IsGreaterOrEqual, ORDER_LEVEL),
+            mark!("|") => arithmetic_sign(ArithmeticOperator::BitOrOperator, BIT_OR_LEVEL),
+            mark!("^") => arithmetic_sign(ArithmeticOperator::BitXorOperator, BIT_XOR_LEVEL),
+            mark!("&") => arithmetic_sign(ArithmeticOperator::BitAndOperator, BIT_AND_LEVEL),
+            mark!(".") => Some((BinaryOperator::JoinMark, JOIN_LEVEL)),
+            mark!("<<") => arithmetic_sign(ArithmeticOperator::ShiftLeftOperator, SHIFT_LEVEL),
+            mark!(">>") => arithmetic_sign(ArithmeticOperator::ShiftRightOperator, SHIFT_LEVEL),
+            mark!("+") => arithmetic_sign(ArithmeticOperator::AddOperator, ADDITION_LEVEL),
+            mark!("-") => arithmetic_sign(ArithmeticOperator::SubtractOperator, ADDITION_LEVEL),
+            mark!("*") => {
+                arithmetic_sign(ArithmeticOperator::MultiplyOperator, MULTIPLICATION_LEVEL)
+            }
+            mark!("/") => arithmetic_sign(ArithmeticOperator::DivideOperator, MULTIPLICATION_LEVEL),
+            mark!("%") => arithmetic_sign(ArithmeticOperator::ModuloOperator, MULTIPLICATION_LEVEL),
             _ => None,
         }
+    }
+
+    /// Most values are a variable or a literal with nothing of their own
+    /// after them: the next one, if it is, without a look for all that
+    /// could come.
+    fn take_plain_value(&mut self) -> Option<ScriptExpression> {
+        if let TokenKind::PunctuationMark(next_mark) = self.peek_next_token().token_kind
+            && next_mark.continues_value()
+        {
+            return None;
+        }
+        let source_token = &self.token_items[self.token_offset];
+        let plain_value = match &source_token.token_kind {
+            TokenKind::VariableName(variable_name) => {
+                let line_number = source_token.line_number;
+                let variable_slot = self.program_reader.find_variable_slot(variable_name);
+                ScriptExpression::VariableRead {
+                    variable_slot,
+                    line_number,
+                }
+            }
+            TokenKind::IntegerLiteral(integer_value) => {
+                ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(*integer_value))
+            }
+            TokenKind::QuotedString(text_bytes) => {
+                ScriptExpression::ConstantValue(ScriptConstant::TextBytes(text_bytes.to_vec()))
+            }
+            _ => return None,
+        };
+        self.skip_token();
+        Some(plain_value)
     }
 
     /// `!<value>`, `@<value>`, `-<value>` (PHP's `<value> * -1`),
     /// `+<value>` (`<value> * 1`), `~<value>`, or a value with `**`
     /// after it (which binds tighter: `-2 ** 2` is `-(2 ** 2)`).
     fn parse_unary(&mut self) -> Result<ScriptExpression, ScriptError> {
-        if self.is_mark_next("!") {
-            let not_line = self.take_token().line_number;
+        if let Some(plain_value) = self.take_plain_value() {
+            return Ok(plain_value);
+        }
+        if !matches!(
+            self.peek_token().token_kind,
+            TokenKind::PunctuationMark(_) | TokenKind::CastMark(_)
+        ) {
+            return self.parse_power();
+        }
+        if self.is_mark_next(mark!("!")) {
+            let not_line = self.take_line();
             self.enter_nesting(not_line)?;
             let negated_value = self.parse_unary()?;
             self.leave_nesting();
             return Ok(ScriptExpression::NotValue(Box::new(negated_value)));
         }
-        if self.is_mark_next("@") {
-            let silence_line = self.take_token().line_number;
+        if self.is_mark_next(mark!("@")) {
+            let silence_line = self.take_line();
             self.enter_nesting(silence_line)?;
             let silenced_value = self.parse_unary()?;
             self.leave_nesting();
             return Ok(ScriptExpression::SilencedValue(Box::new(silenced_value)));
         }
         if let TokenKind::CastMark(cast_name) = self.peek_token().token_kind {
-            let cast_line = self.take_token().line_number;
+            let cast_line = self.take_line();
             return self.parse_cast(cast_name, cast_line);
         }
         let (arithmetic_operator, right_number) = match self.peek_token().token_kind {
-            TokenKind::PunctuationMark("-") => (ArithmeticOperator::MultiplyOperator, -1),
-            TokenKind::PunctuationMark("+") => (ArithmeticOperator::MultiplyOperator, 1),
-            TokenKind::PunctuationMark("~") => (ArithmeticOperator::BitNotOperator, 0),
+            TokenKind::PunctuationMark(mark!("-")) => (ArithmeticOperator::MultiplyOperator, -1),
+            TokenKind::PunctuationMark(mark!("+")) => (ArithmeticOperator::MultiplyOperator, 1),
+            TokenKind::PunctuationMark(mark!("~")) => (ArithmeticOperator::BitNotOperator, 0),
             _ => return self.parse_power(),
         };
-        let sign_line = self.take_token().line_number;
+        let sign_line = self.take_line();
         self.enter_nesting(sign_line)?;
         let signed_value = self.parse_unary()?;
         self.leave_nesting();
@@ -2142,10 +2170,10 @@ impl FileParser<'_> {
     /// (`2 ** -1`).
     fn parse_power(&mut self) -> Result<ScriptExpression, ScriptError> {
         let base_value = self.parse_postfix()?;
-        if !self.is_mark_next("**") {
+        if !self.is_mark_next(mark!("**")) {
             return Ok(base_value);
         }
-        let power_line = self.take_token().line_number;
+        let power_line = self.take_line();
         self.enter_nesting(power_line)?;
         let exponent_value = self.parse_unary()?;
         self.leave_nesting();
@@ -2164,14 +2192,14 @@ impl FileParser<'_> {
     /// `!$found = find_item()` is `!($found = find_item())`, as in PHP.
     fn parse_postfix(&mut self) -> Result<ScriptExpression, ScriptError> {
         // `($name) = 1` is a syntax error in PHP, `($name)[0] = 1` is not.
-        let is_bare_value = !self.is_mark_next("(");
+        let is_bare_value = !self.is_mark_next(mark!("("));
         let takes_offset = !matches!(
             &self.peek_token().token_kind,
             TokenKind::IntegerLiteral(_)
                 | TokenKind::FloatLiteral(_)
-                | TokenKind::PunctuationMark("++" | "--")
-        ) && !self.is_word_next("isset")
-            && !self.is_word_next("empty");
+                | TokenKind::PunctuationMark(mark!("++") | mark!("--"))
+        ) && !self.is_word_next(word!("isset"))
+            && !self.is_word_next(word!("empty"));
         let primary_value = self.parse_primary()?;
         let key_items = if takes_offset {
             self.parse_key_list()?
@@ -2214,9 +2242,9 @@ impl FileParser<'_> {
         } else {
             (primary_value, key_items)
         };
-        let step_direction = if self.is_mark_next("++") {
+        let step_direction = if self.is_mark_next(mark!("++")) {
             StepDirection::StepUp
-        } else if self.is_mark_next("--") {
+        } else if self.is_mark_next(mark!("--")) {
             StepDirection::StepDown
         } else {
             let read_value = self.read_key_list(primary_value, key_items)?;
@@ -2257,7 +2285,7 @@ impl FileParser<'_> {
             ScriptExpression::VariableRead { .. }
                 | ScriptExpression::VariableByName { .. }
                 | ScriptExpression::ReadOffset { .. }
-        ) && self.is_mark_next("(")
+        ) && self.is_mark_next(mark!("("))
         {
             let (argument_items, line_number) = self.parse_argument_list()?;
             inner_value = ScriptExpression::CallByName {
@@ -2276,11 +2304,11 @@ impl FileParser<'_> {
     fn parse_key_list(&mut self) -> Result<Vec<OffsetKey>, ScriptError> {
         let mut key_items = Vec::new();
         let start_depth = self.nesting_depth;
-        while self.is_mark_next("[") {
-            let start_line = self.take_token().line_number;
+        while self.is_mark_next(mark!("[")) {
+            let start_line = self.take_line();
             // Each offset is a level deeper for what is before it.
             self.enter_nesting(start_line)?;
-            let key_value = if self.is_mark_next("]") {
+            let key_value = if self.is_mark_next(mark!("]")) {
                 None
             } else {
                 Some(self.parse_expression()?)
@@ -2290,7 +2318,7 @@ impl FileParser<'_> {
             } else {
                 start_line
             };
-            self.expect_mark("]")?;
+            self.expect_mark(mark!("]"))?;
             key_items.push(OffsetKey {
                 key_value,
                 line_number,
@@ -2334,13 +2362,13 @@ impl FileParser<'_> {
         loop {
             let part_token = self.take_token();
             let line_number = part_token.line_number;
-            let part_value = match part_token.token_kind {
+            let part_value = match &part_token.token_kind {
                 TokenKind::TemplateEnd => break,
                 TokenKind::TemplateText(text_bytes) => {
                     // The text has the line of the variable before it.
                     part_items.push(TemplatePart {
                         part_value: ScriptExpression::ConstantValue(ScriptConstant::TextBytes(
-                            text_bytes,
+                            text_bytes.clone(),
                         )),
                         line_number: text_line,
                     });
@@ -2348,12 +2376,12 @@ impl FileParser<'_> {
                     continue;
                 }
                 TokenKind::VariableName(variable_name) => {
-                    let variable_value = self.create_variable_read(&variable_name, line_number);
+                    let variable_value = self.create_variable_read(variable_name, line_number);
                     self.parse_template_offset(variable_value, line_number)
                 }
                 TokenKind::TemplateCurly => {
                     let part_value = self.parse_template_code()?;
-                    self.expect_mark("}")?;
+                    self.expect_mark(mark!("}"))?;
                     part_value
                 }
                 TokenKind::TemplateDollar(variable_name) => {
@@ -2381,7 +2409,7 @@ impl FileParser<'_> {
                             }
                         }
                     };
-                    self.expect_mark("}")?;
+                    self.expect_mark(mark!("}"))?;
                     self.notice_items.push(SourceNotice {
                         error_level: E_DEPRECATED,
                         error_message: match variable_name {
@@ -2398,7 +2426,7 @@ impl FileParser<'_> {
                     part_value
                 }
                 _ => {
-                    return Err(self.create_unexpected_error(&part_token, "the end of a string"));
+                    return Err(self.create_unexpected_error(part_token, "the end of a string"));
                 }
             };
             text_line = self.find_value_end_line().max(line_number);
@@ -2421,7 +2449,7 @@ impl FileParser<'_> {
         let TokenKind::TemplateOffset(template_key) = self.peek_token().token_kind.clone() else {
             return variable_value;
         };
-        self.take_token();
+        self.skip_token();
         let key_value = match template_key {
             TemplateKey::WholeNumber(integer_value) => {
                 ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(integer_value))
@@ -2446,12 +2474,12 @@ impl FileParser<'_> {
         let primary_value = self.parse_primary()?;
         let key_items = self.parse_key_list()?;
         let mut part_value = self.read_key_list(primary_value, key_items)?;
-        while self.is_mark_next("(") {
+        while self.is_mark_next(mark!("(")) {
             let call_line = self.peek_token().line_number;
             self.enter_nesting(call_line)?;
             part_value = self.parse_value_tail(part_value)?;
             self.leave_nesting();
-            if self.is_mark_next("(") {
+            if self.is_mark_next(mark!("(")) {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
                     "a call of what a call gives".to_string(),
@@ -2475,20 +2503,20 @@ impl FileParser<'_> {
             return None;
         };
         let arithmetic_operator = match mark_text {
-            "=" => return Some(AssignKind::SetAlways),
-            "??=" => return Some(AssignKind::FillEmpty),
-            ".=" => return Some(AssignKind::CombineWith(CombineOperator::JoinText)),
-            "+=" => ArithmeticOperator::AddOperator,
-            "-=" => ArithmeticOperator::SubtractOperator,
-            "*=" => ArithmeticOperator::MultiplyOperator,
-            "/=" => ArithmeticOperator::DivideOperator,
-            "%=" => ArithmeticOperator::ModuloOperator,
-            "**=" => ArithmeticOperator::PowerOperator,
-            "&=" => ArithmeticOperator::BitAndOperator,
-            "|=" => ArithmeticOperator::BitOrOperator,
-            "^=" => ArithmeticOperator::BitXorOperator,
-            "<<=" => ArithmeticOperator::ShiftLeftOperator,
-            ">>=" => ArithmeticOperator::ShiftRightOperator,
+            mark!("=") => return Some(AssignKind::SetAlways),
+            mark!("??=") => return Some(AssignKind::FillEmpty),
+            mark!(".=") => return Some(AssignKind::CombineWith(CombineOperator::JoinText)),
+            mark!("+=") => ArithmeticOperator::AddOperator,
+            mark!("-=") => ArithmeticOperator::SubtractOperator,
+            mark!("*=") => ArithmeticOperator::MultiplyOperator,
+            mark!("/=") => ArithmeticOperator::DivideOperator,
+            mark!("%=") => ArithmeticOperator::ModuloOperator,
+            mark!("**=") => ArithmeticOperator::PowerOperator,
+            mark!("&=") => ArithmeticOperator::BitAndOperator,
+            mark!("|=") => ArithmeticOperator::BitOrOperator,
+            mark!("^=") => ArithmeticOperator::BitXorOperator,
+            mark!("<<=") => ArithmeticOperator::ShiftLeftOperator,
+            mark!(">>=") => ArithmeticOperator::ShiftRightOperator,
             _ => return None,
         };
         Some(AssignKind::CombineWith(CombineOperator::ComputeNumber(
@@ -2505,7 +2533,7 @@ impl FileParser<'_> {
         assign_kind: AssignKind,
         variable_line: u32,
     ) -> Result<ScriptExpression, ScriptError> {
-        let operator_line = self.take_token().line_number;
+        let operator_line = self.take_line();
         if let (AssignKind::FillEmpty, AssignTarget::TextOffset { key_items, .. }) =
             (assign_kind, &assign_target)
             && key_items.iter().any(Option::is_none)
@@ -2572,12 +2600,12 @@ impl FileParser<'_> {
         &mut self,
         step_direction: StepDirection,
     ) -> Result<ScriptExpression, ScriptError> {
-        let variable_token = self.peek_token().clone();
+        let variable_token = self.peek_token();
         if !matches!(
             variable_token.token_kind,
-            TokenKind::VariableName(_) | TokenKind::PunctuationMark("$")
+            TokenKind::VariableName(_) | TokenKind::PunctuationMark(mark!("$"))
         ) {
-            return Err(self.create_unexpected_error(&variable_token, "a variable"));
+            return Err(self.create_unexpected_error(variable_token, "a variable"));
         }
         let primary_value = self.parse_primary()?;
         let key_items = self.parse_key_list()?;
@@ -2597,43 +2625,48 @@ impl FileParser<'_> {
         let start_offset = self.token_offset;
         let source_token = self.take_token();
         let line_number = source_token.line_number;
-        match source_token.token_kind {
+        let word_kind = source_token.word_kind;
+        match &source_token.token_kind {
             TokenKind::IntegerLiteral(integer_value) => Ok(ScriptExpression::ConstantValue(
-                ScriptConstant::IntegerNumber(integer_value),
+                ScriptConstant::IntegerNumber(*integer_value),
             )),
             TokenKind::FloatLiteral(float_value) => Ok(ScriptExpression::ConstantValue(
-                ScriptConstant::FloatNumber(float_value),
+                ScriptConstant::FloatNumber(*float_value),
             )),
             TokenKind::QuotedString(text_bytes) => Ok(ScriptExpression::ConstantValue(
-                ScriptConstant::TextBytes(text_bytes),
+                ScriptConstant::TextBytes(text_bytes.to_vec()),
             )),
             TokenKind::TemplateStart => self.parse_template(line_number),
             TokenKind::VariableName(variable_name) => Ok(ScriptExpression::VariableRead {
-                variable_slot: self.program_reader.find_variable_slot(&variable_name),
+                variable_slot: self.program_reader.find_variable_slot(variable_name),
                 line_number,
             }),
-            TokenKind::PunctuationMark("(") => {
+            TokenKind::PunctuationMark(mark!("(")) => {
                 let inner_value = self.parse_expression()?;
-                self.expect_mark(")")?;
+                self.expect_mark(mark!(")"))?;
                 Ok(inner_value)
             }
-            TokenKind::PunctuationMark("$") => self.parse_variable_by_name(line_number),
-            TokenKind::PunctuationMark("++") => self.parse_prefix_step(StepDirection::StepUp),
-            TokenKind::PunctuationMark("--") => self.parse_prefix_step(StepDirection::StepDown),
-            TokenKind::PunctuationMark("&") => Err(self.create_error(
+            TokenKind::PunctuationMark(mark!("$")) => self.parse_variable_by_name(line_number),
+            TokenKind::PunctuationMark(mark!("++")) => {
+                self.parse_prefix_step(StepDirection::StepUp)
+            }
+            TokenKind::PunctuationMark(mark!("--")) => {
+                self.parse_prefix_step(StepDirection::StepDown)
+            }
+            TokenKind::PunctuationMark(mark!("&")) => Err(self.create_error(
                 ErrorKind::NotSupported,
                 "a reference (\"&\")".to_string(),
                 line_number,
             )),
-            TokenKind::NameWord(name_word)
-                if self.peek_token().token_kind != TokenKind::PunctuationMark("(")
-                    && find_constant_word(&name_word).is_some() =>
+            TokenKind::NameWord(_)
+                if !self.peek_token().is_mark(mark!("("))
+                    && find_constant_word(word_kind).is_some() =>
             {
                 Ok(ScriptExpression::ConstantValue(
-                    find_constant_word(&name_word).expect("checked just above"),
+                    find_constant_word(word_kind).expect("checked just above"),
                 ))
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("print") => {
+            TokenKind::NameWord(_) if word_kind == word!("print") => {
                 self.enter_nesting(line_number)?;
                 let printed_value = Box::new(self.parse_choice()?);
                 self.leave_nesting();
@@ -2644,11 +2677,8 @@ impl FileParser<'_> {
                     line_number,
                 })
             }
-            TokenKind::NameWord(name_word)
-                if name_word.eq_ignore_ascii_case("exit")
-                    || name_word.eq_ignore_ascii_case("die") =>
-            {
-                let argument_items = if self.is_mark_next("(") {
+            TokenKind::NameWord(_) if word_kind == word!("exit") || word_kind == word!("die") => {
+                let argument_items = if self.is_mark_next(mark!("(")) {
                     self.parse_argument_list()?.0
                 } else {
                     Vec::new()
@@ -2667,40 +2697,39 @@ impl FileParser<'_> {
                     line_number,
                 })
             }
-            TokenKind::NameWord(name_word)
-                if name_word.eq_ignore_ascii_case("match") && self.is_mark_next("(") =>
+            TokenKind::NameWord(_)
+                if word_kind == word!("match") && self.is_mark_next(mark!("(")) =>
             {
                 self.parse_match(line_number)
             }
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("__function__") => Ok(
+            TokenKind::NameWord(_) if word_kind == word!("__function__") => Ok(
                 create_text_constant(self.running_function.as_deref().unwrap_or_default()),
             ),
-            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("rand") => {
+            TokenKind::NameWord(_) if word_kind == word!("rand") => {
                 self.parse_rand_call(line_number)
             }
-            TokenKind::NameWord(name_word) if IncludeKind::find_kind(&name_word).is_some() => {
-                let include_kind = IncludeKind::find_kind(&name_word).expect("checked just above");
+            TokenKind::NameWord(_) if find_include_kind(word_kind).is_some() => {
+                let include_kind = find_include_kind(word_kind).expect("checked just above");
                 self.parse_include(line_number, include_kind)
             }
-            TokenKind::NameWord(name_word)
-                if name_word.eq_ignore_ascii_case("isset") && self.is_mark_next("(") =>
+            TokenKind::NameWord(_)
+                if word_kind == word!("isset") && self.is_mark_next(mark!("(")) =>
             {
                 self.parse_isset()
             }
-            TokenKind::NameWord(name_word)
-                if name_word.eq_ignore_ascii_case("empty") && self.is_mark_next("(") =>
+            TokenKind::NameWord(_)
+                if word_kind == word!("empty") && self.is_mark_next(mark!("(")) =>
             {
                 self.parse_empty()
             }
-            TokenKind::NameWord(name_word)
-                if name_word.eq_ignore_ascii_case("eval") && self.is_mark_next("(") =>
+            TokenKind::NameWord(_)
+                if word_kind == word!("eval") && self.is_mark_next(mark!("(")) =>
             {
                 self.parse_eval(line_number)
             }
-            TokenKind::NameWord(name_word)
-                if (name_word.eq_ignore_ascii_case("function")
-                    || name_word.eq_ignore_ascii_case("fn"))
-                    && self.peek_token().token_kind == TokenKind::PunctuationMark("(") =>
+            TokenKind::NameWord(_)
+                if (word_kind == word!("function") || word_kind == word!("fn"))
+                    && self.peek_token().is_mark(mark!("(")) =>
             {
                 Err(self.create_error(
                     ErrorKind::NotSupported,
@@ -2708,25 +2737,22 @@ impl FileParser<'_> {
                     line_number,
                 ))
             }
-            TokenKind::NameWord(name_word)
-                if self.peek_token().token_kind == TokenKind::PunctuationMark("(")
-                    && OWN_CALL_NAMES.contains(&name_word.to_ascii_lowercase().as_str()) =>
+            TokenKind::NameWord(_)
+                if self.peek_token().is_mark(mark!("(")) && word_kind.is_own_call() =>
             {
-                self.parse_own_call(&name_word.to_ascii_lowercase())
+                self.parse_own_call(word_kind.find_text())
             }
             TokenKind::NameWord(name_word)
-                if self.peek_token().token_kind == TokenKind::PunctuationMark("(")
-                    && !is_reserved_word(&name_word) =>
+                if self.peek_token().is_mark(mark!("(")) && !word_kind.is_reserved() =>
             {
-                self.parse_function_call(&name_word)
+                self.parse_function_call(name_word)
             }
-            TokenKind::NameWord(name_word)
-                if matches!(
-                    name_word.to_ascii_lowercase().as_str(),
-                    "__file__" | "__dir__" | "__line__"
-                ) =>
+            TokenKind::NameWord(_)
+                if word_kind == word!("__file__")
+                    || word_kind == word!("__dir__")
+                    || word_kind == word!("__line__") =>
             {
-                Ok(match name_word.to_ascii_lowercase().as_str() {
+                Ok(match word_kind.find_text() {
                     "__file__" => ScriptExpression::PlacePath {
                         place_text: self.canonical_path.to_string(),
                     },
@@ -2739,11 +2765,12 @@ impl FileParser<'_> {
                 })
             }
             TokenKind::NameWord(name_word)
-                if is_free_name(&name_word)
-                    && !MAGIC_CONSTANT_NAMES.contains(&name_word.to_ascii_lowercase().as_str())
+                if word_kind.is_free()
+                    && !word_kind.is_magic()
                     && !matches!(
                         self.peek_token().token_kind,
-                        TokenKind::PunctuationMark("(") | TokenKind::UnknownOperator("::" | "\\")
+                        TokenKind::PunctuationMark(mark!("("))
+                            | TokenKind::UnknownOperator("::" | "\\")
                     ) =>
             {
                 // The levels of errors are known now.
@@ -2780,14 +2807,14 @@ impl FileParser<'_> {
                     ));
                 }
                 Ok(ScriptExpression::ReadConstant {
-                    constant_name: name_word,
+                    constant_name: name_word.to_string(),
                     line_number,
                 })
             }
             _ => {
                 // Put it back, to name it with the next token in view.
                 self.token_offset = start_offset;
-                Err(self.create_unexpected_error(&source_token, "a value"))
+                Err(self.create_unexpected_error(source_token, "a value"))
             }
         }
     }
@@ -2798,30 +2825,30 @@ impl FileParser<'_> {
         let subject_value = Box::new(self.parse_condition()?);
         let subject_line = self.find_value_end_line();
         let mut ahead_line = Some(subject_line);
-        self.expect_mark("{")?;
+        self.expect_mark(mark!("{"))?;
         let mut arm_items: Vec<MatchArm> = Vec::new();
         let mut end_line = subject_line;
-        while !self.is_mark_next("}") {
+        while !self.is_mark_next(mark!("}")) {
             let mut condition_items = Vec::new();
-            let is_default = self.is_word_next("default");
+            let is_default = self.is_word_next(word!("default"));
             if is_default {
-                self.take_token();
-                if self.is_mark_next(",") {
-                    self.take_token();
+                self.skip_token();
+                if self.is_mark_next(mark!(",")) {
+                    self.skip_token();
                 }
             } else {
                 loop {
                     condition_items.push(self.parse_compared_value(&mut ahead_line)?);
-                    if !self.is_mark_next(",") {
+                    if !self.is_mark_next(mark!(",")) {
                         break;
                     }
-                    self.take_token();
-                    if self.is_mark_next("=>") {
+                    self.skip_token();
+                    if self.is_mark_next(mark!("=>")) {
                         break;
                     }
                 }
             }
-            self.expect_mark("=>")?;
+            self.expect_mark(mark!("=>"))?;
             let value_line = self.peek_token().line_number;
             let arm_value = self.parse_expression()?;
             end_line = self.find_value_end_line();
@@ -2840,12 +2867,12 @@ impl FileParser<'_> {
                 condition_items,
                 arm_value,
             });
-            if !self.is_mark_next(",") {
+            if !self.is_mark_next(mark!(",")) {
                 break;
             }
-            self.take_token();
+            self.skip_token();
         }
-        self.expect_mark("}")?;
+        self.expect_mark(mark!("}"))?;
         self.last_match = (self.token_offset - 1, end_line);
         self.leave_nesting();
         Ok(ScriptExpression::MatchValue {
@@ -2862,26 +2889,26 @@ impl FileParser<'_> {
         line_number: u32,
     ) -> Result<ScriptExpression, ScriptError> {
         self.enter_nesting(line_number)?;
-        let name_value = if self.is_mark_next("{") {
-            self.take_token();
+        let name_value = if self.is_mark_next(mark!("{")) {
+            self.skip_token();
             let name_value = self.parse_expression()?;
-            self.expect_mark("}")?;
+            self.expect_mark(mark!("}"))?;
             name_value
         } else {
             // `$$$name` is `${${$name}}`.
             let name_offset = self.token_offset;
             let name_token = self.take_token();
-            match name_token.token_kind {
+            match &name_token.token_kind {
                 TokenKind::VariableName(variable_name) => ScriptExpression::VariableRead {
-                    variable_slot: self.program_reader.find_variable_slot(&variable_name),
+                    variable_slot: self.program_reader.find_variable_slot(variable_name),
                     line_number: name_token.line_number,
                 },
-                TokenKind::PunctuationMark("$") => {
+                TokenKind::PunctuationMark(mark!("$")) => {
                     self.parse_variable_by_name(name_token.line_number)?
                 }
                 _ => {
                     self.token_offset = name_offset;
-                    return Err(self.create_unexpected_error(&name_token, "a variable"));
+                    return Err(self.create_unexpected_error(name_token, "a variable"));
                 }
             }
         };
@@ -2896,11 +2923,11 @@ impl FileParser<'_> {
     /// After `eval`: `(code)`. The scope keeps its variables' names, which
     /// the code finds its variables by.
     fn parse_eval(&mut self, line_number: u32) -> Result<ScriptExpression, ScriptError> {
-        self.expect_mark("(")?;
+        self.expect_mark(mark!("("))?;
         self.enter_nesting(line_number)?;
         let code_value = self.parse_expression()?;
         self.leave_nesting();
-        self.expect_mark(")")?;
+        self.expect_mark(mark!(")"))?;
         self.program_reader.uses_eval = true;
         self.program_reader.mark_any_variable();
         self.program_reader.mark_any_unset();
@@ -2919,21 +2946,21 @@ impl FileParser<'_> {
                 line_number,
             )
         };
-        self.expect_mark("(")?;
-        if self.is_mark_next(")") {
+        self.expect_mark(mark!("("))?;
+        if self.is_mark_next(mark!(")")) {
             return Err(refuse_count(self));
         }
         let minimum_value = self.parse_expression()?;
-        if self.is_mark_next(")") {
+        if self.is_mark_next(mark!(")")) {
             return Err(refuse_count(self));
         }
-        self.expect_mark(",")?;
+        self.expect_mark(mark!(","))?;
         let maximum_value = self.parse_expression()?;
-        if self.is_mark_next(",") {
+        if self.is_mark_next(mark!(",")) {
             return Err(refuse_count(self));
         }
         // PHP names the line where the call starts.
-        self.expect_mark(")")?;
+        self.expect_mark(mark!(")"))?;
         Ok(ScriptExpression::RandomNumber {
             minimum_value: Box::new(minimum_value),
             maximum_value: Box::new(maximum_value),
@@ -3032,17 +3059,19 @@ impl FileParser<'_> {
     /// of a file. The script's own functions exist from its start; an
     /// included file's, from the moment its `include` runs.
     fn parse_function_declaration(&mut self, line_number: u32) -> Result<(), ScriptError> {
-        let name_token = self.peek_token().clone();
+        let name_token = self.peek_token();
         let declaration_place = (self.file_path.to_string(), self.token_offset, line_number);
         let function_name = match &name_token.token_kind {
-            TokenKind::PunctuationMark("&") => {
+            TokenKind::PunctuationMark(mark!("&")) => {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
                     "a function that gives a reference (\"&\")".to_string(),
                     name_token.line_number,
                 ));
             }
-            TokenKind::NameWord(name_word) if !is_reserved_word(name_word) => name_word.clone(),
+            TokenKind::NameWord(name_word) if !name_token.word_kind.is_reserved() => {
+                name_word.clone()
+            }
             other_kind => {
                 return Err(self.create_error(
                     ErrorKind::SyntaxMistake,
@@ -3054,7 +3083,7 @@ impl FileParser<'_> {
                 ));
             }
         };
-        self.take_token();
+        self.skip_token();
         if self.block_depth > 0 || self.running_function.is_some() {
             return Err(self.create_error(
                 ErrorKind::NotSupported,
@@ -3104,34 +3133,31 @@ impl FileParser<'_> {
         self.declared_function_items
             .push((function_index, line_number));
         let parameter_names = self.parse_parameter_list()?;
-        if self.peek_token().token_kind == TokenKind::PunctuationMark(":") {
+        if self.peek_token().is_mark(mark!(":")) {
             return Err(self.create_error(
                 ErrorKind::NotSupported,
                 "a type of a function's result".to_string(),
                 self.peek_token().line_number,
             ));
         }
-        self.expect_mark("{")?;
+        self.expect_mark(mark!("{"))?;
         self.enter_nesting(line_number)?;
         let mut function_scope = VariableScope {
             scope_function: Some(function_index),
             ..VariableScope::default()
         };
         for parameter_name in &parameter_names {
-            function_scope
-                .variable_slot_map
-                .insert(parameter_name.clone(), function_scope.variable_names.len());
-            function_scope.variable_names.push(parameter_name.clone());
+            function_scope.variable_names.add_name(parameter_name);
         }
         self.program_reader.scope_items.push(function_scope);
-        self.running_function = Some(function_name.clone());
+        self.running_function = Some(function_name.to_string());
         let outer_scope = core::mem::take(&mut self.control_scope);
         let body_result = self
             .parse_statement_list(ListEnd::CloseBrace)
             .and_then(|statement_list| self.check_labels().map(|()| statement_list));
         self.control_scope = outer_scope;
         self.running_function = None;
-        let function_scope = self
+        let mut function_scope = self
             .program_reader
             .scope_items
             .pop()
@@ -3143,13 +3169,13 @@ impl FileParser<'_> {
         }
         let script_function = &mut self.program_reader.function_items[function_index];
         // The name as the declaration writes it.
-        script_function.function_name = function_name;
+        script_function.function_name = function_name.into_owned();
         script_function.function_body = Some(FunctionBody {
             file_index: self.file_index,
             parameter_count: parameter_names.len(),
-            variable_names: function_scope.variable_names,
-            statement_list,
             finds_variables_by_name: function_scope.finds_variables_by_name,
+            variable_names: function_scope.take_names(),
+            statement_list,
             unset_scope: function_scope.unset_scope,
             keeps_argument_list: function_scope.keeps_argument_list,
         });
@@ -3159,30 +3185,33 @@ impl FileParser<'_> {
     /// `($first, $second)` after a function's name: the parameters'
     /// names. Default values, types, `&` and `...` are not on the list.
     fn parse_parameter_list(&mut self) -> Result<Vec<String>, ScriptError> {
-        self.expect_mark("(")?;
+        self.expect_mark(mark!("("))?;
         let mut parameter_names: Vec<String> = Vec::new();
         loop {
-            if self.is_mark_next(")") {
-                self.take_token();
+            if self.is_mark_next(mark!(")")) {
+                self.skip_token();
                 return Ok(parameter_names);
             }
             let parameter_token = self.take_token();
             let parameter_line = parameter_token.line_number;
             let refusal_text = match &parameter_token.token_kind {
                 TokenKind::VariableName(parameter_name) => {
-                    if parameter_names.contains(parameter_name) {
+                    if parameter_names
+                        .iter()
+                        .any(|earlier_name| earlier_name == parameter_name)
+                    {
                         return Err(self.create_error(
                             ErrorKind::DeclarationMistake,
                             format!("Redefinition of parameter ${parameter_name}"),
                             parameter_line,
                         ));
                     }
-                    parameter_names.push(parameter_name.clone());
+                    parameter_names.push(parameter_name.to_string());
                     None
                 }
-                TokenKind::PunctuationMark("&") => Some("a parameter by reference (\"&\")"),
+                TokenKind::PunctuationMark(mark!("&")) => Some("a parameter by reference (\"&\")"),
                 TokenKind::UnknownOperator("...") => Some("a parameter with \"...\""),
-                TokenKind::PunctuationMark("?") | TokenKind::NameWord(_) => {
+                TokenKind::PunctuationMark(mark!("?")) | TokenKind::NameWord(_) => {
                     Some("a type of a parameter")
                 }
                 other_kind => {
@@ -3203,16 +3232,16 @@ impl FileParser<'_> {
                     parameter_line,
                 ));
             }
-            if self.is_mark_next("=") {
+            if self.is_mark_next(mark!("=")) {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
                     "a default value of a parameter".to_string(),
                     self.peek_token().line_number,
                 ));
             }
-            if self.is_mark_next(",") {
-                self.take_token();
-            } else if !self.is_mark_next(")") {
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+            } else if !self.is_mark_next(mark!(")")) {
                 return Err(self.create_unexpected_error(self.peek_token(), "\",\" or \")\""));
             }
         }
@@ -3223,13 +3252,13 @@ impl FileParser<'_> {
     /// it), which PHP names for the call.
     fn parse_argument_list(&mut self) -> Result<(Vec<ScriptExpression>, u32), ScriptError> {
         let call_line = self.token_items[self.token_offset.saturating_sub(1)].line_number;
-        self.expect_mark("(")?;
+        self.expect_mark(mark!("("))?;
         let mut argument_items = Vec::new();
         loop {
-            if self.is_mark_next(")") {
+            if self.is_mark_next(mark!(")")) {
                 break;
             }
-            let argument_token = self.peek_token().clone();
+            let argument_token = self.peek_token();
             if argument_token.token_kind == TokenKind::UnknownOperator("...") {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
@@ -3238,7 +3267,7 @@ impl FileParser<'_> {
                 ));
             }
             if matches!(argument_token.token_kind, TokenKind::NameWord(_))
-                && self.peek_next_token().token_kind == TokenKind::PunctuationMark(":")
+                && self.peek_next_token().is_mark(mark!(":"))
             {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
@@ -3247,13 +3276,13 @@ impl FileParser<'_> {
                 ));
             }
             argument_items.push(self.parse_expression()?);
-            if self.is_mark_next(",") {
-                self.take_token();
-            } else if !self.is_mark_next(")") {
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+            } else if !self.is_mark_next(mark!(")")) {
                 return Err(self.create_unexpected_error(self.peek_token(), "\",\" or \")\""));
             }
         }
-        self.take_token();
+        self.skip_token();
         Ok((argument_items, call_line))
     }
 
@@ -3358,6 +3387,7 @@ impl FileParser<'_> {
     ) -> Result<ScriptExpression, ScriptError> {
         let (argument_items, line_number) = self.parse_argument_list()?;
         let function_index = self.program_reader.find_function_index(function_name);
+        self.program_reader.function_items[function_index].is_called = true;
         let first_call = &mut self.program_reader.first_call_items[function_index];
         if first_call.is_none() {
             *first_call = Some(CallPlace {
@@ -3370,61 +3400,6 @@ impl FileParser<'_> {
             argument_items,
             line_number,
         })
-    }
-}
-
-/// nphp's own functions about functions and constants, which the reader
-/// reads itself.
-const OWN_CALL_NAMES: [&str; 28] = [
-    "call_user_func",
-    "function_exists",
-    "is_callable",
-    "func_num_args",
-    "func_get_arg",
-    "define",
-    "defined",
-    "constant",
-    "error_reporting",
-    "trigger_error",
-    "user_error",
-    "error_log",
-    "set_error_handler",
-    "restore_error_handler",
-    "get_error_handler",
-    "register_shutdown_function",
-    "ini_get",
-    "ini_set",
-    "ini_alter",
-    "ini_restore",
-    "get_cfg_var",
-    "php_ini_loaded_file",
-    "php_ini_scanned_files",
-    "ini_parse_quantity",
-    "memory_get_usage",
-    "memory_get_peak_usage",
-    "memory_reset_peak_usage",
-    "set_time_limit",
-];
-
-/// A word PHP keeps for itself, which can't name a function: a keyword,
-/// or `true`, `false` and `null`.
-fn is_reserved_word(name_word: &str) -> bool {
-    let lower_name = name_word.to_ascii_lowercase();
-    PHP_KEYWORD_ITEMS.contains(&lower_name.as_str())
-        || matches!(
-            lower_name.as_str(),
-            "echo" | "for" | "include" | "include_once" | "require" | "require_once"
-        )
-}
-
-/// Whether a word can name a label or a constant: any but PHP's
-/// keywords. `enum`, `self` and `parent` can, and, for a label, `true`,
-/// `false` and `null`.
-fn is_free_name(name_word: &str) -> bool {
-    let lower_name = name_word.to_ascii_lowercase();
-    match lower_name.as_str() {
-        "enum" | "self" | "parent" | "true" | "false" | "null" => true,
-        _ => !is_reserved_word(name_word),
     }
 }
 
@@ -3491,12 +3466,30 @@ enum BinaryOperator {
 }
 
 /// `true`, `false` or `null`, in any case, as PHP reads them.
-fn find_constant_word(name_word: &str) -> Option<ScriptConstant> {
-    match name_word.to_ascii_lowercase().as_str() {
-        "true" => Some(ScriptConstant::BooleanValue(true)),
-        "false" => Some(ScriptConstant::BooleanValue(false)),
-        "null" => Some(ScriptConstant::NullValue),
-        _ => None,
+fn find_constant_word(word_kind: WordKind) -> Option<ScriptConstant> {
+    if word_kind == word!("true") {
+        Some(ScriptConstant::BooleanValue(true))
+    } else if word_kind == word!("false") {
+        Some(ScriptConstant::BooleanValue(false))
+    } else if word_kind == word!("null") {
+        Some(ScriptConstant::NullValue)
+    } else {
+        None
+    }
+}
+
+/// Which include a word is.
+fn find_include_kind(word_kind: WordKind) -> Option<IncludeKind> {
+    if word_kind == word!("include") {
+        Some(IncludeKind::IncludeEach)
+    } else if word_kind == word!("include_once") {
+        Some(IncludeKind::IncludeOnce)
+    } else if word_kind == word!("require") {
+        Some(IncludeKind::RequireEach)
+    } else if word_kind == word!("require_once") {
+        Some(IncludeKind::RequireOnce)
+    } else {
+        None
     }
 }
 
@@ -3515,7 +3508,7 @@ fn describe_token(token_kind: &TokenKind) -> String {
         TokenKind::TemplateCurly => "\"{$\"".to_string(),
         TokenKind::TemplateDollar(_) => "\"${\"".to_string(),
         TokenKind::TemplateEnd => "the end of a string".to_string(),
-        TokenKind::PunctuationMark(mark_text) => format!("\"{mark_text}\""),
+        TokenKind::PunctuationMark(mark_kind) => format!("\"{}\"", mark_kind.find_text()),
         TokenKind::UnknownOperator(operator_text) => format!("\"{operator_text}\""),
         TokenKind::CastMark(cast_name) => format!("\"({cast_name})\""),
         TokenKind::FileEnd => "end of file".to_string(),
@@ -3604,16 +3597,22 @@ pub fn name_include_file(including_name: &str, include_name: &str) -> String {
 
 /// A file's path with every link and `..` followed; its own path when it
 /// can't be found.
-#[cfg(not(nphp_runtime))]
 pub fn find_canonical_path(file_path: &str) -> String {
+    follow_path(file_path).unwrap_or_else(|| file_path.to_string())
+}
+
+/// A file's path with every link and `..` followed; `None` when it can't
+/// be found.
+#[cfg(not(nphp_runtime))]
+pub fn follow_path(file_path: &str) -> Option<String> {
     std::fs::canonicalize(file_path)
+        .ok()
         .map(|canonical_path| canonical_path.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| file_path.to_string())
 }
 
 #[cfg(nphp_runtime)]
-pub fn find_canonical_path(file_path: &str) -> String {
-    crate::source_files::find_canonical_path(file_path)
+pub fn follow_path(file_path: &str) -> Option<String> {
+    crate::source_files::follow_path(file_path)
 }
 
 /// The folder of a file, as PHP's `__DIR__` gives it (`/` for a file at
@@ -3638,10 +3637,11 @@ pub fn join_folder_path(file_path: &str, file_name: &str) -> String {
 #[cfg(not(nphp_runtime))]
 pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let source_file = std::fs::File::open(file_path).map_err(describe_io_error)?;
+    let mut source_file = std::fs::File::open(file_path).map_err(describe_io_error)?;
     // A folder or a device is not read (PHP doesn't); a file or a pipe
     // is.
-    if let Ok(file_metadata) = source_file.metadata()
+    let file_metadata = source_file.metadata();
+    if let Ok(file_metadata) = &file_metadata
         && !file_metadata.is_file()
         && !std::os::unix::fs::FileTypeExt::is_fifo(&file_metadata.file_type())
     {
@@ -3652,11 +3652,23 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
         }
         .to_string());
     }
-    let mut source_bytes = Vec::new();
-    source_file
-        .take(MAX_FILE_SIZE + 1)
-        .read_to_end(&mut source_bytes)
-        .map_err(describe_io_error)?;
+    // A file is as long as Linux says: one read gets all of it, and its
+    // end. Another (a pipe, or a file that grows) is read to its end.
+    let file_size = file_metadata.map_or(0, |file_metadata| file_metadata.len());
+    let mut source_bytes = vec![0; file_size.min(MAX_FILE_SIZE) as usize + 1];
+    let first_length = loop {
+        match source_file.read(&mut source_bytes) {
+            Err(io_error) if io_error.kind() == std::io::ErrorKind::Interrupted => {}
+            read_result => break read_result.map_err(describe_io_error)?,
+        }
+    };
+    source_bytes.truncate(first_length);
+    if first_length as u64 != file_size || file_size == 0 {
+        source_file
+            .take(MAX_FILE_SIZE + 1 - first_length as u64)
+            .read_to_end(&mut source_bytes)
+            .map_err(describe_io_error)?;
+    }
     if source_bytes.len() as u64 > MAX_FILE_SIZE {
         return Err(format!(
             "the file is larger than {} MiB",

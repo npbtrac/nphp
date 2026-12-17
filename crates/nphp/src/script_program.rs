@@ -9,9 +9,11 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::scope_names::ScopeNames;
 use crate::source_lexer::SourceNotice;
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, StepDirection, is_integer_range,
@@ -20,7 +22,8 @@ use crate::value_rules::{
 /// A map by name: a hash map in nphp, an ordered map in the runtime's
 /// piece for code from `eval`, which has no standard library.
 #[cfg(not(nphp_runtime))]
-pub type NameMap<Key, Value> = std::collections::HashMap<Key, Value>;
+pub type NameMap<Key, Value> =
+    std::collections::HashMap<Key, Value, crate::name_hasher::NameHashBuilder>;
 #[cfg(nphp_runtime)]
 pub type NameMap<Key, Value> = alloc::collections::BTreeMap<Key, Value>;
 
@@ -30,7 +33,7 @@ pub struct ScriptProgram {
     /// The files; the script itself is the first.
     pub file_items: Vec<ScriptFile>,
     /// The variables' names of the script's own scope, by slot.
-    pub variable_names: Vec<String>,
+    pub variable_names: Rc<ScopeNames>,
     /// Every function a call or a declaration names, by the index a
     /// [`ScriptExpression::CallFunction`] gives.
     pub function_items: Vec<ScriptFunction>,
@@ -57,6 +60,9 @@ pub struct ScriptFunction {
     /// What a declaration gives; `None` when no file declares it, so a
     /// call to it stops the script.
     pub function_body: Option<FunctionBody>,
+    /// Whether the code calls it by this name: code that arrives while
+    /// the script runs often only declares functions.
+    pub is_called: bool,
 }
 
 /// A declared function: `function name($first, $second) { ... }`.
@@ -68,7 +74,7 @@ pub struct FunctionBody {
     /// Its parameters are its first variables, in order.
     pub parameter_count: usize,
     /// Its variables' names, by slot in its own scope.
-    pub variable_names: Vec<String>,
+    pub variable_names: Rc<ScopeNames>,
     pub statement_list: Vec<ScriptStatement>,
     /// Whether its scope finds variables by name (`$$name`), so its
     /// variables' names are kept while it runs.
@@ -130,17 +136,6 @@ pub enum IncludeKind {
 }
 
 impl IncludeKind {
-    /// The kind a word names (any case).
-    pub fn find_kind(name_word: &str) -> Option<IncludeKind> {
-        match name_word.to_ascii_lowercase().as_str() {
-            "include" => Some(IncludeKind::IncludeEach),
-            "include_once" => Some(IncludeKind::IncludeOnce),
-            "require" => Some(IncludeKind::RequireEach),
-            "require_once" => Some(IncludeKind::RequireOnce),
-            _ => None,
-        }
-    }
-
     pub fn find_word(self) -> &'static str {
         match self {
             IncludeKind::IncludeEach => "include",
