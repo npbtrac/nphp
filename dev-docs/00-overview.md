@@ -607,7 +607,7 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 
 Scripts 1, 3 and 4 are compared with `php -n` on PHP 8.5.13 (no
 OPcache, no JIT), which needs about 0.8 s and 17 MB for Script 1,
-0.9 s and 17 MB for Script 3 and 6 s and 17 MB for Script 4 on one
+0.9 s and 17 MB for Script 3 and 8.4 s and 17 MB for Script 4 on one
 machine. The limits are the same for all three, on the average of 3
 rounds (5 before epic 17, story 6); only the averages decide:
 
@@ -627,58 +627,82 @@ variable a whole number, then a float or a string, 25 million times,
 and must print what PHP prints, byte for byte, in every round:
 `12500000 76562500.5 n9`. Script 4 (`comparison/script4/call_function.php`,
 epic 14, rewritten at the end of epic 16) runs everything epics 12 to 17
-built in each turn of a loop that runs 100,000 times, so the
-comparison covers all of it: Script 3's work, with values that change
-type, done by functions the loop calls directly, by their name
-(`$label_function(...)` and `call_user_func`, with `func_num_args()` and
-`func_get_arg()` inside) and by themselves (a recursion up to 3 deep);
-a constant made by `define` with a worked-out name, which `constant()`
-reads, after `defined()`; a variable made by `$$name`, which code from
-`eval` reads; a file included by `__DIR__ . '/part.php'`, which gives a
-value; `__FILE__`, `__DIR__` and `__LINE__`; a read with `@` of a
-variable that has no value and a notice of its own (`trigger_error`),
-which an error handler, set with `set_error_handler` and taken back with
-`restore_error_handler` in the turn, takes and counts; `ini_set`,
-`ini_get`, `error_reporting`, `set_time_limit`, `function_exists`,
-`is_callable` and `memory_get_usage()`; and `&`, `<<`, `**` and a
-number written in hex (epic 17, story 2); and `+=`, `.=`, `++` before a
-variable and `$a = $b = 0` (story 3); and `? :`, `??` and `<=>`
-(story 4); and a label built with `"n{$loop_value}"`, whose first
-character is read with `$label_text[0]` (story 5); and `(int)` of a
-float, and `isset` and `empty` of a variable that one turn in three gives
-a value and `unset` takes away again (story 6); and a `switch` on the
-turn's number that falls through a `case`, a `match`, and a
-`do ... while` with a `continue` (story 7). The last turn gives a
-function for the end (`register_shutdown_function`; one given in each
-turn would only fill PHP's memory), which prints `messages: 400000` after the
-notice the script ends with, which the handler leaves to PHP. Each turn
-then does all of that work again in code from `eval` (the same lines,
-but the `eval`), on the same variables, so that code from `eval` is
-measured with everything it can do: its own `eval` runs code that calls
-the script's functions, by their names too, sets and takes back the
-error handler, makes variables by name, includes a file and gives a
-function for the end (which prints the count a second time). Its
-`__FILE__` is the `eval`'s own, so it doesn't count the turns that found
-their file. It must print, in every round:
+built in each turn of a loop that runs 100,000 times. `rand()` chooses
+the numbers, the letter and the files of every turn, so nothing nphp or
+PHP worked out or compiled for one turn serves the next. A turn does:
+
+- Script 3's work, with values that change type, through functions the
+  loop calls directly, by their name (`$label_function(...)` and
+  `call_user_func`, with `func_num_args()` and `func_get_arg()` inside)
+  and by themselves (a recursion up to 3 deep);
+- a constant made by `define` with a worked-out name, read by
+  `constant()` after `defined()`, and a variable made by `$$name`;
+- `include` of one of five files, which gives a value, and
+  `require_once` of one of five others, whose function the turn then
+  calls;
+- `__FILE__`, `__DIR__` and `__LINE__`;
+- a read with `@` of a variable that has no value and a notice of its own
+  (`trigger_error`), which an error handler, set with `set_error_handler`
+  and taken back with `restore_error_handler` in the turn, counts;
+- `ini_set`, `ini_get`, `error_reporting`, `set_time_limit`,
+  `function_exists`, `is_callable` and `memory_get_usage()`;
+- what epic 17 brought: `&`, `<<`, `**` and a number in hex (story 2);
+  `+=`, `.=` and `++` before a variable (story 3); `? :`, `??` and `<=>`
+  (story 4); a label `"{$label_letter}{$loop_value}"`, its first
+  character and a heredoc (story 5); `(int)`, `isset`, `empty` and
+  `unset` (story 6); `switch` that falls through, `match` and
+  `do ... while` with `continue` (story 7);
+- all of it again in code from `eval`, about 80 lines with the turn's
+  random numbers, letter and files written into them, with totals of its
+  own.
+
+At the end each total of the turns must be that of their `eval`s. In a
+compiled program the turns are machine code and the `eval`s are
+interpreted, so each checks the other. The last turn gives a function
+for the end (`register_shutdown_function`; one given in each turn would
+only fill PHP's memory), which prints `messages: 400000` after the notice
+the script ends with, which the handler leaves to PHP; the last `eval`
+gives a second one. What it prints is the same in every run:
 
 ```text
-100000 612500.5 n9
-100000 16M 300000 599990 199998 200000 103178560 1266666 200000 1249900000 66668 166666 1200000
+100000 400000 200000 200000 200000
+even: same
+float: same
+last: same
+depth: same
+named: same
+included: same
+required: same
+bits: same
+choice: same
+whole: same
+given: same
+empty: same
+pick: same
+eval: same
+random
+100000
 peak under 8 MB
 
-Notice: done in <its full path> on line 223
+Notice: done in <its full path> on line 279
 messages: 400000
 messages: 400000
 ```
 
 The comparison compiles it in its own folder and runs the program from
 another. The time to compile is not counted. Most of PHP's time for it
-is compiling: `php -n` has no OPcache, so it reads and compiles
-`part.php` twice in every turn, and PHP never keeps compiled code from
-`eval`, so it compiles the 70 lines of the `eval` in every turn too
-(nearly all of its 7 s). nphp keeps both. In compiler mode, code from
-`eval` runs in nphp's interpreter, so the two modes take about the same
-time for it.
+is compiling: `php -n` has no OPcache, so it reads and compiles the
+included files and the code of the `eval` in every turn. So does nphp:
+it keeps code from `eval` only while its text stays the same, and here
+it never does.
+
+**Script 4 does not keep its time limit since then** (2026-12-17): nphp
+takes 4 times PHP's time in interpreter mode and 3.3 times in compiler
+mode. Before, each turn's `eval` had the same text and nphp read it
+once, which hid that nphp reads new code about 3 times slower than PHP.
+Of interpreter mode's time, 47% is reading and parsing code, 15% is
+looking for the real paths of the files (`realpath`, which PHP keeps),
+15% is preparing the code to run and 8% is letting go of it.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
@@ -728,6 +752,7 @@ gave:
 | Script 3 (the same day) | 946.2 ms, 17.3 MB | 363.7 ms, 2.6 MB (38.3% and 15.0%) | 208.1 ms, 176 KB (22.1% and 1.0%) |
 | Script 4, before story 7's lines (the same day) | 5,619 ms, 17.6 MB | 1,139 ms, 2.6 MB (20.2% and 14.6%) | 1,110 ms, 1.5 MB (19.9% and 8.7%) |
 | Script 4, with `switch`, `match`, `do ... while` and `continue` (the same day) | 6,737 ms, 17.6 MB | 1,174 ms, 2.8 MB (17.3% and 15.8%) | 1,215 ms, 1.6 MB (18.1% and 9.3%) |
+| Script 4, with random numbers and files, and no code from `eval` twice the same (the same day) | 8,446 ms, 17.6 MB | 35,167 ms, 4.3 MB (413.4% and 24.3%) | 27,616 ms, 3.6 MB (329.3% and 20.5%) |
 
 Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
 for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries

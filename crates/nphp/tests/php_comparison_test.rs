@@ -45,7 +45,7 @@ unsafe extern "C" {
 const KILL_SIGNAL: i32 = 9;
 /// How long one measured run may take: past it, the program is stopped
 /// and the test fails with its name. PHP's run of Script 4 takes about
-/// 100 seconds on an Intel i5-10400.
+/// 9 seconds on an Intel i5-10400, nphp's up to 36.
 const MEASURED_RUN_LIMIT: Duration = Duration::from_secs(600);
 
 const PTRACE_TRACEME: i32 = 0;

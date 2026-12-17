@@ -1081,7 +1081,10 @@ fn read_random_sources() -> RandomSources {
                 .unwrap_or_default()
                 .to_string();
             let file_bytes = std::fs::read(&entry_path).expect("a script");
-            if file_name.ends_with(".inc") || file_name == "part.php" {
+            if file_name.ends_with(".inc")
+                || file_name.starts_with("included_")
+                || file_name.starts_with("required_")
+            {
                 include_items.push((file_name, file_bytes));
             } else if file_name.ends_with(".php") && file_name != "time_limit.php" {
                 // The time limits a script sets would let it run long.

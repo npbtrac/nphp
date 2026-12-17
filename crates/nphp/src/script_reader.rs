@@ -2945,7 +2945,10 @@ impl FileParser<'_> {
     /// path, any expression (in parentheses or not). A fixed name is read
     /// now, so that it is checked before anything runs; another path is
     /// read when the include runs (also a fixed name that would include
-    /// itself without end, or that can't be read now).
+    /// itself without end, or that can't be read now). Code that arrives
+    /// while the script runs reads every file then: the functions a file
+    /// declares exist for the whole script, longer than that code does, and
+    /// the file may change between two runs of the same code.
     fn parse_include(
         &mut self,
         line_number: u32,
@@ -2954,7 +2957,8 @@ impl FileParser<'_> {
         self.enter_nesting(line_number)?;
         let path_value = self.parse_expression()?;
         self.leave_nesting();
-        if let Some(name_bytes) = find_fixed_text(&path_value)
+        if !self.program_reader.is_eval_code
+            && let Some(name_bytes) = find_fixed_text(&path_value)
             && let Ok(include_name) = core::str::from_utf8(&name_bytes)
             && !include_name.is_empty()
             && !include_name.contains('\0')
