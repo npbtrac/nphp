@@ -8,6 +8,7 @@
 //! numbers, the common case, and leave every other case to the rules of
 //! [`crate::value_rules`], which compiled programs follow too.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::rc::Rc;
@@ -1514,14 +1515,23 @@ fn find_switched_function(
     function_switch_items: &[bool],
     bare_name: &[u8],
 ) -> Option<i64> {
-    let lower_name = bare_name.to_ascii_lowercase();
-    if let Some(&function_number) = function_name_map.get(lower_name.as_slice()) {
+    let lower_name = create_lower_name(bare_name);
+    if let Some(&function_number) = function_name_map.get(&*lower_name) {
         return function_switch_items[function_number as usize].then_some(function_number);
     }
     OWN_FUNCTION_ITEMS
         .iter()
-        .find(|(function_name, _)| function_name.as_bytes() == lower_name.as_slice())
+        .find(|(function_name, _)| function_name.as_bytes() == &*lower_name)
         .map(|(_, function_number)| *function_number)
+}
+
+/// A name in lower case: itself when it is already, as most are.
+fn create_lower_name(bare_name: &[u8]) -> Cow<'_, [u8]> {
+    if bare_name.iter().any(u8::is_ascii_uppercase) {
+        Cow::Owned(bare_name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(bare_name)
+    }
 }
 
 /// [`MISSING_FUNCTION`] for a function of PHP's that nphp doesn't have,
@@ -5925,8 +5935,8 @@ impl<'run> ScriptInterpreter<'run> {
     /// (any case), when one can be called: declared by code from `eval`,
     /// or of the program that runs this one's `eval`.
     fn find_outside_function(&mut self, bare_name: &[u8]) -> Option<i64> {
-        let lower_name = bare_name.to_ascii_lowercase();
-        if let Some(&function_number) = self.outside_function_map.get(lower_name.as_slice()) {
+        let lower_name = create_lower_name(bare_name);
+        if let Some(&function_number) = self.outside_function_map.get(&*lower_name) {
             return Some(function_number);
         }
         let is_found = self.shared_world.borrow().has_eval_function(&lower_name)
@@ -5938,10 +5948,9 @@ impl<'run> ScriptInterpreter<'run> {
             return None;
         }
         let function_number = OUTSIDE_FUNCTION_BASE + self.outside_name_items.len() as i64;
-        self.outside_name_items
-            .push(lower_name.clone().into_boxed_slice());
+        self.outside_name_items.push((&*lower_name).into());
         self.outside_function_map
-            .insert(lower_name.into_boxed_slice(), function_number);
+            .insert((&*lower_name).into(), function_number);
         Some(function_number)
     }
 
@@ -7835,7 +7844,9 @@ pub(crate) fn run_eval_in(
         message_items: Vec::new(),
     };
     let notice_list = NoticeList::default();
-    let (prepared_program, value_when_none, crossing_text) = match code_source {
+    // The include's word and file, for a stack trace.
+    let mut include_frame = None;
+    let (prepared_program, value_when_none) = match code_source {
         CodeSource::EvalCode(code_value) => {
             let code_bytes =
                 format_value(view_argument(code_value), &mut value_buffer, &notice_list);
@@ -7850,14 +7861,8 @@ pub(crate) fn run_eval_in(
             let prepared_program = match kept_program {
                 Some(prepared_program) => prepared_program,
                 None => {
-                    let code_name = format!(
-                        "{}({}) : eval()'d code",
-                        eval_place.file_name, eval_place.line_number
-                    );
-                    let code_path = format!(
-                        "{}({}) : eval()'d code",
-                        eval_place.file_path, eval_place.line_number
-                    );
+                    let code_name = name_eval_code(eval_place.file_name, eval_place.line_number);
+                    let code_path = name_eval_code(eval_place.file_path, eval_place.line_number);
                     let direct_program = read_direct_program(
                         &open_eval_code(code_bytes),
                         &code_name,
@@ -7890,11 +7895,7 @@ pub(crate) fn run_eval_in(
                     prepared_program
                 }
             };
-            (
-                prepared_program,
-                ScriptValue::NullValue,
-                String::from("eval()"),
-            )
+            (prepared_program, ScriptValue::NullValue)
         }
         CodeSource::IncludedFile(path_value, include_kind) => {
             let include_word = include_kind.find_word();
@@ -7980,18 +7981,8 @@ pub(crate) fn run_eval_in(
                     })?,
                 ),
             };
-            let mut crossing_text = String::from(include_word);
-            crossing_text.push('(');
-            let _ = write_trace_value(
-                ValueView::TextBytes(real_path.as_bytes()),
-                &mut crossing_text,
-            );
-            crossing_text.push(')');
-            (
-                Rc::new(included_program),
-                ScriptValue::IntegerNumber(1),
-                crossing_text,
-            )
+            include_frame = Some((include_word, real_path));
+            (Rc::new(included_program), ScriptValue::IntegerNumber(1))
         }
     };
     declare_eval_functions(eval_host, shared_world, &prepared_program)?;
@@ -8057,7 +8048,7 @@ pub(crate) fn run_eval_in(
             if fatal_report.added_level != u32::MAX {
                 fatal_report.frame_items.push(TraceFrame {
                     call_place: Some((String::from(eval_place.file_path), eval_place.line_number)),
-                    call_text: crossing_text,
+                    call_text: describe_eval_frame(include_frame),
                 });
             }
             InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report))
@@ -8097,6 +8088,33 @@ pub(crate) fn run_eval_in(
         left_values,
         message_items: Vec::new(),
     })
+}
+
+/// The name of code from `eval` at `line_number` of `file_name`.
+fn name_eval_code(file_name: &str, line_number: u32) -> String {
+    const CODE_ENDING: &str = ") : eval()'d code";
+    let mut integer_buffer = [0; 20];
+    let line_digits = format_integer(i64::from(line_number), &mut integer_buffer);
+    let mut code_name =
+        String::with_capacity(file_name.len() + 1 + line_digits.len() + CODE_ENDING.len());
+    code_name.push_str(file_name);
+    code_name.push('(');
+    code_name.extend(line_digits.iter().map(|&digit_byte| char::from(digit_byte)));
+    code_name.push_str(CODE_ENDING);
+    code_name
+}
+
+/// The frame of an `eval` in a stack trace, or of an include: its word
+/// and the file's real path.
+fn describe_eval_frame(include_frame: Option<(&str, Rc<str>)>) -> String {
+    let Some((include_word, real_path)) = include_frame else {
+        return String::from("eval()");
+    };
+    let mut frame_text = String::from(include_word);
+    frame_text.push('(');
+    let _ = write_trace_value(ValueView::TextBytes(real_path.as_bytes()), &mut frame_text);
+    frame_text.push(')');
+    frame_text
 }
 
 /// Calls a function code from `eval` declared (by its name in lower
