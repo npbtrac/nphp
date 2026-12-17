@@ -180,6 +180,14 @@ fn stop_joined_loops_at_the_time_limit() {
             "for ($i = 0; $i < $n; $i++) { if ($w != $v) { $u++; } }",
         ),
         (
+            "number-steps-loop",
+            "while ($i < $n) { $t = $t + $i; $u = $t + 1; $u = $u + $i; $t = $u + 3; $u++; $t = rand(1, 9); $u = $t + $u; $u = 5; $t = 6; $i++; }",
+        ),
+        (
+            "number-steps-turned-back",
+            "for ($i = 0; $i < 9; $i++) { $t = $t + $i; $u = $t + 1; $u = $u + $i; $t = $u + 3; $u++; $t = rand(1, 9); $u = $t + $u; $u = 5; $i = 0; }",
+        ),
+        (
             "while-steps-loop",
             "while ($i < $n) { if ($w == 'abd') { $t++; } $i++; $u = $u + 1; }",
         ),

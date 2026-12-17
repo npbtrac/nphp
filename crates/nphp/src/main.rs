@@ -397,10 +397,10 @@ fn compile_script_file(compile_options: &CompileOptions) -> ExitCode {
     };
     let program_bytes =
         match read_script_program(Path::new(script_path), script_path, FileReading::ReadOnce)
-            .and_then(|script_program| {
+            .and_then(|mut script_program| {
                 report_outside_files(&script_program, &site_root);
                 native_compiler::compile_native_program(
-                    &script_program,
+                    &mut script_program,
                     &site_root,
                     find_start_settings(),
                 )

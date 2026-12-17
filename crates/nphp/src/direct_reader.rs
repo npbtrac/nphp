@@ -126,7 +126,7 @@ pub fn read_direct_program(
         }],
         function_block_items: vec![None; function_count],
         function_start_items: vec![false; function_count],
-        text_items: Vec::new(),
+        text_items: block_compiler.text_items,
         constant_items: block_compiler.constant_items,
         constant_site_count: block_compiler.constant_site_count,
         place_path_items: block_compiler.place_path_items,
@@ -818,6 +818,12 @@ impl DirectReader<'_> {
                 }
                 self.skip_token();
                 self.nesting_depth -= 1;
+                return Some(());
+            }
+            DirectKind::InlineText => {
+                self.skip_token();
+                let text_bytes = &self.source_bytes[first_token.find_range()];
+                self.block_compiler.emit_text(text_bytes.to_vec());
                 return Some(());
             }
             DirectKind::NameWord => {}
@@ -2940,8 +2946,7 @@ mod direct_reader_tests {
         let mut whole_program: ScriptProgram =
             read_included_code(source_bytes, code_name, code_places, &outer_names)
                 .unwrap_or_else(|script_error| panic!("{code_name}: {script_error}"));
-        let whole_bytecode = compile_bytecode(&whole_program);
-        whole_program.file_items[0].statement_list = Vec::new();
+        let whole_bytecode = compile_bytecode(&mut whole_program);
         // Their order says nothing: no instruction has their numbers.
         for script_program in [&mut direct_program, &mut whole_program] {
             script_program
@@ -2976,6 +2981,7 @@ mod direct_reader_tests {
             format!("{:?}", whole_bytecode.constant_items),
             "{code_name}"
         );
+        assert_eq!(direct_bytecode.text_items, whole_bytecode.text_items);
         assert_eq!(
             direct_bytecode.place_path_items,
             whole_bytecode.place_path_items
@@ -3007,10 +3013,11 @@ mod direct_reader_tests {
             let entry_path = folder_entry.path();
             if entry_path.is_dir() {
                 list_php_files(&entry_path, file_items);
-            } else if entry_path
-                .extension()
-                .is_some_and(|file_extension| file_extension == "php" || file_extension == "phpt")
-            {
+            } else if entry_path.extension().is_some_and(|file_extension| {
+                ["php", "phpt", "inc"]
+                    .iter()
+                    .any(|known_extension| file_extension == *known_extension)
+            }) {
                 file_items.push(entry_path);
             }
         }
@@ -3301,24 +3308,41 @@ mod direct_reader_tests {
             }
         }
 
+        /// What ends a statement: mostly `;`.
+        fn add_end(&mut self) {
+            if self.pick_number(8) > 0 {
+                self.add_words(";");
+                return;
+            }
+            let end_text = self.pick_text(&[
+                " ?>\n<b>text</b>\n<?php ",
+                "?> one <?php\n",
+                "?>\r\n\r\n<?php\r\n",
+                "; # words ?><?= $a ?>\n\n<?php\n",
+                " // words ?>\n<?= 1, 'two' ?>,<?php\t",
+                " ?>\n<?php\n",
+            ]);
+            self.code_text.push_str(end_text);
+        }
+
         fn add_statement(&mut self, statement_depth: u32) {
             let choice_count = if statement_depth == 0 { 14 } else { 24 };
             match self.pick_number(choice_count) {
                 0..=7 => {
                     self.add_effect();
-                    self.add_words(";");
+                    self.add_end();
                 }
                 8 | 9 => {
                     self.add_words("echo");
                     self.add_list(2, |code_writer| code_writer.add_value(2));
-                    self.add_words(";");
+                    self.add_end();
                 }
                 10 => {
                     self.add_words("return");
                     if self.pick_first() {
                         self.add_value(2);
                     }
-                    self.add_words(";");
+                    self.add_end();
                 }
                 11 => {
                     let unset_text = self.pick_text(&["unset($a);", "unset($b, $text,);", ";"]);

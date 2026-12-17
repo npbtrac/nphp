@@ -45,7 +45,7 @@ use crate::script_reader::{
     read_file_bytes, read_included_code, resolve_include_path,
 };
 use crate::script_value::{ScriptValue, TextValue};
-use crate::source_files::FileCheck;
+use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::value_rules::{
     ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
     ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, DIE_FUNCTION,
@@ -66,6 +66,10 @@ use crate::value_rules::{
     format_integer, format_value, increment_text, is_text_operation, measure_text_operation,
     step_value, test_condition, warn_other_container,
 };
+
+#[path = "number_steps.rs"]
+mod number_steps;
+use number_steps::{mark_number_loops, run_number_steps};
 
 /// Why a run stopped early.
 #[derive(Debug)]
@@ -388,11 +392,8 @@ impl PreparedProgram {
 
 /// Turns a program into instructions, ready to run.
 fn prepare_program(mut script_program: ScriptProgram) -> PreparedProgram {
-    let bytecode_program = compile_bytecode(&script_program);
+    let bytecode_program = compile_bytecode(&mut script_program);
     // Nothing reads the statements any more.
-    for script_file in &mut script_program.file_items {
-        script_file.statement_list = Vec::new();
-    }
     for script_function in &mut script_program.function_items {
         if let Some(function_body) = &mut script_function.function_body {
             function_body.statement_list = Vec::new();
@@ -1813,6 +1814,8 @@ enum RunInstruction {
         limit_slot: u32,
         target_index: u32,
         compare_index: u32,
+        /// See [`mark_number_loops`].
+        turns_numbers: bool,
     },
     /// `target = $left <operator> $right`, a comparison, at once for the
     /// same values.
@@ -1902,6 +1905,8 @@ enum RunInstruction {
         target_index: u32,
         /// Where the run goes on after the loop; its test is just before.
         end_index: u32,
+        /// See [`mark_number_loops`].
+        turns_numbers: bool,
     },
     /// `target = $left + <whole number>`, or, when it `is_turned`,
     /// `<whole number> + $left`: the same but for the order in which an
@@ -1932,6 +1937,8 @@ enum RunInstruction {
         limit_value: i64,
         target_index: u32,
         compare_index: u32,
+        /// See [`mark_number_loops`].
+        turns_numbers: bool,
     },
     /// `$name++` or `$name--` on its own.
     StepAlone {
@@ -1949,6 +1956,8 @@ enum RunInstruction {
         target_index: u32,
         /// Where the [`CodeInstruction::JumpIfLess`] is.
         compare_index: u32,
+        /// See [`mark_number_loops`].
+        turns_numbers: bool,
     },
     /// A whole call in one step: a [`CodeInstruction::StartCall`], a
     /// [`CodeInstruction::PassArgument`] of a variable or a temporary
@@ -3619,6 +3628,25 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                 };
             }
+            /// On to a loop's next turn, in the loop of number steps when
+            /// the turn starts with many of them.
+            macro_rules! turn_loop {
+                ($start_index:expr, $turns_numbers:expr) => {{
+                    let turn_steps = &run_instruction_items[$start_index as usize..];
+                    left_items = if $turns_numbers {
+                        run_number_steps(
+                            &mut self.slot_cells,
+                            self.random_source,
+                            run_instruction_items,
+                            turn_steps,
+                        )
+                        .iter()
+                    } else {
+                        turn_steps.iter()
+                    };
+                    continue 'step_loop;
+                }};
+            }
             // The time limit (epic 16, story 6): one read, before each
             // step, of whether a script passed it.
             if crate::script_clock::is_time_pending()
@@ -3736,13 +3764,14 @@ impl<'run> ScriptInterpreter<'run> {
                     limit_value,
                     target_index,
                     compare_index,
+                    turns_numbers,
                 } => match self.read_integer(variable_slot) {
                     Some(old_number) if old_number < i64::MAX => {
                         self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
                         // A branch, not a conditional move: the next
                         // step's index must not wait on this value.
                         if old_number + 1 < limit_value {
-                            go_to!(target_index);
+                            turn_loop!(target_index, turns_numbers);
                         }
                         core::hint::cold_path();
                         go_to!(compare_index + 1)
@@ -4229,6 +4258,7 @@ impl<'run> ScriptInterpreter<'run> {
                     limit_slot,
                     target_index,
                     compare_index,
+                    turns_numbers,
                 } => match (
                     self.read_integer(variable_slot),
                     self.read_integer(limit_slot),
@@ -4238,7 +4268,7 @@ impl<'run> ScriptInterpreter<'run> {
                     {
                         self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
                         if old_number + 1 < limit_number {
-                            go_to!(target_index);
+                            turn_loop!(target_index, turns_numbers);
                         }
                         core::hint::cold_path();
                         go_to!(compare_index + 1)
@@ -4493,6 +4523,7 @@ impl<'run> ScriptInterpreter<'run> {
                     limit_value,
                     target_index,
                     compare_index,
+                    turns_numbers,
                 } => match (
                     self.read_integer(step_slot),
                     self.read_integer(variable_slot),
@@ -4503,7 +4534,7 @@ impl<'run> ScriptInterpreter<'run> {
                         self.write_slot(step_slot, ScriptValue::IntegerNumber(step_number + 1));
                         self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
                         if old_number + 1 < limit_value {
-                            go_to!(target_index);
+                            turn_loop!(target_index, turns_numbers);
                         }
                         core::hint::cold_path();
                         go_to!(compare_index + 1)
@@ -4520,6 +4551,7 @@ impl<'run> ScriptInterpreter<'run> {
                     loop_limit,
                     target_index,
                     end_index,
+                    turns_numbers,
                 } => {
                     let slot_cells = &mut self.slot_cells[..];
                     if !add_to_slot(slot_cells, first_slot, first_number) {
@@ -4533,7 +4565,7 @@ impl<'run> ScriptInterpreter<'run> {
                         && let Some(limit_number) = loop_limit.read_limit(slot_cells)
                     {
                         if loop_number < limit_number {
-                            go_to!(target_index);
+                            turn_loop!(target_index, turns_numbers);
                         }
                         core::hint::cold_path();
                         go_to!(end_index)
@@ -7941,7 +7973,7 @@ pub(crate) fn run_eval_in(
                 let include_name = copy_path_text(path_bytes);
                 let include_path = resolve_include_path(eval_place.file_path, &include_name);
                 // PHP opens a file by its real path, once it knows it.
-                let (real_path, was_included, is_path_known, opened_file) = {
+                let (real_path, was_included, is_path_known, mut opened_file) = {
                     let shared_world = &mut *shared_world.borrow_mut();
                     let (real_path, opened_file) =
                         shared_world.path_store.find_real_path(&include_path);
@@ -7993,7 +8025,11 @@ pub(crate) fn run_eval_in(
                         .included_code
                         .has_place(&include_path);
                 let checked_file = match is_kept {
-                    true => FileCheck::read_file(&include_path),
+                    true => FileCheck::read_file(&include_path, read_file_second(), || {
+                        opened_file
+                            .take()
+                            .or_else(|| OpenedFile::open_file(&include_path).ok())
+                    }),
                     false => None,
                 };
                 let (file_check, read_result) = match checked_file {
@@ -8998,6 +9034,7 @@ fn create_run_block(
                 limit_value,
                 target_index,
                 compare_index: instruction_index as u32,
+                turns_numbers: false,
             };
         }
     }
@@ -9026,6 +9063,7 @@ fn create_run_block(
                 limit_slot: right_slot,
                 target_index,
                 compare_index: instruction_index as u32,
+                turns_numbers: false,
             };
         }
     }
@@ -9212,6 +9250,7 @@ fn create_run_block(
     add_joined_steps(&mut run_instruction_items, &joined_range);
     add_empty_loops(&mut run_instruction_items, &joined_range);
     join_additions(&mut run_instruction_items, &joined_range, is_read_again);
+    mark_number_loops(&mut run_instruction_items, &joined_range);
     run_instruction_items.into()
 }
 
@@ -9598,6 +9637,7 @@ fn join_two_additions(
         limit_value,
         target_index,
         compare_index,
+        ..
     } = *second_instruction
         && first_number == 1
         && first_slot != variable_slot
@@ -9608,6 +9648,7 @@ fn join_two_additions(
             limit_value,
             target_index,
             compare_index,
+            turns_numbers: false,
         });
     }
     let ((second_slot, second_number), (variable_slot, loop_limit, target_index, end_index)) =
@@ -9617,6 +9658,7 @@ fn join_two_additions(
                 limit_value,
                 target_index,
                 compare_index,
+                ..
             } => (
                 (variable_slot, 1),
                 (
@@ -9631,6 +9673,7 @@ fn join_two_additions(
                 limit_slot,
                 target_index,
                 compare_index,
+                ..
             } => (
                 (variable_slot, 1),
                 (
@@ -9654,6 +9697,7 @@ fn join_two_additions(
         loop_limit,
         target_index,
         end_index,
+        turns_numbers: false,
     })
 }
 
@@ -10511,9 +10555,9 @@ echo $even_count, ' ', $float_total, ' ', $last_label, "\n";
     /// division; the second step stays for a jump to it.
     #[test]
     fn runs_changing_types_in_faster_forms() {
-        let script_program =
+        let mut script_program =
             read_script_source(CHANGING_TYPE_SCRIPT.as_bytes(), "loop_types.php").expect("valid");
-        let bytecode_program = compile_bytecode(&script_program);
+        let bytecode_program = compile_bytecode(&mut script_program);
         let run_instruction_items = create_joined_block(
             &bytecode_program.block_items[0].instruction_items,
             bytecode_program.frame_items[0].variable_count,
@@ -10583,12 +10627,12 @@ echo $even_count, ' ', $float_total, ' ', $last_label, "\n";
     /// measured, the sum of two slots, and `$i++` with the loop's test.
     #[test]
     fn runs_random_sum_in_faster_forms() {
-        let script_program = read_script_source(
+        let mut script_program = read_script_source(
             b"<?php\n$sum = 0;\nfor ($i = 0; $i < 10000000; $i++) {\n    $sum = $sum + rand(1, 10);\n}\necho $sum;\n",
             "loop_sum.php",
         )
         .expect("valid");
-        let bytecode_program = compile_bytecode(&script_program);
+        let bytecode_program = compile_bytecode(&mut script_program);
         let instruction_items = &bytecode_program.block_items[0].instruction_items;
         let run_instruction_items = create_joined_block(
             instruction_items,
@@ -10616,7 +10660,9 @@ echo $even_count, ' ', $float_total, ' ', $last_label, "\n";
                     variable_slot: 1,
                     limit_value: 10_000_000,
                     target_index: 3,
-                    compare_index: 6
+                    compare_index: 6,
+                    // The whole loop is number steps.
+                    turns_numbers: true
                 },
                 // Kept: the jump into the loop lands here.
                 RunInstruction::JumpIfBelow {
@@ -10631,10 +10677,10 @@ echo $even_count, ' ', $float_total, ' ', $last_label, "\n";
             RunInstruction::JumpAlways { target_index: 6 }
         );
         // rand() with its bounds the wrong way round, or all of them.
-        let script_program =
+        let mut script_program =
             read_script_source(b"<?php echo rand(10, 1); echo rand(0, 0);", "t.php")
                 .expect("valid");
-        let bytecode_program = compile_bytecode(&script_program);
+        let bytecode_program = compile_bytecode(&mut script_program);
         let run_instruction_items = create_joined_block(
             &bytecode_program.block_items[0].instruction_items,
             bytecode_program.frame_items[0].variable_count,
@@ -11064,8 +11110,8 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
 
     /// The steps of a script's own block.
     fn create_script_steps(script_source: &[u8]) -> Box<[RunInstruction]> {
-        let script_program = read_script_source(script_source, "t.php").expect("valid");
-        let bytecode_program = compile_bytecode(&script_program);
+        let mut script_program = read_script_source(script_source, "t.php").expect("valid");
+        let bytecode_program = compile_bytecode(&mut script_program);
         create_joined_block(
             &bytecode_program.block_items[0].instruction_items,
             bytecode_program.frame_items[0].variable_count,

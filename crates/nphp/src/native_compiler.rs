@@ -174,11 +174,12 @@ const SCRIPT_STACK_SIZE: u64 = FRAME_MEMORY_SIZE;
 /// which names each file by the part of its path below `site_root` (the
 /// site's root when compiling, with every link followed).
 pub fn compile_native_program(
-    script_program: &ScriptProgram,
+    script_program: &mut ScriptProgram,
     site_root: &str,
     start_settings: &crate::setting_files::StartSettings,
 ) -> Result<Vec<u8>, ScriptError> {
     let bytecode_program = compile_bytecode(script_program);
+    let script_program = &*script_program;
     // After the script's slots: a byte for each function, 1 when it is on.
     let switch_field = u64::from(SLOTS_FIELD)
         + u64::from(CELL_SIZE) * u64::from(bytecode_program.frame_items[0].slot_count);

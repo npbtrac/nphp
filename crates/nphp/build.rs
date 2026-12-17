@@ -48,6 +48,7 @@ fn main() {
         "src/script_value.rs",
         "src/random_source.rs",
         "src/script_interpreter.rs",
+        "src/number_steps.rs",
         "src/php_function_names.txt",
         "src/php_constant_names.txt",
     ] {

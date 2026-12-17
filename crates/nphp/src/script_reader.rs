@@ -25,6 +25,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use crate::path_store::FolderStore;
 use crate::php_messages::{E_DEPRECATED, E_WARNING};
 use crate::scope_names::ScopeNames;
 use crate::script_error::{ErrorKind, ScriptError};
@@ -33,7 +34,7 @@ use crate::script_program::{
     LogicOperator, MatchArm, NameMap, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction,
     ScriptProgram, ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
 };
-use crate::source_files::FileCheck;
+use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::source_lexer::{
     SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
 };
@@ -248,13 +249,16 @@ struct ProgramReader {
     /// Whether a file an include runs is looked at again each time
     /// ([`FileReading::CheckedAtIncludes`]).
     checks_files: bool,
+    /// When it read its first included file ([`read_file_second`]).
+    start_second: Option<u64>,
+    folder_store: FolderStore,
     /// Whether a file has `eval` in it.
     uses_eval: bool,
     /// Whether the program is code that arrives while the script runs
     /// (from `eval`, or an include with a worked-out path).
     is_eval_code: bool,
-    /// The real path of the first file, when it is known, so that it needs
-    /// no look on the disk.
+    /// The real path of the file read next, when it is known, so that it
+    /// needs no look on the disk.
     first_real_path: Option<String>,
     /// For code that arrives while the script runs: how many of the top
     /// scope's variables are the scope's that runs it, and which of them
@@ -685,6 +689,8 @@ impl<'reader> FileParser<'reader> {
     ) -> Result<Vec<ScriptStatement>, ScriptError> {
         let mut statement_list = Vec::new();
         self.add_statements(list_end, &mut statement_list)?;
+        // Every list stays until the whole program is read.
+        statement_list.shrink_to_fit();
         Ok(statement_list)
     }
 
@@ -3080,8 +3086,24 @@ impl<'reader> FileParser<'reader> {
                 line_number,
             ));
         }
+        let mut real_path = None;
         let (file_check, source_bytes) = if self.program_reader.checks_files {
-            let Some((file_check, source_bytes)) = FileCheck::read_file(&include_path) else {
+            let file_second = *self
+                .program_reader
+                .start_second
+                .get_or_insert_with(read_file_second);
+            let folder_store = &mut self.program_reader.folder_store;
+            let checked_file = FileCheck::read_file(&include_path, file_second, || {
+                // The folders are looked for once, at the start.
+                match folder_store.open_file(&include_path, 0) {
+                    Some((file_path, opened_file)) => {
+                        real_path = Some(file_path);
+                        Some(opened_file)
+                    }
+                    None => OpenedFile::open_file(&include_path).ok(),
+                }
+            });
+            let Some((file_check, source_bytes)) = checked_file else {
                 return Ok(None);
             };
             (Some(file_check), source_bytes)
@@ -3093,6 +3115,7 @@ impl<'reader> FileParser<'reader> {
         };
         let include_file_name = name_include_file(self.file_name, include_name);
         self.enter_nesting(line_number)?;
+        self.program_reader.first_real_path = real_path;
         let file_index = self.program_reader.load_file(
             &include_path,
             &include_file_name,

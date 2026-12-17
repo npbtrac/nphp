@@ -600,8 +600,9 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 
 nphp is compared with `php -n` on PHP 8.5.13 (no OPcache, no JIT) on
 these scripts, in `comparison/`. All but the one of `include` run their
-work 1,000,000 times, and every number comes from `rand()`, so nothing worked out for one turn
-serves the next:
+work 1,000,000 times, and every number comes from `rand()`, so nothing
+worked out for one turn serves the next. `include` is in no script with a
+long loop: the loop would show only how fast a file is the second time.
 
 | Script | What it has |
 |---|---|
@@ -628,9 +629,9 @@ hold far less memory than PHP, not just to stay under the limit, so a
 change does not make nphp hold more memory without need, even when the
 limit still holds.
 
-The scripts with an `include` say more about files than about numbers:
-`php -n` has no OPcache, so PHP opens, reads and compiles an included file
-each time. That is why `include` has a script of its own.
+`include` has a script of its own because it says more about files than
+about numbers: `php -n` has no OPcache, so PHP opens, reads and compiles an
+included file each time.
 
 ### What nphp keeps, and when it looks again
 
@@ -642,6 +643,7 @@ listed here, and in the pull request that changes it:
 | A file the script includes by a written name, read before the script starts | interpreter mode (`runtime/source_files.rs`) | its instructions; its bytes only if it changed less than 2 seconds before it was read | at each `include`: one `stat` call, about 0.46 µs; a file that changed is read again |
 | The code of a file included again by a worked-out path, from its second include on (a file included once is not kept) | both modes (`included_code.rs`) | its instructions, for at most 256 pieces of code from at most 128 KiB of files (up to about 1.2 MiB); when it is full, one newcomer in 16 takes the oldest's place | at each `include`: one `stat` call, as above; a file that changed is read again |
 | The real paths of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds, PHP's `realpath_cache_ttl` |
+| The real paths of the folders of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds |
 | The value of a constant read by its name | both modes, at each place that reads it | a value for each place | never: a constant can't change |
 | The last function called by a worked-out name | interpreter mode | one name | when another name is called: a function can't go away |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
@@ -669,23 +671,23 @@ with PHP:
 cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
-On one machine (Dec 17, 2026, averages of 3 rounds, an Intel i5-10400) it
+On one machine (Dec 18, 2026, averages of 3 rounds, an Intel i5-10400) it
 gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 1,033 ms, 17,043 KiB | 395 ms, 2,785 KiB (38.2% and 16.3% of PHP's) | 101 ms, 208 KiB (9.7% and 1.2%) |
-| the whole script | 2,353 ms, 16,967 KiB | 474 ms, 2,843 KiB (20.1% and 16.8%) | 123 ms, 280 KiB (5.2% and 1.7%) |
-| `script-epic-12-include.php` | 9.33 ms, 17,095 KiB | 2.55 ms, 3,035 KiB (27.3% and 17.8%) | 1.23 ms, 1,276 KiB (13.1% and 7.5%) |
-| `script-overall.php` | 6,899 ms, 16,977 KiB | 673 ms, 2,792 KiB (9.8% and 16.4%) | 50 ms, 241 KiB (0.7% and 1.4%) |
+| `script-epic-12.php`, only numbers and loops | 994 ms, 16,983 KiB | 330 ms, 2,768 KiB (33.2% and 16.3% of PHP's) | 100 ms, 208 KiB (10.1% and 1.2%) |
+| the whole script | 2,391 ms, 17,016 KiB | 397 ms, 2,824 KiB (16.6% and 16.6%) | 124 ms, 276 KiB (5.2% and 1.6%) |
+| `script-epic-12-include.php` | 8.49 ms, 16,995 KiB | 1.79 ms, 2,967 KiB (21.1% and 17.5%) | 0.92 ms, 1,221 KiB (10.9% and 7.2%) |
+| `script-overall.php` | 1,185 ms, 16,928 KiB | 117 ms, 2,771 KiB (9.9% and 16.4%) | 38 ms, 243 KiB (3.2% and 1.4%) |
 
 Most of PHP's time for `script-epic-12-include.php` is PHP starting. Less
 the time of a script that only prints 1, its 100 includes take about
-1.7 ms in PHP, 1.9 ms in interpreter mode and 1.0 ms in compiler mode
+2.0 ms in PHP, 1.4 ms in interpreter mode and 0.8 ms in compiler mode
 (averages of 300 runs, by hand).
 
-The scripts' programs are 184,608, 1,429,752 (it carries nphp's
-interpreter, for the worked-out paths) and 151,312 bytes.
+The scripts' programs are 184,608, 1,446,728 (it carries nphp's
+interpreter, for the worked-out paths) and 149,696 bytes.
 
 What makes compiled loops fast (improvement 12.1):
 
@@ -710,7 +712,24 @@ What makes compiled loops fast (improvement 12.1):
 What makes interpreter mode's sums fast (improvement 12.1): three to seven
 variables added in a row are one step (`AddChain`), and a written number
 on the left of `+`, `<` and the other comparisons takes the same step as
-one on the right.
+one on the right. The steps of loops of whole numbers also run in a loop of
+their own (`number_steps.rs`): it knows so few kinds of steps that all it
+needs stays in the processor's registers. It leaves a step it doesn't know,
+or whose values are not numbers, to the interpreter's loop, with nothing of
+it done. Getting there takes a few nanoseconds, so only a loop whose turn
+starts with 8 such steps, or is made of nothing else, goes there
+(`mark_number_loops`).
+
+What makes the first `include` of a file fast (improvement 12.1):
+
+- the real path of a folder is looked for once, and a file is opened by it,
+  refusing a link (`O_NOFOLLOW`): its name then needs no other look, and
+  opening, measuring, reading and closing it are 4 calls to Linux. A link
+  takes the longer way. PHP keeps the folders' paths too, so a folder whose
+  link changes is followed again after the same two minutes;
+- a file with text outside the tags is read straight into instructions too;
+- a file included by a written name is turned into instructions one at a
+  time, and its tree is freed right after.
 
 What makes reading new code fast (epic 17, story 7):
 
@@ -1025,6 +1044,8 @@ crates/nphp/               the nphp program
   src/script_bytecode.rs   both modes: turns a ScriptProgram into
                            instructions
   src/script_interpreter.rs  interpreter mode: runs the instructions
+  src/number_steps.rs      interpreter mode: runs the steps of loops of
+                           whole numbers
   src/script_value.rs      interpreter mode: a value of any type
   src/value_rules.rs       both modes: PHP's rules for values
                            (arithmetic, comparing, printing floats)

@@ -20,6 +20,12 @@ impl OpenedFile {
         OpenedFile::open_path(file_path, 0o2_000_000)
     }
 
+    /// Opens the file at `file_path`, but not when a link is there.
+    pub fn open_unlinked(file_path: &str) -> Option<OpenedFile> {
+        // O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+        OpenedFile::open_path(file_path, 0o400_000 | 0o2_000_000).ok()
+    }
+
     /// Opens what is at `file_path` only to ask for its path.
     fn open_place(file_path: &str) -> Result<OpenedFile, String> {
         // O_PATH | O_CLOEXEC
@@ -82,14 +88,13 @@ impl OpenedFile {
 
     /// The file's bytes; the error is the reason, for a message.
     pub fn read_bytes(&self) -> Result<Vec<u8>, String> {
-        let file_descriptor = self.file_descriptor;
         // fstat: a folder or a device is not read (PHP doesn't); a file or a
         // pipe is.
         let mut stat_bytes = [0u64; 18];
         // Safety: the buffer is 144 bytes, the size of Linux's `struct stat` on
         // x86-64.
         let stat_result =
-            unsafe { call_linux(5, file_descriptor, stat_bytes.as_mut_ptr() as i64, 0) };
+            unsafe { call_linux(5, self.file_descriptor, stat_bytes.as_mut_ptr() as i64, 0) };
         // st_mode, at offset 24 (a fixed index inside the buffer).
         let file_mode = stat_bytes[3] as u32 & 0o170_000;
         if stat_result == 0 && file_mode != 0o100_000 && file_mode != 0o010_000 {
@@ -105,6 +110,12 @@ impl OpenedFile {
             0 if file_mode == 0o100_000 => stat_bytes[6] as usize,
             _ => 0,
         };
+        self.read_sized(file_size)
+    }
+
+    /// The bytes of a file that had `file_size` a moment ago (0 when that
+    /// isn't known).
+    fn read_sized(&self, file_size: usize) -> Result<Vec<u8>, String> {
         let mut file_bytes: Vec<u8> = Vec::new();
         let read_result = loop {
             if file_bytes.len() > MAX_FILE_SIZE {
@@ -122,7 +133,7 @@ impl OpenedFile {
             let read_count = unsafe {
                 call_linux(
                     0,
-                    file_descriptor,
+                    self.file_descriptor,
                     file_bytes.as_mut_ptr().add(file_bytes.len()) as i64,
                     spare_size as i64,
                 )
@@ -207,15 +218,20 @@ impl FileStamp {
         })
     }
 
-    /// Whether the file was left alone long enough.
-    fn is_settled(&self) -> bool {
-        let mut clock_value = [0u64; 2];
-        // clock_gettime(CLOCK_REALTIME_COARSE, value): the clock of the
-        // files' times.
-        // Safety: the value is 16 bytes, the size of `struct timespec`.
-        unsafe { call_linux(228, 5, clock_value.as_mut_ptr() as i64, 0) };
-        self.changed_time[0].saturating_add(SETTLED_SECONDS) < clock_value[0]
+    /// Whether the file was left alone long enough at `file_second`
+    /// ([`read_file_second`]), or at any time after it.
+    fn is_settled(&self, file_second: u64) -> bool {
+        self.changed_time[0].saturating_add(SETTLED_SECONDS) < file_second
     }
+}
+
+/// The seconds of the clock that files' times come from.
+pub fn read_file_second() -> u64 {
+    let mut clock_value = [0u64; 2];
+    // clock_gettime(CLOCK_REALTIME_COARSE, value)
+    // Safety: the value is 16 bytes, the size of `struct timespec`.
+    unsafe { call_linux(228, 5, clock_value.as_mut_ptr() as i64, 0) };
+    clock_value[0]
 }
 
 /// A file that was read before the script started, and what says at each
@@ -231,9 +247,14 @@ pub struct FileCheck {
 }
 
 impl FileCheck {
-    /// Reads the file at `file_path`; `None` when it can't be read, or is
-    /// not a file.
-    pub fn read_file(file_path: &str) -> Option<(FileCheck, Vec<u8>)> {
+    /// Reads the file at `file_path`, which `open_file` opens; `None` when
+    /// it can't be read, or is not a file. `file_second` is
+    /// [`read_file_second`]'s, from now or from before.
+    pub fn read_file(
+        file_path: &str,
+        file_second: u64,
+        open_file: impl FnOnce() -> Option<OpenedFile>,
+    ) -> Option<(FileCheck, Vec<u8>)> {
         if file_path.as_bytes().contains(&0) {
             return None;
         }
@@ -242,8 +263,10 @@ impl FileCheck {
         path_bytes.push(0);
         // The stamp comes first: a file written after it has another.
         let file_stamp = FileStamp::find_stamp(&path_bytes)?;
-        let file_bytes = read_file_bytes(file_path).ok()?;
-        let kept_bytes = (!file_stamp.is_settled()).then(|| file_bytes.clone());
+        let file_bytes = open_file()?
+            .read_sized(file_stamp.file_size as usize)
+            .ok()?;
+        let kept_bytes = (!file_stamp.is_settled(file_second)).then(|| file_bytes.clone());
         Some((
             FileCheck {
                 path_bytes,
@@ -266,7 +289,7 @@ impl FileCheck {
         if read_file_bytes(file_path).as_ref() != Ok(kept_bytes) {
             return false;
         }
-        if file_stamp.is_settled() {
+        if file_stamp.is_settled(read_file_second()) {
             self.file_stamp = file_stamp;
             self.kept_bytes = None;
         }

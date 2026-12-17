@@ -19,8 +19,8 @@ use crate::php_messages::NoticeList;
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
     AssignTarget, CombineOperator, FixedKind, IncludeKind, LogicOperator, MatchArm, NameMap,
-    ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement, SwitchCase, TemplatePart,
-    UnsetScope,
+    ScriptConstant, ScriptExpression, ScriptFile, ScriptProgram, ScriptStatement, SwitchCase,
+    TemplatePart, UnsetScope,
 };
 use crate::value_rules::{
     ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, CastKind, ComparisonOperator, FindKind,
@@ -682,8 +682,9 @@ impl BytecodeProgram {
     }
 }
 
-/// Turns `script_program` into instructions.
-pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
+/// Turns `script_program` into instructions. The statements of its files
+/// go as they are read, so that both are never there whole.
+pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
     let variable_count = script_program.variable_names.count_names() as u32;
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
     block_compiler.unset_scope = script_program.unset_scope.clone();
@@ -708,7 +709,12 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
     // scope that includes it, whose temporary values it shares.
     let file_count = script_program.file_items.len();
     let mut file_block_items: Vec<Option<CodeBlock>> = vec![None; file_count];
-    block_compiler.compile_file_blocks(script_program, None, 0, &mut file_block_items);
+    block_compiler.compile_file_blocks(
+        &mut script_program.file_items,
+        None,
+        0,
+        &mut file_block_items,
+    );
     let name_store_slot = script_program
         .finds_variables_by_name
         .then(|| block_compiler.allocate_temporary());
@@ -739,7 +745,7 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         function_block_items[function_index] = Some(file_count + function_body_items.len());
         function_body_items.push(body_block);
         block_compiler.compile_file_blocks(
-            script_program,
+            &mut script_program.file_items,
             Some(function_index),
             frame_index,
             &mut file_block_items,
@@ -1745,18 +1751,19 @@ impl BlockCompiler {
     /// block starts by switching on the functions it declares.
     fn compile_file_blocks(
         &mut self,
-        script_program: &ScriptProgram,
+        file_items: &mut [ScriptFile],
         frame_function: Option<usize>,
         frame_index: usize,
         file_block_items: &mut [Option<CodeBlock>],
     ) {
-        for (file_index, script_file) in script_program.file_items.iter().enumerate() {
+        for (file_index, script_file) in file_items.iter_mut().enumerate() {
             if script_file.frame_function != frame_function {
                 continue;
             }
             // Room for what most code needs, so that the lists don't grow
             // many times.
-            let instruction_count = script_file.statement_list.len() * 4;
+            let statement_list = core::mem::take(&mut script_file.statement_list);
+            let instruction_count = statement_list.len() * 4;
             self.instruction_items.reserve(instruction_count);
             self.place_items.reserve(instruction_count);
             self.current_file_index = file_index;
@@ -1783,8 +1790,11 @@ impl BlockCompiler {
                     );
                 }
             }
-            self.compile_statement_list(&script_file.statement_list);
-            file_block_items[file_index] = Some(self.take_block(file_index, frame_index));
+            self.compile_statement_list(&statement_list);
+            let mut code_block = self.take_block(file_index, frame_index);
+            code_block.instruction_items.shrink_to_fit();
+            code_block.place_items.shrink_to_fit();
+            file_block_items[file_index] = Some(code_block);
         }
     }
 
@@ -2341,15 +2351,20 @@ impl BlockCompiler {
         }
     }
 
+    /// Prints text outside the tags.
+    fn emit_text(&mut self, text_bytes: Vec<u8>) {
+        let text_index = self.text_items.len() as u32;
+        self.text_items.push(text_bytes);
+        self.emit_instruction(
+            CodeInstruction::PrintText { text_index },
+            InstructionPlace::default(),
+        );
+    }
+
     fn compile_statement(&mut self, script_statement: &ScriptStatement) {
         match script_statement {
             ScriptStatement::PrintText(text_bytes) => {
-                let text_index = self.text_items.len() as u32;
-                self.text_items.push(text_bytes.clone());
-                self.emit_instruction(
-                    CodeInstruction::PrintText { text_index },
-                    InstructionPlace::default(),
-                );
+                self.emit_text(text_bytes.clone());
             }
             ScriptStatement::EchoValue {
                 echo_value,
@@ -5149,12 +5164,12 @@ mod script_bytecode_tests {
     /// The small calls of `every_feature.php` are copied into its loop.
     #[test]
     fn inlines_small_calls() {
-        let script_program = read_script_source(
+        let mut script_program = read_script_source(
             include_bytes!("../../../comparison/same_output/every_feature.php"),
             "every_feature.php",
         )
         .expect("valid");
-        let bytecode_program = compile_bytecode(&script_program);
+        let bytecode_program = compile_bytecode(&mut script_program);
         let instruction_items = &bytecode_program.block_items[0].instruction_items;
         let find_slot = |variable_name: &str| {
             script_program
@@ -5272,12 +5287,12 @@ mod script_bytecode_tests {
     /// another or loops, runs as a call.
     #[test]
     fn inline_calls_with_care() {
-        let script_program = read_script_source(
+        let mut script_program = read_script_source(
             b"<?php\nfunction join_pair($first_value, $second_value) { return $first_value . $second_value; }\nfunction read_unset() { return $missing_value; }\nfunction call_other() { return join_pair(1, 2); }\nfunction count_up($limit_value) { while ($limit_value > 0) { $limit_value--; } return 1; }\n$a = 1;\necho join_pair($a, $a = 7), read_unset(), call_other(), count_up(3);\n",
             "inline.php",
         )
         .expect("valid");
-        let bytecode_program = compile_bytecode(&script_program);
+        let bytecode_program = compile_bytecode(&mut script_program);
         let instruction_items = &bytecode_program.block_items[0].instruction_items;
         // $a is copied into the parameter before `$a = 7`.
         assert_eq!(
@@ -5300,12 +5315,12 @@ mod script_bytecode_tests {
     /// and the jump back.
     #[test]
     fn compiles_random_sum_tightly() {
-        let script_program = read_script_source(
+        let mut script_program = read_script_source(
             b"<?php\n$sum = 0;\nfor ($i = 0; $i < 10000000; $i++) {\n    $sum = $sum + rand(1, 10);\n}\necho $sum;\n",
             "loop_sum.php",
         )
         .expect("valid");
-        let bytecode_program = compile_bytecode(&script_program);
+        let bytecode_program = compile_bytecode(&mut script_program);
         // $sum is slot 0, $i slot 1, the rand() value slot 2.
         assert_eq!(
             bytecode_program.block_items[0].instruction_items,
@@ -5358,10 +5373,10 @@ mod script_bytecode_tests {
     /// only if it runs.
     #[test]
     fn folds_constant_arithmetic() {
-        let script_program =
+        let mut script_program =
             read_script_source(b"<?php $a = -1.5 * 2 + 7 % 4; $b = 1 / 0;", "t.php")
                 .expect("valid");
-        let bytecode_program = compile_bytecode(&script_program);
+        let bytecode_program = compile_bytecode(&mut script_program);
         let instruction_items = &bytecode_program.block_items[0].instruction_items;
         // -1.5 * 2 + 7 % 4 is the float 0.
         let CodeInstruction::CopyValue {

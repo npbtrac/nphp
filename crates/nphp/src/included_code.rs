@@ -185,7 +185,7 @@ mod included_code_tests {
         PASSED_PER_KEPT,
     };
     use crate::scope_names::ScopeNames;
-    use crate::source_files::FileCheck;
+    use crate::source_files::{FileCheck, OpenedFile, read_file_second};
     use std::rc::Rc;
 
     fn list_scopes(scope_count: usize) -> Vec<Rc<ScopeNames>> {
@@ -213,7 +213,12 @@ mod included_code_tests {
             real_path: &file_path,
             scope_names: &scope_items[scope_index],
         };
-        let read_check = || FileCheck::read_file(&file_path).expect("a file").0;
+        let read_check = || {
+            let open_file = || OpenedFile::open_file(&file_path).ok();
+            FileCheck::read_file(&file_path, read_file_second(), open_file)
+                .expect("a file")
+                .0
+        };
         let mut included_code = IncludedCode::default();
         for scope_index in 0..=MAX_FILE_PIECES {
             included_code.keep_code(
