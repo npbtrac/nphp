@@ -1,1 +1,0 @@
-<strong> Value is <?php echo $shown_number ?>

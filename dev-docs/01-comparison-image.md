@@ -11,7 +11,7 @@ image, so anyone gets the same comparison with one command.
 |---|---|
 | `comparison/script-epic-12.php` | everything epic 12 built but `include`, in 1,000,000 turns |
 | `comparison/script-epic-12-include.php`, `parts-epic-12-include/` | 100 files that include each other, each included once |
-| `comparison/script-overall.php`, `parts-epic-12/` | some of what each epic built, in 1,000,000 turns |
+| `comparison/script-overall.php` | some of what each epic built, in 1,000,000 turns |
 | `comparison/script-web.php`, `view.php` | the page for the web servers: it adds two `rand(1, 100)` and echoes `include('view.php')`, which prints `<strong> Value is <sum>`; PHP then prints `1`, what `include` returns |
 | `docker/Dockerfile` | the image |
 | `comparison/check_image.sh` | checks the image: the versions, and that PHP gives right answers |

@@ -1068,7 +1068,7 @@ fn read_random_sources() -> RandomSources {
     let comparison_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../comparison");
     let mut script_items = Vec::new();
     let mut include_items = Vec::new();
-    for folder_name in ["same_output", "parts-epic-12", "parts-epic-12-include", "."] {
+    for folder_name in ["same_output", "parts-epic-12-include", "."] {
         let mut entry_paths: Vec<PathBuf> = std::fs::read_dir(comparison_folder.join(folder_name))
             .expect("the comparison's scripts")
             .map(|folder_entry| folder_entry.expect("a file").path())
@@ -1082,7 +1082,7 @@ fn read_random_sources() -> RandomSources {
                 .unwrap_or_default()
                 .to_string();
             let file_bytes = std::fs::read(&entry_path).expect("a script");
-            if file_name.ends_with(".inc") || folder_name.starts_with("parts-epic-12") {
+            if file_name.ends_with(".inc") || folder_name.starts_with("parts-") {
                 include_items.push((file_name, file_bytes));
             } else if file_name.ends_with(".php") && file_name != "time_limit.php" {
                 // The time limits a script sets would let it run long.

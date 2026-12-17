@@ -384,14 +384,13 @@ fn compare_scripts_with_php() {
     // The scripts and their parts run in a folder of their own.
     let program_folder =
         std::env::temp_dir().join(format!("nphp-comparison-{}", std::process::id()));
-    for folder_name in ["parts-epic-12", "parts-epic-12-include"] {
-        let include_folder = program_folder.join(folder_name);
-        std::fs::create_dir_all(&include_folder).expect("a folder");
-        for folder_entry in std::fs::read_dir(comparison_folder.join(folder_name)).expect("files") {
-            let source_path = folder_entry.expect("a file").path();
-            let file_name = source_path.file_name().expect("a name");
-            std::fs::copy(&source_path, include_folder.join(file_name)).expect("a copy");
-        }
+    let folder_name = "parts-epic-12-include";
+    let include_folder = program_folder.join(folder_name);
+    std::fs::create_dir_all(&include_folder).expect("a folder");
+    for folder_entry in std::fs::read_dir(comparison_folder.join(folder_name)).expect("files") {
+        let source_path = folder_entry.expect("a file").path();
+        let file_name = source_path.file_name().expect("a name");
+        std::fs::copy(&source_path, include_folder.join(file_name)).expect("a copy");
     }
     let program_folder = program_folder.canonicalize().expect("the folder");
     let folder_text = program_folder.to_str().expect("utf-8");

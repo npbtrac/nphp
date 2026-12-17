@@ -1,11 +1,13 @@
 <?php
 // Some of what each epic built, together in a loop of 1,000,000 turns.
-// Each epic adds its lines. Every number comes from rand().
+// Each epic adds its lines. Every number comes from rand(). include has
+// a script of its own: a file is slowest the first time, and a loop would
+// only show the times after it.
 $number_total = 0;
 $number_check = 0;
-$include_total = 0;
+$turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
-    // Epic 12: rand, +, ++, for, <, echo, text outside the tags, include.
+    // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
     $first_number = rand(-1000000, -1) + rand(0, 1000000);
     $shown_number = rand(1, 100) + rand(1, 100);
     $number_total = $number_total + $first_number + $shown_number;
@@ -19,7 +21,7 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     echo $first_number;
     ?> first
 <?php
-    $include_total = $include_total + include('parts-epic-12/view.php');
+    $turn_count++;
 }
 ?>
 
@@ -31,4 +33,6 @@ echo $number_check;
 ?>
 
 <?php
-echo $include_total;
+echo $turn_count;
+?> <?php
+echo $turn_index;
