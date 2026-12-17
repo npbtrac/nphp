@@ -3653,9 +3653,13 @@ pub fn find_canonical_path(file_path: &str) -> String {
 /// be found.
 #[cfg(not(nphp_runtime))]
 pub fn follow_path(file_path: &str) -> Option<String> {
-    std::fs::canonicalize(file_path)
-        .ok()
-        .map(|canonical_path| canonical_path.to_string_lossy().into_owned())
+    // Three calls of Linux's; the standard library takes one for each
+    // folder of the path, but needs no `/proc`.
+    crate::source_files::follow_path(file_path).or_else(|| {
+        std::fs::canonicalize(file_path)
+            .ok()
+            .map(|canonical_path| canonical_path.to_string_lossy().into_owned())
+    })
 }
 
 #[cfg(nphp_runtime)]

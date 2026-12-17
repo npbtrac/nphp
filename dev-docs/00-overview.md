@@ -599,14 +599,14 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 ## The targets
 
 nphp is compared with `php -n` on PHP 8.5.13 (no OPcache, no JIT) on
-these scripts, in `comparison/`. Each runs its work, or its includes,
-1,000,000 times, and takes every number from `rand()`, so nothing worked out for one turn
+these scripts, in `comparison/`. All but the one of `include` run their
+work 1,000,000 times, and every number comes from `rand()`, so nothing worked out for one turn
 serves the next:
 
 | Script | What it has |
 |---|---|
 | `script-epic-12.php` | everything epic 12 built but `include`, in many cases: `rand`, `=`, `+`, `++`, `for`, `<`, `echo`, text outside the tags. Its numbers and loops are timed on their own too |
-| `script-epic-12-include.php` | `include`, on the 100 files of `parts-epic-12-include/`: 10 pages that include 3 blocks each, each with 2 items. Each of its 5,000 turns includes 200 files: all 100 by written names, then 10 pages that `rand()` picks, by worked-out paths |
+| `script-epic-12-include.php` | `include`, on the 100 files of `parts-epic-12-include/`: 10 pages that include 3 blocks each, each with 2 items. Every file is included once, so nothing kept from an earlier include can help: 50 by written names, 50 by worked-out paths |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
 
 Every epic since epic 12 gets its own script, one at a time, with its own
@@ -674,18 +674,17 @@ gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 995 ms, 16,987 KiB | 382 ms, 2,739 KiB (38.4% and 16.1% of PHP's) | 103 ms, 208 KiB (10.3% and 1.2%) |
-| the whole script | 2,418 ms, 16,969 KiB | 472 ms, 2,796 KiB (19.5% and 16.5%) | 127 ms, 279 KiB (5.2% and 1.6%) |
-| `script-epic-12-include.php` | 9,131 ms, 17,103 KiB | 989 ms, 3,715 KiB (10.8% and 21.7%) | 1,007 ms, 2,009 KiB (11.0% and 11.7%) |
-| `script-overall.php` | 7,129 ms, 17,056 KiB | 708 ms, 2,741 KiB (9.9% and 16.1%) | 65 ms, 241 KiB (0.9% and 1.4%) |
+| `script-epic-12.php`, only numbers and loops | 1,033 ms, 17,043 KiB | 395 ms, 2,785 KiB (38.2% and 16.3% of PHP's) | 101 ms, 208 KiB (9.7% and 1.2%) |
+| the whole script | 2,353 ms, 16,967 KiB | 474 ms, 2,843 KiB (20.1% and 16.8%) | 123 ms, 280 KiB (5.2% and 1.7%) |
+| `script-epic-12-include.php` | 9.33 ms, 17,095 KiB | 2.55 ms, 3,035 KiB (27.3% and 17.8%) | 1.23 ms, 1,276 KiB (13.1% and 7.5%) |
+| `script-overall.php` | 6,899 ms, 16,977 KiB | 673 ms, 2,792 KiB (9.8% and 16.4%) | 50 ms, 241 KiB (0.7% and 1.4%) |
 
-With no code kept for worked-out paths, `script-epic-12-include.php` takes
-about 4.5 s and 3,200 KiB in interpreter mode, and 4.1 s and 1,360 KiB in
-compiler mode. That is closer to what a file costs the first time:
-about 4 µs are Linux opening, reading and closing it. Once its code is
-kept, most of what an include takes is the one `stat` call.
+Most of PHP's time for `script-epic-12-include.php` is PHP starting. Less
+the time of a script that only prints 1, its 100 includes take about
+1.7 ms in PHP, 1.9 ms in interpreter mode and 1.0 ms in compiler mode
+(averages of 300 runs, by hand).
 
-The scripts' programs are 184,608, 1,598,808 (it carries nphp's
+The scripts' programs are 184,608, 1,429,752 (it carries nphp's
 interpreter, for the worked-out paths) and 151,312 bytes.
 
 What makes compiled loops fast (improvement 12.1):

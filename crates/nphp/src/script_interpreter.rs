@@ -7941,20 +7941,27 @@ pub(crate) fn run_eval_in(
                 let include_name = copy_path_text(path_bytes);
                 let include_path = resolve_include_path(eval_place.file_path, &include_name);
                 // PHP opens a file by its real path, once it knows it.
-                let (real_path, was_included, is_path_known) = {
+                let (real_path, was_included, is_path_known, opened_file) = {
                     let shared_world = &mut *shared_world.borrow_mut();
-                    match shared_world.path_store.find_real_path(&include_path) {
+                    let (real_path, opened_file) =
+                        shared_world.path_store.find_real_path(&include_path);
+                    match real_path {
                         Some(real_path) => {
                             let was_included =
                                 shared_world.included_store.mark_included(&real_path);
-                            (real_path, was_included, true)
+                            (real_path, was_included, true, opened_file)
                         }
                         // Only a file that is there is included; one the
                         // program carries may be nowhere else.
                         None => {
                             let was_included =
                                 shared_world.included_store.is_included(&include_path);
-                            (include_path.as_str().into(), was_included, false)
+                            (
+                                include_path.as_str().into(),
+                                was_included,
+                                false,
+                                opened_file,
+                            )
                         }
                     }
                 };
@@ -7991,7 +7998,13 @@ pub(crate) fn run_eval_in(
                 };
                 let (file_check, read_result) = match checked_file {
                     Some((file_check, source_bytes)) => (Some(file_check), Ok(source_bytes)),
-                    None => (None, read_file_bytes(&include_path)),
+                    None => (
+                        None,
+                        match opened_file {
+                            Some(opened_file) => opened_file.read_bytes(),
+                            None => read_file_bytes(&include_path),
+                        },
+                    ),
                 };
                 let source_bytes = match read_result {
                     Ok(source_bytes) => source_bytes,

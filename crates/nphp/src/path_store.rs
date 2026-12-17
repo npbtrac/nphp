@@ -4,7 +4,7 @@
 
 use crate::script_program::NameMap;
 use crate::script_reader::follow_path;
-use crate::source_files::{ClockLook, read_current_second};
+use crate::source_files::{ClockLook, OpenedFile, read_current_second};
 use alloc::rc::Rc;
 use alloc::string::String;
 
@@ -21,18 +21,27 @@ pub(crate) struct PathStore {
 }
 
 impl PathStore {
-    /// The real path of the file at `file_path`; `None` when there is
-    /// none.
-    pub(crate) fn find_real_path(&mut self, file_path: &str) -> Option<Rc<str>> {
+    /// The real path of the file at `file_path`, `None` when there is
+    /// none; and the file, when it was opened to find it.
+    pub(crate) fn find_real_path(
+        &mut self,
+        file_path: &str,
+    ) -> (Option<Rc<str>>, Option<OpenedFile>) {
         let current_second = read_current_second(&mut self.last_look);
         if let Some((real_path, found_second)) = self.path_items.get(file_path)
             && current_second.wrapping_sub(*found_second) < KEPT_SECONDS
         {
-            return Some(Rc::clone(real_path));
+            return (Some(Rc::clone(real_path)), None);
         }
-        let real_path: Rc<str> = follow_path(file_path)?.into();
+        let opened_file = OpenedFile::open_file(file_path).ok();
+        let opened_path = opened_file.as_ref().and_then(OpenedFile::find_path);
+        // A file that can't be read has a path too.
+        let Some(real_path) = opened_path.or_else(|| follow_path(file_path)) else {
+            return (None, opened_file);
+        };
+        let real_path: Rc<str> = real_path.into();
         self.keep_path(file_path, Rc::clone(&real_path), current_second);
-        Some(real_path)
+        (Some(real_path), opened_file)
     }
 
     /// Keeps the real path of a file that was included without this
@@ -69,12 +78,12 @@ mod path_store_tests {
         let link_path = test_folder.join("link.php");
         let link_text = link_path.to_str().expect("a path in UTF-8");
         let mut path_store = PathStore::default();
-        assert_eq!(path_store.find_real_path(link_text), None);
+        assert_eq!(path_store.find_real_path(link_text).0, None);
         for file_name in ["first.php", "second.php"] {
             std::fs::write(test_folder.join(file_name), "").expect("test file");
             let _ = std::fs::remove_file(&link_path);
             std::os::unix::fs::symlink(file_name, &link_path).expect("a link");
-            let real_path = path_store.find_real_path(link_text).expect("a file");
+            let real_path = path_store.find_real_path(link_text).0.expect("a file");
             assert!(real_path.ends_with("/first.php"), "{real_path}");
         }
         let _ = std::fs::remove_dir_all(&test_folder);

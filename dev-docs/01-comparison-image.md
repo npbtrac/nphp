@@ -10,7 +10,7 @@ image, so anyone gets the same comparison with one command.
 | File | What it is |
 |---|---|
 | `comparison/script-epic-12.php` | everything epic 12 built but `include`, in 1,000,000 turns |
-| `comparison/script-epic-12-include.php`, `parts-epic-12-include/` | 1,000,000 includes of 100 files that include each other |
+| `comparison/script-epic-12-include.php`, `parts-epic-12-include/` | 100 files that include each other, each included once |
 | `comparison/script-overall.php`, `parts-epic-12/` | some of what each epic built, in 1,000,000 turns |
 | `comparison/script-web.php`, `view.php` | the page for the web servers: it adds two `rand(1, 100)` and echoes `include('view.php')`, which prints `<strong> Value is <sum>`; PHP then prints `1`, what `include` returns |
 | `docker/Dockerfile` | the image |
@@ -61,9 +61,9 @@ The second command prints one `ok:` line per check, for example:
 ok: PHP: 8.5.13
 ok: php -n's OPcache and JIT: false jit=disable
 ok: PHP-FPM: PHP 8.5.13 (fpm-fcgi)
-ok: php -n script-epic-12.php: 1000000 turns
-ok: php -n script-epic-12-include.php: 1000000 turns
-ok: php -n script-overall.php: 1000000 turns
+ok: php -n script-epic-12.php: 1000000
+ok: php -n script-epic-12-include.php: 100
+ok: php -n script-overall.php: 1000000
 ok: php -n script-web.php: <strong> Value is 531
 ```
 

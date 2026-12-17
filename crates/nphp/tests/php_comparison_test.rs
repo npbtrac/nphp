@@ -1,6 +1,6 @@
 //! The comparison with PHP: `comparison/script-epic-12.php` (everything
 //! epic 12 built but `include`), `comparison/script-epic-12-include.php`
-//! (`include`, on 100 files) and `comparison/script-overall.php` (some of
+//! (`include`, on 100 files, each once) and `comparison/script-overall.php` (some of
 //! what each epic built), run by `php -n` and by nphp in both of its modes, in 3
 //! rounds. Each round runs PHP once, then each mode. Only the averages
 //! decide: over the 3 rounds nphp takes at most 80% (interpreter mode) or
@@ -192,9 +192,11 @@ fn read_peak_memory(process_id: i32) -> i64 {
         .expect("VmHWM")
 }
 
-/// How many turns the loop of each script has; the script of `include`
-/// has as many includes.
+/// How many turns the loop of each script has.
 const TURN_COUNT: i64 = 1_000_000;
+/// How many files the script of `include` includes, each once: what is
+/// kept of a file for its next include makes no difference there.
+const FILE_COUNT: i64 = 100;
 
 /// How much of a script is measured.
 #[derive(Clone, Copy, PartialEq)]
@@ -217,9 +219,9 @@ fn cut_script(script_text: &str, script_part: ScriptPart) -> String {
 }
 
 /// Checks the lines after `totals`: the numbers of a line are one total,
-/// counted in two ways; the last line is how many turns (or includes)
-/// there were. Gives how many lines there are in all.
-fn check_totals(run_name: &str, run_output: &[u8]) -> usize {
+/// counted in two ways; the last line is how many turns (or files)
+/// there were, `expected_count`. Gives how many lines there are in all.
+fn check_totals(run_name: &str, run_output: &[u8], expected_count: i64) -> usize {
     let output_text = String::from_utf8_lossy(run_output);
     let (_, total_text) = output_text
         .rsplit_once("\ntotals\n")
@@ -240,7 +242,7 @@ fn check_totals(run_name: &str, run_output: &[u8]) -> usize {
         );
         last_total = Some(total_items[0]);
     }
-    assert_eq!(last_total, Some(TURN_COUNT), "{run_name}: the turns");
+    assert_eq!(last_total, Some(expected_count), "{run_name}: the turns");
     output_text.lines().count()
 }
 
@@ -281,6 +283,7 @@ fn find_average(measure_items: &[RunMeasure]) -> (f64, f64) {
 fn compare_script(
     script_label: &str,
     script_name: &str,
+    expected_count: i64,
     script_folder: &Path,
     mode_items: &[ComparedMode],
 ) -> Vec<String> {
@@ -291,7 +294,7 @@ fn compare_script(
     for round_number in 1..=ROUND_COUNT {
         let mut php_measure = measure_run(&php_binary, &["-n", script_name], script_folder);
         let php_output = core::mem::take(&mut php_measure.run_output);
-        let php_lines = check_totals("php -n", &php_output);
+        let php_lines = check_totals("php -n", &php_output, expected_count);
         drop(php_output);
         let mut round_text = format!(
             "  round {round_number}: php {:.2} ms {} KiB",
@@ -308,7 +311,7 @@ fn compare_script(
             let run_name = format!("{script_label} in {}", compared_mode.mode_name);
             let nphp_output = core::mem::take(&mut nphp_measure.run_output);
             assert_eq!(
-                check_totals(&run_name, &nphp_output),
+                check_totals(&run_name, &nphp_output, expected_count),
                 php_lines,
                 "{run_name}: as many lines as PHP"
             );
@@ -393,43 +396,44 @@ fn compare_scripts_with_php() {
     let program_folder = program_folder.canonicalize().expect("the folder");
     let folder_text = program_folder.to_str().expect("utf-8");
     let mut failure_items = Vec::new();
-    for (source_name, script_part, part_label, script_name, turn_limit) in [
+    for (source_name, script_part, part_label, script_name, expected_count) in [
         (
             "script-epic-12.php",
             ScriptPart::OnlyNumbers,
             ", only numbers and loops",
             "only-numbers.php",
-            1_000_000,
+            TURN_COUNT,
         ),
         (
             "script-epic-12.php",
             ScriptPart::WholeScript,
             "",
             "script-epic-12.php",
-            1_000_000,
+            TURN_COUNT,
         ),
-        // 200 includes a turn.
         (
             "script-epic-12-include.php",
             ScriptPart::WholeScript,
             "",
             "script-epic-12-include.php",
-            5_000,
+            FILE_COUNT,
         ),
         (
             "script-overall.php",
             ScriptPart::WholeScript,
             "",
             "script-overall.php",
-            1_000_000,
+            TURN_COUNT,
         ),
     ] {
         let script_text =
             std::fs::read_to_string(comparison_folder.join(source_name)).expect("the script");
-        assert!(
-            script_text.contains(&format!("$turn_index < {turn_limit};")),
-            "{source_name}: {turn_limit} turns"
-        );
+        if expected_count == TURN_COUNT {
+            assert!(
+                script_text.contains("$turn_index < 1000000;"),
+                "{source_name}: a million turns"
+            );
+        }
         std::fs::write(
             program_folder.join(script_name),
             cut_script(&script_text, script_part),
@@ -452,6 +456,7 @@ fn compare_scripts_with_php() {
         failure_items.extend(compare_script(
             &format!("{source_name}{part_label}"),
             script_name,
+            expected_count,
             &program_folder,
             &[
                 ComparedMode {

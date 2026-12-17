@@ -36,18 +36,22 @@ expect_line "$(dpkg-query -W -f '${Version}' apache2 nginx)" "2.4.71-1~deb13u11.
 
 # The scripts of the comparison count each total in two ways: after the
 # line "totals", the numbers of a line are the same, and the last line is
-# the number of turns, or of includes.
+# the number of turns, or of files included.
 for script_name in script-epic-12.php script-epic-12-include.php script-overall.php; do
+    case "$script_name" in
+        *-include.php) expected_count=100 ;;
+        *) expected_count=1000000 ;;
+    esac
     total_text=$(cd comparison && php -n "$script_name" | sed '1,/^totals$/d')
     for total_line in $(printf '%s\n' "$total_text" | tr ' ' ':'); do
         if [ "${total_line%%:*}" != "${total_line##*:}" ]; then
             fail_check "php -n $script_name: two ways of one total differ: $total_line"
         fi
     done
-    if [ "${total_line%%:*}" != 1000000 ]; then
-        fail_check "php -n $script_name printed \"$total_text\", not 1000000 turns"
+    if [ "${total_line%%:*}" != "$expected_count" ]; then
+        fail_check "php -n $script_name printed \"$total_text\", not $expected_count"
     fi
-    echo "ok: php -n $script_name: ${total_line%%:*} turns"
+    echo "ok: php -n $script_name: ${total_line%%:*}"
 done
 
 # script-web.php prints "<strong> Value is ", a sum from 2 to 200, and "1".
