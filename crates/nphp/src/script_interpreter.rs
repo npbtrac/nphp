@@ -34,13 +34,14 @@ use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, JOINED_PART_COUNT,
     MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, StoredOperand, ValueOperand, compile_bytecode,
-    find_character_jump, find_jump_target, list_operands, replace_operand, view_constant,
+    find_character_jump, find_jump_target, list_operands, read_direct_program, replace_operand,
+    view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
 use crate::script_reader::{
-    is_php_constant, is_php_function, name_include_file, read_eval_code, read_file_bytes,
-    read_included_code, resolve_include_path,
+    is_php_constant, is_php_function, name_include_file, open_eval_code, read_eval_code,
+    read_file_bytes, read_included_code, resolve_include_path,
 };
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
@@ -382,6 +383,14 @@ fn prepare_program(mut script_program: ScriptProgram) -> PreparedProgram {
             function_body.statement_list = Vec::new();
         }
     }
+    prepare_bytecode(script_program, bytecode_program)
+}
+
+/// [`prepare_program`], once a program is turned into instructions.
+fn prepare_bytecode(
+    script_program: ScriptProgram,
+    bytecode_program: BytecodeProgram,
+) -> PreparedProgram {
     // The values written in the program, then the texts of its
     // `__FILE__` and `__DIR__` ([`CodeInstruction::LoadPlacePath`]).
     let constant_values = bytecode_program
@@ -7812,14 +7821,28 @@ pub(crate) fn run_eval_in(
                         "{}({}) : eval()'d code",
                         eval_place.file_path, eval_place.line_number
                     );
-                    let eval_program = read_eval_code(
-                        code_bytes,
+                    let direct_program = read_direct_program(
+                        &open_eval_code(code_bytes),
                         &code_name,
-                        &code_path,
+                        (&code_path, &code_path),
                         &eval_scope.variable_names,
-                    )
-                    .map_err(|script_error| stop_at_reading(script_error, code_path.clone()))?;
-                    let prepared_program = Rc::new(prepare_program(eval_program));
+                    );
+                    let prepared_program = Rc::new(match direct_program {
+                        Some((eval_program, bytecode_program)) => {
+                            prepare_bytecode(eval_program, bytecode_program)
+                        }
+                        None => prepare_program(
+                            read_eval_code(
+                                code_bytes,
+                                &code_name,
+                                &code_path,
+                                &eval_scope.variable_names,
+                            )
+                            .map_err(|script_error| {
+                                stop_at_reading(script_error, code_path.clone())
+                            })?,
+                        ),
+                    });
                     if shared_world.borrow_mut().is_eval_repeated(code_bytes) {
                         shared_world.borrow_mut().keep_eval_program(
                             EvalKey {
@@ -7903,13 +7926,28 @@ pub(crate) fn run_eval_in(
                 },
             };
             let file_name = name_include_file(eval_place.file_name, &include_name);
-            let included_program = read_included_code(
+            let direct_program = read_direct_program(
                 &source_bytes,
                 &file_name,
                 (&include_path, &real_path),
                 &eval_scope.variable_names,
-            )
-            .map_err(|script_error| stop_at_reading(script_error, String::from(&*real_path)))?;
+            );
+            let included_program = match direct_program {
+                Some((included_program, bytecode_program)) => {
+                    prepare_bytecode(included_program, bytecode_program)
+                }
+                None => prepare_program(
+                    read_included_code(
+                        &source_bytes,
+                        &file_name,
+                        (&include_path, &real_path),
+                        &eval_scope.variable_names,
+                    )
+                    .map_err(|script_error| {
+                        stop_at_reading(script_error, String::from(&*real_path))
+                    })?,
+                ),
+            };
             let mut crossing_text = String::from(include_word);
             crossing_text.push('(');
             let _ = write_trace_value(
@@ -7918,7 +7956,7 @@ pub(crate) fn run_eval_in(
             );
             crossing_text.push(')');
             (
-                Rc::new(prepare_program(included_program)),
+                Rc::new(included_program),
                 ScriptValue::IntegerNumber(1),
                 crossing_text,
             )

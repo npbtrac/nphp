@@ -220,7 +220,7 @@ const fn find_operator_ranges() -> [(u8, u8); 128] {
 
 /// The names a cast may have, each with the one PHP gives it. Where they
 /// differ, PHP 8.5 deprecates the first.
-const CAST_NAME_ITEMS: &[(&str, &str)] = &[
+pub(crate) const CAST_NAME_ITEMS: &[(&str, &str)] = &[
     ("int", "int"),
     ("integer", "int"),
     ("float", "float"),
@@ -1605,7 +1605,7 @@ const fn find_plain_kinds() -> [PlainKind; 256] {
 /// all ASCII. Sixteen are looked at in a few steps: the end of a name is
 /// nothing the processor could guess.
 #[inline]
-fn measure_name_bytes(name_bytes: &[u8]) -> (usize, bool) {
+pub(crate) fn measure_name_bytes(name_bytes: &[u8]) -> (usize, bool) {
     use core::arch::x86_64::{
         __m128i, _mm_add_epi8, _mm_cmpeq_epi8, _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8,
         _mm_or_si128, _mm_set1_epi8,
@@ -1650,7 +1650,7 @@ fn measure_name_bytes(name_bytes: &[u8]) -> (usize, bool) {
 /// How many of the first bytes are blank, one at least, and how many of
 /// them end a line: up to 16 at once.
 #[inline]
-fn measure_blank_bytes(blank_bytes: &[u8]) -> (usize, u32) {
+pub(crate) fn measure_blank_bytes(blank_bytes: &[u8]) -> (usize, u32) {
     use core::arch::x86_64::{
         __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
     };
@@ -1703,7 +1703,7 @@ fn read_plain_digits(number_bytes: &[u8]) -> Option<(i64, usize)> {
 }
 
 /// Whether each byte can be in a name, after its first.
-static NAME_BYTE_ITEMS: [bool; 256] = find_name_bytes();
+pub(crate) static NAME_BYTE_ITEMS: [bool; 256] = find_name_bytes();
 
 const fn find_name_bytes() -> [bool; 256] {
     let mut name_byte_items = [false; 256];

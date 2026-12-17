@@ -35,6 +35,8 @@ mod program_settings;
 #[path = "../src/source_lexer.rs"]
 #[allow(dead_code)]
 mod source_lexer;
+#[path = "../src/direct_lexer.rs"]
+mod direct_lexer;
 #[path = "../src/source_words.rs"]
 mod source_words;
 #[path = "../src/script_error.rs"]

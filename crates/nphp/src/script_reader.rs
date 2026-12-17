@@ -101,8 +101,7 @@ pub fn read_eval_code(
     code_path: &str,
     variable_names: &Rc<ScopeNames>,
 ) -> Result<ScriptProgram, ScriptError> {
-    let mut source_bytes = b"<?php ".to_vec();
-    source_bytes.extend_from_slice(code_bytes);
+    let source_bytes = open_eval_code(code_bytes);
     let mut program_reader = ProgramReader::create_reader();
     // Its path names no file, and the file's part is already its real
     // path: nothing to look for on the disk.
@@ -113,6 +112,15 @@ pub fn read_eval_code(
         (code_name, code_path),
         variable_names,
     )
+}
+
+/// The code `eval` runs as a file has it: after a tag.
+pub fn open_eval_code(code_bytes: &[u8]) -> Vec<u8> {
+    const OPEN_TAG: &[u8] = b"<?php ";
+    let mut source_bytes = Vec::with_capacity(OPEN_TAG.len() + code_bytes.len());
+    source_bytes.extend_from_slice(OPEN_TAG);
+    source_bytes.extend_from_slice(code_bytes);
+    source_bytes
 }
 
 /// Reads a file an include with a worked-out path names (at

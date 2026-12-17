@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod direct_lexer;
 mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
 mod name_hasher;

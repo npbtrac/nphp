@@ -40,6 +40,8 @@ fn main() {
         "src/scope_names.rs",
         "src/path_store.rs",
         "src/small_blocks.rs",
+        "src/direct_lexer.rs",
+        "src/direct_reader.rs",
         "src/script_reader.rs",
         "src/script_bytecode.rs",
         "src/script_value.rs",
