@@ -6,6 +6,7 @@ Zend/tests/bug29890.phpt
 Zend/tests/bug32428.phpt
 Zend/tests/bug34786.phpt
 Zend/tests/bug36568.phpt
+Zend/tests/bug38211.phpt
 Zend/tests/bug43053.phpt
 Zend/tests/bug47596.phpt
 Zend/tests/bug53632.phpt
@@ -33,6 +34,10 @@ Zend/tests/oss_fuzz_447521098.phpt
 Zend/tests/oss_fuzz_64209.phpt
 Zend/tests/php_tag_only.phpt
 Zend/tests/ternary_associativity.phpt
+Zend/tests/unset/bug24773.phpt
+Zend/tests/unset/unset_cv01.phpt
+Zend/tests/unset/unset_cv03.phpt
+Zend/tests/unset/unset_cv04.phpt
 Zend/tests/zend_ini/gh16886.phpt
 Zend/tests/zend_ini/gh16892.phpt
 ext/opcache/tests/bug73668.phpt

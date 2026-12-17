@@ -352,6 +352,115 @@ fn survive_hostile_code() {
     ]);
 }
 
+/// Casts, `isset`, `empty` and `unset` (epic 17, story 6): nested without
+/// end, of thousands of variables, of offsets of offsets, and a value
+/// taken away and made again in every turn.
+#[test]
+fn survive_hostile_checks() {
+    check_hostile_cases(vec![
+        create_case(
+            "deep-casts-file",
+            &format!("<?php\necho {}1;\n", "(int) (string) ".repeat(100_000)),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "deep-casts-eval",
+            "<?php\n$code = 'return ';\nfor ($i = 0; $i < 100000; $i++) { $code .= '(float)'; }\necho eval($code . '$i;');\n",
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "casts-at-limit",
+            &format!(
+                "<?php\n$a = '7'; echo {}$a;\n",
+                "(int) (string) ".repeat(450)
+            ),
+            (0, "7"),
+        ),
+        create_case(
+            "deep-empty-file",
+            &format!(
+                "<?php\necho {}1{};\n",
+                "empty(".repeat(100_000),
+                ")".repeat(100_000)
+            ),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "empty-at-limit",
+            &format!(
+                "<?php\n$a = 0; echo {}$a{};\n",
+                "empty(".repeat(901),
+                ")".repeat(901)
+            ),
+            (0, "1"),
+        ),
+        create_case(
+            "deep-offsets-file",
+            &format!("<?php\necho isset($a{});\n", "[0]".repeat(100_000)),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "deep-unset-offsets-file",
+            &format!("<?php\nunset($a{});\n", "[0]".repeat(100_000)),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "offsets-at-limit",
+            &format!(
+                "<?php\n$a = 'a'; $n = null; echo isset($a{0}) ? 1 : 2, $u{0} ?? 3; unset($n{0}); echo 4;\n",
+                "[0]".repeat(900)
+            ),
+            (0, "134"),
+        ),
+        create_case(
+            "many-checked-variables",
+            &format!(
+                "<?php\n{0} echo isset({1}$v0) ? 1 : 2; unset({1}$v0); echo isset({1}$v0) ? 1 : 2, $v1 ?? 'gone', $v19999 ?? 'gone';\n",
+                (0..20_000)
+                    .map(|item_number| format!("$v{item_number} = 1;"))
+                    .collect::<String>(),
+                (0..20_000)
+                    .map(|item_number| format!("$v{item_number}, "))
+                    .collect::<String>(),
+            ),
+            (0, "12gonegone"),
+        ),
+        create_case(
+            "many-unset-in-branches",
+            &format!(
+                "<?php\n$q = 1; {} echo $v0 ?? 'gone', $v1999;\n",
+                (0..2_000)
+                    .map(|item_number| format!(
+                        "$v{item_number} = 5; if ($q) {{ unset($v{}); }} ",
+                        item_number / 2
+                    ))
+                    .collect::<String>(),
+            ),
+            (0, "gone5"),
+        ),
+        create_case(
+            "text-taken-away-in-loop",
+            "<?php\nini_set('memory_limit', '4M');\n$t = 'abcdefgh'; for ($i = 0; $i < 16; $i++) { $t .= $t; }\nfor ($i = 0; $i < 2000; $i++) { $a = $t . $i; $n = 'made' . $i % 3; $$n = $a; unset($a, $$n); eval('$b = $t . 1; unset($b);'); }\necho isset($a, $b, $$n) ? 1 : 2;\n",
+            (0, "2"),
+        ),
+        create_case(
+            "cast-past-memory-limit",
+            "<?php\nini_set('memory_limit', '2M');\n$s = '1'; while (true) { $s .= (string) $s . (string) (int) $s; }\n",
+            (FAILURE_EXIT_CODE, SMALL_MEMORY_TEXT),
+        ),
+        create_case(
+            "cast-of-long-number",
+            "<?php\n$s = '9'; for ($i = 0; $i < 20; $i++) { $s .= $s; }\necho (int) $s, ' ', (float) $s, ' ', (int) ('0.' . $s), ' ', (int) ($s . 'e-1048570'), ' ', isset($s[$s]) ? 1 : 2;\n",
+            (0, "0 INF 1 0 2"),
+        ),
+        create_case(
+            "unset-shared-by-handler",
+            "<?php\nfunction h($l, $m) { global_free($m); return true; }\nfunction global_free($m) { unset($m); echo isset($m) ? 1 : 2; }\nset_error_handler('h');\nfor ($i = 0; $i < 3; $i++) { echo $u; unset($u); $u = 'x'; unset($u); }\n",
+            (0, "222"),
+        ),
+    ]);
+}
+
 /// Strings in every written form (epic 17, story 5): nested without end,
 /// never closed, with thousands of variables, with huge offsets, and a
 /// chain of written values that can't be worked out before it runs.
@@ -837,9 +946,7 @@ fn read_random_sources() -> RandomSources {
 /// turns long.
 fn shorten_loops(script_bytes: &[u8]) -> Vec<u8> {
     let mut script_text = String::from_utf8_lossy(script_bytes).into_owned();
-    for long_count in [
-        "25000000", "10000000", "2000000", "1999999", "1000000", "100000",
-    ] {
+    for long_count in ["25000000", "10000000", "1000000", "100000", "99999"] {
         script_text = script_text.replace(long_count, "50");
     }
     script_text.into_bytes()
@@ -962,6 +1069,16 @@ const RANDOM_TOKENS: &[&str] = &[
     "global ",
     "static ",
     "unset(",
+    "isset(",
+    "empty(",
+    "unset($i);",
+    "unset($$n);",
+    "(int) ",
+    "(float)",
+    "(string) ",
+    "(bool)",
+    "(void) ",
+    "( integer )",
     "<<<EOT\n",
     "\nEOT;\n",
 ];
@@ -988,6 +1105,13 @@ const RANDOM_LINES: &[&str] = &[
     "$i = $i ? $i ?? 1 : $i ?: 2; $i <=> $c and $c = $i or $i = $c;",
     "$m = PHP_INT_MIN; echo $m %= -1, --$m, $m **= -1, $m <<= 64, $m /= 0;",
     "echo ~null;",
+    "unset($i); echo isset($i, $c) ? (int) $i : (string) $c, empty($i);",
+    "if ($i) { unset($s, $c); } echo (int) $s, (float) $c ?? 1; $s = (string) $i;",
+    "$n = 'i'; unset($$n, $n); echo isset($$n), $i ?? 'gone';",
+    "eval('unset($i, $s); $s = (int) $c;'); echo $i ?? $s;",
+    "function drop_value($p) { unset($p); return isset($p) ? $p : func_get_arg(0); } echo drop_value($i);",
+    "echo isset($s[$i][0]), empty($s[$c]), $s['x'][1] ?? 2; unset($u[0], $u[$i][1]);",
+    "echo (int) NAN, (int) 1e300, (int) '1e1000', (float) '-0', (bool) NAN, (string) -0.0;",
     "echo PHP_INT_MIN ** 3, 2 ** 1e300, (-8) ** (1 / 3), 0 ** -1, -INF ** 0.5, NAN ** 0, 1 ** NAN;",
     "echo PHP_INT_MIN >> 63, PHP_INT_MAX << 1, 1 << 64, -1 >> 64, 7 ^ PHP_INT_MIN, INF | NAN, ~1e300;",
     "$s = 'xy'; for ($k = 0; $k < 20; $k++) { $s = $s . ~$s; } echo ($s | 'a') === 'x';",

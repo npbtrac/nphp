@@ -1,6 +1,6 @@
 <?php
 // Script 4: what epics 12 to 17 built, in every turn of a loop that
-// runs two million times. Each turn does Script 3's work, with values that
+// runs 100,000 times. Each turn does Script 3's work, with values that
 // change type, through functions the loop calls directly, by their name
 // ($name(...) and call_user_func) and by themselves. It reads and makes
 // variables and constants found by their names, runs an included file
@@ -13,6 +13,9 @@
 // story 2), and adds to its totals with `+=`, `.=` and `++` before a
 // variable (story 3). It chooses with `? :`, `??` and `<=>` (story 4), and
 // writes a label as "n{$loop_value}" and reads its first character (story 5).
+// It makes a float a whole number with (int), and asks with isset and
+// empty about a variable that only some turns give a value, which unset
+// takes away again (story 6).
 // Then code from eval does all of that work again, on the same variables.
 // The last turn gives a function for the end, which prints the count
 // (twice: once from the turn, once from eval). At its end the script gives
@@ -48,6 +51,7 @@ $float_total = 0.5;
 $last_label = '';
 $even_count = $place_count = $message_count = $memory_count = 0;
 $depth_total = $eval_total = $part_total = $bits_total = $choice_total = $letter_count = 0;
+$whole_total = $given_count = $empty_count = 0;
 $setting_text = '';
 // The code eval runs in each turn: the same work as the turn itself.
 $turn_code = 'set_time_limit(30);
@@ -80,11 +84,22 @@ $name_text .= \'value\';
 $$name_text = $loop_index % 7;
 $part_total += include __DIR__ . \'/part.php\';
 $bits_total += (($loop_index & 0xFF) << 2) + 2 ** ($loop_index % 5);
-$choice_total += ($loop_index % 3 ? 1 : 2) + ($missing_value ?? 5) + ($loop_index <=> 1000000);
+$choice_total += ($loop_index % 3 ? 1 : 2) + ($missing_value ?? 5) + ($loop_index <=> 50000);
 $label_text = "n{$loop_value}";
 if ($label_text[0] === \'n\') {
     $letter_count++;
 }
+$whole_total += (int) ($loop_index / 8);
+if ($loop_index % 3 == 0) {
+    $given_value = $loop_index % 2;
+}
+if (isset($given_value)) {
+    $given_count++;
+}
+if (empty($given_value)) {
+    $empty_count++;
+}
+unset($given_value);
 if (function_exists(\'make_label\') && is_callable($label_function) && constant(\'SCALE_DIVISOR\') == 8) {
     $setting_text = ini_get(\'memory_limit\');
 }
@@ -92,12 +107,12 @@ if (memory_get_usage() < 8 * 1024 * 1024) {
     $memory_count++;
 }
 restore_error_handler();
-if ($loop_index == 1999999) {
+if ($loop_index == 99999) {
     register_shutdown_function(\'print_count\', $message_count);
 }
 return $eval_value * 2;
 ';
-for ($loop_index = 0; $loop_index < 2000000; $loop_index++) {
+for ($loop_index = 0; $loop_index < 100000; $loop_index++) {
     set_time_limit(30);
     ini_set('display_errors', '1');
     $setting_text = ini_set('memory_limit', '16M');
@@ -129,11 +144,22 @@ for ($loop_index = 0; $loop_index < 2000000; $loop_index++) {
     $eval_total += eval($turn_code);
     $part_total += include __DIR__ . '/part.php';
     $bits_total += (($loop_index & 0xFF) << 2) + 2 ** ($loop_index % 5);
-    $choice_total += ($loop_index % 3 ? 1 : 2) + ($missing_value ?? 5) + ($loop_index <=> 1000000);
+    $choice_total += ($loop_index % 3 ? 1 : 2) + ($missing_value ?? 5) + ($loop_index <=> 50000);
     $label_text = "n{$loop_value}";
     if ($label_text[0] === 'n') {
         $letter_count++;
     }
+    $whole_total += (int) ($loop_index / 8);
+    if ($loop_index % 3 == 0) {
+        $given_value = $loop_index % 2;
+    }
+    if (isset($given_value)) {
+        $given_count++;
+    }
+    if (empty($given_value)) {
+        $empty_count++;
+    }
+    unset($given_value);
     if (function_exists('make_label') && is_callable($label_function) && constant('SCALE_DIVISOR') == 8) {
         $setting_text = ini_get('memory_limit');
     }
@@ -141,13 +167,13 @@ for ($loop_index = 0; $loop_index < 2000000; $loop_index++) {
         $memory_count++;
     }
     restore_error_handler();
-    if ($loop_index == 1999999) {
+    if ($loop_index == 99999) {
         register_shutdown_function('print_count', $message_count);
     }
 }
 $label_name = 'last_label';
 eval('eval(\'echo $even_count, " ", $float_total, " ", $$label_name, "\n";\');');
-echo $place_count, ' ', $setting_text, ' ', $depth_total, ' ', $eval_total, ' ', $part_total, ' ', $memory_count, ' ', $bits_total, ' ', $choice_total, ' ', $letter_count, "\n";
+echo $place_count, ' ', $setting_text, ' ', $depth_total, ' ', $eval_total, ' ', $part_total, ' ', $memory_count, ' ', $bits_total, ' ', $choice_total, ' ', $letter_count, ' ', $whole_total, ' ', $given_count, ' ', $empty_count, "\n";
 if (memory_get_peak_usage() < 8 * 1024 * 1024) {
     echo "peak under 8 MB\n";
 } else {

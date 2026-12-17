@@ -334,6 +334,8 @@ pub enum OperationFailure {
     RefusedOffset(OffsetRefusal),
     /// `$number[0] = 'a'`.
     ScalarContainer,
+    /// `unset($number[0])`.
+    ScalarUnset,
     /// `$name[0] = 'a'` where `$name` is `null`, `false` or has no value:
     /// PHP makes an array, which nphp has from epic 18.
     ArrayContainer,
@@ -361,7 +363,8 @@ impl OperationFailure {
             OperationFailure::UnsupportedOffset => Some(ThrownClass::TypeError),
             OperationFailure::EmptyOffsetText
             | OperationFailure::RefusedOffset(_)
-            | OperationFailure::ScalarContainer => Some(ThrownClass::Error),
+            | OperationFailure::ScalarContainer
+            | OperationFailure::ScalarUnset => Some(ThrownClass::Error),
             OperationFailure::ArrayContainer
             | OperationFailure::TextTooLarge
             | OperationFailure::MemoryExhausted(..)
@@ -421,10 +424,14 @@ impl OperationFailure {
                         "Cannot use assign-op operators with string offsets"
                     }
                     OffsetRefusal::InsideOffset => "Cannot use string offset as an array",
+                    OffsetRefusal::UnsetOffset => "Cannot unset string offsets",
                 })
             }
             OperationFailure::ScalarContainer => {
                 message_writer.write_str("Cannot use a scalar value as an array")
+            }
+            OperationFailure::ScalarUnset => {
+                message_writer.write_str("Cannot unset offset in a non-array variable")
             }
             OperationFailure::ArrayContainer => message_writer.write_str(
                 "an offset of a variable that is null, false or not set makes an array, which nphp doesn't support yet",
@@ -457,6 +464,8 @@ pub enum OffsetRefusal {
     CombineOffset = 2,
     /// `$text[0][0] = 'a'`
     InsideOffset = 3,
+    /// `unset($text[0])`
+    UnsetOffset = 4,
 }
 
 impl OffsetRefusal {
@@ -467,6 +476,7 @@ impl OffsetRefusal {
             0 => OffsetRefusal::AppendText,
             1 => OffsetRefusal::StepOffset,
             2 => OffsetRefusal::CombineOffset,
+            4 => OffsetRefusal::UnsetOffset,
             _ => OffsetRefusal::InsideOffset,
         }
     }
@@ -493,12 +503,93 @@ impl TextOffset<'_> {
     }
 }
 
-/// The place in a string `key_view` gives, as PHP works it out. With
-/// `is_quiet` (`$text[key] ?? ...`) a key that can't be one gives `None`,
-/// and a float, a boolean or `null` gives no warning.
+/// How `$text[key]` is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum OffsetReadKind {
+    /// With PHP's warnings.
+    PlainRead = 0,
+    /// For `??`: a key that can't be one gives `null`, and a float, a
+    /// boolean or `null` gives no warning.
+    FallbackCheck = 1,
+    /// For the last offset in `isset` and `empty`: as for `??`, but a key
+    /// that only starts with a whole number is none (and gives no
+    /// warning), and a float with a fraction is deprecated.
+    PresentTest = 2,
+}
+
+impl OffsetReadKind {
+    /// Whether what isn't there is `null`, with no warning.
+    pub fn is_quiet(self) -> bool {
+        self != OffsetReadKind::PlainRead
+    }
+}
+
+/// What `unset` of a variable's offset looks at
+/// ([`check_unset_offset`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum UnsetStep {
+    /// The variable and its only offset: `unset($text[key])`.
+    LastOffset = 0,
+    /// The variable, before its first offset of several is worked out.
+    OuterValue = 1,
+    /// Its first offset of several: `unset($text[key][1])`.
+    FirstOffset = 2,
+}
+
+impl UnsetStep {
+    /// The step of this number, as compiled code gives it.
+    #[cfg_attr(not(nphp_runtime), allow(dead_code))]
+    pub fn find_step(step_number: u8) -> UnsetStep {
+        match step_number {
+            0 => UnsetStep::LastOffset,
+            1 => UnsetStep::OuterValue,
+            _ => UnsetStep::FirstOffset,
+        }
+    }
+}
+
+/// `unset($container[key])`: nothing happens when the variable is `null`
+/// or `false` (which is deprecated); nphp has no arrays yet, and anything
+/// else fails.
+pub fn check_unset_offset(
+    unset_step: UnsetStep,
+    container_view: ValueView<'_>,
+    key_view: ValueView<'_>,
+    notice_list: &NoticeList,
+) -> Result<(), OperationFailure> {
+    match container_view {
+        ValueView::NullValue => Ok(()),
+        ValueView::BooleanValue(false) => {
+            if unset_step != UnsetStep::FirstOffset {
+                notice_list.add_notice(ValueNotice::FalseMadeArray);
+            }
+            Ok(())
+        }
+        ValueView::TextBytes(_) => match unset_step {
+            UnsetStep::OuterValue => Ok(()),
+            UnsetStep::LastOffset => {
+                Err(OperationFailure::RefusedOffset(OffsetRefusal::UnsetOffset))
+            }
+            UnsetStep::FirstOffset => {
+                let offset_refusal =
+                    match find_text_offset(key_view, OffsetReadKind::PlainRead, notice_list) {
+                        Ok(_) => OffsetRefusal::InsideOffset,
+                        Err(_) => OffsetRefusal::UnsetOffset,
+                    };
+                Err(OperationFailure::RefusedOffset(offset_refusal))
+            }
+        },
+        _ => Err(OperationFailure::ScalarUnset),
+    }
+}
+
+/// The place in a string `key_view` gives, as PHP works it out; `None`
+/// when it gives none and the read is quiet.
 pub fn find_text_offset<'key>(
     key_view: ValueView<'key>,
-    is_quiet: bool,
+    read_kind: OffsetReadKind,
     notice_list: &NoticeList,
 ) -> Result<Option<TextOffset<'key>>, OperationFailure> {
     let (offset_value, illegal_key) = match key_view {
@@ -507,15 +598,29 @@ pub fn find_text_offset<'key>(
             TextNumber::WholeText(NumberValue::IntegerNumber(integer_value)) => {
                 (integer_value, None)
             }
-            TextNumber::LeadingNumber(NumberValue::IntegerNumber(integer_value)) => {
+            TextNumber::LeadingNumber(NumberValue::IntegerNumber(integer_value))
+                if read_kind != OffsetReadKind::PresentTest =>
+            {
                 (integer_value, Some(key_bytes))
             }
-            _ if is_quiet => return Ok(None),
+            _ if read_kind.is_quiet() => return Ok(None),
             _ => return Err(OperationFailure::UnsupportedOffset),
         },
         ValueView::FloatNumber(_) | ValueView::BooleanValue(_) | ValueView::NullValue => {
-            if !is_quiet {
-                notice_list.add_notice(ValueNotice::OffsetCast);
+            match (read_kind, key_view) {
+                (OffsetReadKind::PlainRead, _) => {
+                    notice_list.add_notice(ValueNotice::OffsetCast);
+                }
+                (OffsetReadKind::PresentTest, ValueView::FloatNumber(float_value)) => {
+                    let is_in_range = is_integer_range(float_value);
+                    if !is_in_range {
+                        notice_list.add_notice(ValueNotice::UnrepresentableFloat(float_value));
+                    }
+                    if !is_in_range || float_value as i64 as f64 != float_value {
+                        notice_list.add_notice(ValueNotice::LossyFloat(float_value));
+                    }
+                }
+                _ => {}
             }
             let integer_value = match key_view {
                 // In the range of whole numbers, its fraction goes.
@@ -696,15 +801,7 @@ fn convert_integer_operand(value_view: ValueView<'_>, notice_list: &NoticeList) 
     Some(match number_value {
         NumberValue::IntegerNumber(integer_value) => integer_value,
         NumberValue::FloatNumber(float_value) => {
-            let capped_value = if !float_value.is_finite() {
-                0
-            } else if is_integer_range(float_value) {
-                float_value as i64
-            } else if float_value > 0.0 {
-                i64::MAX
-            } else {
-                i64::MIN
-            };
+            let capped_value = cap_float(float_value);
             if capped_value as f64 != float_value {
                 notice_list.add_notice(ValueNotice::LossyFloatText(ShortText::create_text(
                     text_bytes,
@@ -712,6 +809,107 @@ fn convert_integer_operand(value_view: ValueView<'_>, notice_list: &NoticeList) 
             }
             capped_value
         }
+    })
+}
+
+/// The float of a numeric string as a whole number, capped to their
+/// range; 0 for INF.
+fn cap_float(float_value: f64) -> i64 {
+    if float_value.is_finite() {
+        // Out of the range, the nearest one.
+        float_value as i64
+    } else {
+        0
+    }
+}
+
+/// What a cast makes a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CastKind {
+    /// `(int)`
+    IntegerNumber = 0,
+    /// `(float)`
+    FloatNumber = 1,
+    /// `(string)`
+    TextBytes = 2,
+    /// `(bool)`
+    BooleanValue = 3,
+}
+
+impl CastKind {
+    /// The cast PHP gives this name; `None` for one nphp doesn't have.
+    pub fn find_kind(cast_name: &str) -> Option<CastKind> {
+        match cast_name {
+            "int" => Some(CastKind::IntegerNumber),
+            "float" => Some(CastKind::FloatNumber),
+            "string" => Some(CastKind::TextBytes),
+            "bool" => Some(CastKind::BooleanValue),
+            _ => None,
+        }
+    }
+
+    /// The cast of this number, as compiled code gives it.
+    #[cfg_attr(not(nphp_runtime), allow(dead_code))]
+    pub fn find_cast(cast_number: u8) -> CastKind {
+        match cast_number {
+            0 => CastKind::IntegerNumber,
+            1 => CastKind::FloatNumber,
+            2 => CastKind::TextBytes,
+            _ => CastKind::BooleanValue,
+        }
+    }
+}
+
+/// `(int)`, `(float)` or `(bool)` of a value. Of a string, the number it
+/// starts with, or 0, with no warning; a float is cut, and one out of the
+/// range of whole numbers warns and wraps around 2^64. `None` for
+/// `(string)`, which [`format_value`] gives.
+pub fn cast_value(
+    cast_kind: CastKind,
+    value_view: ValueView<'_>,
+    notice_list: &NoticeList,
+) -> Option<ValueView<'static>> {
+    let find_number = || match value_view {
+        ValueView::TextBytes(text_bytes) => parse_numeric_text(text_bytes).find_number(),
+        _ => convert_to_number(value_view).unwrap_or(NumberValue::IntegerNumber(0)),
+    };
+    Some(match cast_kind {
+        CastKind::IntegerNumber => ValueView::IntegerNumber(match find_number() {
+            NumberValue::IntegerNumber(integer_value) => integer_value,
+            NumberValue::FloatNumber(float_value)
+                if matches!(value_view, ValueView::TextBytes(_)) =>
+            {
+                cap_float(float_value)
+            }
+            NumberValue::FloatNumber(float_value) if is_integer_range(float_value) => {
+                float_value as i64
+            }
+            NumberValue::FloatNumber(float_value) => {
+                notice_list.add_notice(ValueNotice::UnrepresentableFloat(float_value));
+                wrap_float(float_value)
+            }
+        }),
+        CastKind::FloatNumber => ValueView::FloatNumber(match value_view {
+            ValueView::TextBytes(text_bytes) => match parse_numeric_text(text_bytes) {
+                TextNumber::NoNumber => 0.0,
+                text_number => match text_number.find_number() {
+                    // `'-0'` is a float below 0 here.
+                    NumberValue::IntegerNumber(0)
+                        if text_bytes
+                            .iter()
+                            .find(|text_byte| !matches!(text_byte, b' ' | 0x09..=0x0D))
+                            == Some(&b'-') =>
+                    {
+                        -0.0
+                    }
+                    number_value => convert_to_float(number_value),
+                },
+            },
+            _ => convert_to_float(find_number()),
+        }),
+        CastKind::BooleanValue => ValueView::BooleanValue(test_condition(value_view, notice_list)),
+        CastKind::TextBytes => return None,
     })
 }
 
@@ -2730,7 +2928,7 @@ pub const MAX_NAMED_VARIABLES: usize = 1 << 20;
 const MAX_SHOWN_NAME: usize = 100;
 
 /// The superglobals: variables PHP gives every scope, which are arrays.
-const SUPERGLOBAL_NAMES: [&[u8]; 9] = [
+pub const SUPERGLOBAL_NAMES: [&[u8]; 9] = [
     b"GLOBALS",
     b"_GET",
     b"_POST",
