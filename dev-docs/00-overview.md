@@ -701,8 +701,8 @@ first nphp took 4.1 times PHP's time in interpreter mode and 3.3 times
 in compiler mode: before, each turn's `eval` had the same text and nphp
 read it once, which hid how slowly nphp read new code. It reads new code
 in less time than PHP since (the next rows of the table below), and takes
-0.88 and 0.92 times PHP's time; the limits are 0.8 and 0.5. What made it
-faster:
+0.78 to 0.81 times PHP's time in both modes; the limits are 0.8 and 0.5.
+What made it faster:
 
 - code that arrives while the script runs is read straight into
   instructions, in one pass (`direct_lexer.rs`, `direct_reader.rs`), with
@@ -726,9 +726,18 @@ faster:
 - a new time limit takes no system call when the last one is a few
   milliseconds old: the timer's signal counts seconds;
 - every interpreter that runs a piece of code reads the same constants,
-  and a small table says for most names that they are none of PHP's.
+  and a small table says for most names that they are none of PHP's;
+- code from `eval` gets its scope's variables as one block and gives them
+  back when it ends, after a failure too, and the variables made by name
+  are handed over, not copied;
+- a value that is one variable, number or text goes straight into its
+  instruction; names and texts are compared eight or sixteen bytes at a
+  time;
+- nphp reads files with the few system calls a compiled program uses
+  (`runtime/source_files.rs`).
 
-What each part of a turn takes, in microseconds, found by timing
+What each part of a turn took before the last three of these, in
+microseconds, found by timing
 10,000 turns without the `eval`, with one that does nothing, with one
 that returns at once, and whole:
 
@@ -741,7 +750,9 @@ that returns at once, and whole:
 | the whole turn | 90 | 80 | 82 |
 | the limit | | 72 | 45 |
 
-About 10 of them are Linux opening and reading the two included files.
+The whole turn takes about 66 in interpreter mode and 67 in compiler mode
+since, where PHP takes 84. About 10 of them are Linux opening and reading
+the two included files.
 The rest of the time is spread over many small steps; none stands out.
 
 Time is the whole process, from start to end; memory is the most the
@@ -800,13 +811,16 @@ gave:
 | Script 1, with arriving code read straight into instructions (the same day) | 784.2 ms, 17.3 MB | 202.1 ms, 2.8 MB (26.1% and 16.1%) | 136.8 ms, 173 KB (17.2% and 1.0%) |
 | Script 3, the same | 994.0 ms, 17.4 MB | 381.3 ms, 2.8 MB (38.4% and 16.0%) | 214.4 ms, 179 KB (21.5% and 1.0%) |
 | Script 4, the same | 9,207 ms, 17.6 MB | 8,155 ms, 3.2 MB (88.3% and 18.1%) | 8,438 ms, 1.5 MB (91.9% and 8.6%) |
+| Script 1, with variables handed over and short values read in fewer steps (the same day) | 756.8 ms, 17.3 MB | 200.1 ms, 2.6 MB (26.2% and 15.0%) | 131.9 ms, 173 KB (17.6% and 1.0%) |
+| Script 3, the same | 936.3 ms, 17.4 MB | 359.3 ms, 2.6 MB (38.4% and 15.0%) | 201.4 ms, 181 KB (21.5% and 1.0%) |
+| Script 4, the same | 8,438 ms, 17.7 MB | 6,549 ms, 3.1 MB (77.7% and 17.3%) | 6,702 ms, 1.5 MB (79.4% and 8.6%) |
 
 Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
 for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries
 nphp's reader and interpreter for `eval`: 610,328 bytes, against
 77,181 before the change; Script 1's program, which uses none of epic
 15's features, is 68,182 bytes (68,525 before epic 15). With the
-reader of epic 17, story 7, Script 4's program is 1,301,656 bytes
+reader of epic 17, story 7, Script 4's program is 1,325,160 bytes
 (1,206,792 just before it).
 
 Scripts 1 and 3 loop 25 million times since epic 17, story 4, and

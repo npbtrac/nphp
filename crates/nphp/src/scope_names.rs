@@ -133,9 +133,14 @@ impl ScopeNames {
             }
             let first_index = piece_index * 8;
             let piece_names = &self.own_names[first_index..first_index + key_piece.len()];
-            if let Some(own_index) = piece_names
-                .iter()
-                .position(|own_name| **own_name == *variable_name)
+            // Only the name whose key is the same is read.
+            if let Some(own_index) =
+                key_piece
+                    .iter()
+                    .zip(piece_names)
+                    .position(|(&own_key, own_name)| {
+                        own_key == name_key && **own_name == *variable_name
+                    })
             {
                 return Some(self.shared_count + first_index + own_index);
             }
