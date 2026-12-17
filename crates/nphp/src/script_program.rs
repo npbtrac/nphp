@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 
 use crate::source_lexer::SourceNotice;
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, StepDirection,
+    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, StepDirection, is_integer_range,
 };
 
 /// A map by name: a hash map in nphp, an ordered map in the runtime's
@@ -193,12 +193,21 @@ pub struct UnsetScope {
     pub reaches_any_variable: bool,
     /// The slots of those `unset` names, in order.
     pub slot_items: BTreeSet<usize>,
+    /// Whether the scope has labels, which `goto` reaches from places
+    /// where fewer variables have a value.
+    pub has_labels: bool,
 }
 
 impl UnsetScope {
     /// Whether any variable can lose its value.
     pub fn may_unset_any(&self) -> bool {
         self.reaches_any_variable || !self.slot_items.is_empty()
+    }
+
+    /// Whether a variable that had a value may have none for sure further
+    /// on.
+    pub fn may_forget_any(&self) -> bool {
+        self.has_labels || self.may_unset_any()
     }
 
     /// Whether the variable in `variable_slot` can lose its value.
@@ -227,7 +236,6 @@ pub enum ScriptStatement {
     /// An expression whose value isn't used: `$a = 1;`, `$i++;`,
     /// `(void)find_item();`.
     EvaluateExpression(ScriptExpression),
-    /// `for (<start>; <left> < <right>; <step>) { <body> }`.
     /// `if (...) { ... }`, its `elseif`s in order, and its `else` (empty
     /// when there is none).
     IfBranch {
@@ -241,11 +249,45 @@ pub enum ScriptStatement {
         /// The line of `while`.
         line_number: u32,
     },
-    ForLoop {
-        start_expression: ScriptExpression,
-        condition_value: ScriptExpression,
-        step_expression: ScriptExpression,
+    /// `do { ... } while (condition);`.
+    DoLoop {
         body_list: Vec<ScriptStatement>,
+        condition_value: ScriptExpression,
+        /// The line of `do`.
+        line_number: u32,
+    },
+    /// `for (<start>; <condition>; <step>) { <body> }`: each part is any
+    /// number of expressions; the last condition decides, and a loop with
+    /// none goes on.
+    ForLoop {
+        start_items: Vec<ScriptExpression>,
+        condition_items: Vec<ScriptExpression>,
+        step_items: Vec<ScriptExpression>,
+        body_list: Vec<ScriptStatement>,
+        /// The line of `for`.
+        line_number: u32,
+    },
+    /// `switch (<subject>) { case <value>: ... default: ... }`: runs from
+    /// the first case equal to the subject (`==`), through those after it,
+    /// to a `break`.
+    SwitchBranch {
+        subject_value: ScriptExpression,
+        case_items: Vec<SwitchCase>,
+        /// The line of `switch`.
+        line_number: u32,
+    },
+    /// `break <levels>;` (`continue` of a `switch` too): goes on after the
+    /// loop or `switch` that many levels up.
+    LeaveLoop { level_count: u32 },
+    /// `continue <levels>;`: goes on with the next turn of the loop that
+    /// many levels up.
+    ContinueLoop { level_count: u32 },
+    /// `<label>:`, by the label's number in its file.
+    PlaceLabel(usize),
+    /// `goto <label>;`.
+    JumpToLabel {
+        label_index: usize,
+        line_number: u32,
     },
     /// `return <value>;` or `return;`: ends the call, which gives the
     /// value (`null` when there is none); at the top level of code
@@ -271,6 +313,24 @@ pub enum ScriptConstant {
 pub struct ConditionBranch {
     pub condition_value: ScriptExpression,
     pub body_list: Vec<ScriptStatement>,
+}
+
+/// `case <value>:` or `default:`, and the statements up to the next one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchCase {
+    /// `None` for `default`.
+    pub case_value: Option<ScriptExpression>,
+    /// Where the value ends: the line PHP names when it compares it.
+    pub line_number: u32,
+    pub body_list: Vec<ScriptStatement>,
+}
+
+/// `<value>, <value> => <result>` in a `match`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    /// Each value with the line it ends on; none for `default`.
+    pub condition_items: Vec<(ScriptExpression, u32)>,
+    pub arm_value: ScriptExpression,
 }
 
 /// `&&` or `||`.
@@ -491,6 +551,20 @@ pub enum ScriptExpression {
         gives_new_value: bool,
         line_number: u32,
     },
+    /// `print <value>`: prints it, and gives 1.
+    PrintValue {
+        printed_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `match (<subject>) { ... }`: the result of the first arm with a
+    /// value identical to the subject (`===`); stops the script when there
+    /// is none.
+    MatchValue {
+        subject_value: Box<ScriptExpression>,
+        arm_items: Vec<MatchArm>,
+        /// Where the subject ends.
+        line_number: u32,
+    },
     /// `rand(<min>, <max>)`.
     RandomNumber {
         minimum_value: Box<ScriptExpression>,
@@ -527,4 +601,229 @@ pub enum ScriptExpression {
         /// The line of the call's start, where PHP names a failed call.
         line_number: u32,
     },
+}
+
+impl ScriptExpression {
+    /// Whether the expression gives `true` or `false`, whatever its
+    /// values.
+    pub fn gives_boolean(&self) -> bool {
+        matches!(
+            self,
+            ScriptExpression::CompareValues { .. }
+                | ScriptExpression::LogicValue { .. }
+                | ScriptExpression::NotValue(_)
+                | ScriptExpression::CheckPresent { .. }
+                | ScriptExpression::CheckEmpty(_)
+                | ScriptExpression::CastValue {
+                    cast_kind: CastKind::BooleanValue,
+                    ..
+                }
+                | ScriptExpression::ConstantValue(ScriptConstant::BooleanValue(_))
+        )
+    }
+
+    /// Whether PHP works the expression out when it compiles the file:
+    /// values written in it and operations on them. Gives what it knows
+    /// of the value.
+    pub fn find_fixed_kind(&self) -> Option<FixedKind> {
+        match self {
+            ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(_)) => {
+                Some(FixedKind::WholeNumber)
+            }
+            ScriptExpression::ConstantValue(ScriptConstant::TextBytes(_)) => {
+                Some(FixedKind::TextBytes)
+            }
+            ScriptExpression::ConstantValue(_) => Some(FixedKind::OtherValue),
+            ScriptExpression::ArithmeticValue {
+                arithmetic_operator,
+                left_value,
+                right_value,
+                ..
+            } => {
+                let left_kind = left_value.find_fixed_kind()?;
+                let right_kind = right_value.find_fixed_kind()?;
+                let is_whole = left_kind == FixedKind::WholeNumber
+                    && right_kind == FixedKind::WholeNumber
+                    && !matches!(
+                        arithmetic_operator,
+                        ArithmeticOperator::DivideOperator | ArithmeticOperator::PowerOperator
+                    );
+                Some(if is_whole {
+                    FixedKind::WholeNumber
+                } else {
+                    FixedKind::OtherValue
+                })
+            }
+            ScriptExpression::JoinValues {
+                left_value,
+                right_value,
+                ..
+            } => {
+                left_value.find_fixed_kind()?;
+                right_value.find_fixed_kind()?;
+                Some(FixedKind::TextBytes)
+            }
+            ScriptExpression::CompareValues {
+                left_value,
+                right_value,
+                ..
+            }
+            | ScriptExpression::LogicValue {
+                left_value,
+                right_value,
+                ..
+            } => {
+                left_value.find_fixed_kind()?;
+                right_value.find_fixed_kind()?;
+                Some(FixedKind::OtherValue)
+            }
+            ScriptExpression::NotValue(inner_value) => {
+                inner_value.find_fixed_kind()?;
+                Some(FixedKind::OtherValue)
+            }
+            ScriptExpression::CastValue {
+                cast_kind,
+                inner_value,
+                ..
+            } => {
+                // PHP leaves the casts that warn for when the script runs.
+                if let ScriptExpression::ConstantValue(ScriptConstant::FloatNumber(float_value)) =
+                    **inner_value
+                    && *cast_kind == CastKind::IntegerNumber
+                    && !is_integer_range(float_value)
+                {
+                    return None;
+                }
+                inner_value.find_fixed_kind()?;
+                Some(match cast_kind {
+                    CastKind::IntegerNumber => FixedKind::WholeNumber,
+                    CastKind::TextBytes => FixedKind::TextBytes,
+                    _ => FixedKind::OtherValue,
+                })
+            }
+            ScriptExpression::ReadOffset {
+                container_value,
+                key_value,
+                ..
+            } => {
+                container_value.find_fixed_kind()?;
+                key_value.find_fixed_kind()?;
+                Some(FixedKind::TextBytes)
+            }
+            ScriptExpression::ChooseValue {
+                condition_value,
+                chosen_value,
+                other_value,
+                ..
+            } => {
+                let condition_kind = condition_value.find_fixed_kind()?;
+                let chosen_kind = match chosen_value {
+                    Some(chosen_value) => chosen_value.find_fixed_kind()?,
+                    None => condition_kind,
+                };
+                let other_kind = other_value.find_fixed_kind()?;
+                Some(if chosen_kind == other_kind {
+                    chosen_kind
+                } else {
+                    FixedKind::OtherValue
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether PHP takes the expression as the value of a `const`: values,
+    /// constants, and operations on them. Each operation is then on
+    /// `line_number`, as PHP works them out where the `const` is.
+    pub fn settle_constant_form(&mut self, line_number: u32) -> bool {
+        if let ScriptExpression::ArithmeticValue {
+            line_number: value_line,
+            ..
+        }
+        | ScriptExpression::JoinValues {
+            line_number: value_line,
+            ..
+        }
+        | ScriptExpression::CompareValues {
+            line_number: value_line,
+            ..
+        }
+        | ScriptExpression::ReadOffset {
+            line_number: value_line,
+            ..
+        }
+        | ScriptExpression::CastValue {
+            line_number: value_line,
+            ..
+        }
+        | ScriptExpression::ChooseValue {
+            line_number: value_line,
+            ..
+        } = self
+        {
+            *value_line = line_number;
+        }
+        match self {
+            ScriptExpression::ConstantValue(_)
+            | ScriptExpression::PlacePath { .. }
+            | ScriptExpression::ReadConstant { .. } => true,
+            ScriptExpression::ArithmeticValue {
+                left_value,
+                right_value,
+                ..
+            }
+            | ScriptExpression::JoinValues {
+                left_value,
+                right_value,
+                ..
+            }
+            | ScriptExpression::CompareValues {
+                left_value,
+                right_value,
+                ..
+            }
+            | ScriptExpression::LogicValue {
+                left_value,
+                right_value,
+                ..
+            }
+            | ScriptExpression::FallbackValue {
+                checked_value: left_value,
+                other_value: right_value,
+            }
+            | ScriptExpression::ReadOffset {
+                container_value: left_value,
+                key_value: right_value,
+                ..
+            } => {
+                left_value.settle_constant_form(line_number)
+                    && right_value.settle_constant_form(line_number)
+            }
+            ScriptExpression::NotValue(inner_value)
+            | ScriptExpression::CastValue { inner_value, .. } => {
+                inner_value.settle_constant_form(line_number)
+            }
+            ScriptExpression::ChooseValue {
+                condition_value,
+                chosen_value,
+                other_value,
+                ..
+            } => {
+                condition_value.settle_constant_form(line_number)
+                    && chosen_value
+                        .as_deref_mut()
+                        .is_none_or(|chosen_value| chosen_value.settle_constant_form(line_number))
+                    && other_value.settle_constant_form(line_number)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// What is known of a value PHP works out when it compiles a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixedKind {
+    WholeNumber,
+    TextBytes,
+    OtherValue,
 }

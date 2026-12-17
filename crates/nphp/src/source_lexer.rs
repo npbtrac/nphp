@@ -94,10 +94,10 @@ pub enum TemplateKey {
 
 /// The operators nphp understands.
 const KNOWN_OPERATOR_ITEMS: &[&str] = &[
-    "**=", "<<=", ">>=", "??=", "===", "!==", "<=>", "<>", "??", "?", ":", "+=", "-=", "*=", "/=",
-    ".=", "%=", "&=", "|=", "^=", "++", "--", "==", "!=", "<=", ">=", "&&", "||", "(", ")", "{",
-    "}", ";", ",", "=", "+", "-", "*", "/", "%", "<", ">", ".", "!", "@", "**", "<<", ">>", "~",
-    "&", "|", "^", "[", "]",
+    "**=", "<<=", ">>=", "??=", "===", "!==", "<=>", "=>", "<>", "??", "?", ":", "+=", "-=", "*=",
+    "/=", ".=", "%=", "&=", "|=", "^=", "++", "--", "==", "!=", "<=", ">=", "&&", "||", "(", ")",
+    "{", "}", ";", ",", "=", "+", "-", "*", "/", "%", "<", ">", ".", "!", "@", "**", "<<", ">>",
+    "~", "&", "|", "^", "[", "]",
 ];
 
 /// The names a cast may have, each with the one PHP gives it. Where they
@@ -120,7 +120,7 @@ const CAST_NAME_ITEMS: &[(&str, &str)] = &[
 
 /// PHP's other operators and marks, longest first, to name them when
 /// they are refused.
-const OTHER_OPERATOR_ITEMS: &[&str] = &["...", "?->", "->", "=>", "::", "|>", "`", "\\"];
+const OTHER_OPERATOR_ITEMS: &[&str] = &["...", "?->", "->", "::", "|>", "`", "\\"];
 
 const UNCLOSED_HEREDOC: &str = "a heredoc that is never closed";
 /// A heredoc's indentation that mixes tabs and spaces.
@@ -328,10 +328,11 @@ impl SourceLexer<'_> {
                 )),
             }
         } else if tag_bytes.get(2) == Some(&b'=') {
-            Err(self.create_error(
-                ErrorKind::NotSupported,
-                "the short echo tag \"<?=\"".to_string(),
-            ))
+            // `<?= <values> ?>` is `<?php echo <values> ?>`.
+            let tag_line = self.line_number;
+            self.advance_bytes(3);
+            self.push_token(TokenKind::NameWord("echo".to_string()), tag_line);
+            Ok(())
         } else {
             Err(self.create_error(
                 ErrorKind::NotSupported,
@@ -1787,10 +1788,6 @@ mod source_lexer_tests {
 
     #[test]
     fn names_what_it_refuses() {
-        assert_eq!(
-            read_error_text("<?= 1"),
-            "nphp: not supported: the short echo tag \"<?=\" in t.php on line 1"
-        );
         assert_eq!(
             read_error_text("a\n<?xml"),
             "nphp: not supported: the short open tag \"<?\" in t.php on line 2"

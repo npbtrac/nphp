@@ -535,7 +535,7 @@ fn refuse_before_running() {
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: not supported: the keyword \"return\" in main.php on line 1\n",
+                "nphp: syntax error: unexpected \"return\" in main.php on line 1\n",
             ),
         ),
         (

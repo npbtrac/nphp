@@ -8,10 +8,9 @@
 //! them; `true`, `false`, `null` and PHP's constants of numbers; `$name`
 //! and `=`, `+=` and the other operators that give a variable a value;
 //! `+`, `-`, `*`, `/`, `%`, `**`, `&`, `|`, `^`, `<<`, `>>`, and
-//! `-`, `+` and `~` before a value; `<` as a `for` loop's condition; `++`
-//! and `--` before and after a variable;
-//! `for (start; left < right; step) { ... }`; `rand(min, max)`; `echo`
-//! with one value; and `include('name')` of a file in the same folder.
+//! `-`, `+` and `~` before a value; `++` and `--` before and after a
+//! variable; every statement of PHP but `foreach`, `try` and those of
+//! classes; and nphp's own functions.
 //!
 //! Hostile input: a file over [`MAX_FILE_SIZE`] is refused, nesting
 //! deeper than [`MAX_NESTING_DEPTH`] (parentheses, `+` chains, loops,
@@ -24,12 +23,12 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::php_messages::E_DEPRECATED;
+use crate::php_messages::{E_DEPRECATED, E_WARNING};
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    AssignTarget, CombineOperator, ConditionBranch, FunctionBody, IncludeKind, LogicOperator,
-    NameMap, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
-    ScriptStatement, TemplatePart, UnsetScope,
+    AssignTarget, CombineOperator, ConditionBranch, FixedKind, FunctionBody, IncludeKind,
+    LogicOperator, MatchArm, NameMap, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction,
+    ScriptProgram, ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
 };
 use crate::source_lexer::{
     SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
@@ -147,6 +146,33 @@ const PHP_KEYWORD_ITEMS: &[&str] = &[
     "while",
     "xor",
     "yield",
+];
+
+/// The words that start a statement, or go on with or end one begun
+/// before them: anywhere else they are mistakes.
+const BLOCK_WORD_ITEMS: &[&str] = &[
+    "break",
+    "const",
+    "continue",
+    "declare",
+    "do",
+    "echo",
+    "for",
+    "goto",
+    "if",
+    "match",
+    "return",
+    "switch",
+    "while",
+    "case",
+    "default",
+    "else",
+    "elseif",
+    "enddeclare",
+    "endfor",
+    "endif",
+    "endswitch",
+    "endwhile",
 ];
 
 /// Reads the script at `script_path` (named `file_name` in messages)
@@ -413,12 +439,17 @@ impl ProgramReader {
             file_index,
             nesting_depth: self.reading_path_items.len() as u32,
             block_depth: 0,
-            is_in_function: false,
+            running_function: None,
+            control_scope: ControlScope::default(),
+            label_count: 0,
+            last_match: (0, 0),
+            is_at_start: true,
             declared_function_items: Vec::new(),
             notice_items,
             program_reader: self,
         };
-        let statement_list = file_parser.parse_statement_list(false)?;
+        let statement_list = file_parser.parse_statement_list(ListEnd::FileEnd)?;
+        file_parser.check_labels()?;
         let declared_function_items = file_parser.declared_function_items;
         let notice_items = file_parser.notice_items;
         self.reading_path_items.pop();
@@ -492,6 +523,55 @@ impl ProgramReader {
     }
 }
 
+/// A loop or a `switch` the parser is in.
+#[derive(Clone, Copy)]
+struct ControlLevel {
+    /// Its number in its scope, by which `goto` knows it.
+    level_number: u32,
+    is_switch: bool,
+}
+
+/// A label of a scope, or a name `goto` gave before its label came.
+struct ScopeLabel {
+    label_index: usize,
+    /// The loops and `switch`es around the label, the outermost first;
+    /// `None` until the label comes.
+    level_numbers: Option<Vec<u32>>,
+}
+
+/// A `goto`, checked once every label of its scope is known.
+struct LabelJump {
+    label_name: String,
+    line_number: u32,
+    level_numbers: Vec<u32>,
+}
+
+/// What `break`, `continue` and `goto` look for: each function has its
+/// own.
+#[derive(Default)]
+struct ControlScope {
+    level_items: Vec<ControlLevel>,
+    /// How many loops and `switch`es the scope has, so far.
+    level_count: u32,
+    label_map: NameMap<String, ScopeLabel>,
+    jump_items: Vec<LabelJump>,
+}
+
+/// Where a list of statements ends.
+#[derive(Clone, Copy)]
+enum ListEnd {
+    FileEnd,
+    /// `}`, which is taken.
+    CloseBrace,
+    /// One of these words, which is left (`endif`, `else`).
+    EndWords(&'static [&'static str]),
+    /// `case`, `default` or what ends the `switch` (`}`, or `endswitch`),
+    /// which is left.
+    CaseEnd {
+        has_braces: bool,
+    },
+}
+
 struct FileParser<'reader> {
     token_items: Vec<SourceToken>,
     token_offset: usize,
@@ -504,8 +584,20 @@ struct FileParser<'reader> {
     nesting_depth: u32,
     /// How deep the parser is in the blocks of `if`, `while` and `for`.
     block_depth: u32,
-    /// Whether the parser is in a function's body.
-    is_in_function: bool,
+    /// The name of the function whose body the parser is in, as its
+    /// declaration writes it.
+    running_function: Option<String>,
+    /// The loops the parser is in and the labels of the script's own
+    /// statements, or of the function's it is in.
+    control_scope: ControlScope,
+    /// How many labels the file names, so far.
+    label_count: usize,
+    /// The token that ends the `match` read last, and the line of its last
+    /// result, which is where PHP says the `match` ends.
+    last_match: (usize, u32),
+    /// Whether nothing but `declare` came before, so that
+    /// `declare(strict_types=1)` may.
+    is_at_start: bool,
     /// The functions the file declares, with their lines.
     declared_function_items: Vec<(usize, u32)>,
     /// What PHP warns about in how the file is written, so far.
@@ -528,9 +620,16 @@ impl FileParser<'_> {
     fn find_value_end_line(&self) -> u32 {
         self.token_items[..self.token_offset]
             .iter()
+            .enumerate()
             .rev()
-            .find(|source_token| source_token.token_kind != TokenKind::PunctuationMark(")"))
-            .map_or(0, |source_token| source_token.line_number)
+            .find(|(_, source_token)| source_token.token_kind != TokenKind::PunctuationMark(")"))
+            .map_or(0, |(token_index, source_token)| {
+                if self.last_match.0 == token_index && token_index > 0 {
+                    self.last_match.1
+                } else {
+                    source_token.line_number
+                }
+            })
     }
 
     fn take_token(&mut self) -> SourceToken {
@@ -574,7 +673,12 @@ impl FileParser<'_> {
                 format!("the operator \"{operator_text}\""),
                 line_number,
             ),
-            TokenKind::NameWord(name_word) => self.create_name_error(name_word, line_number),
+            TokenKind::NameWord(name_word)
+                if !matches!(expected_text, "\":\"" | "\"(\"" | "\"while\"")
+                    || name_word.eq_ignore_ascii_case("instanceof") =>
+            {
+                self.create_name_error(name_word, line_number)
+            }
             other_kind => self.create_error(
                 ErrorKind::SyntaxMistake,
                 format!(
@@ -594,6 +698,13 @@ impl FileParser<'_> {
             return self.create_error(
                 ErrorKind::SyntaxMistake,
                 format!("unexpected \"{name_word}\", expecting a value"),
+                line_number,
+            );
+        }
+        if BLOCK_WORD_ITEMS.contains(&lower_name.as_str()) {
+            return self.create_error(
+                ErrorKind::SyntaxMistake,
+                format!("unexpected \"{name_word}\""),
                 line_number,
             );
         }
@@ -632,26 +743,47 @@ impl FileParser<'_> {
         self.nesting_depth -= 1;
     }
 
-    /// Statements up to the end of the file, or up to a `}` when
-    /// `is_in_block`.
+    /// Statements up to `list_end`.
     fn parse_statement_list(
         &mut self,
-        is_in_block: bool,
+        list_end: ListEnd,
     ) -> Result<Vec<ScriptStatement>, ScriptError> {
         let mut statement_list = Vec::new();
         loop {
-            let source_token = self.peek_token().clone();
-            match &source_token.token_kind {
-                TokenKind::FileEnd if !is_in_block => return Ok(statement_list),
-                TokenKind::FileEnd => {
+            let source_token = self.peek_token();
+            match (&source_token.token_kind, list_end) {
+                (TokenKind::FileEnd, ListEnd::FileEnd) => return Ok(statement_list),
+                (TokenKind::FileEnd, _) => {
+                    let expected_text = match list_end {
+                        ListEnd::EndWords(end_words) => end_words[end_words.len() - 1],
+                        ListEnd::CaseEnd { has_braces: false } => "endswitch",
+                        _ => "}",
+                    };
                     return Err(self.create_error(
                         ErrorKind::SyntaxMistake,
-                        "unexpected end of file, expecting \"}\"".to_string(),
+                        format!("unexpected end of file, expecting \"{expected_text}\""),
                         source_token.line_number,
                     ));
                 }
-                TokenKind::PunctuationMark("}") if is_in_block => {
+                (TokenKind::PunctuationMark("}"), ListEnd::CloseBrace) => {
                     self.take_token();
+                    return Ok(statement_list);
+                }
+                (TokenKind::PunctuationMark("}"), ListEnd::CaseEnd { has_braces: true }) => {
+                    return Ok(statement_list);
+                }
+                (TokenKind::NameWord(name_word), ListEnd::EndWords(end_words))
+                    if end_words
+                        .iter()
+                        .any(|end_word| name_word.eq_ignore_ascii_case(end_word)) =>
+                {
+                    return Ok(statement_list);
+                }
+                (TokenKind::NameWord(name_word), ListEnd::CaseEnd { has_braces })
+                    if name_word.eq_ignore_ascii_case("case")
+                        || name_word.eq_ignore_ascii_case("default")
+                        || (!has_braces && name_word.eq_ignore_ascii_case("endswitch")) =>
+                {
                     return Ok(statement_list);
                 }
                 _ => statement_list.extend(self.parse_statement()?),
@@ -663,17 +795,22 @@ impl FileParser<'_> {
     /// one (`;`, or `?>` alone), one `echo` for each value of an `echo`.
     fn parse_statement(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
         let source_token = self.peek_token().clone();
-        if matches!(&source_token.token_kind, TokenKind::NameWord(name_word)
-                if !PHP_KEYWORD_ITEMS.contains(&name_word.to_ascii_lowercase().as_str()))
-            && self.peek_next_token().token_kind == TokenKind::PunctuationMark(":")
-        {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                "a label (for goto)".to_string(),
-                source_token.line_number,
-            ));
-        }
+        let is_at_start = self.is_at_start
+            && match &source_token.token_kind {
+                TokenKind::CloseTag | TokenKind::PunctuationMark(";") => true,
+                TokenKind::NameWord(name_word) => name_word.eq_ignore_ascii_case("declare"),
+                _ => false,
+            };
+        self.is_at_start = is_at_start;
         match &source_token.token_kind {
+            TokenKind::NameWord(name_word)
+                if self.peek_next_token().token_kind == TokenKind::PunctuationMark(":")
+                    && is_free_name(name_word) =>
+            {
+                self.take_token();
+                self.take_token();
+                Ok(vec![self.place_label(name_word, source_token.line_number)?])
+            }
             TokenKind::InlineText(text_bytes) => {
                 let text_bytes = text_bytes.clone();
                 self.take_token();
@@ -683,11 +820,15 @@ impl FileParser<'_> {
                 self.take_token();
                 Ok(Vec::new())
             }
-            TokenKind::PunctuationMark("{") => Err(self.create_error(
-                ErrorKind::NotSupported,
-                "a block of statements outside if, while or for".to_string(),
-                source_token.line_number,
-            )),
+            TokenKind::PunctuationMark("{") => {
+                self.take_token();
+                self.enter_nesting(source_token.line_number)?;
+                self.block_depth += 1;
+                let statement_list = self.parse_statement_list(ListEnd::CloseBrace)?;
+                self.block_depth -= 1;
+                self.leave_nesting();
+                Ok(statement_list)
+            }
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("echo") => {
                 self.take_token();
                 let mut echo_items = Vec::new();
@@ -744,13 +885,53 @@ impl FileParser<'_> {
                 self.take_token();
                 self.enter_nesting(source_token.line_number)?;
                 let condition_value = self.parse_condition()?;
-                let body_list = self.parse_block("while")?;
+                let body_list = self.parse_loop_body(&["endwhile"])?;
                 self.leave_nesting();
                 Ok(vec![ScriptStatement::WhileLoop {
                     condition_value,
                     body_list,
                     line_number: source_token.line_number,
                 }])
+            }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("do") => {
+                self.take_token();
+                Ok(vec![self.parse_do_loop(source_token.line_number)?])
+            }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("switch") => {
+                self.take_token();
+                Ok(vec![self.parse_switch(source_token.line_number)?])
+            }
+            TokenKind::NameWord(name_word)
+                if name_word.eq_ignore_ascii_case("break")
+                    || name_word.eq_ignore_ascii_case("continue") =>
+            {
+                self.take_token();
+                Ok(vec![self.parse_level_jump(
+                    name_word.eq_ignore_ascii_case("continue"),
+                )?])
+            }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("goto") => {
+                self.take_token();
+                Ok(vec![self.parse_goto()?])
+            }
+            TokenKind::NameWord(name_word)
+                if name_word.eq_ignore_ascii_case("const")
+                    && self.block_depth == 0
+                    && self.running_function.is_none() =>
+            {
+                self.take_token();
+                self.parse_const_list()
+            }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("const") => Err(self
+                .create_error(
+                    ErrorKind::SyntaxMistake,
+                    format!("unexpected \"{name_word}\""),
+                    source_token.line_number,
+                )),
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("declare") => {
+                self.take_token();
+                self.parse_declare(is_at_start && self.running_function.is_none())?;
+                Ok(Vec::new())
             }
             _ => {
                 let script_expression = self.parse_expression()?;
@@ -967,23 +1148,84 @@ impl FileParser<'_> {
         }
     }
 
-    /// After `for`: `(start; left < right; step)` and the body.
-    /// After `if`: `(condition) { ... }`, then any number of
-    /// `elseif (condition) { ... }` or `else if (condition) { ... }`, and
-    /// at most one `else { ... }`.
+    /// The statement after `if (...)`, `else` or a loop's head: a block in
+    /// braces, or one statement without.
+    fn parse_body(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
+        self.block_depth += 1;
+        let statement_list = self.parse_statement()?;
+        self.block_depth -= 1;
+        Ok(statement_list)
+    }
+
+    /// After the `:` of a head: the statements up to one of `end_words`.
+    fn parse_colon_body(
+        &mut self,
+        end_words: &'static [&'static str],
+    ) -> Result<Vec<ScriptStatement>, ScriptError> {
+        self.expect_mark(":")?;
+        self.block_depth += 1;
+        let statement_list = self.parse_statement_list(ListEnd::EndWords(end_words))?;
+        self.block_depth -= 1;
+        Ok(statement_list)
+    }
+
+    /// A loop's body: [`Self::parse_body`], or `: ... <end word>;`.
+    fn parse_loop_body(
+        &mut self,
+        end_words: &'static [&'static str],
+    ) -> Result<Vec<ScriptStatement>, ScriptError> {
+        self.enter_level(false);
+        let body_list = if self.is_mark_next(":") {
+            let body_list = self.parse_colon_body(end_words)?;
+            self.take_token();
+            self.expect_statement_end()?;
+            body_list
+        } else {
+            self.parse_body()?
+        };
+        self.control_scope.level_items.pop();
+        Ok(body_list)
+    }
+
+    /// One loop or `switch` deeper, for `break`, `continue` and `goto`.
+    fn enter_level(&mut self, is_switch: bool) {
+        let level_number = self.control_scope.level_count;
+        self.control_scope.level_count += 1;
+        self.control_scope.level_items.push(ControlLevel {
+            level_number,
+            is_switch,
+        });
+    }
+
+    /// After `if`: `(condition)` and a body, then any number of
+    /// `elseif (condition)` or `else if (condition)` with theirs, and at
+    /// most one `else`; or the form with `:`, up to `endif;`.
     fn parse_if_branch(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
         self.enter_nesting(line_number)?;
         let mut branch_items = Vec::new();
         let mut else_list = Vec::new();
+        // Whether the `if` read last may be in the form with `:`, which
+        // `elseif` may not change to.
+        let mut may_use_colon = true;
         loop {
             let condition_value = self.parse_condition()?;
-            let body_list = self.parse_block("if")?;
+            if may_use_colon && self.is_mark_next(":") {
+                let colon_branch = self.parse_colon_branch(condition_value)?;
+                if branch_items.is_empty() {
+                    self.leave_nesting();
+                    return Ok(colon_branch);
+                }
+                else_list = vec![colon_branch];
+                break;
+            }
+            let body_list = self.parse_body()?;
             branch_items.push(ConditionBranch {
                 condition_value,
                 body_list,
             });
             if self.is_word_next("elseif") {
                 self.take_token();
+                may_use_colon = false;
                 continue;
             }
             if !self.is_word_next("else") {
@@ -992,9 +1234,10 @@ impl FileParser<'_> {
             self.take_token();
             if self.is_word_next("if") {
                 self.take_token();
+                may_use_colon = true;
                 continue;
             }
-            else_list = self.parse_block("else")?;
+            else_list = self.parse_body()?;
             break;
         }
         self.leave_nesting();
@@ -1004,7 +1247,39 @@ impl FileParser<'_> {
         })
     }
 
-    /// `(condition)` after `if`, `elseif` or `while`.
+    /// After `if (condition)`: `: ... elseif (...): ... else: ... endif;`.
+    fn parse_colon_branch(
+        &mut self,
+        condition_value: ScriptExpression,
+    ) -> Result<ScriptStatement, ScriptError> {
+        let mut next_condition = condition_value;
+        let mut branch_items = Vec::new();
+        let mut else_list = Vec::new();
+        loop {
+            let body_list = self.parse_colon_body(&["elseif", "else", "endif"])?;
+            branch_items.push(ConditionBranch {
+                condition_value: next_condition,
+                body_list,
+            });
+            if self.is_word_next("elseif") {
+                self.take_token();
+                next_condition = self.parse_condition()?;
+                continue;
+            }
+            if self.is_word_next("else") {
+                self.take_token();
+                else_list = self.parse_colon_body(&["endif"])?;
+            }
+            self.take_token();
+            self.expect_statement_end()?;
+            return Ok(ScriptStatement::IfBranch {
+                branch_items,
+                else_list,
+            });
+        }
+    }
+
+    /// `(condition)` after `if`, `elseif`, `while` or `switch`.
     fn parse_condition(&mut self) -> Result<ScriptExpression, ScriptError> {
         self.expect_mark("(")?;
         let condition_value = self.parse_expression()?;
@@ -1012,91 +1287,546 @@ impl FileParser<'_> {
         Ok(condition_value)
     }
 
-    /// `{ ... }` after `if`, `else` or `while`; the forms without braces
-    /// and with `:` are not on the list.
-    fn parse_block(&mut self, keyword_text: &str) -> Result<Vec<ScriptStatement>, ScriptError> {
-        if self.is_mark_next("{") {
-            self.take_token();
-            self.block_depth += 1;
-            let statement_list = self.parse_statement_list(true)?;
-            self.block_depth -= 1;
-            return Ok(statement_list);
-        }
-        let error_message = if self.peek_token().token_kind == TokenKind::PunctuationMark(":") {
-            format!("{keyword_text} with \":\" (only with {{ }})")
-        } else {
-            format!("{keyword_text} without {{ }}")
-        };
-        Err(self.create_error(
-            ErrorKind::NotSupported,
-            error_message,
-            self.peek_token().line_number,
-        ))
-    }
-
     fn is_word_next(&self, keyword_text: &str) -> bool {
         matches!(&self.peek_token().token_kind, TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case(keyword_text))
     }
 
-    fn parse_for_loop(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
+    /// After `do`: a body, then `while (condition);`.
+    fn parse_do_loop(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
         self.enter_nesting(line_number)?;
-        self.expect_mark("(")?;
-        let start_expression = self.parse_loop_part("start")?;
-        self.expect_loop_part_end(";")?;
-        if self.is_mark_next(";") {
-            return Err(self.create_loop_part_error("condition"));
+        self.enter_level(false);
+        let body_list = self.parse_body()?;
+        self.control_scope.level_items.pop();
+        if !self.is_word_next("while") {
+            return Err(self.create_unexpected_error(self.peek_token(), "\"while\""));
         }
-        let condition_value = self.parse_loop_part("condition")?;
-        self.expect_loop_part_end(";")?;
-        let step_expression = self.parse_loop_part("step")?;
-        self.expect_loop_part_end(")")?;
-        self.block_depth += 1;
-        let body_list = if self.is_mark_next("{") {
-            self.take_token();
-            self.parse_statement_list(true)?
-        } else if self.is_mark_next(":") {
-            self.parse_block("for")?
-        } else {
-            self.parse_statement()?
-        };
-        self.block_depth -= 1;
+        self.take_token();
+        let condition_value = self.parse_condition()?;
+        self.expect_statement_end()?;
         self.leave_nesting();
-        Ok(ScriptStatement::ForLoop {
-            start_expression,
-            condition_value,
-            step_expression,
+        Ok(ScriptStatement::DoLoop {
             body_list,
+            condition_value,
+            line_number,
         })
     }
 
-    fn parse_loop_part(&mut self, part_name: &str) -> Result<ScriptExpression, ScriptError> {
-        if self.is_mark_next(";") || self.is_mark_next(")") {
-            return Err(self.create_loop_part_error(part_name));
+    /// After `for`: `(<start>; <condition>; <step>)` and the body.
+    fn parse_for_loop(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
+        self.enter_nesting(line_number)?;
+        self.expect_mark("(")?;
+        let start_items = self.parse_loop_part(";", false)?;
+        let condition_items = self.parse_loop_part(";", true)?;
+        let step_items = self.parse_loop_part(")", false)?;
+        let body_list = self.parse_loop_body(&["endfor"])?;
+        self.leave_nesting();
+        Ok(ScriptStatement::ForLoop {
+            start_items,
+            condition_items,
+            step_items,
+            body_list,
+            line_number,
+        })
+    }
+
+    /// The expressions of a part of `for (...)`, then `end_mark`. The last
+    /// one of the condition (`is_condition`) is used: it can't be `(void)`.
+    fn parse_loop_part(
+        &mut self,
+        end_mark: &str,
+        is_condition: bool,
+    ) -> Result<Vec<ScriptExpression>, ScriptError> {
+        let mut part_items = Vec::new();
+        if !self.is_mark_next(end_mark) {
+            loop {
+                // `(void)` may come before a value that isn't used.
+                let first_token = self.peek_token().clone();
+                let is_value_dropped = first_token.token_kind == TokenKind::CastMark("void");
+                if is_value_dropped {
+                    self.take_token();
+                }
+                part_items.push(self.parse_expression()?);
+                if !self.is_mark_next(",") {
+                    if is_value_dropped && is_condition {
+                        return Err(self.create_error(
+                            ErrorKind::SyntaxMistake,
+                            "unexpected token \"(void)\"".to_string(),
+                            first_token.line_number,
+                        ));
+                    }
+                    break;
+                }
+                self.take_token();
+            }
         }
-        // `(void)` may come before a value that isn't used.
-        if part_name != "condition" && self.peek_token().token_kind == TokenKind::CastMark("void") {
+        self.expect_mark(end_mark)?;
+        Ok(part_items)
+    }
+
+    /// After `switch`: `(<subject>) { case <value>: ... default: ... }`,
+    /// or the form with `:`, up to `endswitch;`.
+    fn parse_switch(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
+        self.enter_nesting(line_number)?;
+        let subject_value = self.parse_condition()?;
+        let mut ahead_line = Some(self.find_value_end_line());
+        let has_braces = !self.is_mark_next(":");
+        self.expect_mark(if has_braces { "{" } else { ":" })?;
+        self.enter_level(true);
+        self.block_depth += 1;
+        // A `;` may come first.
+        if self.is_mark_next(";") || self.peek_token().token_kind == TokenKind::CloseTag {
             self.take_token();
         }
-        self.parse_expression()
+        // PHP reads every case's value before what the cases run: so come
+        // its warnings.
+        let mut notice_place = self.notice_items.len();
+        let mut case_items: Vec<SwitchCase> = Vec::new();
+        let mut is_text_case = None;
+        loop {
+            let case_token = self.peek_token().clone();
+            let case_value = if self.is_word_next("case") {
+                self.take_token();
+                let start_line = self.peek_token().line_number;
+                let (case_value, value_line) = self.parse_compared_value(&mut ahead_line)?;
+                // PHP looks no further than the first case of another type.
+                let is_text = case_value.find_fixed_kind() == Some(FixedKind::TextBytes);
+                if *is_text_case.get_or_insert(is_text) != is_text {
+                    ahead_line = None;
+                }
+                Some((start_line, case_value, value_line))
+            } else if self.is_word_next("default") {
+                self.take_token();
+                None
+            } else if has_braces && self.is_mark_next("}") {
+                self.take_token();
+                break;
+            } else if !has_braces && self.is_word_next("endswitch") {
+                self.take_token();
+                self.expect_statement_end()?;
+                break;
+            } else {
+                return Err(self.create_error(
+                    ErrorKind::SyntaxMistake,
+                    format!(
+                        "unexpected {}, expecting \"case\" or \"default\" or \"{}\"",
+                        describe_token(&case_token.token_kind),
+                        if has_braces { "}" } else { "endswitch" }
+                    ),
+                    case_token.line_number,
+                ));
+            };
+            let mark_line = self.peek_token().line_number;
+            let start_line = case_value
+                .as_ref()
+                .map_or(mark_line, |(start_line, ..)| *start_line);
+            if self.is_mark_next(";") || self.peek_token().token_kind == TokenKind::CloseTag {
+                self.notice_items.insert(
+                    notice_place,
+                    SourceNotice {
+                        error_level: E_DEPRECATED,
+                        error_message: "Case statements followed by a semicolon (;) are deprecated, use a colon (:) instead".to_string(),
+                        line_number: start_line,
+                    },
+                );
+                notice_place += 1;
+                self.take_token();
+            } else {
+                self.expect_mark(":")?;
+            }
+            if case_value.is_none()
+                && case_items
+                    .iter()
+                    .any(|switch_case| switch_case.case_value.is_none())
+            {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    "Switch statements may only contain one default clause".to_string(),
+                    mark_line,
+                ));
+            }
+            let body_list = self.parse_statement_list(ListEnd::CaseEnd { has_braces })?;
+            let (case_value, line_number) = match case_value {
+                Some((_, case_value, value_line)) => (Some(case_value), value_line),
+                None => (None, mark_line),
+            };
+            case_items.push(SwitchCase {
+                case_value,
+                line_number,
+                body_list,
+            });
+        }
+        self.block_depth -= 1;
+        self.control_scope.level_items.pop();
+        self.leave_nesting();
+        Ok(ScriptStatement::SwitchBranch {
+            subject_value,
+            case_items,
+            line_number,
+        })
     }
 
-    fn create_loop_part_error(&self, part_name: &str) -> ScriptError {
-        self.create_error(
-            ErrorKind::NotSupported,
-            format!("a for loop with no {part_name}"),
-            self.peek_token().line_number,
-        )
+    /// A value a `switch` or a `match` compares, and the line PHP names
+    /// for it: where it ends, or `ahead_line` when PHP worked it out
+    /// before it compiled any of them. It does so from the first to the
+    /// one that isn't a whole number or a string, and then `ahead_line`
+    /// becomes `None`.
+    fn parse_compared_value(
+        &mut self,
+        ahead_line: &mut Option<u32>,
+    ) -> Result<(ScriptExpression, u32), ScriptError> {
+        let start_offset = self.token_offset;
+        let compared_value = self.parse_expression()?;
+        let mut value_line = self.find_value_end_line();
+        if let Some(subject_line) = *ahead_line {
+            let is_written = self.token_items[start_offset..self.token_offset]
+                .iter()
+                .all(|source_token| {
+                    matches!(
+                        source_token.token_kind,
+                        TokenKind::PunctuationMark("(" | ")" | ".")
+                            | TokenKind::IntegerLiteral(_)
+                            | TokenKind::FloatLiteral(_)
+                            | TokenKind::QuotedString(_)
+                    )
+                });
+            let fixed_kind = compared_value.find_fixed_kind();
+            if fixed_kind.is_some() && !is_written {
+                value_line = subject_line;
+            }
+            if matches!(fixed_kind, None | Some(FixedKind::OtherValue)) {
+                *ahead_line = None;
+            }
+        }
+        Ok((compared_value, value_line))
     }
 
-    fn expect_loop_part_end(&mut self, mark_text: &str) -> Result<(), ScriptError> {
-        if self.is_mark_next(",") {
+    /// After `break` or `continue`: how many levels, 1 when it says
+    /// nothing.
+    fn parse_level_jump(&mut self, is_continue: bool) -> Result<ScriptStatement, ScriptError> {
+        let word_text = if is_continue { "continue" } else { "break" };
+        let operand_token = self.peek_token().clone();
+        let line_number = operand_token.line_number;
+        let mut level_count: u64 = 1;
+        if !matches!(
+            operand_token.token_kind,
+            TokenKind::PunctuationMark(";") | TokenKind::CloseTag
+        ) {
+            let start_offset = self.token_offset;
+            let level_value = self.parse_expression()?;
+            let names_constant = self.token_items[start_offset..self.token_offset]
+                .iter()
+                .any(|source_token| matches!(source_token.token_kind, TokenKind::NameWord(_)));
+            let error_message = match level_value {
+                ScriptExpression::ConstantValue(_) if names_constant => {
+                    Some("operator with non-integer operand is no longer supported")
+                }
+                ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(level_number))
+                    if level_number > 0 =>
+                {
+                    level_count = level_number as u64;
+                    None
+                }
+                ScriptExpression::ConstantValue(_) => {
+                    Some("operator accepts only positive integers")
+                }
+                _ => Some("operator with non-integer operand is no longer supported"),
+            };
+            if let Some(error_message) = error_message {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    format!("'{word_text}' {error_message}"),
+                    line_number,
+                ));
+            }
+        }
+        self.expect_statement_end()?;
+        let level_items = &self.control_scope.level_items;
+        if level_items.is_empty() {
             return Err(self.create_error(
-                ErrorKind::NotSupported,
-                "more than one expression in a part of a for loop".to_string(),
-                self.peek_token().line_number,
+                ErrorKind::DeclarationMistake,
+                format!("'{word_text}' not in the 'loop' or 'switch' context"),
+                line_number,
             ));
         }
-        self.expect_mark(mark_text).map(|_| ())
+        let Some(level_index) = (level_items.len() as u64)
+            .checked_sub(level_count)
+            .map(|level_index| level_index as usize)
+        else {
+            return Err(self.create_error(
+                ErrorKind::DeclarationMistake,
+                format!(
+                    "Cannot '{word_text}' {level_count} level{}",
+                    if level_count == 1 { "" } else { "s" }
+                ),
+                line_number,
+            ));
+        };
+        // As small as the list of levels.
+        let level_count = level_count as u32;
+        if !is_continue {
+            return Ok(ScriptStatement::LeaveLoop { level_count });
+        }
+        if !level_items[level_index].is_switch {
+            return Ok(ScriptStatement::ContinueLoop { level_count });
+        }
+        // `continue` of a `switch` is its `break`, with a warning.
+        let level_text = if level_count == 1 {
+            String::new()
+        } else {
+            format!(" {level_count}")
+        };
+        let advice_text = if level_index == 0 {
+            String::new()
+        } else {
+            format!(". Did you mean to use \"continue {}\"?", level_count + 1)
+        };
+        self.notice_items.push(SourceNotice {
+            error_level: E_WARNING,
+            error_message: format!(
+                "\"continue{level_text}\" targeting switch is equivalent to \"break{level_text}\"{advice_text}"
+            ),
+            line_number,
+        });
+        Ok(ScriptStatement::LeaveLoop { level_count })
+    }
+
+    /// The numbers of the loops and `switch`es around the parser, the
+    /// outermost first.
+    fn list_level_numbers(&self) -> Vec<u32> {
+        self.control_scope
+            .level_items
+            .iter()
+            .map(|control_level| control_level.level_number)
+            .collect()
+    }
+
+    /// The number of a label of the scope, named for the first time when
+    /// it is new.
+    fn find_label_index(&mut self, label_name: &str) -> usize {
+        if let Some(scope_label) = self.control_scope.label_map.get(label_name) {
+            return scope_label.label_index;
+        }
+        let label_index = self.label_count;
+        self.label_count += 1;
+        self.control_scope.label_map.insert(
+            label_name.to_string(),
+            ScopeLabel {
+                label_index,
+                level_numbers: None,
+            },
+        );
+        label_index
+    }
+
+    /// `<label>:`.
+    fn place_label(
+        &mut self,
+        label_name: &str,
+        line_number: u32,
+    ) -> Result<ScriptStatement, ScriptError> {
+        let label_index = self.find_label_index(label_name);
+        let level_numbers = self.list_level_numbers();
+        let scope_label = self
+            .control_scope
+            .label_map
+            .get_mut(label_name)
+            .expect("the label was just named");
+        if scope_label.level_numbers.is_some() {
+            return Err(self.create_error(
+                ErrorKind::DeclarationMistake,
+                format!("Label '{label_name}' already defined"),
+                line_number,
+            ));
+        }
+        scope_label.level_numbers = Some(level_numbers);
+        self.program_reader.find_unset_scope().has_labels = true;
+        Ok(ScriptStatement::PlaceLabel(label_index))
+    }
+
+    /// After `goto`: a label, which may come later.
+    fn parse_goto(&mut self) -> Result<ScriptStatement, ScriptError> {
+        let label_token = self.take_token();
+        let line_number = label_token.line_number;
+        let label_name = match label_token.token_kind {
+            TokenKind::NameWord(name_word) if is_free_name(&name_word) => name_word,
+            other_kind => {
+                return Err(self.create_error(
+                    ErrorKind::SyntaxMistake,
+                    format!(
+                        "unexpected {}, expecting a label",
+                        describe_token(&other_kind)
+                    ),
+                    line_number,
+                ));
+            }
+        };
+        self.expect_statement_end()?;
+        let label_index = self.find_label_index(&label_name);
+        let level_numbers = self.list_level_numbers();
+        self.control_scope.jump_items.push(LabelJump {
+            label_name,
+            line_number,
+            level_numbers,
+        });
+        Ok(ScriptStatement::JumpToLabel {
+            label_index,
+            line_number,
+        })
+    }
+
+    /// At the end of a scope: each `goto` has its label, and goes into no
+    /// loop and no `switch`.
+    fn check_labels(&self) -> Result<(), ScriptError> {
+        for label_jump in &self.control_scope.jump_items {
+            let label_levels = self
+                .control_scope
+                .label_map
+                .get(&label_jump.label_name)
+                .and_then(|scope_label| scope_label.level_numbers.as_ref());
+            let error_message = match label_levels {
+                None => format!("'goto' to undefined label '{}'", label_jump.label_name),
+                Some(label_levels) if !label_jump.level_numbers.starts_with(label_levels) => {
+                    "'goto' into loop or switch statement is disallowed".to_string()
+                }
+                Some(_) => continue,
+            };
+            return Err(self.create_error(
+                ErrorKind::DeclarationMistake,
+                error_message,
+                label_jump.line_number,
+            ));
+        }
+        Ok(())
+    }
+
+    /// After `const`: `<NAME> = <value>, ...;`, each as the `define` it
+    /// stands for.
+    fn parse_const_list(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
+        let mut statement_list = Vec::new();
+        // PHP names the line of the first name, whichever fails.
+        let line_number = self.peek_token().line_number;
+        loop {
+            let name_token = self.take_token();
+            let constant_name = match name_token.token_kind {
+                TokenKind::NameWord(name_word)
+                    if is_free_name(&name_word)
+                        && !MAGIC_CONSTANT_NAMES
+                            .contains(&name_word.to_ascii_lowercase().as_str()) =>
+                {
+                    name_word
+                }
+                other_kind => {
+                    return Err(self.create_error(
+                        ErrorKind::SyntaxMistake,
+                        format!(
+                            "unexpected {}, expecting a constant's name",
+                            describe_token(&other_kind)
+                        ),
+                        name_token.line_number,
+                    ));
+                }
+            };
+            self.expect_mark("=")?;
+            let mut constant_value = self.parse_expression()?;
+            let error_message = if !constant_value.settle_constant_form(line_number) {
+                Some("Constant expression contains invalid operations".to_string())
+            } else if find_constant_word(&constant_name).is_some() {
+                Some(format!("Cannot redeclare constant '{constant_name}'"))
+            } else {
+                None
+            };
+            if let Some(error_message) = error_message {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    error_message,
+                    line_number,
+                ));
+            }
+            statement_list.push(ScriptStatement::EvaluateExpression(
+                ScriptExpression::CallByName {
+                    name_value: Box::new(create_text_constant("define")),
+                    argument_items: vec![create_text_constant(&constant_name), constant_value],
+                    find_kind: FindKind::VariableCall,
+                    line_number,
+                },
+            ));
+            if !self.is_mark_next(",") {
+                break;
+            }
+            self.take_token();
+        }
+        self.expect_statement_end()?;
+        Ok(statement_list)
+    }
+
+    /// After `declare`: `(strict_types=1);`, which may only come first
+    /// (`may_come`). What it changes comes with types (epic 19).
+    fn parse_declare(&mut self, may_come: bool) -> Result<(), ScriptError> {
+        self.expect_mark("(")?;
+        let line_number = self.peek_token().line_number;
+        loop {
+            let name_token = self.take_token();
+            match &name_token.token_kind {
+                TokenKind::NameWord(name_word)
+                    if name_word.eq_ignore_ascii_case("strict_types") => {}
+                TokenKind::NameWord(name_word) => {
+                    return Err(self.create_error(
+                        ErrorKind::NotSupported,
+                        format!("declare({name_word}=...)"),
+                        name_token.line_number,
+                    ));
+                }
+                other_kind => {
+                    return Err(self.create_error(
+                        ErrorKind::SyntaxMistake,
+                        format!(
+                            "unexpected {}, expecting a name",
+                            describe_token(other_kind)
+                        ),
+                        name_token.line_number,
+                    ));
+                }
+            }
+            self.expect_mark("=")?;
+            let start_offset = self.token_offset;
+            let declared_value = self.parse_expression()?;
+            let names_constant = self.token_items[start_offset..self.token_offset]
+                .iter()
+                .any(|source_token| matches!(source_token.token_kind, TokenKind::NameWord(_)));
+            let error_message = match declared_value {
+                ScriptExpression::ConstantValue(_) if names_constant => {
+                    Some("declare(strict_types) value must be a literal")
+                }
+                _ if !may_come => {
+                    Some("strict_types declaration must be the very first statement in the script")
+                }
+                ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(0 | 1)) => None,
+                ScriptExpression::ConstantValue(_) => {
+                    Some("strict_types declaration must have 0 or 1 as its value")
+                }
+                _ => Some("declare(strict_types) value must be a literal"),
+            };
+            if let Some(error_message) = error_message {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    error_message.to_string(),
+                    line_number,
+                ));
+            }
+            if !self.is_mark_next(",") {
+                break;
+            }
+            self.take_token();
+        }
+        self.expect_mark(")")?;
+        if self.expect_statement_end().is_err() {
+            return Err(self.create_error(
+                ErrorKind::DeclarationMistake,
+                "strict_types declaration must not use block mode".to_string(),
+                line_number,
+            ));
+        }
+        Ok(())
     }
 
     /// An expression, one level of nesting deeper.
@@ -1130,7 +1860,7 @@ impl FileParser<'_> {
                 },
                 // `true` and `false` only: whether they differ.
                 WordOperator::LogicXor
-                    if is_boolean_value(&left_side) && is_boolean_value(&right_side) =>
+                    if left_side.gives_boolean() && right_side.gives_boolean() =>
                 {
                     ScriptExpression::CompareValues {
                         comparison_operator: ComparisonOperator::NotIdentical,
@@ -1903,6 +2633,48 @@ impl FileParser<'_> {
                     find_constant_word(&name_word).expect("checked just above"),
                 ))
             }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("print") => {
+                self.enter_nesting(line_number)?;
+                let printed_value = Box::new(self.parse_choice()?);
+                self.leave_nesting();
+                // PHP names the line of the value's last token.
+                let line_number = self.token_items[self.token_offset.saturating_sub(1)].line_number;
+                Ok(ScriptExpression::PrintValue {
+                    printed_value,
+                    line_number,
+                })
+            }
+            TokenKind::NameWord(name_word)
+                if name_word.eq_ignore_ascii_case("exit")
+                    || name_word.eq_ignore_ascii_case("die") =>
+            {
+                let argument_items = if self.is_mark_next("(") {
+                    self.parse_argument_list()?.0
+                } else {
+                    Vec::new()
+                };
+                // PHP names the line it ends on.
+                let line_number = if self.token_offset == start_offset + 1 {
+                    self.peek_token().line_number
+                } else {
+                    self.token_items[self.token_offset - 1].line_number
+                };
+                // PHP calls `exit` for `die` too.
+                Ok(ScriptExpression::CallByName {
+                    name_value: Box::new(create_text_constant("exit")),
+                    argument_items,
+                    find_kind: FindKind::VariableCall,
+                    line_number,
+                })
+            }
+            TokenKind::NameWord(name_word)
+                if name_word.eq_ignore_ascii_case("match") && self.is_mark_next("(") =>
+            {
+                self.parse_match(line_number)
+            }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("__function__") => Ok(
+                create_text_constant(self.running_function.as_deref().unwrap_or_default()),
+            ),
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("rand") => {
                 self.parse_rand_call(line_number)
             }
@@ -1967,7 +2739,7 @@ impl FileParser<'_> {
                 })
             }
             TokenKind::NameWord(name_word)
-                if !is_reserved_word(&name_word)
+                if is_free_name(&name_word)
                     && !MAGIC_CONSTANT_NAMES.contains(&name_word.to_ascii_lowercase().as_str())
                     && !matches!(
                         self.peek_token().token_kind,
@@ -2018,6 +2790,69 @@ impl FileParser<'_> {
                 Err(self.create_unexpected_error(&source_token, "a value"))
             }
         }
+    }
+
+    /// After `match`: `(<subject>) { <value>, <value> => <result>, ... }`.
+    fn parse_match(&mut self, line_number: u32) -> Result<ScriptExpression, ScriptError> {
+        self.enter_nesting(line_number)?;
+        let subject_value = Box::new(self.parse_condition()?);
+        let subject_line = self.find_value_end_line();
+        let mut ahead_line = Some(subject_line);
+        self.expect_mark("{")?;
+        let mut arm_items: Vec<MatchArm> = Vec::new();
+        let mut end_line = subject_line;
+        while !self.is_mark_next("}") {
+            let mut condition_items = Vec::new();
+            let is_default = self.is_word_next("default");
+            if is_default {
+                self.take_token();
+                if self.is_mark_next(",") {
+                    self.take_token();
+                }
+            } else {
+                loop {
+                    condition_items.push(self.parse_compared_value(&mut ahead_line)?);
+                    if !self.is_mark_next(",") {
+                        break;
+                    }
+                    self.take_token();
+                    if self.is_mark_next("=>") {
+                        break;
+                    }
+                }
+            }
+            self.expect_mark("=>")?;
+            let value_line = self.peek_token().line_number;
+            let arm_value = self.parse_expression()?;
+            end_line = self.find_value_end_line();
+            if is_default
+                && arm_items
+                    .iter()
+                    .any(|match_arm| match_arm.condition_items.is_empty())
+            {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    "Match expressions may only contain one default arm".to_string(),
+                    value_line,
+                ));
+            }
+            arm_items.push(MatchArm {
+                condition_items,
+                arm_value,
+            });
+            if !self.is_mark_next(",") {
+                break;
+            }
+            self.take_token();
+        }
+        self.expect_mark("}")?;
+        self.last_match = (self.token_offset - 1, end_line);
+        self.leave_nesting();
+        Ok(ScriptExpression::MatchValue {
+            subject_value,
+            arm_items,
+            line_number: subject_line,
+        })
     }
 
     /// After a `$` that a `$` or `{` follows: `$name`, `$$name` and so on,
@@ -2216,7 +3051,7 @@ impl FileParser<'_> {
             }
         };
         self.take_token();
-        if self.block_depth > 0 || self.is_in_function {
+        if self.block_depth > 0 || self.running_function.is_some() {
             return Err(self.create_error(
                 ErrorKind::NotSupported,
                 "a function declared inside if, while, for or another function".to_string(),
@@ -2285,9 +3120,13 @@ impl FileParser<'_> {
             function_scope.variable_names.push(parameter_name.clone());
         }
         self.program_reader.scope_items.push(function_scope);
-        self.is_in_function = true;
-        let body_result = self.parse_statement_list(true);
-        self.is_in_function = false;
+        self.running_function = Some(function_name.clone());
+        let outer_scope = core::mem::take(&mut self.control_scope);
+        let body_result = self
+            .parse_statement_list(ListEnd::CloseBrace)
+            .and_then(|statement_list| self.check_labels().map(|()| statement_list));
+        self.control_scope = outer_scope;
+        self.running_function = None;
         let function_scope = self
             .program_reader
             .scope_items
@@ -2574,6 +3413,22 @@ fn is_reserved_word(name_word: &str) -> bool {
         )
 }
 
+/// Whether a word can name a label or a constant: any but PHP's
+/// keywords. `enum`, `self` and `parent` can, and, for a label, `true`,
+/// `false` and `null`.
+fn is_free_name(name_word: &str) -> bool {
+    let lower_name = name_word.to_ascii_lowercase();
+    match lower_name.as_str() {
+        "enum" | "self" | "parent" | "true" | "false" | "null" => true,
+        _ => !is_reserved_word(name_word),
+    }
+}
+
+/// A string written in the script.
+fn create_text_constant(text_value: &str) -> ScriptExpression {
+    ScriptExpression::ConstantValue(ScriptConstant::TextBytes(text_value.as_bytes().to_vec()))
+}
+
 /// How tightly operators bind: `+` and `-`, then `*`, `/` and `%`.
 /// How tightly each operator binds, as in PHP 8: `||`, then `&&`, then
 /// `==` and the like, then `<` and the like, then `.` (below `+` and `-`).
@@ -2592,23 +3447,6 @@ const JOIN_LEVEL: u8 = 8;
 const SHIFT_LEVEL: u8 = 9;
 const ADDITION_LEVEL: u8 = 10;
 const MULTIPLICATION_LEVEL: u8 = 11;
-
-/// Whether an expression gives `true` or `false`, whatever its values.
-fn is_boolean_value(script_expression: &ScriptExpression) -> bool {
-    matches!(
-        script_expression,
-        ScriptExpression::CompareValues { .. }
-            | ScriptExpression::LogicValue { .. }
-            | ScriptExpression::NotValue(_)
-            | ScriptExpression::CheckPresent { .. }
-            | ScriptExpression::CheckEmpty(_)
-            | ScriptExpression::CastValue {
-                cast_kind: CastKind::BooleanValue,
-                ..
-            }
-            | ScriptExpression::ConstantValue(ScriptConstant::BooleanValue(_))
-    )
-}
 
 /// An operator written as a word.
 #[derive(Debug, Clone, Copy)]

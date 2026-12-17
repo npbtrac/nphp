@@ -180,7 +180,7 @@ from outside.
 |---|---|---|---|
 | `yield` and `yield from`; `Generator` (`rewind`, `valid`, `current`, `key`, `next`, `send`, `throw`, `getReturn`), `ClosedGeneratorException` | a function that stops in the middle and goes on later | its frame lives outside the machine's stack | waits for classes |
 | `throw`, `try` with `catch` and `finally`; `Throwable`, `Exception`, `Error`, `ErrorException` | a jump out of any number of calls | each call checks for an exception after it returns, and jumps to the nearest `catch` or `finally` | waits for exceptions |
-| `exit` and `die` | ends the script from any depth, running `finally` and shutdown functions | as an exception that no `catch` takes | waits for exceptions |
+| `exit` and `die` | ends the script from any depth, running shutdown functions (no `finally`: PHP skips them) | a compiled program runs its functions for the end and ends the process; in interpreter mode it is a stop that every caller passes on (epic 17, #127, story 7) | resolved |
 | `__destruct` | runs when the last use of an object goes away | counting uses, as for strings (epic 13) | waits for classes |
 | `@` before an expression | silences warnings inside, at any depth | the reporting level is set aside before the expression and given back after it, and the warnings check it (epic 16, #126, story 2) | resolved |
 | `declare(ticks=...)` | runs a function between statements | a check after each statement, in the files that declare it | waits for settings |

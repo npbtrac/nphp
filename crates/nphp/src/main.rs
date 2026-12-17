@@ -199,8 +199,11 @@ fn run_script_file(script_path: &str) -> ExitCode {
     let flush_result = output_sink.flush();
     match (run_result, flush_result) {
         (Ok(()), Ok(())) => ExitCode::SUCCESS,
-        // PHP's error is printed already.
-        (Err(RunStop::FatalShown | RunStop::PhpFatal(_)), _) => ExitCode::from(FAILURE_EXIT_CODE),
+        // What it prints is printed already, and so is an error of PHP's.
+        (Err(RunStop::ScriptExited(exit_status)), _) => {
+            ExitCode::from(exit_status.unwrap_or_default())
+        }
+        (Err(RunStop::PhpFatal(_)), _) => ExitCode::from(FAILURE_EXIT_CODE),
         (Err(RunStop::ScriptFailure(script_error)), _) => {
             eprintln!("{script_error}");
             ExitCode::from(FAILURE_EXIT_CODE)

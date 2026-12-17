@@ -22,7 +22,7 @@ use common::RunLimit;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// The functions of epic 16 that nphp has so far, story by story.
+/// The functions of epics 16 and 17 that the scripts call, story by story.
 const FUNCTION_NAMES: &[&str] = &[
     "error_reporting",
     "trigger_error",
@@ -44,6 +44,8 @@ const FUNCTION_NAMES: &[&str] = &[
     "memory_get_peak_usage",
     "memory_reset_peak_usage",
     "set_time_limit",
+    "exit",
+    "die",
 ];
 
 /// The functions that give nphp's own number (story 5): the scripts
@@ -161,7 +163,7 @@ fn find_good_value(function_name: &str, parameter_shape: &ParameterShape) -> Str
     }
     match parameter_shape.type_name.as_str() {
         "string" => "'text'".to_string(),
-        "int" => "0".to_string(),
+        "int" | "string|int" => "0".to_string(),
         _ => "null".to_string(),
     }
 }
@@ -170,7 +172,7 @@ fn find_good_value(function_name: &str, parameter_shape: &ParameterShape) -> Str
 /// parameter's number, name and type; none for `?string`.
 fn find_wrong_value(parameter_shape: &ParameterShape) -> Option<&'static str> {
     match parameter_shape.type_name.as_str() {
-        "string" => Some("null"),
+        "string" | "string|int" => Some("null"),
         "int" | "?int" => Some("'not a number'"),
         _ => None,
     }

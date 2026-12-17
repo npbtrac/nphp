@@ -748,17 +748,12 @@ fn refuse_like_interpreter_mode() {
         ("<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("<?php A::b();", "the name \"A\""),
         ("<?php echo PHP_VERSION;", "the constant PHP_VERSION"),
-        ("<?php switch (1) { }", "the keyword \"switch\""),
+        ("<?php foreach ($a as $b) { }", "the keyword \"foreach\""),
         (
             "<?php echo strlen(1);",
             "the function \"strlen()\" (only rand() and the functions the script declares are)",
         ),
-        ("<?php if (1): endif;", "if with \":\" (only with { })"),
-        (
-            "<?php while (0): endwhile;",
-            "while with \":\" (only with { })",
-        ),
-        ("<?php for (;;) {}", "a for loop with no start"),
+        ("<?php try { } finally { }", "the keyword \"try\""),
         ("<?php #[A] echo 1;", "attributes (\"#[\")"),
         (
             "<?php $a = 'x'; echo \"$a->b\";",

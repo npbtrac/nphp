@@ -21,7 +21,7 @@ use crate::php_messages::{
     E_DEPRECATED, E_ERROR, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, ReportHead,
     SILENCE_MASK, ShowRule, ThrownClass, UNHANDLED_LEVELS, ValueNotice, write_call_frame,
     write_error_stream, write_fatal_report, write_log_message, write_message_line,
-    write_trace_value,
+    write_trace_value, write_unmatched_message,
 };
 use crate::php_settings::{
     OwnSetting, SettingChange, SettingPlace, change_setting, find_setting_value, read_quantity,
@@ -42,22 +42,23 @@ use crate::script_reader::{
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
     ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
-    ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, ERROR_LOG_FUNCTION,
-    ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION,
-    ILLEGAL_KEY_PARTS, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION,
-    INI_SET_FUNCTION, LOADED_FILE_FUNCTION, MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES,
-    MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NameFailure, NamedConstant, NumberValue,
-    OWN_FUNCTION_ITEMS, OffsetReadKind, OperationFailure, PARSE_QUANTITY_FUNCTION,
-    PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, RESET_PEAK_FUNCTION,
-    RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, STACK_LIMIT_MESSAGE,
-    StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
-    USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value, check_argument_position,
-    check_own_count, check_special_name, check_unset_offset, combine_text_bytes, compare_loosely,
-    compare_values, compute_arithmetic, convert_error_level, convert_time_limit,
-    convert_to_integer_argument, convert_to_text_argument, find_container_failure, find_log_target,
-    find_named_constant, find_named_function, find_own_name, find_text_offset, find_usage_value,
-    find_user_level, format_integer, format_value, increment_text, is_text_operation,
-    measure_text_operation, step_value, test_condition, warn_other_container,
+    ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, DIE_FUNCTION,
+    ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest,
+    FindKind, FunctionFailure, GET_HANDLER_FUNCTION, ILLEGAL_KEY_PARTS, INI_ALTER_FUNCTION,
+    INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LOADED_FILE_FUNCTION,
+    MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NameFailure,
+    NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, OperationFailure,
+    PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
+    RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION,
+    STACK_LIMIT_MESSAGE, StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
+    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value,
+    check_argument_position, check_own_count, check_special_name, check_unset_offset,
+    combine_text_bytes, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
+    convert_exit_argument, convert_time_limit, convert_to_integer_argument,
+    convert_to_text_argument, find_container_failure, find_log_target, find_named_constant,
+    find_named_function, find_own_name, find_text_offset, find_usage_value, find_user_level,
+    format_integer, format_value, increment_text, is_text_operation, measure_text_operation,
+    step_value, test_condition, warn_other_container,
 };
 
 /// Why a run stopped early.
@@ -72,10 +73,21 @@ pub enum RunStop {
     /// catches, or a fatal error), on its way out of the interpreters
     /// that run, each of which adds its frames to its stack trace.
     PhpFatal(Box<FatalReport>),
+    /// `exit` ended the script, with this exit status when it gave one;
+    /// what it prints is printed already.
+    ScriptExited(Option<u8>),
     /// PHP's error that ended the script is printed already: the run
     /// ends with exit code 255, and nothing more is said.
+    #[cfg(nphp_runtime)]
     FatalShown,
 }
+
+/// The exit status of a script that ends as it should, and of one an
+/// error of PHP's ends.
+#[cfg(not(nphp_runtime))]
+const EXIT_SUCCESS: u8 = 0;
+#[cfg(not(nphp_runtime))]
+const FAILURE_EXIT_CODE: u8 = 255;
 
 /// PHP's warning for a key that only starts with a whole number.
 #[cold]
@@ -242,28 +254,47 @@ pub fn run_script_program(
         .print_messages_unplaced()
         .and_then(|()| script_interpreter.run_block(0));
     drop(script_interpreter);
-    let run_result = match run_result {
+    let (mut exit_status, run_result) =
+        settle_run_end(run_result, EXIT_SUCCESS, &shared_world, output_sink);
+    // The functions for the end run after the script, and after `exit` or
+    // an error of PHP's that ended it (epic 16, story 3).
+    let run_result = run_result.and_then(|()| {
+        let shutdown_result =
+            run_shutdown_calls(&prepared_program, random_source, output_sink, &shared_world);
+        let settled_end = settle_run_end(shutdown_result, exit_status, &shared_world, output_sink);
+        exit_status = settled_end.0;
+        settled_end.1
+    });
+    crate::script_clock::end_time_limit();
+    run_result?;
+    match exit_status {
+        EXIT_SUCCESS => Ok(()),
+        exit_status => Err(RunStop::ScriptExited(Some(exit_status))),
+    }
+}
+
+/// The exit status after the script, or the functions for its end, ran:
+/// `exit_status` when nothing changed it. PHP's error that ended them is
+/// printed. Anything else that stopped them is given back.
+#[cfg(not(nphp_runtime))]
+fn settle_run_end(
+    run_result: Result<(), RunStop>,
+    exit_status: u8,
+    shared_world: &Rc<RefCell<SharedWorld>>,
+    output_sink: &mut dyn OutputWrite,
+) -> (u8, Result<(), RunStop>) {
+    match run_result {
+        Ok(()) | Err(RunStop::ScriptExited(None)) => (exit_status, Ok(())),
+        Err(RunStop::ScriptExited(Some(given_status))) => (given_status, Ok(())),
         Err(RunStop::PhpFatal(fatal_report)) => {
             let error_level = shared_world.borrow().read_error_level();
             let show_rule = shared_world.borrow().read_show_rule();
-            write_fatal_output(&fatal_report, (error_level, show_rule), output_sink)?;
-            Err(RunStop::FatalShown)
+            (
+                FAILURE_EXIT_CODE,
+                write_fatal_output(&fatal_report, (error_level, show_rule), output_sink),
+            )
         }
-        run_result => run_result,
-    };
-    match run_result {
-        // The functions for the end run after the script, and after an
-        // error of PHP's that ended it (epic 16, story 3).
-        Ok(()) | Err(RunStop::FatalShown) => {
-            let shutdown_result =
-                run_shutdown_calls(&prepared_program, random_source, output_sink, &shared_world);
-            crate::script_clock::end_time_limit();
-            shutdown_result.and(run_result)
-        }
-        run_result => {
-            crate::script_clock::end_time_limit();
-            run_result
-        }
+        Err(run_stop) => (exit_status, Err(run_stop)),
     }
 }
 
@@ -286,7 +317,7 @@ fn run_shutdown_calls(
         Rc::clone(shared_world),
     );
     let mut call_index = 0;
-    let call_result = loop {
+    loop {
         let Some(shutdown_call) = shared_world.borrow_mut().take_shutdown_call(call_index) else {
             break Ok(());
         };
@@ -295,16 +326,6 @@ fn run_shutdown_calls(
         if call_result.is_err() {
             break call_result;
         }
-    };
-    drop(script_interpreter);
-    match call_result {
-        Err(RunStop::PhpFatal(fatal_report)) => {
-            let error_level = shared_world.borrow().read_error_level();
-            let show_rule = shared_world.borrow().read_show_rule();
-            write_fatal_output(&fatal_report, (error_level, show_rule), output_sink)?;
-            Err(RunStop::FatalShown)
-        }
-        other_result => other_result,
     }
 }
 
@@ -1113,6 +1134,9 @@ pub(crate) enum InstructionFailure {
     /// wait to be printed with its place; then the run goes on at this
     /// index (`usize::MAX`: the one the loop has).
     Noticed(usize),
+    /// `exit`: the script ends, with this exit status when it gives one,
+    /// once the warnings waiting and this text are printed.
+    ExitCalled(Box<(Option<u8>, Vec<u8>)>),
     /// A failure after PHP's warnings for it, by level.
     WarnedFirst(Box<(Vec<(i64, String)>, InstructionFailure)>),
     /// `trigger_error(message, E_USER_ERROR)`: the error handler may
@@ -4792,6 +4816,43 @@ impl<'run> ScriptInterpreter<'run> {
         step_result.map(|()| instruction_index)
     }
 
+    /// PHP's error for a `match` with no arm for its value.
+    #[cold]
+    #[inline(never)]
+    fn describe_unmatched(&self, subject_operand: ValueOperand) -> InstructionFailure {
+        let mut error_message = String::new();
+        let subject_view = self
+            .view_operand(subject_operand)
+            .unwrap_or(ValueView::NullValue);
+        let _ = write_unmatched_message(subject_view, &mut error_message);
+        describe_failure(
+            Some(Some(ThrownClass::UnhandledMatchError)),
+            error_message,
+            None,
+        )
+    }
+
+    /// What `exit` with this value asks for.
+    #[cold]
+    #[inline(never)]
+    fn request_exit(
+        &self,
+        own_name: &'static str,
+        argument_view: Option<ValueView<'_>>,
+    ) -> InstructionFailure {
+        let mut value_buffer = ValueBuffer::default();
+        let exit_request = convert_exit_argument(
+            own_name,
+            argument_view,
+            &mut value_buffer,
+            &self.notice_list,
+        );
+        InstructionFailure::ExitCalled(Box::new(match exit_request {
+            ExitRequest::GiveStatus(exit_status) => (Some(exit_status), Vec::new()),
+            ExitRequest::PrintText(text_bytes) => (None, text_bytes.to_vec()),
+        }))
+    }
+
     /// Runs an instruction with no faster form, and gives the index of the
     /// next one. Kept out of the loop, so the loop's own code stays small;
     /// the index goes in and out by value, so the loop keeps its own in a
@@ -4928,6 +4989,9 @@ impl<'run> ScriptInterpreter<'run> {
                     self.view_operand_pair(container_operand, key_operand)?;
                 check_unset_offset(unset_step, container_view, key_view, &self.notice_list)?;
                 self.check_notices()
+            }
+            CodeInstruction::StopUnmatched { subject_operand } => {
+                Err(self.describe_unmatched(subject_operand))
             }
             CodeInstruction::JumpIfCompare {
                 comparison_operator,
@@ -6052,6 +6116,7 @@ impl<'run> ScriptInterpreter<'run> {
                     self.check_function(view_argument(&argument_values[0]), find_kind)?;
                 Ok(ScriptValue::BooleanValue(is_found))
             }
+            EXIT_FUNCTION | DIE_FUNCTION => Err(self.request_exit(own_name, argument_view(0))),
             ERROR_REPORTING_FUNCTION => {
                 let old_level = self.shared_world.borrow().read_error_level();
                 if let Some(level_view) = argument_view(0)
@@ -7188,6 +7253,10 @@ impl<'run> ScriptInterpreter<'run> {
                     added_level: u32::MAX,
                 })))
             }
+            Err(exit_failure @ InstructionFailure::ExitCalled(_)) => {
+                self.print_messages_unplaced()?;
+                Err(self.create_failure(0, 0, exit_failure))
+            }
             Err(instruction_failure) => match self.create_failure(0, 0, instruction_failure) {
                 RunStop::PhpFatal(mut fatal_report) => {
                     // The call has no place: `[internal function]`.
@@ -7287,6 +7356,13 @@ impl<'run> ScriptInterpreter<'run> {
         if let Err(run_stop) = self.report_notices(block_index, instruction_index) {
             return run_stop;
         }
+        if let InstructionFailure::ExitCalled(exit_call) = instruction_failure {
+            let (exit_status, exit_text) = *exit_call;
+            return match self.write_output(&exit_text) {
+                Ok(()) => RunStop::ScriptExited(exit_status),
+                Err(run_stop) => run_stop,
+            };
+        }
         let code_block = &self.bytecode_program.block_items[block_index];
         let instruction_place = code_block.place_items[instruction_index];
         let code_instruction = code_block.instruction_items[instruction_index];
@@ -7372,7 +7448,9 @@ impl<'run> ScriptInterpreter<'run> {
             InstructionFailure::DescribedFailure(error_message) => {
                 return self.create_own_failure(block_index, error_message, line_number);
             }
-            InstructionFailure::WarnedFirst(_) => unreachable!("taken first"),
+            InstructionFailure::WarnedFirst(_) | InstructionFailure::ExitCalled(_) => {
+                unreachable!("taken first")
+            }
             InstructionFailure::UnsetOperand(_)
             | InstructionFailure::UnsetStep
             | InstructionFailure::UnsetSource(_)
@@ -8560,6 +8638,24 @@ fn create_run_block(
     variable_count: u32,
     direct_call_items: &[Option<DirectCall>],
 ) -> Box<[RunInstruction]> {
+    // A temporary value more than one instruction reads (the subject of a
+    // `switch` or a `match`) stays when a step joins the first of them.
+    let mut read_slots = NameMap::<u32, bool>::default();
+    for &code_instruction in instruction_items {
+        for value_operand in list_operands(code_instruction) {
+            if let Some(ValueOperand::SlotValue(slot_index)) = value_operand
+                && slot_index >= variable_count
+            {
+                read_slots
+                    .entry(slot_index)
+                    .and_modify(|is_read_again| *is_read_again = true)
+                    .or_insert(false);
+            }
+        }
+    }
+    let is_read_again = |target_slot: u32| {
+        target_slot < variable_count || read_slots.get(&target_slot) == Some(&true)
+    };
     let mut run_instruction_items: Vec<RunInstruction> = instruction_items
         .iter()
         .enumerate()
@@ -8687,7 +8783,7 @@ fn create_run_block(
                 jump_mask,
                 right_number,
                 target_index,
-                keeps_remainder: target_slot < variable_count,
+                keeps_remainder: is_read_again(target_slot),
             };
         }
     }
@@ -9747,7 +9843,7 @@ mod script_interpreter_tests {
             Ok(()) => Ok(String::from_utf8(output_bytes).expect("utf-8")),
             Err(RunStop::ScriptFailure(script_error)) => Err(script_error.to_string()),
             Err(RunStop::OutputFailure(io_error)) => Err(io_error.to_string()),
-            Err(RunStop::FatalShown | RunStop::PhpFatal(_)) => {
+            Err(RunStop::ScriptExited(_) | RunStop::PhpFatal(_)) => {
                 Err(String::from_utf8(output_bytes).expect("utf-8"))
             }
         }

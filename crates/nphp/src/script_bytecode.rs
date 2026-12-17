@@ -17,8 +17,9 @@
 
 use crate::php_messages::NoticeList;
 use crate::script_program::{
-    AssignTarget, CombineOperator, IncludeKind, LogicOperator, NameMap, ScriptConstant,
-    ScriptExpression, ScriptProgram, ScriptStatement, TemplatePart, UnsetScope,
+    AssignTarget, CombineOperator, FixedKind, IncludeKind, LogicOperator, MatchArm, NameMap,
+    ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement, SwitchCase, TemplatePart,
+    UnsetScope,
 };
 use crate::value_rules::{
     ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, CastKind, ComparisonOperator, FindKind,
@@ -309,6 +310,11 @@ pub enum CodeInstruction {
     /// `return_operand`.
     ReturnValue {
         return_operand: ValueOperand,
+    },
+    /// No arm of a `match` takes the value of `subject_operand` (`null`
+    /// for a variable with no value): PHP's error.
+    StopUnmatched {
+        subject_operand: ValueOperand,
     },
     /// `return` at the top level of a file (or of the code `eval` runs):
     /// ends it, and its include (or `eval`) gives a copy of the value of
@@ -648,6 +654,8 @@ pub fn compile_bytecode(script_program: &ScriptProgram) -> BytecodeProgram {
         constant_site_count: 0,
         place_path_items: Vec::new(),
         inline_site_items: Vec::new(),
+        level_items: Vec::new(),
+        label_place_map: NameMap::new(),
         surely_set_slots: Vec::new(),
         unset_scope: script_program.unset_scope.clone(),
         by_name_function_items: script_program
@@ -814,8 +822,14 @@ struct BlockCompiler {
     /// on every path to it. A variable stays in it to the end of the
     /// branch or loop body it was given its value in, or to what can take
     /// its value away ([`Self::forget_unset`]).
-    /// `break`, `continue` and `goto` (epic 17) must keep this true.
+    /// After a loop or a `switch` that `break` or `continue` leaves, and
+    /// at a label, those that some way there lacks are taken out.
     surely_set_slots: Vec<u32>,
+    /// The jumps out of each loop and `switch` being compiled, the
+    /// innermost last.
+    level_items: Vec<LevelJumps>,
+    /// Where each label of the block is, and the jumps that wait for it.
+    label_place_map: NameMap<usize, LabelPlace>,
     /// Which variables of the scope being compiled can lose their values.
     unset_scope: UnsetScope,
 }
@@ -851,6 +865,22 @@ struct BranchStart {
     set_length: usize,
     /// The variables themselves, when some can lose their values.
     set_slots: Option<Vec<u32>>,
+}
+
+/// The jumps of `break` and `continue` out of a loop or a `switch`, to
+/// aim once it is compiled.
+#[derive(Default)]
+struct LevelJumps {
+    leave_jumps: Vec<usize>,
+    continue_jumps: Vec<usize>,
+}
+
+/// Where a label is, once the compiler is there, and the jumps of the
+/// `goto`s before it.
+#[derive(Default)]
+struct LabelPlace {
+    place_index: Option<u32>,
+    waiting_jumps: Vec<usize>,
 }
 
 /// How many instructions a body a call copies may have, at most.
@@ -1098,6 +1128,7 @@ pub fn find_set_variables(
         let goes_on = !matches!(
             code_instruction,
             CodeInstruction::JumpTo { .. }
+                | CodeInstruction::StopUnmatched { .. }
                 | CodeInstruction::ReturnValue { .. }
                 | CodeInstruction::ReturnFromFile { .. }
         );
@@ -1642,6 +1673,7 @@ impl BlockCompiler {
     /// The block compiled so far, which ends there.
     fn take_block(&mut self, file_index: usize, frame_index: usize) -> CodeBlock {
         self.surely_set_slots.clear();
+        self.label_place_map.clear();
         CodeBlock {
             instruction_items: core::mem::take(&mut self.instruction_items),
             place_items: core::mem::take(&mut self.place_items),
@@ -1725,7 +1757,7 @@ impl BlockCompiler {
             set_length: self.surely_set_slots.len(),
             set_slots: self
                 .unset_scope
-                .may_unset_any()
+                .may_forget_any()
                 .then(|| self.surely_set_slots.clone()),
         }
     }
@@ -1747,7 +1779,7 @@ impl BlockCompiler {
     /// A variable surely has a value from here on.
     fn mark_slot_set(&mut self, variable_slot: u32) {
         // Where values can be taken away, each branch looks at them all.
-        if self.unset_scope.may_unset_any() && self.surely_set_slots.len() >= MAX_WATCHED_VARIABLES
+        if self.unset_scope.may_forget_any() && self.surely_set_slots.len() >= MAX_WATCHED_VARIABLES
         {
             return;
         }
@@ -2248,63 +2280,127 @@ impl BlockCompiler {
                 line_number,
             } => {
                 // goto condition; body: ...; condition: if true goto body.
-                let jump_index = self.emit_instruction(
-                    CodeInstruction::JumpTo { target_index: 0 },
-                    InstructionPlace::default(),
-                );
-                let body_index = self.instruction_items.len() as u32;
+                let jump_index = self.emit_jump();
+                let body_index = self.find_next_index();
                 // The body may not run, and the condition runs first; it
                 // also runs after the body.
                 self.forget_reached(None);
                 let mut branch_start = self.enter_branch();
+                self.level_items.push(LevelJumps::default());
                 self.compile_statement_list(body_list);
                 self.leave_branch(&mut branch_start);
-                let condition_index = self.instruction_items.len() as u32;
-                self.patch_jump(jump_index, condition_index);
-                for jump_index in self.compile_branch(condition_value, true) {
-                    self.patch_jump(jump_index, body_index);
-                    // A jump that always goes back (`while (true)`) has the
-                    // loop's line: where the time limit stops an empty
-                    // loop (epic 16, story 6).
-                    if self.place_items[jump_index].instruction_line == 0 {
-                        self.place_items[jump_index].instruction_line = *line_number;
-                    }
-                }
+                self.patch_jump_here(jump_index);
+                let leave_jumps = self.end_loop_body();
+                self.compile_loop_end(Some(condition_value), body_index, *line_number);
+                self.land_jumps(leave_jumps);
+            }
+            ScriptStatement::DoLoop {
+                body_list,
+                condition_value,
+                line_number,
+            } => {
+                // body: ...; condition: if true goto body. What the body
+                // gives a value may be skipped by a `continue`.
+                let body_index = self.find_next_index();
+                self.forget_reached(None);
+                let mut branch_start = self.enter_branch();
+                self.level_items.push(LevelJumps::default());
+                self.compile_statement_list(body_list);
+                self.leave_branch(&mut branch_start);
+                let leave_jumps = self.end_loop_body();
+                self.compile_loop_end(Some(condition_value), body_index, *line_number);
+                self.land_jumps(leave_jumps);
             }
             ScriptStatement::ForLoop {
-                start_expression,
-                condition_value,
-                step_expression,
+                start_items,
+                condition_items,
+                step_items,
                 body_list,
+                line_number,
             } => {
                 // start; goto condition; body: ...; step; condition: if
                 // left < right goto body. One jump per turn of the loop.
-                self.compile_effect(start_expression);
-                let jump_index = self.emit_instruction(
-                    CodeInstruction::JumpTo { target_index: 0 },
-                    InstructionPlace::default(),
-                );
-                let body_index = self.instruction_items.len() as u32;
+                for start_expression in start_items {
+                    self.compile_effect(start_expression);
+                }
+                // With no condition, the body is next.
+                let start_jump = (!condition_items.is_empty()).then(|| self.emit_jump());
+                let body_index = self.find_next_index();
                 // The body and the step may not run, and the condition
                 // runs first. What the step gives a value has it again.
-                let stepped_slot = match step_expression {
-                    ScriptExpression::StepVariable {
-                        assign_target: AssignTarget::VariableSlot(variable_slot),
-                        ..
-                    } if !is_changing_variables(condition_value) => Some(*variable_slot as u32),
+                let stepped_slot = match &step_items[..] {
+                    [
+                        ScriptExpression::StepVariable {
+                            assign_target: AssignTarget::VariableSlot(variable_slot),
+                            ..
+                        },
+                    ] if !condition_items.iter().any(is_changing_variables) => {
+                        Some(*variable_slot as u32)
+                    }
                     _ => None,
                 };
                 self.forget_reached(stepped_slot);
                 let mut branch_start = self.enter_branch();
+                self.level_items.push(LevelJumps::default());
                 self.compile_statement_list(body_list);
-                self.compile_effect(step_expression);
+                let leave_jumps = self.end_loop_body();
+                for step_expression in step_items {
+                    self.compile_effect(step_expression);
+                }
                 self.leave_branch(&mut branch_start);
-                let condition_index = self.instruction_items.len() as u32;
-                self.instruction_items[jump_index] = CodeInstruction::JumpTo {
-                    target_index: condition_index,
+                if let Some(start_jump) = start_jump {
+                    self.patch_jump_here(start_jump);
+                }
+                let (last_condition, first_conditions) = match condition_items.split_last() {
+                    Some((last_condition, first_conditions)) => {
+                        (Some(last_condition), first_conditions)
+                    }
+                    None => (None, &[][..]),
                 };
-                for jump_index in self.compile_branch(condition_value, true) {
-                    self.patch_jump(jump_index, body_index);
+                for condition_value in first_conditions {
+                    self.compile_effect(condition_value);
+                }
+                self.compile_loop_end(last_condition, body_index, *line_number);
+                self.land_jumps(leave_jumps);
+            }
+            ScriptStatement::SwitchBranch {
+                subject_value,
+                case_items,
+                line_number,
+            } => self.compile_switch(subject_value, case_items, *line_number),
+            ScriptStatement::LeaveLoop { level_count } => {
+                let jump_index = self.emit_jump();
+                self.find_level(*level_count).leave_jumps.push(jump_index);
+            }
+            ScriptStatement::ContinueLoop { level_count } => {
+                let jump_index = self.emit_jump();
+                self.find_level(*level_count)
+                    .continue_jumps
+                    .push(jump_index);
+            }
+            ScriptStatement::PlaceLabel(label_index) => {
+                // A `goto` may come from where no variable has a value.
+                self.surely_set_slots.clear();
+                let next_index = self.find_next_index();
+                let label_place = self.label_place_map.entry(*label_index).or_default();
+                label_place.place_index = Some(next_index);
+                for jump_index in core::mem::take(&mut label_place.waiting_jumps) {
+                    self.patch_jump(jump_index, next_index);
+                }
+            }
+            ScriptStatement::JumpToLabel {
+                label_index,
+                line_number,
+            } => {
+                // Going back, it is where the time limit stops a loop.
+                let jump_index = self.emit_instruction(
+                    CodeInstruction::JumpTo { target_index: 0 },
+                    create_place(*line_number, [0, 0]),
+                );
+                let label_place = self.label_place_map.entry(*label_index).or_default();
+                match label_place.place_index {
+                    Some(place_index) => self.patch_jump(jump_index, place_index),
+                    None => label_place.waiting_jumps.push(jump_index),
                 }
             }
             ScriptStatement::ReturnValue {
@@ -2329,6 +2425,283 @@ impl BlockCompiler {
                 );
             }
         }
+    }
+
+    /// A jump to aim later.
+    fn emit_jump(&mut self) -> usize {
+        self.emit_instruction(
+            CodeInstruction::JumpTo { target_index: 0 },
+            InstructionPlace::default(),
+        )
+    }
+
+    /// The index of the next instruction.
+    fn find_next_index(&self) -> u32 {
+        self.instruction_items.len() as u32
+    }
+
+    /// Aims a jump at the next instruction.
+    fn patch_jump_here(&mut self, jump_index: usize) {
+        self.patch_jump(jump_index, self.find_next_index());
+    }
+
+    /// The loop or `switch` a `break` or `continue` of `level_count`
+    /// levels leaves.
+    fn find_level(&mut self, level_count: u32) -> &mut LevelJumps {
+        let level_index = self.level_items.len() - level_count as usize;
+        &mut self.level_items[level_index]
+    }
+
+    /// The end of a loop's body, where its `continue`s go on; gives the
+    /// jumps of its `break`s, for where the loop ends.
+    fn end_loop_body(&mut self) -> Vec<usize> {
+        let LevelJumps {
+            leave_jumps,
+            continue_jumps,
+        } = self.level_items.pop().expect("the loop is being compiled");
+        self.land_jumps(continue_jumps);
+        leave_jumps
+    }
+
+    /// Jumps that go on here: what may lose its value on the way has none
+    /// for sure.
+    fn land_jumps(&mut self, jump_items: Vec<usize>) {
+        if jump_items.is_empty() {
+            return;
+        }
+        self.forget_reached(None);
+        for jump_index in jump_items {
+            self.patch_jump_here(jump_index);
+        }
+    }
+
+    /// The end of a loop: back to its body when the condition is true, or
+    /// when there is none.
+    fn compile_loop_end(
+        &mut self,
+        condition_value: Option<&ScriptExpression>,
+        body_index: u32,
+        line_number: u32,
+    ) {
+        let back_jumps = match condition_value {
+            Some(condition_value) => self.compile_branch(condition_value, true),
+            None => vec![self.emit_jump()],
+        };
+        for jump_index in back_jumps {
+            self.patch_jump(jump_index, body_index);
+            // A jump that always goes back (`while (true)`) has the
+            // loop's line: where the time limit stops an empty loop
+            // (epic 16, story 6).
+            if self.place_items[jump_index].instruction_line == 0 {
+                self.place_items[jump_index].instruction_line = line_number;
+            }
+        }
+    }
+
+    /// `switch (<subject>) { ... }`: each case's value is compared in
+    /// order, then come the statements of all of them.
+    fn compile_switch(
+        &mut self,
+        subject_value: &ScriptExpression,
+        case_items: &[SwitchCase],
+        line_number: u32,
+    ) {
+        let subject_compiled = self.compile_value(subject_value);
+        let mut branch_start = self.enter_branch();
+        let mut case_jumps = Vec::with_capacity(case_items.len());
+        for switch_case in case_items {
+            case_jumps.push(match &switch_case.case_value {
+                Some(case_value) => self.compile_case(
+                    ComparisonOperator::IsEqual,
+                    (subject_compiled, line_number),
+                    (case_value, switch_case.line_number),
+                ),
+                None => Vec::new(),
+            });
+        }
+        self.leave_branch(&mut branch_start);
+        let other_jump = self.emit_jump();
+        self.level_items.push(LevelJumps::default());
+        let mut default_index = None;
+        for (switch_case, jump_items) in case_items.iter().zip(case_jumps) {
+            if switch_case.case_value.is_none() {
+                default_index = Some(self.find_next_index());
+            }
+            for jump_index in jump_items {
+                self.patch_jump_here(jump_index);
+            }
+            self.compile_statement_list(&switch_case.body_list);
+            // The next case's statements run after these, or without.
+            self.leave_branch(&mut branch_start);
+        }
+        let leave_jumps = self.end_loop_body();
+        match default_index {
+            Some(default_index) => self.patch_jump(other_jump, default_index),
+            None => self.patch_jump_here(other_jump),
+        }
+        self.land_jumps(leave_jumps);
+    }
+
+    /// The jumps taken when `case_value` is equal to the subject of a
+    /// `switch` (`==`) or of a `match` (`===`), which is read again for
+    /// each, as PHP does.
+    fn compile_case(
+        &mut self,
+        comparison_operator: ComparisonOperator,
+        (subject_compiled, subject_line): (CompiledValue, u32),
+        (case_value, case_line): (&ScriptExpression, u32),
+    ) -> Vec<usize> {
+        let is_loose = comparison_operator == ComparisonOperator::IsEqual;
+        if let Some(ScriptConstant::BooleanValue(wanted_value)) =
+            self.find_constant(subject_compiled.value_operand)
+            && (is_loose || case_value.gives_boolean())
+        {
+            // `switch (true)`: the case is a condition.
+            let jump_items = self.compile_branch(case_value, wanted_value);
+            for &jump_index in &jump_items {
+                let instruction_line = &mut self.place_items[jump_index].instruction_line;
+                if *instruction_line == 0 {
+                    *instruction_line = subject_line;
+                }
+            }
+            return jump_items;
+        }
+        let case_compiled = self.compile_value(case_value);
+        if let Some(folded_operand) = self.fold_pair(
+            PairOperation::CompareBoth(comparison_operator),
+            subject_compiled.value_operand,
+            case_compiled.value_operand,
+        ) {
+            return match self.find_constant(folded_operand) {
+                Some(ScriptConstant::BooleanValue(true)) => vec![self.emit_jump()],
+                _ => Vec::new(),
+            };
+        }
+        let read_compiled = CompiledValue {
+            value_operand: subject_compiled.value_operand,
+            read_line: if subject_compiled.read_line > 0 {
+                case_line
+            } else {
+                0
+            },
+        };
+        vec![self.emit_instruction(
+            CodeInstruction::JumpIfCompare {
+                comparison_operator,
+                jump_when: true,
+                left_operand: read_compiled.value_operand,
+                right_operand: case_compiled.value_operand,
+                target_index: 0,
+            },
+            create_pair_place(case_line, read_compiled, case_compiled),
+        )]
+    }
+
+    /// `match (<subject>) { ... }` into `target_slot`, or for what it does
+    /// when its value isn't used.
+    fn compile_match(
+        &mut self,
+        (subject_value, subject_line): (&ScriptExpression, u32),
+        arm_items: &[MatchArm],
+        target_slot: Option<u32>,
+    ) {
+        let mut subject_compiled = self.compile_value(subject_value);
+        let condition_count: usize = arm_items
+            .iter()
+            .map(|match_arm| match_arm.condition_items.len())
+            .sum();
+        // With only whole numbers and strings to look for, and more than
+        // one, PHP reads the subject once; else again for each value.
+        let is_read_once = condition_count != 1
+            && arm_items.iter().all(|match_arm| {
+                match_arm
+                    .condition_items
+                    .iter()
+                    .all(|(condition_value, _)| {
+                        matches!(
+                            condition_value.find_fixed_kind(),
+                            Some(FixedKind::WholeNumber | FixedKind::TextBytes)
+                        )
+                    })
+            });
+        if is_read_once
+            && condition_count > 0
+            && subject_compiled.read_line > 0
+            && let ValueOperand::SlotValue(subject_slot) = subject_compiled.value_operand
+            && !self.surely_set_slots.contains(&subject_slot)
+        {
+            subject_compiled = self.copy_read_value(subject_compiled, subject_compiled.read_line);
+        }
+        let mut branch_start = self.enter_branch();
+        let mut arm_jumps = Vec::with_capacity(arm_items.len());
+        let mut stop_line = subject_line;
+        for match_arm in arm_items {
+            let mut jump_items = Vec::new();
+            for (condition_value, condition_line) in &match_arm.condition_items {
+                jump_items.extend(self.compile_case(
+                    ComparisonOperator::IsIdentical,
+                    (subject_compiled, subject_line),
+                    (condition_value, *condition_line),
+                ));
+                if !is_read_once {
+                    stop_line = *condition_line;
+                }
+            }
+            arm_jumps.push(jump_items);
+        }
+        self.leave_branch(&mut branch_start);
+        let has_default = arm_items
+            .iter()
+            .any(|match_arm| match_arm.condition_items.is_empty());
+        if has_default {
+            let default_jump = self.emit_jump();
+            for (match_arm, jump_items) in arm_items.iter().zip(&mut arm_jumps) {
+                if match_arm.condition_items.is_empty() {
+                    jump_items.push(default_jump);
+                }
+            }
+        } else {
+            self.emit_instruction(
+                CodeInstruction::StopUnmatched {
+                    subject_operand: subject_compiled.value_operand,
+                },
+                create_place(stop_line, [0, 0]),
+            );
+        }
+        let mut end_jumps = Vec::new();
+        for (arm_index, (match_arm, jump_items)) in arm_items.iter().zip(arm_jumps).enumerate() {
+            for jump_index in jump_items {
+                self.patch_jump_here(jump_index);
+            }
+            match target_slot {
+                Some(target_slot) => self.compile_into(&match_arm.arm_value, target_slot),
+                // A variable alone is read, where one that is a statement
+                // isn't.
+                None if matches!(match_arm.arm_value, ScriptExpression::VariableRead { .. }) => {
+                    let unused_slot = self.allocate_temporary();
+                    self.compile_into(&match_arm.arm_value, unused_slot);
+                }
+                None => self.compile_effect(&match_arm.arm_value),
+            }
+            self.leave_branch(&mut branch_start);
+            if arm_index + 1 < arm_items.len() {
+                end_jumps.push(self.emit_jump());
+            }
+        }
+        for jump_index in end_jumps {
+            self.patch_jump_here(jump_index);
+        }
+    }
+
+    /// `print <value>`: prints it.
+    fn compile_print(&mut self, printed_value: &ScriptExpression, line_number: u32) {
+        let compiled_value = self.compile_value(printed_value);
+        self.emit_instruction(
+            CodeInstruction::EchoValue {
+                echo_operand: compiled_value.value_operand,
+            },
+            create_place(line_number, [compiled_value.read_line, 0]),
+        );
     }
 
     /// `unset(<variable>)`.
@@ -2457,6 +2830,15 @@ impl BlockCompiler {
                 assign_target,
                 assigned_value,
             } => self.compile_offset_write(assign_target, assigned_value, NO_RESULT_SLOT),
+            ScriptExpression::PrintValue {
+                printed_value,
+                line_number,
+            } => self.compile_print(printed_value, *line_number),
+            ScriptExpression::MatchValue {
+                subject_value,
+                arm_items,
+                line_number,
+            } => self.compile_match((subject_value, *line_number), arm_items, None),
             // `$name;` alone reads nothing in PHP: no warning.
             ScriptExpression::VariableRead { .. } => {}
             _ => {
@@ -2510,6 +2892,24 @@ impl BlockCompiler {
                     ),
                 );
             }
+            ScriptExpression::PrintValue {
+                printed_value,
+                line_number,
+            } => {
+                self.compile_print(printed_value, *line_number);
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot,
+                        source_operand: ValueOperand::ConstantValue(1),
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+            ScriptExpression::MatchValue {
+                subject_value,
+                arm_items,
+                line_number,
+            } => self.compile_match((subject_value, *line_number), arm_items, Some(target_slot)),
             ScriptExpression::ChooseValue {
                 condition_value,
                 chosen_value,
@@ -3021,6 +3421,16 @@ impl BlockCompiler {
                     }
                 }
             }
+            ScriptExpression::PrintValue {
+                printed_value,
+                line_number,
+            } => {
+                self.compile_print(printed_value, *line_number);
+                CompiledValue {
+                    value_operand: ValueOperand::ConstantValue(1),
+                    read_line: 0,
+                }
+            }
             // Read when the instruction that uses it runs, as PHP does.
             ScriptExpression::VariableRead {
                 variable_slot,
@@ -3090,6 +3500,7 @@ impl BlockCompiler {
             | ScriptExpression::StepVariable { .. }
             | ScriptExpression::CombineAssign { .. }
             | ScriptExpression::FillAssign { .. }
+            | ScriptExpression::MatchValue { .. }
             | ScriptExpression::RandomNumber { .. }
             | ScriptExpression::VariableByName { .. }
             | ScriptExpression::CallByName { .. }
@@ -4153,6 +4564,8 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::EvalCode { line_number, .. }
         | ScriptExpression::IncludePath { line_number, .. }
         | ScriptExpression::ReadOffset { line_number, .. }
+        | ScriptExpression::PrintValue { line_number, .. }
+        | ScriptExpression::MatchValue { line_number, .. }
         | ScriptExpression::CallFunction { line_number, .. } => *line_number,
         ScriptExpression::AssignOffset { assign_target, .. } => match assign_target {
             AssignTarget::TextOffset { line_number, .. }
@@ -4342,6 +4755,7 @@ pub fn list_operands(
             condition_operand, ..
         } => (Some(condition_operand), None),
         CodeInstruction::EchoValue { echo_operand } => (Some(echo_operand), None),
+        CodeInstruction::StopUnmatched { subject_operand } => (Some(subject_operand), None),
         CodeInstruction::PassArgument {
             argument_operand, ..
         } => (Some(argument_operand), None),
@@ -4456,6 +4870,7 @@ pub fn replace_operand(
             0,
         ) => Some(condition_operand),
         (CodeInstruction::EchoValue { echo_operand }, 0) => Some(echo_operand),
+        (CodeInstruction::StopUnmatched { subject_operand }, 0) => Some(subject_operand),
         (
             CodeInstruction::PassArgument {
                 argument_operand, ..

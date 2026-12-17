@@ -25,11 +25,11 @@ mod native_server;
 use crate::native_layout::{
     BUILT_IN_MEMORY_LIMIT, CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, CODE_END_ADDRESS,
     DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD, EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS,
-    FALSE_TAG, FLOAT_TAG, HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD,
-    INTEGER_TAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG,
-    OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS,
-    SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, TEXT_HEADER_SIZE,
-    TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
+    EXIT_STATUS_FIELD, FALSE_TAG, FLOAT_TAG, HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE,
+    INCLUDE_TOP_FIELD, INTEGER_TAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS,
+    NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE,
+    RUNTIME_ADDRESS, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT,
+    TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
@@ -81,7 +81,7 @@ use native_runtime_symbols::{
     NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_UNSET_OFFSET_ADDRESS,
     NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
     NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
-    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The kinds of the table of call places (`runtime/stop_reports.rs`).
@@ -91,14 +91,14 @@ const FOUND_KIND: u64 = 2;
 const HANDLER_KIND: u64 = 3;
 /// The first byte of a message nphp writes when it compiles, after the
 /// classes PHP throws (`runtime/value_cells.rs`).
-const FATAL_KIND: u8 = 6;
+const FATAL_KIND: u8 = 7;
 /// The flag of a message nphp wrote when it compiled, which may mark
 /// paths.
 const MARKED_MESSAGE: u32 = 1;
 /// The flag of an error PHP finds when it compiles a file, whose
 /// include is not a frame yet.
 const COMPILE_ERROR_MESSAGE: u32 = 2;
-const OWN_LIMIT_KIND: u8 = 7;
+const OWN_LIMIT_KIND: u8 = 8;
 /// Mark a file's path below the site's root in a message nphp writes
 /// when it compiles: the program puts the root before it.
 const PATH_START: char = '\u{1}';
@@ -401,9 +401,9 @@ pub fn compile_native_program(
 }
 
 /// Where the code written here starts in the file: after the runtime,
-/// on 16 bytes.
+/// on 32 bytes ([`CodeAssembler::emit_jump_if`] counts on it).
 fn find_code_file_offset() -> u64 {
-    (RUNTIME_FILE_OFFSET + RUNTIME_BYTES.len() as u64).next_multiple_of(16)
+    (RUNTIME_FILE_OFFSET + RUNTIME_BYTES.len() as u64).next_multiple_of(32)
 }
 
 /// The scripts the server runs: the compiled files in the first file's
@@ -1213,8 +1213,9 @@ impl NativeCompiler<'_> {
 
     /// report_stop(rdi = message, rsi = its length, rdx = the record of
     /// the place, rcx = the frame, r8 = [`MARKED_MESSAGE`]'s flag): PHP's
-    /// report after the output, then exit 255 (a request ends as when
-    /// its script ends: PHP shows its errors); one of nphp's own limits
+    /// report after the output, then exit 255, or the end `exit` asked
+    /// for, with its status (a request ends as when its script ends: PHP
+    /// shows its errors); one of nphp's own limits
     /// is nphp's message on stderr, as before.
     fn emit_report_stop(&mut self) {
         let routine_label = self.find_label(self.runtime_labels.report_stop);
@@ -1248,7 +1249,9 @@ impl NativeCompiler<'_> {
         assembler.emit_compare_memory_constant(OUTPUT_MODE_FIELD, PLAIN_OUTPUT);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, server_label);
         assembler.emit_call(flush_label);
-        assembler.emit_jump(failure_label);
+        assembler.emit_load_memory(RDI_REGISTER, EXIT_STATUS_FIELD);
+        assembler.emit_load_constant(RAX_REGISTER, EXIT_GROUP_SYSCALL);
+        assembler.emit_syscall();
         assembler.place_label(server_label);
         assembler.emit_jump(finish_label);
         assembler.place_label(own_label);
@@ -1474,7 +1477,9 @@ impl NativeCompiler<'_> {
             // ([`Self::emit_offset_names`], [`Self::add_parts_record`]).
             CodeInstruction::WriteOffset { .. }
             | CodeInstruction::RefuseOffset { .. }
-            | CodeInstruction::JoinParts { .. } => [None; JOINED_PART_COUNT],
+            | CodeInstruction::JoinParts { .. }
+            // It warned before, where its value was compared.
+            | CodeInstruction::StopUnmatched { .. } => [None; JOINED_PART_COUNT],
             _ => list_operands(code_instruction),
         };
         let checked_items: Vec<(usize, u32)> = operand_items
@@ -1776,6 +1781,21 @@ impl NativeCompiler<'_> {
                     (block_index, frame_index, instruction_line),
                     NPHP_UNSET_BY_NAME_ADDRESS,
                 );
+            }
+            CodeInstruction::StopUnmatched { subject_operand } => {
+                // A variable may have no value: it warned already.
+                self.emit_operand_address(
+                    bytecode_program,
+                    RDI_REGISTER,
+                    subject_operand,
+                    block_index,
+                    0,
+                );
+                let stop_label = self.find_label(self.runtime_labels.report_stop);
+                let place_offset = self.add_place_record(block_index, instruction_line);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_call_address(NPHP_WRITE_UNMATCHED_ADDRESS);
+                emit_placed_stop(assembler, place_offset, stop_label);
             }
             CodeInstruction::UnsetOffset {
                 unset_step,

@@ -148,7 +148,11 @@ pub const TIMER_FIELD: u32 = MEMORY_LIMIT_FIELD + 48;
 /// Which build of glibc's `pow` the processor takes, found the first
 /// time `**` works on a float (`src/float_power.rs`): 0 until then.
 pub const POWER_PATH_FIELD: u32 = MEMORY_LIMIT_FIELD + 56;
-const _: () = assert!(POWER_PATH_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The exit status the program ends with: 0, 255 after an error of
+/// PHP's, or what `exit` gave last (epic 17, story 7).
+pub const EXIT_STATUS_FIELD: u32 = MEMORY_LIMIT_FIELD + 64;
+const _: () = assert!(EXIT_STATUS_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+pub const EXIT_STATUS_ADDRESS: u64 = DATA_ADDRESS + EXIT_STATUS_FIELD as u64;
 pub const POWER_PATH_ADDRESS: u64 = DATA_ADDRESS + POWER_PATH_FIELD as u64;
 pub const TIME_PENDING_ADDRESS: u64 = DATA_ADDRESS + TIME_PENDING_FIELD as u64;
 pub const TIME_LIMIT_ADDRESS: u64 = DATA_ADDRESS + TIME_LIMIT_FIELD as u64;

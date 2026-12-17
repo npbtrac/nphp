@@ -45,7 +45,7 @@ use crate::script_value::{ScriptValue, TextValue};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     BEGUN_REPORT_KIND, FATAL_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell, find_heap_state, keep_message,
-    read_tag, release_value, view_cell, write_failure, write_message,
+    read_tag, release_value, view_cell, write_exit_call, write_failure, write_message,
 };
 use crate::value_rules::{
     EVAL_FUNCTION_BASE, FunctionFailure, MAX_CONSTANTS, OWN_FUNCTION_ITEMS, OperationFailure,
@@ -904,6 +904,15 @@ fn handle_failure(instruction_failure: InstructionFailure) -> u64 {
         }
         InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report)) => {
             write_begun_report(&fatal_report)
+        }
+        // What it prints is printed already, or is a text no one lets go
+        // of any more.
+        InstructionFailure::RunStopped(RunStop::ScriptExited(exit_status)) => {
+            write_exit_call(exit_status, &[])
+        }
+        InstructionFailure::ExitCalled(exit_call) => {
+            let (exit_status, exit_text) = *exit_call;
+            write_exit_call(exit_status, exit_text.leak())
         }
         InstructionFailure::RunStopped(RunStop::FatalShown) => write_message(|message_writer| {
             message_writer.write_char(char::from(FATAL_KIND))
