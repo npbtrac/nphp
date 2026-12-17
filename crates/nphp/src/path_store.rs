@@ -4,6 +4,7 @@
 
 use crate::script_program::NameMap;
 use crate::script_reader::follow_path;
+use crate::source_files::{ClockLook, read_current_second};
 use alloc::rc::Rc;
 use alloc::string::String;
 
@@ -16,13 +17,14 @@ const MAX_KEPT_PATHS: usize = 4096;
 pub(crate) struct PathStore {
     /// Each path with its real path, and when it was looked for.
     path_items: NameMap<String, (Rc<str>, u64)>,
+    last_look: Option<ClockLook>,
 }
 
 impl PathStore {
     /// The real path of the file at `file_path`; `None` when there is
     /// none.
     pub(crate) fn find_real_path(&mut self, file_path: &str) -> Option<Rc<str>> {
-        let current_second = read_current_second();
+        let current_second = read_current_second(&mut self.last_look);
         if let Some((real_path, found_second)) = self.path_items.get(file_path)
             && current_second.wrapping_sub(*found_second) < KEPT_SECONDS
         {
@@ -37,7 +39,7 @@ impl PathStore {
     /// store, so that it is named as PHP names it once it is gone.
     #[cfg(not(nphp_runtime))]
     pub(crate) fn note_real_path(&mut self, file_path: &str, real_path: &str) {
-        let current_second = read_current_second();
+        let current_second = read_current_second(&mut self.last_look);
         if !self.path_items.contains_key(file_path) {
             self.keep_path(file_path, real_path.into(), current_second);
         }
@@ -50,21 +52,6 @@ impl PathStore {
         self.path_items
             .insert(file_path.into(), (real_path, found_second));
     }
-}
-
-/// The seconds of a clock that only goes forward.
-#[cfg(not(nphp_runtime))]
-fn read_current_second() -> u64 {
-    static START_TIME: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START_TIME
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_secs()
-}
-
-#[cfg(nphp_runtime)]
-fn read_current_second() -> u64 {
-    crate::source_files::read_current_second()
 }
 
 #[cfg(test)]

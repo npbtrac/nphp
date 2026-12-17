@@ -1,16 +1,15 @@
 <?php
-// Everything epic 12 built, in a loop of 1,000,000 turns. Every number
-// comes from rand(), so no turn can use what another worked out. Totals
-// that must be the same are counted in two ways and printed in pairs.
+// Everything epic 12 built but include (script-epic-12-include.php has
+// that), in a loop of 1,000,000 turns. Every number comes from rand(), so
+// no turn can use what another worked out. Totals that must be the same
+// are counted in two ways and printed in pairs.
 $plus_total = 0;
 $plus_check = 0;
 $step_total = 0;
 $step_check = 0;
 $loop_total = 0;
 $loop_check = 0;
-$part_total = 0;
-$part_count = 0;
-$include_total = 0;
+$turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // rand() and =: small, large, negative, one possible value.
     $small_number = rand(1, 10);
@@ -71,16 +70,12 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
         $loop_check++;
     }
 
+    $turn_count++;
     // echo, and text outside the tags.
     echo $any_number;
     echo $very_large + $long_sum;
     ?> text between the tags
 <?php
-    // include: a file that prints, one that only counts, one with no code.
-    $shown_number = rand(1, 100) + rand(1, 100);
-    echo include('parts-epic-12/view.php');
-    $include_total = $include_total + include('parts-epic-12/add.php');
-    include('parts-epic-12/text.php');
 }
 ?>
 
@@ -104,6 +99,6 @@ echo $loop_check;
 ?>
 
 <?php
-echo $part_count;
+echo $turn_count;
 ?> <?php
-echo $include_total;
+echo $turn_index;

@@ -49,6 +49,8 @@ mod script_program;
 mod scope_names;
 #[path = "../src/path_store.rs"]
 mod path_store;
+#[path = "../src/included_code.rs"]
+mod included_code;
 #[path = "../src/script_reader.rs"]
 #[allow(dead_code)]
 mod script_reader;

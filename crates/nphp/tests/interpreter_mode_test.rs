@@ -112,14 +112,15 @@ fn run_web_script() {
 /// Runs `main.php` while its files change: the script waits at each
 /// include of `gate1.php`, `gate2.php`..., pipes, until the change of the
 /// same number is made. With `is_settled`, the files are old enough for
-/// nphp to trust their times when the script starts.
+/// nphp to trust their times when the script starts; with `is_compiled`,
+/// it runs as a compiled program.
 fn run_changing_files(
     test_name: &str,
     file_items: &[(&str, &str)],
     change_items: &[fn(&Path)],
-    is_settled: bool,
+    (is_settled, is_compiled): (bool, bool),
 ) -> String {
-    let test_folder = create_test_folder(&format!("{test_name}-{is_settled}"));
+    let test_folder = create_test_folder(&format!("{test_name}-{is_settled}-{is_compiled}"));
     for (file_name, file_text) in file_items {
         std::fs::write(test_folder.join(file_name), file_text).expect("test file");
     }
@@ -129,6 +130,10 @@ fn run_changing_files(
     for gate_path in &gate_paths {
         let pipe_status = Command::new("mkfifo").arg(gate_path).status();
         assert!(pipe_status.expect("mkfifo runs").success());
+    }
+    if is_compiled {
+        let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+        assert_eq!(compile_output.status.code(), Some(0));
     }
     if is_settled {
         std::thread::sleep(std::time::Duration::from_millis(3200));
@@ -144,7 +149,14 @@ fn run_changing_files(
                 drop(gate_file);
             }
         });
-        let script_output = run_nphp_in(&test_folder, &["main.php"]);
+        let script_output = match is_compiled {
+            false => run_nphp_in(&test_folder, &["main.php"]),
+            true => Command::new(test_folder.join("main"))
+                .arg("--root")
+                .arg(&test_folder)
+                .output_within_limit()
+                .expect("the program runs"),
+        };
         for gate_path in &gate_paths {
             if !change_thread.is_finished() {
                 let _ = std::fs::OpenOptions::new()
@@ -177,6 +189,55 @@ fn rewrite_file(file_path: &Path, file_text: &str) {
         .expect("the time is set");
 }
 
+/// The code of files included many times by a path worked out while the
+/// script runs is kept, in both modes, and read again once its file, or
+/// one that file includes, is written again with the same size and time,
+/// replaced, or removed. PHP 8.5.13 prints the same (it changes the files
+/// itself: it doesn't include a pipe).
+#[test]
+fn read_changed_kept_code_again() {
+    for run_mode in [(false, false), (true, false), (false, true), (true, true)] {
+        assert_eq!(
+            run_changing_files(
+                "kept-code",
+                &[
+                    (
+                        "main.php",
+                        "<?php\n$a = 0;\nfunction f($p) { $a = 10; for ($i = 0; $i < 3; $i++) { echo include $p; } return $a; }\nfor ($r = 1; $r <= 5; $r++) {\nfor ($i = 0; $i < 3; $i++) { $p = __DIR__ . '/part.php'; echo include $p; }\necho $a, ' ', f($p), \"\\n\";\nif ($r < 5) { include \"gate$r.php\"; }\n}\n",
+                    ),
+                    (
+                        "part.php",
+                        "<?php $a++; return include __DIR__ . '/inner.php';"
+                    ),
+                    ("inner.php", "<?php return 'x';"),
+                ],
+                &[
+                    |test_folder| {
+                        rewrite_file(&test_folder.join("inner.php"), "<?php return 'y';");
+                    },
+                    |test_folder| {
+                        rewrite_file(
+                            &test_folder.join("part.php"),
+                            "<?php $a--; return include __DIR__ . '/inner.php';",
+                        );
+                    },
+                    |test_folder| {
+                        let new_path = test_folder.join("new.php");
+                        std::fs::write(&new_path, "<?php $b = 1; return 'z' . $a;")
+                            .expect("a file");
+                        std::fs::rename(new_path, test_folder.join("part.php")).expect("renamed");
+                    },
+                    |test_folder| {
+                        std::fs::remove_file(test_folder.join("part.php")).expect("removed");
+                    },
+                ],
+                run_mode,
+            ),
+            "xxx3 xxx13\nyyy6 yyy13\nyyy3 yyy7\nz3z3z33 z10z10z1010\n\nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 5\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 5\n\nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 5\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 5\n\nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 5\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 5\n3 \nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 3\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 3\n\nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 3\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 3\n\nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 3\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 3\n10\n"
+        );
+    }
+}
+
 /// A file included by its fixed name that changes while the script runs
 /// is read again, though nphp read it before the start: written again
 /// with the same size and time, replaced, or removed; in a function, and
@@ -205,7 +266,7 @@ fn read_changed_files_again() {
                         std::fs::rename(new_path, test_folder.join("part.php")).expect("renamed");
                     },
                 ],
-                is_settled,
+                (is_settled, false),
             ),
             "x2 y1 z9 "
         );
@@ -233,7 +294,7 @@ fn read_changed_files_again() {
                         std::fs::remove_file(test_folder.join("part.php")).expect("removed");
                     },
                 ],
-                is_settled,
+                (is_settled, false),
             ),
             "6|1\n\nWarning: Undefined variable $v in ROOT/main.php on line 2\n|1\n5e|r\n111\nWarning: require(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 11\n\nFatal error: Uncaught Error: Failed opening required 'part.php' (include_path='.:/usr/share/php') in ROOT/main.php:11\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 11\n"
         );
@@ -253,7 +314,7 @@ fn read_changed_files_again() {
                         "<?php function other_one() { return 1; } function help_it($n) { return other_one() + $n * 100; }",
                     );
                 }],
-                is_settled,
+                (is_settled, false),
             ),
             "4015011\n201301\nFatal error: Cannot redeclare function other_one() (previously declared in ROOT/lib.php:1) in ROOT/lib.php on line 1\nStack trace:\n#0 {main}\n"
         );

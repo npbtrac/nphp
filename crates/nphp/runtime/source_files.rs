@@ -257,13 +257,37 @@ pub fn follow_path(file_path: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&target_bytes[..target_length as usize]).into_owned())
 }
 
-/// The seconds of a clock that only goes forward.
-pub fn read_current_second() -> u64 {
+/// How far the processor's counter goes before Linux is asked for the
+/// time again: less than a third of a second at 1 GHz or more.
+const CLOCK_STEP_COUNT: u64 = 1 << 28;
+
+/// When Linux was asked for the time last.
+#[derive(Debug, Clone, Copy)]
+pub struct ClockLook {
+    counter_value: u64,
+    clock_second: u64,
+}
+
+/// The seconds of a clock that only goes forward, at most a moment old: a
+/// loop of includes asks Linux for them a few times a second.
+pub fn read_current_second(last_look: &mut Option<ClockLook>) -> u64 {
+    // Safety: every x86-64 processor has the counter.
+    let counter_value = unsafe { core::arch::x86_64::_rdtsc() };
+    if let Some(clock_look) = last_look
+        && counter_value.wrapping_sub(clock_look.counter_value) < CLOCK_STEP_COUNT
+    {
+        return clock_look.clock_second;
+    }
     let mut clock_value = [0i64; 2];
     // clock_gettime(CLOCK_MONOTONIC_COARSE, value)
     // Safety: the value is 16 bytes, the size of `struct timespec`.
     unsafe { call_linux(228, 6, clock_value.as_mut_ptr() as i64, 0) };
-    clock_value[0] as u64
+    let clock_second = clock_value[0] as u64;
+    *last_look = Some(ClockLook {
+        counter_value,
+        clock_second,
+    });
+    clock_second
 }
 
 /// The reason for an error number, as nphp words it.

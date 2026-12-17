@@ -34,10 +34,10 @@ expect_line "$(apache2 -v | head -n 1)" "Apache/2.4.71" "Apache"
 expect_line "$(nginx -v 2>&1)" "nginx/1.26.3" "nginx"
 expect_line "$(dpkg-query -W -f '${Version}' apache2 nginx)" "2.4.71-1~deb13u11.26.3-3+deb13u10" "the Debian packages"
 
-# The two scripts of the comparison count each total in two ways: after the
+# The scripts of the comparison count each total in two ways: after the
 # line "totals", the numbers of a line are the same, and the last line is
-# the number of turns.
-for script_name in script-epic-12.php script-overall.php; do
+# the number of turns, or of includes.
+for script_name in script-epic-12.php script-epic-12-include.php script-overall.php; do
     total_text=$(cd comparison && php -n "$script_name" | sed '1,/^totals$/d')
     for total_line in $(printf '%s\n' "$total_text" | tr ' ' ':'); do
         if [ "${total_line%%:*}" != "${total_line##*:}" ]; then

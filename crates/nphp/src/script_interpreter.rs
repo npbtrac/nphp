@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::Range;
 
+use crate::included_code::{IncludedCode, IncludedPlace};
 use crate::path_store::PathStore;
 use crate::php_messages::{
     E_DEPRECATED, E_ERROR, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, ReportHead,
@@ -44,6 +45,7 @@ use crate::script_reader::{
     read_file_bytes, read_included_code, resolve_include_path,
 };
 use crate::script_value::{ScriptValue, TextValue};
+use crate::source_files::FileCheck;
 use crate::value_rules::{
     ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
     ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, DIE_FUNCTION,
@@ -373,6 +375,17 @@ struct PreparedProgram {
     constant_values: Vec<ScriptValue>,
 }
 
+impl PreparedProgram {
+    /// Frees the room its lists have for more, when it is kept.
+    fn free_spare_room(&mut self) {
+        for code_block in &mut self.bytecode_program.block_items {
+            code_block.instruction_items.shrink_to_fit();
+            code_block.place_items.shrink_to_fit();
+        }
+        self.constant_values.shrink_to_fit();
+    }
+}
+
 /// Turns a program into instructions, ready to run.
 fn prepare_program(mut script_program: ScriptProgram) -> PreparedProgram {
     let bytecode_program = compile_bytecode(&script_program);
@@ -391,7 +404,7 @@ fn prepare_program(mut script_program: ScriptProgram) -> PreparedProgram {
 /// [`prepare_program`], once a program is turned into instructions.
 fn prepare_bytecode(
     script_program: ScriptProgram,
-    bytecode_program: BytecodeProgram,
+    mut bytecode_program: BytecodeProgram,
 ) -> PreparedProgram {
     // The values written in the program, then the texts of its
     // `__FILE__` and `__DIR__` ([`CodeInstruction::LoadPlacePath`]).
@@ -436,6 +449,8 @@ fn prepare_bytecode(
             run_instruction_items
         })
         .collect();
+    // `constant_values` has them.
+    bytecode_program.constant_items = Vec::new();
     PreparedProgram {
         script_program,
         bytecode_program,
@@ -521,6 +536,8 @@ pub(crate) struct SharedWorld {
     included_store: IncludedStore,
     /// The real paths of those that code worked out.
     path_store: PathStore,
+    /// The code of those that were included again.
+    included_code: IncludedCode<PreparedProgram>,
     /// The functions code from `eval` declared, by name in lower case:
     /// their program, and their index in it.
     eval_function_map: NameMap<Box<[u8]>, (Rc<PreparedProgram>, u32)>,
@@ -632,6 +649,7 @@ impl SharedWorld {
             constant_store,
             included_store,
             path_store: PathStore::default(),
+            included_code: IncludedCode::default(),
             eval_function_map: NameMap::default(),
             nesting_depth: 0,
             handler_depth: 0,
@@ -5552,9 +5570,10 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 place_index,
             } => {
-                let place_value = self.constant_values
-                    [self.bytecode_program.constant_items.len() + place_index as usize]
-                    .clone();
+                // The paths come after the written values, before the last.
+                let place_count = self.bytecode_program.place_path_items.len();
+                let first_place = self.constant_values.len() - 1 - place_count;
+                let place_value = self.constant_values[first_place + place_index as usize].clone();
                 self.write_slot(target_slot, place_value);
                 Ok(())
             }
@@ -7873,121 +7892,169 @@ pub(crate) fn run_eval_in(
     let notice_list = NoticeList::default();
     // The include's word and file, for a stack trace.
     let mut include_frame = None;
-    let (prepared_program, value_when_none) = match code_source {
-        CodeSource::EvalCode(code_value) => {
-            let code_bytes =
-                format_value(view_argument(code_value), &mut value_buffer, &notice_list);
-            // PHP gives `false` for no code at all.
-            if code_bytes.is_empty() {
-                return Ok(nothing_done(ScriptValue::BooleanValue(false)));
-            }
-            let code_name = name_eval_code(eval_place.file_name, eval_place.line_number);
-            let code_path = name_eval_code(eval_place.file_path, eval_place.line_number);
-            let direct_program = read_direct_program(
-                &open_eval_code(code_bytes),
-                &code_name,
-                (&code_path, &code_path),
-                scope_names,
-            );
-            let prepared_program = Rc::new(match direct_program {
-                Some((eval_program, bytecode_program)) => {
-                    prepare_bytecode(eval_program, bytecode_program)
+    let (prepared_program, value_when_none) = 'find_program: {
+        match code_source {
+            CodeSource::EvalCode(code_value) => {
+                let code_bytes =
+                    format_value(view_argument(code_value), &mut value_buffer, &notice_list);
+                // PHP gives `false` for no code at all.
+                if code_bytes.is_empty() {
+                    return Ok(nothing_done(ScriptValue::BooleanValue(false)));
                 }
-                None => prepare_program(
-                    read_eval_code(code_bytes, &code_name, &code_path, scope_names)
-                        .map_err(|script_error| stop_at_reading(script_error, code_path.clone()))?,
-                ),
-            });
-            (prepared_program, ScriptValue::NullValue)
-        }
-        CodeSource::IncludedFile(path_value, include_kind) => {
-            let include_word = include_kind.find_word();
-            let path_bytes =
-                format_value(view_argument(path_value), &mut value_buffer, &notice_list);
-            if path_bytes.is_empty() {
-                return Err(describe_failure(
-                    Some(Some(ThrownClass::ValueError)),
-                    String::from("Path must not be empty"),
-                    None,
-                ));
-            }
-            // PHP opens the path up to its first 0 byte, and finds nothing.
-            if let Some(zero_offset) = path_bytes.iter().position(|&path_byte| path_byte == 0) {
-                let shown_name = String::from_utf8_lossy(&path_bytes[..zero_offset]).into_owned();
-                return fail_include(include_kind, (&shown_name, &shown_name), None);
-            }
-            let include_name = copy_path_text(path_bytes);
-            let include_path = resolve_include_path(eval_place.file_path, &include_name);
-            // PHP opens a file by its real path, once it knows it.
-            let (real_path, was_included, is_path_known) = {
-                let shared_world = &mut *shared_world.borrow_mut();
-                match shared_world.path_store.find_real_path(&include_path) {
-                    Some(real_path) => {
-                        let was_included = shared_world.included_store.mark_included(&real_path);
-                        (real_path, was_included, true)
+                let code_name = name_eval_code(eval_place.file_name, eval_place.line_number);
+                let code_path = name_eval_code(eval_place.file_path, eval_place.line_number);
+                let direct_program = read_direct_program(
+                    &open_eval_code(code_bytes),
+                    &code_name,
+                    (&code_path, &code_path),
+                    scope_names,
+                );
+                let prepared_program = Rc::new(match direct_program {
+                    Some((eval_program, bytecode_program)) => {
+                        prepare_bytecode(eval_program, bytecode_program)
                     }
-                    // Only a file that is there is included; one the
-                    // program carries may be nowhere else.
-                    None => {
-                        let was_included = shared_world.included_store.is_included(&include_path);
-                        (include_path.as_str().into(), was_included, false)
-                    }
+                    None => prepare_program(
+                        read_eval_code(code_bytes, &code_name, &code_path, scope_names).map_err(
+                            |script_error| stop_at_reading(script_error, code_path.clone()),
+                        )?,
+                    ),
+                });
+                (prepared_program, ScriptValue::NullValue)
+            }
+            CodeSource::IncludedFile(path_value, include_kind) => {
+                let include_word = include_kind.find_word();
+                let path_bytes =
+                    format_value(view_argument(path_value), &mut value_buffer, &notice_list);
+                if path_bytes.is_empty() {
+                    return Err(describe_failure(
+                        Some(Some(ThrownClass::ValueError)),
+                        String::from("Path must not be empty"),
+                        None,
+                    ));
                 }
-            };
-            if include_kind.is_once() && was_included {
-                return Ok(nothing_done(ScriptValue::BooleanValue(true)));
-            }
-            let source_bytes = match read_file_bytes(&include_path) {
-                Ok(source_bytes) => source_bytes,
-                Err(error_reason) => match find_open_failure(&error_reason) {
-                    Some(php_reason) => {
-                        let opened_name = match error_reason.as_str() {
-                            "no such file" | "the path is too long" if !is_path_known => {
-                                include_name.clone()
-                            }
-                            _ => String::from(&*real_path),
-                        };
-                        return fail_include(
-                            include_kind,
-                            (&opened_name, &include_name),
-                            Some(php_reason),
-                        );
-                    }
-                    None => {
-                        return Err(stop_with_error(ScriptError::create_error(
-                            ErrorKind::FileProblem,
-                            format!("{include_word}(\"{include_name}\"): {error_reason}"),
-                            eval_place.file_name,
-                            eval_place.line_number,
-                        )));
-                    }
-                },
-            };
-            let file_name = name_include_file(eval_place.file_name, &include_name);
-            let direct_program = read_direct_program(
-                &source_bytes,
-                &file_name,
-                (&include_path, &real_path),
-                scope_names,
-            );
-            let included_program = match direct_program {
-                Some((included_program, bytecode_program)) => {
-                    prepare_bytecode(included_program, bytecode_program)
+                // PHP opens the path up to its first 0 byte, and finds nothing.
+                if let Some(zero_offset) = path_bytes.iter().position(|&path_byte| path_byte == 0) {
+                    let shown_name =
+                        String::from_utf8_lossy(&path_bytes[..zero_offset]).into_owned();
+                    return fail_include(include_kind, (&shown_name, &shown_name), None);
                 }
-                None => prepare_program(
-                    read_included_code(
-                        &source_bytes,
-                        &file_name,
-                        (&include_path, &real_path),
-                        scope_names,
-                    )
-                    .map_err(|script_error| {
-                        stop_at_reading(script_error, String::from(&*real_path))
-                    })?,
-                ),
-            };
-            include_frame = Some((include_word, real_path));
-            (Rc::new(included_program), ScriptValue::IntegerNumber(1))
+                let include_name = copy_path_text(path_bytes);
+                let include_path = resolve_include_path(eval_place.file_path, &include_name);
+                // PHP opens a file by its real path, once it knows it.
+                let (real_path, was_included, is_path_known) = {
+                    let shared_world = &mut *shared_world.borrow_mut();
+                    match shared_world.path_store.find_real_path(&include_path) {
+                        Some(real_path) => {
+                            let was_included =
+                                shared_world.included_store.mark_included(&real_path);
+                            (real_path, was_included, true)
+                        }
+                        // Only a file that is there is included; one the
+                        // program carries may be nowhere else.
+                        None => {
+                            let was_included =
+                                shared_world.included_store.is_included(&include_path);
+                            (include_path.as_str().into(), was_included, false)
+                        }
+                    }
+                };
+                if include_kind.is_once() && was_included {
+                    return Ok(nothing_done(ScriptValue::BooleanValue(true)));
+                }
+                let file_name = name_include_file(eval_place.file_name, &include_name);
+                let included_place = IncludedPlace {
+                    file_path: &include_path,
+                    file_name: &file_name,
+                    real_path: &real_path,
+                    scope_names,
+                };
+                // A file included before may be again: its code is kept.
+                let kept_program = match was_included {
+                    true => shared_world
+                        .borrow_mut()
+                        .included_code
+                        .find_code(included_place),
+                    false => None,
+                };
+                if let Some(kept_program) = kept_program {
+                    include_frame = Some((include_word, Rc::clone(&real_path)));
+                    break 'find_program (kept_program, ScriptValue::IntegerNumber(1));
+                }
+                let is_kept = was_included
+                    && shared_world
+                        .borrow_mut()
+                        .included_code
+                        .has_place(&include_path);
+                let checked_file = match is_kept {
+                    true => FileCheck::read_file(&include_path),
+                    false => None,
+                };
+                let (file_check, read_result) = match checked_file {
+                    Some((file_check, source_bytes)) => (Some(file_check), Ok(source_bytes)),
+                    None => (None, read_file_bytes(&include_path)),
+                };
+                let source_bytes = match read_result {
+                    Ok(source_bytes) => source_bytes,
+                    Err(error_reason) => match find_open_failure(&error_reason) {
+                        Some(php_reason) => {
+                            let opened_name = match error_reason.as_str() {
+                                "no such file" | "the path is too long" if !is_path_known => {
+                                    include_name.clone()
+                                }
+                                _ => String::from(&*real_path),
+                            };
+                            return fail_include(
+                                include_kind,
+                                (&opened_name, &include_name),
+                                Some(php_reason),
+                            );
+                        }
+                        None => {
+                            return Err(stop_with_error(ScriptError::create_error(
+                                ErrorKind::FileProblem,
+                                format!("{include_word}(\"{include_name}\"): {error_reason}"),
+                                eval_place.file_name,
+                                eval_place.line_number,
+                            )));
+                        }
+                    },
+                };
+                let direct_program = read_direct_program(
+                    &source_bytes,
+                    &file_name,
+                    (&include_path, &real_path),
+                    scope_names,
+                );
+                let mut included_program = match direct_program {
+                    Some((included_program, bytecode_program)) => {
+                        prepare_bytecode(included_program, bytecode_program)
+                    }
+                    None => prepare_program(
+                        read_included_code(
+                            &source_bytes,
+                            &file_name,
+                            (&include_path, &real_path),
+                            scope_names,
+                        )
+                        .map_err(|script_error| {
+                            stop_at_reading(script_error, String::from(&*real_path))
+                        })?,
+                    ),
+                };
+                if file_check.is_some() {
+                    included_program.free_spare_room();
+                }
+                let included_program = Rc::new(included_program);
+                if let Some(file_check) = file_check {
+                    shared_world.borrow_mut().included_code.keep_code(
+                        included_place,
+                        (file_check, source_bytes.len()),
+                        &included_program,
+                    );
+                }
+                include_frame = Some((include_word, Rc::clone(&real_path)));
+                (included_program, ScriptValue::IntegerNumber(1))
+            }
         }
     };
     declare_eval_functions(eval_host, shared_world, &prepared_program)?;

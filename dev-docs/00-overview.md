@@ -378,7 +378,7 @@ trade-offs of compiler mode, which this table lists:
 
 | What | Interpreter mode | Compiler mode |
 |---|---|---|
-| A PHP file of the site | checked each time it runs, and read again when it changed: a change shows at once | built into the program: a change shows after compiling again (a file included by a worked-out path is still read when it runs) |
+| A PHP file of the site | checked each time it runs, and read again when it changed: a change shows at once | built into the program: a change shows after compiling again (a file included by a worked-out path is still looked at when it runs) |
 | Settings (`memory_limit`, `max_execution_time` and the others; from epic 16, #126, story 4) | read when the script starts: `-d name=value`, `-c`, `PHPRC` and `PHP_INI_SCAN_DIR` ([settings](#settings)) | the values `nphp compile` read with the same options: the program reads no ini file, no `PHPRC` and no scan folder when it runs (`${NAME}` in an ini file is read when compiling), and a setting is changed by compiling again; `ini_set` still changes one while it runs |
 | The web server | a change to a script shows on the next request | a change shows when the folder is compiled again |
 | What the machine needs | nphp | nothing: no nphp and no PHP |
@@ -599,13 +599,14 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 ## The targets
 
 nphp is compared with `php -n` on PHP 8.5.13 (no OPcache, no JIT) on
-these scripts, in `comparison/`. Each runs its work 1,000,000 times, and
-takes every number from `rand()`, so nothing worked out for one turn
+these scripts, in `comparison/`. Each runs its work, or its includes,
+1,000,000 times, and takes every number from `rand()`, so nothing worked out for one turn
 serves the next:
 
 | Script | What it has |
 |---|---|
-| `script-epic-12.php` | everything epic 12 built, in many cases: `rand`, `=`, `+`, `++`, `for`, `<`, `echo`, text outside the tags, `include`. It is timed in three parts: only its numbers and loops; that and `echo`, without its includes; the whole script |
+| `script-epic-12.php` | everything epic 12 built but `include`, in many cases: `rand`, `=`, `+`, `++`, `for`, `<`, `echo`, text outside the tags. Its numbers and loops are timed on their own too |
+| `script-epic-12-include.php` | `include`, on the 100 files of `parts-epic-12-include/`: 10 pages that include 3 blocks each, each with 2 items. Each of its 5,000 turns includes 200 files: all 100 by written names, then 10 pages that `rand()` picks, by worked-out paths |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
 
 Every epic since epic 12 gets its own script, one at a time, with its own
@@ -627,9 +628,9 @@ hold far less memory than PHP, not just to stay under the limit, so a
 change does not make nphp hold more memory without need, even when the
 limit still holds.
 
-The whole scripts say more about files than about numbers: `php -n` has
-no OPcache, so PHP opens, reads and compiles an included file in every
-turn. That is why the parts without `include` are timed on their own.
+The scripts with an `include` say more about files than about numbers:
+`php -n` has no OPcache, so PHP opens, reads and compiles an included file
+each time. That is why `include` has a script of its own.
 
 ### What nphp keeps, and when it looks again
 
@@ -639,6 +640,7 @@ listed here, and in the pull request that changes it:
 | What is kept | Where | Memory | When it looks again |
 |---|---|---|---|
 | A file the script includes by a written name, read before the script starts | interpreter mode (`runtime/source_files.rs`) | its instructions; its bytes only if it changed less than 2 seconds before it was read | at each `include`: one `stat` call, about 0.46 µs; a file that changed is read again |
+| The code of a file included again by a worked-out path, from its second include on (a file included once is not kept) | both modes (`included_code.rs`) | its instructions, for at most 256 pieces of code from at most 128 KiB of files (up to about 1.2 MiB); when it is full, one newcomer in 16 takes the oldest's place | at each `include`: one `stat` call, as above; a file that changed is read again |
 | The real paths of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds, PHP's `realpath_cache_ttl` |
 | The value of a constant read by its name | both modes, at each place that reads it | a value for each place | never: a constant can't change |
 | The last function called by a worked-out name | interpreter mode | one name | when another name is called: a function can't go away |
@@ -646,10 +648,9 @@ listed here, and in the pull request that changes it:
 
 Code from `eval` is not kept: it is read each time it runs, and its memory
 is freed when it ends. (Until improvement 12.1 the same text was read
-once.) A file included by a worked-out path is read each time too. A
-compiled program has the files included by a written name in it, as
-machine code: that is compiling, not a cache, and a change needs compiling
-again.
+once.) A compiled program has the files included by a written name in it,
+as machine code: that is compiling, not a cache, and a change needs
+compiling again.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
@@ -673,25 +674,19 @@ gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 1,004 ms, 16,924 KiB | 385 ms, 2,788 KiB (38.4% and 16.5% of PHP's) | 99 ms, 211 KiB (9.8% and 1.2%) |
-| the same, without its includes | 2,423 ms, 17,031 KiB | 477 ms, 2,844 KiB (19.7% and 16.7%) | 125 ms, 273 KiB (5.2% and 1.6%) |
-| the whole script | 21,994 ms, 17,059 KiB | 2,152 ms, 2,809 KiB (9.8% and 16.5%) | 160 ms, 283 KiB (0.7% and 1.7%) |
-| `script-overall.php` | 6,836 ms, 16,900 KiB | 684 ms, 2,725 KiB (10.0% and 16.1%) | 48 ms, 243 KiB (0.7% and 1.4%) |
+| `script-epic-12.php`, only numbers and loops | 995 ms, 16,987 KiB | 382 ms, 2,739 KiB (38.4% and 16.1% of PHP's) | 103 ms, 208 KiB (10.3% and 1.2%) |
+| the whole script | 2,418 ms, 16,969 KiB | 472 ms, 2,796 KiB (19.5% and 16.5%) | 127 ms, 279 KiB (5.2% and 1.6%) |
+| `script-epic-12-include.php` | 9,131 ms, 17,103 KiB | 989 ms, 3,715 KiB (10.8% and 21.7%) | 1,007 ms, 2,009 KiB (11.0% and 11.7%) |
+| `script-overall.php` | 7,129 ms, 17,056 KiB | 708 ms, 2,741 KiB (9.9% and 16.1%) | 65 ms, 241 KiB (0.9% and 1.4%) |
 
-With the paths of the included files in variables, every file is opened
-and read in every turn in both modes, as PHP does (best of 3 runs, one of
-PHP; not part of the test):
+With no code kept for worked-out paths, `script-epic-12-include.php` takes
+about 4.5 s and 3,200 KiB in interpreter mode, and 4.1 s and 1,360 KiB in
+compiler mode. That is closer to what a file costs the first time:
+about 4 µs are Linux opening, reading and closing it. Once its code is
+kept, most of what an include takes is the one `stat` call.
 
-| | PHP | Interpreter mode | Compiler mode |
-|---|---|---|---|
-| `script-epic-12.php`, 3 files a turn | 22.8 s | 13.8 s (61%) | 12.6 s (55%) |
-| `script-overall.php`, 1 file a turn | 7.6 s | 4.7 s (62%) | 3.8 s (50%) |
-
-About 4 µs of each such include are Linux opening, reading and closing the
-file. In compiler mode the first is over the 50% the limit allows for the
-scripts as they are, and the second is right at it.
-
-The scripts' programs are 192,344 and 151,312 bytes.
+The scripts' programs are 184,608, 1,598,808 (it carries nphp's
+interpreter, for the worked-out paths) and 151,312 bytes.
 
 What makes compiled loops fast (improvement 12.1):
 
@@ -1024,6 +1019,7 @@ crates/nphp/               the nphp program
   src/scope_names.rs       both modes: the names of a scope's variables
   src/name_hasher.rs       the hash of nphp's maps by name
   src/path_store.rs        both modes: the real paths of included files
+  src/included_code.rs     both modes: the code of files included again
   src/small_blocks.rs      small pieces of memory, kept in lists; in nphp
                            given by src/script_allocator.rs
   src/script_error.rs      the one error message both modes give
