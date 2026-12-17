@@ -63,6 +63,15 @@ impl DirectToken {
         (self.mark_kind != MarkKind::NoMark).then_some(self.mark_kind)
     }
 
+    /// Whether it only comes after a whole value.
+    #[inline(always)]
+    pub fn ends_value(&self) -> bool {
+        matches!(
+            self.mark_kind,
+            mark!(";") | mark!(")") | mark!(",") | mark!("]") | mark!("}")
+        )
+    }
+
     /// Where its text is in the source.
     #[inline]
     pub fn find_range(&self) -> core::ops::Range<usize> {

@@ -1836,6 +1836,8 @@ impl BlockCompiler {
         }
     }
 
+    /// Inlined, so that each instruction is written once, in its place.
+    #[inline(always)]
     fn emit_instruction(
         &mut self,
         code_instruction: CodeInstruction,

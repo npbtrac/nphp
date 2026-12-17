@@ -411,23 +411,27 @@ fn prepare_bytecode(
         .enumerate()
         .map(|(block_index, code_block)| {
             let instruction_items = &code_block.instruction_items;
+            // The first file's own code runs once, but for its loops: code
+            // that arrives while the script runs is often only that, and
+            // gets no time for more.
+            let joined_range = match block_index {
+                0 => find_loop_range(instruction_items),
+                _ => 0..instruction_items.len(),
+            };
+            let has_joined_steps = !joined_range.is_empty();
             let mut run_instruction_items = create_run_block(
                 instruction_items,
                 bytecode_program.frame_items[code_block.frame_index].variable_count,
                 &direct_call_items,
-                // The first file's own code runs once, but for its loops:
-                // code that arrives while the script runs is often only
-                // that, and gets no time for more.
-                match block_index {
-                    0 => find_loop_range(instruction_items),
-                    _ => 0..instruction_items.len(),
-                },
+                joined_range,
             );
-            add_character_jumps(
-                &mut run_instruction_items,
-                &code_block.instruction_items,
-                &bytecode_program.constant_items,
-            );
+            if has_joined_steps {
+                add_character_jumps(
+                    &mut run_instruction_items,
+                    instruction_items,
+                    &bytecode_program.constant_items,
+                );
+            }
             run_instruction_items
         })
         .collect();

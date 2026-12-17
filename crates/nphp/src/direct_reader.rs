@@ -527,10 +527,38 @@ impl<'code> DirectReader<'code> {
     /// Whether the next token only comes after a whole value.
     #[inline]
     fn ends_value_at(&self, token_index: usize) -> bool {
-        matches!(
-            self.token_items[token_index].find_mark(),
-            Some(mark!(";") | mark!(")") | mark!(",") | mark!("]") | mark!("}"))
-        )
+        self.token_items[token_index].ends_value()
+    }
+
+    /// The next token as a whole value, when it is one with nothing more to
+    /// it: most are, and need none of the steps the others take.
+    #[inline]
+    fn take_plain_value(&mut self) -> Option<CompiledValue> {
+        let value_token = self.peek_token();
+        if !self
+            .token_items
+            .get(self.token_offset + 1)
+            .is_some_and(DirectToken::ends_value)
+        {
+            return None;
+        }
+        let plain_value = match value_token.token_kind {
+            DirectKind::VariableSlot => CompiledValue {
+                value_operand: ValueOperand::SlotValue(value_token.token_number as u32),
+                read_line: value_token.line_number,
+            },
+            DirectKind::IntegerLiteral => CompiledValue {
+                value_operand: ValueOperand::ConstantValue(value_token.token_number as i64),
+                read_line: 0,
+            },
+            DirectKind::SourceText | DirectKind::OwnedText => CompiledValue {
+                value_operand: self.add_text_token(value_token),
+                read_line: 0,
+            },
+            _ => return None,
+        };
+        self.skip_token();
+        Some(plain_value)
     }
 
     /// [`Self::ends_value_at`], for a value that may be the chosen one of
@@ -926,9 +954,16 @@ impl DirectReader<'_> {
                         if let Some(combine_operator) = find_combine_operator(mark_kind) {
                             let operator_line = self.peek_next_token().line_number;
                             self.token_offset += 2;
-                            let right_value = self.read_expression(None)?;
+                            let plain_value = self.take_plain_value();
+                            let right_value = match plain_value {
+                                Some(_) => None,
+                                None => Some(self.read_expression(None)?),
+                            };
                             let line_number = self.find_value_end_line().max(operator_line);
-                            let right_compiled = self.finish_value(right_value)?;
+                            let right_compiled = match (plain_value, right_value) {
+                                (Some(plain_value), _) => plain_value,
+                                (None, right_value) => self.finish_value(right_value?)?,
+                            };
                             self.block_compiler.emit_variable_combine(
                                 variable_slot,
                                 combine_operator,
@@ -1006,6 +1041,14 @@ impl DirectReader<'_> {
 
     /// After `$name =`: the value, into the variable.
     fn read_assigned(&mut self, variable_slot: u32, variable_line: u32) -> Option<()> {
+        if let Some(plain_value) = self.take_plain_value() {
+            let read_line = match plain_value.read_line {
+                0 => 0,
+                _ => variable_line,
+            };
+            self.emit_copy((plain_value.value_operand, read_line), variable_slot);
+            return Some(());
+        }
         self.enter_nesting()?;
         let assigned_value = self.read_expression(Some(variable_slot))?;
         self.nesting_depth -= 1;
@@ -1514,6 +1557,18 @@ impl DirectReader<'_> {
                 JoiningOperator::PairOperator(pair_operation) => {
                     let is_left_written = left_value.find_written().is_some();
                     let left_compiled = self.finish_value(left_value)?;
+                    if let Some(right_compiled) = self.take_plain_value() {
+                        let line_number = self.find_last_line().max(operator_line);
+                        let is_right_written =
+                            !matches!(right_compiled.value_operand, ValueOperand::SlotValue(_));
+                        left_value = self.create_compiled_pair(
+                            pair_operation,
+                            (left_compiled, is_left_written),
+                            (right_compiled, is_right_written),
+                            (line_number, line_number.max(left_line)),
+                        )?;
+                        break;
+                    }
                     let right_value = self.read_binary(operator_level + 1, None)?;
                     let line_number = self.find_value_end_line().max(operator_line);
                     if matches!(operator_level, EQUALITY_LEVEL | ORDER_LEVEL)
@@ -1550,6 +1605,23 @@ impl DirectReader<'_> {
         let is_right_written = right_value.find_written().is_some();
         let expression_line = line_number.max(left_line).max(right_value.expression_line);
         let right_compiled = self.finish_value(right_value)?;
+        self.create_compiled_pair(
+            pair_operation,
+            (left_compiled, is_left_written),
+            (right_compiled, is_right_written),
+            (line_number, expression_line),
+        )
+    }
+
+    /// [`Self::create_pair`], once both values are where they are read, with
+    /// the operation's line and the whole value's.
+    fn create_compiled_pair(
+        &mut self,
+        pair_operation: PairOperation,
+        (left_compiled, is_left_written): (CompiledValue, bool),
+        (right_compiled, is_right_written): (CompiledValue, bool),
+        (line_number, expression_line): (u32, u32),
+    ) -> Option<PendingValue> {
         if !matches!(left_compiled.value_operand, ValueOperand::SlotValue(_))
             && !matches!(right_compiled.value_operand, ValueOperand::SlotValue(_))
         {
@@ -2318,8 +2390,15 @@ impl DirectReader<'_> {
                 return None;
             }
             let target_slot = argument_slot + argument_index;
-            let argument_value = self.read_expression(Some(target_slot))?;
-            self.finish_into(argument_value, target_slot)?;
+            if let Some(plain_value) = self.take_plain_value() {
+                self.emit_copy(
+                    (plain_value.value_operand, plain_value.read_line),
+                    target_slot,
+                );
+            } else {
+                let argument_value = self.read_expression(Some(target_slot))?;
+                self.finish_into(argument_value, target_slot)?;
+            }
             if self.is_mark_next(mark!(",")) {
                 self.skip_token();
             }
