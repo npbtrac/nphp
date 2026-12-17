@@ -52,3 +52,30 @@ fn read_current_second() -> u64 {
 fn read_current_second() -> u64 {
     crate::source_files::read_current_second()
 }
+
+#[cfg(test)]
+mod path_store_tests {
+    use super::PathStore;
+
+    /// A path that names no file is looked for again; one that does keeps
+    /// the file it named, as PHP's does.
+    #[test]
+    fn keeps_only_found_paths() {
+        let test_folder =
+            std::env::temp_dir().join(format!("nphp-path-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&test_folder);
+        std::fs::create_dir_all(&test_folder).expect("test folder");
+        let link_path = test_folder.join("link.php");
+        let link_text = link_path.to_str().expect("a path in UTF-8");
+        let mut path_store = PathStore::default();
+        assert_eq!(path_store.find_real_path(link_text), None);
+        for file_name in ["first.php", "second.php"] {
+            std::fs::write(test_folder.join(file_name), "").expect("test file");
+            let _ = std::fs::remove_file(&link_path);
+            std::os::unix::fs::symlink(file_name, &link_path).expect("a link");
+            let real_path = path_store.find_real_path(link_text).expect("a file");
+            assert!(real_path.ends_with("/first.php"), "{real_path}");
+        }
+        let _ = std::fs::remove_dir_all(&test_folder);
+    }
+}

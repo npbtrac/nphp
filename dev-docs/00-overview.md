@@ -696,13 +696,30 @@ included files and the code of the `eval` in every turn. So does nphp:
 it keeps code from `eval` only while its text stays the same, and here
 it never does.
 
-**Script 4 does not keep its time limit since then** (2026-12-17): nphp
-takes 4 times PHP's time in interpreter mode and 3.3 times in compiler
-mode. Before, each turn's `eval` had the same text and nphp read it
-once, which hid that nphp reads new code about 3 times slower than PHP.
-Of interpreter mode's time, 47% is reading and parsing code, 15% is
-looking for the real paths of the files (`realpath`, which PHP keeps),
-15% is preparing the code to run and 8% is letting go of it.
+**Script 4 does not keep its time limit since then** (2026-12-17). At
+first nphp took 4.1 times PHP's time in interpreter mode and 3.3 times
+in compiler mode: before, each turn's `eval` had the same text and nphp
+read it once, which hid how slowly nphp read new code. It reads, prepares
+and frees new code about three times faster since (the next rows of the
+table below), and takes 1.36 and 1.32 times PHP's time; the limits are
+0.8 and 0.5. What made it faster:
+
+- tokens borrow their text from the source, and keywords and operators
+  are numbers (`source_words.rs`), not texts to compare;
+- code that arrives while the script runs shares the names of its
+  scope's variables (`scope_names.rs`) instead of copying them;
+- small blocks of memory come from lists of freed ones
+  (`small_blocks.rs`, `script_allocator.rs`);
+- the real paths of files are kept for two minutes, as PHP keeps them
+  (`path_store.rs`, PHP's `realpath_cache_ttl`);
+- instructions are joined into faster steps only where they run again:
+  in loops and functions;
+- code from `eval` is kept read only when the same text comes again.
+
+Nothing large is left: of interpreter mode's time, about 24% is parsing,
+14% splitting the source into tokens, 20% turning it into instructions,
+9% opening and reading files, and the rest running the turn and the
+code.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
@@ -753,6 +770,9 @@ gave:
 | Script 4, before story 7's lines (the same day) | 5,619 ms, 17.6 MB | 1,139 ms, 2.6 MB (20.2% and 14.6%) | 1,110 ms, 1.5 MB (19.9% and 8.7%) |
 | Script 4, with `switch`, `match`, `do ... while` and `continue` (the same day) | 6,737 ms, 17.6 MB | 1,174 ms, 2.8 MB (17.3% and 15.8%) | 1,215 ms, 1.6 MB (18.1% and 9.3%) |
 | Script 4, with random numbers and files, and no code from `eval` twice the same (the same day) | 8,446 ms, 17.6 MB | 35,167 ms, 4.3 MB (413.4% and 24.3%) | 27,616 ms, 3.6 MB (329.3% and 20.5%) |
+| Script 1, with new code read faster (the same day) | 774.3 ms, 17.3 MB | 199.7 ms, 2.7 MB (25.8% and 15.5%) | 132.7 ms, 173 KB (17.4% and 1.0%) |
+| Script 3, the same | 965.6 ms, 17.4 MB | 371.8 ms, 2.7 MB (38.5% and 15.6%) | 208.8 ms, 176 KB (21.5% and 1.0%) |
+| Script 4, the same | 9,046 ms, 17.5 MB | 12,268 ms, 3.1 MB (135.6% and 17.7%) | 11,982 ms, 1.4 MB (132.4% and 8.2%) |
 
 Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
 for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries
@@ -1040,9 +1060,16 @@ crates/nphp/               the nphp program
   src/request_protocol.rs  both servers: HTTP and FastCGI rules and
                            answers
   src/source_lexer.rs      the front end: splits a file into tokens
+  src/source_words.rs      the front end: PHP's keywords and operators,
+                           as numbers
   src/script_reader.rs     the front end: reads and checks a script and
                            the files it includes into a ScriptProgram
   src/script_program.rs    the ScriptProgram both modes take
+  src/scope_names.rs       both modes: the names of a scope's variables
+  src/name_hasher.rs       the hash of nphp's maps by name
+  src/path_store.rs        both modes: the real paths of included files
+  src/small_blocks.rs      small pieces of memory, kept in lists; in nphp
+                           given by src/script_allocator.rs
   src/script_error.rs      the one error message both modes give
   src/script_bytecode.rs   both modes: turns a ScriptProgram into
                            instructions

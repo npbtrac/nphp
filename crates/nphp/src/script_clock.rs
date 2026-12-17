@@ -419,3 +419,17 @@ mod program_clock {
         unsafe { core::ptr::write_volatile(field_address as *mut u64, field_value) };
     }
 }
+
+#[cfg(test)]
+mod script_clock_tests {
+    use super::{TIMER_SLACK_TICKS, is_timer_fresh};
+
+    /// A timer goes on only when it was set a moment ago and still runs.
+    #[test]
+    fn keeps_only_fresh_timers() {
+        assert!(is_timer_fresh(5, 5) && is_timer_fresh(5, 4 + TIMER_SLACK_TICKS));
+        assert!(!is_timer_fresh(5, 5 + TIMER_SLACK_TICKS));
+        // Not running, and a counter that went back.
+        assert!(!is_timer_fresh(0, 1) && !is_timer_fresh(5, 4));
+    }
+}

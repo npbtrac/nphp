@@ -1426,17 +1426,25 @@ impl<'source> SourceLexer<'source> {
     }
 
     fn read_operator(&mut self, token_line: u32) -> Result<(), ScriptError> {
-        if self.read_cast(token_line)? {
+        let remaining_bytes = &self.source_bytes[self.byte_offset..];
+        if remaining_bytes[0] == b'(' && self.read_cast(token_line)? {
             return Ok(());
         }
-        let remaining_bytes = &self.source_bytes[self.byte_offset..];
         let (range_start, range_end) = OPERATOR_RANGE_ITEMS
             .get(remaining_bytes[0] as usize)
             .copied()
             .unwrap_or_default();
         for &(operator_text, mark_kind) in &OPERATOR_ITEMS[range_start as usize..range_end as usize]
         {
-            if !remaining_bytes.starts_with(operator_text.as_bytes()) {
+            // The first byte is the range's; a call to compare one or two
+            // more would take longer than looking at them.
+            let other_bytes = &operator_text.as_bytes()[1..];
+            if !other_bytes
+                .iter()
+                .zip(&remaining_bytes[1..])
+                .all(|(operator_byte, source_byte)| operator_byte == source_byte)
+                || remaining_bytes.len() <= other_bytes.len()
+            {
                 continue;
             }
             self.byte_offset += operator_text.len();
