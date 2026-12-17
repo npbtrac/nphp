@@ -197,7 +197,8 @@ pub unsafe extern "C" fn nphp_compute_arithmetic(
 /// it fails (no memory for a string).
 ///
 /// # Safety
-/// `variable_cell` is a cell with a value; `old_cell` a cell or null.
+/// `variable_cell` is a cell with a value; `old_cell` a cell (the same
+/// one, perhaps) or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_step_value(
     direction_number: u64,
@@ -214,6 +215,10 @@ pub unsafe extern "C" fn nphp_step_value(
         // Safety: the code checked that the variable has a value.
         value_rules::step_value(step_direction, unsafe { view_cell(variable_cell) }, &notice_list);
     keep_notices(&notice_list);
+    if core::ptr::eq(old_cell, variable_cell) {
+        // `$value = $value++`: the value before is what it ends with.
+        return 0;
+    }
     // Safety: the cells are the code's. The old value is copied before
     // the variable changes; the view of the variable's string is used
     // before the variable lets go of it, and the new block holds one byte

@@ -171,6 +171,16 @@ impl CodeAssembler {
         self.emit_memory_operation(0x03, register_code, memory_offset);
     }
 
+    /// `<operation> reg, [rbx + disp]`, by the opcode of that form.
+    pub fn emit_operate_memory(
+        &mut self,
+        operation_opcode: u8,
+        register_code: RegisterCode,
+        memory_offset: u32,
+    ) {
+        self.emit_memory_operation(operation_opcode, register_code, memory_offset);
+    }
+
     /// `add [rbx + disp], reg`.
     pub fn emit_add_into_memory(&mut self, memory_offset: u32, register_code: RegisterCode) {
         self.emit_memory_operation(0x01, register_code, memory_offset);

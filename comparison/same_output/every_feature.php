@@ -1,7 +1,7 @@
 <?php
 // What epics 12 to 17 built, in every turn of a loop that runs 1,000
-// times (until improvement 12.1, the comparison's Script 4). rand() chooses the numbers, the letter and the
-// files of each turn, so nothing a turn worked out, and no code it
+// times (until improvement 12.1, the comparison's Script 4). rand()
+// chooses the numbers, the letter and the files of each turn, so nothing a turn worked out, and no code it
 // compiled, serves the next one. Each turn works on
 // values that change type, through functions the loop calls directly, by
 // their name ($name(...) and call_user_func) and by themselves. It reads

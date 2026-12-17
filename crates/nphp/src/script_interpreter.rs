@@ -1881,11 +1881,24 @@ enum RunInstruction {
         /// Where the run goes on after the loop; its test is just before.
         end_index: u32,
     },
-    /// `target = $left + <whole number>`.
+    /// `target = $left + <whole number>`, or, when it `is_turned`,
+    /// `<whole number> + $left`: the same but for the order in which an
+    /// error names their types.
     AddConstant {
         target_slot: u32,
         left_slot: u32,
         right_number: i64,
+        is_turned: bool,
+    },
+    /// `target = $first + $second + $third...`: the first `slot_count`
+    /// of `slot_items`, added in one step when they are all
+    /// numbers. If not, this step adds the first two, into
+    /// `first_target`, and the steps after it, which stay, add the others.
+    AddChain {
+        target_slot: u32,
+        first_target: u32,
+        slot_items: [u32; MAX_CHAIN_SLOTS],
+        slot_count: u8,
     },
     /// A [`RunInstruction::StepAlone`] that adds 1 to `step_slot`, then
     /// the end of a loop, [`RunInstruction::IncrementJumpIfBelow`]: both
@@ -2273,6 +2286,7 @@ fn find_added_number(run_instruction: &RunInstruction) -> Option<(u32, i32)> {
             target_slot,
             left_slot,
             right_number,
+            is_turned: false,
         } if target_slot == left_slot => Some((target_slot, i32::try_from(right_number).ok()?)),
         RunInstruction::ArithmeticConstant {
             arithmetic_operator: ArithmeticOperator::SubtractOperator,
@@ -4511,6 +4525,7 @@ impl<'run> ScriptInterpreter<'run> {
                     target_slot,
                     left_slot,
                     right_number,
+                    is_turned,
                 } => match &self.slot_cells[left_slot as usize] {
                     ScriptValue::IntegerNumber(left_number)
                         if let Some(sum_number) = left_number.checked_add(right_number) =>
@@ -4528,13 +4543,45 @@ impl<'run> ScriptInterpreter<'run> {
                         self.write_number(target_slot, number_value);
                         go_next!()
                     }
-                    _ => self.compute_general(
-                        ArithmeticOperator::AddOperator,
-                        target_slot,
-                        ValueOperand::SlotValue(left_slot),
-                        ValueOperand::ConstantValue(right_number),
-                    ),
+                    _ => {
+                        let (slot_operand, number_operand) = (
+                            ValueOperand::SlotValue(left_slot),
+                            ValueOperand::ConstantValue(right_number),
+                        );
+                        let (left_operand, right_operand) = if is_turned {
+                            (number_operand, slot_operand)
+                        } else {
+                            (slot_operand, number_operand)
+                        };
+                        self.compute_general(
+                            ArithmeticOperator::AddOperator,
+                            target_slot,
+                            left_operand,
+                            right_operand,
+                        )
+                    }
                 },
+                RunInstruction::AddChain {
+                    target_slot,
+                    first_target,
+                    ref slot_items,
+                    slot_count,
+                } => {
+                    if let Some(sum_value) =
+                        add_slot_numbers(&self.slot_cells, &slot_items[..slot_count as usize])
+                    {
+                        self.write_number(target_slot, sum_value);
+                        left_items = left_items.as_slice()[slot_count as usize - 2..].iter();
+                        go_next!();
+                    }
+                    let [left_slot, right_slot, ..] = *slot_items;
+                    self.compute_general(
+                        ArithmeticOperator::AddOperator,
+                        first_target,
+                        ValueOperand::SlotValue(left_slot),
+                        ValueOperand::SlotValue(right_slot),
+                    )
+                }
                 RunInstruction::FindFunctionNamed {
                     target_slot,
                     name_operand,
@@ -6938,7 +6985,17 @@ impl<'run> ScriptInterpreter<'run> {
                         next_index
                     });
                 }
-                InstructionFailure::UnsetOperand(operand_index) => {
+                InstructionFailure::UnsetOperand(mut operand_index) => {
+                    // A step that turned its two values around means the
+                    // other one: the first is written in the script.
+                    if operand_index == 0
+                        && !matches!(
+                            list_operands(code_instruction)[0],
+                            Some(ValueOperand::SlotValue(_))
+                        )
+                    {
+                        operand_index = 1;
+                    }
                     self.warn_unset_operand(block_index, failed_index, operand_index)
                         .map_err(InstructionFailure::RunStopped)?;
                     let replaced_instruction =
@@ -9038,6 +9095,7 @@ fn create_run_block(
     add_choice_steps(&mut run_instruction_items, &joined_range);
     add_joined_steps(&mut run_instruction_items, &joined_range);
     add_empty_loops(&mut run_instruction_items, &joined_range);
+    join_additions(&mut run_instruction_items, &joined_range, is_read_again);
     run_instruction_items.into()
 }
 
@@ -9290,6 +9348,123 @@ fn find_loop_test(
             test_index as u32 + 1,
         )),
         _ => None,
+    }
+}
+
+/// The sum of these slots, from the first on, when they are whole numbers
+/// and floats. Kept out of the loop, which would hold its own state on
+/// the stack for it.
+#[inline(never)]
+fn add_slot_numbers(slot_cells: &[ScriptValue], slot_items: &[u32]) -> Option<NumberValue> {
+    let mut slot_iterator = slot_items.iter();
+    let mut whole_sum = 0i64;
+    // A float, or a sum that no longer fits 64 bits, makes every sum after
+    // it a float.
+    let mut float_sum = loop {
+        let Some(&added_slot) = slot_iterator.next() else {
+            return Some(NumberValue::IntegerNumber(whole_sum));
+        };
+        match slot_cells[added_slot as usize] {
+            ScriptValue::IntegerNumber(added_number) => match whole_sum.checked_add(added_number) {
+                Some(sum_number) => whole_sum = sum_number,
+                None => break whole_sum as f64 + added_number as f64,
+            },
+            // The first one is no sum: `-0.0` stays so.
+            ScriptValue::FloatNumber(added_number)
+                if slot_iterator.len() + 1 == slot_items.len() =>
+            {
+                break added_number;
+            }
+            ScriptValue::FloatNumber(added_number) => break whole_sum as f64 + added_number,
+            _ => return None,
+        }
+    };
+    for &added_slot in slot_iterator {
+        float_sum += match slot_cells[added_slot as usize] {
+            ScriptValue::IntegerNumber(added_number) => added_number as f64,
+            ScriptValue::FloatNumber(added_number) => added_number,
+            _ => return None,
+        };
+    }
+    Some(NumberValue::FloatNumber(float_sum))
+}
+
+/// The most variables a [`RunInstruction::AddChain`] adds: as many as keep
+/// a step at 48 bytes.
+const MAX_CHAIN_SLOTS: usize = 7;
+
+/// Sums of three variables and more, whose middle sums nothing else
+/// reads: each in one step. The steps it joins stay, for values that are
+/// not numbers.
+fn join_additions(
+    run_instruction_items: &mut [RunInstruction],
+    joined_range: &Range<usize>,
+    is_read_again: impl Fn(u32) -> bool,
+) {
+    for first_index in joined_range.clone() {
+        let RunInstruction::AddSlots {
+            target_slot: first_target,
+            left_slot,
+            right_slot,
+        } = run_instruction_items[first_index]
+        else {
+            continue;
+        };
+        let mut slot_items = [0; MAX_CHAIN_SLOTS];
+        (slot_items[0], slot_items[1]) = (left_slot, right_slot);
+        let mut slot_count = 2;
+        let mut sum_slot = first_target;
+        while slot_count < MAX_CHAIN_SLOTS
+            && let Some(&RunInstruction::AddSlots {
+                target_slot,
+                left_slot,
+                right_slot,
+            }) = run_instruction_items.get(first_index + slot_count - 1)
+            && left_slot == sum_slot
+            && right_slot != sum_slot
+            && !is_read_again(sum_slot)
+        {
+            slot_items[slot_count] = right_slot;
+            slot_count += 1;
+            sum_slot = target_slot;
+        }
+        if slot_count > 2 {
+            run_instruction_items[first_index] = RunInstruction::AddChain {
+                target_slot: sum_slot,
+                first_target,
+                slot_items,
+                slot_count: slot_count as u8,
+            };
+        }
+    }
+}
+
+/// `$name <operator> <whole number>` and a jump when it is `jump_when`.
+fn create_number_jump(
+    comparison_operator: ComparisonOperator,
+    jump_when: bool,
+    variable_slot: u32,
+    right_number: i64,
+    target_index: u32,
+) -> RunInstruction {
+    RunInstruction::JumpCompareNumber {
+        comparison_operator,
+        jump_when,
+        jump_mask: create_jump_mask(comparison_operator, jump_when),
+        variable_slot,
+        right_number,
+        target_index,
+    }
+}
+
+/// The comparison that gives the same with its two values turned around.
+fn turn_comparison(comparison_operator: ComparisonOperator) -> ComparisonOperator {
+    match comparison_operator {
+        ComparisonOperator::IsLess => ComparisonOperator::IsGreater,
+        ComparisonOperator::IsLessOrEqual => ComparisonOperator::IsGreaterOrEqual,
+        ComparisonOperator::IsGreater => ComparisonOperator::IsLess,
+        ComparisonOperator::IsGreaterOrEqual => ComparisonOperator::IsLessOrEqual,
+        same_operator => same_operator,
     }
 }
 
@@ -9690,6 +9865,43 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             constant_index,
             target_index,
         },
+        // `<whole number> + $name` and `<whole number> < $name` are
+        // `$name + <whole number>` and `$name > <whole number>`.
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::AddOperator,
+            target_slot,
+            left_operand: ValueOperand::ConstantValue(left_number),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } => RunInstruction::AddConstant {
+            target_slot,
+            left_slot: right_slot,
+            right_number: left_number,
+            is_turned: true,
+        },
+        CodeInstruction::JumpIfLess {
+            left_operand: ValueOperand::ConstantValue(left_number),
+            right_operand: ValueOperand::SlotValue(right_slot),
+            target_index,
+        } => create_number_jump(
+            ComparisonOperator::IsGreater,
+            true,
+            right_slot,
+            left_number,
+            target_index,
+        ),
+        CodeInstruction::JumpIfCompare {
+            comparison_operator,
+            jump_when,
+            left_operand: ValueOperand::ConstantValue(left_number),
+            right_operand: ValueOperand::SlotValue(right_slot),
+            target_index,
+        } => create_number_jump(
+            turn_comparison(comparison_operator),
+            jump_when,
+            right_slot,
+            left_number,
+            target_index,
+        ),
         CodeInstruction::JumpIfLess {
             left_operand: ValueOperand::SlotValue(left_slot),
             right_operand: ValueOperand::SlotValue(right_slot),
@@ -9858,6 +10070,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
                 target_slot,
                 left_slot,
                 right_number,
+                is_turned: false,
             },
             _ => RunInstruction::ArithmeticConstant {
                 arithmetic_operator,
@@ -9897,14 +10110,13 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             left_operand: ValueOperand::SlotValue(variable_slot),
             right_operand: ValueOperand::ConstantValue(right_number),
             target_index,
-        } => RunInstruction::JumpCompareNumber {
+        } => create_number_jump(
             comparison_operator,
             jump_when,
-            jump_mask: create_jump_mask(comparison_operator, jump_when),
             variable_slot,
             right_number,
             target_index,
-        },
+        ),
         CodeInstruction::JumpTo { target_index } => RunInstruction::JumpAlways { target_index },
         CodeInstruction::JumpIfPresent {
             checked_slot,
