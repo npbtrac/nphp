@@ -128,6 +128,17 @@ impl StoredOperand {
 /// [`CodeInstruction::WriteOffset`] with no use for what it writes.
 pub const NO_RESULT_SLOT: u32 = u32::MAX;
 
+/// Where an include whose file may be read again is
+/// ([`CodeInstruction::IncludeFile`]): its name as written (a constant of
+/// the program), its frame, its file and its line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedPlace {
+    pub name_index: u32,
+    pub frame_index: u32,
+    pub file_index: u32,
+    pub line_number: u32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeInstruction {
     /// Prints text outside the tags: the program's text item `text_index`.
@@ -255,6 +266,9 @@ pub enum CodeInstruction {
         file_index: u32,
         target_slot: u32,
         include_kind: IncludeKind,
+        /// In interpreter mode, where the include is, for a file that
+        /// changed since it was read.
+        checked_place: Option<CheckedPlace>,
     },
     JumpTo {
         target_index: u32,
@@ -3367,13 +3381,24 @@ impl BlockCompiler {
             ScriptExpression::IncludeFile {
                 file_index,
                 include_kind,
+                checked_name,
                 line_number,
             } => {
+                let checked_place = checked_name.as_ref().map(|include_name| CheckedPlace {
+                    name_index: self.find_constant_index(ScriptConstant::TextBytes(
+                        include_name.as_bytes().to_vec(),
+                    )),
+                    frame_index: self.current_frame_index,
+                    file_index: self.current_file_index as u32,
+                    line_number: *line_number,
+                });
+                self.may_limit_time |= checked_place.is_some();
                 self.emit_instruction(
                     CodeInstruction::IncludeFile {
                         file_index: *file_index as u32,
                         target_slot,
                         include_kind: *include_kind,
+                        checked_place,
                     },
                     create_place(*line_number, [0, 0]),
                 );

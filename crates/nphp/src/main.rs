@@ -54,7 +54,7 @@ use std::process::ExitCode;
 
 use random_source::RandomSource;
 use script_interpreter::{RunStop, run_script_program};
-use script_reader::read_script_program;
+use script_reader::{FileReading, read_script_program};
 use setting_files::{SettingOptions, StartSettings, find_start_settings, keep_start_settings};
 
 /// The exit code of a script that is refused or stops with an error, as
@@ -202,7 +202,11 @@ fn run_on_large_stack(mode_function: impl FnOnce() -> ExitCode + Send + 'static)
 }
 
 fn run_script_file(script_path: &str) -> ExitCode {
-    let script_program = match read_script_program(Path::new(script_path), script_path) {
+    let script_program = match read_script_program(
+        Path::new(script_path),
+        script_path,
+        FileReading::CheckedAtIncludes,
+    ) {
         Ok(script_program) => script_program,
         Err(script_error) => return report_reading_error(script_error),
     };
@@ -391,14 +395,15 @@ fn compile_script_file(compile_options: &CompileOptions) -> ExitCode {
         }
     };
     let program_bytes =
-        match read_script_program(Path::new(script_path), script_path).and_then(|script_program| {
-            report_outside_files(&script_program, &site_root);
-            native_compiler::compile_native_program(
-                &script_program,
-                &site_root,
-                find_start_settings(),
-            )
-        }) {
+        match read_script_program(Path::new(script_path), script_path, FileReading::ReadOnce)
+            .and_then(|script_program| {
+                report_outside_files(&script_program, &site_root);
+                native_compiler::compile_native_program(
+                    &script_program,
+                    &site_root,
+                    find_start_settings(),
+                )
+            }) {
             Ok(program_bytes) => program_bytes,
             Err(script_error) => return report_reading_error(script_error),
         };

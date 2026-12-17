@@ -99,6 +99,7 @@ pub fn read_direct_program(
             statement_list: Vec::new(),
             frame_function: None,
             declared_function_items: Vec::new(),
+            file_check: None,
             notice_items: Vec::new(),
         }],
         variable_names: Rc::new(scope_names),

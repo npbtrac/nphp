@@ -29,12 +29,26 @@ impl PathStore {
             return Some(Rc::clone(real_path));
         }
         let real_path: Rc<str> = follow_path(file_path)?.into();
+        self.keep_path(file_path, Rc::clone(&real_path), current_second);
+        Some(real_path)
+    }
+
+    /// Keeps the real path of a file that was included without this
+    /// store, so that it is named as PHP names it once it is gone.
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn note_real_path(&mut self, file_path: &str, real_path: &str) {
+        let current_second = read_current_second();
+        if !self.path_items.contains_key(file_path) {
+            self.keep_path(file_path, real_path.into(), current_second);
+        }
+    }
+
+    fn keep_path(&mut self, file_path: &str, real_path: Rc<str>, found_second: u64) {
         if self.path_items.len() >= MAX_KEPT_PATHS {
             self.path_items.clear();
         }
         self.path_items
-            .insert(file_path.into(), (Rc::clone(&real_path), current_second));
-        Some(real_path)
+            .insert(file_path.into(), (real_path, found_second));
     }
 }
 

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use crate::random_source::RandomSource;
 use crate::request_protocol::*;
 use crate::script_interpreter::{RunStop, run_script_program};
-use crate::script_reader::read_script_program;
+use crate::script_reader::{FileReading, read_script_program};
 
 /// The stack of each worker thread: enough for the deepest nesting the
 /// reader lets through and error handlers nested to their limit, as for
@@ -200,13 +200,14 @@ fn run_request_script(folder_path: &Path, request_path: &[u8]) -> ScriptAnswer {
         return ScriptAnswer::NotFound;
     }
     let file_name = script_path.to_string_lossy().into_owned();
-    let script_program = match read_script_program(&script_path, &file_name) {
-        Ok(script_program) => script_program,
-        Err(script_error) => {
-            eprintln!("{script_error}");
-            return ScriptAnswer::Failure;
-        }
-    };
+    let script_program =
+        match read_script_program(&script_path, &file_name, FileReading::CheckedAtIncludes) {
+            Ok(script_program) => script_program,
+            Err(script_error) => {
+                eprintln!("{script_error}");
+                return ScriptAnswer::Failure;
+            }
+        };
     let mut output_bytes = Vec::new();
     let mut random_source = RandomSource::create_seeded();
     match run_script_program(&script_program, &mut random_source, &mut output_bytes) {

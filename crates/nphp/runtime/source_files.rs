@@ -89,6 +89,120 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     read_result.map(|()| file_bytes)
 }
 
+/// What tells a file from any other, and from itself once it is written
+/// again. A program can set a file's own time of change, never the time
+/// Linux keeps for itself (`changed_time`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    device_number: u64,
+    file_number: u64,
+    file_size: u64,
+    written_time: [u64; 2],
+    changed_time: [u64; 2],
+}
+
+/// How many seconds a file must be left alone before its stamp says that
+/// it is the same: a file system may keep its times in steps of up to two
+/// seconds, so two writes in one step leave the same stamp.
+const SETTLED_SECONDS: u64 = 2;
+
+impl FileStamp {
+    /// The stamp of the file at `path_bytes`, which end with their only
+    /// NUL; `None` when it is not there, or not a file (a pipe gives its
+    /// bytes once).
+    fn find_stamp(path_bytes: &[u8]) -> Option<FileStamp> {
+        let mut stat_bytes = [0u64; 18];
+        // stat(path, buffer)
+        // Safety: the path ends with a NUL, and the buffer is 144 bytes,
+        // the size of Linux's `struct stat` on x86-64.
+        let stat_result = unsafe {
+            call_linux(
+                4,
+                path_bytes.as_ptr() as i64,
+                stat_bytes.as_mut_ptr() as i64,
+                0,
+            )
+        };
+        // st_mode is at offset 24: a file.
+        if stat_result != 0 || stat_bytes[3] as u32 & 0o170_000 != 0o100_000 {
+            return None;
+        }
+        Some(FileStamp {
+            device_number: stat_bytes[0],
+            file_number: stat_bytes[1],
+            file_size: stat_bytes[6],
+            written_time: [stat_bytes[11], stat_bytes[12]],
+            changed_time: [stat_bytes[13], stat_bytes[14]],
+        })
+    }
+
+    /// Whether the file was left alone long enough.
+    fn is_settled(&self) -> bool {
+        let mut clock_value = [0u64; 2];
+        // clock_gettime(CLOCK_REALTIME_COARSE, value): the clock of the
+        // files' times.
+        // Safety: the value is 16 bytes, the size of `struct timespec`.
+        unsafe { call_linux(228, 5, clock_value.as_mut_ptr() as i64, 0) };
+        self.changed_time[0].saturating_add(SETTLED_SECONDS) < clock_value[0]
+    }
+}
+
+/// A file that was read before the script started, and what says at each
+/// include that it is still the same.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileCheck {
+    /// The file's path, with a NUL after it.
+    path_bytes: Vec<u8>,
+    file_stamp: FileStamp,
+    /// What was read, for a file that changed just before: its stamp
+    /// can't be trusted yet, so its bytes are compared.
+    kept_bytes: Option<Vec<u8>>,
+}
+
+impl FileCheck {
+    /// Reads the file at `file_path`; `None` when it can't be read, or is
+    /// not a file.
+    pub fn read_file(file_path: &str) -> Option<(FileCheck, Vec<u8>)> {
+        if file_path.as_bytes().contains(&0) {
+            return None;
+        }
+        let mut path_bytes = Vec::with_capacity(file_path.len() + 1);
+        path_bytes.extend_from_slice(file_path.as_bytes());
+        path_bytes.push(0);
+        // The stamp comes first: a file written after it has another.
+        let file_stamp = FileStamp::find_stamp(&path_bytes)?;
+        let file_bytes = read_file_bytes(file_path).ok()?;
+        let kept_bytes = (!file_stamp.is_settled()).then(|| file_bytes.clone());
+        Some((
+            FileCheck {
+                path_bytes,
+                file_stamp,
+                kept_bytes,
+            },
+            file_bytes,
+        ))
+    }
+
+    /// Whether the file at `file_path`, the path it was read at, still has
+    /// what was read.
+    pub fn is_unchanged(&mut self, file_path: &str) -> bool {
+        let Some(file_stamp) = FileStamp::find_stamp(&self.path_bytes) else {
+            return false;
+        };
+        let Some(kept_bytes) = &self.kept_bytes else {
+            return file_stamp == self.file_stamp;
+        };
+        if read_file_bytes(file_path).as_ref() != Ok(kept_bytes) {
+            return false;
+        }
+        if file_stamp.is_settled() {
+            self.file_stamp = file_stamp;
+            self.kept_bytes = None;
+        }
+        true
+    }
+}
+
 /// A file's path with every link and `..` followed (what Linux says the
 /// open file is); `None` when it can't be opened.
 pub fn follow_path(file_path: &str) -> Option<String> {

@@ -524,13 +524,6 @@ pub(crate) struct SharedWorld {
     /// The functions code from `eval` declared, by name in lower case:
     /// their program, and their index in it.
     eval_function_map: NameMap<Box<[u8]>, (Rc<PreparedProgram>, u32)>,
-    /// The code `eval` ran last more than once, read and ready to run
-    /// again: a loop runs the same code many times.
-    eval_program_items: Vec<(EvalKey, Rc<PreparedProgram>)>,
-    /// Hashes of the code `eval` ran last, so that only code that comes
-    /// again is kept: each new one takes the place of the oldest.
-    seen_eval_hashes: [u64; MAX_KEPT_EVALS],
-    seen_eval_count: usize,
     /// How many interpreters run inside each other, for `eval` or for
     /// a call between code from `eval` and the script.
     nesting_depth: u32,
@@ -630,94 +623,7 @@ pub(crate) struct HandlerStore {
     shutdown_items: Vec<ShutdownCall>,
 }
 
-/// What makes code from `eval` read the same: its text, its place and
-/// the names of the scope's variables.
-struct EvalKey {
-    code_bytes: Vec<u8>,
-    file_name: String,
-    file_path: String,
-    line_number: u32,
-    variable_names: Rc<ScopeNames>,
-}
-
-/// How many pieces of code from `eval` are kept read.
-const MAX_KEPT_EVALS: usize = 16;
-/// The longest code from `eval` that is kept read.
-const MAX_KEPT_EVAL_LENGTH: usize = 4096;
-
-/// A hash of code, eight bytes at a time; never 0.
-fn hash_code_bytes(code_bytes: &[u8]) -> u64 {
-    let add_word = |code_hash: u64, word_bytes: [u8; 8]| {
-        (code_hash.rotate_left(5) ^ u64::from_le_bytes(word_bytes))
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-    };
-    // Four hashes side by side: each step waits for the one before it.
-    let (piece_items, last_bytes) = code_bytes.as_chunks::<32>();
-    let mut lane_hashes = [code_bytes.len() as u64, 1, 2, 3];
-    for piece_bytes in piece_items {
-        let (word_items, _) = piece_bytes.as_chunks::<8>();
-        for (lane_hash, &word_bytes) in lane_hashes.iter_mut().zip(word_items) {
-            *lane_hash = add_word(*lane_hash, word_bytes);
-        }
-    }
-    let (word_items, last_bytes) = last_bytes.as_chunks::<8>();
-    let mut last_word = [0; 8];
-    last_word[..last_bytes.len()].copy_from_slice(last_bytes);
-    lane_hashes
-        .iter()
-        .map(|lane_hash| lane_hash.to_le_bytes())
-        .chain(word_items.iter().copied())
-        .chain([last_word])
-        .fold(0, add_word)
-        | 1
-}
-
 impl SharedWorld {
-    /// The code `eval` ran before at `eval_place` in the scope with
-    /// `variable_names`, read and ready.
-    fn find_eval_program(
-        &self,
-        code_bytes: &[u8],
-        eval_place: &EvalPlace<'_>,
-        variable_names: &Rc<ScopeNames>,
-    ) -> Option<Rc<PreparedProgram>> {
-        self.eval_program_items
-            .iter()
-            .find(|(kept_key, _)| {
-                kept_key.line_number == eval_place.line_number
-                    && kept_key.code_bytes == code_bytes
-                    && kept_key.file_path == eval_place.file_path
-                    && kept_key.file_name == eval_place.file_name
-                    && (Rc::ptr_eq(&kept_key.variable_names, variable_names)
-                        || kept_key.variable_names == *variable_names)
-            })
-            .map(|(_, prepared_program)| Rc::clone(prepared_program))
-    }
-
-    /// Whether code from `eval` is worth keeping: it is short, and it ran
-    /// not long ago. Notes that it runs now.
-    fn is_eval_repeated(&mut self, code_bytes: &[u8]) -> bool {
-        if code_bytes.len() > MAX_KEPT_EVAL_LENGTH {
-            return false;
-        }
-        // Two codes with the same hash only keep one for nothing.
-        let code_hash = hash_code_bytes(code_bytes);
-        if self.seen_eval_hashes.contains(&code_hash) {
-            return true;
-        }
-        self.seen_eval_hashes[self.seen_eval_count % MAX_KEPT_EVALS] = code_hash;
-        self.seen_eval_count = self.seen_eval_count.wrapping_add(1);
-        false
-    }
-
-    /// Keeps code from `eval`, in place of the oldest kept.
-    fn keep_eval_program(&mut self, eval_key: EvalKey, prepared_program: Rc<PreparedProgram>) {
-        if self.eval_program_items.len() >= MAX_KEPT_EVALS {
-            self.eval_program_items.remove(0);
-        }
-        self.eval_program_items.push((eval_key, prepared_program));
-    }
-
     pub(crate) fn create_world(
         constant_store: ConstantStore,
         included_store: IncludedStore,
@@ -727,9 +633,6 @@ impl SharedWorld {
             included_store,
             path_store: PathStore::default(),
             eval_function_map: NameMap::default(),
-            eval_program_items: Vec::new(),
-            seen_eval_hashes: [0; MAX_KEPT_EVALS],
-            seen_eval_count: 0,
             nesting_depth: 0,
             handler_depth: 0,
             #[cfg(not(nphp_runtime))]
@@ -5406,9 +5309,40 @@ impl<'run> ScriptInterpreter<'run> {
                 file_index,
                 target_slot,
                 include_kind,
+                checked_place,
             } => {
-                let canonical_path =
-                    &self.script_program.file_items[file_index as usize].canonical_path;
+                let script_program = self.script_program;
+                let script_file = &script_program.file_items[file_index as usize];
+                let canonical_path = &script_file.canonical_path;
+                if let Some(checked_place) = checked_place
+                    && let Some(file_check) = &script_file.file_check
+                    && !(include_kind.is_once()
+                        && self
+                            .shared_world
+                            .borrow()
+                            .included_store
+                            .is_included(canonical_path))
+                    && !file_check.borrow_mut().is_unchanged(&script_file.file_path)
+                {
+                    #[cfg(not(nphp_runtime))]
+                    {
+                        let mut shared_world = self.shared_world.borrow_mut();
+                        if shared_world.included_store.is_included(canonical_path) {
+                            shared_world
+                                .path_store
+                                .note_real_path(&script_file.file_path, canonical_path);
+                        }
+                    }
+                    let name_value =
+                        self.constant_values[checked_place.name_index as usize].clone();
+                    let file_value = self.run_arriving_code(
+                        CodeSource::IncludedFile(&name_value, include_kind),
+                        (checked_place.frame_index, checked_place.file_index),
+                        checked_place.line_number,
+                    )?;
+                    self.write_slot(target_slot, file_value);
+                    return self.check_messages().map(|()| next_index);
+                }
                 let was_included = self
                     .shared_world
                     .borrow_mut()
@@ -7854,47 +7788,23 @@ pub(crate) fn run_eval_in(
             if code_bytes.is_empty() {
                 return Ok(nothing_done(ScriptValue::BooleanValue(false)));
             }
-            let kept_program =
-                shared_world
-                    .borrow()
-                    .find_eval_program(code_bytes, eval_place, scope_names);
-            let prepared_program = match kept_program {
-                Some(prepared_program) => prepared_program,
-                None => {
-                    let code_name = name_eval_code(eval_place.file_name, eval_place.line_number);
-                    let code_path = name_eval_code(eval_place.file_path, eval_place.line_number);
-                    let direct_program = read_direct_program(
-                        &open_eval_code(code_bytes),
-                        &code_name,
-                        (&code_path, &code_path),
-                        scope_names,
-                    );
-                    let prepared_program = Rc::new(match direct_program {
-                        Some((eval_program, bytecode_program)) => {
-                            prepare_bytecode(eval_program, bytecode_program)
-                        }
-                        None => prepare_program(
-                            read_eval_code(code_bytes, &code_name, &code_path, scope_names)
-                                .map_err(|script_error| {
-                                    stop_at_reading(script_error, code_path.clone())
-                                })?,
-                        ),
-                    });
-                    if shared_world.borrow_mut().is_eval_repeated(code_bytes) {
-                        shared_world.borrow_mut().keep_eval_program(
-                            EvalKey {
-                                code_bytes: code_bytes.to_vec(),
-                                file_name: String::from(eval_place.file_name),
-                                file_path: String::from(eval_place.file_path),
-                                line_number: eval_place.line_number,
-                                variable_names: Rc::clone(scope_names),
-                            },
-                            Rc::clone(&prepared_program),
-                        );
-                    }
-                    prepared_program
+            let code_name = name_eval_code(eval_place.file_name, eval_place.line_number);
+            let code_path = name_eval_code(eval_place.file_path, eval_place.line_number);
+            let direct_program = read_direct_program(
+                &open_eval_code(code_bytes),
+                &code_name,
+                (&code_path, &code_path),
+                scope_names,
+            );
+            let prepared_program = Rc::new(match direct_program {
+                Some((eval_program, bytecode_program)) => {
+                    prepare_bytecode(eval_program, bytecode_program)
                 }
-            };
+                None => prepare_program(
+                    read_eval_code(code_bytes, &code_name, &code_path, scope_names)
+                        .map_err(|script_error| stop_at_reading(script_error, code_path.clone()))?,
+                ),
+            });
             (prepared_program, ScriptValue::NullValue)
         }
         CodeSource::IncludedFile(path_value, include_kind) => {
@@ -7915,18 +7825,19 @@ pub(crate) fn run_eval_in(
             }
             let include_name = copy_path_text(path_bytes);
             let include_path = resolve_include_path(eval_place.file_path, &include_name);
-            let (real_path, was_included) = {
+            // PHP opens a file by its real path, once it knows it.
+            let (real_path, was_included, is_path_known) = {
                 let shared_world = &mut *shared_world.borrow_mut();
                 match shared_world.path_store.find_real_path(&include_path) {
                     Some(real_path) => {
                         let was_included = shared_world.included_store.mark_included(&real_path);
-                        (real_path, was_included)
+                        (real_path, was_included, true)
                     }
                     // Only a file that is there is included; one the
                     // program carries may be nowhere else.
                     None => {
                         let was_included = shared_world.included_store.is_included(&include_path);
-                        (include_path.as_str().into(), was_included)
+                        (include_path.as_str().into(), was_included, false)
                     }
                 }
             };
@@ -7937,9 +7848,10 @@ pub(crate) fn run_eval_in(
                 Ok(source_bytes) => source_bytes,
                 Err(error_reason) => match find_open_failure(&error_reason) {
                     Some(php_reason) => {
-                        // A file that is there is named by its real path.
                         let opened_name = match error_reason.as_str() {
-                            "no such file" | "the path is too long" => include_name.clone(),
+                            "no such file" | "the path is too long" if !is_path_known => {
+                                include_name.clone()
+                            }
                             _ => String::from(&*real_path),
                         };
                         return fail_include(

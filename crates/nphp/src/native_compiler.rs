@@ -2031,6 +2031,7 @@ impl NativeCompiler<'_> {
                 file_index,
                 target_slot,
                 include_kind,
+                ..
             } => self.emit_include_file(
                 (block_index, file_index, include_kind.find_word()),
                 target_slot,
