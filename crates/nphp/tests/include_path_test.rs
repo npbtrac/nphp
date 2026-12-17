@@ -402,3 +402,27 @@ fn refuse_huge_files() {
     assert_eq!(interpreter_answer, expected_answer);
     assert_eq!(program_answer, expected_answer);
 }
+
+/// The functions of a file that code from `eval` includes by a fixed name
+/// exist for the whole script, and each run of that code reads the file.
+#[test]
+fn keep_functions_of_eval_includes() {
+    check_answer(
+        "eval-functions",
+        &[
+            (
+                "main.php",
+                "<?php\nfor ($i = 1; $i < 3; $i++) { eval(\"require_once __DIR__ . '/r1.php'; echo work_one($i), ' ';\"); }\n$f = 'work_one'; echo $f(3), ' ', work_one(4), ' ';\neval('require_once \"r1.php\"; require_once \"r2.php\"; echo work_one(5), \" \", work_two(6), \" \";');\necho work_two(7);\n",
+            ),
+            (
+                "r1.php",
+                "<?php\nfunction work_one($v) { return $v + 10; }\n",
+            ),
+            (
+                "r2.php",
+                "<?php\nfunction work_two($v) { return work_one($v) + 100; }\n",
+            ),
+        ],
+        (0, "11 12 13 14 15 116 117", ""),
+    );
+}

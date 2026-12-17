@@ -28,6 +28,9 @@ pub unsafe extern "C" fn memcpy(target_bytes: *mut u8, source_bytes: *const u8, 
     target_bytes
 }
 
+/// The most bytes that 16 at a time copy sooner than `rep movsb` starts.
+const MAX_PIECED_COPY: usize = 256;
+
 /// What `memcpy` does, with no call to it: for code that copies many
 /// short strings.
 ///
@@ -53,6 +56,21 @@ pub unsafe fn copy_text_part(target_bytes: *mut u8, source_bytes: *const u8, byt
                     source_bytes,
                     byte_count,
                 );
+            }
+            33..=MAX_PIECED_COPY => {
+                use core::arch::x86_64::__m128i;
+                // The last bytes first: `memmove` may have the pieces
+                // before them written over theirs.
+                let last_offset = byte_count - 16;
+                let last_piece = source_bytes.add(last_offset).cast::<__m128i>().read_unaligned();
+                let mut byte_offset = 0;
+                while byte_offset < last_offset {
+                    let next_piece =
+                        source_bytes.add(byte_offset).cast::<__m128i>().read_unaligned();
+                    target_bytes.add(byte_offset).cast::<__m128i>().write_unaligned(next_piece);
+                    byte_offset += 16;
+                }
+                target_bytes.add(last_offset).cast::<__m128i>().write_unaligned(last_piece);
             }
             _ => copy_long(target_bytes, source_bytes, byte_count),
         }
@@ -124,6 +142,33 @@ pub unsafe extern "C" fn memmove(target_bytes: *mut u8, source_bytes: *const u8,
 /// As C's `memset`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memset(target_bytes: *mut u8, fill_value: i32, byte_count: usize) -> *mut u8 {
+    // Safety: the caller gives `byte_count` bytes, as to C's, and every
+    // piece written is inside them.
+    unsafe {
+        let fill_number = u64::from(fill_value as u8) * 0x0101_0101_0101_0101;
+        match byte_count {
+            0 => return target_bytes,
+            1..=7 => {
+                for byte_index in 0..byte_count {
+                    target_bytes.add(byte_index).write_volatile(fill_value as u8);
+                }
+                return target_bytes;
+            }
+            8..=128 => {
+                let last_offset = byte_count - 8;
+                let mut byte_offset = 0;
+                while byte_offset < last_offset {
+                    let next_piece = target_bytes.add(byte_offset).cast::<[u8; 8]>();
+                    next_piece.write_volatile(fill_number.to_ne_bytes());
+                    byte_offset += 8;
+                }
+                let last_piece = target_bytes.add(last_offset).cast::<[u8; 8]>();
+                last_piece.write_volatile(fill_number.to_ne_bytes());
+                return target_bytes;
+            }
+            _ => {}
+        }
+    }
     // Safety: the caller gives `byte_count` bytes, as to C's.
     unsafe {
         core::arch::asm!(
@@ -141,19 +186,70 @@ pub unsafe extern "C" fn memset(target_bytes: *mut u8, fill_value: i32, byte_cou
 /// As C's `memcmp`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memcmp(left_bytes: *const u8, right_bytes: *const u8, byte_count: usize) -> i32 {
-    for byte_index in 0..byte_count {
-        // Safety: the index is below `byte_count`, inside both.
-        let (left_byte, right_byte) = unsafe {
-            (
-                core::ptr::read_volatile(left_bytes.add(byte_index)),
-                core::ptr::read_volatile(right_bytes.add(byte_index)),
-            )
-        };
-        if left_byte != right_byte {
-            return i32::from(left_byte) - i32::from(right_byte);
+    // Safety: every piece read below is inside the `byte_count` bytes.
+    unsafe {
+        match byte_count {
+            0 => 0,
+            1 => i32::from(*left_bytes) - i32::from(*right_bytes),
+            // The first bytes and the last, which may overlap: those that
+            // differ first decide, as the first is the number's top half.
+            2..=3 => compare_numbers(
+                read_both_ends::<2>(left_bytes, byte_count),
+                read_both_ends::<2>(right_bytes, byte_count),
+            ),
+            4..=7 => compare_numbers(
+                read_both_ends::<4>(left_bytes, byte_count),
+                read_both_ends::<4>(right_bytes, byte_count),
+            ),
+            _ => {
+                let last_offset = byte_count - 8;
+                let mut byte_offset = 0;
+                loop {
+                    let piece_order = compare_numbers(
+                        read_piece::<8>(left_bytes.add(byte_offset)),
+                        read_piece::<8>(right_bytes.add(byte_offset)),
+                    );
+                    if piece_order != 0 || byte_offset == last_offset {
+                        return piece_order;
+                    }
+                    byte_offset = (byte_offset + 8).min(last_offset);
+                }
+            }
         }
     }
-    0
+}
+
+/// The order of two numbers, as `memcmp` gives it.
+#[inline(always)]
+fn compare_numbers(left_number: u64, right_number: u64) -> i32 {
+    i32::from(left_number > right_number) - i32::from(left_number < right_number)
+}
+
+/// `N` bytes as a number, the first byte its highest.
+///
+/// # Safety
+/// `piece_bytes` has `N` bytes.
+#[inline(always)]
+unsafe fn read_piece<const N: usize>(piece_bytes: *const u8) -> u64 {
+    // Safety: the caller's promise.
+    let piece_items = unsafe { piece_bytes.cast::<[u8; N]>().read_unaligned() };
+    let mut piece_number = 0;
+    for byte_index in 0..N {
+        piece_number = piece_number << 8 | u64::from(piece_items[byte_index]);
+    }
+    piece_number
+}
+
+/// The first `N` bytes, then the last, as one number.
+///
+/// # Safety
+/// `part_bytes` has `byte_count` bytes, `N` at least, which is 4 at most.
+#[inline(always)]
+unsafe fn read_both_ends<const N: usize>(part_bytes: *const u8, byte_count: usize) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        read_piece::<N>(part_bytes) << (8 * N) | read_piece::<N>(part_bytes.add(byte_count - N))
+    }
 }
 
 /// # Safety

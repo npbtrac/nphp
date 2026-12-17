@@ -159,6 +159,8 @@ pub enum ThrownClass {
     DivisionByZeroError = 4,
     /// `<<` or `>>` by a negative number (epic 17, story 2).
     ArithmeticError = 5,
+    /// No arm of a `match` takes its value (epic 17, story 7).
+    UnhandledMatchError = 6,
 }
 
 impl ThrownClass {
@@ -170,6 +172,7 @@ impl ThrownClass {
             ThrownClass::ArgumentCountError => "ArgumentCountError",
             ThrownClass::DivisionByZeroError => "DivisionByZeroError",
             ThrownClass::ArithmeticError => "ArithmeticError",
+            ThrownClass::UnhandledMatchError => "UnhandledMatchError",
         }
     }
 
@@ -182,6 +185,7 @@ impl ThrownClass {
             3 => ThrownClass::ArgumentCountError,
             4 => ThrownClass::DivisionByZeroError,
             5 => ThrownClass::ArithmeticError,
+            6 => ThrownClass::UnhandledMatchError,
             _ => ThrownClass::Error,
         }
     }
@@ -617,6 +621,16 @@ pub fn write_call_frame<'value>(
         write_trace_value(argument_view, trace_writer)?;
     }
     trace_writer.write_char(')')
+}
+
+/// Writes PHP's message for a `match` none of whose arms takes
+/// `subject_view`.
+pub fn write_unmatched_message(
+    subject_view: ValueView<'_>,
+    message_writer: &mut impl Write,
+) -> core::fmt::Result {
+    message_writer.write_str("Unhandled match case ")?;
+    write_trace_value(subject_view, message_writer)
 }
 
 /// Writes a file's path, which may not be UTF-8, as its bytes.

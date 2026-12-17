@@ -44,20 +44,19 @@ if [ "$sum_text" -lt 25000000 ] || [ "$sum_text" -gt 250000000 ]; then
 fi
 echo "ok: php -n loop_sum.php: $sum_text"
 
-# Script 4 (epic 14; since epic 16, everything epics 12 to 16 built, in
-# each of 100,000 turns, done once by the turn and once by code from
-# eval) prints Script 3's numbers for both, "100000 612500.5 n9"; then
-# how many turns found their own file (code from eval has a file of its
-# own), the memory limit it set, the sum of its recursion, of its eval
-# and of its included file, how many times its memory stayed under 8 MB,
-# how many of its labels start with an n, the sum of its turns' number / 8
-# as whole numbers, and how many times isset and empty said yes of a
-# variable only some turns give a value; whether its peak of memory
+# Script 4 (epic 14; since epic 17, with random numbers, letters and files
+# in each of its 100,000 turns, done once by the turn and once by code
+# from eval) prints how many turns found their own file (code from eval
+# has a file of its own), the messages its handler took, and how many
+# times its memory stayed under 8 MB, its memory limit was the one it set
+# and its label began with its letter; whether each total of the turns is
+# that of their evals; whether about half of the numbers were even; a
+# count read by code in an eval in an eval; whether its peak of memory
 # stayed under 8 MB; its notice, with its file's full path and its line;
-# and the count of messages its handler took, once for the function the
-# turn gave for the end and once for the one code from eval gave.
+# and the count of messages, once for the function the turn gave for the
+# end and once for the one code from eval gave.
 script4_text=$(php -n comparison/script4/call_function.php)
-script4_expected=$(printf '100000 612500.5 n9\n100000 16M 300000 599990 199998 200000 103178560 1266666 200000 1249900000 66668 166666\npeak under 8 MB\n\nNotice: done in %s on line 183\nmessages: 400000\nmessages: 400000' \
+script4_expected=$(printf '100000 400000 200000 200000 200000\neven: same\nfloat: same\nlast: same\ndepth: same\nnamed: same\nincluded: same\nrequired: same\nbits: same\nchoice: same\nwhole: same\ngiven: same\nempty: same\npick: same\neval: same\nrandom\n100000\npeak under 8 MB\n\nNotice: done in %s on line 279\nmessages: 400000\nmessages: 400000' \
     "$(realpath comparison/script4/call_function.php)")
 if [ "$script4_text" != "$script4_expected" ]; then
     fail_check "php -n call_function.php printed \"$script4_text\""

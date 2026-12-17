@@ -35,12 +35,20 @@ mod program_settings;
 #[path = "../src/source_lexer.rs"]
 #[allow(dead_code)]
 mod source_lexer;
+#[path = "../src/direct_lexer.rs"]
+mod direct_lexer;
+#[path = "../src/source_words.rs"]
+mod source_words;
 #[path = "../src/script_error.rs"]
 #[allow(dead_code)]
 mod script_error;
 #[path = "../src/script_program.rs"]
 #[allow(dead_code)]
 mod script_program;
+#[path = "../src/scope_names.rs"]
+mod scope_names;
+#[path = "../src/path_store.rs"]
+mod path_store;
 #[path = "../src/script_reader.rs"]
 #[allow(dead_code)]
 mod script_reader;
@@ -83,7 +91,11 @@ mod eval_glue;
 #[path = "runtime_support.rs"]
 mod runtime_support;
 
+#[path = "../src/small_blocks.rs"]
+mod small_blocks;
+
 use core::alloc::{GlobalAlloc, Layout};
+use small_blocks::{SmallBlocks, find_small_list, is_small_size};
 
 /// The standard `alloc` is built for unwinding, and names this; with
 /// `panic=abort` nothing unwinds, so it is never reached.
@@ -98,9 +110,64 @@ use text_heap::TextBlock;
 
 /// The memory of the front end and the interpreter: blocks of the
 /// program's string heap, which it doesn't count as strings (the
-/// interpreter counts its strings itself). Each allocation keeps its
+/// interpreter counts its strings itself), and small pieces cut from
+/// such blocks ([`small_blocks`]). Each larger allocation keeps its
 /// block's address in the 8 bytes before it.
 struct HeapAllocator;
+
+/// The memory asked from the program's heap at a time for small pieces,
+/// with the block's header.
+const PIECE_SIZE: usize = 16 * 1024;
+
+/// The lists of small pieces, made when they are first asked for.
+#[inline(always)]
+fn find_small_blocks() -> &'static mut SmallBlocks {
+    // Safety: the field is the program's own, and only this function uses
+    // it.
+    let blocks_address =
+        unsafe { *(native_layout::SMALL_BLOCKS_ADDRESS as *const *mut SmallBlocks) };
+    if blocks_address.is_null() {
+        return create_small_blocks();
+    }
+    // Safety: `create_small_blocks` made the lists, which are kept; the
+    // program has one thread, and nobody keeps this reference.
+    unsafe { &mut *blocks_address }
+}
+
+#[cold]
+fn create_small_blocks() -> &'static mut SmallBlocks {
+    let blocks_address = take_heap_piece(size_of::<SmallBlocks>()) as *mut SmallBlocks;
+    // Safety: the piece is as large as asked, on 16 bytes and never freed;
+    // the field is the program's own.
+    unsafe {
+        blocks_address.write(SmallBlocks::EMPTY_LISTS);
+        *(native_layout::SMALL_BLOCKS_ADDRESS as *mut *mut SmallBlocks) = blocks_address;
+        &mut *blocks_address
+    }
+}
+
+/// `byte_count` bytes on 16 bytes, which are never freed.
+fn take_heap_piece(byte_count: usize) -> *mut u8 {
+    let heap_block = value_cells::allocate_uncounted(byte_count as u64 + 8);
+    if heap_block.is_null() {
+        eval_glue::report_memory_failure();
+    }
+    // Safety: the block has `byte_count + 8` bytes, which start on 8 bytes.
+    unsafe {
+        let block_bytes = text_heap::find_text_bytes(heap_block) as usize;
+        block_bytes.next_multiple_of(16) as *mut u8
+    }
+}
+
+/// A small piece when the lists have none: cut from a block of the heap.
+#[cold]
+fn take_new_block(small_blocks: &mut SmallBlocks, byte_count: usize) -> *mut u8 {
+    let piece_size = PIECE_SIZE - text_heap::TEXT_HEADER_SIZE as usize - 8;
+    let piece_start = take_heap_piece(piece_size);
+    // Safety: the piece was just given, on 16 bytes, and is never freed.
+    unsafe { small_blocks.add_piece(piece_start, piece_size) };
+    small_blocks.take_block(byte_count)
+}
 
 #[global_allocator]
 static HEAP_ALLOCATOR: HeapAllocator = HeapAllocator;
@@ -109,7 +176,16 @@ static HEAP_ALLOCATOR: HeapAllocator = HeapAllocator;
 // large as asked, never null (no memory ends the program), and given back
 // only by `dealloc`.
 unsafe impl GlobalAlloc for HeapAllocator {
+    #[inline]
     unsafe fn alloc(&self, memory_layout: Layout) -> *mut u8 {
+        if is_small_size(memory_layout.size(), memory_layout.align()) {
+            let small_blocks = find_small_blocks();
+            let small_block = small_blocks.take_block(memory_layout.size());
+            if small_block.is_null() {
+                return take_new_block(small_blocks, memory_layout.size());
+            }
+            return small_block;
+        }
         let alignment = memory_layout.align().max(8);
         let block_size = memory_layout.size() + alignment;
         let heap_block = value_cells::allocate_uncounted(block_size as u64);
@@ -138,6 +214,30 @@ unsafe impl GlobalAlloc for HeapAllocator {
         memory_layout: Layout,
         new_size: usize,
     ) -> *mut u8 {
+        let was_small = is_small_size(memory_layout.size(), memory_layout.align());
+        let is_small = is_small_size(new_size, memory_layout.align());
+        if was_small || is_small {
+            if was_small
+                && is_small
+                && find_small_list(memory_layout.size()) == find_small_list(new_size)
+            {
+                return memory_address;
+            }
+            // Safety: the new size isn't 0 and fits the alignment (the
+            // caller's promise); both are at least as large as what is
+            // copied.
+            unsafe {
+                let new_layout = Layout::from_size_align_unchecked(new_size, memory_layout.align());
+                let new_address = self.alloc(new_layout);
+                core::ptr::copy_nonoverlapping(
+                    memory_address,
+                    new_address,
+                    memory_layout.size().min(new_size),
+                );
+                self.dealloc(memory_address, memory_layout);
+                return new_address;
+            }
+        }
         // Safety: `alloc` gave this address, and kept its block's address
         // in the 8 bytes before it. A block that moves goes from one page
         // boundary to another, so the memory stays as far into it, and
@@ -164,7 +264,13 @@ unsafe impl GlobalAlloc for HeapAllocator {
         }
     }
 
-    unsafe fn dealloc(&self, memory_address: *mut u8, _memory_layout: Layout) {
+    #[inline]
+    unsafe fn dealloc(&self, memory_address: *mut u8, memory_layout: Layout) {
+        if is_small_size(memory_layout.size(), memory_layout.align()) {
+            // Safety: `alloc` gave it from the lists for this size.
+            unsafe { find_small_blocks().give_block(memory_address, memory_layout.size()) };
+            return;
+        }
         // Safety: `alloc` gave this address, and kept its block's address
         // in the 8 bytes before it; the block is given back once.
         unsafe {

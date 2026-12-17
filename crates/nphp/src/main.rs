@@ -10,14 +10,18 @@
 
 extern crate alloc;
 
+mod direct_lexer;
 mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
+mod name_hasher;
 #[allow(dead_code)]
 mod native_layout;
+mod path_store;
 mod php_messages;
 mod php_settings;
 mod random_source;
 mod request_protocol;
+mod scope_names;
 mod script_bytecode;
 mod script_clock;
 mod script_error;
@@ -27,10 +31,17 @@ mod script_program;
 mod script_reader;
 mod script_server;
 // Strings, floats and the other types come with the next stories.
+mod script_allocator;
 #[allow(dead_code)]
 mod script_value;
 mod setting_files;
+mod small_blocks;
+// A compiled program finds paths and the time with it too.
+#[allow(dead_code)]
+#[path = "../runtime/source_files.rs"]
+mod source_files;
 mod source_lexer;
+mod source_words;
 #[cfg(test)]
 #[path = "../runtime/text_heap.rs"]
 mod text_heap;
@@ -177,7 +188,10 @@ fn keep_settings(setting_options: &SettingOptions) -> Result<(), ExitCode> {
 fn run_on_large_stack(mode_function: impl FnOnce() -> ExitCode + Send + 'static) -> ExitCode {
     let run_thread = std::thread::Builder::new()
         .stack_size(RUN_STACK_SIZE)
-        .spawn(mode_function);
+        .spawn(|| {
+            script_allocator::keep_thread_blocks();
+            mode_function()
+        });
     match run_thread.map(|join_handle| join_handle.join()) {
         Ok(Ok(exit_code)) => exit_code,
         _ => {
@@ -199,8 +213,11 @@ fn run_script_file(script_path: &str) -> ExitCode {
     let flush_result = output_sink.flush();
     match (run_result, flush_result) {
         (Ok(()), Ok(())) => ExitCode::SUCCESS,
-        // PHP's error is printed already.
-        (Err(RunStop::FatalShown | RunStop::PhpFatal(_)), _) => ExitCode::from(FAILURE_EXIT_CODE),
+        // What it prints is printed already, and so is an error of PHP's.
+        (Err(RunStop::ScriptExited(exit_status)), _) => {
+            ExitCode::from(exit_status.unwrap_or_default())
+        }
+        (Err(RunStop::PhpFatal(_)), _) => ExitCode::from(FAILURE_EXIT_CODE),
         (Err(RunStop::ScriptFailure(script_error)), _) => {
             eprintln!("{script_error}");
             ExitCode::from(FAILURE_EXIT_CODE)

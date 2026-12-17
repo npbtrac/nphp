@@ -78,8 +78,9 @@ fn run_both_modes(test_folder: &Path, run_limit: Duration) -> [(&'static str, Mo
 }
 
 /// Why a mode's answer is not a proper end: a signal, a panic, a hang,
-/// or an exit code other than PHP's (0, or 255 for an error).
-fn find_crash(mode_answer: &ModeAnswer) -> Option<String> {
+/// or an exit code other than PHP's (0, or 255 for an error), unless the
+/// script may give its own (`may_exit`).
+fn find_crash(mode_answer: &ModeAnswer, may_exit: bool) -> Option<String> {
     let Some((exit_code, output_text, error_text)) = mode_answer else {
         return Some(String::from("it ran past its time limit"));
     };
@@ -89,7 +90,7 @@ fn find_crash(mode_answer: &ModeAnswer) -> Option<String> {
     if error_text.contains("panicked") || output_text.contains("panicked") {
         return Some(format!("it panicked: {error_text}"));
     }
-    if !matches!(exit_code, Some(0 | FAILURE_EXIT_CODE)) {
+    if !may_exit && !matches!(exit_code, Some(0 | FAILURE_EXIT_CODE)) {
         return Some(format!("it exited with {exit_code:?}: {error_text}"));
     }
     None
@@ -115,7 +116,7 @@ fn check_hostile_cases(case_items: Vec<HostileCase>) {
         }
         for (mode_name, mode_answer) in run_both_modes(&test_folder, CASE_TIME_LIMIT) {
             let case_name = hostile_case.case_name;
-            if let Some(crash_reason) = find_crash(&mode_answer) {
+            if let Some(crash_reason) = find_crash(&mode_answer, false) {
                 panic!("{case_name}, {mode_name}: {crash_reason}");
             }
             let (exit_code, output_text, error_text) = mode_answer.expect("an answer");
@@ -348,6 +349,158 @@ fn survive_hostile_code() {
             "string-bits-past-memory-limit",
             "<?php\nini_set('memory_limit', '2M');\n$s = 'abcdefgh';\nfor ($i = 0; $i < 17; $i++) { $s = $s . $s; }\n$t = ~$s;\n$u = $s | $t;\n$v = $s ^ $u;\n$w = $t & $v;\n",
             (FAILURE_EXIT_CODE, SMALL_MEMORY_TEXT),
+        ),
+    ]);
+}
+
+/// The other statements (epic 17, story 7): nested without end, with a
+/// hundred thousand cases, arms, labels and jumps, and loops of `goto`,
+/// `continue` and `for (;;)` that only the time limit ends.
+#[test]
+fn survive_hostile_statements() {
+    let many_numbers = 0..100_000;
+    check_hostile_cases(vec![
+        create_case(
+            "deep-blocks",
+            &format!(
+                "<?php\n{}echo 1;{}\n",
+                "{".repeat(100_000),
+                "}".repeat(100_000)
+            ),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "deep-print",
+            &format!("<?php\necho {}1;\n", "print ".repeat(100_000)),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "print-at-limit",
+            &format!("<?php\necho {}7;\n", "print ".repeat(900)),
+            (0, "7111"),
+        ),
+        create_case(
+            "deep-match",
+            &format!(
+                "<?php\necho {}1{};\n",
+                "match (1) { 1 => ".repeat(100_000),
+                "}".repeat(100_000)
+            ),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "match-at-limit",
+            &format!(
+                "<?php\necho {}'end'{};\n",
+                "match (1) { 1 => ".repeat(450),
+                "}".repeat(450)
+            ),
+            (0, "end"),
+        ),
+        create_case(
+            "deep-switch",
+            &format!(
+                "<?php\n{}{}\n",
+                "switch (1) { case 1: ".repeat(100_000),
+                "}".repeat(100_000)
+            ),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "deep-do",
+            &format!(
+                "<?php\n{}echo 'end';{}\n",
+                "do ".repeat(900),
+                " while (0);".repeat(900)
+            ),
+            (0, "end"),
+        ),
+        create_case(
+            "deep-if-no-braces",
+            &format!("<?php\n{}echo 1;\n", "if (1) ".repeat(100_000)),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "deep-switch-eval",
+            "<?php\n$code = '';\nfor ($i = 0; $i < 20000; $i++) { $code .= 'switch (1) { default: '; }\neval($code);\n",
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "many-else-ifs",
+            &format!(
+                "<?php\nif (0): {}else: echo 'end'; endif;\n",
+                "elseif (0): ".repeat(100_000)
+            ),
+            (0, "end"),
+        ),
+        create_case(
+            "many-cases",
+            &format!(
+                "<?php\n$a = 99999;\nswitch ($a) {{ {} }}\n",
+                many_numbers
+                    .clone()
+                    .map(|case_number| format!(
+                        "case {case_number}: echo 'n{case_number}'; break;\n"
+                    ))
+                    .collect::<String>()
+            ),
+            (0, "n99999"),
+        ),
+        create_case(
+            "many-arms",
+            &format!(
+                "<?php\n$a = 99999;\necho match ($a) {{ {} }};\n",
+                many_numbers
+                    .clone()
+                    .map(|case_number| format!("{case_number} => 'n{case_number}',\n"))
+                    .collect::<String>()
+            ),
+            (0, "n99999"),
+        ),
+        create_case(
+            "many-labels",
+            &format!(
+                "<?php\n{}echo 'end';\n",
+                many_numbers
+                    .map(|case_number| format!("goto l{case_number}; l{case_number}:\n"))
+                    .collect::<String>()
+            ),
+            (0, "end"),
+        ),
+        create_case(
+            "goto-without-end",
+            "<?php\nset_time_limit(1);\nagain: goto again;\n",
+            (FAILURE_EXIT_CODE, TIME_TEXT),
+        ),
+        create_case(
+            "for-without-end",
+            "<?php\nset_time_limit(1);\nfor (;;);\n",
+            (FAILURE_EXIT_CODE, TIME_TEXT),
+        ),
+        create_case(
+            "do-without-end",
+            "<?php\nset_time_limit(1);\n$i = 1;\ndo { if ($i) continue; } while (true);\n",
+            (FAILURE_EXIT_CODE, TIME_TEXT),
+        ),
+        create_case(
+            "switch-without-end",
+            "<?php\nset_time_limit(1);\neval('for (;;) { switch (1) { case 1: continue 2; } }');\n",
+            (FAILURE_EXIT_CODE, TIME_TEXT),
+        ),
+        create_case(
+            "exit-in-every-shutdown-function",
+            "<?php\nfunction s() { register_shutdown_function('s'); exit('end'); }\nregister_shutdown_function('s');\nexit('first ');\n",
+            (0, "first end"),
+        ),
+        create_case(
+            "exit-in-deep-calls",
+            "<?php\nfunction down($n) { if ($n > 100000) { exit('end'); } down($n + 1); }\ndown(0);\n",
+            (0, "end"),
+        ),
+        create_case(
+            "exit-with-long-text",
+            "<?php\n$s = 'end';\nfor ($i = 0; $i < 24; $i++) { $s .= $s; }\nexit($s);\n",
+            (0, "endend"),
         ),
     ]);
 }
@@ -928,7 +1081,10 @@ fn read_random_sources() -> RandomSources {
                 .unwrap_or_default()
                 .to_string();
             let file_bytes = std::fs::read(&entry_path).expect("a script");
-            if file_name.ends_with(".inc") || file_name == "part.php" {
+            if file_name.ends_with(".inc")
+                || file_name.starts_with("included_")
+                || file_name.starts_with("required_")
+            {
                 include_items.push((file_name, file_bytes));
             } else if file_name.ends_with(".php") && file_name != "time_limit.php" {
                 // The time limits a script sets would let it run long.
@@ -1064,7 +1220,34 @@ const RANDOM_TOKENS: &[&str] = &[
     "else",
     "elseif",
     "break",
+    "break 2;",
     "continue",
+    "continue 2;",
+    "do {",
+    "} while ($i);",
+    "switch ($i) {",
+    "case 1:",
+    "case $s:",
+    "default:",
+    "match ($i) {",
+    "=>",
+    "default =>",
+    "here:",
+    "goto here;",
+    "for (;;) {",
+    "while (1):",
+    "if ($i):",
+    "endif;",
+    "endwhile;",
+    "endfor;",
+    "endswitch;",
+    "print ",
+    "exit",
+    "die(",
+    "const C =",
+    "declare(strict_types=1);",
+    "__FUNCTION__",
+    "<?=",
     "echo ",
     "global ",
     "static ",
@@ -1141,6 +1324,22 @@ const RANDOM_LINES: &[&str] = &[
     "for ($t = 0; $t < 20000; $t++) { eval('function made_f' . $t . '() {}'); }",
     "for ($t = 0; $t < 2000; $t++) { define('K' . $t, $t); } echo K1999;",
     "while (true) {}",
+    "for (;;);",
+    "do { if ($i) continue; } while (true);",
+    "here: $i++; if ($i < 9) goto here; echo $i;",
+    "goto there; unset($s); there: echo $s; goto there;",
+    "switch ($i) { case 1: echo 1; case $c: unset($i); continue; default: echo $i; case 'x': break; }",
+    "for ($k = 0, $m = 9; $k < $m; $k++, $m--) { switch ($k) { case 2: continue 2; case 3: break 2; } echo $k; }",
+    "echo match ($i) { 1, 2 => 'a', 'x' => $c, null => $s };",
+    "echo match (true) { $i > 5 => unset_one(), default => print $i } . 'x';",
+    "$s = match ($s) { $s => $s . $s, default => 1 }; echo $s;",
+    "if ($i): echo 1; elseif ($c): echo 2; else: echo 3; endif;",
+    "function leave_now($v) { exit($v); } register_shutdown_function('leave_now', $i);",
+    "echo 1, exit('text'), 2;",
+    "exit(1.5);",
+    "const LATE_ONE = 'a' . 1, LATE_TWO = LATE_ONE . LATE_ONE; echo LATE_TWO;",
+    "$f = 'exit'; $f(null);",
+    "eval('exit(5 % 0);');",
     "$i = 0; while ($i < 5) {}",
     "echo 1e308 * 10, -1e308 * 10, 0.1 + 0.2, (int) 1e30, (string) 1e30;",
     "echo '1e1000' + 0, '9223372036854775808' + 0, ' 1' + 1, '1 ' + 1, 'x' + 1;",
@@ -1301,6 +1500,14 @@ fn changes_time_limit(script_bytes: &[u8]) -> bool {
 
 /// Runs `case_count` random scripts from `seed` in both modes, on every
 /// processor: those that crash are kept in a folder and named.
+/// Whether a script says `exit` or `die`, which give any exit code.
+fn calls_exit(script_bytes: &[u8]) -> bool {
+    let lower_bytes = script_bytes.to_ascii_lowercase();
+    lower_bytes
+        .windows(4)
+        .any(|name_bytes| name_bytes == b"exit" || name_bytes.starts_with(b"die"))
+}
+
 fn run_random_scripts(seed: u64, case_count: usize) {
     let sources = read_random_sources();
     let thread_count = std::thread::available_parallelism().map_or(4, |count| count.get());
@@ -1323,7 +1530,7 @@ fn run_random_scripts(seed: u64, case_count: usize) {
                         std::fs::write(test_folder.join(file_name), file_bytes).expect("test file");
                     }
                     for (mode_name, mode_answer) in run_both_modes(&test_folder, RANDOM_TIME_LIMIT) {
-                        let crash_reason = match find_crash(&mode_answer) {
+                        let crash_reason = match find_crash(&mode_answer, calls_exit(&script_bytes)) {
                             Some(_) if mode_answer.is_none() && changes_time_limit(&script_bytes) => None,
                             crash_reason => crash_reason,
                         };

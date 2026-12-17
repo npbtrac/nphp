@@ -13,18 +13,22 @@ use crate::value_rules::{OperationFailure, ValueView, is_same_bytes};
 
 /// The first byte of a failure's message at MESSAGE_ADDRESS: the error
 /// PHP throws (a [`ThrownClass`]'s number), or one of these.
-pub const FATAL_KIND: u8 = 6;
+pub const FATAL_KIND: u8 = 7;
 /// A limit of nphp's own, in nphp's words.
-pub const OWN_LIMIT_KIND: u8 = 7;
+pub const OWN_LIMIT_KIND: u8 = 8;
 /// PHP's report begun by code from `eval` or an include the program
 /// didn't compile: the address and the length of its bytes follow
 /// (`runtime/stop_reports.rs` says how they are laid out).
-pub const BEGUN_REPORT_KIND: u8 = 8;
+pub const BEGUN_REPORT_KIND: u8 = 9;
 /// PHP's ArgumentCountError for too few values in a call the compiled
 /// code made by name: its text names the call's place with
 /// [`STOP_PLACE_MARK`]; a 0 byte, the call's frame, a 0 byte and the
 /// address of the record of where the function is declared follow.
-pub const FEW_ARGUMENTS_KIND: u8 = 9;
+pub const FEW_ARGUMENTS_KIND: u8 = 10;
+/// Not a failure: `exit` ends the script. Whether it gives an exit
+/// status (1 byte), the status, then the address and the length of the
+/// text to print follow (8 bytes each).
+pub const EXIT_KIND: u8 = 11;
 /// In a report's text, where the place the compiled code stopped is
 /// written as `<path> on line <line>`.
 pub const STOP_PLACE_MARK: u8 = 4;
@@ -292,6 +296,20 @@ pub fn write_stop(
     write_message(|message_writer| {
         message_writer.write_bytes(&[stop_kind])?;
         write_text(message_writer)
+    })
+}
+
+/// Writes the message of `exit`, which ends the script
+/// (`runtime/stop_reports.rs`) with `exit_status`, if it gives one, after
+/// `exit_text`, which stays until the program ends. Gives its length.
+pub fn write_exit_call(exit_status: Option<u8>, exit_text: &[u8]) -> u64 {
+    write_stop(EXIT_KIND, |message_writer| {
+        message_writer.write_bytes(&[
+            u8::from(exit_status.is_some()),
+            exit_status.unwrap_or_default(),
+        ])?;
+        message_writer.write_bytes(&(exit_text.as_ptr() as u64).to_le_bytes())?;
+        message_writer.write_bytes(&(exit_text.len() as u64).to_le_bytes())
     })
 }
 

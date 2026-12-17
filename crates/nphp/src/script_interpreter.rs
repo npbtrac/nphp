@@ -8,56 +8,61 @@
 //! numbers, the common case, and leave every other case to the rules of
 //! [`crate::value_rules`], which compiled programs follow too.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::ops::Range;
 
+use crate::path_store::PathStore;
 use crate::php_messages::{
     E_DEPRECATED, E_ERROR, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, ReportHead,
     SILENCE_MASK, ShowRule, ThrownClass, UNHANDLED_LEVELS, ValueNotice, write_call_frame,
     write_error_stream, write_fatal_report, write_log_message, write_message_line,
-    write_trace_value,
+    write_trace_value, write_unmatched_message,
 };
 use crate::php_settings::{
     OwnSetting, SettingChange, SettingPlace, change_setting, find_setting_value, read_quantity,
     restore_setting, write_failed_limit, write_limit_warning,
 };
 use crate::random_source::{RandomSource, measure_range};
+use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, JOINED_PART_COUNT,
     MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, StoredOperand, ValueOperand, compile_bytecode,
-    find_character_jump, list_operands, replace_operand, view_constant,
+    find_character_jump, find_jump_target, list_operands, read_direct_program, replace_operand,
+    view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
 use crate::script_reader::{
-    find_canonical_path, is_php_constant, is_php_function, name_include_file, read_eval_code,
+    is_php_constant, is_php_function, name_include_file, open_eval_code, read_eval_code,
     read_file_bytes, read_included_code, resolve_include_path,
 };
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
     ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
-    ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, ERROR_LOG_FUNCTION,
-    ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION,
-    ILLEGAL_KEY_PARTS, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION,
-    INI_SET_FUNCTION, LOADED_FILE_FUNCTION, MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES,
-    MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NameFailure, NamedConstant, NumberValue,
-    OWN_FUNCTION_ITEMS, OffsetReadKind, OperationFailure, PARSE_QUANTITY_FUNCTION,
-    PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, RESET_PEAK_FUNCTION,
-    RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, STACK_LIMIT_MESSAGE,
-    StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
-    USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value, check_argument_position,
-    check_own_count, check_special_name, check_unset_offset, combine_text_bytes, compare_loosely,
-    compare_values, compute_arithmetic, convert_error_level, convert_time_limit,
-    convert_to_integer_argument, convert_to_text_argument, find_container_failure, find_log_target,
-    find_named_constant, find_named_function, find_own_name, find_text_offset, find_usage_value,
-    find_user_level, format_integer, format_value, increment_text, is_text_operation,
-    measure_text_operation, step_value, test_condition, warn_other_container,
+    ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, DIE_FUNCTION,
+    ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest,
+    FindKind, FunctionFailure, GET_HANDLER_FUNCTION, ILLEGAL_KEY_PARTS, INI_ALTER_FUNCTION,
+    INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LOADED_FILE_FUNCTION,
+    MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NameFailure,
+    NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, OperationFailure,
+    PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
+    RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION,
+    STACK_LIMIT_MESSAGE, StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
+    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value,
+    check_argument_position, check_own_count, check_special_name, check_unset_offset,
+    combine_text_bytes, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
+    convert_exit_argument, convert_time_limit, convert_to_integer_argument,
+    convert_to_text_argument, find_container_failure, find_log_target, find_named_constant,
+    find_named_function, find_own_name, find_text_offset, find_usage_value, find_user_level,
+    format_integer, format_value, increment_text, is_text_operation, measure_text_operation,
+    step_value, test_condition, warn_other_container,
 };
 
 /// Why a run stopped early.
@@ -72,10 +77,21 @@ pub enum RunStop {
     /// catches, or a fatal error), on its way out of the interpreters
     /// that run, each of which adds its frames to its stack trace.
     PhpFatal(Box<FatalReport>),
+    /// `exit` ended the script, with this exit status when it gave one;
+    /// what it prints is printed already.
+    ScriptExited(Option<u8>),
     /// PHP's error that ended the script is printed already: the run
     /// ends with exit code 255, and nothing more is said.
+    #[cfg(nphp_runtime)]
     FatalShown,
 }
+
+/// The exit status of a script that ends as it should, and of one an
+/// error of PHP's ends.
+#[cfg(not(nphp_runtime))]
+const EXIT_SUCCESS: u8 = 0;
+#[cfg(not(nphp_runtime))]
+const FAILURE_EXIT_CODE: u8 = 255;
 
 /// PHP's warning for a key that only starts with a whole number.
 #[cold]
@@ -222,6 +238,7 @@ pub fn run_script_program(
         OutputTarget::OutputSink(output_sink),
         None,
         Rc::clone(&shared_world),
+        create_first_cells(&prepared_program),
     );
     // The script's frames count a batch ahead from the start, as PHP's
     // first block for frames: when the script ends with the memory limit
@@ -242,28 +259,47 @@ pub fn run_script_program(
         .print_messages_unplaced()
         .and_then(|()| script_interpreter.run_block(0));
     drop(script_interpreter);
-    let run_result = match run_result {
+    let (mut exit_status, run_result) =
+        settle_run_end(run_result, EXIT_SUCCESS, &shared_world, output_sink);
+    // The functions for the end run after the script, and after `exit` or
+    // an error of PHP's that ended it (epic 16, story 3).
+    let run_result = run_result.and_then(|()| {
+        let shutdown_result =
+            run_shutdown_calls(&prepared_program, random_source, output_sink, &shared_world);
+        let settled_end = settle_run_end(shutdown_result, exit_status, &shared_world, output_sink);
+        exit_status = settled_end.0;
+        settled_end.1
+    });
+    crate::script_clock::end_time_limit();
+    run_result?;
+    match exit_status {
+        EXIT_SUCCESS => Ok(()),
+        exit_status => Err(RunStop::ScriptExited(Some(exit_status))),
+    }
+}
+
+/// The exit status after the script, or the functions for its end, ran:
+/// `exit_status` when nothing changed it. PHP's error that ended them is
+/// printed. Anything else that stopped them is given back.
+#[cfg(not(nphp_runtime))]
+fn settle_run_end(
+    run_result: Result<(), RunStop>,
+    exit_status: u8,
+    shared_world: &Rc<RefCell<SharedWorld>>,
+    output_sink: &mut dyn OutputWrite,
+) -> (u8, Result<(), RunStop>) {
+    match run_result {
+        Ok(()) | Err(RunStop::ScriptExited(None)) => (exit_status, Ok(())),
+        Err(RunStop::ScriptExited(Some(given_status))) => (given_status, Ok(())),
         Err(RunStop::PhpFatal(fatal_report)) => {
             let error_level = shared_world.borrow().read_error_level();
             let show_rule = shared_world.borrow().read_show_rule();
-            write_fatal_output(&fatal_report, (error_level, show_rule), output_sink)?;
-            Err(RunStop::FatalShown)
+            (
+                FAILURE_EXIT_CODE,
+                write_fatal_output(&fatal_report, (error_level, show_rule), output_sink),
+            )
         }
-        run_result => run_result,
-    };
-    match run_result {
-        // The functions for the end run after the script, and after an
-        // error of PHP's that ended it (epic 16, story 3).
-        Ok(()) | Err(RunStop::FatalShown) => {
-            let shutdown_result =
-                run_shutdown_calls(&prepared_program, random_source, output_sink, &shared_world);
-            crate::script_clock::end_time_limit();
-            shutdown_result.and(run_result)
-        }
-        run_result => {
-            crate::script_clock::end_time_limit();
-            run_result
-        }
+        Err(run_stop) => (exit_status, Err(run_stop)),
     }
 }
 
@@ -284,9 +320,10 @@ fn run_shutdown_calls(
         OutputTarget::OutputSink(output_sink),
         None,
         Rc::clone(shared_world),
+        create_first_cells(prepared_program),
     );
     let mut call_index = 0;
-    let call_result = loop {
+    loop {
         let Some(shutdown_call) = shared_world.borrow_mut().take_shutdown_call(call_index) else {
             break Ok(());
         };
@@ -295,16 +332,6 @@ fn run_shutdown_calls(
         if call_result.is_err() {
             break call_result;
         }
-    };
-    drop(script_interpreter);
-    match call_result {
-        Err(RunStop::PhpFatal(fatal_report)) => {
-            let error_level = shared_world.borrow().read_error_level();
-            let show_rule = shared_world.borrow().read_show_rule();
-            write_fatal_output(&fatal_report, (error_level, show_rule), output_sink)?;
-            Err(RunStop::FatalShown)
-        }
-        other_result => other_result,
     }
 }
 
@@ -332,10 +359,6 @@ pub(crate) fn write_fatal_output(
     Ok(())
 }
 
-/// Each variable's slot, by its name, in a frame that finds variables by
-/// name.
-type FrameNameMap = NameMap<Box<[u8]>, u32>;
-
 /// A program ready to run: the script's, or code `eval` ran, whose
 /// functions can be called while the script runs.
 struct PreparedProgram {
@@ -348,16 +371,28 @@ struct PreparedProgram {
     /// The values written in the program, by constant index, then the
     /// texts of its place paths.
     constant_values: Vec<ScriptValue>,
-    /// For each frame whose variables are found by name: each
-    /// variable's slot, by its name.
-    frame_name_maps: Vec<Option<FrameNameMap>>,
-    /// The names of each frame's variables, by slot, for code from `eval`.
-    frame_variable_names: Vec<Rc<[String]>>,
 }
 
 /// Turns a program into instructions, ready to run.
-fn prepare_program(script_program: ScriptProgram) -> PreparedProgram {
+fn prepare_program(mut script_program: ScriptProgram) -> PreparedProgram {
     let bytecode_program = compile_bytecode(&script_program);
+    // Nothing reads the statements any more.
+    for script_file in &mut script_program.file_items {
+        script_file.statement_list = Vec::new();
+    }
+    for script_function in &mut script_program.function_items {
+        if let Some(function_body) = &mut script_function.function_body {
+            function_body.statement_list = Vec::new();
+        }
+    }
+    prepare_bytecode(script_program, bytecode_program)
+}
+
+/// [`prepare_program`], once a program is turned into instructions.
+fn prepare_bytecode(
+    script_program: ScriptProgram,
+    bytecode_program: BytecodeProgram,
+) -> PreparedProgram {
     // The values written in the program, then the texts of its
     // `__FILE__` and `__DIR__` ([`CodeInstruction::LoadPlacePath`]).
     let constant_values = bytecode_program
@@ -367,28 +402,37 @@ fn prepare_program(script_program: ScriptProgram) -> PreparedProgram {
         .chain(bytecode_program.place_path_items.iter().map(|place_path| {
             create_constant_value(&ScriptConstant::TextBytes(place_path.as_bytes().to_vec()))
         }))
+        // The last is what a value that isn't there counts as.
+        .chain([ScriptValue::NullValue])
         .collect();
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
-    let frame_name_maps = create_frame_name_maps(&script_program, &bytecode_program);
-    let frame_variable_names = (0..bytecode_program.frame_items.len())
-        .map(|frame_index| {
-            Rc::from(bytecode_program.find_variable_names(&script_program, frame_index))
-        })
-        .collect();
     let run_block_items = bytecode_program
         .block_items
         .iter()
-        .map(|code_block| {
+        .enumerate()
+        .map(|(block_index, code_block)| {
+            let instruction_items = &code_block.instruction_items;
+            // The first file's own code runs once, but for its loops: code
+            // that arrives while the script runs is often only that, and
+            // gets no time for more.
+            let joined_range = match block_index {
+                0 => find_loop_range(instruction_items),
+                _ => 0..instruction_items.len(),
+            };
+            let has_joined_steps = !joined_range.is_empty();
             let mut run_instruction_items = create_run_block(
-                &code_block.instruction_items,
+                instruction_items,
                 bytecode_program.frame_items[code_block.frame_index].variable_count,
                 &direct_call_items,
+                joined_range,
             );
-            add_character_jumps(
-                &mut run_instruction_items,
-                &code_block.instruction_items,
-                &bytecode_program.constant_items,
-            );
+            if has_joined_steps {
+                add_character_jumps(
+                    &mut run_instruction_items,
+                    instruction_items,
+                    &bytecode_program.constant_items,
+                );
+            }
             run_instruction_items
         })
         .collect();
@@ -398,23 +442,29 @@ fn prepare_program(script_program: ScriptProgram) -> PreparedProgram {
         run_block_items,
         direct_call_items,
         constant_values,
-        frame_name_maps,
-        frame_variable_names,
     }
 }
 
-/// An interpreter for `prepared_program`, at the start of its script.
+/// The cells of the first file's own code. A temporary value is always
+/// written before it is read.
+fn create_first_cells(prepared_program: &PreparedProgram) -> Vec<ScriptValue> {
+    let frame_layout = &prepared_program.bytecode_program.frame_items[0];
+    vec![ScriptValue::NoValue; frame_layout.slot_count as usize]
+}
+
+/// An interpreter for `prepared_program`, at the start of its script, with
+/// the cells of its own code.
 fn create_interpreter<'run>(
     prepared_program: &'run PreparedProgram,
     random_source: &'run mut RandomSource,
     output_target: OutputTarget<'run>,
     eval_host: Option<&'run mut dyn EvalHost>,
     shared_world: Rc<RefCell<SharedWorld>>,
+    slot_cells: Vec<ScriptValue>,
 ) -> ScriptInterpreter<'run> {
     let bytecode_program = &prepared_program.bytecode_program;
-    let mut constant_values = prepared_program.constant_values.clone();
-    let null_operand = ValueOperand::ConstantItem(constant_values.len() as u32);
-    constant_values.push(ScriptValue::NullValue);
+    let constant_values = &prepared_program.constant_values[..];
+    let null_operand = ValueOperand::ConstantItem(constant_values.len() as u32 - 1);
     let nesting_level = shared_world.borrow().nesting_depth;
     ScriptInterpreter {
         script_program: &prepared_program.script_program,
@@ -428,8 +478,7 @@ fn create_interpreter<'run>(
         bytecode_program,
         run_block_items: &prepared_program.run_block_items,
         direct_call_items: &prepared_program.direct_call_items,
-        // A temporary value is always written before it is read.
-        slot_cells: vec![ScriptValue::NoValue; bytecode_program.frame_items[0].slot_count as usize],
+        slot_cells,
         constant_values,
         random_source,
         output_target,
@@ -446,8 +495,6 @@ fn create_interpreter<'run>(
         return_value: ScriptValue::NullValue,
         file_return_value: None,
         function_switch_items: bytecode_program.function_start_items.clone(),
-        frame_name_maps: &prepared_program.frame_name_maps,
-        frame_variable_names: &prepared_program.frame_variable_names,
         named_scope_items: Vec::new(),
         function_name_map: None,
         found_name_item: None,
@@ -460,7 +507,7 @@ fn create_interpreter<'run>(
         constant_cache_items: vec![None; bytecode_program.constant_site_count as usize],
         eval_host,
         shared_world,
-        outside_function_map: NameMap::new(),
+        outside_function_map: NameMap::default(),
         outside_name_items: Vec::new(),
     }
 }
@@ -472,12 +519,18 @@ pub(crate) struct SharedWorld {
     constant_store: ConstantStore,
     /// The files that were included, for `include_once`.
     included_store: IncludedStore,
+    /// The real paths of those that code worked out.
+    path_store: PathStore,
     /// The functions code from `eval` declared, by name in lower case:
     /// their program, and their index in it.
     eval_function_map: NameMap<Box<[u8]>, (Rc<PreparedProgram>, u32)>,
-    /// The code `eval` ran last, read and ready to run again: a loop
-    /// runs the same code many times.
+    /// The code `eval` ran last more than once, read and ready to run
+    /// again: a loop runs the same code many times.
     eval_program_items: Vec<(EvalKey, Rc<PreparedProgram>)>,
+    /// Hashes of the code `eval` ran last, so that only code that comes
+    /// again is kept: each new one takes the place of the oldest.
+    seen_eval_hashes: [u64; MAX_KEPT_EVALS],
+    seen_eval_count: usize,
     /// How many interpreters run inside each other, for `eval` or for
     /// a call between code from `eval` and the script.
     nesting_depth: u32,
@@ -584,13 +637,40 @@ struct EvalKey {
     file_name: String,
     file_path: String,
     line_number: u32,
-    variable_names: Rc<[String]>,
+    variable_names: Rc<ScopeNames>,
 }
 
 /// How many pieces of code from `eval` are kept read.
 const MAX_KEPT_EVALS: usize = 16;
 /// The longest code from `eval` that is kept read.
 const MAX_KEPT_EVAL_LENGTH: usize = 4096;
+
+/// A hash of code, eight bytes at a time; never 0.
+fn hash_code_bytes(code_bytes: &[u8]) -> u64 {
+    let add_word = |code_hash: u64, word_bytes: [u8; 8]| {
+        (code_hash.rotate_left(5) ^ u64::from_le_bytes(word_bytes))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    };
+    // Four hashes side by side: each step waits for the one before it.
+    let (piece_items, last_bytes) = code_bytes.as_chunks::<32>();
+    let mut lane_hashes = [code_bytes.len() as u64, 1, 2, 3];
+    for piece_bytes in piece_items {
+        let (word_items, _) = piece_bytes.as_chunks::<8>();
+        for (lane_hash, &word_bytes) in lane_hashes.iter_mut().zip(word_items) {
+            *lane_hash = add_word(*lane_hash, word_bytes);
+        }
+    }
+    let (word_items, last_bytes) = last_bytes.as_chunks::<8>();
+    let mut last_word = [0; 8];
+    last_word[..last_bytes.len()].copy_from_slice(last_bytes);
+    lane_hashes
+        .iter()
+        .map(|lane_hash| lane_hash.to_le_bytes())
+        .chain(word_items.iter().copied())
+        .chain([last_word])
+        .fold(0, add_word)
+        | 1
+}
 
 impl SharedWorld {
     /// The code `eval` ran before at `eval_place` in the scope with
@@ -599,7 +679,7 @@ impl SharedWorld {
         &self,
         code_bytes: &[u8],
         eval_place: &EvalPlace<'_>,
-        variable_names: &Rc<[String]>,
+        variable_names: &Rc<ScopeNames>,
     ) -> Option<Rc<PreparedProgram>> {
         self.eval_program_items
             .iter()
@@ -614,11 +694,24 @@ impl SharedWorld {
             .map(|(_, prepared_program)| Rc::clone(prepared_program))
     }
 
-    /// Keeps code from `eval` that is short, in place of the oldest kept.
-    fn keep_eval_program(&mut self, eval_key: EvalKey, prepared_program: Rc<PreparedProgram>) {
-        if eval_key.code_bytes.len() > MAX_KEPT_EVAL_LENGTH {
-            return;
+    /// Whether code from `eval` is worth keeping: it is short, and it ran
+    /// not long ago. Notes that it runs now.
+    fn is_eval_repeated(&mut self, code_bytes: &[u8]) -> bool {
+        if code_bytes.len() > MAX_KEPT_EVAL_LENGTH {
+            return false;
         }
+        // Two codes with the same hash only keep one for nothing.
+        let code_hash = hash_code_bytes(code_bytes);
+        if self.seen_eval_hashes.contains(&code_hash) {
+            return true;
+        }
+        self.seen_eval_hashes[self.seen_eval_count % MAX_KEPT_EVALS] = code_hash;
+        self.seen_eval_count = self.seen_eval_count.wrapping_add(1);
+        false
+    }
+
+    /// Keeps code from `eval`, in place of the oldest kept.
+    fn keep_eval_program(&mut self, eval_key: EvalKey, prepared_program: Rc<PreparedProgram>) {
         if self.eval_program_items.len() >= MAX_KEPT_EVALS {
             self.eval_program_items.remove(0);
         }
@@ -632,8 +725,11 @@ impl SharedWorld {
         SharedWorld {
             constant_store,
             included_store,
-            eval_function_map: NameMap::new(),
+            path_store: PathStore::default(),
+            eval_function_map: NameMap::default(),
             eval_program_items: Vec::new(),
+            seen_eval_hashes: [0; MAX_KEPT_EVALS],
+            seen_eval_count: 0,
             nesting_depth: 0,
             handler_depth: 0,
             #[cfg(not(nphp_runtime))]
@@ -1009,14 +1105,22 @@ pub(crate) use crate::eval_glue::ConstantStore;
 #[cfg(not(nphp_runtime))]
 #[derive(Default)]
 pub(crate) struct IncludedStore {
-    included_paths: std::collections::HashSet<String>,
+    included_paths: NameMap<String, ()>,
 }
 
 #[cfg(not(nphp_runtime))]
 impl IncludedStore {
     /// Notes that a file is included; whether it was already.
     pub(crate) fn mark_included(&mut self, canonical_path: &str) -> bool {
-        !self.included_paths.insert(canonical_path.to_string())
+        if self.included_paths.contains_key(canonical_path) {
+            return true;
+        }
+        self.included_paths.insert(canonical_path.to_string(), ());
+        false
+    }
+
+    pub(crate) fn is_included(&self, canonical_path: &str) -> bool {
+        self.included_paths.contains_key(canonical_path)
     }
 }
 
@@ -1060,10 +1164,33 @@ pub(crate) trait EvalHost {
         lower_name: &[u8],
         argument_values: Vec<ScriptValue>,
     ) -> Result<ScriptValue, InstructionFailure>;
-    /// The value of the variable in `slot_index` of the scope that runs
-    /// the code ([`ScriptValue::NoValue`] for none yet).
-    fn read_scope_slot(&mut self, slot_index: u32) -> Result<ScriptValue, InstructionFailure>;
+    /// Puts the variables of the scope that runs the code into
+    /// `slot_cells`, by slot ([`ScriptValue::NoValue`] for none yet): those
+    /// in `shared_slots`, or all of them. They come back when the code
+    /// ends ([`EvalHost::give_scope_slots`]).
+    fn take_scope_slots(
+        &mut self,
+        shared_slots: Option<&[u32]>,
+        slot_cells: &mut [ScriptValue],
+    ) -> Result<(), InstructionFailure>;
+    /// Gives the scope the values the code left in those variables.
+    fn give_scope_slots(
+        &mut self,
+        shared_slots: Option<&[u32]>,
+        slot_cells: &mut [ScriptValue],
+    ) -> Result<(), InstructionFailure>;
+    /// The variables the scope made by name, for code that can reach any
+    /// of them: it gives back those it leaves.
+    fn take_named_values(&mut self) -> Result<NamedValues, InstructionFailure>;
+    /// The one of them named `variable_name`, which the code gives back.
+    fn take_named_value(
+        &mut self,
+        variable_name: &[u8],
+    ) -> Result<Option<ScriptValue>, InstructionFailure>;
 }
+
+/// Variables made by name (`$$name = ...`).
+pub(crate) type NamedValues = NameMap<Box<[u8]>, ScriptValue>;
 
 /// A call with too few values for its function's parameters, as the
 /// function's own program describes it (a function code from `eval`
@@ -1113,6 +1240,9 @@ pub(crate) enum InstructionFailure {
     /// wait to be printed with its place; then the run goes on at this
     /// index (`usize::MAX`: the one the loop has).
     Noticed(usize),
+    /// `exit`: the script ends, with this exit status when it gives one,
+    /// once the warnings waiting and this text are printed.
+    ExitCalled(Box<(Option<u8>, Vec<u8>)>),
     /// A failure after PHP's warnings for it, by level.
     WarnedFirst(Box<(Vec<(i64, String)>, InstructionFailure)>),
     /// `trigger_error(message, E_USER_ERROR)`: the error handler may
@@ -1295,33 +1425,7 @@ enum BlockExit {
 /// scope).
 struct NamedScope {
     call_depth: u32,
-    variable_map: NameMap<Box<[u8]>, ScriptValue>,
-}
-
-/// For each frame whose variables are found by name, by the frame's
-/// index: each variable's slot, by its name.
-fn create_frame_name_maps(
-    script_program: &ScriptProgram,
-    bytecode_program: &BytecodeProgram,
-) -> Vec<Option<NameMap<Box<[u8]>, u32>>> {
-    (0..bytecode_program.frame_items.len())
-        .map(|frame_index| {
-            bytecode_program.frame_items[frame_index].name_store_slot?;
-            let variable_names = bytecode_program.find_variable_names(script_program, frame_index);
-            Some(
-                variable_names
-                    .iter()
-                    .enumerate()
-                    .map(|(variable_slot, variable_name)| {
-                        (
-                            variable_name.as_bytes().to_vec().into_boxed_slice(),
-                            variable_slot as u32,
-                        )
-                    })
-                    .collect(),
-            )
-        })
-        .collect()
+    variable_map: NamedValues,
 }
 
 /// The text of a value used as a variable's name, as `echo` prints it.
@@ -1411,14 +1515,23 @@ fn find_switched_function(
     function_switch_items: &[bool],
     bare_name: &[u8],
 ) -> Option<i64> {
-    let lower_name = bare_name.to_ascii_lowercase();
-    if let Some(&function_number) = function_name_map.get(lower_name.as_slice()) {
+    let lower_name = create_lower_name(bare_name);
+    if let Some(&function_number) = function_name_map.get(&*lower_name) {
         return function_switch_items[function_number as usize].then_some(function_number);
     }
     OWN_FUNCTION_ITEMS
         .iter()
-        .find(|(function_name, _)| function_name.as_bytes() == lower_name.as_slice())
+        .find(|(function_name, _)| function_name.as_bytes() == &*lower_name)
         .map(|(_, function_number)| *function_number)
+}
+
+/// A name in lower case: itself when it is already, as most are.
+fn create_lower_name(bare_name: &[u8]) -> Cow<'_, [u8]> {
+    if bare_name.iter().any(u8::is_ascii_uppercase) {
+        Cow::Owned(bare_name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(bare_name)
+    }
 }
 
 /// [`MISSING_FUNCTION`] for a function of PHP's that nphp doesn't have,
@@ -2856,7 +2969,7 @@ struct ScriptInterpreter<'run> {
     /// The value of each variable and temporary value, by slot.
     slot_cells: Vec<ScriptValue>,
     /// The values written in the script, by constant index.
-    constant_values: Vec<ScriptValue>,
+    constant_values: &'run [ScriptValue],
     random_source: &'run mut RandomSource,
     output_target: OutputTarget<'run>,
     /// The calls started and not yet run, the last started last.
@@ -2895,11 +3008,6 @@ struct ScriptInterpreter<'run> {
     /// Whether each function, by index, is on: declared by the script's
     /// own file, or by an included file whose `include` has run.
     function_switch_items: Vec<bool>,
-    /// For each frame whose variables are found by name, by index: each
-    /// variable's slot, by its name.
-    frame_name_maps: &'run [Option<FrameNameMap>],
-    /// The names of each frame's variables, by slot, for code from `eval`.
-    frame_variable_names: &'run [Rc<[String]>],
     /// The variables made by name of the scopes that run, the innermost
     /// last; a scope that made none has none here.
     named_scope_items: Vec<NamedScope>,
@@ -2933,7 +3041,7 @@ impl<'run> ScriptInterpreter<'run> {
     /// An operand's value; `None` for a variable with no value.
     #[inline(always)]
     fn view_operand(&self, value_operand: ValueOperand) -> Option<ValueView<'_>> {
-        view_operand_in(&self.slot_cells, &self.constant_values, value_operand)
+        view_operand_in(&self.slot_cells, self.constant_values, value_operand)
     }
 
     #[inline(always)]
@@ -4067,7 +4175,7 @@ impl<'run> ScriptInterpreter<'run> {
                     let next_index = find_next_index!();
                     match turn_compare_loop(
                         &mut self.slot_cells,
-                        &self.constant_values,
+                        self.constant_values,
                         run_instruction_items,
                         next_index - 1,
                     ) {
@@ -4089,7 +4197,7 @@ impl<'run> ScriptInterpreter<'run> {
                     let slot_cells = &mut self.slot_cells[..];
                     let is_taken = compare_test.test_jump(
                         slot_cells,
-                        &self.constant_values,
+                        self.constant_values,
                         left_slot,
                         right_value,
                     );
@@ -4120,7 +4228,7 @@ impl<'run> ScriptInterpreter<'run> {
                     let next_index = find_next_index!();
                     match turn_twice_loop(
                         &mut self.slot_cells,
-                        &self.constant_values,
+                        self.constant_values,
                         run_instruction_items,
                         next_index - 1,
                     ) {
@@ -4140,7 +4248,7 @@ impl<'run> ScriptInterpreter<'run> {
                 } => {
                     match first_test.test_jump(
                         &self.slot_cells,
-                        &self.constant_values,
+                        self.constant_values,
                         first_left,
                         first_right,
                     ) {
@@ -4152,7 +4260,7 @@ impl<'run> ScriptInterpreter<'run> {
                         Some(false)
                             if let Some(is_taken) = second_test.test_jump(
                                 &self.slot_cells,
-                                &self.constant_values,
+                                self.constant_values,
                                 second_left,
                                 second_right,
                             ) =>
@@ -4792,6 +4900,43 @@ impl<'run> ScriptInterpreter<'run> {
         step_result.map(|()| instruction_index)
     }
 
+    /// PHP's error for a `match` with no arm for its value.
+    #[cold]
+    #[inline(never)]
+    fn describe_unmatched(&self, subject_operand: ValueOperand) -> InstructionFailure {
+        let mut error_message = String::new();
+        let subject_view = self
+            .view_operand(subject_operand)
+            .unwrap_or(ValueView::NullValue);
+        let _ = write_unmatched_message(subject_view, &mut error_message);
+        describe_failure(
+            Some(Some(ThrownClass::UnhandledMatchError)),
+            error_message,
+            None,
+        )
+    }
+
+    /// What `exit` with this value asks for.
+    #[cold]
+    #[inline(never)]
+    fn request_exit(
+        &self,
+        own_name: &'static str,
+        argument_view: Option<ValueView<'_>>,
+    ) -> InstructionFailure {
+        let mut value_buffer = ValueBuffer::default();
+        let exit_request = convert_exit_argument(
+            own_name,
+            argument_view,
+            &mut value_buffer,
+            &self.notice_list,
+        );
+        InstructionFailure::ExitCalled(Box::new(match exit_request {
+            ExitRequest::GiveStatus(exit_status) => (Some(exit_status), Vec::new()),
+            ExitRequest::PrintText(text_bytes) => (None, text_bytes.to_vec()),
+        }))
+    }
+
     /// Runs an instruction with no faster form, and gives the index of the
     /// next one. Kept out of the loop, so the loop's own code stays small;
     /// the index goes in and out by value, so the loop keeps its own in a
@@ -4928,6 +5073,9 @@ impl<'run> ScriptInterpreter<'run> {
                     self.view_operand_pair(container_operand, key_operand)?;
                 check_unset_offset(unset_step, container_view, key_view, &self.notice_list)?;
                 self.check_notices()
+            }
+            CodeInstruction::StopUnmatched { subject_operand } => {
+                Err(self.describe_unmatched(subject_operand))
             }
             CodeInstruction::JumpIfCompare {
                 comparison_operator,
@@ -5223,7 +5371,7 @@ impl<'run> ScriptInterpreter<'run> {
             CodeInstruction::EchoValue { echo_operand } => {
                 // Borrows the values only, so the output can be written.
                 let echo_view =
-                    view_operand_in(&self.slot_cells, &self.constant_values, echo_operand)
+                    view_operand_in(&self.slot_cells, self.constant_values, echo_operand)
                         .ok_or(InstructionFailure::UnsetOperand(0))?;
                 let mut value_buffer = ValueBuffer::default();
                 let echo_bytes = format_value(echo_view, &mut value_buffer, &self.notice_list);
@@ -5587,6 +5735,13 @@ impl<'run> ScriptInterpreter<'run> {
         self.check_notices()
     }
 
+    /// The names of the variables of the frames laid out as `frame_index`
+    /// says.
+    fn find_frame_names(&self, frame_index: u32) -> &'run Rc<ScopeNames> {
+        self.bytecode_program
+            .find_variable_names(self.script_program, frame_index as usize)
+    }
+
     /// The value of the variable named `name_bytes` in the frame that
     /// runs (whose layout is `frame_index`): one of its slots, or one it
     /// made by name.
@@ -5596,11 +5751,11 @@ impl<'run> ScriptInterpreter<'run> {
         frame_index: u32,
     ) -> Result<Option<ScriptValue>, InstructionFailure> {
         check_special_name(name_bytes, false).map_err(describe_name_failure)?;
-        let found_value = match self.frame_name_maps[frame_index as usize]
-            .as_ref()
-            .and_then(|name_map| name_map.get(name_bytes))
+        let found_value = match self
+            .find_frame_names(frame_index)
+            .find_slot_by_bytes(name_bytes)
         {
-            Some(&variable_slot) => Some(&self.slot_cells[variable_slot as usize]),
+            Some(variable_slot) => Some(&self.slot_cells[variable_slot as usize]),
             None => self
                 .named_scope_items
                 .last()
@@ -5613,6 +5768,14 @@ impl<'run> ScriptInterpreter<'run> {
         }
     }
 
+    /// The variables the frame that runs made by name, if it made any.
+    fn find_named_scope(&mut self) -> Option<&mut NamedScope> {
+        let call_depth = self.call_depth;
+        self.named_scope_items
+            .last_mut()
+            .filter(|named_scope| named_scope.call_depth == call_depth)
+    }
+
     /// `unset` of the variable named `name_bytes` in the frame that runs,
     /// if it has one.
     fn unset_named_value(
@@ -5621,9 +5784,9 @@ impl<'run> ScriptInterpreter<'run> {
         frame_index: u32,
     ) -> Result<(), InstructionFailure> {
         check_special_name(name_bytes, false).map_err(describe_name_failure)?;
-        if let Some(&variable_slot) = self.frame_name_maps[frame_index as usize]
-            .as_ref()
-            .and_then(|name_map| name_map.get(name_bytes))
+        if let Some(variable_slot) = self
+            .find_frame_names(frame_index)
+            .find_slot_by_bytes(name_bytes)
         {
             self.write_slot(variable_slot, ScriptValue::NoValue);
         } else if let Some(named_value) = self
@@ -5646,9 +5809,9 @@ impl<'run> ScriptInterpreter<'run> {
         source_value: ScriptValue,
     ) -> Result<(), InstructionFailure> {
         check_special_name(&name_bytes, true).map_err(describe_name_failure)?;
-        if let Some(&variable_slot) = self.frame_name_maps[frame_index as usize]
-            .as_ref()
-            .and_then(|name_map| name_map.get(name_bytes.as_slice()))
+        if let Some(variable_slot) = self
+            .find_frame_names(frame_index)
+            .find_slot_by_bytes(&name_bytes)
         {
             self.write_slot(variable_slot, source_value);
             return Ok(());
@@ -5661,7 +5824,7 @@ impl<'run> ScriptInterpreter<'run> {
         {
             self.named_scope_items.push(NamedScope {
                 call_depth,
-                variable_map: NameMap::new(),
+                variable_map: NameMap::default(),
             });
         }
         let variable_map = &mut self
@@ -5772,8 +5935,8 @@ impl<'run> ScriptInterpreter<'run> {
     /// (any case), when one can be called: declared by code from `eval`,
     /// or of the program that runs this one's `eval`.
     fn find_outside_function(&mut self, bare_name: &[u8]) -> Option<i64> {
-        let lower_name = bare_name.to_ascii_lowercase();
-        if let Some(&function_number) = self.outside_function_map.get(lower_name.as_slice()) {
+        let lower_name = create_lower_name(bare_name);
+        if let Some(&function_number) = self.outside_function_map.get(&*lower_name) {
             return Some(function_number);
         }
         let is_found = self.shared_world.borrow().has_eval_function(&lower_name)
@@ -5785,10 +5948,9 @@ impl<'run> ScriptInterpreter<'run> {
             return None;
         }
         let function_number = OUTSIDE_FUNCTION_BASE + self.outside_name_items.len() as i64;
-        self.outside_name_items
-            .push(lower_name.clone().into_boxed_slice());
+        self.outside_name_items.push((&*lower_name).into());
         self.outside_function_map
-            .insert(lower_name.into_boxed_slice(), function_number);
+            .insert((&*lower_name).into(), function_number);
         Some(function_number)
     }
 
@@ -5892,25 +6054,7 @@ impl<'run> ScriptInterpreter<'run> {
         line_number: u32,
     ) -> Result<ScriptValue, InstructionFailure> {
         let running_file = &self.script_program.file_items[file_index as usize];
-        let variable_names = Rc::clone(&self.frame_variable_names[frame_index as usize]);
-        let named_values: Vec<(Box<[u8]>, ScriptValue)> = self
-            .named_scope_items
-            .last()
-            .filter(|named_scope| named_scope.call_depth == self.call_depth)
-            .map(|named_scope| {
-                named_scope
-                    .variable_map
-                    .iter()
-                    .map(|(variable_name, variable_value)| {
-                        (variable_name.clone(), variable_value.clone())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let eval_scope = EvalScope {
-            variable_names,
-            named_values,
-        };
+        let variable_names = Rc::clone(self.find_frame_names(frame_index));
         let shared_world = Rc::clone(&self.shared_world);
         let random_seed = self.random_source.pick_number(0, i64::MAX) as u64;
         let eval_place = EvalPlace {
@@ -5924,13 +6068,20 @@ impl<'run> ScriptInterpreter<'run> {
             random_seed,
             code_source,
             &eval_place,
-            eval_scope,
+            &variable_names,
         )?;
         for (error_level, error_message) in eval_outcome.message_items {
             self.add_message(error_level, error_message);
         }
-        for (variable_slot, left_value) in eval_outcome.slot_values {
-            self.slot_cells[variable_slot as usize] = left_value;
+        if let Some(left_values) = eval_outcome.left_values {
+            match self.find_named_scope() {
+                Some(named_scope) => named_scope.variable_map = left_values,
+                None if left_values.is_empty() => {}
+                None => self.named_scope_items.push(NamedScope {
+                    call_depth: self.call_depth,
+                    variable_map: left_values,
+                }),
+            }
         }
         for (variable_name, made_value) in eval_outcome.made_values {
             self.write_named_value(variable_name.into_vec(), frame_index, made_value)?;
@@ -6052,6 +6203,7 @@ impl<'run> ScriptInterpreter<'run> {
                     self.check_function(view_argument(&argument_values[0]), find_kind)?;
                 Ok(ScriptValue::BooleanValue(is_found))
             }
+            EXIT_FUNCTION | DIE_FUNCTION => Err(self.request_exit(own_name, argument_view(0))),
             ERROR_REPORTING_FUNCTION => {
                 let old_level = self.shared_world.borrow().read_error_level();
                 if let Some(level_view) = argument_view(0)
@@ -6972,7 +7124,7 @@ impl<'run> ScriptInterpreter<'run> {
                 .expect("an inlined function is declared");
             if let Some(variable_name) = slot_index
                 .checked_sub(inline_call.slot_offset as usize)
-                .and_then(|body_slot| function_body.variable_names.get(body_slot))
+                .and_then(|body_slot| function_body.variable_names.find_name(body_slot))
             {
                 return variable_name;
             }
@@ -6980,8 +7132,8 @@ impl<'run> ScriptInterpreter<'run> {
         let frame_index = bytecode_program.block_items[block_index].frame_index;
         bytecode_program
             .find_variable_names(self.script_program, frame_index)
-            .get(slot_index)
-            .map_or("?", String::as_str)
+            .find_name(slot_index)
+            .unwrap_or("?")
     }
 
     /// The real path of the file of an instruction: its block's, or that
@@ -7188,6 +7340,10 @@ impl<'run> ScriptInterpreter<'run> {
                     added_level: u32::MAX,
                 })))
             }
+            Err(exit_failure @ InstructionFailure::ExitCalled(_)) => {
+                self.print_messages_unplaced()?;
+                Err(self.create_failure(0, 0, exit_failure))
+            }
             Err(instruction_failure) => match self.create_failure(0, 0, instruction_failure) {
                 RunStop::PhpFatal(mut fatal_report) => {
                     // The call has no place: `[internal function]`.
@@ -7287,6 +7443,13 @@ impl<'run> ScriptInterpreter<'run> {
         if let Err(run_stop) = self.report_notices(block_index, instruction_index) {
             return run_stop;
         }
+        if let InstructionFailure::ExitCalled(exit_call) = instruction_failure {
+            let (exit_status, exit_text) = *exit_call;
+            return match self.write_output(&exit_text) {
+                Ok(()) => RunStop::ScriptExited(exit_status),
+                Err(run_stop) => run_stop,
+            };
+        }
         let code_block = &self.bytecode_program.block_items[block_index];
         let instruction_place = code_block.place_items[instruction_index];
         let code_instruction = code_block.instruction_items[instruction_index];
@@ -7372,7 +7535,9 @@ impl<'run> ScriptInterpreter<'run> {
             InstructionFailure::DescribedFailure(error_message) => {
                 return self.create_own_failure(block_index, error_message, line_number);
             }
-            InstructionFailure::WarnedFirst(_) => unreachable!("taken first"),
+            InstructionFailure::WarnedFirst(_) | InstructionFailure::ExitCalled(_) => {
+                unreachable!("taken first")
+            }
             InstructionFailure::UnsetOperand(_)
             | InstructionFailure::UnsetStep
             | InstructionFailure::UnsetSource(_)
@@ -7643,24 +7808,16 @@ pub(crate) struct EvalPlace<'place> {
     pub(crate) line_number: u32,
 }
 
-/// The variables of the scope that runs `eval`, which the code shares.
-pub(crate) struct EvalScope {
-    /// Its variables' names, by slot.
-    pub(crate) variable_names: Rc<[String]>,
-    /// The variables it made by name.
-    pub(crate) named_values: Vec<(Box<[u8]>, ScriptValue)>,
-}
-
 /// What the code `eval` ran leaves.
 pub(crate) struct EvalOutcome {
     /// What `eval` gives.
     pub(crate) eval_value: ScriptValue,
-    /// What the code left in the scope's variables it can reach, by slot:
-    /// [`ScriptValue::NoValue`] for one it left with no value.
-    pub(crate) slot_values: Vec<(u32, ScriptValue)>,
     /// The variables it made, by name, and what it left in those the scope
     /// made by name.
     pub(crate) made_values: Vec<(Box<[u8]>, ScriptValue)>,
+    /// What the variables [`EvalHost::take_named_values`] gave are now;
+    /// `None` when the code took none of them.
+    pub(crate) left_values: Option<NamedValues>,
     /// PHP's warnings for it (an include whose file can't be read), by
     /// level, for its place.
     pub(crate) message_items: Vec<(i64, String)>,
@@ -7668,25 +7825,28 @@ pub(crate) struct EvalOutcome {
 
 /// `eval(code_value)`, which `eval_host` runs at `eval_place`: the code
 /// is read and checked now, its functions are declared, and it runs in
-/// an interpreter of its own, with a copy of the scope's variables.
+/// an interpreter of its own, with a copy of the scope's variables, whose
+/// names `scope_names` has by slot.
 pub(crate) fn run_eval_in(
     eval_host: &mut dyn EvalHost,
     shared_world: &Rc<RefCell<SharedWorld>>,
     random_seed: u64,
     code_source: CodeSource<'_>,
     eval_place: &EvalPlace<'_>,
-    eval_scope: EvalScope,
+    scope_names: &Rc<ScopeNames>,
 ) -> Result<EvalOutcome, InstructionFailure> {
-    let variable_count = eval_scope.variable_names.len();
+    let variable_count = scope_names.count_names();
     let mut value_buffer = ValueBuffer::default();
     let nothing_done = |given_value| EvalOutcome {
         eval_value: given_value,
-        slot_values: Vec::new(),
         made_values: Vec::new(),
+        left_values: None,
         message_items: Vec::new(),
     };
     let notice_list = NoticeList::default();
-    let (prepared_program, value_when_none, crossing_text) = match code_source {
+    // The include's word and file, for a stack trace.
+    let mut include_frame = None;
+    let (prepared_program, value_when_none) = match code_source {
         CodeSource::EvalCode(code_value) => {
             let code_bytes =
                 format_value(view_argument(code_value), &mut value_buffer, &notice_list);
@@ -7694,48 +7854,48 @@ pub(crate) fn run_eval_in(
             if code_bytes.is_empty() {
                 return Ok(nothing_done(ScriptValue::BooleanValue(false)));
             }
-            let kept_program = shared_world.borrow().find_eval_program(
-                code_bytes,
-                eval_place,
-                &eval_scope.variable_names,
-            );
+            let kept_program =
+                shared_world
+                    .borrow()
+                    .find_eval_program(code_bytes, eval_place, scope_names);
             let prepared_program = match kept_program {
                 Some(prepared_program) => prepared_program,
                 None => {
-                    let code_name = format!(
-                        "{}({}) : eval()'d code",
-                        eval_place.file_name, eval_place.line_number
-                    );
-                    let code_path = format!(
-                        "{}({}) : eval()'d code",
-                        eval_place.file_path, eval_place.line_number
-                    );
-                    let eval_program = read_eval_code(
-                        code_bytes,
+                    let code_name = name_eval_code(eval_place.file_name, eval_place.line_number);
+                    let code_path = name_eval_code(eval_place.file_path, eval_place.line_number);
+                    let direct_program = read_direct_program(
+                        &open_eval_code(code_bytes),
                         &code_name,
-                        &code_path,
-                        &eval_scope.variable_names,
-                    )
-                    .map_err(|script_error| stop_at_reading(script_error, code_path.clone()))?;
-                    let prepared_program = Rc::new(prepare_program(eval_program));
-                    shared_world.borrow_mut().keep_eval_program(
-                        EvalKey {
-                            code_bytes: code_bytes.to_vec(),
-                            file_name: String::from(eval_place.file_name),
-                            file_path: String::from(eval_place.file_path),
-                            line_number: eval_place.line_number,
-                            variable_names: Rc::clone(&eval_scope.variable_names),
-                        },
-                        Rc::clone(&prepared_program),
+                        (&code_path, &code_path),
+                        scope_names,
                     );
+                    let prepared_program = Rc::new(match direct_program {
+                        Some((eval_program, bytecode_program)) => {
+                            prepare_bytecode(eval_program, bytecode_program)
+                        }
+                        None => prepare_program(
+                            read_eval_code(code_bytes, &code_name, &code_path, scope_names)
+                                .map_err(|script_error| {
+                                    stop_at_reading(script_error, code_path.clone())
+                                })?,
+                        ),
+                    });
+                    if shared_world.borrow_mut().is_eval_repeated(code_bytes) {
+                        shared_world.borrow_mut().keep_eval_program(
+                            EvalKey {
+                                code_bytes: code_bytes.to_vec(),
+                                file_name: String::from(eval_place.file_name),
+                                file_path: String::from(eval_place.file_path),
+                                line_number: eval_place.line_number,
+                                variable_names: Rc::clone(scope_names),
+                            },
+                            Rc::clone(&prepared_program),
+                        );
+                    }
                     prepared_program
                 }
             };
-            (
-                prepared_program,
-                ScriptValue::NullValue,
-                String::from("eval()"),
-            )
+            (prepared_program, ScriptValue::NullValue)
         }
         CodeSource::IncludedFile(path_value, include_kind) => {
             let include_word = include_kind.find_word();
@@ -7753,12 +7913,23 @@ pub(crate) fn run_eval_in(
                 let shown_name = String::from_utf8_lossy(&path_bytes[..zero_offset]).into_owned();
                 return fail_include(include_kind, (&shown_name, &shown_name), None);
             }
-            let include_name = String::from_utf8_lossy(path_bytes).into_owned();
+            let include_name = copy_path_text(path_bytes);
             let include_path = resolve_include_path(eval_place.file_path, &include_name);
-            let was_included = shared_world
-                .borrow_mut()
-                .included_store
-                .mark_included(&find_canonical_path(&include_path));
+            let (real_path, was_included) = {
+                let shared_world = &mut *shared_world.borrow_mut();
+                match shared_world.path_store.find_real_path(&include_path) {
+                    Some(real_path) => {
+                        let was_included = shared_world.included_store.mark_included(&real_path);
+                        (real_path, was_included)
+                    }
+                    // Only a file that is there is included; one the
+                    // program carries may be nowhere else.
+                    None => {
+                        let was_included = shared_world.included_store.is_included(&include_path);
+                        (include_path.as_str().into(), was_included)
+                    }
+                }
+            };
             if include_kind.is_once() && was_included {
                 return Ok(nothing_done(ScriptValue::BooleanValue(true)));
             }
@@ -7769,7 +7940,7 @@ pub(crate) fn run_eval_in(
                         // A file that is there is named by its real path.
                         let opened_name = match error_reason.as_str() {
                             "no such file" | "the path is too long" => include_name.clone(),
-                            _ => find_canonical_path(&include_path),
+                            _ => String::from(&*real_path),
                         };
                         return fail_include(
                             include_kind,
@@ -7788,88 +7959,96 @@ pub(crate) fn run_eval_in(
                 },
             };
             let file_name = name_include_file(eval_place.file_name, &include_name);
-            let included_program = read_included_code(
+            let direct_program = read_direct_program(
                 &source_bytes,
                 &file_name,
-                &include_path,
-                &eval_scope.variable_names,
-            )
-            .map_err(|script_error| {
-                stop_at_reading(script_error, find_canonical_path(&include_path))
-            })?;
-            let mut crossing_text = String::from(include_word);
-            crossing_text.push('(');
-            let _ = write_trace_value(
-                ValueView::TextBytes(find_canonical_path(&include_path).as_bytes()),
-                &mut crossing_text,
+                (&include_path, &real_path),
+                scope_names,
             );
-            crossing_text.push(')');
-            (
-                Rc::new(prepare_program(included_program)),
-                ScriptValue::IntegerNumber(1),
-                crossing_text,
-            )
+            let included_program = match direct_program {
+                Some((included_program, bytecode_program)) => {
+                    prepare_bytecode(included_program, bytecode_program)
+                }
+                None => prepare_program(
+                    read_included_code(
+                        &source_bytes,
+                        &file_name,
+                        (&include_path, &real_path),
+                        scope_names,
+                    )
+                    .map_err(|script_error| {
+                        stop_at_reading(script_error, String::from(&*real_path))
+                    })?,
+                ),
+            };
+            include_frame = Some((include_word, real_path));
+            (Rc::new(included_program), ScriptValue::IntegerNumber(1))
         }
     };
     declare_eval_functions(eval_host, shared_world, &prepared_program)?;
-    // Only the scope's variables the code can reach are copied: all of
-    // them when it finds variables by name.
-    let shared_slots: Vec<u32> = match &prepared_program.script_program.shared_slot_items {
-        Some(shared_slots) => shared_slots.clone(),
-        None => (0..variable_count as u32).collect(),
-    };
-    let mut shared_values = Vec::with_capacity(shared_slots.len());
-    for &slot_index in &shared_slots {
-        shared_values.push(eval_host.read_scope_slot(slot_index)?);
-    }
+    // The code gets only the scope's variables it can reach: all of them
+    // when it finds variables by name.
     enter_nesting(shared_world)?;
+    let shared_slot_items = prepared_program.script_program.shared_slot_items.as_deref();
+    let mut slot_cells = create_first_cells(&prepared_program);
+    eval_host.take_scope_slots(shared_slot_items, &mut slot_cells[..variable_count])?;
+    // Those the scope made by name: all of them when the code finds
+    // variables by name, or else those it names itself. These are slots of
+    // the code's, which start with their values.
+    let mut named_values = match shared_slot_items {
+        None => Some(eval_host.take_named_values()?),
+        Some(_) => None,
+    };
+    let mut given_slots: Vec<usize> = Vec::new();
+    for (slot_index, variable_name) in prepared_program
+        .script_program
+        .variable_names
+        .list_own_names()
+    {
+        let given_value = match &mut named_values {
+            Some(named_values) => named_values.remove(variable_name.as_bytes()),
+            None => eval_host.take_named_value(variable_name.as_bytes())?,
+        };
+        if let Some(given_value) = given_value {
+            slot_cells[slot_index] = given_value;
+            given_slots.push(slot_index);
+        }
+    }
+    let takes_named_values = named_values.is_some();
     let mut random_source = RandomSource::create_from_seed(random_seed);
     let mut nested_interpreter = create_interpreter(
         &prepared_program,
         &mut random_source,
         OutputTarget::OutputBuffer(Vec::new()),
-        Some(eval_host),
+        Some(&mut *eval_host),
         Rc::clone(shared_world),
+        slot_cells,
     );
-    for (&slot_index, shared_value) in shared_slots.iter().zip(shared_values) {
-        nested_interpreter.slot_cells[slot_index as usize] = shared_value;
-    }
-    // Those the scope made by name that are slots of the code's.
-    let mut given_slots: BTreeSet<usize> = BTreeSet::new();
-    if !eval_scope.named_values.is_empty() {
-        let mut variable_map: NameMap<Box<[u8]>, ScriptValue> =
-            eval_scope.named_values.into_iter().collect();
-        // A variable the scope made by name (`$$name = ...`) that the code
-        // names itself is one of the code's slots: it starts with the value.
-        for (slot_index, variable_name) in prepared_program
-            .script_program
-            .variable_names
-            .iter()
-            .enumerate()
-            .skip(variable_count)
-        {
-            if let Some(made_value) = variable_map.remove(variable_name.as_bytes()) {
-                nested_interpreter.slot_cells[slot_index] = made_value;
-                given_slots.insert(slot_index);
-            }
-        }
-        if !variable_map.is_empty() {
-            nested_interpreter.named_scope_items.push(NamedScope {
-                call_depth: 0,
-                variable_map,
-            });
-        }
+    if let Some(variable_map) = named_values
+        && !variable_map.is_empty()
+    {
+        nested_interpreter.named_scope_items.push(NamedScope {
+            call_depth: 0,
+            variable_map,
+        });
     }
     let run_result = nested_interpreter.run_block(0);
     let flush_result = nested_interpreter.flush_to_host();
     shared_world.borrow_mut().nesting_depth -= 1;
+    let file_return_value = nested_interpreter.file_return_value.take();
+    let mut left_cells = core::mem::take(&mut nested_interpreter.slot_cells);
+    let left_scope = nested_interpreter.named_scope_items.pop();
+    drop(nested_interpreter);
+    // After a failure too: the stack trace shows a call's values.
+    let give_result =
+        eval_host.give_scope_slots(shared_slot_items, &mut left_cells[..variable_count]);
     run_result.map_err(|run_stop| match run_stop {
         // The `eval` (or include) is a frame of the stack trace.
         RunStop::PhpFatal(mut fatal_report) => {
             if fatal_report.added_level != u32::MAX {
                 fatal_report.frame_items.push(TraceFrame {
                     call_place: Some((String::from(eval_place.file_path), eval_place.line_number)),
-                    call_text: crossing_text,
+                    call_text: describe_eval_frame(include_frame),
                 });
             }
             InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report))
@@ -7877,46 +8056,65 @@ pub(crate) fn run_eval_in(
         run_stop => InstructionFailure::RunStopped(run_stop),
     })?;
     flush_result.map_err(InstructionFailure::RunStopped)?;
-    // The variables the code leaves: the scope's, by slot, then those it
-    // made, by name.
-    let eval_value = nested_interpreter
-        .file_return_value
-        .take()
-        .unwrap_or(value_when_none);
-    let mut left_values = core::mem::take(&mut nested_interpreter.slot_cells);
-    let mut made_values: Vec<(Box<[u8]>, ScriptValue)> = nested_interpreter
-        .named_scope_items
-        .pop()
+    give_result?;
+    let eval_value = file_return_value.unwrap_or(value_when_none);
+    // The variables the code made, by name.
+    let mut made_values: Vec<(Box<[u8]>, ScriptValue)> = Vec::new();
+    let left_values = left_scope
         .filter(|named_scope| named_scope.call_depth == 0)
-        .map(|named_scope| named_scope.variable_map.into_iter().collect())
+        .map(|named_scope| named_scope.variable_map)
         .unwrap_or_default();
-    drop(nested_interpreter);
-    let slot_values = shared_slots
-        .iter()
-        .map(|&slot_index| {
-            let left_value =
-                core::mem::replace(&mut left_values[slot_index as usize], ScriptValue::NoValue);
-            (slot_index, left_value)
-        })
-        .collect();
+    let left_values = if takes_named_values {
+        Some(left_values)
+    } else {
+        made_values.extend(left_values);
+        None
+    };
     let eval_names = &prepared_program.script_program.variable_names;
-    left_values.truncate(eval_names.len());
+    left_cells.truncate(eval_names.count_names());
     for ((slot_index, variable_name), left_value) in eval_names
-        .iter()
-        .enumerate()
-        .skip(variable_count)
-        .zip(left_values.drain(variable_count..))
+        .list_own_names()
+        .zip(left_cells.drain(variable_count..))
     {
-        if !matches!(left_value, ScriptValue::NoValue) || given_slots.contains(&slot_index) {
+        if !matches!(left_value, ScriptValue::NoValue)
+            || given_slots.binary_search(&slot_index).is_ok()
+        {
             made_values.push((variable_name.as_bytes().into(), left_value));
         }
     }
     Ok(EvalOutcome {
         eval_value,
-        slot_values,
         made_values,
+        left_values,
         message_items: Vec::new(),
     })
+}
+
+/// The name of code from `eval` at `line_number` of `file_name`.
+fn name_eval_code(file_name: &str, line_number: u32) -> String {
+    const CODE_ENDING: &str = ") : eval()'d code";
+    let mut integer_buffer = [0; 20];
+    let line_digits = format_integer(i64::from(line_number), &mut integer_buffer);
+    let mut code_name =
+        String::with_capacity(file_name.len() + 1 + line_digits.len() + CODE_ENDING.len());
+    code_name.push_str(file_name);
+    code_name.push('(');
+    code_name.extend(line_digits.iter().map(|&digit_byte| char::from(digit_byte)));
+    code_name.push_str(CODE_ENDING);
+    code_name
+}
+
+/// The frame of an `eval` in a stack trace, or of an include: its word
+/// and the file's real path.
+fn describe_eval_frame(include_frame: Option<(&str, Rc<str>)>) -> String {
+    let Some((include_word, real_path)) = include_frame else {
+        return String::from("eval()");
+    };
+    let mut frame_text = String::from(include_word);
+    frame_text.push('(');
+    let _ = write_trace_value(ValueView::TextBytes(real_path.as_bytes()), &mut frame_text);
+    frame_text.push(')');
+    frame_text
 }
 
 /// Calls a function code from `eval` declared (by its name in lower
@@ -7942,12 +8140,21 @@ pub(crate) fn call_eval_function(
         OutputTarget::OutputBuffer(Vec::new()),
         Some(eval_host),
         Rc::clone(shared_world),
+        create_first_cells(&prepared_program),
     );
     let call_result = nested_interpreter.call_function_now(function_index, argument_values);
     let flush_result = nested_interpreter.flush_to_host();
     shared_world.borrow_mut().nesting_depth -= 1;
     flush_result.map_err(InstructionFailure::RunStopped)?;
     call_result
+}
+
+/// A path's text; U+FFFD for bytes that aren't UTF-8.
+pub(crate) fn copy_path_text(path_bytes: &[u8]) -> String {
+    match core::str::from_utf8(path_bytes) {
+        Ok(path_text) => path_text.into(),
+        Err(_) => String::from_utf8_lossy(path_bytes).into_owned(),
+    }
 }
 
 /// Stops the script with an error that has its place.
@@ -8037,8 +8244,49 @@ impl EvalHost for ScriptInterpreter<'_> {
         self.write_output(output_bytes)
     }
 
-    fn read_scope_slot(&mut self, slot_index: u32) -> Result<ScriptValue, InstructionFailure> {
-        Ok(self.slot_cells[slot_index as usize].clone())
+    fn take_scope_slots(
+        &mut self,
+        shared_slots: Option<&[u32]>,
+        slot_cells: &mut [ScriptValue],
+    ) -> Result<(), InstructionFailure> {
+        // The frame has no values of theirs meanwhile: only the code can
+        // reach them.
+        match shared_slots {
+            None => self.slot_cells[..slot_cells.len()].swap_with_slice(slot_cells),
+            Some(shared_slots) => {
+                for &slot_index in shared_slots {
+                    core::mem::swap(
+                        &mut self.slot_cells[slot_index as usize],
+                        &mut slot_cells[slot_index as usize],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn give_scope_slots(
+        &mut self,
+        shared_slots: Option<&[u32]>,
+        slot_cells: &mut [ScriptValue],
+    ) -> Result<(), InstructionFailure> {
+        self.take_scope_slots(shared_slots, slot_cells)
+    }
+
+    fn take_named_values(&mut self) -> Result<NamedValues, InstructionFailure> {
+        Ok(self
+            .find_named_scope()
+            .map(|named_scope| core::mem::take(&mut named_scope.variable_map))
+            .unwrap_or_default())
+    }
+
+    fn take_named_value(
+        &mut self,
+        variable_name: &[u8],
+    ) -> Result<Option<ScriptValue>, InstructionFailure> {
+        Ok(self
+            .find_named_scope()
+            .and_then(|named_scope| named_scope.variable_map.remove(variable_name)))
     }
 
     fn find_host_function(&mut self, lower_name: &[u8]) -> bool {
@@ -8149,8 +8397,8 @@ fn fail_include(
     ));
     Ok(EvalOutcome {
         eval_value: ScriptValue::BooleanValue(false),
-        slot_values: Vec::new(),
         made_values: Vec::new(),
+        left_values: None,
         message_items,
     })
 }
@@ -8266,7 +8514,7 @@ fn create_constant_value(script_constant: &ScriptConstant) -> ScriptValue {
         ValueView::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
         // A string written in the script is small next to the limit, which
         // can only be reached at run time.
-        ValueView::TextBytes(text_bytes) => TextValue::create_text(text_bytes.to_vec())
+        ValueView::TextBytes(text_bytes) => TextValue::create_joined(text_bytes, b"")
             .map_or(ScriptValue::NullValue, ScriptValue::TextString),
     }
 }
@@ -8553,13 +8801,56 @@ fn add_character_jumps(
     }
 }
 
+/// Where the loops of a block's instructions are: from the first one a
+/// jump goes back to, to the last jump back. Empty without loops.
+fn find_loop_range(instruction_items: &[CodeInstruction]) -> Range<usize> {
+    let mut loop_range = instruction_items.len()..0;
+    for (instruction_index, &code_instruction) in instruction_items.iter().enumerate() {
+        if let Some(target_index) = find_jump_target(code_instruction)
+            && target_index as usize <= instruction_index
+        {
+            loop_range.start = loop_range.start.min(target_index as usize);
+            loop_range.end = instruction_index + 1;
+        }
+    }
+    if loop_range.is_empty() {
+        return 0..0;
+    }
+    loop_range
+}
+
 /// The [`RunInstruction`]s for a code block's instructions, one for each,
 /// at the same index. Slots from `variable_count` on are temporary values.
+/// Those in `joined_range` are joined with the next ones where a step does
+/// the work of several.
 fn create_run_block(
     instruction_items: &[CodeInstruction],
     variable_count: u32,
     direct_call_items: &[Option<DirectCall>],
+    joined_range: Range<usize>,
 ) -> Box<[RunInstruction]> {
+    // A temporary value more than one instruction reads (the subject of a
+    // `switch` or a `match`) stays when a step joins the first of them.
+    let mut read_counts: Vec<u8> = Vec::new();
+    for &code_instruction in &instruction_items[joined_range.clone()] {
+        for value_operand in list_operands(code_instruction) {
+            if let Some(ValueOperand::SlotValue(slot_index)) = value_operand
+                && slot_index >= variable_count
+            {
+                let count_index = (slot_index - variable_count) as usize;
+                if count_index >= read_counts.len() {
+                    read_counts.resize(count_index + 1, 0);
+                }
+                read_counts[count_index] = read_counts[count_index].saturating_add(1);
+            }
+        }
+    }
+    let is_read_again = |target_slot: u32| {
+        target_slot < variable_count
+            || read_counts
+                .get((target_slot - variable_count) as usize)
+                .is_some_and(|&read_count| read_count > 1)
+    };
     let mut run_instruction_items: Vec<RunInstruction> = instruction_items
         .iter()
         .enumerate()
@@ -8580,8 +8871,12 @@ fn create_run_block(
     // A call whose values are slots, all passed one after the other: the
     // whole call at its StartCall. The PassArgument and FinishCall stay,
     // to explain a failure; nothing jumps to them.
-    for start_index in 0..instruction_items.len() {
-        if let CodeInstruction::StartCall { function_index } = instruction_items[start_index]
+    let has_direct_calls = direct_call_items.iter().any(Option::is_some);
+    for (start_index, code_instruction) in instruction_items.iter().enumerate() {
+        if !has_direct_calls {
+            break;
+        }
+        if let &CodeInstruction::StartCall { function_index } = code_instruction
             && let Some(direct_call) = direct_call_items[function_index as usize]
             && let Some(direct_instruction) =
                 create_direct_call(&instruction_items[start_index..], start_index, direct_call)
@@ -8589,10 +8884,15 @@ fn create_run_block(
             run_instruction_items[start_index] = direct_instruction;
         }
     }
+    // Nothing else joins where each instruction runs once.
+    if joined_range.is_empty() {
+        return run_instruction_items.into();
+    }
+    let pair_range = joined_range.start.max(1)..joined_range.end;
     // `$name++` just before `$name < <whole number>` (the end of a
     // `for`): both in one step. The jump stays where it is, for the jump
     // into the loop's test.
-    for instruction_index in 1..instruction_items.len() {
+    for instruction_index in pair_range.clone() {
         if let (
             CodeInstruction::StepSlot {
                 variable_slot,
@@ -8617,7 +8917,7 @@ fn create_run_block(
         }
     }
     // The same up to a variable (`$i < $count`).
-    for instruction_index in 1..run_instruction_items.len() {
+    for instruction_index in pair_range.clone() {
         if let (
             CodeInstruction::StepSlot {
                 variable_slot,
@@ -8646,7 +8946,7 @@ fn create_run_block(
     }
     // A jump to the end of a loop: the end itself, which saves a step
     // (the end of an `if` inside a `while`).
-    for instruction_index in 0..run_instruction_items.len() {
+    for instruction_index in joined_range.clone() {
         if let RunInstruction::JumpAlways { target_index } =
             run_instruction_items[instruction_index]
             && let Some(
@@ -8659,7 +8959,7 @@ fn create_run_block(
     }
     // `$a % <n>` into a slot, then a comparison of that slot with a whole
     // number and a jump: both in one step.
-    for instruction_index in 1..run_instruction_items.len() {
+    for instruction_index in pair_range.clone() {
         if let (
             RunInstruction::ModuloNumber {
                 target_slot,
@@ -8687,14 +8987,14 @@ fn create_run_block(
                 jump_mask,
                 right_number,
                 target_index,
-                keeps_remainder: target_slot < variable_count,
+                keeps_remainder: is_read_again(target_slot),
             };
         }
     }
     // The same with a jump on the remainder itself (`$a % <n> ? ... : ...`):
     // it is compared with 0. A `?:` copies it just after that jump, so it
     // is kept then.
-    for instruction_index in 1..run_instruction_items.len() {
+    for instruction_index in pair_range.clone() {
         if let (
             RunInstruction::ModuloNumber {
                 target_slot,
@@ -8730,7 +9030,7 @@ fn create_run_block(
     }
     // `$a = $b % <n>`, then `$a % <m>` compared and a jump: both in one
     // step. A jump to the second still finds it.
-    for instruction_index in 1..run_instruction_items.len() {
+    for instruction_index in pair_range.clone() {
         if let (
             RunInstruction::ModuloNumber {
                 target_slot,
@@ -8767,10 +9067,10 @@ fn create_run_block(
             };
         }
     }
-    add_loop_end_steps(&mut run_instruction_items);
+    add_loop_end_steps(&mut run_instruction_items, &joined_range);
     // A comparison whose jump goes to the end of a loop: that end in the
     // same step.
-    for instruction_index in 0..run_instruction_items.len() {
+    for instruction_index in joined_range.clone() {
         if let RunInstruction::JumpCompareNumber {
             comparison_operator,
             jump_when,
@@ -8800,7 +9100,7 @@ fn create_run_block(
         }
     }
     // A copy, then a jump (the end of a `? :` or a `??`): both at once.
-    for instruction_index in 1..run_instruction_items.len() {
+    for instruction_index in pair_range.clone() {
         let RunInstruction::JumpAlways { target_index } = run_instruction_items[instruction_index]
         else {
             continue;
@@ -8823,9 +9123,9 @@ fn create_run_block(
             _ => {}
         }
     }
-    add_choice_steps(&mut run_instruction_items);
-    add_joined_steps(&mut run_instruction_items);
-    add_empty_loops(&mut run_instruction_items);
+    add_choice_steps(&mut run_instruction_items, &joined_range);
+    add_joined_steps(&mut run_instruction_items, &joined_range);
+    add_empty_loops(&mut run_instruction_items, &joined_range);
     run_instruction_items.into()
 }
 
@@ -8892,23 +9192,28 @@ impl CompareParts {
 /// Comparisons that are the last `if` of a loop: the loop's end in the same
 /// step, with what the `if` and its `else` do when each is one small step.
 /// Then two comparisons joined by `&&` or `||`. The steps after them stay.
-fn add_loop_end_steps(run_instruction_items: &mut [RunInstruction]) {
-    let single_items = run_instruction_items.to_vec();
-    for (test_index, run_instruction) in run_instruction_items.iter_mut().enumerate() {
+fn add_loop_end_steps(run_instruction_items: &mut [RunInstruction], joined_range: &Range<usize>) {
+    // The steps as they were, once one is joined.
+    let mut kept_items: Option<Vec<RunInstruction>> = None;
+    for test_index in joined_range.clone() {
+        let single_items = kept_items.as_deref().unwrap_or(run_instruction_items);
         let Some(first_compare) = CompareParts::find_compare(single_items.get(test_index)) else {
             continue;
         };
         let joined_instruction = match CompareParts::find_compare(single_items.get(test_index + 1))
         {
             Some(second_compare) => {
-                join_two_compares(&single_items, test_index, first_compare, second_compare)
+                join_two_compares(single_items, test_index, first_compare, second_compare)
             }
             None => None,
         };
         if let Some(joined_instruction) =
-            joined_instruction.or_else(|| join_loop_end(&single_items, test_index, first_compare))
+            joined_instruction.or_else(|| join_loop_end(single_items, test_index, first_compare))
         {
-            *run_instruction = joined_instruction;
+            if kept_items.is_none() {
+                kept_items = Some(run_instruction_items.to_vec());
+            }
+            run_instruction_items[test_index] = joined_instruction;
         }
     }
 }
@@ -9151,8 +9456,9 @@ fn join_two_additions(
 
 /// Loops with nothing in them: their end, which goes to itself, turns
 /// inside its step.
-fn add_empty_loops(run_instruction_items: &mut [RunInstruction]) {
-    for (instruction_index, run_instruction) in run_instruction_items.iter_mut().enumerate() {
+fn add_empty_loops(run_instruction_items: &mut [RunInstruction], joined_range: &Range<usize>) {
+    for instruction_index in joined_range.clone() {
+        let run_instruction = &mut run_instruction_items[instruction_index];
         let (RunInstruction::IncrementJumpIfBelow { compare_index, .. }
         | RunInstruction::IncrementJumpSlots { compare_index, .. }) = *run_instruction
         else {
@@ -9172,8 +9478,8 @@ fn add_empty_loops(run_instruction_items: &mut [RunInstruction]) {
 
 /// Steps that join a `??`'s or a `?:`'s test and the copy just after it. The second instruction stays, for the values the fast
 /// way doesn't take.
-fn add_choice_steps(run_instruction_items: &mut [RunInstruction]) {
-    for instruction_index in 1..run_instruction_items.len() {
+fn add_choice_steps(run_instruction_items: &mut [RunInstruction], joined_range: &Range<usize>) {
+    for instruction_index in joined_range.start.max(1)..joined_range.end {
         let joined_instruction = match (
             run_instruction_items[instruction_index - 1],
             run_instruction_items[instruction_index],
@@ -9225,8 +9531,8 @@ fn add_choice_steps(run_instruction_items: &mut [RunInstruction]) {
 /// variable's `++` just before the end of a loop. Each takes its first
 /// instruction's index; the others stay, for jumps to them and for the
 /// values the fast way doesn't take.
-fn add_joined_steps(run_instruction_items: &mut [RunInstruction]) {
-    for instruction_index in 2..run_instruction_items.len() {
+fn add_joined_steps(run_instruction_items: &mut [RunInstruction], joined_range: &Range<usize>) {
+    for instruction_index in (joined_range.start + 2)..joined_range.end {
         if let (
             RunInstruction::ModuloNumber {
                 target_slot,
@@ -9271,7 +9577,7 @@ fn add_joined_steps(run_instruction_items: &mut [RunInstruction]) {
             };
         }
     }
-    for instruction_index in 1..run_instruction_items.len() {
+    for instruction_index in joined_range.start.max(1)..joined_range.end {
         match (
             run_instruction_items[instruction_index - 1],
             run_instruction_items[instruction_index],
@@ -9337,7 +9643,7 @@ fn add_joined_steps(run_instruction_items: &mut [RunInstruction]) {
             _ => {}
         }
     }
-    for instruction_index in 0..run_instruction_items.len() {
+    for instruction_index in joined_range.clone() {
         if let Some(joined_instruction) =
             join_two_additions(run_instruction_items, instruction_index)
         {
@@ -9747,10 +10053,24 @@ mod script_interpreter_tests {
             Ok(()) => Ok(String::from_utf8(output_bytes).expect("utf-8")),
             Err(RunStop::ScriptFailure(script_error)) => Err(script_error.to_string()),
             Err(RunStop::OutputFailure(io_error)) => Err(io_error.to_string()),
-            Err(RunStop::FatalShown | RunStop::PhpFatal(_)) => {
+            Err(RunStop::ScriptExited(_) | RunStop::PhpFatal(_)) => {
                 Err(String::from_utf8(output_bytes).expect("utf-8"))
             }
         }
+    }
+
+    /// A block that joins its instructions wherever they can be.
+    fn create_joined_block(
+        instruction_items: &[CodeInstruction],
+        variable_count: u32,
+        direct_call_items: &[Option<super::DirectCall>],
+    ) -> Box<[RunInstruction]> {
+        create_run_block(
+            instruction_items,
+            variable_count,
+            direct_call_items,
+            0..instruction_items.len(),
+        )
     }
 
     /// A jump mask jumps when the comparison it stands for is
@@ -9931,7 +10251,7 @@ mod script_interpreter_tests {
         )
         .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
-        let run_instruction_items = create_run_block(
+        let run_instruction_items = create_joined_block(
             &bytecode_program.block_items[0].instruction_items,
             bytecode_program.frame_items[0].variable_count,
             &[],
@@ -10009,7 +10329,7 @@ mod script_interpreter_tests {
         .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
         let instruction_items = &bytecode_program.block_items[0].instruction_items;
-        let run_instruction_items = create_run_block(
+        let run_instruction_items = create_joined_block(
             instruction_items,
             bytecode_program.frame_items[0].variable_count,
             &[],
@@ -10054,7 +10374,7 @@ mod script_interpreter_tests {
             read_script_source(b"<?php echo rand(10, 1); echo rand(0, 0);", "t.php")
                 .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
-        let run_instruction_items = create_run_block(
+        let run_instruction_items = create_joined_block(
             &bytecode_program.block_items[0].instruction_items,
             bytecode_program.frame_items[0].variable_count,
             &[],
@@ -10076,7 +10396,7 @@ mod script_interpreter_tests {
             }
         ));
         // `$i++` before a test of another variable stays apart.
-        let other_items = create_run_block(
+        let other_items = create_joined_block(
             &[
                 CodeInstruction::StepSlot {
                     variable_slot: 0,
@@ -10485,7 +10805,7 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
     fn create_script_steps(script_source: &[u8]) -> Box<[RunInstruction]> {
         let script_program = read_script_source(script_source, "t.php").expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
-        create_run_block(
+        create_joined_block(
             &bytecode_program.block_items[0].instruction_items,
             bytecode_program.frame_items[0].variable_count,
             &[],

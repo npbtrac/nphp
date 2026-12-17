@@ -105,6 +105,7 @@ pub fn serve_folder(
 
 /// A worker: runs the scripts of requests, one after another.
 fn run_worker(job_receiver: &Mutex<Receiver<ScriptJob>>, folder_path: &Path) {
+    crate::script_allocator::keep_thread_blocks();
     loop {
         let Ok(script_job) = job_receiver
             .lock()
@@ -215,7 +216,7 @@ fn run_request_script(folder_path: &Path, request_path: &[u8]) -> ScriptAnswer {
             ScriptAnswer::Failure
         }
         // As php-fpm: PHP's error is part of the page, with status 200.
-        Err(RunStop::FatalShown) => ScriptAnswer::Output(output_bytes),
+        Err(RunStop::ScriptExited(_)) => ScriptAnswer::Output(output_bytes),
         Err(RunStop::OutputFailure(_) | RunStop::PhpFatal(_)) => ScriptAnswer::Failure,
     }
 }

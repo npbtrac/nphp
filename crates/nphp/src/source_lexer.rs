@@ -10,16 +10,46 @@
 
 use crate::php_messages::{E_COMPILE_WARNING, E_DEPRECATED};
 use crate::script_error::{ErrorKind, ScriptError};
+use crate::source_words::{MarkKind, WordKind, mark};
 use crate::value_rules::SUPERGLOBAL_NAMES;
+use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-/// A file's tokens, and what PHP warns about while it reads the file.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SourceTokens {
-    pub token_items: Vec<SourceToken>,
+/// A file's tokens, and what PHP warns about while it reads the file. A
+/// name, and a string written with no escape, is its bytes in the source.
+#[derive(Debug)]
+pub struct SourceTokens<'source> {
+    pub token_items: TokenList<'source>,
     pub notice_items: Vec<SourceNotice>,
+}
+
+/// A file's tokens.
+#[derive(Debug)]
+pub struct TokenList<'source> {
+    token_items: Vec<SourceToken<'source>>,
+    /// Whether one of them has memory of its own: most files' have none,
+    /// and then nothing looks at each token to free it.
+    owns_memory: bool,
+}
+
+impl<'source> core::ops::Deref for TokenList<'source> {
+    type Target = [SourceToken<'source>];
+
+    fn deref(&self) -> &[SourceToken<'source>] {
+        &self.token_items
+    }
+}
+
+impl Drop for TokenList<'_> {
+    fn drop(&mut self) {
+        if !self.owns_memory {
+            // Safety: no tokens are fewer than there are. Those forgotten
+            // have nothing to free.
+            unsafe { self.token_items.set_len(0) };
+        }
+    }
 }
 
 /// A warning or a deprecation about how the source is written, which PHP
@@ -33,29 +63,38 @@ pub struct SourceNotice {
 
 /// One token and the line it starts on.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SourceToken {
-    pub token_kind: TokenKind,
+pub struct SourceToken<'source> {
+    pub token_kind: TokenKind<'source>,
     pub line_number: u32,
+    /// Which word of PHP's language a [`TokenKind::NameWord`] is.
+    pub word_kind: WordKind,
+}
+
+impl SourceToken<'_> {
+    #[inline]
+    pub fn is_mark(&self, mark_kind: MarkKind) -> bool {
+        matches!(self.token_kind, TokenKind::PunctuationMark(own_mark) if own_mark == mark_kind)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum TokenKind {
+pub enum TokenKind<'source> {
     /// Text outside the tags, printed as it is.
     InlineText(Vec<u8>),
     /// `?>`, which also ends a statement.
     CloseTag,
     /// `$name` (without the `$`).
-    VariableName(String),
+    VariableName(Cow<'source, str>),
     /// A whole number written in decimal.
     IntegerLiteral(i64),
     /// A float (`1.5`, `.5`, `1.`, `1e3`), or a whole number too large
     /// for 64 bits.
     FloatLiteral(f64),
     /// A name: a keyword (`for`, `echo`, `include`) or a function's.
-    NameWord(String),
+    NameWord(Cow<'source, str>),
     /// `'...'`, `"..."`, a heredoc or a nowdoc with no variable in it, as
     /// its bytes once its escapes are read.
-    QuotedString(Vec<u8>),
+    QuotedString(Cow<'source, [u8]>),
     /// The start of a string with variables in it (`"..."` or a heredoc):
     /// its parts follow, up to [`TokenKind::TemplateEnd`].
     TemplateStart,
@@ -71,7 +110,7 @@ pub enum TokenKind {
     TemplateEnd,
     /// `( ) { } [ ] ; , = + - * / % . ++ -- == != === !== < <= > >= ! && || @`,
     /// and `$` before `$` or `{` (a variable found by its name).
-    PunctuationMark(&'static str),
+    PunctuationMark(MarkKind),
     /// `(int)` and PHP's other casts, by the name PHP gives it: its
     /// parentheses hold nothing else but spaces and tabs.
     CastMark(&'static str),
@@ -92,17 +131,96 @@ pub enum TemplateKey {
     KeyVariable(String),
 }
 
-/// The operators nphp understands.
-const KNOWN_OPERATOR_ITEMS: &[&str] = &[
-    "**=", "<<=", ">>=", "??=", "===", "!==", "<=>", "<>", "??", "?", ":", "+=", "-=", "*=", "/=",
-    ".=", "%=", "&=", "|=", "^=", "++", "--", "==", "!=", "<=", ">=", "&&", "||", "(", ")", "{",
-    "}", ";", ",", "=", "+", "-", "*", "/", "%", "<", ">", ".", "!", "@", "**", "<<", ">>", "~",
-    "&", "|", "^", "[", "]",
+/// PHP's operators and marks, with nphp's number when it has them: in the
+/// order of their first bytes ([`OPERATOR_RANGE_ITEMS`]), and those that
+/// start the same, the longest first. The others are there to name them
+/// when they are refused.
+const OPERATOR_ITEMS: &[(&str, Option<MarkKind>)] = &[
+    ("!==", Some(mark!("!=="))),
+    ("!=", Some(mark!("!="))),
+    ("!", Some(mark!("!"))),
+    ("%=", Some(mark!("%="))),
+    ("%", Some(mark!("%"))),
+    ("&&", Some(mark!("&&"))),
+    ("&=", Some(mark!("&="))),
+    ("&", Some(mark!("&"))),
+    ("(", Some(mark!("("))),
+    (")", Some(mark!(")"))),
+    ("**=", Some(mark!("**="))),
+    ("**", Some(mark!("**"))),
+    ("*=", Some(mark!("*="))),
+    ("*", Some(mark!("*"))),
+    ("++", Some(mark!("++"))),
+    ("+=", Some(mark!("+="))),
+    ("+", Some(mark!("+"))),
+    (",", Some(mark!(","))),
+    ("--", Some(mark!("--"))),
+    ("-=", Some(mark!("-="))),
+    ("->", None),
+    ("-", Some(mark!("-"))),
+    ("...", None),
+    (".=", Some(mark!(".="))),
+    (".", Some(mark!("."))),
+    ("/=", Some(mark!("/="))),
+    ("/", Some(mark!("/"))),
+    ("::", None),
+    (":", Some(mark!(":"))),
+    (";", Some(mark!(";"))),
+    ("<<=", Some(mark!("<<="))),
+    ("<=>", Some(mark!("<=>"))),
+    ("<<", Some(mark!("<<"))),
+    ("<=", Some(mark!("<="))),
+    ("<>", Some(mark!("<>"))),
+    ("<", Some(mark!("<"))),
+    ("===", Some(mark!("==="))),
+    ("==", Some(mark!("=="))),
+    ("=>", Some(mark!("=>"))),
+    ("=", Some(mark!("="))),
+    (">>=", Some(mark!(">>="))),
+    (">=", Some(mark!(">="))),
+    (">>", Some(mark!(">>"))),
+    (">", Some(mark!(">"))),
+    ("?->", None),
+    ("??=", Some(mark!("??="))),
+    ("??", Some(mark!("??"))),
+    ("?", Some(mark!("?"))),
+    ("@", Some(mark!("@"))),
+    ("[", Some(mark!("["))),
+    ("\\", None),
+    ("]", Some(mark!("]"))),
+    ("^=", Some(mark!("^="))),
+    ("^", Some(mark!("^"))),
+    ("`", None),
+    ("{", Some(mark!("{"))),
+    ("|=", Some(mark!("|="))),
+    ("|>", None),
+    ("||", Some(mark!("||"))),
+    ("|", Some(mark!("|"))),
+    ("}", Some(mark!("}"))),
+    ("~", Some(mark!("~"))),
 ];
+
+/// Where the operators that start with each ASCII byte are in
+/// [`OPERATOR_ITEMS`]: the first one's index, and the one after the last.
+static OPERATOR_RANGE_ITEMS: [(u8, u8); 128] = find_operator_ranges();
+
+const fn find_operator_ranges() -> [(u8, u8); 128] {
+    let mut range_items = [(0, 0); 128];
+    let mut item_index = 0;
+    while item_index < OPERATOR_ITEMS.len() {
+        let first_byte = OPERATOR_ITEMS[item_index].0.as_bytes()[0] as usize;
+        if range_items[first_byte].1 == 0 {
+            range_items[first_byte].0 = item_index as u8;
+        }
+        range_items[first_byte].1 = item_index as u8 + 1;
+        item_index += 1;
+    }
+    range_items
+}
 
 /// The names a cast may have, each with the one PHP gives it. Where they
 /// differ, PHP 8.5 deprecates the first.
-const CAST_NAME_ITEMS: &[(&str, &str)] = &[
+pub(crate) const CAST_NAME_ITEMS: &[(&str, &str)] = &[
     ("int", "int"),
     ("integer", "int"),
     ("float", "float"),
@@ -118,34 +236,36 @@ const CAST_NAME_ITEMS: &[(&str, &str)] = &[
     ("void", "void"),
 ];
 
-/// PHP's other operators and marks, longest first, to name them when
-/// they are refused.
-const OTHER_OPERATOR_ITEMS: &[&str] = &["...", "?->", "->", "=>", "::", "|>", "`", "\\"];
-
 const UNCLOSED_HEREDOC: &str = "a heredoc that is never closed";
 /// A heredoc's indentation that mixes tabs and spaces.
 const MIXED_INDENTATION: &str = "Invalid indentation - tabs and spaces cannot be mixed";
 
 /// Reads `source_bytes` (the file `file_name`) into tokens, ending with
 /// [`TokenKind::FileEnd`].
-pub fn read_source_tokens(
-    source_bytes: &[u8],
-    file_name: &str,
-) -> Result<SourceTokens, ScriptError> {
+pub fn read_source_tokens<'source>(
+    source_bytes: &'source [u8],
+    file_name: &'source str,
+) -> Result<SourceTokens<'source>, ScriptError> {
     let mut source_lexer = SourceLexer {
         source_bytes,
         byte_offset: 0,
         line_number: 1,
         file_name,
-        token_items: Vec::new(),
+        // Code has a token for every four bytes or so.
+        token_items: Vec::with_capacity((source_bytes.len() / 4).clamp(8, 2048)),
         notice_items: Vec::new(),
         mode_items: Vec::new(),
+        may_name_superglobal: false,
+        owns_memory: false,
     };
     source_lexer.read_inline_text()?;
     while source_lexer.byte_offset < source_bytes.len() {
         match source_lexer.mode_items.last() {
             Some(LexerMode::TemplateText(_)) => source_lexer.read_template_part()?,
-            _ => source_lexer.read_code_token()?,
+            _ => {
+                source_lexer.read_plain_tokens();
+                source_lexer.read_code_token()?;
+            }
         }
     }
     if let Some(open_template) =
@@ -174,15 +294,20 @@ pub fn read_source_tokens(
             line_number,
         ));
     }
-    for source_token in &source_lexer.token_items {
+    let checked_count = match source_lexer.may_name_superglobal {
+        true => source_lexer.token_items.len(),
+        false => 0,
+    };
+    for source_token in &source_lexer.token_items[..checked_count] {
         // A variable PHP gives every scope: refused, or `isset` of it
         // would give `false` where PHP gives `true`.
-        if let TokenKind::VariableName(variable_name)
-        | TokenKind::TemplateDollar(Some(variable_name))
-        | TokenKind::TemplateOffset(TemplateKey::KeyVariable(variable_name)) =
-            &source_token.token_kind
-            && SUPERGLOBAL_NAMES.contains(&variable_name.as_bytes())
-        {
+        let variable_name: &str = match &source_token.token_kind {
+            TokenKind::VariableName(variable_name) => variable_name,
+            TokenKind::TemplateDollar(Some(variable_name))
+            | TokenKind::TemplateOffset(TemplateKey::KeyVariable(variable_name)) => variable_name,
+            _ => continue,
+        };
+        if SUPERGLOBAL_NAMES.contains(&variable_name.as_bytes()) {
             return Err(ScriptError::create_error(
                 ErrorKind::NotSupported,
                 format!("the variable ${variable_name} (an array in PHP)"),
@@ -195,9 +320,13 @@ pub fn read_source_tokens(
     source_lexer.token_items.push(SourceToken {
         token_kind: TokenKind::FileEnd,
         line_number,
+        word_kind: WordKind::OTHER_NAME,
     });
     Ok(SourceTokens {
-        token_items: source_lexer.token_items,
+        token_items: TokenList {
+            token_items: source_lexer.token_items,
+            owns_memory: source_lexer.owns_memory,
+        },
         notice_items: source_lexer.notice_items,
     })
 }
@@ -237,12 +366,17 @@ struct SourceLexer<'source> {
     byte_offset: usize,
     line_number: u32,
     file_name: &'source str,
-    token_items: Vec<SourceToken>,
+    token_items: Vec<SourceToken<'source>>,
     notice_items: Vec<SourceNotice>,
     mode_items: Vec<LexerMode>,
+    /// Whether a variable's name may be one PHP gives every scope: names
+    /// are only compared then.
+    may_name_superglobal: bool,
+    /// Whether a token has memory of its own to free.
+    owns_memory: bool,
 }
 
-impl SourceLexer<'_> {
+impl<'source> SourceLexer<'source> {
     fn create_error(&self, error_kind: ErrorKind, error_message: String) -> ScriptError {
         ScriptError::create_error(error_kind, error_message, self.file_name, self.line_number)
     }
@@ -253,10 +387,30 @@ impl SourceLexer<'_> {
             .copied()
     }
 
-    fn push_token(&mut self, token_kind: TokenKind, line_number: u32) {
+    fn push_token(&mut self, token_kind: TokenKind<'source>, line_number: u32) {
+        self.owns_memory |= matches!(
+            &token_kind,
+            TokenKind::InlineText(_)
+                | TokenKind::TemplateText(_)
+                | TokenKind::TemplateOffset(_)
+                | TokenKind::TemplateDollar(_)
+                | TokenKind::QuotedString(Cow::Owned(_))
+                | TokenKind::VariableName(Cow::Owned(_))
+        );
         self.token_items.push(SourceToken {
             token_kind,
             line_number,
+            word_kind: WordKind::OTHER_NAME,
+        });
+    }
+
+    fn push_name(&mut self, name_text: Cow<'source, str>, line_number: u32) {
+        let word_kind = WordKind::find_kind(&name_text);
+        self.owns_memory |= matches!(name_text, Cow::Owned(_));
+        self.token_items.push(SourceToken {
+            token_kind: TokenKind::NameWord(name_text),
+            line_number,
+            word_kind,
         });
     }
 
@@ -328,16 +482,94 @@ impl SourceLexer<'_> {
                 )),
             }
         } else if tag_bytes.get(2) == Some(&b'=') {
-            Err(self.create_error(
-                ErrorKind::NotSupported,
-                "the short echo tag \"<?=\"".to_string(),
-            ))
+            // `<?= <values> ?>` is `<?php echo <values> ?>`.
+            let tag_line = self.line_number;
+            self.advance_bytes(3);
+            self.push_name("echo".into(), tag_line);
+            Ok(())
         } else {
             Err(self.create_error(
                 ErrorKind::NotSupported,
                 "the short open tag \"<?\"".to_string(),
             ))
         }
+    }
+
+    /// The tokens most code is made of, up to one that isn't: names,
+    /// variables, whole numbers, and marks that are one byte and start no
+    /// other. [`Self::read_code_token`] reads the next one, whatever it is.
+    fn read_plain_tokens(&mut self) {
+        let source_bytes = self.source_bytes;
+        let mut byte_offset = self.byte_offset;
+        while let Some(&first_byte) = source_bytes.get(byte_offset) {
+            let token_kind = match PLAIN_KIND_ITEMS[first_byte as usize] {
+                PlainKind::BlankByte => {
+                    let (blank_count, newline_count) =
+                        measure_blank_bytes(&source_bytes[byte_offset..]);
+                    self.line_number = self.line_number.saturating_add(newline_count);
+                    byte_offset += blank_count;
+                    continue;
+                }
+                PlainKind::NameByte => {
+                    let (name_length, is_ascii) = measure_name_bytes(&source_bytes[byte_offset..]);
+                    let name_end = byte_offset + name_length;
+                    // `b'...'` is a string.
+                    if !is_ascii
+                        || (name_length == 1
+                            && matches!(source_bytes.get(name_end), Some(b'\'' | b'"' | b'<')))
+                    {
+                        break;
+                    }
+                    // Safety: ASCII bytes are UTF-8.
+                    let name_text = unsafe {
+                        core::str::from_utf8_unchecked(&source_bytes[byte_offset..name_end])
+                    };
+                    let word_kind =
+                        WordKind::find_kind_at(&source_bytes[byte_offset..], name_length);
+                    byte_offset = name_end;
+                    self.token_items.push(SourceToken {
+                        token_kind: TokenKind::NameWord(Cow::Borrowed(name_text)),
+                        line_number: self.line_number,
+                        word_kind,
+                    });
+                    continue;
+                }
+                PlainKind::DollarSign => {
+                    let name_start = byte_offset + 1;
+                    let (name_length, is_ascii) = measure_name_bytes(&source_bytes[name_start..]);
+                    if name_length == 0 || !is_ascii || source_bytes[name_start].is_ascii_digit() {
+                        break;
+                    }
+                    byte_offset = name_start + name_length;
+                    // Safety: as above.
+                    let variable_name = unsafe {
+                        core::str::from_utf8_unchecked(&source_bytes[name_start..byte_offset])
+                    };
+                    self.may_name_superglobal |= matches!(source_bytes[name_start], b'_' | b'G');
+                    TokenKind::VariableName(Cow::Borrowed(variable_name))
+                }
+                PlainKind::DigitByte => {
+                    let Some((digits_value, digit_count)) =
+                        read_plain_digits(&source_bytes[byte_offset..])
+                    else {
+                        break;
+                    };
+                    byte_offset += digit_count;
+                    TokenKind::IntegerLiteral(digits_value)
+                }
+                PlainKind::SingleMark(mark_kind) => {
+                    byte_offset += 1;
+                    TokenKind::PunctuationMark(mark_kind)
+                }
+                PlainKind::OtherByte => break,
+            };
+            self.token_items.push(SourceToken {
+                token_kind,
+                line_number: self.line_number,
+                word_kind: WordKind::OTHER_NAME,
+            });
+        }
+        self.byte_offset = byte_offset;
     }
 
     /// One token of code, or the closing tag and the text after it.
@@ -348,7 +580,16 @@ impl SourceLexer<'_> {
         let token_line = self.line_number;
         match first_byte {
             b' ' | b'\t' | b'\n' | b'\r' => {
-                self.advance_bytes(1);
+                // All of them at once: lines are often indented.
+                let source_bytes = self.source_bytes;
+                while let Some(&space_byte @ (b' ' | b'\t' | b'\n' | b'\r')) =
+                    source_bytes.get(self.byte_offset)
+                {
+                    self.line_number = self
+                        .line_number
+                        .saturating_add(u32::from(space_byte == b'\n'));
+                    self.byte_offset += 1;
+                }
                 Ok(())
             }
             b'?' if self.peek_byte(1) == Some(b'>') => {
@@ -397,6 +638,23 @@ impl SourceLexer<'_> {
             }
             b'\'' => self.read_single_quoted(token_line),
             b'"' => {
+                // With no variable and no escape in it, it is its bytes in
+                // the source.
+                let source_bytes = self.source_bytes;
+                let body_start = self.byte_offset + 1;
+                if let Some(body_length) = source_bytes[body_start..]
+                    .iter()
+                    .position(|&body_byte| matches!(body_byte, b'"' | b'\\' | b'$' | b'{'))
+                    && source_bytes[body_start + body_length] == b'"'
+                {
+                    self.advance_bytes(body_length + 2);
+                    let body_bytes = &source_bytes[body_start..body_start + body_length];
+                    self.push_token(
+                        TokenKind::QuotedString(Cow::Borrowed(body_bytes)),
+                        token_line,
+                    );
+                    return Ok(());
+                }
                 self.advance_bytes(1);
                 self.open_template(None, token_line);
                 Ok(())
@@ -422,12 +680,9 @@ impl SourceLexer<'_> {
             }
             _ if is_name_start(first_byte) => {
                 let name_length = self.measure_name(self.byte_offset);
-                let name_text = String::from_utf8_lossy(
-                    &self.source_bytes[self.byte_offset..self.byte_offset + name_length],
-                )
-                .into_owned();
-                self.advance_bytes(name_length);
-                self.push_token(TokenKind::NameWord(name_text), token_line);
+                let name_text = self.find_name_text(self.byte_offset, name_length);
+                self.byte_offset += name_length;
+                self.push_name(name_text, token_line);
                 Ok(())
             }
             _ => self.read_operator(token_line),
@@ -450,10 +705,17 @@ impl SourceLexer<'_> {
 
     /// The length of the name that starts at `name_start`.
     fn measure_name(&self, name_start: usize) -> usize {
-        self.source_bytes[name_start..]
-            .iter()
-            .take_while(|&&name_byte| is_name_start(name_byte) || name_byte.is_ascii_digit())
-            .count()
+        measure_name_bytes(&self.source_bytes[name_start..]).0
+    }
+
+    /// The text of the name of `name_length` bytes at `name_start`.
+    fn find_name_text(&self, name_start: usize, name_length: usize) -> Cow<'source, str> {
+        let name_bytes = &self.source_bytes[name_start..name_start + name_length];
+        if name_bytes.is_ascii() {
+            // Safety: ASCII bytes are UTF-8.
+            return Cow::Borrowed(unsafe { core::str::from_utf8_unchecked(name_bytes) });
+        }
+        String::from_utf8_lossy(name_bytes)
     }
 
     fn read_variable_name(&mut self, token_line: u32) -> Result<(), ScriptError> {
@@ -461,7 +723,7 @@ impl SourceLexer<'_> {
         // reader reads after the `$`.
         if matches!(self.peek_byte(1), Some(b'$' | b'{')) {
             self.advance_bytes(1);
-            self.push_token(TokenKind::PunctuationMark("$"), token_line);
+            self.push_token(TokenKind::PunctuationMark(mark!("$")), token_line);
             return Ok(());
         }
         if !self.peek_byte(1).is_some_and(is_name_start) {
@@ -471,11 +733,9 @@ impl SourceLexer<'_> {
             ));
         }
         let name_length = self.measure_name(self.byte_offset + 1);
-        let variable_name = String::from_utf8_lossy(
-            &self.source_bytes[self.byte_offset + 1..self.byte_offset + 1 + name_length],
-        )
-        .into_owned();
-        self.advance_bytes(1 + name_length);
+        let variable_name = self.find_name_text(self.byte_offset + 1, name_length);
+        self.byte_offset += 1 + name_length;
+        self.may_name_superglobal |= variable_name.starts_with(['_', 'G']);
         self.push_token(TokenKind::VariableName(variable_name), token_line);
         Ok(())
     }
@@ -556,6 +816,22 @@ impl SourceLexer<'_> {
 
     /// A string in `'...'`: only `\'` and `\\` are escapes.
     fn read_single_quoted(&mut self, token_line: u32) -> Result<(), ScriptError> {
+        let source_bytes = self.source_bytes;
+        let body_start = self.byte_offset + 1;
+        // With no escape in it, it is its bytes in the source.
+        if let Some(body_length) = source_bytes[body_start..]
+            .iter()
+            .position(|&body_byte| matches!(body_byte, b'\'' | b'\\'))
+            && source_bytes[body_start + body_length] == b'\''
+        {
+            self.advance_bytes(body_length + 2);
+            let body_bytes = &source_bytes[body_start..body_start + body_length];
+            self.push_token(
+                TokenKind::QuotedString(Cow::Borrowed(body_bytes)),
+                token_line,
+            );
+            return Ok(());
+        }
         let mut read_offset = self.byte_offset + 1;
         let mut body_bytes = Vec::new();
         loop {
@@ -576,7 +852,7 @@ impl SourceLexer<'_> {
             }
         }
         self.advance_bytes(read_offset - self.byte_offset);
-        self.push_token(TokenKind::QuotedString(body_bytes), token_line);
+        self.push_token(TokenKind::QuotedString(Cow::Owned(body_bytes)), token_line);
         Ok(())
     }
 
@@ -777,6 +1053,7 @@ impl SourceLexer<'_> {
             ));
         }
         self.advance_bytes(key_length + 2);
+        self.may_name_superglobal |= matches!(template_key, TemplateKey::KeyVariable(_));
         self.push_token(TokenKind::TemplateOffset(template_key), token_line);
         Ok(())
     }
@@ -797,6 +1074,7 @@ impl SourceLexer<'_> {
         if is_named {
             self.advance_bytes(name_length);
         }
+        self.may_name_superglobal = true;
         self.push_token(TokenKind::TemplateDollar(variable_name), token_line);
         self.mode_items
             .push(LexerMode::NestedCode { brace_depth: 0 });
@@ -804,16 +1082,16 @@ impl SourceLexer<'_> {
 
     /// Counts the braces in a string's code: the `}` that closes it goes
     /// back to the string's text.
-    fn count_brace(&mut self, known_operator: &str) {
+    fn count_brace(&mut self, mark_kind: MarkKind) {
         let Some(LexerMode::NestedCode { brace_depth }) = self.mode_items.last_mut() else {
             return;
         };
-        match known_operator {
-            "{" => *brace_depth += 1,
-            "}" if *brace_depth == 0 => {
+        match mark_kind {
+            mark!("{") => *brace_depth += 1,
+            mark!("}") if *brace_depth == 0 => {
                 self.mode_items.pop();
             }
-            "}" => *brace_depth -= 1,
+            mark!("}") => *brace_depth -= 1,
             _ => {}
         }
     }
@@ -841,7 +1119,7 @@ impl SourceLexer<'_> {
                 }
                 _ => Vec::new(),
             };
-            self.push_token(TokenKind::QuotedString(text_bytes), start_line);
+            self.push_token(TokenKind::QuotedString(Cow::Owned(text_bytes)), start_line);
             return;
         }
         let end_line = self.line_number;
@@ -938,7 +1216,7 @@ impl SourceLexer<'_> {
                 )?,
             _ => body_bytes.to_vec(),
         };
-        self.push_token(TokenKind::QuotedString(text_bytes), token_line);
+        self.push_token(TokenKind::QuotedString(Cow::Owned(text_bytes)), token_line);
         self.leave_heredoc(indentation_length + heredoc_label.len())
     }
 
@@ -1248,31 +1526,35 @@ impl SourceLexer<'_> {
     }
 
     fn read_operator(&mut self, token_line: u32) -> Result<(), ScriptError> {
-        if self.read_cast(token_line)? {
+        let remaining_bytes = &self.source_bytes[self.byte_offset..];
+        if remaining_bytes[0] == b'(' && self.read_cast(token_line)? {
             return Ok(());
         }
-        let remaining_bytes = &self.source_bytes[self.byte_offset..];
-        for operator_length in [3, 2, 1] {
-            let Some(operator_bytes) = remaining_bytes.get(..operator_length) else {
+        let (range_start, range_end) = OPERATOR_RANGE_ITEMS
+            .get(remaining_bytes[0] as usize)
+            .copied()
+            .unwrap_or_default();
+        for &(operator_text, mark_kind) in &OPERATOR_ITEMS[range_start as usize..range_end as usize]
+        {
+            // The first byte is the range's; a call to compare one or two
+            // more would take longer than looking at them.
+            let other_bytes = &operator_text.as_bytes()[1..];
+            if !other_bytes
+                .iter()
+                .zip(&remaining_bytes[1..])
+                .all(|(operator_byte, source_byte)| operator_byte == source_byte)
+                || remaining_bytes.len() <= other_bytes.len()
+            {
                 continue;
-            };
-            if let Some(known_operator) = KNOWN_OPERATOR_ITEMS
-                .iter()
-                .find(|known_operator| known_operator.as_bytes() == operator_bytes)
-            {
-                self.advance_bytes(operator_length);
-                self.push_token(TokenKind::PunctuationMark(known_operator), token_line);
-                self.count_brace(known_operator);
-                return Ok(());
             }
-            if let Some(other_operator) = OTHER_OPERATOR_ITEMS
-                .iter()
-                .find(|other_operator| other_operator.as_bytes() == operator_bytes)
-            {
-                self.advance_bytes(operator_length);
-                self.push_token(TokenKind::UnknownOperator(other_operator), token_line);
-                return Ok(());
+            self.byte_offset += operator_text.len();
+            if let Some(mark_kind) = mark_kind {
+                self.push_token(TokenKind::PunctuationMark(mark_kind), token_line);
+                self.count_brace(mark_kind);
+            } else {
+                self.push_token(TokenKind::UnknownOperator(operator_text), token_line);
             }
+            return Ok(());
         }
         let shown_byte = remaining_bytes[0];
         let error_message = if shown_byte.is_ascii_graphic() {
@@ -1284,9 +1566,159 @@ impl SourceLexer<'_> {
     }
 }
 
+/// What [`SourceLexer::read_plain_tokens`] does at a byte.
+#[derive(Clone, Copy)]
+enum PlainKind {
+    BlankByte,
+    NameByte,
+    DollarSign,
+    DigitByte,
+    SingleMark(MarkKind),
+    OtherByte,
+}
+
+static PLAIN_KIND_ITEMS: [PlainKind; 256] = find_plain_kinds();
+
+const fn find_plain_kinds() -> [PlainKind; 256] {
+    let mut plain_kind_items = [PlainKind::OtherByte; 256];
+    let mut first_byte = 0;
+    while first_byte < 256 {
+        plain_kind_items[first_byte] = match first_byte as u8 {
+            b' ' | b'\t' | b'\n' | b'\r' => PlainKind::BlankByte,
+            b'$' => PlainKind::DollarSign,
+            b'0'..=b'9' => PlainKind::DigitByte,
+            b';' => PlainKind::SingleMark(mark!(";")),
+            b',' => PlainKind::SingleMark(mark!(",")),
+            b')' => PlainKind::SingleMark(mark!(")")),
+            b'[' => PlainKind::SingleMark(mark!("[")),
+            b']' => PlainKind::SingleMark(mark!("]")),
+            b'@' => PlainKind::SingleMark(mark!("@")),
+            name_byte if is_name_start(name_byte) => PlainKind::NameByte,
+            _ => PlainKind::OtherByte,
+        };
+        first_byte += 1;
+    }
+    plain_kind_items
+}
+
+/// How many bytes of a name `name_bytes` starts with, and whether they are
+/// all ASCII. Sixteen are looked at in a few steps: the end of a name is
+/// nothing the processor could guess.
+#[inline]
+pub(crate) fn measure_name_bytes(name_bytes: &[u8]) -> (usize, bool) {
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi8, _mm_cmpeq_epi8, _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8,
+        _mm_or_si128, _mm_set1_epi8,
+    };
+    if let Some(first_bytes) = name_bytes.first_chunk::<16>() {
+        // Safety: the load reads the 16 bytes; every x86-64 processor has
+        // these instructions.
+        let (name_mask, high_mask) = unsafe {
+            let byte_items = _mm_loadu_si128(first_bytes.as_ptr() as *const __m128i);
+            // Those in a range of `count` bytes from `first` are the lowest
+            // signed numbers once moved down by it.
+            let find_range = |moved_items: __m128i, range_start: u8, byte_count: u8| {
+                _mm_cmplt_epi8(
+                    _mm_add_epi8(
+                        moved_items,
+                        _mm_set1_epi8(0x80u8.wrapping_sub(range_start) as i8),
+                    ),
+                    _mm_set1_epi8(0x80u8.wrapping_add(byte_count) as i8),
+                )
+            };
+            let letter_items = find_range(_mm_or_si128(byte_items, _mm_set1_epi8(0x20)), b'a', 26);
+            let other_items = _mm_or_si128(
+                find_range(byte_items, b'0', 10),
+                _mm_cmpeq_epi8(byte_items, _mm_set1_epi8(b'_' as i8)),
+            );
+            let high_mask = _mm_movemask_epi8(byte_items) as u32;
+            let name_mask = _mm_movemask_epi8(_mm_or_si128(letter_items, other_items)) as u32;
+            (name_mask | high_mask, high_mask)
+        };
+        let name_length = (!name_mask).trailing_zeros() as usize;
+        if name_length < 16 {
+            return (name_length, high_mask & ((1 << name_length) - 1) == 0);
+        }
+    }
+    let name_length = name_bytes
+        .iter()
+        .position(|&name_byte| !NAME_BYTE_ITEMS[name_byte as usize])
+        .unwrap_or(name_bytes.len());
+    (name_length, name_bytes[..name_length].is_ascii())
+}
+
+/// How many of the first bytes are blank, one at least, and how many of
+/// them end a line: up to 16 at once.
+#[inline]
+pub(crate) fn measure_blank_bytes(blank_bytes: &[u8]) -> (usize, u32) {
+    use core::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    };
+    let Some(first_bytes) = blank_bytes.first_chunk::<16>() else {
+        return (1, u32::from(blank_bytes[0] == b'\n'));
+    };
+    // Most are one space: a step the processor guesses right, and goes on
+    // without waiting for the count.
+    if first_bytes[0] == b' ' && first_bytes[1] > b' ' {
+        return (1, 0);
+    }
+    // Safety: the load reads the 16 bytes; every x86-64 processor has
+    // these instructions.
+    let (blank_mask, newline_mask) = unsafe {
+        let byte_items = _mm_loadu_si128(first_bytes.as_ptr() as *const __m128i);
+        let find_byte =
+            |wanted_byte: u8| _mm_cmpeq_epi8(byte_items, _mm_set1_epi8(wanted_byte as i8));
+        let newline_items = find_byte(b'\n');
+        let blank_items = _mm_or_si128(
+            _mm_or_si128(find_byte(b' '), newline_items),
+            _mm_or_si128(find_byte(b'\t'), find_byte(b'\r')),
+        );
+        (
+            _mm_movemask_epi8(blank_items) as u32,
+            _mm_movemask_epi8(newline_items) as u32,
+        )
+    };
+    let blank_count = (!blank_mask).trailing_zeros();
+    let newline_count = (newline_mask & ((1 << blank_count) - 1)).count_ones();
+    (blank_count as usize, newline_count)
+}
+
+/// A whole number of a few digits with nothing of a longer number after
+/// it, and how many digits it has.
+fn read_plain_digits(number_bytes: &[u8]) -> Option<(i64, usize)> {
+    let mut digits_value = 0;
+    let mut digit_count = 0;
+    while let Some(&digit_byte) = number_bytes.get(digit_count)
+        && digit_byte.is_ascii_digit()
+        && digit_count < 18
+    {
+        digits_value = digits_value * 10 + i64::from(digit_byte - b'0');
+        digit_count += 1;
+    }
+    let is_whole = (number_bytes[0] != b'0' || digit_count == 1)
+        && !number_bytes.get(digit_count).is_some_and(|&next_byte| {
+            next_byte == b'.' || next_byte == b'_' || next_byte.is_ascii_alphanumeric()
+        });
+    is_whole.then_some((digits_value, digit_count))
+}
+
+/// Whether each byte can be in a name, after its first.
+pub(crate) static NAME_BYTE_ITEMS: [bool; 256] = find_name_bytes();
+
+const fn find_name_bytes() -> [bool; 256] {
+    let mut name_byte_items = [false; 256];
+    let mut name_byte = 0;
+    while name_byte < 256 {
+        name_byte_items[name_byte] =
+            is_name_start(name_byte as u8) || (name_byte as u8).is_ascii_digit();
+        name_byte += 1;
+    }
+    name_byte_items
+}
+
 /// A byte that starts a name in PHP: a letter, `_`, or a byte from
 /// 0x80 up.
-fn is_name_start(name_byte: u8) -> bool {
+const fn is_name_start(name_byte: u8) -> bool {
     name_byte.is_ascii_alphabetic() || name_byte == b'_' || name_byte >= 0x80
 }
 
@@ -1360,7 +1792,7 @@ fn measure_digits(number_bytes: &[u8], radix_number: u32) -> usize {
 /// A whole number written in `radix_number` (2, 8 or 16; `_` between
 /// digits): a float past PHP_INT_MAX, worked out as PHP does (a digit
 /// at a time, in floats).
-fn find_radix_number(digit_bytes: &[u8], radix_number: u32) -> TokenKind {
+fn find_radix_number(digit_bytes: &[u8], radix_number: u32) -> TokenKind<'static> {
     let digit_values = digit_bytes
         .iter()
         .filter_map(|digit_byte| char::from(*digit_byte).to_digit(radix_number));
@@ -1389,14 +1821,43 @@ fn find_radix_number(digit_bytes: &[u8], radix_number: u32) -> TokenKind {
 #[cfg(test)]
 mod source_lexer_tests {
     use super::{TemplateKey, TokenKind, read_source_tokens};
+    use crate::source_words::mark;
 
-    fn read_kind_items(source_text: &str) -> Vec<TokenKind> {
+    fn read_kind_items(source_text: &str) -> Vec<TokenKind<'_>> {
         read_source_tokens(source_text.as_bytes(), "t.php")
             .expect("valid")
             .token_items
-            .into_iter()
-            .map(|source_token| source_token.token_kind)
+            .iter()
+            .map(|source_token| source_token.token_kind.clone())
             .collect()
+    }
+
+    /// Names, blanks and numbers are the same whether 16 bytes are left
+    /// after them or the source ends, and however long they are.
+    #[test]
+    fn reads_any_length_the_same() {
+        for byte_count in 1..40 {
+            let long_name = "n".repeat(byte_count);
+            let blank_text = " \n".repeat(byte_count);
+            for end_text in ["", " // a comment of more than 16 bytes"] {
+                let source_text =
+                    format!("<?php {long_name}{blank_text}${long_name}{blank_text}7{end_text}");
+                let source_tokens =
+                    read_source_tokens(source_text.as_bytes(), "t.php").expect("valid");
+                let token_items = &source_tokens.token_items;
+                assert_eq!(
+                    token_items[0].token_kind,
+                    TokenKind::NameWord(long_name.as_str().into())
+                );
+                assert_eq!(
+                    token_items[1].token_kind,
+                    TokenKind::VariableName(long_name.as_str().into())
+                );
+                assert_eq!(token_items[2].token_kind, TokenKind::IntegerLiteral(7));
+                assert_eq!(token_items[1].line_number, 1 + byte_count as u32);
+                assert_eq!(token_items[2].line_number, 1 + 2 * byte_count as u32);
+            }
+        }
     }
 
     fn read_error_text(source_text: &str) -> String {
@@ -1454,33 +1915,33 @@ mod source_lexer_tests {
             read_kind_items("<?php $i++<+=-$j---**/%"),
             vec![
                 TokenKind::VariableName("i".into()),
-                TokenKind::PunctuationMark("++"),
-                TokenKind::PunctuationMark("<"),
-                TokenKind::PunctuationMark("+="),
-                TokenKind::PunctuationMark("-"),
+                TokenKind::PunctuationMark(mark!("++")),
+                TokenKind::PunctuationMark(mark!("<")),
+                TokenKind::PunctuationMark(mark!("+=")),
+                TokenKind::PunctuationMark(mark!("-")),
                 TokenKind::VariableName("j".into()),
-                TokenKind::PunctuationMark("--"),
-                TokenKind::PunctuationMark("-"),
-                TokenKind::PunctuationMark("**"),
-                TokenKind::PunctuationMark("/"),
-                TokenKind::PunctuationMark("%"),
+                TokenKind::PunctuationMark(mark!("--")),
+                TokenKind::PunctuationMark(mark!("-")),
+                TokenKind::PunctuationMark(mark!("**")),
+                TokenKind::PunctuationMark(mark!("/")),
+                TokenKind::PunctuationMark(mark!("%")),
                 TokenKind::FileEnd,
             ]
         );
         assert_eq!(
             read_kind_items("<?php <<<<<=<<>>=>>~&&&|^ |>"),
             vec![
-                TokenKind::PunctuationMark("<<"),
-                TokenKind::PunctuationMark("<<"),
-                TokenKind::PunctuationMark("<="),
-                TokenKind::PunctuationMark("<<"),
-                TokenKind::PunctuationMark(">>="),
-                TokenKind::PunctuationMark(">>"),
-                TokenKind::PunctuationMark("~"),
-                TokenKind::PunctuationMark("&&"),
-                TokenKind::PunctuationMark("&"),
-                TokenKind::PunctuationMark("|"),
-                TokenKind::PunctuationMark("^"),
+                TokenKind::PunctuationMark(mark!("<<")),
+                TokenKind::PunctuationMark(mark!("<<")),
+                TokenKind::PunctuationMark(mark!("<=")),
+                TokenKind::PunctuationMark(mark!("<<")),
+                TokenKind::PunctuationMark(mark!(">>=")),
+                TokenKind::PunctuationMark(mark!(">>")),
+                TokenKind::PunctuationMark(mark!("~")),
+                TokenKind::PunctuationMark(mark!("&&")),
+                TokenKind::PunctuationMark(mark!("&")),
+                TokenKind::PunctuationMark(mark!("|")),
+                TokenKind::PunctuationMark(mark!("^")),
                 TokenKind::UnknownOperator("|>"),
                 TokenKind::FileEnd,
             ]
@@ -1532,7 +1993,8 @@ mod source_lexer_tests {
             ("0xFFFFFFFFFFFFFFFFF", 2.9514790517935283e20_f64.to_bits()),
             ("0x8000000000000000", 9.223372036854776e18_f64.to_bits()),
         ] {
-            let token_items = read_kind_items(&format!("<?php {source_text}"));
+            let source_text = format!("<?php {source_text}");
+            let token_items = read_kind_items(&source_text);
             let TokenKind::FloatLiteral(float_value) = token_items[0] else {
                 panic!("{source_text}: {token_items:?}");
             };
@@ -1571,7 +2033,7 @@ mod source_lexer_tests {
             assert_eq!(
                 read_kind_items(&format!("<?php {source_text}")),
                 vec![
-                    TokenKind::QuotedString(php_bytes.to_vec()),
+                    TokenKind::QuotedString(php_bytes.to_vec().into()),
                     TokenKind::FileEnd
                 ],
                 "{source_text}"
@@ -1596,7 +2058,7 @@ mod source_lexer_tests {
             assert_eq!(
                 read_kind_items(&format!("<?php {source_text}")),
                 vec![
-                    TokenKind::QuotedString(php_bytes.to_vec()),
+                    TokenKind::QuotedString(php_bytes.to_vec().into()),
                     TokenKind::FileEnd
                 ],
                 "{source_text}"
@@ -1617,23 +2079,23 @@ mod source_lexer_tests {
                 TokenKind::TemplateOffset(TemplateKey::WholeNumber(-1)),
                 TokenKind::TemplateCurly,
                 TokenKind::VariableName("c".into()),
-                TokenKind::PunctuationMark("["),
+                TokenKind::PunctuationMark(mark!("[")),
                 TokenKind::TemplateStart,
                 TokenKind::TemplateCurly,
                 TokenKind::VariableName("d".into()),
-                TokenKind::PunctuationMark("}"),
+                TokenKind::PunctuationMark(mark!("}")),
                 TokenKind::TemplateEnd,
-                TokenKind::PunctuationMark("]"),
-                TokenKind::PunctuationMark("}"),
+                TokenKind::PunctuationMark(mark!("]")),
+                TokenKind::PunctuationMark(mark!("}")),
                 TokenKind::TemplateDollar(Some("e".into())),
-                TokenKind::PunctuationMark("}"),
+                TokenKind::PunctuationMark(mark!("}")),
                 TokenKind::TemplateDollar(Some("f".into())),
-                TokenKind::PunctuationMark("["),
+                TokenKind::PunctuationMark(mark!("[")),
                 TokenKind::IntegerLiteral(1),
-                TokenKind::PunctuationMark("]"),
-                TokenKind::PunctuationMark("}"),
+                TokenKind::PunctuationMark(mark!("]")),
+                TokenKind::PunctuationMark(mark!("}")),
                 TokenKind::TemplateEnd,
-                TokenKind::PunctuationMark("."),
+                TokenKind::PunctuationMark(mark!(".")),
                 TokenKind::FileEnd,
             ]
         );
@@ -1787,10 +2249,6 @@ mod source_lexer_tests {
 
     #[test]
     fn names_what_it_refuses() {
-        assert_eq!(
-            read_error_text("<?= 1"),
-            "nphp: not supported: the short echo tag \"<?=\" in t.php on line 1"
-        );
         assert_eq!(
             read_error_text("a\n<?xml"),
             "nphp: not supported: the short open tag \"<?\" in t.php on line 2"

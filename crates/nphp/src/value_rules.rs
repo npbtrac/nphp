@@ -1428,7 +1428,7 @@ pub fn convert_to_integer_argument(
 
 /// Whether a float is in the range of whole numbers: -2^63 <= value <
 /// 2^63 (so not NAN or INF either).
-fn is_integer_range(float_value: f64) -> bool {
+pub fn is_integer_range(float_value: f64) -> bool {
     (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&float_value)
 }
 
@@ -2062,6 +2062,8 @@ pub const MEMORY_USAGE_FUNCTION: i64 = -28;
 pub const PEAK_USAGE_FUNCTION: i64 = -29;
 pub const RESET_PEAK_FUNCTION: i64 = -30;
 pub const TIME_LIMIT_FUNCTION: i64 = -31;
+pub const EXIT_FUNCTION: i64 = -32;
+pub const DIE_FUNCTION: i64 = -33;
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -2074,7 +2076,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 29] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 31] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -2104,6 +2106,8 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 29] = [
     ("memory_get_peak_usage", PEAK_USAGE_FUNCTION),
     ("memory_reset_peak_usage", RESET_PEAK_FUNCTION),
     ("set_time_limit", TIME_LIMIT_FUNCTION),
+    ("exit", EXIT_FUNCTION),
+    ("die", DIE_FUNCTION),
 ];
 
 /// The name of one of nphp's own functions, by its number.
@@ -2138,6 +2142,58 @@ pub fn find_sorted_line(sorted_text: &str, wanted_line: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Says at once, for most names, that a list of lines doesn't have them,
+/// in letters of any case: most names a script uses are its own, and
+/// [`find_sorted_line`] looks at a dozen places for each.
+pub struct NameFilter {
+    /// One bit for each hash a line of the list has.
+    hash_bits: [u64; NameFilter::WORD_COUNT],
+}
+
+impl NameFilter {
+    const WORD_COUNT: usize = 256;
+    const START_HASH: u32 = 0x811C_9DC5;
+
+    /// The filter for `sorted_text`, worked out when nphp is compiled.
+    pub const fn create_filter(sorted_text: &str) -> NameFilter {
+        let text_bytes = sorted_text.as_bytes();
+        let mut hash_bits = [0; NameFilter::WORD_COUNT];
+        let mut name_hash = NameFilter::START_HASH;
+        let mut byte_index = 0;
+        while byte_index < text_bytes.len() {
+            if text_bytes[byte_index] == b'\n' {
+                let bit_index = NameFilter::find_bit(name_hash);
+                hash_bits[bit_index / 64] |= 1 << (bit_index % 64);
+                name_hash = NameFilter::START_HASH;
+            } else {
+                name_hash = NameFilter::add_byte(name_hash, text_bytes[byte_index]);
+            }
+            byte_index += 1;
+        }
+        NameFilter { hash_bits }
+    }
+
+    /// Whether the list may have `wanted_name`; `false` is sure.
+    pub fn may_have(&self, wanted_name: &[u8]) -> bool {
+        let name_hash = wanted_name
+            .iter()
+            .fold(NameFilter::START_HASH, |name_hash, &name_byte| {
+                NameFilter::add_byte(name_hash, name_byte)
+            });
+        let bit_index = NameFilter::find_bit(name_hash);
+        self.hash_bits[bit_index / 64] >> (bit_index % 64) & 1 == 1
+    }
+
+    /// Letters that differ only in case count as the same.
+    const fn add_byte(name_hash: u32, name_byte: u8) -> u32 {
+        (name_hash ^ (name_byte | 0x20) as u32).wrapping_mul(0x0100_0193)
+    }
+
+    const fn find_bit(name_hash: u32) -> usize {
+        ((name_hash ^ (name_hash >> 15)) as usize) % (NameFilter::WORD_COUNT * 64)
+    }
 }
 
 /// How many constants `define` may make, in both modes: past it, the
@@ -2727,6 +2783,58 @@ fn write_callback_start(find_kind: FindKind, message_writer: &mut impl Write) ->
     })
 }
 
+/// What `exit` does as it ends the script.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExitRequest<'text> {
+    /// The process ends with this exit status (its low byte).
+    GiveStatus(u8),
+    /// Prints a text; the exit status stays what it was.
+    PrintText(&'text [u8]),
+}
+
+/// What `exit` does with its value, a string or a whole number (`0`
+/// when it has none), as PHP turns other types into one of them.
+/// `function_name` is the name it is called by: `exit` or `die`.
+pub fn convert_exit_argument<'text>(
+    function_name: &'static str,
+    status_view: Option<ValueView<'text>>,
+    value_buffer: &'text mut ValueBuffer,
+    notice_list: &NoticeList,
+) -> ExitRequest<'text> {
+    let status_number = match status_view {
+        None => 0,
+        Some(ValueView::TextBytes(text_bytes)) => return ExitRequest::PrintText(text_bytes),
+        Some(ValueView::NullValue) => {
+            notice_list.add_notice(ValueNotice::NullArgument(
+                ArgumentSpot {
+                    function_name,
+                    argument_number: 1,
+                    parameter_name: "status",
+                },
+                "string|int",
+            ));
+            0
+        }
+        Some(ValueView::FloatNumber(float_value)) if !is_integer_range(float_value) => {
+            return ExitRequest::PrintText(format_value(
+                ValueView::FloatNumber(float_value),
+                value_buffer,
+                notice_list,
+            ));
+        }
+        Some(ValueView::FloatNumber(float_value)) => {
+            let status_number = float_value as i64;
+            if status_number as f64 != float_value {
+                notice_list.add_notice(ValueNotice::LossyFloat(float_value));
+            }
+            status_number
+        }
+        Some(ValueView::IntegerNumber(integer_value)) => integer_value,
+        Some(ValueView::BooleanValue(boolean_value)) => i64::from(boolean_value),
+    };
+    ExitRequest::GiveStatus(status_number as u8)
+}
+
 /// Whether one of nphp's own functions, called by its name, got as many
 /// values as it takes (`call_user_func` takes the name off first).
 pub fn check_own_count(
@@ -2773,6 +2881,15 @@ pub fn check_own_count(
         DEFINE_FUNCTION if argument_count == 3 => {
             Err(FunctionFailure::MissingForm("define() with a third value"))
         }
+        EXIT_FUNCTION | DIE_FUNCTION if argument_count > 1 => Err(FunctionFailure::WrongCount(
+            if function_number == EXIT_FUNCTION {
+                "exit"
+            } else {
+                "die"
+            },
+            "at most 1 argument",
+            argument_count,
+        )),
         ERROR_REPORTING_FUNCTION if argument_count > 1 => Err(FunctionFailure::WrongCount(
             "error_reporting",
             "at most 1 argument",

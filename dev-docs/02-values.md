@@ -310,6 +310,27 @@ The superglobals (`$_GET`, `$_SERVER`, `$GLOBALS`) are refused when the
 script is read (`not supported`): `isset($_GET)` is `true` in PHP, and
 nphp would have said `false`.
 
+## `switch`, `match` and jumps
+
+Since epic 17, story 7. `script_bytecode.rs` turns all of them into the
+comparisons and jumps both modes already run:
+
+- `switch` works out its value once and compares it with each `case` by
+  `==`, `match` by `===`, in the order they are written, and stops
+  comparing at the first that holds. A `case` is worked out only when it
+  is reached.
+- A value that more than one comparison reads stays in its slot: a step
+  of interpreter mode that joins `%` with the comparison after it
+  normally drops the remainder, and keeps it here.
+- A `match` with no arm for its value runs `StopUnmatched`, which gives
+  PHP's `UnhandledMatchError`.
+- `break 2` and `continue 2` count `switch` as a loop, as PHP does.
+- `goto` can go anywhere in its function or file but into a loop or a
+  `switch`. After a label no variable counts as surely having a value,
+  as a `goto` can come from where it has none.
+- `exit` ends the script from any depth; a string is printed, a number is
+  the exit status (its low byte).
+
 ## Comparisons and logic
 
 - `==`, `!=`, `<`, `<=`, `>`, `>=` follow PHP 8's comparison of every

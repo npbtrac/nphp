@@ -148,7 +148,23 @@ pub const TIMER_FIELD: u32 = MEMORY_LIMIT_FIELD + 48;
 /// Which build of glibc's `pow` the processor takes, found the first
 /// time `**` works on a float (`src/float_power.rs`): 0 until then.
 pub const POWER_PATH_FIELD: u32 = MEMORY_LIMIT_FIELD + 56;
-const _: () = assert!(POWER_PATH_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The exit status the program ends with: 0, 255 after an error of
+/// PHP's, or what `exit` gave last (epic 17, story 7).
+pub const EXIT_STATUS_FIELD: u32 = MEMORY_LIMIT_FIELD + 64;
+/// Where the lists of small pieces of memory of the interpreter for code
+/// from `eval` are (`src/small_blocks.rs`); 0 until it asks for one.
+pub const SMALL_BLOCKS_FIELD: u32 = MEMORY_LIMIT_FIELD + 72;
+pub const SMALL_BLOCKS_ADDRESS: u64 = DATA_ADDRESS + SMALL_BLOCKS_FIELD as u64;
+/// When the program's timer was set last, as the processor's counter
+/// says (`src/script_clock.rs`); 0 when it isn't running.
+pub const TIMER_START_FIELD: u32 = MEMORY_LIMIT_FIELD + 80;
+pub const TIMER_START_ADDRESS: u64 = DATA_ADDRESS + TIMER_START_FIELD as u64;
+/// How many seconds of the time limit passed, counted by the timer's
+/// signal.
+pub const TIME_PASSED_FIELD: u32 = MEMORY_LIMIT_FIELD + 88;
+pub const TIME_PASSED_ADDRESS: u64 = DATA_ADDRESS + TIME_PASSED_FIELD as u64;
+const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+pub const EXIT_STATUS_ADDRESS: u64 = DATA_ADDRESS + EXIT_STATUS_FIELD as u64;
 pub const POWER_PATH_ADDRESS: u64 = DATA_ADDRESS + POWER_PATH_FIELD as u64;
 pub const TIME_PENDING_ADDRESS: u64 = DATA_ADDRESS + TIME_PENDING_FIELD as u64;
 pub const TIME_LIMIT_ADDRESS: u64 = DATA_ADDRESS + TIME_LIMIT_FIELD as u64;

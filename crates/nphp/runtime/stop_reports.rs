@@ -39,7 +39,8 @@ use crate::error_handlers::{
     HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_NONE, HANDLER_TAKEN, find_handler_state,
 };
 use crate::native_layout::{
-    DATA_ADDRESS, ERROR_LEVEL_ADDRESS, FALSE_TAG, INCLUDE_TOP_FIELD, INTEGER_TAG,
+    DATA_ADDRESS, ERROR_LEVEL_ADDRESS, EXIT_STATUS_ADDRESS, FALSE_TAG, INCLUDE_TOP_FIELD, INTEGER_TAG,
+    MESSAGE_ADDRESS,
     OUTPUT_LINK_FIELD, PENDING_ADDRESS, RETURN_CELL_ADDRESS, SHOW_RULE_ADDRESS, STACK_LIMIT_FIELD,
     STACK_TOP_FIELD, TEXT_TAG, TRACE_TABLE_FIELD, UNSET_TAG,
 };
@@ -49,10 +50,10 @@ use crate::php_messages::{
 use crate::site_places::visit_site_path;
 use crate::text_heap::{self, TextBlock, find_text_bytes};
 use crate::value_cells::{
-    BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell,
+    BEGUN_REPORT_KIND, EXIT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell,
     find_heap_state, release_uncounted, release_value, view_cell, write_failure, write_stop,
 };
-use crate::value_rules::{CallFailure, OperationFailure, check_exhausted_message};
+use crate::value_rules::{CallFailure, OperationFailure, ValueView, check_exhausted_message};
 use core::fmt::Write;
 
 /// Marks the start and the end of a path below the site's root in a text
@@ -169,13 +170,45 @@ pub unsafe extern "C" fn nphp_report_stop(
     // nphp in its constant data, and the code passes its own length with it.
     let message_bytes = unsafe { core::slice::from_raw_parts(message_bytes, message_length as usize) };
     let mut output_writer = OutputWriter::create_output();
-    // An error ends the script here: none of the warnings can end it.
-    // Safety: as this function's contract.
-    let _ = unsafe { write_notices(&mut output_writer, place_record, frame_pointer) };
     let Some((&stop_kind, message_rest)) = message_bytes.split_first() else {
+        // Safety: as this function's contract.
+        let _ = unsafe { write_notices(&mut output_writer, place_record, frame_pointer) };
         output_writer.flush_bytes();
         return 1;
     };
+    if stop_kind == EXIT_KIND {
+        // Read before the warnings, whose handler may write a message.
+        let exit_call = read_exit_call(message_rest);
+        // Safety: as this function's contract.
+        let notice_length = unsafe { write_notices(&mut output_writer, place_record, frame_pointer) };
+        if notice_length != 0 {
+            // The warnings' handler ended the script first.
+            output_writer.flush_bytes();
+            // Safety: the message is the one the warnings left, whose
+            // address is at MESSAGE_ADDRESS.
+            return unsafe {
+                nphp_report_stop(
+                    *(MESSAGE_ADDRESS as *const u64) as *const u8,
+                    notice_length,
+                    place_record,
+                    frame_pointer,
+                    0,
+                )
+            };
+        }
+        if let Some((exit_status, exit_text)) = exit_call {
+            if let Some(exit_status) = exit_status {
+                write_exit_status(exit_status);
+            }
+            output_writer.write_bytes(exit_text);
+        }
+        output_writer.flush_bytes();
+        return 0;
+    }
+    // An error ends the script here: none of the warnings can end it.
+    // Safety: as this function's contract.
+    let _ = unsafe { write_notices(&mut output_writer, place_record, frame_pointer) };
+    write_exit_status(FAILURE_EXIT_STATUS);
     if stop_kind == OWN_LIMIT_KIND {
         output_writer.flush_bytes();
         return 1;
@@ -299,6 +332,52 @@ pub unsafe extern "C" fn nphp_report_stop(
     show_report(&mut output_writer, &write_report);
     output_writer.flush_bytes();
     0
+}
+
+/// The exit status of a script an error of PHP's ends.
+const FAILURE_EXIT_STATUS: u8 = 255;
+
+/// What the message of `exit` ([`EXIT_KIND`]) says after its kind: the
+/// exit status, if it gives one, and the text to print.
+fn read_exit_call(message_rest: &[u8]) -> Option<(Option<u8>, &'static [u8])> {
+    let (&[has_status, exit_status], text_fields) = message_rest.split_first_chunk::<2>()?;
+    let (address_bytes, length_bytes) = text_fields.split_first_chunk::<8>()?;
+    let length_bytes = length_bytes.first_chunk::<8>()?;
+    let text_address = u64::from_le_bytes(*address_bytes);
+    let text_length = u64::from_le_bytes(*length_bytes);
+    let exit_text = if text_length == 0 {
+        &[][..]
+    } else {
+        // Safety: the runtime wrote the address and the length of a
+        // string it keeps until the program ends.
+        unsafe { core::slice::from_raw_parts(text_address as *const u8, text_length as usize) }
+    };
+    Some(((has_status != 0).then_some(exit_status), exit_text))
+}
+
+fn write_exit_status(exit_status: u8) {
+    // Safety: the field is 8 bytes of the program's memory at a fixed
+    // place.
+    unsafe { *(EXIT_STATUS_ADDRESS as *mut u64) = u64::from(exit_status) };
+}
+
+/// Writes PHP's error for a `match` none of whose arms takes the value of
+/// `subject_cell` (`null` for a variable with no value). Gives its
+/// length.
+///
+/// # Safety
+/// `subject_cell` is a cell of the program.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_write_unmatched(subject_cell: *const ValueCell) -> u64 {
+    let subject_view = if crate::value_cells::read_tag(subject_cell) == UNSET_TAG {
+        ValueView::NullValue
+    } else {
+        // Safety: the cell has a value.
+        unsafe { view_cell(subject_cell) }
+    };
+    write_stop(ThrownClass::UnhandledMatchError as u8, |message_writer| {
+        crate::php_messages::write_unmatched_message(subject_view, message_writer)
+    })
 }
 
 /// Writes the message of calls of `function_name` (`name_length`

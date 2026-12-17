@@ -39,12 +39,13 @@ use crate::program_settings::{
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_stop_kind,
-    keep_message, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_failure,
-    write_stop,
+    keep_message, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
+    write_failure, write_stop,
 };
 use crate::value_rules::{
     ArgumentSpot, CALLABLE_FUNCTION, CONSTANT_FUNCTION, CallFailure, DEFINE_FUNCTION,
-    CONFIG_VALUE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
+    CONFIG_VALUE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, EXIT_FUNCTION, ExitRequest,
+    convert_exit_argument, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
     INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
     MEMORY_USAGE_FUNCTION, PEAK_USAGE_FUNCTION, RESET_PEAK_FUNCTION, find_usage_value,
     TIME_LIMIT_FUNCTION, convert_time_limit,
@@ -311,6 +312,43 @@ unsafe fn resolve_own_call(
             call_state.function_number = GIVEN_VALUE;
             call_state.argument_cells = found_cell.cell_payload;
             call_state.argument_count = found_cell.cell_tag;
+        }
+        EXIT_FUNCTION | DIE_FUNCTION => {
+            let mut value_buffer = ValueBuffer::default();
+            let exit_request = convert_exit_argument(
+                find_own_name(call_state.function_number).unwrap_or("exit"),
+                // Safety: guarded by `argument_count > 0`.
+                (call_state.argument_count > 0).then(|| unsafe { view_cell(argument_cells) }),
+                &mut value_buffer,
+                notice_list,
+            );
+            return match exit_request {
+                ExitRequest::GiveStatus(exit_status) => {
+                    write_exit_call(Some(exit_status), &[])
+                }
+                ExitRequest::PrintText(text_bytes) => {
+                    // A string's bytes stay, as nothing lets go of them
+                    // any more; a number's text is copied.
+                    let text_bytes =
+                        if call_state.argument_count > 0 && read_tag(argument_cells) == TEXT_TAG {
+                            text_bytes
+                        } else {
+                            let text_block = create_text_block(text_bytes);
+                            if text_block.is_null() {
+                                return write_failure(crate::script_memory::find_text_failure());
+                            }
+                            // Safety: the block was just made with these
+                            // bytes.
+                            unsafe {
+                                core::slice::from_raw_parts(
+                                    text_heap::find_text_bytes(text_block),
+                                    text_bytes.len(),
+                                )
+                            }
+                        };
+                    write_exit_call(None, text_bytes)
+                }
+            };
         }
         ERROR_REPORTING_FUNCTION => {
             let old_level = read_error_level();

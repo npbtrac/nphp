@@ -147,12 +147,7 @@ fn refuse_what_is_not_on_the_list() {
             "<?php echo PHP_VERSION;",
             "the constant PHP_VERSION",
         ),
-        (
-            "if-colon",
-            "<?php if (1): endif;",
-            "if with \":\" (only with { })",
-        ),
-        ("for-empty", "<?php for (;;) {}", "a for loop with no start"),
+        ("try", "<?php try { } finally { }", "the keyword \"try\""),
         ("attribute", "<?php #[A] echo 1;", "attributes (\"#[\")"),
         (
             "property",
@@ -167,9 +162,9 @@ fn refuse_what_is_not_on_the_list() {
         );
     }
     check_refusal(
-        "switch",
-        &[("main.php", "<?php switch (1) { }")],
-        "nphp: not supported: the keyword \"switch\" in main.php on line 1",
+        "foreach",
+        &[("main.php", "<?php foreach ($a as $b) { }")],
+        "nphp: not supported: the keyword \"foreach\" in main.php on line 1",
     );
     check_refusal(
         "strlen",
@@ -180,21 +175,6 @@ fn refuse_what_is_not_on_the_list() {
         "rand-one",
         &[("main.php", "<?php echo rand(1);")],
         "nphp: not supported: rand() with other than two values in main.php on line 1",
-    );
-    check_refusal(
-        "if-without-braces",
-        &[("main.php", "<?php\nif (1)\n echo 1;")],
-        "nphp: not supported: if without { } in main.php on line 3",
-    );
-    check_refusal(
-        "while-colon",
-        &[("main.php", "<?php while (0): endwhile;")],
-        "nphp: not supported: while with \":\" (only with { }) in main.php on line 1",
-    );
-    check_refusal(
-        "else-without-braces",
-        &[("main.php", "<?php if (1) { } else echo 2;")],
-        "nphp: not supported: else without { } in main.php on line 1",
     );
     check_refusal(
         "comment-open",

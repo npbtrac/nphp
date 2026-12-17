@@ -77,7 +77,30 @@ pub struct CodeAssembler {
     /// How many [`CodeAssembler::begin_cold_code`] inside cold code wait
     /// for their end: code that is cold already stays where it is.
     nested_cold_count: u32,
+    /// Where the last instruction that works on a register starts and
+    /// ends, in `code_bytes`: the processor runs it and the conditional
+    /// jump after it as one.
+    joined_range: (usize, usize),
 }
+
+/// The processor keeps the code it has decoded by lines of this many
+/// bytes. Many of Intel's decode a conditional jump that crosses two of
+/// them, or ends where one does, again each time it runs, which made the
+/// same loop 15 % slower when what came before it grew.
+const CODE_LINE_SIZE: usize = 32;
+const CONDITIONAL_JUMP_SIZE: usize = 6;
+/// Instructions that do nothing, by their size less one.
+const FILLING_ITEMS: [&[u8]; 9] = [
+    &[0x90],
+    &[0x66, 0x90],
+    &[0x0F, 0x1F, 0x00],
+    &[0x0F, 0x1F, 0x40, 0x00],
+    &[0x0F, 0x1F, 0x44, 0x00, 0x00],
+    &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+    &[0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00],
+    &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+];
 
 /// Marks a position in the cold code, until [`CodeAssembler::finish_code`]
 /// knows where the cold code starts.
@@ -91,6 +114,8 @@ impl CodeAssembler {
 
     pub fn place_label(&mut self, code_label: CodeLabel) {
         self.label_offsets[code_label.0] = Some(self.find_position());
+        // A jump to here skips the instruction before: it can't move.
+        self.joined_range = (0, 0);
     }
 
     /// From here, code goes after all the rest, out of the way of the
@@ -103,6 +128,7 @@ impl CodeAssembler {
         }
         std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);
         self.is_cold = true;
+        self.joined_range = (0, 0);
     }
 
     pub fn end_cold_code(&mut self) {
@@ -113,6 +139,7 @@ impl CodeAssembler {
         }
         std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);
         self.is_cold = false;
+        self.joined_range = (0, 0);
     }
 
     /// The size of all the code, cold code included.
@@ -247,11 +274,13 @@ impl CodeAssembler {
         target_register: RegisterCode,
         source_register: RegisterCode,
     ) {
+        let start_position = self.code_bytes.len();
         self.emit_bytes(&[
             0x48,
             operation_opcode,
             0xC0 | (source_register << 3) | target_register,
         ]);
+        self.joined_range = (start_position, self.code_bytes.len());
     }
 
     /// `add reg, imm8` (sign-extended).
@@ -261,8 +290,10 @@ impl CodeAssembler {
 
     /// `cmp reg, simm32`.
     pub fn emit_compare_constant(&mut self, register_code: RegisterCode, constant_value: i32) {
+        let start_position = self.code_bytes.len();
         self.emit_bytes(&[0x48, 0x81, 0xF8 | register_code]);
         self.emit_bytes(&constant_value.to_le_bytes());
+        self.joined_range = (start_position, self.code_bytes.len());
     }
 
     /// `mul reg`: rdx:rax = rax * reg, unsigned.
@@ -342,6 +373,9 @@ impl CodeAssembler {
     }
 
     pub fn emit_jump_if(&mut self, condition_code: u8, code_label: CodeLabel) {
+        if !self.is_cold {
+            self.keep_jump_in_line();
+        }
         self.emit_bytes(&[0x0F, 0x80 + condition_code]);
         self.emit_label_offset(code_label);
     }
@@ -570,6 +604,33 @@ impl CodeAssembler {
         self.emit_bytes(&displacement.to_le_bytes());
     }
 
+    /// Before a conditional jump: bytes that do nothing when it would
+    /// cross two lines of [`CODE_LINE_SIZE`], with the instruction it
+    /// runs as one with, if that comes just before. The code starts a
+    /// line.
+    fn keep_jump_in_line(&mut self) {
+        let jump_position = self.code_bytes.len();
+        let start_position = if self.joined_range.1 == jump_position {
+            self.joined_range.0
+        } else {
+            jump_position
+        };
+        let end_position = jump_position + CONDITIONAL_JUMP_SIZE;
+        if start_position / CODE_LINE_SIZE == end_position / CODE_LINE_SIZE {
+            return;
+        }
+        // A label where the moved instruction was stays: what is filled
+        // in runs before it.
+        let moved_bytes = self.code_bytes.split_off(start_position);
+        let mut filling_size = CODE_LINE_SIZE - start_position % CODE_LINE_SIZE;
+        while filling_size > 0 {
+            let filling_bytes = FILLING_ITEMS[filling_size.min(FILLING_ITEMS.len()) - 1];
+            self.code_bytes.extend_from_slice(filling_bytes);
+            filling_size -= filling_bytes.len();
+        }
+        self.code_bytes.extend_from_slice(&moved_bytes);
+    }
+
     /// Where the next byte goes: flagged when it is cold code.
     fn find_position(&self) -> usize {
         if self.is_cold {
@@ -711,6 +772,32 @@ mod x86_assembler_tests {
                 0xC3, 0xC3,
             ]
         );
+    }
+
+    /// A conditional jump that would cross a line of 32 bytes starts the
+    /// next one, with the comparison before it, but not when a jump goes
+    /// between the two.
+    #[test]
+    fn keeps_jumps_in_lines() {
+        for is_label_between in [false, true] {
+            let mut code_assembler = CodeAssembler::default();
+            let end_label = code_assembler.create_label();
+            code_assembler.emit_bytes(&[0x90; 19]);
+            code_assembler.emit_compare_constant(RAX_REGISTER, 5);
+            if is_label_between {
+                let between_label = code_assembler.create_label();
+                code_assembler.place_label(between_label);
+            }
+            code_assembler.emit_jump_if(LESS_CONDITION, end_label);
+            code_assembler.place_label(end_label);
+            code_assembler.emit_return();
+            let code_bytes = code_assembler.finish_code(0, 0);
+            let compare_bytes = [0x48, 0x81, 0xF8, 5, 0, 0, 0];
+            let compare_position = if is_label_between { 19 } else { 32 };
+            let jump_position = if is_label_between { 32 } else { 39 };
+            assert_eq!(code_bytes[compare_position..][..7], compare_bytes);
+            assert_eq!(code_bytes[jump_position..], [0x0F, 0x8C, 0, 0, 0, 0, 0xC3]);
+        }
     }
 
     /// Cold code goes after all the rest, with its jumps, calls and
