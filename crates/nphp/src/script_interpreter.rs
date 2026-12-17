@@ -9,7 +9,6 @@
 //! [`crate::value_rules`], which compiled programs follow too.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -238,6 +237,7 @@ pub fn run_script_program(
         OutputTarget::OutputSink(output_sink),
         None,
         Rc::clone(&shared_world),
+        create_first_cells(&prepared_program),
     );
     // The script's frames count a batch ahead from the start, as PHP's
     // first block for frames: when the script ends with the memory limit
@@ -319,6 +319,7 @@ fn run_shutdown_calls(
         OutputTarget::OutputSink(output_sink),
         None,
         Rc::clone(shared_world),
+        create_first_cells(prepared_program),
     );
     let mut call_index = 0;
     loop {
@@ -439,13 +440,22 @@ fn prepare_bytecode(
     }
 }
 
-/// An interpreter for `prepared_program`, at the start of its script.
+/// The cells of the first file's own code. A temporary value is always
+/// written before it is read.
+fn create_first_cells(prepared_program: &PreparedProgram) -> Vec<ScriptValue> {
+    let frame_layout = &prepared_program.bytecode_program.frame_items[0];
+    vec![ScriptValue::NoValue; frame_layout.slot_count as usize]
+}
+
+/// An interpreter for `prepared_program`, at the start of its script, with
+/// the cells of its own code.
 fn create_interpreter<'run>(
     prepared_program: &'run PreparedProgram,
     random_source: &'run mut RandomSource,
     output_target: OutputTarget<'run>,
     eval_host: Option<&'run mut dyn EvalHost>,
     shared_world: Rc<RefCell<SharedWorld>>,
+    slot_cells: Vec<ScriptValue>,
 ) -> ScriptInterpreter<'run> {
     let bytecode_program = &prepared_program.bytecode_program;
     let constant_values = &prepared_program.constant_values[..];
@@ -463,8 +473,7 @@ fn create_interpreter<'run>(
         bytecode_program,
         run_block_items: &prepared_program.run_block_items,
         direct_call_items: &prepared_program.direct_call_items,
-        // A temporary value is always written before it is read.
-        slot_cells: vec![ScriptValue::NoValue; bytecode_program.frame_items[0].slot_count as usize],
+        slot_cells,
         constant_values,
         random_source,
         output_target,
@@ -633,18 +642,29 @@ const MAX_KEPT_EVAL_LENGTH: usize = 4096;
 
 /// A hash of code, eight bytes at a time; never 0.
 fn hash_code_bytes(code_bytes: &[u8]) -> u64 {
-    let (word_items, last_bytes) = code_bytes.as_chunks::<8>();
-    let add_word = |code_hash: u64, code_word: u64| {
-        (code_hash.rotate_left(5) ^ code_word).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    let add_word = |code_hash: u64, word_bytes: [u8; 8]| {
+        (code_hash.rotate_left(5) ^ u64::from_le_bytes(word_bytes))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
     };
-    let code_hash = word_items
+    // Four hashes side by side: each step waits for the one before it.
+    let (piece_items, last_bytes) = code_bytes.as_chunks::<32>();
+    let mut lane_hashes = [code_bytes.len() as u64, 1, 2, 3];
+    for piece_bytes in piece_items {
+        let (word_items, _) = piece_bytes.as_chunks::<8>();
+        for (lane_hash, &word_bytes) in lane_hashes.iter_mut().zip(word_items) {
+            *lane_hash = add_word(*lane_hash, word_bytes);
+        }
+    }
+    let (word_items, last_bytes) = last_bytes.as_chunks::<8>();
+    let mut last_word = [0; 8];
+    last_word[..last_bytes.len()].copy_from_slice(last_bytes);
+    lane_hashes
         .iter()
-        .fold(code_bytes.len() as u64, |code_hash, &word_bytes| {
-            add_word(code_hash, u64::from_le_bytes(word_bytes))
-        });
-    last_bytes.iter().fold(code_hash, |code_hash, &code_byte| {
-        add_word(code_hash, u64::from(code_byte))
-    }) | 1
+        .map(|lane_hash| lane_hash.to_le_bytes())
+        .chain(word_items.iter().copied())
+        .chain([last_word])
+        .fold(0, add_word)
+        | 1
 }
 
 impl SharedWorld {
@@ -1142,7 +1162,18 @@ pub(crate) trait EvalHost {
     /// The value of the variable in `slot_index` of the scope that runs
     /// the code ([`ScriptValue::NoValue`] for none yet).
     fn read_scope_slot(&mut self, slot_index: u32) -> Result<ScriptValue, InstructionFailure>;
+    /// The variables the scope made by name, for code that can reach any
+    /// of them: it gives back those it leaves.
+    fn take_named_values(&mut self) -> Result<NamedValues, InstructionFailure>;
+    /// The one of them named `variable_name`, which the code gives back.
+    fn take_named_value(
+        &mut self,
+        variable_name: &[u8],
+    ) -> Result<Option<ScriptValue>, InstructionFailure>;
 }
+
+/// Variables made by name (`$$name = ...`).
+pub(crate) type NamedValues = NameMap<Box<[u8]>, ScriptValue>;
 
 /// A call with too few values for its function's parameters, as the
 /// function's own program describes it (a function code from `eval`
@@ -1377,7 +1408,7 @@ enum BlockExit {
 /// scope).
 struct NamedScope {
     call_depth: u32,
-    variable_map: NameMap<Box<[u8]>, ScriptValue>,
+    variable_map: NamedValues,
 }
 
 /// The text of a value used as a variable's name, as `echo` prints it.
@@ -5711,6 +5742,14 @@ impl<'run> ScriptInterpreter<'run> {
         }
     }
 
+    /// The variables the frame that runs made by name, if it made any.
+    fn find_named_scope(&mut self) -> Option<&mut NamedScope> {
+        let call_depth = self.call_depth;
+        self.named_scope_items
+            .last_mut()
+            .filter(|named_scope| named_scope.call_depth == call_depth)
+    }
+
     /// `unset` of the variable named `name_bytes` in the frame that runs,
     /// if it has one.
     fn unset_named_value(
@@ -5991,24 +6030,6 @@ impl<'run> ScriptInterpreter<'run> {
     ) -> Result<ScriptValue, InstructionFailure> {
         let running_file = &self.script_program.file_items[file_index as usize];
         let variable_names = Rc::clone(self.find_frame_names(frame_index));
-        let named_values: Vec<(Box<[u8]>, ScriptValue)> = self
-            .named_scope_items
-            .last()
-            .filter(|named_scope| named_scope.call_depth == self.call_depth)
-            .map(|named_scope| {
-                named_scope
-                    .variable_map
-                    .iter()
-                    .map(|(variable_name, variable_value)| {
-                        (variable_name.clone(), variable_value.clone())
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let eval_scope = EvalScope {
-            variable_names,
-            named_values,
-        };
         let shared_world = Rc::clone(&self.shared_world);
         let random_seed = self.random_source.pick_number(0, i64::MAX) as u64;
         let eval_place = EvalPlace {
@@ -6022,13 +6043,23 @@ impl<'run> ScriptInterpreter<'run> {
             random_seed,
             code_source,
             &eval_place,
-            eval_scope,
+            &variable_names,
         )?;
         for (error_level, error_message) in eval_outcome.message_items {
             self.add_message(error_level, error_message);
         }
         for (variable_slot, left_value) in eval_outcome.slot_values {
             self.slot_cells[variable_slot as usize] = left_value;
+        }
+        if let Some(left_values) = eval_outcome.left_values {
+            match self.find_named_scope() {
+                Some(named_scope) => named_scope.variable_map = left_values,
+                None if left_values.is_empty() => {}
+                None => self.named_scope_items.push(NamedScope {
+                    call_depth: self.call_depth,
+                    variable_map: left_values,
+                }),
+            }
         }
         for (variable_name, made_value) in eval_outcome.made_values {
             self.write_named_value(variable_name.into_vec(), frame_index, made_value)?;
@@ -7755,14 +7786,6 @@ pub(crate) struct EvalPlace<'place> {
     pub(crate) line_number: u32,
 }
 
-/// The variables of the scope that runs `eval`, which the code shares.
-pub(crate) struct EvalScope {
-    /// Its variables' names, by slot.
-    pub(crate) variable_names: Rc<ScopeNames>,
-    /// The variables it made by name.
-    pub(crate) named_values: Vec<(Box<[u8]>, ScriptValue)>,
-}
-
 /// What the code `eval` ran leaves.
 pub(crate) struct EvalOutcome {
     /// What `eval` gives.
@@ -7773,6 +7796,9 @@ pub(crate) struct EvalOutcome {
     /// The variables it made, by name, and what it left in those the scope
     /// made by name.
     pub(crate) made_values: Vec<(Box<[u8]>, ScriptValue)>,
+    /// What the variables [`EvalHost::take_named_values`] gave are now;
+    /// `None` when the code took none of them.
+    pub(crate) left_values: Option<NamedValues>,
     /// PHP's warnings for it (an include whose file can't be read), by
     /// level, for its place.
     pub(crate) message_items: Vec<(i64, String)>,
@@ -7780,21 +7806,23 @@ pub(crate) struct EvalOutcome {
 
 /// `eval(code_value)`, which `eval_host` runs at `eval_place`: the code
 /// is read and checked now, its functions are declared, and it runs in
-/// an interpreter of its own, with a copy of the scope's variables.
+/// an interpreter of its own, with a copy of the scope's variables, whose
+/// names `scope_names` has by slot.
 pub(crate) fn run_eval_in(
     eval_host: &mut dyn EvalHost,
     shared_world: &Rc<RefCell<SharedWorld>>,
     random_seed: u64,
     code_source: CodeSource<'_>,
     eval_place: &EvalPlace<'_>,
-    eval_scope: EvalScope,
+    scope_names: &Rc<ScopeNames>,
 ) -> Result<EvalOutcome, InstructionFailure> {
-    let variable_count = eval_scope.variable_names.count_names();
+    let variable_count = scope_names.count_names();
     let mut value_buffer = ValueBuffer::default();
     let nothing_done = |given_value| EvalOutcome {
         eval_value: given_value,
         slot_values: Vec::new(),
         made_values: Vec::new(),
+        left_values: None,
         message_items: Vec::new(),
     };
     let notice_list = NoticeList::default();
@@ -7806,11 +7834,10 @@ pub(crate) fn run_eval_in(
             if code_bytes.is_empty() {
                 return Ok(nothing_done(ScriptValue::BooleanValue(false)));
             }
-            let kept_program = shared_world.borrow().find_eval_program(
-                code_bytes,
-                eval_place,
-                &eval_scope.variable_names,
-            );
+            let kept_program =
+                shared_world
+                    .borrow()
+                    .find_eval_program(code_bytes, eval_place, scope_names);
             let prepared_program = match kept_program {
                 Some(prepared_program) => prepared_program,
                 None => {
@@ -7826,22 +7853,17 @@ pub(crate) fn run_eval_in(
                         &open_eval_code(code_bytes),
                         &code_name,
                         (&code_path, &code_path),
-                        &eval_scope.variable_names,
+                        scope_names,
                     );
                     let prepared_program = Rc::new(match direct_program {
                         Some((eval_program, bytecode_program)) => {
                             prepare_bytecode(eval_program, bytecode_program)
                         }
                         None => prepare_program(
-                            read_eval_code(
-                                code_bytes,
-                                &code_name,
-                                &code_path,
-                                &eval_scope.variable_names,
-                            )
-                            .map_err(|script_error| {
-                                stop_at_reading(script_error, code_path.clone())
-                            })?,
+                            read_eval_code(code_bytes, &code_name, &code_path, scope_names)
+                                .map_err(|script_error| {
+                                    stop_at_reading(script_error, code_path.clone())
+                                })?,
                         ),
                     });
                     if shared_world.borrow_mut().is_eval_repeated(code_bytes) {
@@ -7851,7 +7873,7 @@ pub(crate) fn run_eval_in(
                                 file_name: String::from(eval_place.file_name),
                                 file_path: String::from(eval_place.file_path),
                                 line_number: eval_place.line_number,
-                                variable_names: Rc::clone(&eval_scope.variable_names),
+                                variable_names: Rc::clone(scope_names),
                             },
                             Rc::clone(&prepared_program),
                         );
@@ -7881,7 +7903,7 @@ pub(crate) fn run_eval_in(
                 let shown_name = String::from_utf8_lossy(&path_bytes[..zero_offset]).into_owned();
                 return fail_include(include_kind, (&shown_name, &shown_name), None);
             }
-            let include_name = String::from_utf8_lossy(path_bytes).into_owned();
+            let include_name = copy_path_text(path_bytes);
             let include_path = resolve_include_path(eval_place.file_path, &include_name);
             let (real_path, was_included) = {
                 let shared_world = &mut *shared_world.borrow_mut();
@@ -7931,7 +7953,7 @@ pub(crate) fn run_eval_in(
                 &source_bytes,
                 &file_name,
                 (&include_path, &real_path),
-                &eval_scope.variable_names,
+                scope_names,
             );
             let included_program = match direct_program {
                 Some((included_program, bytecode_program)) => {
@@ -7942,7 +7964,7 @@ pub(crate) fn run_eval_in(
                         &source_bytes,
                         &file_name,
                         (&include_path, &real_path),
-                        &eval_scope.variable_names,
+                        scope_names,
                     )
                     .map_err(|script_error| {
                         stop_at_reading(script_error, String::from(&*real_path))
@@ -7966,14 +7988,41 @@ pub(crate) fn run_eval_in(
     declare_eval_functions(eval_host, shared_world, &prepared_program)?;
     // Only the scope's variables the code can reach are copied: all of
     // them when it finds variables by name.
-    let shared_slots: Vec<u32> = match &prepared_program.script_program.shared_slot_items {
-        Some(shared_slots) => shared_slots.clone(),
-        None => (0..variable_count as u32).collect(),
+    let shared_slot_items = prepared_program.script_program.shared_slot_items.as_deref();
+    let shared_count = shared_slot_items.map_or(variable_count, <[u32]>::len);
+    let find_shared_slot = |shared_index: usize| {
+        shared_slot_items.map_or(shared_index as u32, |shared_slots| {
+            shared_slots[shared_index]
+        })
     };
-    let mut shared_values = Vec::with_capacity(shared_slots.len());
-    for &slot_index in &shared_slots {
-        shared_values.push(eval_host.read_scope_slot(slot_index)?);
+    let mut slot_cells = create_first_cells(&prepared_program);
+    for shared_index in 0..shared_count {
+        let slot_index = find_shared_slot(shared_index);
+        slot_cells[slot_index as usize] = eval_host.read_scope_slot(slot_index)?;
     }
+    // Those the scope made by name: all of them when the code finds
+    // variables by name, or else those it names itself. These are slots of
+    // the code's, which start with their values.
+    let mut named_values = match shared_slot_items {
+        None => Some(eval_host.take_named_values()?),
+        Some(_) => None,
+    };
+    let mut given_slots: Vec<usize> = Vec::new();
+    for (slot_index, variable_name) in prepared_program
+        .script_program
+        .variable_names
+        .list_own_names()
+    {
+        let given_value = match &mut named_values {
+            Some(named_values) => named_values.remove(variable_name.as_bytes()),
+            None => eval_host.take_named_value(variable_name.as_bytes())?,
+        };
+        if let Some(given_value) = given_value {
+            slot_cells[slot_index] = given_value;
+            given_slots.push(slot_index);
+        }
+    }
+    let takes_named_values = named_values.is_some();
     enter_nesting(shared_world)?;
     let mut random_source = RandomSource::create_from_seed(random_seed);
     let mut nested_interpreter = create_interpreter(
@@ -7982,33 +8031,15 @@ pub(crate) fn run_eval_in(
         OutputTarget::OutputBuffer(Vec::new()),
         Some(eval_host),
         Rc::clone(shared_world),
+        slot_cells,
     );
-    for (&slot_index, shared_value) in shared_slots.iter().zip(shared_values) {
-        nested_interpreter.slot_cells[slot_index as usize] = shared_value;
-    }
-    // Those the scope made by name that are slots of the code's.
-    let mut given_slots: BTreeSet<usize> = BTreeSet::new();
-    if !eval_scope.named_values.is_empty() {
-        let mut variable_map: NameMap<Box<[u8]>, ScriptValue> =
-            eval_scope.named_values.into_iter().collect();
-        // A variable the scope made by name (`$$name = ...`) that the code
-        // names itself is one of the code's slots: it starts with the value.
-        for (slot_index, variable_name) in prepared_program
-            .script_program
-            .variable_names
-            .list_own_names()
-        {
-            if let Some(made_value) = variable_map.remove(variable_name.as_bytes()) {
-                nested_interpreter.slot_cells[slot_index] = made_value;
-                given_slots.insert(slot_index);
-            }
-        }
-        if !variable_map.is_empty() {
-            nested_interpreter.named_scope_items.push(NamedScope {
-                call_depth: 0,
-                variable_map,
-            });
-        }
+    if let Some(variable_map) = named_values
+        && !variable_map.is_empty()
+    {
+        nested_interpreter.named_scope_items.push(NamedScope {
+            call_depth: 0,
+            variable_map,
+        });
     }
     let run_result = nested_interpreter.run_block(0);
     let flush_result = nested_interpreter.flush_to_host();
@@ -8033,29 +8064,38 @@ pub(crate) fn run_eval_in(
         .file_return_value
         .take()
         .unwrap_or(value_when_none);
-    let mut left_values = core::mem::take(&mut nested_interpreter.slot_cells);
-    let mut made_values: Vec<(Box<[u8]>, ScriptValue)> = nested_interpreter
+    let mut left_cells = core::mem::take(&mut nested_interpreter.slot_cells);
+    let mut made_values: Vec<(Box<[u8]>, ScriptValue)> = Vec::new();
+    let left_values = nested_interpreter
         .named_scope_items
         .pop()
         .filter(|named_scope| named_scope.call_depth == 0)
-        .map(|named_scope| named_scope.variable_map.into_iter().collect())
+        .map(|named_scope| named_scope.variable_map)
         .unwrap_or_default();
+    let left_values = if takes_named_values {
+        Some(left_values)
+    } else {
+        made_values.extend(left_values);
+        None
+    };
     drop(nested_interpreter);
-    let slot_values = shared_slots
-        .iter()
-        .map(|&slot_index| {
+    let slot_values = (0..shared_count)
+        .map(|shared_index| {
+            let slot_index = find_shared_slot(shared_index);
             let left_value =
-                core::mem::replace(&mut left_values[slot_index as usize], ScriptValue::NoValue);
+                core::mem::replace(&mut left_cells[slot_index as usize], ScriptValue::NoValue);
             (slot_index, left_value)
         })
         .collect();
     let eval_names = &prepared_program.script_program.variable_names;
-    left_values.truncate(eval_names.count_names());
+    left_cells.truncate(eval_names.count_names());
     for ((slot_index, variable_name), left_value) in eval_names
         .list_own_names()
-        .zip(left_values.drain(variable_count..))
+        .zip(left_cells.drain(variable_count..))
     {
-        if !matches!(left_value, ScriptValue::NoValue) || given_slots.contains(&slot_index) {
+        if !matches!(left_value, ScriptValue::NoValue)
+            || given_slots.binary_search(&slot_index).is_ok()
+        {
             made_values.push((variable_name.as_bytes().into(), left_value));
         }
     }
@@ -8063,6 +8103,7 @@ pub(crate) fn run_eval_in(
         eval_value,
         slot_values,
         made_values,
+        left_values,
         message_items: Vec::new(),
     })
 }
@@ -8090,12 +8131,21 @@ pub(crate) fn call_eval_function(
         OutputTarget::OutputBuffer(Vec::new()),
         Some(eval_host),
         Rc::clone(shared_world),
+        create_first_cells(&prepared_program),
     );
     let call_result = nested_interpreter.call_function_now(function_index, argument_values);
     let flush_result = nested_interpreter.flush_to_host();
     shared_world.borrow_mut().nesting_depth -= 1;
     flush_result.map_err(InstructionFailure::RunStopped)?;
     call_result
+}
+
+/// A path's text; U+FFFD for bytes that aren't UTF-8.
+pub(crate) fn copy_path_text(path_bytes: &[u8]) -> String {
+    match core::str::from_utf8(path_bytes) {
+        Ok(path_text) => path_text.into(),
+        Err(_) => String::from_utf8_lossy(path_bytes).into_owned(),
+    }
 }
 
 /// Stops the script with an error that has its place.
@@ -8187,6 +8237,22 @@ impl EvalHost for ScriptInterpreter<'_> {
 
     fn read_scope_slot(&mut self, slot_index: u32) -> Result<ScriptValue, InstructionFailure> {
         Ok(self.slot_cells[slot_index as usize].clone())
+    }
+
+    fn take_named_values(&mut self) -> Result<NamedValues, InstructionFailure> {
+        Ok(self
+            .find_named_scope()
+            .map(|named_scope| core::mem::take(&mut named_scope.variable_map))
+            .unwrap_or_default())
+    }
+
+    fn take_named_value(
+        &mut self,
+        variable_name: &[u8],
+    ) -> Result<Option<ScriptValue>, InstructionFailure> {
+        Ok(self
+            .find_named_scope()
+            .and_then(|named_scope| named_scope.variable_map.remove(variable_name)))
     }
 
     fn find_host_function(&mut self, lower_name: &[u8]) -> bool {
@@ -8299,6 +8365,7 @@ fn fail_include(
         eval_value: ScriptValue::BooleanValue(false),
         slot_values: Vec::new(),
         made_values: Vec::new(),
+        left_values: None,
         message_items,
     })
 }
@@ -8414,7 +8481,7 @@ fn create_constant_value(script_constant: &ScriptConstant) -> ScriptValue {
         ValueView::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
         // A string written in the script is small next to the limit, which
         // can only be reached at run time.
-        ValueView::TextBytes(text_bytes) => TextValue::create_text(text_bytes.to_vec())
+        ValueView::TextBytes(text_bytes) => TextValue::create_joined(text_bytes, b"")
             .map_or(ScriptValue::NullValue, ScriptValue::TextString),
     }
 }
@@ -8771,8 +8838,12 @@ fn create_run_block(
     // A call whose values are slots, all passed one after the other: the
     // whole call at its StartCall. The PassArgument and FinishCall stay,
     // to explain a failure; nothing jumps to them.
-    for start_index in 0..instruction_items.len() {
-        if let CodeInstruction::StartCall { function_index } = instruction_items[start_index]
+    let has_direct_calls = direct_call_items.iter().any(Option::is_some);
+    for (start_index, code_instruction) in instruction_items.iter().enumerate() {
+        if !has_direct_calls {
+            break;
+        }
+        if let &CodeInstruction::StartCall { function_index } = code_instruction
             && let Some(direct_call) = direct_call_items[function_index as usize]
             && let Some(direct_instruction) =
                 create_direct_call(&instruction_items[start_index..], start_index, direct_call)
@@ -9089,21 +9160,26 @@ impl CompareParts {
 /// step, with what the `if` and its `else` do when each is one small step.
 /// Then two comparisons joined by `&&` or `||`. The steps after them stay.
 fn add_loop_end_steps(run_instruction_items: &mut [RunInstruction], joined_range: &Range<usize>) {
-    let single_items = run_instruction_items.to_vec();
+    // The steps as they were, once one is joined.
+    let mut kept_items: Option<Vec<RunInstruction>> = None;
     for test_index in joined_range.clone() {
+        let single_items = kept_items.as_deref().unwrap_or(run_instruction_items);
         let Some(first_compare) = CompareParts::find_compare(single_items.get(test_index)) else {
             continue;
         };
         let joined_instruction = match CompareParts::find_compare(single_items.get(test_index + 1))
         {
             Some(second_compare) => {
-                join_two_compares(&single_items, test_index, first_compare, second_compare)
+                join_two_compares(single_items, test_index, first_compare, second_compare)
             }
             None => None,
         };
         if let Some(joined_instruction) =
-            joined_instruction.or_else(|| join_loop_end(&single_items, test_index, first_compare))
+            joined_instruction.or_else(|| join_loop_end(single_items, test_index, first_compare))
         {
+            if kept_items.is_none() {
+                kept_items = Some(run_instruction_items.to_vec());
+            }
             run_instruction_items[test_index] = joined_instruction;
         }
     }

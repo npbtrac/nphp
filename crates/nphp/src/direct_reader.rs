@@ -139,14 +139,9 @@ fn find_unset_scope(direct_tokens: &DirectTokens) -> Option<UnsetScope> {
         reaches_any_variable: direct_tokens.has_include,
         ..UnsetScope::default()
     };
-    if !direct_tokens.has_unset {
-        return Some(unset_scope);
-    }
     let token_items = &direct_tokens.token_items;
-    for (token_index, direct_token) in token_items.iter().enumerate() {
-        if direct_token.word_kind != word!("unset") {
-            continue;
-        }
+    for &token_index in &direct_tokens.unset_token_items {
+        let token_index = token_index as usize;
         let open_token = token_items.get(token_index + 1)?;
         if !open_token.is_mark(mark!("(")) {
             return None;
@@ -541,14 +536,13 @@ impl<'code> DirectReader<'code> {
         self.ends_value_at(token_index) || self.token_items[token_index].is_mark(mark!(":"))
     }
 
-    /// The bytes of a string's token.
-    fn copy_text(&self, text_token: DirectToken) -> Vec<u8> {
-        match text_token.token_kind {
-            DirectKind::OwnedText => {
-                self.owned_text_items[text_token.token_number as usize].clone()
-            }
-            _ => self.source_bytes[text_token.find_range()].to_vec(),
-        }
+    /// The operand for a string's token.
+    fn add_text_token(&mut self, text_token: DirectToken) -> ValueOperand {
+        let text_bytes = match text_token.token_kind {
+            DirectKind::OwnedText => &self.owned_text_items[text_token.token_number as usize][..],
+            _ => &self.source_bytes[text_token.find_range()],
+        };
+        self.block_compiler.add_text(text_bytes)
     }
 
     /// The text of a name's token.
@@ -1734,11 +1728,8 @@ impl DirectReader<'_> {
                 ValueOperand::ConstantValue(first_token.token_number as i64),
             ),
             DirectKind::SourceText | DirectKind::OwnedText if is_plain => {
-                let text_bytes = self.copy_text(first_token);
-                PendingValue::create_written(
-                    self.block_compiler
-                        .add_constant(ScriptConstant::TextBytes(text_bytes)),
-                )
+                let value_operand = self.add_text_token(first_token);
+                PendingValue::create_written(value_operand)
             }
             DirectKind::CastMark => return self.read_cast(first_token),
             DirectKind::PunctuationMark => {
@@ -2022,11 +2013,8 @@ impl DirectReader<'_> {
             }
             DirectKind::SourceText | DirectKind::OwnedText => {
                 self.skip_token();
-                let text_bytes = self.copy_text(first_token);
-                Some(PendingValue::create_written(
-                    self.block_compiler
-                        .add_constant(ScriptConstant::TextBytes(text_bytes)),
-                ))
+                let value_operand = self.add_text_token(first_token);
+                Some(PendingValue::create_written(value_operand))
             }
             DirectKind::TemplateStart => self.read_template(),
             DirectKind::PunctuationMark => match first_token.find_mark() {
@@ -2222,9 +2210,7 @@ impl DirectReader<'_> {
         if is_php_constant(constant_name) {
             return None;
         }
-        let name_operand = self
-            .block_compiler
-            .add_constant(ScriptConstant::TextBytes(constant_name.to_vec()));
+        let name_operand = self.block_compiler.add_text(constant_name);
         let cache_index = self.block_compiler.constant_site_count;
         self.block_compiler.constant_site_count += 1;
         let line_number = name_token.line_number;
@@ -2271,9 +2257,7 @@ impl DirectReader<'_> {
                 is_called: true,
             });
         }
-        let name_operand = self
-            .block_compiler
-            .add_constant(ScriptConstant::TextBytes(function_name.as_bytes().to_vec()));
+        let name_operand = self.block_compiler.add_text(function_name.as_bytes());
         self.read_found_call(
             PendingValue::create_written(name_operand),
             name_token.line_number,
@@ -2596,15 +2580,10 @@ impl DirectReader<'_> {
                         read_line: variable_token.line_number,
                     }
                 }
-                None => {
-                    let text_bytes = self.copy_text(part_token);
-                    CompiledValue {
-                        value_operand: self
-                            .block_compiler
-                            .add_constant(ScriptConstant::TextBytes(text_bytes)),
-                        read_line: 0,
-                    }
-                }
+                None => CompiledValue {
+                    value_operand: self.add_text_token(part_token),
+                    read_line: 0,
+                },
             };
             waiting_count += 1;
         }

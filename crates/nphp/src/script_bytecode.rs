@@ -16,7 +16,7 @@
 //! runs the function.
 
 use crate::php_messages::NoticeList;
-use crate::scope_names::ScopeNames;
+use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
     AssignTarget, CombineOperator, FixedKind, IncludeKind, LogicOperator, MatchArm, NameMap,
     ScriptConstant, ScriptExpression, ScriptProgram, ScriptStatement, SwitchCase, TemplatePart,
@@ -803,8 +803,11 @@ struct CompiledValue {
 struct BlockCompiler {
     text_items: Vec<Vec<u8>>,
     constant_items: Vec<ScriptConstant>,
-    /// Where each constant item is, by [`find_constant_key`].
-    constant_index_map: NameMap<(u8, u64), u32>,
+    /// The key of each constant item ([`find_constant_key`]), by index.
+    constant_key_items: Vec<u64>,
+    /// Where each constant item is, by its key, once there are
+    /// [`MAPPED_CONSTANT_COUNT`].
+    constant_index_map: NameMap<u64, u32>,
     slot_count: u32,
     instruction_items: Vec<CodeInstruction>,
     place_items: Vec<InstructionPlace>,
@@ -1253,6 +1256,7 @@ pub fn find_character_jump(
 }
 
 /// Where a jump goes; `None` for an instruction that isn't one.
+#[inline]
 pub fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
     match code_instruction {
         CodeInstruction::JumpTo { target_index }
@@ -1689,6 +1693,7 @@ impl BlockCompiler {
         BlockCompiler {
             text_items: Vec::new(),
             constant_items: Vec::new(),
+            constant_key_items: Vec::new(),
             constant_index_map: NameMap::default(),
             slot_count: variable_count,
             instruction_items: Vec::new(),
@@ -1855,40 +1860,59 @@ impl BlockCompiler {
         ValueOperand::ConstantItem(self.find_constant_index(script_constant))
     }
 
+    /// The operand for a string written in the script: no memory is taken
+    /// for one that is there already.
+    fn add_text(&mut self, text_bytes: &[u8]) -> ValueOperand {
+        let constant_key = find_text_key(text_bytes);
+        let same_index = self.find_same_constant(constant_key, |known_constant| {
+            matches!(known_constant, ScriptConstant::TextBytes(known_bytes)
+                if *known_bytes == text_bytes)
+        });
+        ValueOperand::ConstantItem(same_index.unwrap_or_else(|| {
+            self.push_constant(ScriptConstant::TextBytes(text_bytes.to_vec()), constant_key)
+        }))
+    }
+
     /// The constant item of a value written in the script, made when
     /// there is none yet.
     fn find_constant_index(&mut self, script_constant: ScriptConstant) -> u32 {
-        let constant_index = self.constant_items.len() as u32;
-        // A few are compared one by one, which takes less than a map.
-        if self.constant_items.len() < MAPPED_CONSTANT_COUNT {
-            if let Some(same_index) = self
-                .constant_items
-                .iter()
-                .position(|known_constant| is_same_constant(known_constant, &script_constant))
-            {
-                return same_index as u32;
-            }
-            self.constant_items.push(script_constant);
-            return constant_index;
-        }
-        if self.constant_index_map.is_empty() {
-            self.constant_index_map = self
-                .constant_items
-                .iter()
-                .zip(0..)
-                .map(|(known_constant, known_index)| {
-                    (find_constant_key(known_constant), known_index)
-                })
-                .collect();
-        }
         let constant_key = find_constant_key(&script_constant);
-        if let Some(&same_index) = self.constant_index_map.get(&constant_key)
-            && is_same_constant(&self.constant_items[same_index as usize], &script_constant)
-        {
-            return same_index;
+        self.find_same_constant(constant_key, |known_constant| {
+            is_same_constant(known_constant, &script_constant)
+        })
+        .unwrap_or_else(|| self.push_constant(script_constant, constant_key))
+    }
+
+    /// The constant item with this key for which `is_same` holds.
+    fn find_same_constant(
+        &self,
+        constant_key: u64,
+        is_same: impl Fn(&ScriptConstant) -> bool,
+    ) -> Option<u32> {
+        // A few keys are compared one by one, which takes less than a map.
+        if self.constant_items.len() < MAPPED_CONSTANT_COUNT {
+            return (0..)
+                .zip(&self.constant_key_items)
+                .find(|&(known_index, &known_key)| {
+                    known_key == constant_key && is_same(&self.constant_items[known_index as usize])
+                })
+                .map(|(known_index, _)| known_index);
         }
+        self.constant_index_map
+            .get(&constant_key)
+            .copied()
+            .filter(|&known_index| is_same(&self.constant_items[known_index as usize]))
+    }
+
+    fn push_constant(&mut self, script_constant: ScriptConstant, constant_key: u64) -> u32 {
+        let constant_index = self.constant_items.len() as u32;
         self.constant_items.push(script_constant);
-        self.constant_index_map.insert(constant_key, constant_index);
+        self.constant_key_items.push(constant_key);
+        if self.constant_items.len() == MAPPED_CONSTANT_COUNT {
+            self.constant_index_map = self.constant_key_items.iter().copied().zip(0..).collect();
+        } else if self.constant_items.len() > MAPPED_CONSTANT_COUNT {
+            self.constant_index_map.insert(constant_key, constant_index);
+        }
         constant_index
     }
 
@@ -4685,25 +4709,17 @@ pub fn view_constant(script_constant: &ScriptConstant) -> ValueView<'_> {
 
 /// How many different constants a program has before they are found by a
 /// map.
-const MAPPED_CONSTANT_COUNT: usize = 24;
+const MAPPED_CONSTANT_COUNT: usize = 48;
 
-/// A constant's kind and its number, or a hash of its bytes: two strings
-/// may have the same key, and then the second is a new item each time.
-fn find_constant_key(script_constant: &ScriptConstant) -> (u8, u64) {
+/// A number for a constant: two different ones may have the same, and then,
+/// in a map, the second is a new item each time.
+fn find_constant_key(script_constant: &ScriptConstant) -> u64 {
     match script_constant {
-        ScriptConstant::NullValue => (0, 0),
-        ScriptConstant::BooleanValue(is_true) => (1, u64::from(*is_true)),
-        ScriptConstant::IntegerNumber(integer_value) => (2, *integer_value as u64),
-        ScriptConstant::FloatNumber(float_value) => (3, float_value.to_bits()),
-        // FNV-1a.
-        ScriptConstant::TextBytes(text_bytes) => (
-            4,
-            text_bytes
-                .iter()
-                .fold(0xCBF2_9CE4_8422_2325, |text_hash, &text_byte| {
-                    (text_hash ^ u64::from(text_byte)).wrapping_mul(0x100_0000_01B3)
-                }),
-        ),
+        ScriptConstant::NullValue => 1,
+        ScriptConstant::BooleanValue(is_true) => 2 + u64::from(*is_true),
+        ScriptConstant::IntegerNumber(integer_value) => *integer_value as u64,
+        ScriptConstant::FloatNumber(float_value) => float_value.to_bits(),
+        ScriptConstant::TextBytes(text_bytes) => find_text_key(text_bytes),
     }
 }
 

@@ -7,11 +7,11 @@
 
 /// Defines [`MarkKind`] from each mark's name and text.
 macro_rules! define_marks {
-    ($($mark_name:ident $mark_text:literal,)*) => {
+    ($($(#[$mark_comment:meta])* $mark_name:ident $mark_text:literal,)*) => {
         /// An operator or a mark nphp understands.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub enum MarkKind {
-            $($mark_name,)*
+            $($(#[$mark_comment])* $mark_name,)*
         }
 
         impl MarkKind {
@@ -26,6 +26,8 @@ macro_rules! define_marks {
 }
 
 define_marks! {
+    /// What a token that is no mark has.
+    NoMark "",
     PowerAssign "**=",
     ShiftLeftAssign "<<=",
     ShiftRightAssign ">>=",

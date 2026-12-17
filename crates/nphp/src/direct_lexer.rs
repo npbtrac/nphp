@@ -41,7 +41,7 @@ pub enum DirectKind {
 #[derive(Debug, Clone, Copy)]
 pub struct DirectToken {
     pub token_kind: DirectKind,
-    /// The mark it is; another token's says nothing.
+    /// The mark it is; [`MarkKind::NoMark`] for another token.
     mark_kind: MarkKind,
     /// The word it is, when PHP gives it a meaning.
     pub word_kind: WordKind,
@@ -54,13 +54,13 @@ const _: () = assert!(size_of::<DirectToken>() == 16);
 impl DirectToken {
     #[inline(always)]
     pub fn is_mark(&self, mark_kind: MarkKind) -> bool {
-        self.token_kind == DirectKind::PunctuationMark && self.mark_kind == mark_kind
+        self.mark_kind == mark_kind
     }
 
     /// The mark it is, if it is one.
     #[inline(always)]
     pub fn find_mark(&self) -> Option<MarkKind> {
-        (self.token_kind == DirectKind::PunctuationMark).then_some(self.mark_kind)
+        (self.mark_kind != MarkKind::NoMark).then_some(self.mark_kind)
     }
 
     /// Where its text is in the source.
@@ -93,7 +93,8 @@ pub struct DirectTokens {
     pub has_include: bool,
     /// Whether it finds a variable by its name.
     pub finds_by_name: bool,
-    pub has_unset: bool,
+    /// The tokens that are `unset`, by index.
+    pub unset_token_items: Vec<u32>,
 }
 
 /// What the lexer is in: a string, or brackets to close.
@@ -147,11 +148,11 @@ pub fn read_direct_tokens(
         byte_offset: start_offset,
         line_number,
         direct_tokens: DirectTokens {
-            token_items: Vec::with_capacity(source_bytes.len() / 4 + 8),
+            token_items: Vec::with_capacity(source_bytes.len() / 3 + 8),
             owned_text_items: Vec::new(),
             has_include: false,
             finds_by_name: false,
-            has_unset: false,
+            unset_token_items: Vec::new(),
         },
         open_items: Vec::with_capacity(8),
         variable_names,
@@ -304,7 +305,11 @@ impl DirectLexer<'_> {
 
     #[inline(always)]
     fn push_value(&mut self, token_kind: DirectKind, token_number: u64) {
-        self.push_token(token_kind, (mark!(";"), WordKind::OTHER_NAME), token_number);
+        self.push_token(
+            token_kind,
+            (MarkKind::NoMark, WordKind::OTHER_NAME),
+            token_number,
+        );
     }
 
     fn open_bracket(&mut self, open_mark: MarkKind, close_mark: MarkKind, is_template: bool) {
@@ -457,7 +462,8 @@ impl DirectLexer<'_> {
             {
                 self.direct_tokens.has_include = true;
             } else if word_kind == word!("unset") {
-                self.direct_tokens.has_unset = true;
+                let token_index = self.direct_tokens.token_items.len() as u32;
+                self.direct_tokens.unset_token_items.push(token_index);
             } else if word_kind == word!("function") || word_kind == word!("eval") {
                 // The other reader's: no need to read on.
                 return None;
@@ -466,7 +472,7 @@ impl DirectLexer<'_> {
         self.byte_offset += name_length;
         self.push_token(
             DirectKind::NameWord,
-            (mark!(";"), word_kind),
+            (MarkKind::NoMark, word_kind),
             name_start as u64 | (name_length as u64) << 32,
         );
         Some(())
