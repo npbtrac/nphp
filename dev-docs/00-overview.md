@@ -699,11 +699,17 @@ it never does.
 **Script 4 does not keep its time limit since then** (2026-12-17). At
 first nphp took 4.1 times PHP's time in interpreter mode and 3.3 times
 in compiler mode: before, each turn's `eval` had the same text and nphp
-read it once, which hid how slowly nphp read new code. It reads, prepares
-and frees new code about three times faster since (the next rows of the
-table below), and takes 1.30 and 1.24 times PHP's time; the limits are
-0.8 and 0.5. What made it faster:
+read it once, which hid how slowly nphp read new code. It reads new code
+in less time than PHP since (the next rows of the table below), and takes
+0.88 and 0.92 times PHP's time; the limits are 0.8 and 0.5. What made it
+faster:
 
+- code that arrives while the script runs is read straight into
+  instructions, in one pass (`direct_lexer.rs`, `direct_reader.rs`), with
+  no tree in between. What that reader doesn't know (a function's
+  declaration, a mistake) goes to the other one, from the start. A test
+  reads thousands of random programs both ways, and the instructions must
+  be the same;
 - tokens borrow their text from the source, and keywords and operators
   are numbers (`source_words.rs`), not texts to compare;
 - code that arrives while the script runs shares the names of its
@@ -718,7 +724,9 @@ table below), and takes 1.30 and 1.24 times PHP's time; the limits are
 - the tokenizer reads names and blanks 16 bytes at a time, and finds a
   keyword by comparing one number;
 - a new time limit takes no system call when the last one is a few
-  milliseconds old: the timer's signal counts seconds.
+  milliseconds old: the timer's signal counts seconds;
+- every interpreter that runs a piece of code reads the same constants,
+  and a small table says for most names that they are none of PHP's.
 
 What each part of a turn takes, in microseconds, found by timing
 10,000 turns without the `eval`, with one that does nothing, with one
@@ -726,17 +734,15 @@ that returns at once, and whole:
 
 | | PHP | Interpreter mode | Compiler mode |
 | --- | --- | --- | --- |
-| the turn, without its `eval` | 16 | 22 | 18 |
-| starting an `eval` | 4 | 6 | 5 |
-| reading its code (2,300 bytes) | 51 | 58 | 50 |
-| running its code | 16 | 28 | 34 |
-| the whole turn | 87 | 114 | 108 |
-| the limit | | 70 | 44 |
+| the turn, without its `eval` | 16 | 19 | 17 |
+| starting an `eval` | 5 | 5 | 5 |
+| reading its code (2,300 bytes) | 52 | 33 | 32 |
+| running its code | 18 | 23 | 29 |
+| the whole turn | 90 | 80 | 82 |
+| the limit | | 72 | 45 |
 
-An `include` takes about 12 of them, twice a turn, against PHP's 10; the
-same `include` alone in a loop takes 5, and PHP's 4: in a turn this long,
-the processor's caches no longer hold the code that reads a file. Each
-other statement takes a little more than in PHP; none stands out.
+About 10 of them are Linux opening and reading the two included files.
+The rest of the time is spread over many small steps; none stands out.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
@@ -791,12 +797,17 @@ gave:
 | Script 3, the same | 965.6 ms, 17.4 MB | 371.8 ms, 2.7 MB (38.5% and 15.6%) | 208.8 ms, 176 KB (21.5% and 1.0%) |
 | Script 4, the same | 9,046 ms, 17.5 MB | 12,268 ms, 3.1 MB (135.6% and 17.7%) | 11,982 ms, 1.4 MB (132.4% and 8.2%) |
 | Script 4, with the tokenizer and the time limit made faster | 9,104 ms, 17.6 MB | 11,821 ms, 3.0 MB (130.0% and 17.3%) | 11,325 ms, 1.5 MB (124.2% and 8.2%) |
+| Script 1, with arriving code read straight into instructions (the same day) | 784.2 ms, 17.3 MB | 202.1 ms, 2.8 MB (26.1% and 16.1%) | 136.8 ms, 173 KB (17.2% and 1.0%) |
+| Script 3, the same | 994.0 ms, 17.4 MB | 381.3 ms, 2.8 MB (38.4% and 16.0%) | 214.4 ms, 179 KB (21.5% and 1.0%) |
+| Script 4, the same | 9,207 ms, 17.6 MB | 8,155 ms, 3.2 MB (88.3% and 18.1%) | 8,438 ms, 1.5 MB (91.9% and 8.6%) |
 
 Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
 for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries
 nphp's reader and interpreter for `eval`: 610,328 bytes, against
 77,181 before the change; Script 1's program, which uses none of epic
-15's features, is 68,182 bytes (68,525 before epic 15).
+15's features, is 68,182 bytes (68,525 before epic 15). With the
+reader of epic 17, story 7, Script 4's program is 1,301,656 bytes
+(1,206,792 just before it).
 
 Scripts 1 and 3 loop 25 million times since epic 17, story 4, and
 Script 4 100,000 times since story 6 (it does more in each turn with
@@ -1082,6 +1093,10 @@ crates/nphp/               the nphp program
                            as numbers
   src/script_reader.rs     the front end: reads and checks a script and
                            the files it includes into a ScriptProgram
+  src/direct_lexer.rs      both modes: splits code that arrives while the
+                           script runs into small tokens
+  src/direct_reader.rs     both modes: reads them straight into
+                           instructions
   src/script_program.rs    the ScriptProgram both modes take
   src/scope_names.rs       both modes: the names of a scope's variables
   src/name_hasher.rs       the hash of nphp's maps by name

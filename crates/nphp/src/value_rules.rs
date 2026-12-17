@@ -2144,6 +2144,58 @@ pub fn find_sorted_line(sorted_text: &str, wanted_line: &[u8]) -> bool {
     false
 }
 
+/// Says at once, for most names, that a list of lines doesn't have them,
+/// in letters of any case: most names a script uses are its own, and
+/// [`find_sorted_line`] looks at a dozen places for each.
+pub struct NameFilter {
+    /// One bit for each hash a line of the list has.
+    hash_bits: [u64; NameFilter::WORD_COUNT],
+}
+
+impl NameFilter {
+    const WORD_COUNT: usize = 256;
+    const START_HASH: u32 = 0x811C_9DC5;
+
+    /// The filter for `sorted_text`, worked out when nphp is compiled.
+    pub const fn create_filter(sorted_text: &str) -> NameFilter {
+        let text_bytes = sorted_text.as_bytes();
+        let mut hash_bits = [0; NameFilter::WORD_COUNT];
+        let mut name_hash = NameFilter::START_HASH;
+        let mut byte_index = 0;
+        while byte_index < text_bytes.len() {
+            if text_bytes[byte_index] == b'\n' {
+                let bit_index = NameFilter::find_bit(name_hash);
+                hash_bits[bit_index / 64] |= 1 << (bit_index % 64);
+                name_hash = NameFilter::START_HASH;
+            } else {
+                name_hash = NameFilter::add_byte(name_hash, text_bytes[byte_index]);
+            }
+            byte_index += 1;
+        }
+        NameFilter { hash_bits }
+    }
+
+    /// Whether the list may have `wanted_name`; `false` is sure.
+    pub fn may_have(&self, wanted_name: &[u8]) -> bool {
+        let name_hash = wanted_name
+            .iter()
+            .fold(NameFilter::START_HASH, |name_hash, &name_byte| {
+                NameFilter::add_byte(name_hash, name_byte)
+            });
+        let bit_index = NameFilter::find_bit(name_hash);
+        self.hash_bits[bit_index / 64] >> (bit_index % 64) & 1 == 1
+    }
+
+    /// Letters that differ only in case count as the same.
+    const fn add_byte(name_hash: u32, name_byte: u8) -> u32 {
+        (name_hash ^ (name_byte | 0x20) as u32).wrapping_mul(0x0100_0193)
+    }
+
+    const fn find_bit(name_hash: u32) -> usize {
+        ((name_hash ^ (name_hash >> 15)) as usize) % (NameFilter::WORD_COUNT * 64)
+    }
+}
+
 /// How many constants `define` may make, in both modes: past it, the
 /// script stops with an error instead of taking the machine's memory.
 pub const MAX_CONSTANTS: usize = 1 << 20;

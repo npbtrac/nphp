@@ -335,6 +335,15 @@ impl DirectLexer<'_> {
         let source_bytes = self.source_bytes;
         while let Some(&first_byte) = source_bytes.get(self.byte_offset) {
             match BYTE_CLASS_ITEMS[first_byte as usize] {
+                // Most blanks are one space between two words.
+                ByteClass::BlankByte
+                    if first_byte == b' '
+                        && source_bytes
+                            .get(self.byte_offset + 1)
+                            .is_some_and(|&next_byte| next_byte > b' ') =>
+                {
+                    self.byte_offset += 1;
+                }
                 ByteClass::BlankByte => {
                     let (blank_count, newline_count) =
                         measure_blank_bytes(&source_bytes[self.byte_offset..]);

@@ -37,8 +37,8 @@ use crate::source_lexer::{
 };
 use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, StepDirection, ValueView,
-    find_sorted_line,
+    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, NameFilter, StepDirection,
+    ValueView, find_sorted_line,
 };
 
 /// The largest file nphp reads: 64 MiB.
@@ -163,14 +163,17 @@ fn read_arriving_code(
 
 /// Whether PHP 8.5.13 has a built-in function of this name, in any case.
 pub fn is_php_constant(constant_name: &[u8]) -> bool {
-    find_sorted_line(PHP_CONSTANT_NAMES, constant_name)
+    static NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_CONSTANT_NAMES);
+    NAME_FILTER.may_have(constant_name) && find_sorted_line(PHP_CONSTANT_NAMES, constant_name)
 }
 
 pub fn is_php_function(function_name: &str) -> bool {
-    find_sorted_line(
-        PHP_FUNCTION_NAMES,
-        function_name.to_ascii_lowercase().as_bytes(),
-    )
+    static NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_FUNCTION_NAMES);
+    NAME_FILTER.may_have(function_name.as_bytes())
+        && find_sorted_line(
+            PHP_FUNCTION_NAMES,
+            function_name.to_ascii_lowercase().as_bytes(),
+        )
 }
 
 /// The variables of one scope: the script's own, or a function's.

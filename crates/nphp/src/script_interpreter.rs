@@ -400,6 +400,8 @@ fn prepare_bytecode(
         .chain(bytecode_program.place_path_items.iter().map(|place_path| {
             create_constant_value(&ScriptConstant::TextBytes(place_path.as_bytes().to_vec()))
         }))
+        // The last is what a value that isn't there counts as.
+        .chain([ScriptValue::NullValue])
         .collect();
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
     let run_block_items = bytecode_program
@@ -446,9 +448,8 @@ fn create_interpreter<'run>(
     shared_world: Rc<RefCell<SharedWorld>>,
 ) -> ScriptInterpreter<'run> {
     let bytecode_program = &prepared_program.bytecode_program;
-    let mut constant_values = prepared_program.constant_values.clone();
-    let null_operand = ValueOperand::ConstantItem(constant_values.len() as u32);
-    constant_values.push(ScriptValue::NullValue);
+    let constant_values = &prepared_program.constant_values[..];
+    let null_operand = ValueOperand::ConstantItem(constant_values.len() as u32 - 1);
     let nesting_level = shared_world.borrow().nesting_depth;
     ScriptInterpreter {
         script_program: &prepared_program.script_program,
@@ -2911,7 +2912,7 @@ struct ScriptInterpreter<'run> {
     /// The value of each variable and temporary value, by slot.
     slot_cells: Vec<ScriptValue>,
     /// The values written in the script, by constant index.
-    constant_values: Vec<ScriptValue>,
+    constant_values: &'run [ScriptValue],
     random_source: &'run mut RandomSource,
     output_target: OutputTarget<'run>,
     /// The calls started and not yet run, the last started last.
@@ -2983,7 +2984,7 @@ impl<'run> ScriptInterpreter<'run> {
     /// An operand's value; `None` for a variable with no value.
     #[inline(always)]
     fn view_operand(&self, value_operand: ValueOperand) -> Option<ValueView<'_>> {
-        view_operand_in(&self.slot_cells, &self.constant_values, value_operand)
+        view_operand_in(&self.slot_cells, self.constant_values, value_operand)
     }
 
     #[inline(always)]
@@ -4117,7 +4118,7 @@ impl<'run> ScriptInterpreter<'run> {
                     let next_index = find_next_index!();
                     match turn_compare_loop(
                         &mut self.slot_cells,
-                        &self.constant_values,
+                        self.constant_values,
                         run_instruction_items,
                         next_index - 1,
                     ) {
@@ -4139,7 +4140,7 @@ impl<'run> ScriptInterpreter<'run> {
                     let slot_cells = &mut self.slot_cells[..];
                     let is_taken = compare_test.test_jump(
                         slot_cells,
-                        &self.constant_values,
+                        self.constant_values,
                         left_slot,
                         right_value,
                     );
@@ -4170,7 +4171,7 @@ impl<'run> ScriptInterpreter<'run> {
                     let next_index = find_next_index!();
                     match turn_twice_loop(
                         &mut self.slot_cells,
-                        &self.constant_values,
+                        self.constant_values,
                         run_instruction_items,
                         next_index - 1,
                     ) {
@@ -4190,7 +4191,7 @@ impl<'run> ScriptInterpreter<'run> {
                 } => {
                     match first_test.test_jump(
                         &self.slot_cells,
-                        &self.constant_values,
+                        self.constant_values,
                         first_left,
                         first_right,
                     ) {
@@ -4202,7 +4203,7 @@ impl<'run> ScriptInterpreter<'run> {
                         Some(false)
                             if let Some(is_taken) = second_test.test_jump(
                                 &self.slot_cells,
-                                &self.constant_values,
+                                self.constant_values,
                                 second_left,
                                 second_right,
                             ) =>
@@ -5313,7 +5314,7 @@ impl<'run> ScriptInterpreter<'run> {
             CodeInstruction::EchoValue { echo_operand } => {
                 // Borrows the values only, so the output can be written.
                 let echo_view =
-                    view_operand_in(&self.slot_cells, &self.constant_values, echo_operand)
+                    view_operand_in(&self.slot_cells, self.constant_values, echo_operand)
                         .ok_or(InstructionFailure::UnsetOperand(0))?;
                 let mut value_buffer = ValueBuffer::default();
                 let echo_bytes = format_value(echo_view, &mut value_buffer, &self.notice_list);
