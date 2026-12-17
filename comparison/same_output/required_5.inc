@@ -1,5 +1,5 @@
 <?php
-// One of the five files a turn of Script 4 may require: a sum made by a loop.
+// One of the five files a turn of every_feature.php may require: a sum made by a loop.
 function work_required_5($given_number) {
     $step_total = 1;
     do {

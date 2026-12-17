@@ -93,12 +93,16 @@ fn check_same_answer(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer 
     program_answer
 }
 
+/// Adds a million random numbers from 1 to 10: about 5,500,000.
+const RANDOM_SUM_SCRIPT: &str = "<?php\n$sum = 0;\nfor ($i = 0; $i < 1000000; $i++) {\n    $sum = $sum + rand(1, 10);\n}\necho $sum;\n";
+
 #[test]
-fn compile_script_one() {
-    let test_folder = create_test_folder("script-one");
+fn compile_random_sum() {
+    let test_folder = create_test_folder("random-sum");
+    std::fs::write(test_folder.join("loop_sum.php"), RANDOM_SUM_SCRIPT).expect("a script");
     let program_path = test_folder.join("loop_sum");
     let compile_output = run_nphp_in(
-        &find_comparison_folder("script1"),
+        &test_folder,
         &[
             "compile",
             "loop_sum.php",
@@ -117,7 +121,7 @@ fn compile_script_one() {
         .parse()
         .expect("a whole number");
     assert!(
-        (137_340_000..=137_660_000).contains(&printed_sum),
+        (5_468_000..=5_532_000).contains(&printed_sum),
         "{printed_sum}"
     );
 }
@@ -125,14 +129,14 @@ fn compile_script_one() {
 /// The program reads view.php's text when it is compiled: it runs from
 /// any folder, with no PHP files next to it.
 #[test]
-fn compile_script_two() {
-    let test_folder = create_test_folder("script-two");
+fn compile_web_script() {
+    let test_folder = create_test_folder("web-script");
     let program_path = test_folder.join("index");
     let compile_output = run_nphp_in(
-        &find_comparison_folder("script2"),
+        &find_comparison_folder("."),
         &[
             "compile",
-            "index.php",
+            "script-web.php",
             "-o",
             program_path.to_str().expect("utf-8"),
         ],
@@ -805,17 +809,18 @@ fn refuse_like_interpreter_mode() {
     let _ = std::fs::remove_dir_all(&test_folder);
 }
 
-/// The compiled Script 1 stays a small program that sets aside little
+/// A compiled loop of random numbers stays a small program that sets aside little
 /// memory (epic 12, story 6: at most 25% of PHP's, about 4.2 MB): its
 /// file and the memory its ELF headers ask for are checked here, so a
 /// change can't quietly make it larger. Story 8's test measures the
 /// running program against PHP.
 #[test]
-fn keep_script_one_small() {
+fn keep_small_program() {
     let test_folder = create_test_folder("small");
+    std::fs::write(test_folder.join("loop_sum.php"), RANDOM_SUM_SCRIPT).expect("a script");
     let program_path = test_folder.join("loop_sum");
     let compile_output = run_nphp_in(
-        &find_comparison_folder("script1"),
+        &test_folder,
         &[
             "compile",
             "loop_sum.php",
@@ -832,7 +837,7 @@ fn keep_script_one_small() {
         // the pages it runs.
         // Epic 16, story 2 adds PHP's reports of errors, with their
         // stack traces. Epic 17 adds a string's characters and parts, and
-        // faster comparisons (14 KB); Script 1 runs none of them, so its
+        // faster comparisons (14 KB); this script runs none of them, so its
         // memory stays at about 160 KB.
         program_bytes.len() < 144 * 1024,
         "the file is {} bytes",

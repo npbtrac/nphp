@@ -1,4 +1,4 @@
-//! Script 2 on a web server (epic 12, story 7): `nphp serve <folder>` in
+//! The comparison's `script-web.php` on a web server (epic 12, story 7): `nphp serve <folder>` in
 //! interpreter mode and `./program --http|--fastcgi [host:]port` in
 //! compiler mode must give the same answers, over plain HTTP, over
 //! FastCGI, and behind nginx and Apache when they are installed. Compiled
@@ -59,13 +59,14 @@ fn create_test_folder(test_name: &str) -> PathBuf {
     test_folder
 }
 
-/// A copy of Script 2's folder, so a test can change its files.
-fn copy_script_two(test_name: &str) -> PathBuf {
+/// A folder with `script-web.php` as its `index.php`, and its view, so a
+/// test can change the files.
+fn copy_web_script(test_name: &str) -> PathBuf {
     let test_folder = create_test_folder(test_name);
-    let source_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../comparison/script2");
-    for file_name in ["index.php", "view.php"] {
-        std::fs::copy(source_folder.join(file_name), test_folder.join(file_name))
-            .expect("script 2's file");
+    let source_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../comparison");
+    for (source_name, file_name) in [("script-web.php", "index.php"), ("view.php", "view.php")] {
+        std::fs::copy(source_folder.join(source_name), test_folder.join(file_name))
+            .expect("the script's file");
     }
     test_folder
 }
@@ -209,13 +210,13 @@ fn send_http_get(server_port: u16, request_target: &str) -> String {
     String::from_utf8_lossy(&answer_bytes).into_owned()
 }
 
-/// Checks Script 2's page, `<strong> Value is N1` with N from 2 to 200;
+/// Checks the page of `script-web.php`, `<strong> Value is N1` with N from 2 to 200;
 /// gives N.
 fn check_script_two_body(body_text: &str) -> i64 {
     let number_text = body_text
         .strip_prefix("<strong> Value is ")
         .and_then(|rest_text| rest_text.strip_suffix('1'))
-        .unwrap_or_else(|| panic!("not Script 2's page: {body_text:?}"));
+        .unwrap_or_else(|| panic!("not the script's page: {body_text:?}"));
     let sum_value: i64 = number_text
         .parse()
         .unwrap_or_else(|_| panic!("not a number: {body_text:?}"));
@@ -237,7 +238,7 @@ fn find_status_line(answer_text: &str) -> &str {
 #[test]
 fn serve_script_two_over_http() {
     for serve_mode in BOTH_MODES {
-        let script_folder = copy_script_two(&format!("http-{serve_mode:?}"));
+        let script_folder = copy_web_script(&format!("http-{serve_mode:?}"));
         let running_server = start_server(&script_folder, serve_mode, "--http");
         let sum_items: Vec<i64> = (0..20)
             .map(|_| check_http_page(&send_http_get(running_server.server_port, "/")))
@@ -257,7 +258,7 @@ fn serve_script_two_over_http() {
 #[test]
 fn answer_http_errors() {
     for serve_mode in BOTH_MODES {
-        let script_folder = copy_script_two(&format!("http-errors-{serve_mode:?}"));
+        let script_folder = copy_web_script(&format!("http-errors-{serve_mode:?}"));
         std::fs::write(script_folder.join("notes.txt"), "not a script").expect("a file");
         let running_server = start_server(&script_folder, serve_mode, "--http");
         let server_port = running_server.server_port;
@@ -329,7 +330,7 @@ fn answer_http_errors() {
 #[test]
 fn answer_concurrent_requests() {
     for serve_mode in BOTH_MODES {
-        let script_folder = copy_script_two(&format!("concurrent-{serve_mode:?}"));
+        let script_folder = copy_web_script(&format!("concurrent-{serve_mode:?}"));
         let running_server = start_server(&script_folder, serve_mode, "--http");
         let server_port = running_server.server_port;
         // A client that sends nothing holds only its own connection.
@@ -354,7 +355,7 @@ fn answer_concurrent_requests() {
 #[test]
 fn answer_beside_silent_clients() {
     for serve_mode in BOTH_MODES {
-        let script_folder = copy_script_two(&format!("silent-{serve_mode:?}"));
+        let script_folder = copy_web_script(&format!("silent-{serve_mode:?}"));
         let running_server = start_server(&script_folder, serve_mode, "--http");
         let server_port = running_server.server_port;
         let silent_streams: Vec<TcpStream> = (0..40).map(|_| connect_server(server_port)).collect();
@@ -381,7 +382,7 @@ fn cut_off_slow_clients() {
         .into_iter()
         .map(|serve_mode| {
             std::thread::spawn(move || {
-                let script_folder = copy_script_two(&format!("slow-{serve_mode:?}"));
+                let script_folder = copy_web_script(&format!("slow-{serve_mode:?}"));
                 let running_server = start_server(&script_folder, serve_mode, "--http");
                 let mut tcp_stream = connect_server(running_server.server_port);
                 let start_time = Instant::now();
@@ -417,7 +418,7 @@ fn cut_off_slow_clients() {
 #[test]
 fn show_changes_by_mode() {
     for serve_mode in BOTH_MODES {
-        let script_folder = copy_script_two(&format!("change-{serve_mode:?}"));
+        let script_folder = copy_web_script(&format!("change-{serve_mode:?}"));
         let running_server = start_server(&script_folder, serve_mode, "--http");
         check_http_page(&send_http_get(running_server.server_port, "/"));
         std::fs::write(script_folder.join("view.php"), "<em>changed</em>").expect("a change");
@@ -537,7 +538,7 @@ fn check_cgi_page(answer_text: &str) -> i64 {
 #[test]
 fn serve_script_two_over_fastcgi() {
     for serve_mode in BOTH_MODES {
-        let script_folder = copy_script_two(&format!("fastcgi-{serve_mode:?}"));
+        let script_folder = copy_web_script(&format!("fastcgi-{serve_mode:?}"));
         let running_server = start_server(&script_folder, serve_mode, "--fastcgi");
         // Several requests on one kept connection, each answered alone.
         let mut tcp_stream = connect_server(running_server.server_port);
@@ -600,7 +601,7 @@ fn serve_script_two_over_fastcgi() {
 #[test]
 fn survive_hostile_fastcgi() {
     for serve_mode in BOTH_MODES {
-        let script_folder = copy_script_two(&format!("fastcgi-hostile-{serve_mode:?}"));
+        let script_folder = copy_web_script(&format!("fastcgi-hostile-{serve_mode:?}"));
         let running_server = start_server(&script_folder, serve_mode, "--fastcgi");
         let server_port = running_server.server_port;
         let full_request = create_fastcgi_request(1, false, "GET", "/index.php", b"");
@@ -641,7 +642,7 @@ fn survive_hostile_fastcgi() {
 
 #[test]
 fn refuse_wrong_server_arguments() {
-    let script_folder = copy_script_two("arguments");
+    let script_folder = copy_web_script("arguments");
     let program_path = compile_index(&script_folder);
     for argument_items in [
         &["--http"][..],
@@ -692,7 +693,7 @@ fn find_installed_program(program_name: &str) -> Option<PathBuf> {
         .find(|program_path| program_path.is_file())
 }
 
-/// Checks Script 2 through a web server on `web_port` that passes PHP
+/// Checks `script-web.php` through a web server on `web_port` that passes PHP
 /// requests to a FastCGI server.
 /// Waits until the web server takes connections; when it stops or never
 /// listens, fails with what it wrote to its logs in `log_folder`.
@@ -776,7 +777,7 @@ fn check_web_server(web_port: u16, web_name: &str, serve_mode: ServeMode) {
     );
 }
 
-/// Script 2 behind nginx, with kept FastCGI connections; skipped when
+/// `script-web.php` behind nginx, with kept FastCGI connections; skipped when
 /// nginx is not installed.
 #[test]
 fn serve_behind_nginx() {
@@ -785,7 +786,7 @@ fn serve_behind_nginx() {
         return;
     };
     for serve_mode in BOTH_MODES {
-        let script_folder = copy_script_two(&format!("nginx-{serve_mode:?}"));
+        let script_folder = copy_web_script(&format!("nginx-{serve_mode:?}"));
         let running_server = start_server(&script_folder, serve_mode, "--fastcgi");
         let nginx_folder = create_test_folder(&format!("nginx-conf-{serve_mode:?}"));
         let web_port = find_free_port();
@@ -829,7 +830,7 @@ fn serve_behind_nginx() {
     }
 }
 
-/// Script 2 behind Apache with mod_proxy_fcgi; skipped when Apache is not
+/// `script-web.php` behind Apache with mod_proxy_fcgi; skipped when Apache is not
 /// installed.
 #[test]
 fn serve_behind_apache() {
@@ -852,7 +853,7 @@ fn serve_behind_apache() {
         return;
     };
     for serve_mode in BOTH_MODES {
-        let script_folder = copy_script_two(&format!("apache-{serve_mode:?}"));
+        let script_folder = copy_web_script(&format!("apache-{serve_mode:?}"));
         let running_server = start_server(&script_folder, serve_mode, "--fastcgi");
         let apache_folder = create_test_folder(&format!("apache-conf-{serve_mode:?}"));
         let web_port = find_free_port();

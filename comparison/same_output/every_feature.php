@@ -1,8 +1,8 @@
 <?php
-// Script 4: what epics 12 to 17 built, in every turn of a loop that
-// runs 100,000 times. rand() chooses the numbers, the letter and the
+// What epics 12 to 17 built, in every turn of a loop that runs 1,000
+// times (until improvement 12.1, the comparison's Script 4). rand() chooses the numbers, the letter and the
 // files of each turn, so nothing a turn worked out, and no code it
-// compiled, serves the next one. Each turn does Script 3's work, with
+// compiled, serves the next one. Each turn works on
 // values that change type, through functions the loop calls directly, by
 // their name ($name(...) and call_user_func) and by themselves. It reads
 // and makes variables and constants found by their names, includes one of
@@ -70,7 +70,7 @@ $whole_total = $whole_check = 0;
 $given_total = $given_check = 0;
 $empty_total = $empty_check = 0;
 $pick_total = $pick_check = 0;
-for ($loop_index = 0; $loop_index < 100000; $loop_index++) {
+for ($loop_index = 0; $loop_index < 1000; $loop_index++) {
     $random_number = rand(1, 1000000);
     $compared_number = rand(1, 1000000);
     $small_limit = rand(10, 30);
@@ -104,7 +104,7 @@ if (check_even(\$loop_value)) {
     \$loop_value = call_user_func('make_label', \$loop_value, '{$label_letter}');
     \$last_check = \$loop_value;
 }
-if (__FILE__ === __DIR__ . '/call_function.php' && __LINE__ > 0) {
+if (__FILE__ === __DIR__ . '/every_feature.php' && __LINE__ > 0) {
     \$place_count++;
 }
 \$hidden_value = @\$missing_value;
@@ -116,8 +116,8 @@ trigger_error('{$label_letter}', E_USER_NOTICE);
 \$\$name_text = \$eval_number % {$named_divisor};
 \$named_check += \$named_value;
 \$included_number = \$eval_number;
-\$included_check += include __DIR__ . '/included_{$included_file}.php';
-require_once __DIR__ . '/required_{$required_file}.php';
+\$included_check += include __DIR__ . '/included_{$included_file}.inc';
+require_once __DIR__ . '/required_{$required_file}.inc';
 \$required_check += work_required_{$required_file}(\$eval_number);
 \$bits_check += ((\$eval_number & 0xFF) << {$shift_count}) + 2 ** (\$eval_number % 5);
 \$choice_check += (\$eval_number % 3 ? 1 : 2) + (\$missing_value ?? {$small_limit}) + (\$eval_number <=> {$compared_number});
@@ -162,7 +162,7 @@ if (memory_get_usage() < 8 * 1024 * 1024) {
     \$memory_count++;
 }
 restore_error_handler();
-if (\$loop_index == 99999) {
+if (\$loop_index == 999) {
     register_shutdown_function('print_count', \$message_count);
 }
 return \$named_value * 2;
@@ -186,7 +186,7 @@ CODE;
         $loop_value = call_user_func('make_label', $loop_value, $label_letter);
         $last_total = $loop_value;
     }
-    if (__FILE__ === __DIR__ . '/call_function.php' && __LINE__ > 0) {
+    if (__FILE__ === __DIR__ . '/every_feature.php' && __LINE__ > 0) {
         $place_count++;
     }
     $hidden_value = @$missing_value;
@@ -199,8 +199,8 @@ CODE;
     $named_total += $named_value;
     $eval_total += eval($turn_code);
     $included_number = $random_number;
-    $included_total += include __DIR__ . '/included_' . $included_file . '.php';
-    require_once __DIR__ . '/required_' . $required_file . '.php';
+    $included_total += include __DIR__ . '/included_' . $included_file . '.inc';
+    require_once __DIR__ . '/required_' . $required_file . '.inc';
     $required_function = 'work_required_' . $required_file;
     $required_total += $required_function($random_number);
     $bits_total += (($random_number & 0xFF) << $shift_count) + 2 ** ($random_number % 5);
@@ -246,7 +246,7 @@ CODE;
         $memory_count++;
     }
     restore_error_handler();
-    if ($loop_index == 99999) {
+    if ($loop_index == 999) {
         register_shutdown_function('print_count', $message_count);
     }
 }
@@ -265,9 +265,9 @@ print_total('given', $given_total, $given_check);
 print_total('empty', $empty_total, $empty_check);
 print_total('pick', $pick_total, $pick_check);
 print_total('eval', $eval_total, $named_total * 2);
-// 100,000 random numbers: half of them even, give or take far more than
+// 1,000 random numbers: half of them even, give or take far more than
 // chance does.
-echo $even_total > 48000 && $even_total < 52000 ? "random\n" : "not random: $even_total\n";
+echo $even_total > 350 && $even_total < 650 ? "random\n" : "not random: $even_total\n";
 $code_name = 'place_count';
 eval('eval(\'echo $$code_name, "\n";\');');
 if (memory_get_peak_usage() < 8 * 1024 * 1024) {

@@ -1,5 +1,5 @@
 <?php
-// One of the five files a turn of Script 4 may require: a choice.
+// One of the five files a turn of every_feature.php may require: a choice.
 function work_required_4($given_number) {
     switch ($given_number % 3) {
         case 0:

@@ -66,34 +66,38 @@ fn check_refusal(test_name: &str, file_items: &[(&str, &str)], expected_error: &
     assert_eq!(error_text, format!("{expected_error}\n"), "{test_name}");
 }
 
-/// Script 1 adds 25 million numbers from 1 to 10: the sum is about
-/// 137,500,000 (the chance of it being outside 137,340,000 to
-/// 137,660,000, eleven standard deviations, is far below one in a
-/// billion).
+/// A loop adds a million numbers from 1 to 10: the sum is about
+/// 5,500,000 (the chance of it being outside 5,468,000 to 5,532,000,
+/// eleven standard deviations, is far below one in a billion).
 #[test]
-fn run_script_one() {
-    let script_output = run_nphp_in(&find_comparison_folder("script1"), &["loop_sum.php"]);
-    assert_eq!(script_output.status.code(), Some(0));
-    assert!(script_output.stderr.is_empty());
-    let printed_sum: i64 = String::from_utf8_lossy(&script_output.stdout)
+fn run_random_sum() {
+    let (exit_code, output_text, error_text) = run_files(
+        "random-sum",
+        &[(
+            "main.php",
+            "<?php\n$sum = 0;\nfor ($i = 0; $i < 1000000; $i++) {\n    $sum = $sum + rand(1, 10);\n}\necho $sum;",
+        )],
+    );
+    assert_eq!((exit_code, error_text.as_str()), (Some(0), ""));
+    let printed_sum: i64 = output_text
         .parse()
         .expect("a whole number and nothing else");
     assert!(
-        (137_340_000..=137_660_000).contains(&printed_sum),
+        (5_468_000..=5_532_000).contains(&printed_sum),
         "{printed_sum}"
     );
 }
 
-/// Script 2 prints `<strong> Value is N1`, N from 2 to 200, as PHP
+/// `script-web.php` prints `<strong> Value is N1`, N from 2 to 200, as PHP
 /// 8.5.13 does; run from its folder and from another.
 #[test]
-fn run_script_two() {
-    let script_folder = find_comparison_folder("script2");
+fn run_web_script() {
+    let script_folder = find_comparison_folder(".");
     for (working_folder, script_path) in [
-        (script_folder.clone(), "index.php".to_string()),
-        (script_folder.join(".."), "script2/index.php".to_string()),
+        (script_folder.clone(), "script-web.php"),
+        (script_folder.join(".."), "comparison/script-web.php"),
     ] {
-        let script_output = run_nphp_in(&working_folder, &[&script_path]);
+        let script_output = run_nphp_in(&working_folder, &[script_path]);
         assert_eq!(script_output.status.code(), Some(0));
         let output_text = String::from_utf8_lossy(&script_output.stdout).into_owned();
         let value_text = output_text

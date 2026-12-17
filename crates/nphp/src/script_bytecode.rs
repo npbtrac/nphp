@@ -5121,12 +5121,12 @@ mod script_bytecode_tests {
     use crate::script_reader::read_script_source;
     use crate::value_rules::{ArithmeticOperator, StepDirection};
 
-    /// Script 4's small calls are copied into its loop.
+    /// The small calls of `every_feature.php` are copied into its loop.
     #[test]
-    fn inlines_script_four_calls() {
+    fn inlines_small_calls() {
         let script_program = read_script_source(
-            include_bytes!("../../../comparison/script4/call_function.php"),
-            "call_function.php",
+            include_bytes!("../../../comparison/same_output/every_feature.php"),
+            "every_feature.php",
         )
         .expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
@@ -5271,10 +5271,10 @@ mod script_bytecode_tests {
         assert_eq!(call_count, 3, "{instruction_items:?}");
     }
 
-    /// Script 1's loop is four instructions a turn: rand, add, increment
+    /// A loop of random numbers is four instructions a turn: rand, add, increment
     /// and the jump back.
     #[test]
-    fn compiles_script_one_tightly() {
+    fn compiles_random_sum_tightly() {
         let script_program = read_script_source(
             b"<?php\n$sum = 0;\nfor ($i = 0; $i < 10000000; $i++) {\n    $sum = $sum + rand(1, 10);\n}\necho $sum;\n",
             "loop_sum.php",

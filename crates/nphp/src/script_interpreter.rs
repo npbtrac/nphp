@@ -1743,7 +1743,7 @@ enum RunInstruction {
     },
     /// A [`RunInstruction::ModuloNumber`] into a variable, then the
     /// [`RunInstruction::ModuloCompareJump`] on that variable just after
-    /// it, whose remainder isn't kept, at once (Script 3's
+    /// it, whose remainder isn't kept, at once (a loop's
     /// `$loop_value = $loop_index % 100;` then
     /// `if ($loop_value % 2 == 0)`). Both stay where they are; the run
     /// goes on after the second one's jump when there is no jump.
@@ -4728,7 +4728,7 @@ impl<'run> ScriptInterpreter<'run> {
 
     /// A step that makes or reads a string, and the index of the next one.
     /// Kept out of the loop, as [`Self::run_general_step`] is: in it, these
-    /// steps made Script 3, which has none of them, about 5% slower.
+    /// steps made a loop that has none of them about 5% slower.
     #[inline(never)]
     fn run_text_step(
         &mut self,
@@ -10240,16 +10240,35 @@ mod script_interpreter_tests {
         assert!((1..100).contains(&picked_number), "{picked_number}");
     }
 
-    /// Script 3's `$loop_value = $loop_index % 100;` and
+    /// A variable that holds a whole number, then a float or a string.
+    const CHANGING_TYPE_SCRIPT: &str = r#"<?php
+// One variable holds a whole number, then a float or a string.
+$even_count = 0;
+$float_total = 0.5;
+$last_label = '';
+$loop_index = 0;
+while ($loop_index < 1000000) {
+    $loop_value = $loop_index % 100;
+    if ($loop_value % 2 == 0) {
+        $loop_value = $loop_value / 8;
+        $float_total = $float_total + $loop_value;
+        $even_count++;
+    } elseif ($loop_value < 10) {
+        $loop_value = 'n' . $loop_value;
+        $last_label = $loop_value;
+    }
+    $loop_index++;
+}
+echo $even_count, ' ', $float_total, ' ', $last_label, "\n";
+"#;
+
+    /// `$loop_value = $loop_index % 100;` and
     /// `$loop_value % 2 == 0` are one step, with remainders without a
     /// division; the second step stays for a jump to it.
     #[test]
-    fn runs_script_three_in_faster_forms() {
-        let script_program = read_script_source(
-            &std::fs::read("../../comparison/script3/loop_types.php").expect("Script 3"),
-            "loop_types.php",
-        )
-        .expect("valid");
+    fn runs_changing_types_in_faster_forms() {
+        let script_program =
+            read_script_source(CHANGING_TYPE_SCRIPT.as_bytes(), "loop_types.php").expect("valid");
         let bytecode_program = compile_bytecode(&script_program);
         let run_instruction_items = create_joined_block(
             &bytecode_program.block_items[0].instruction_items,
@@ -10293,15 +10312,13 @@ mod script_interpreter_tests {
                 right_number: 10,
                 loop_end_index: 15,
                 loop_slot: 3,
-                limit_value: 25_000_000,
+                limit_value: 1_000_000,
                 loop_start_index: 5,
             }
         );
-        let script_text =
-            std::fs::read_to_string("../../comparison/script3/loop_types.php").expect("Script 3");
         assert_eq!(
-            run_source_text(&script_text).as_deref(),
-            Ok("12500000 76562500.5 n9\n")
+            run_source_text(CHANGING_TYPE_SCRIPT).as_deref(),
+            Ok("500000 3062500.5 n9\n")
         );
         // A step is as large as before: every step of every loop is
         // copied out of the block.
@@ -10318,10 +10335,10 @@ mod script_interpreter_tests {
         );
     }
 
-    /// Script 1's loop runs as three steps: rand() with its range
+    /// A loop of random numbers runs as three steps: rand() with its range
     /// measured, the sum of two slots, and `$i++` with the loop's test.
     #[test]
-    fn runs_script_one_in_faster_forms() {
+    fn runs_random_sum_in_faster_forms() {
         let script_program = read_script_source(
             b"<?php\n$sum = 0;\nfor ($i = 0; $i < 10000000; $i++) {\n    $sum = $sum + rand(1, 10);\n}\necho $sum;\n",
             "loop_sum.php",
