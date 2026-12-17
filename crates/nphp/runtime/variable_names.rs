@@ -163,6 +163,51 @@ pub unsafe extern "C" fn nphp_write_by_name(
     0
 }
 
+/// `unset($$name)`: the variable of the frame at `frame_base`, whose names
+/// are in `name_table`, named by the text of `name_cell`, has no value any
+/// more, if the frame has it. 0, or the message's length.
+///
+/// # Safety
+/// `name_cell` is a cell with a value; `frame_base` is the frame's first
+/// slot; `name_table` is its table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_unset_by_name(
+    _source_cell: *const ValueCell,
+    name_cell: *const ValueCell,
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+) -> u64 {
+    let mut value_buffer = ValueBuffer::default();
+    let notice_list = NoticeList::default();
+    // Safety: as in [`nphp_read_by_name`].
+    let name_bytes = format_value(unsafe { view_cell(name_cell) }, &mut value_buffer, &notice_list);
+    keep_notices(&notice_list);
+    if let Err(name_failure) = check_special_name(name_bytes, false) {
+        return write_name_failure(name_failure);
+    }
+    let found_cell = match find_table_slot(name_bytes, name_table) {
+        // Safety: the slot is a cell of the frame.
+        Some(variable_slot) => unsafe { frame_base.add(variable_slot as usize) },
+        None => {
+            // Safety: the hidden cell's slot is a cell of the frame, unset
+            // or pointing at the frame's hash table.
+            unsafe {
+                let store_cell = frame_base.add(read_table_number(name_table, 4) as usize);
+                find_stored_cell(store_cell, name_bytes).unwrap_or(core::ptr::null_mut())
+            }
+        }
+    };
+    if !found_cell.is_null() {
+        // Safety: a variable's cell; the name's bytes, which may be its
+        // own string's, are not used after this.
+        unsafe {
+            release_value(found_cell);
+            (*found_cell).cell_tag = u64::from(UNSET_TAG);
+        }
+    }
+    0
+}
+
 /// Lets go of the variables a scope made by name, at the end of its
 /// function: the hidden cell is left with no value.
 ///

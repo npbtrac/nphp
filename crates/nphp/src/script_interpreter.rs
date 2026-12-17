@@ -9,6 +9,7 @@
 //! [`crate::value_rules`], which compiled programs follow too.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -46,17 +47,17 @@ use crate::value_rules::{
     ILLEGAL_KEY_PARTS, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION,
     INI_SET_FUNCTION, LOADED_FILE_FUNCTION, MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES,
     MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NameFailure, NamedConstant, NumberValue,
-    OWN_FUNCTION_ITEMS, OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION,
-    RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION,
-    SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, STACK_LIMIT_MESSAGE, StepDirection, StepOutcome,
-    TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
-    ValueBuffer, ValueView, check_argument_position, check_own_count, check_special_name,
-    combine_text_bytes, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
-    convert_time_limit, convert_to_integer_argument, convert_to_text_argument,
-    find_container_failure, find_log_target, find_named_constant, find_named_function,
-    find_own_name, find_text_offset, find_usage_value, find_user_level, format_integer,
-    format_value, increment_text, is_text_operation, measure_text_operation, step_value,
-    test_condition, warn_other_container,
+    OWN_FUNCTION_ITEMS, OffsetReadKind, OperationFailure, PARSE_QUANTITY_FUNCTION,
+    PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, RESET_PEAK_FUNCTION,
+    RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, STACK_LIMIT_MESSAGE,
+    StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
+    USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value, check_argument_position,
+    check_own_count, check_special_name, check_unset_offset, combine_text_bytes, compare_loosely,
+    compare_values, compute_arithmetic, convert_error_level, convert_time_limit,
+    convert_to_integer_argument, convert_to_text_argument, find_container_failure, find_log_target,
+    find_named_constant, find_named_function, find_own_name, find_text_offset, find_usage_value,
+    find_user_level, format_integer, format_value, increment_text, is_text_operation,
+    measure_text_operation, step_value, test_condition, warn_other_container,
 };
 
 /// Why a run stopped early.
@@ -1571,14 +1572,14 @@ enum RunInstruction {
         target_slot: u32,
         container_slot: u32,
         offset_value: i64,
-        is_quiet: bool,
+        read_kind: OffsetReadKind,
     },
     /// `target = $text[$offset]`, as [`RunInstruction::ReadCharacterAt`].
     ReadCharacterSlot {
         target_slot: u32,
         container_slot: u32,
         offset_slot: u32,
-        is_quiet: bool,
+        read_kind: OffsetReadKind,
     },
     /// `if ($text[<key>] === '<byte>')`: the character is compared where it
     /// is ([`find_character_jump`]). When there is no such character, the
@@ -1589,7 +1590,7 @@ enum RunInstruction {
         character_key: CharacterKey,
         text_byte: u8,
         jumps_on_equal: bool,
-        is_quiet: bool,
+        read_kind: OffsetReadKind,
         target_index: u32,
     },
     /// `$text[<key>] = <character>;`: in place, when the string has that
@@ -1793,6 +1794,7 @@ enum RunInstruction {
     /// [`CodeInstruction::JumpIfPresent`] (`??`).
     JumpIfPresent {
         checked_slot: u32,
+        jump_when: bool,
         target_index: u32,
     },
     /// `target = $left xor $right`, 1 or 0, at once when both are `true`
@@ -4295,13 +4297,14 @@ impl<'run> ScriptInterpreter<'run> {
                 },
                 RunInstruction::JumpIfPresent {
                     checked_slot,
+                    jump_when,
                     target_index,
                 } => {
                     go_to_if!(
-                        !matches!(
+                        matches!(
                             self.slot_cells[checked_slot as usize],
                             ScriptValue::NoValue | ScriptValue::NullValue
-                        ),
+                        ) != jump_when,
                         target_index
                     )
                 }
@@ -4679,7 +4682,7 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 container_slot,
                 offset_value,
-                is_quiet,
+                read_kind,
             } => match self.read_character(container_slot, offset_value) {
                 Some(text_byte) => self.write_character(target_slot, text_byte),
                 None => self
@@ -4688,7 +4691,7 @@ impl<'run> ScriptInterpreter<'run> {
                             target_slot,
                             container_operand: ValueOperand::SlotValue(container_slot),
                             key_operand: ValueOperand::ConstantValue(offset_value),
-                            is_quiet,
+                            read_kind,
                             is_compared: false,
                         },
                         instruction_index,
@@ -4699,7 +4702,7 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 container_slot,
                 offset_slot,
-                is_quiet,
+                read_kind,
             } => match self
                 .read_integer(offset_slot)
                 .and_then(|offset_value| self.read_character(container_slot, offset_value))
@@ -4711,7 +4714,7 @@ impl<'run> ScriptInterpreter<'run> {
                             target_slot,
                             container_operand: ValueOperand::SlotValue(container_slot),
                             key_operand: ValueOperand::SlotValue(offset_slot),
-                            is_quiet,
+                            read_kind,
                             is_compared: false,
                         },
                         instruction_index,
@@ -4724,7 +4727,7 @@ impl<'run> ScriptInterpreter<'run> {
                 character_key,
                 text_byte,
                 jumps_on_equal,
-                is_quiet,
+                read_kind,
                 target_index,
             } => match self
                 .read_character_key(character_key)
@@ -4744,7 +4747,7 @@ impl<'run> ScriptInterpreter<'run> {
                             target_slot,
                             container_operand: ValueOperand::SlotValue(container_slot),
                             key_operand: character_key.find_operand(),
-                            is_quiet,
+                            read_kind,
                             is_compared: false,
                         },
                         instruction_index,
@@ -4857,6 +4860,75 @@ impl<'run> ScriptInterpreter<'run> {
                 self.write_slot(target_slot, ScriptValue::BooleanValue(not_result));
                 self.check_notices()
             }
+            CodeInstruction::CastValue {
+                cast_kind,
+                target_slot,
+                source_operand,
+            } => {
+                let cast_view = {
+                    let source_view = self
+                        .view_operand(source_operand)
+                        .ok_or(InstructionFailure::UnsetOperand(0))?;
+                    cast_value(cast_kind, source_view, &self.notice_list)
+                };
+                let cast_result = match cast_view {
+                    Some(ValueView::IntegerNumber(integer_value)) => {
+                        ScriptValue::IntegerNumber(integer_value)
+                    }
+                    Some(ValueView::FloatNumber(float_value)) => {
+                        ScriptValue::FloatNumber(float_value)
+                    }
+                    Some(ValueView::BooleanValue(boolean_value)) => {
+                        ScriptValue::BooleanValue(boolean_value)
+                    }
+                    // `(string)`: a string is shared, as it is.
+                    _ => match self.read_operand_value(source_operand)? {
+                        text_value @ ScriptValue::TextString(_) => text_value,
+                        other_value => {
+                            let mut value_buffer = ValueBuffer::default();
+                            let value_text = format_value(
+                                view_argument(&other_value),
+                                &mut value_buffer,
+                                &self.notice_list,
+                            );
+                            ScriptValue::TextString(
+                                TextValue::create_joined(value_text, b"").ok_or(
+                                    InstructionFailure::OperationFailed(
+                                        crate::script_memory::find_text_failure(),
+                                    ),
+                                )?,
+                            )
+                        }
+                    },
+                };
+                self.write_slot(target_slot, cast_result);
+                self.check_notices()
+            }
+            CodeInstruction::UnsetSlot { variable_slot } => {
+                self.write_slot(variable_slot, ScriptValue::NoValue);
+                Ok(())
+            }
+            CodeInstruction::UnsetByName {
+                name_operand,
+                frame_index,
+            } => {
+                let name_view = self
+                    .view_operand(name_operand)
+                    .ok_or(InstructionFailure::UnsetOperand(0))?;
+                let name_bytes = find_name_bytes(name_view, &self.notice_list);
+                self.unset_named_value(&name_bytes, frame_index)?;
+                self.check_notices()
+            }
+            CodeInstruction::UnsetOffset {
+                unset_step,
+                container_operand,
+                key_operand,
+            } => {
+                let (container_view, key_view) =
+                    self.view_operand_pair(container_operand, key_operand)?;
+                check_unset_offset(unset_step, container_view, key_view, &self.notice_list)?;
+                self.check_notices()
+            }
             CodeInstruction::JumpIfCompare {
                 comparison_operator,
                 jump_when,
@@ -4886,12 +4958,14 @@ impl<'run> ScriptInterpreter<'run> {
             }
             CodeInstruction::JumpIfPresent {
                 checked_slot,
+                jump_when,
                 target_index,
             } => {
-                if !matches!(
+                if matches!(
                     view_value(&self.slot_cells[checked_slot as usize]),
                     None | Some(ValueView::NullValue)
-                ) {
+                ) != jump_when
+                {
                     *instruction_index = target_index as usize;
                 }
                 Ok(())
@@ -4900,24 +4974,24 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 container_operand,
                 key_operand,
-                is_quiet,
+                read_kind,
                 ..
             } => {
                 let container_view = match self.view_operand(container_operand) {
                     Some(container_view) => container_view,
-                    None if is_quiet => ValueView::NullValue,
+                    None if read_kind.is_quiet() => ValueView::NullValue,
                     None => return Err(InstructionFailure::UnsetOperand(0)),
                 };
                 let key_view = self
                     .view_operand(key_operand)
                     .ok_or(InstructionFailure::UnsetOperand(1))?;
                 let ValueView::TextBytes(text_bytes) = container_view else {
-                    warn_other_container(container_view, is_quiet, &self.notice_list);
+                    warn_other_container(container_view, read_kind.is_quiet(), &self.notice_list);
                     self.write_slot(target_slot, ScriptValue::NullValue);
                     self.check_notices()?;
                     return Ok(next_index);
                 };
-                let Some(text_offset) = find_text_offset(key_view, is_quiet, &self.notice_list)?
+                let Some(text_offset) = find_text_offset(key_view, read_kind, &self.notice_list)?
                 else {
                     self.write_slot(target_slot, ScriptValue::NullValue);
                     return Ok(next_index);
@@ -4933,7 +5007,9 @@ impl<'run> ScriptInterpreter<'run> {
                 }
                 match found_byte {
                     Some(text_byte) => self.write_character(target_slot, text_byte)?,
-                    None if is_quiet => self.write_slot(target_slot, ScriptValue::NullValue),
+                    None if read_kind.is_quiet() => {
+                        self.write_slot(target_slot, ScriptValue::NullValue)
+                    }
                     None => {
                         self.notice_list
                             .add_notice(ValueNotice::UninitializedOffset(offset_value));
@@ -4961,8 +5037,9 @@ impl<'run> ScriptInterpreter<'run> {
                 let key_view = self
                     .view_operand(key_operand)
                     .ok_or(InstructionFailure::UnsetOperand(0))?;
-                let text_offset = find_text_offset(key_view, false, &self.notice_list)?
-                    .expect("a key that can't be one fails when it isn't read quietly");
+                let text_offset =
+                    find_text_offset(key_view, OffsetReadKind::PlainRead, &self.notice_list)?
+                        .expect("a key that can't be one fails when it isn't read quietly");
                 let offset_value = text_offset.offset_value;
                 let byte_offset = text_offset.find_position(text_length);
                 if let Some(illegal_message) = text_offset.illegal_key.map(describe_illegal_key) {
@@ -5017,8 +5094,9 @@ impl<'run> ScriptInterpreter<'run> {
                 let key_view = self
                     .view_operand(key_operand)
                     .ok_or(InstructionFailure::UnsetOperand(0))?;
-                if let Some(illegal_key) = find_text_offset(key_view, false, &self.notice_list)?
-                    .and_then(|text_offset| text_offset.illegal_key)
+                if let Some(illegal_key) =
+                    find_text_offset(key_view, OffsetReadKind::PlainRead, &self.notice_list)?
+                        .and_then(|text_offset| text_offset.illegal_key)
                 {
                     let illegal_message = describe_illegal_key(illegal_key);
                     self.add_message(E_WARNING, illegal_message);
@@ -5394,7 +5472,11 @@ impl<'run> ScriptInterpreter<'run> {
                 // A parameter gives its value now; a value past them is
                 // kept at the frame's end.
                 let argument_value = if argument_position < parameter_count {
-                    self.slot_cells[argument_position as usize].clone()
+                    match &self.slot_cells[argument_position as usize] {
+                        // The function took its value away.
+                        ScriptValue::NoValue => ScriptValue::NullValue,
+                        parameter_value => parameter_value.clone(),
+                    }
                 } else {
                     self.slot_cells[(u64::from(frame_layout.slot_count) + argument_position
                         - parameter_count) as usize]
@@ -5529,6 +5611,30 @@ impl<'run> ScriptInterpreter<'run> {
             Some(ScriptValue::NoValue) | None => Ok(None),
             Some(found_value) => Ok(Some(found_value.clone())),
         }
+    }
+
+    /// `unset` of the variable named `name_bytes` in the frame that runs,
+    /// if it has one.
+    fn unset_named_value(
+        &mut self,
+        name_bytes: &[u8],
+        frame_index: u32,
+    ) -> Result<(), InstructionFailure> {
+        check_special_name(name_bytes, false).map_err(describe_name_failure)?;
+        if let Some(&variable_slot) = self.frame_name_maps[frame_index as usize]
+            .as_ref()
+            .and_then(|name_map| name_map.get(name_bytes))
+        {
+            self.write_slot(variable_slot, ScriptValue::NoValue);
+        } else if let Some(named_value) = self
+            .named_scope_items
+            .last_mut()
+            .filter(|named_scope| named_scope.call_depth == self.call_depth)
+            .and_then(|named_scope| named_scope.variable_map.get_mut(name_bytes))
+        {
+            *named_value = ScriptValue::NoValue;
+        }
+        Ok(())
     }
 
     /// Gives the variable named `name_bytes` in the frame that runs a
@@ -7418,6 +7524,12 @@ impl<'run> ScriptInterpreter<'run> {
             let frame_layout = bytecode_program.frame_items[frame_index];
             let mut argument_values =
                 callee_cells[..parameter_count.min(callee_cells.len())].to_vec();
+            // A parameter the function took the value of away.
+            for argument_value in &mut argument_values {
+                if matches!(argument_value, ScriptValue::NoValue) {
+                    *argument_value = ScriptValue::NullValue;
+                }
+            }
             // A function that keeps its call's values shows them all.
             if let Some(count_slot) = frame_layout.argument_list_slot
                 && let Some(ScriptValue::IntegerNumber(argument_count)) =
@@ -7543,10 +7655,11 @@ pub(crate) struct EvalScope {
 pub(crate) struct EvalOutcome {
     /// What `eval` gives.
     pub(crate) eval_value: ScriptValue,
-    /// The values the code left in the scope's variables it can reach,
-    /// by slot (none for a variable it left with no value).
+    /// What the code left in the scope's variables it can reach, by slot:
+    /// [`ScriptValue::NoValue`] for one it left with no value.
     pub(crate) slot_values: Vec<(u32, ScriptValue)>,
-    /// The variables it made, by name.
+    /// The variables it made, by name, and what it left in those the scope
+    /// made by name.
     pub(crate) made_values: Vec<(Box<[u8]>, ScriptValue)>,
     /// PHP's warnings for it (an include whose file can't be read), by
     /// level, for its place.
@@ -7721,6 +7834,8 @@ pub(crate) fn run_eval_in(
     for (&slot_index, shared_value) in shared_slots.iter().zip(shared_values) {
         nested_interpreter.slot_cells[slot_index as usize] = shared_value;
     }
+    // Those the scope made by name that are slots of the code's.
+    let mut given_slots: BTreeSet<usize> = BTreeSet::new();
     if !eval_scope.named_values.is_empty() {
         let mut variable_map: NameMap<Box<[u8]>, ScriptValue> =
             eval_scope.named_values.into_iter().collect();
@@ -7735,6 +7850,7 @@ pub(crate) fn run_eval_in(
         {
             if let Some(made_value) = variable_map.remove(variable_name.as_bytes()) {
                 nested_interpreter.slot_cells[slot_index] = made_value;
+                given_slots.insert(slot_index);
             }
         }
         if !variable_map.is_empty() {
@@ -7777,20 +7893,21 @@ pub(crate) fn run_eval_in(
     drop(nested_interpreter);
     let slot_values = shared_slots
         .iter()
-        .filter_map(|&slot_index| {
+        .map(|&slot_index| {
             let left_value =
                 core::mem::replace(&mut left_values[slot_index as usize], ScriptValue::NoValue);
-            (!matches!(left_value, ScriptValue::NoValue)).then_some((slot_index, left_value))
+            (slot_index, left_value)
         })
         .collect();
     let eval_names = &prepared_program.script_program.variable_names;
     left_values.truncate(eval_names.len());
-    for (variable_name, left_value) in eval_names
+    for ((slot_index, variable_name), left_value) in eval_names
         .iter()
+        .enumerate()
         .skip(variable_count)
         .zip(left_values.drain(variable_count..))
     {
-        if !matches!(left_value, ScriptValue::NoValue) {
+        if !matches!(left_value, ScriptValue::NoValue) || given_slots.contains(&slot_index) {
             made_values.push((variable_name.as_bytes().into(), left_value));
         }
     }
@@ -8416,7 +8533,7 @@ fn add_character_jumps(
             target_slot,
             container_operand: ValueOperand::SlotValue(container_slot),
             key_operand,
-            is_quiet,
+            read_kind,
             is_compared: true,
         } = code_instruction
             && let Some(character_key) = CharacterKey::create_key(key_operand)
@@ -8429,7 +8546,7 @@ fn add_character_jumps(
                 character_key,
                 text_byte,
                 jumps_on_equal,
-                is_quiet,
+                read_kind,
                 target_index,
             };
         }
@@ -9064,6 +9181,7 @@ fn add_choice_steps(run_instruction_items: &mut [RunInstruction]) {
             (
                 RunInstruction::JumpIfPresent {
                     checked_slot,
+                    jump_when: true,
                     target_index,
                 },
                 RunInstruction::CopySlotJump {
@@ -9388,25 +9506,25 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_slot,
             container_operand: ValueOperand::SlotValue(container_slot),
             key_operand: ValueOperand::ConstantValue(offset_value),
-            is_quiet,
+            read_kind,
             ..
         } => RunInstruction::ReadCharacterAt {
             target_slot,
             container_slot,
             offset_value,
-            is_quiet,
+            read_kind,
         },
         CodeInstruction::ReadOffset {
             target_slot,
             container_operand: ValueOperand::SlotValue(container_slot),
             key_operand: ValueOperand::SlotValue(offset_slot),
-            is_quiet,
+            read_kind,
             ..
         } => RunInstruction::ReadCharacterSlot {
             target_slot,
             container_slot,
             offset_slot,
-            is_quiet,
+            read_kind,
         },
         CodeInstruction::WriteOffset {
             result_slot: NO_RESULT_SLOT,
@@ -9572,9 +9690,11 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
         CodeInstruction::JumpTo { target_index } => RunInstruction::JumpAlways { target_index },
         CodeInstruction::JumpIfPresent {
             checked_slot,
+            jump_when,
             target_index,
         } => RunInstruction::JumpIfPresent {
             checked_slot,
+            jump_when,
             target_index,
         },
         CodeInstruction::ReadConstant {

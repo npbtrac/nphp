@@ -8,8 +8,9 @@
 //!   newline after it with it. `<?=` and the short tag `<?` are refused.
 //! - The file is bytes: text outside the tags may hold any bytes.
 
-use crate::php_messages::E_COMPILE_WARNING;
+use crate::php_messages::{E_COMPILE_WARNING, E_DEPRECATED};
 use crate::script_error::{ErrorKind, ScriptError};
+use crate::value_rules::SUPERGLOBAL_NAMES;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -71,6 +72,9 @@ pub enum TokenKind {
     /// `( ) { } [ ] ; , = + - * / % . ++ -- == != === !== < <= > >= ! && || @`,
     /// and `$` before `$` or `{` (a variable found by its name).
     PunctuationMark(&'static str),
+    /// `(int)` and PHP's other casts, by the name PHP gives it: its
+    /// parentheses hold nothing else but spaces and tabs.
+    CastMark(&'static str),
     /// One of PHP's operators that nphp doesn't understand (`**`, `==`,
     /// ...).
     UnknownOperator(&'static str),
@@ -94,6 +98,24 @@ const KNOWN_OPERATOR_ITEMS: &[&str] = &[
     ".=", "%=", "&=", "|=", "^=", "++", "--", "==", "!=", "<=", ">=", "&&", "||", "(", ")", "{",
     "}", ";", ",", "=", "+", "-", "*", "/", "%", "<", ">", ".", "!", "@", "**", "<<", ">>", "~",
     "&", "|", "^", "[", "]",
+];
+
+/// The names a cast may have, each with the one PHP gives it. Where they
+/// differ, PHP 8.5 deprecates the first.
+const CAST_NAME_ITEMS: &[(&str, &str)] = &[
+    ("int", "int"),
+    ("integer", "int"),
+    ("float", "float"),
+    ("double", "float"),
+    ("real", "real"),
+    ("string", "string"),
+    ("binary", "string"),
+    ("bool", "bool"),
+    ("boolean", "bool"),
+    ("array", "array"),
+    ("object", "object"),
+    ("unset", "unset"),
+    ("void", "void"),
 ];
 
 /// PHP's other operators and marks, longest first, to name them when
@@ -151,6 +173,23 @@ pub fn read_source_tokens(
             file_name,
             line_number,
         ));
+    }
+    for source_token in &source_lexer.token_items {
+        // A variable PHP gives every scope: refused, or `isset` of it
+        // would give `false` where PHP gives `true`.
+        if let TokenKind::VariableName(variable_name)
+        | TokenKind::TemplateDollar(Some(variable_name))
+        | TokenKind::TemplateOffset(TemplateKey::KeyVariable(variable_name)) =
+            &source_token.token_kind
+            && SUPERGLOBAL_NAMES.contains(&variable_name.as_bytes())
+        {
+            return Err(ScriptError::create_error(
+                ErrorKind::NotSupported,
+                format!("the variable ${variable_name} (an array in PHP)"),
+                file_name,
+                source_token.line_number,
+            ));
+        }
     }
     let line_number = source_lexer.line_number;
     source_lexer.token_items.push(SourceToken {
@@ -376,6 +415,11 @@ impl SourceLexer<'_> {
                     None => Ok(()),
                 }
             }
+            // `b'...'`, `b"..."` and `b<<<TEXT`: the same strings.
+            b'b' | b'B' if self.is_string_prefix() => {
+                self.advance_bytes(1);
+                self.read_code_token()
+            }
             _ if is_name_start(first_byte) => {
                 let name_length = self.measure_name(self.byte_offset);
                 let name_text = String::from_utf8_lossy(
@@ -387,6 +431,20 @@ impl SourceLexer<'_> {
                 Ok(())
             }
             _ => self.read_operator(token_line),
+        }
+    }
+
+    /// Whether the `b` here is the start of a string.
+    fn is_string_prefix(&mut self) -> bool {
+        match self.peek_byte(1) {
+            Some(b'\'' | b'"') => true,
+            Some(b'<') => {
+                self.byte_offset += 1;
+                let starts_heredoc = self.find_heredoc_start().is_some();
+                self.byte_offset -= 1;
+                starts_heredoc
+            }
+            _ => false,
         }
     }
 
@@ -1136,7 +1194,63 @@ impl SourceLexer<'_> {
         Ok(decoded_bytes)
     }
 
+    /// `(int)`, in any case, with spaces and tabs in its parentheses:
+    /// whether one starts here, and is read.
+    fn read_cast(&mut self, token_line: u32) -> Result<bool, ScriptError> {
+        let remaining_bytes = &self.source_bytes[self.byte_offset..];
+        let count_blanks = |from_offset: usize| {
+            remaining_bytes[from_offset..]
+                .iter()
+                .take_while(|text_byte| matches!(text_byte, b' ' | b'\t'))
+                .count()
+        };
+        if remaining_bytes.first() != Some(&b'(') {
+            return Ok(false);
+        }
+        let name_start = 1 + count_blanks(1);
+        let name_length = remaining_bytes[name_start..]
+            .iter()
+            .take(8)
+            .take_while(|text_byte| text_byte.is_ascii_alphabetic())
+            .count();
+        let name_end = name_start + name_length;
+        let cast_end = name_end + count_blanks(name_end);
+        if remaining_bytes.get(cast_end) != Some(&b')') {
+            return Ok(false);
+        }
+        let written_name = &remaining_bytes[name_start..name_end];
+        let Some(&(cast_word, cast_name)) = CAST_NAME_ITEMS
+            .iter()
+            .find(|(cast_word, _)| cast_word.as_bytes().eq_ignore_ascii_case(written_name))
+        else {
+            return Ok(false);
+        };
+        if cast_name == "real" {
+            return Err(ScriptError::create_error(
+                ErrorKind::SyntaxMistake,
+                "The (real) cast has been removed, use (float) instead".to_string(),
+                self.file_name,
+                token_line,
+            ));
+        }
+        if cast_word != cast_name {
+            self.notice_items.push(SourceNotice {
+                error_level: E_DEPRECATED,
+                error_message: format!(
+                    "Non-canonical cast ({cast_word}) is deprecated, use the ({cast_name}) cast instead"
+                ),
+                line_number: token_line,
+            });
+        }
+        self.advance_bytes(cast_end + 1);
+        self.push_token(TokenKind::CastMark(cast_name), token_line);
+        Ok(true)
+    }
+
     fn read_operator(&mut self, token_line: u32) -> Result<(), ScriptError> {
+        if self.read_cast(token_line)? {
+            return Ok(());
+        }
         let remaining_bytes = &self.source_bytes[self.byte_offset..];
         for operator_length in [3, 2, 1] {
             let Some(operator_bytes) = remaining_bytes.get(..operator_length) else {

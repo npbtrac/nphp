@@ -224,6 +224,8 @@ pub enum ValueNotice {
     OffsetCast,
     /// `$text[0] = 'ab'`.
     FirstByteOnly,
+    /// `unset($name[0])` where `$name` is `false`.
+    FalseMadeArray,
     /// `$number[0]`: the value as PHP names it.
     NonTextOffset(&'static str),
 }
@@ -237,6 +239,7 @@ impl ValueNotice {
             | ValueNotice::TextIncrement
             | ValueNotice::TextDecrement
             | ValueNotice::EmptyDecrement
+            | ValueNotice::FalseMadeArray
             | ValueNotice::ZeroNegativePower => E_DEPRECATED,
             _ => E_WARNING,
         }
@@ -303,6 +306,9 @@ impl ValueNotice {
             ValueNotice::OffsetCast => message_writer.write_str("String offset cast occurred"),
             ValueNotice::FirstByteOnly => message_writer
                 .write_str("Only the first byte will be assigned to the string offset"),
+            ValueNotice::FalseMadeArray => {
+                message_writer.write_str("Automatic conversion of false to array is deprecated")
+            }
             ValueNotice::NonTextOffset(value_name) => {
                 write!(
                     message_writer,

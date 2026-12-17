@@ -51,7 +51,7 @@ mod site_places;
 mod stop_reports;
 
 use native_layout::{
-    FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG, UNSET_TAG,
+    FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use text_heap::TextBlock;
 use php_messages::{E_WARNING, NoticeList, ValueNotice};
@@ -366,6 +366,7 @@ fn warn_illegal_key(key_bytes: &[u8]) {
 /// unless it is read quietly.
 #[inline(always)]
 unsafe fn read_any_offset<const IS_QUIET: bool>(
+    read_kind: value_rules::OffsetReadKind,
     target_cell: *mut ValueCell,
     container_cell: *const ValueCell,
     key_cell: *const ValueCell,
@@ -387,7 +388,7 @@ unsafe fn read_any_offset<const IS_QUIET: bool>(
     };
     // Safety: the key has a value.
     let key_view = unsafe { view_cell(key_cell) };
-    let text_offset = match value_rules::find_text_offset(key_view, IS_QUIET, &notice_list) {
+    let text_offset = match value_rules::find_text_offset(key_view, read_kind, &notice_list) {
         Ok(Some(text_offset)) => text_offset,
         Ok(None) => {
             // Safety: the views are not used any more.
@@ -436,11 +437,12 @@ pub unsafe extern "C" fn nphp_read_offset(
     key_cell: *const ValueCell,
 ) -> u64 {
     // Safety: the caller's promise.
-    unsafe { read_any_offset::<false>(target_cell, container_cell, key_cell) }
+    unsafe { read_any_offset::<false>(value_rules::OffsetReadKind::PlainRead, target_cell, container_cell, key_cell) }
 }
 
-/// `target = container[key]` for `??`: `null`, with no warning, when the
-/// container has no such character or no value.
+/// `target = container[key]` for `??` (`read_kind` is 1), `isset` and
+/// `empty` (2): `null`, with no warning, when the container has no such
+/// character or no value.
 ///
 /// # Safety
 /// All three are cells; the key has a value.
@@ -449,9 +451,93 @@ pub unsafe extern "C" fn nphp_check_offset(
     target_cell: *mut ValueCell,
     container_cell: *const ValueCell,
     key_cell: *const ValueCell,
+    read_kind: u64,
 ) -> u64 {
+    let read_kind = if read_kind == value_rules::OffsetReadKind::PresentTest as u64 {
+        value_rules::OffsetReadKind::PresentTest
+    } else {
+        value_rules::OffsetReadKind::FallbackCheck
+    };
     // Safety: the caller's promise.
-    unsafe { read_any_offset::<true>(target_cell, container_cell, key_cell) }
+    unsafe { read_any_offset::<true>(read_kind, target_cell, container_cell, key_cell) }
+}
+
+/// `unset($container[key])` (the step's number, as
+/// [`value_rules::UnsetStep`]): 0, or the length of the message of why it
+/// fails.
+///
+/// # Safety
+/// Both are cells with values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_unset_offset(
+    step_number: u64,
+    container_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+) -> u64 {
+    let notice_list = NoticeList::default();
+    // Safety: the caller's promise.
+    let (container_view, key_view) = unsafe { (view_cell(container_cell), view_cell(key_cell)) };
+    let unset_result = value_rules::check_unset_offset(
+        value_rules::UnsetStep::find_step(step_number as u8),
+        container_view,
+        key_view,
+        &notice_list,
+    );
+    keep_notices(&notice_list);
+    unset_result.map_or_else(write_failure, |_| 0)
+}
+
+/// `target = (int)source` and the other casts (the cast's number, as
+/// [`value_rules::CastKind`]): 0 (PHP's warnings for it are kept), or the
+/// length of the message of why it fails.
+///
+/// # Safety
+/// Both are cells; the source has a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_cast_value(
+    target_cell: *mut ValueCell,
+    source_cell: *const ValueCell,
+    cast_number: u64,
+) -> u64 {
+    let notice_list = NoticeList::default();
+    // Safety: the caller's promise.
+    let source_view = unsafe { view_cell(source_cell) };
+    let cast_kind = value_rules::CastKind::find_cast(cast_number as u8);
+    let (cell_payload, cell_tag) =
+        match value_rules::cast_value(cast_kind, source_view, &notice_list) {
+            Some(value_rules::ValueView::IntegerNumber(integer_value)) => {
+                (integer_value as u64, INTEGER_TAG)
+            }
+            Some(value_rules::ValueView::FloatNumber(float_value)) => {
+                (float_value.to_bits(), FLOAT_TAG)
+            }
+            Some(value_rules::ValueView::BooleanValue(boolean_value)) => {
+                (0, if boolean_value { TRUE_TAG } else { FALSE_TAG })
+            }
+            _ => {
+                if let value_rules::ValueView::TextBytes(_) = source_view {
+                    // Safety: the caller's promise.
+                    unsafe { copy_cell(target_cell, source_cell) };
+                    return 0;
+                }
+                let mut value_buffer = value_rules::ValueBuffer::default();
+                let value_text =
+                    value_rules::format_value(source_view, &mut value_buffer, &notice_list);
+                keep_notices(&notice_list);
+                // Safety: the text is in the buffer, not in the target.
+                return unsafe { write_text(target_cell, value_text) };
+            }
+        };
+    keep_notices(&notice_list);
+    // Safety: the view is not used any more.
+    unsafe {
+        release_value(target_cell);
+        (*target_cell) = ValueCell {
+            cell_payload,
+            cell_tag: u64::from(cell_tag),
+        };
+    }
+    0
 }
 
 /// The value of a cell which may be a variable's with no value: `null`
@@ -532,7 +618,7 @@ pub unsafe extern "C" fn nphp_write_offset(
         )
     };
     let notice_list = NoticeList::default();
-    let text_offset = match value_rules::find_text_offset(key_view, false, &notice_list) {
+    let text_offset = match value_rules::find_text_offset(key_view, value_rules::OffsetReadKind::PlainRead, &notice_list) {
         Ok(Some(text_offset)) => text_offset,
         Ok(None) => return 0,
         Err(operation_failure) => {
@@ -660,7 +746,7 @@ pub unsafe extern "C" fn nphp_refuse_offset(
     let notice_list = NoticeList::default();
     // Safety: the caller's promise.
     let key_view = unsafe { view_named_cell(key_cell, name_record, 0) };
-    let found_offset = value_rules::find_text_offset(key_view, false, &notice_list);
+    let found_offset = value_rules::find_text_offset(key_view, value_rules::OffsetReadKind::PlainRead, &notice_list);
     keep_notices(&notice_list);
     match found_offset {
         Ok(text_offset) => {

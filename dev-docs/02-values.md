@@ -264,6 +264,52 @@ rest.
   a block of the program's own string heap. Strings written in the script
   are part of the program and never freed.
 
+## Casts, `isset`, `empty` and `unset`
+
+Since epic 17, story 6. `cast_value` (`value_rules.rs`) holds PHP's
+results of a cast for both modes:
+
+- `(int)` of a string reads the number at its start, with no warning:
+  `'12abc'` is 12, `'1e3'` is 1000, `'abc'` is 0. A whole number too
+  large for 64 bits, or a float such as `'1e19'`, gives the largest (or
+  the smallest) one; `'1e1000'`, which is INF, gives 0.
+- `(int)` of a float cuts what is after the point. One that doesn't fit
+  wraps around 2^64, NAN and INF give 0, each with PHP's warning `The
+  float ... is not representable as an int, cast occurred`.
+- `(string)` of a float has 17 digits at most, as `echo`; of NAN, and
+  `(bool)` of NAN, with PHP's warning.
+- `(bool)` is the same question as an `if`: in a condition it costs
+  nothing.
+- A cast of a value written in the script is worked out before it runs,
+  unless it gives a warning.
+- A cast under an old name (`(integer)`) gives PHP's deprecation when the
+  file is read. `(array)` and `(object)` wait for epics 18 and 22.
+
+`isset`, `empty` and `??` read a variable that has no value, or a
+character past a string's end, with no warning. For a key that only
+starts with a number they differ, as in PHP: `isset($text['1x'])` is
+`false` with no warning, and `$text['1x'] ?? 0` reads the character at 1
+with PHP's warning `Illegal string offset`. A name that
+has no value warns all the same in `isset($$name['x'])`, not in
+`isset($$name)`.
+
+`unset` gives the slot back its "no value" tag and lets go of the string
+it held. Before story 6 a variable that surely had a value kept it to the
+end of its function, and both modes skip the "no value" check of such a
+variable. Now `script_bytecode.rs` forgets this at each `unset` of it, at
+the head of a loop and after a branch that may run one, and after an
+`eval`, an `include` or an `unset` by name that can reach any variable.
+Scripts with no `unset`, such as Scripts 1 and 3, keep every check they
+skipped, and their speed.
+
+`unset` of a character is PHP's error `Cannot unset string offsets`; code
+from `eval` and included files take away the variables of the scope that
+runs them.
+
+The superglobals (`$_GET`, `$_SERVER`, `$GLOBALS`) are refused when the
+script is read (`not supported`): `isset($_GET)` is `true` in PHP, and
+nphp would have said `false`.
+
 ## Comparisons and logic
 
 - `==`, `!=`, `<`, `<=`, `>`, `>=` follow PHP 8's comparison of every

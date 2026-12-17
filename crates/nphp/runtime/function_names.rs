@@ -1052,8 +1052,14 @@ pub unsafe extern "C" fn nphp_read_argument_at(
         }
     };
     if source_cell as *const ValueCell != target_cell as *const ValueCell {
-        // Safety: both cells have values, and they are different cells.
-        unsafe { copy_cell(target_cell, source_cell) };
+        // Safety: they are different cells; a parameter the function took
+        // the value of away is `null`.
+        unsafe {
+            copy_cell(target_cell, source_cell);
+            if crate::value_cells::read_tag(target_cell) == UNSET_TAG {
+                (*target_cell).cell_tag = u64::from(crate::native_layout::NULL_TAG);
+            }
+        }
     }
     0
 }

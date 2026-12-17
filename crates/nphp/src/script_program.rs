@@ -8,11 +8,14 @@
 //! variables of the file that includes it), or a function's.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::source_lexer::SourceNotice;
-use crate::value_rules::{ArithmeticOperator, ComparisonOperator, FindKind, StepDirection};
+use crate::value_rules::{
+    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, StepDirection,
+};
 
 /// A map by name: a hash map in nphp, an ordered map in the runtime's
 /// piece for code from `eval`, which has no standard library.
@@ -34,6 +37,8 @@ pub struct ScriptProgram {
     /// Whether the script's own scope finds variables by name (`$$name`),
     /// so its variables' names are kept while it runs.
     pub finds_variables_by_name: bool,
+    /// Which of its variables can lose their values.
+    pub unset_scope: UnsetScope,
     /// Whether code that arrives while the script runs can declare
     /// functions (`eval`), so a call to a function no file declares is
     /// a call by its name, which finds such a function.
@@ -68,6 +73,8 @@ pub struct FunctionBody {
     /// Whether its scope finds variables by name (`$$name`), so its
     /// variables' names are kept while it runs.
     pub finds_variables_by_name: bool,
+    /// Which of its variables can lose their values.
+    pub unset_scope: UnsetScope,
     /// Whether it asks for the values of its call (`func_num_args`,
     /// `func_get_arg`), so its frame keeps how many it got, and those
     /// past its parameters.
@@ -98,6 +105,19 @@ pub struct ScriptFile {
     /// What PHP warns about in how the file is written: given each time
     /// the file runs, before its first statement.
     pub notice_items: Vec<SourceNotice>,
+}
+
+impl ScriptProgram {
+    /// Which variables of a scope can lose their values: a function's, or
+    /// the script's own.
+    #[cfg_attr(nphp_runtime, allow(dead_code))]
+    pub fn find_unset_scope(&self, function_index: Option<usize>) -> &UnsetScope {
+        function_index
+            .and_then(|function_index| self.function_items[function_index].function_body.as_ref())
+            .map_or(&self.unset_scope, |function_body| {
+                &function_body.unset_scope
+            })
+    }
 }
 
 /// Which of the four words includes a file.
@@ -164,6 +184,29 @@ impl IncludeKind {
     }
 }
 
+/// The variables of a scope that code in it can take the value of away
+/// (`unset`), by name or not.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnsetScope {
+    /// Whether it can be any of them: by its name (`unset($$name)`), or in
+    /// code that arrives while the script runs.
+    pub reaches_any_variable: bool,
+    /// The slots of those `unset` names, in order.
+    pub slot_items: BTreeSet<usize>,
+}
+
+impl UnsetScope {
+    /// Whether any variable can lose its value.
+    pub fn may_unset_any(&self) -> bool {
+        self.reaches_any_variable || !self.slot_items.is_empty()
+    }
+
+    /// Whether the variable in `variable_slot` can lose its value.
+    pub fn may_unset(&self, variable_slot: usize) -> bool {
+        self.reaches_any_variable || self.slot_items.contains(&variable_slot)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptStatement {
     /// Text outside the tags.
@@ -175,7 +218,14 @@ pub enum ScriptStatement {
         /// can't be printed.
         line_number: u32,
     },
-    /// An expression whose value isn't used: `$a = 1;`, `$i++;`.
+    /// `unset($name);`: the variable has no value any more; nothing
+    /// happens when it has none.
+    UnsetVariable {
+        assign_target: AssignTarget,
+        line_number: u32,
+    },
+    /// An expression whose value isn't used: `$a = 1;`, `$i++;`,
+    /// `(void)find_item();`.
     EvaluateExpression(ScriptExpression),
     /// `for (<start>; <left> < <right>; <step>) { <body> }`.
     /// `if (...) { ... }`, its `elseif`s in order, and its `else` (empty
@@ -417,6 +467,22 @@ pub enum ScriptExpression {
         left_value: Box<ScriptExpression>,
         right_value: Box<ScriptExpression>,
     },
+    /// `(int)<value>` and the other casts.
+    CastValue {
+        cast_kind: CastKind,
+        inner_value: Box<ScriptExpression>,
+        /// Where the value ends: the line PHP names.
+        line_number: u32,
+    },
+    /// `isset(<value>, <value>)`: whether each is there and not `null`,
+    /// with no warning, up to the first that isn't. Each is a variable or
+    /// an offset of a value.
+    CheckPresent {
+        checked_items: Vec<ScriptExpression>,
+    },
+    /// `empty(<value>)`: whether the value is not there (no warning) or
+    /// counts as false.
+    CheckEmpty(Box<ScriptExpression>),
     /// `$name++` or `$name--`, which gives the value before, or
     /// `++$name` or `--$name`, which gives the new one.
     StepVariable {

@@ -402,7 +402,7 @@ pub unsafe extern "C" fn nphp_run_eval(
             let variable_slot = slot_items[*slot_index as usize];
             // Safety: the slot is one nphp wrote in the table, a cell of the
             // frame, which lives while the `eval` runs.
-            unsafe { write_cell_value(frame_base.add(variable_slot as usize), left_value)? };
+            unsafe { write_left_value(frame_base.add(variable_slot as usize), left_value)? };
         }
         for (variable_name, made_value) in &eval_outcome.made_values {
             let variable_cell = match find_table_slot(variable_name, name_table) {
@@ -435,7 +435,7 @@ pub unsafe extern "C" fn nphp_run_eval(
             };
             // Safety: a cell of the frame or of its table, found just now:
             // nothing ran since that could move the table.
-            unsafe { write_cell_value(variable_cell, made_value)? };
+            unsafe { write_left_value(variable_cell, made_value)? };
         }
         // Safety: the compiled code passes the target's cell of the frame.
         unsafe { write_cell_value(target_cell, &eval_outcome.eval_value) }
@@ -1105,6 +1105,27 @@ unsafe fn write_cell_value(
         };
     }
     Ok(())
+}
+
+/// A variable of the scope as the code left it: with no value too, when
+/// the code took its value away.
+///
+/// # Safety
+/// As [`write_cell_value`]'s.
+unsafe fn write_left_value(
+    target_cell: *mut ValueCell,
+    script_value: &ScriptValue,
+) -> Result<(), InstructionFailure> {
+    if matches!(script_value, ScriptValue::NoValue) {
+        // Safety: the caller passes a cell; its value is let go of once.
+        unsafe {
+            release_value(target_cell);
+            *target_cell = create_unset_cell();
+        }
+        return Ok(());
+    }
+    // Safety: the caller's promise.
+    unsafe { write_cell_value(target_cell, script_value) }
 }
 
 fn create_unset_cell() -> ValueCell {

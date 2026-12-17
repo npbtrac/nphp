@@ -29,13 +29,14 @@ use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
     AssignTarget, CombineOperator, ConditionBranch, FunctionBody, IncludeKind, LogicOperator,
     NameMap, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
-    ScriptStatement, TemplatePart,
+    ScriptStatement, TemplatePart, UnsetScope,
 };
 use crate::source_lexer::{
     SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
 };
 use crate::value_rules::{
-    ArithmeticOperator, ComparisonOperator, FindKind, StepDirection, ValueView, find_sorted_line,
+    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, StepDirection, ValueView,
+    find_sorted_line,
 };
 
 /// The largest file nphp reads: 64 MiB.
@@ -260,6 +261,8 @@ struct VariableScope {
     scope_function: Option<usize>,
     /// Whether the scope finds a variable by name (`$$name`).
     finds_variables_by_name: bool,
+    /// Which of its variables can lose their values.
+    unset_scope: UnsetScope,
     /// Whether the scope asks for the values of its call
     /// (`func_num_args`, `func_get_arg`).
     keeps_argument_list: bool,
@@ -352,6 +355,7 @@ impl ProgramReader {
             variable_names: script_scope.variable_names,
             function_items: self.function_items,
             finds_variables_by_name: script_scope.finds_variables_by_name,
+            unset_scope: script_scope.unset_scope,
             uses_eval: self.uses_eval || self.is_eval_code,
             shared_slot_items: (self.is_eval_code && !self.reaches_any_variable).then(|| {
                 (0..self.shared_variable_count as u32)
@@ -438,7 +442,6 @@ impl ProgramReader {
             .scope_function
     }
 
-    /// A variable's slot in the scope being read.
     /// The scope being read finds variables by name (`$$name`, or code
     /// that arrives while it runs).
     fn mark_any_variable(&mut self) {
@@ -451,6 +454,20 @@ impl ProgramReader {
             .finds_variables_by_name = true;
     }
 
+    /// Code in the scope being read can take any variable's value away.
+    fn mark_any_unset(&mut self) {
+        self.find_unset_scope().reaches_any_variable = true;
+    }
+
+    fn find_unset_scope(&mut self) -> &mut UnsetScope {
+        &mut self
+            .scope_items
+            .last_mut()
+            .expect("the script's scope is always there")
+            .unset_scope
+    }
+
+    /// A variable's slot in the scope being read.
     fn find_variable_slot(&mut self, variable_name: &str) -> usize {
         let variable_scope = self
             .scope_items
@@ -711,6 +728,18 @@ impl FileParser<'_> {
                 self.take_token();
                 Ok(vec![self.parse_return()?])
             }
+            TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("unset") => {
+                self.take_token();
+                let statement_list = self.parse_unset()?;
+                self.expect_statement_end()?;
+                Ok(statement_list)
+            }
+            TokenKind::CastMark("void") => {
+                self.take_token();
+                let script_expression = self.parse_expression()?;
+                self.expect_statement_end()?;
+                Ok(vec![ScriptStatement::EvaluateExpression(script_expression)])
+            }
             TokenKind::NameWord(name_word) if name_word.eq_ignore_ascii_case("while") => {
                 self.take_token();
                 self.enter_nesting(source_token.line_number)?;
@@ -729,6 +758,185 @@ impl FileParser<'_> {
                 Ok(vec![ScriptStatement::EvaluateExpression(script_expression)])
             }
         }
+    }
+
+    /// After `unset`: `(<variable>, <variable>)`, as one statement each.
+    fn parse_unset(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
+        self.expect_mark("(")?;
+        let mut statement_list = Vec::new();
+        loop {
+            let (assign_target, line_number) = self.parse_unset_target()?;
+            match &assign_target {
+                AssignTarget::VariableSlot(variable_slot) => {
+                    self.program_reader
+                        .find_unset_scope()
+                        .slot_items
+                        .insert(*variable_slot);
+                }
+                AssignTarget::NamedVariable { .. } => self.program_reader.mark_any_unset(),
+                // Only a character, which PHP refuses to take out.
+                AssignTarget::TextOffset { .. } => {}
+            }
+            statement_list.push(ScriptStatement::UnsetVariable {
+                assign_target,
+                line_number,
+            });
+            if self.is_mark_next(",") {
+                self.take_token();
+                if !self.is_mark_next(")") {
+                    continue;
+                }
+            }
+            self.expect_mark(")")?;
+            return Ok(statement_list);
+        }
+    }
+
+    /// A variable `unset` names, with its offsets, and its line.
+    fn parse_unset_target(&mut self) -> Result<(AssignTarget, u32), ScriptError> {
+        let start_token = self.peek_token().clone();
+        let refuse_target = |file_parser: &Self, error_message: &str| {
+            file_parser.create_error(
+                ErrorKind::DeclarationMistake,
+                error_message.to_string(),
+                start_token.line_number,
+            )
+        };
+        let is_bare_value = !self.is_mark_next("(");
+        if matches!(
+            start_token.token_kind,
+            TokenKind::IntegerLiteral(_)
+                | TokenKind::FloatLiteral(_)
+                | TokenKind::PunctuationMark("++" | "--" | ")" | ",")
+        ) {
+            return Err(self.create_unexpected_error(&start_token, "a variable"));
+        }
+        let primary_value = self.parse_primary()?;
+        let key_items = self.parse_key_list()?;
+        if self.is_mark_next("(") {
+            // `unset($name())`: of what a call gives.
+            self.parse_argument_list()?;
+            return Err(if self.is_mark_next("[") {
+                self.create_error(
+                    ErrorKind::NotSupported,
+                    "unset of an offset of what a call gives".to_string(),
+                    start_token.line_number,
+                )
+            } else {
+                refuse_target(self, "Can't use function return value in write context")
+            });
+        }
+        if !is_bare_value && key_items.is_empty() {
+            return Err(self.create_unexpected_error(self.peek_token(), "\"[\""));
+        }
+        if key_items
+            .iter()
+            .any(|offset_key| offset_key.key_value.is_none())
+        {
+            return Err(refuse_target(self, "Cannot use [] for unsetting"));
+        }
+        if matches!(&start_token.token_kind, TokenKind::VariableName(variable_name) if variable_name == "this")
+            && key_items.is_empty()
+            || matches!(&primary_value, ScriptExpression::VariableByName { name_value, .. }
+                if matches!(&**name_value, ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) if name_bytes == b"this"))
+                && key_items.is_empty()
+        {
+            return Err(refuse_target(self, "Cannot unset $this"));
+        }
+        create_assign_target(primary_value, key_items).map_err(|(written_value, key_items)| {
+            let is_call = matches!(
+                written_value,
+                ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. }
+            );
+            match (is_call, key_items.is_empty()) {
+                (true, true) => {
+                    refuse_target(self, "Can't use function return value in write context")
+                }
+                (true, false) => self.create_error(
+                    ErrorKind::NotSupported,
+                    "unset of an offset of what a call gives".to_string(),
+                    start_token.line_number,
+                ),
+                (false, true) => self.create_unexpected_error(&start_token, "a variable"),
+                (false, false) => {
+                    refuse_target(self, "Cannot use temporary expression in write context")
+                }
+            }
+        })
+    }
+
+    /// After `isset`: `(<variable>, <variable>)`.
+    fn parse_isset(&mut self) -> Result<ScriptExpression, ScriptError> {
+        let start_line = self.expect_mark("(")?.line_number;
+        self.enter_nesting(start_line)?;
+        let mut checked_items = Vec::new();
+        loop {
+            let line_number = self.peek_token().line_number;
+            let checked_value = self.parse_expression()?;
+            if !matches!(
+                checked_value,
+                ScriptExpression::VariableRead { .. }
+                    | ScriptExpression::VariableByName { .. }
+                    | ScriptExpression::ReadOffset { .. }
+            ) {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    "Cannot use isset() on the result of an expression (you can use \"null !== expression\" instead)".to_string(),
+                    line_number,
+                ));
+            }
+            checked_items.push(checked_value);
+            if self.is_mark_next(",") {
+                self.take_token();
+                if !self.is_mark_next(")") {
+                    continue;
+                }
+            }
+            self.expect_mark(")")?;
+            self.leave_nesting();
+            return Ok(ScriptExpression::CheckPresent { checked_items });
+        }
+    }
+
+    /// After `empty`: `(<value>)`.
+    fn parse_empty(&mut self) -> Result<ScriptExpression, ScriptError> {
+        self.expect_mark("(")?;
+        let checked_value = self.parse_expression()?;
+        self.expect_mark(")")?;
+        Ok(ScriptExpression::CheckEmpty(Box::new(checked_value)))
+    }
+
+    /// After a cast: the value it makes another kind of.
+    fn parse_cast(
+        &mut self,
+        cast_name: &'static str,
+        line_number: u32,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let Some(cast_kind) = CastKind::find_kind(cast_name) else {
+            let (error_kind, error_message) = match cast_name {
+                "unset" => (
+                    ErrorKind::DeclarationMistake,
+                    "The (unset) cast is no longer supported".to_string(),
+                ),
+                "void" => (
+                    ErrorKind::SyntaxMistake,
+                    "unexpected token \"(void)\"".to_string(),
+                ),
+                _ => (
+                    ErrorKind::NotSupported,
+                    format!("the cast \"({cast_name})\""),
+                ),
+            };
+            return Err(self.create_error(error_kind, error_message, line_number));
+        };
+        self.enter_nesting(line_number)?;
+        let inner_value = self.parse_unary()?;
+        self.leave_nesting();
+        Ok(ScriptExpression::CastValue {
+            cast_kind,
+            inner_value: Box::new(inner_value),
+            line_number: self.find_value_end_line().max(line_number),
+        })
     }
 
     /// After `return`: a value or none, then the end of the statement.
@@ -864,6 +1072,10 @@ impl FileParser<'_> {
     fn parse_loop_part(&mut self, part_name: &str) -> Result<ScriptExpression, ScriptError> {
         if self.is_mark_next(";") || self.is_mark_next(")") {
             return Err(self.create_loop_part_error(part_name));
+        }
+        // `(void)` may come before a value that isn't used.
+        if part_name != "condition" && self.peek_token().token_kind == TokenKind::CastMark("void") {
+            self.take_token();
         }
         self.parse_expression()
     }
@@ -1169,6 +1381,10 @@ impl FileParser<'_> {
             self.leave_nesting();
             return Ok(ScriptExpression::SilencedValue(Box::new(silenced_value)));
         }
+        if let TokenKind::CastMark(cast_name) = self.peek_token().token_kind {
+            let cast_line = self.take_token().line_number;
+            return self.parse_cast(cast_name, cast_line);
+        }
         let (arithmetic_operator, right_number) = match self.peek_token().token_kind {
             TokenKind::PunctuationMark("-") => (ArithmeticOperator::MultiplyOperator, -1),
             TokenKind::PunctuationMark("+") => (ArithmeticOperator::MultiplyOperator, 1),
@@ -1224,7 +1440,8 @@ impl FileParser<'_> {
             TokenKind::IntegerLiteral(_)
                 | TokenKind::FloatLiteral(_)
                 | TokenKind::PunctuationMark("++" | "--")
-        );
+        ) && !self.is_word_next("isset")
+            && !self.is_word_next("empty");
         let primary_value = self.parse_primary()?;
         let key_items = if takes_offset {
             self.parse_key_list()?
@@ -1694,6 +1911,16 @@ impl FileParser<'_> {
                 self.parse_include(line_number, include_kind)
             }
             TokenKind::NameWord(name_word)
+                if name_word.eq_ignore_ascii_case("isset") && self.is_mark_next("(") =>
+            {
+                self.parse_isset()
+            }
+            TokenKind::NameWord(name_word)
+                if name_word.eq_ignore_ascii_case("empty") && self.is_mark_next("(") =>
+            {
+                self.parse_empty()
+            }
+            TokenKind::NameWord(name_word)
                 if name_word.eq_ignore_ascii_case("eval") && self.is_mark_next("(") =>
             {
                 self.parse_eval(line_number)
@@ -1841,6 +2068,7 @@ impl FileParser<'_> {
         self.expect_mark(")")?;
         self.program_reader.uses_eval = true;
         self.program_reader.mark_any_variable();
+        self.program_reader.mark_any_unset();
         Ok(ScriptExpression::EvalCode {
             code_value: Box::new(code_value),
             line_number,
@@ -1906,6 +2134,7 @@ impl FileParser<'_> {
         }
         self.program_reader.uses_eval = true;
         self.program_reader.mark_any_variable();
+        self.program_reader.mark_any_unset();
         Ok(ScriptExpression::IncludePath {
             path_value: Box::new(path_value),
             include_kind,
@@ -2078,6 +2307,7 @@ impl FileParser<'_> {
             variable_names: function_scope.variable_names,
             statement_list,
             finds_variables_by_name: function_scope.finds_variables_by_name,
+            unset_scope: function_scope.unset_scope,
             keeps_argument_list: function_scope.keeps_argument_list,
         });
         Ok(())
@@ -2370,6 +2600,12 @@ fn is_boolean_value(script_expression: &ScriptExpression) -> bool {
         ScriptExpression::CompareValues { .. }
             | ScriptExpression::LogicValue { .. }
             | ScriptExpression::NotValue(_)
+            | ScriptExpression::CheckPresent { .. }
+            | ScriptExpression::CheckEmpty(_)
+            | ScriptExpression::CastValue {
+                cast_kind: CastKind::BooleanValue,
+                ..
+            }
             | ScriptExpression::ConstantValue(ScriptConstant::BooleanValue(_))
     )
 }
@@ -2439,6 +2675,7 @@ fn describe_token(token_kind: &TokenKind) -> String {
         TokenKind::TemplateEnd => "the end of a string".to_string(),
         TokenKind::PunctuationMark(mark_text) => format!("\"{mark_text}\""),
         TokenKind::UnknownOperator(operator_text) => format!("\"{operator_text}\""),
+        TokenKind::CastMark(cast_name) => format!("\"({cast_name})\""),
         TokenKind::FileEnd => "end of file".to_string(),
     }
 }

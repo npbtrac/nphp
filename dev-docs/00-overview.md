@@ -45,9 +45,9 @@ the file, the line and what is not supported.
 | | What | Used by |
 |---|---|---|
 | Tags | `<?php` and `?>`; text outside them is printed as it is | all |
-| Values | whole numbers and floats as PHP writes them: in decimal (`12`, `1.5`, `.5`, `1e3`, `.5e-3`), hex (`0x1A`), binary (`0b101`) and octal (`017`, `0o17`), with `_` between digits (`1_000_000`); a whole number too large for 64 bits is a float, as in PHP; `true`, `false`, `null` (any case), strings in `'...'`, `"..."`, heredoc (`<<<TEXT`) and nowdoc (`<<<'TEXT'`), with every escape of PHP and with variables in them (`"$name"`, `"{$name}"`, `"${name}"`), one character of a string (`$text[0]`, `$text[-1]`), read and changed ([strings](02-values.md#strings-and-joining)) | all; the written forms of numbers from epic 17 (#127), story 2; heredoc and nowdoc, variables in strings, the other escapes and `$text[0]` from story 5 |
-| Variables | `$name`, and `=` to give one a value; `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `.=`, `&=`, `\|=`, `^=`, `<<=` and `>>=`, which work on the value it has, and `??=`, which gives one only to a variable with none or `null`; giving a value is itself a value, anywhere in an expression (`$a = $b = 1`, `if (!$found = find_item())`); a variable found by its name, `$$name` and `${expression}`, which can make a variable, with all of these and `++` and `--` | all; `$$name` from epic 15, story 2; all but `=` from epic 17 (#127), story 3 |
-| Operators | `+`, `-`, `*`, `/`, `%`, `**`, `-`, `+` and `~` before a value, `&`, `\|`, `^`, `<<`, `>>`, `.` to join, `==`, `!=`, `<>`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `<=>`, `!`, `&&`, `\|\|`, `and`, `or`, `xor`, `? :`, `?:`, `??`, `++` and `--` before and after a variable, with PHP's order of operators (`**` groups from the right and binds tighter than a sign before it: `-2 ** 2` is `-4`; `and`, `or` and `xor` bind less than `=`; two `? :` in a row need parentheses, or PHP's fatal error stops the script before it runs); `??` gives no warning for a variable with no value; `&`, `\|`, `^` and `~` on strings work byte by byte, as in PHP; INF, NAN and -0.0 print as PHP prints them; `**` on floats gives glibc's `pow()` to the bit, as PHP gets it | Script 4; `**`, `~`, `&`, `\|`, `^`, `<<`, `>>` and `+` before a value from epic 17 (#127), story 2; `++` and `--` before a variable from story 3; `<=>`, `<>`, `and`, `or`, `xor`, `? :`, `?:` and `??` from story 4 |
+| Values | whole numbers and floats as PHP writes them: in decimal (`12`, `1.5`, `.5`, `1e3`, `.5e-3`), hex (`0x1A`), binary (`0b101`) and octal (`017`, `0o17`), with `_` between digits (`1_000_000`); a whole number too large for 64 bits is a float, as in PHP; `true`, `false`, `null` (any case), strings in `'...'`, `"..."`, heredoc (`<<<TEXT`) and nowdoc (`<<<'TEXT'`), with a `b` before them or not, with every escape of PHP and with variables in them (`"$name"`, `"{$name}"`, `"${name}"`), one character of a string (`$text[0]`, `$text[-1]`), read and changed ([strings](02-values.md#strings-and-joining)) | all; the written forms of numbers from epic 17 (#127), story 2; heredoc and nowdoc, variables in strings, the other escapes and `$text[0]` from story 5 |
+| Variables | `$name`, and `=` to give one a value; `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `.=`, `&=`, `\|=`, `^=`, `<<=` and `>>=`, which work on the value it has, and `??=`, which gives one only to a variable with none or `null`; giving a value is itself a value, anywhere in an expression (`$a = $b = 1`, `if (!$found = find_item())`); a variable found by its name, `$$name` and `${expression}`, which can make a variable, with all of these and `++` and `--`; `isset($a, $b)`, `empty($a)` and `unset($a, $b)`, of a variable, one found by its name and a character of a string ([below](02-values.md#casts-isset-empty-and-unset)) | all; `$$name` from epic 15, story 2; all but `=` from epic 17 (#127), story 3; `isset`, `empty` and `unset` from story 6 |
+| Operators | `+`, `-`, `*`, `/`, `%`, `**`, `-`, `+` and `~` before a value, the casts `(int)`, `(float)`, `(string)`, `(bool)` and `(void)` (and the old names `(integer)`, `(double)`, `(boolean)` and `(binary)`, with PHP's deprecation), `&`, `\|`, `^`, `<<`, `>>`, `.` to join, `==`, `!=`, `<>`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `<=>`, `!`, `&&`, `\|\|`, `and`, `or`, `xor`, `? :`, `?:`, `??`, `++` and `--` before and after a variable, with PHP's order of operators (`**` groups from the right and binds tighter than a sign before it: `-2 ** 2` is `-4`; `and`, `or` and `xor` bind less than `=`; two `? :` in a row need parentheses, or PHP's fatal error stops the script before it runs); `??` gives no warning for a variable with no value; `&`, `\|`, `^` and `~` on strings work byte by byte, as in PHP; INF, NAN and -0.0 print as PHP prints them; `**` on floats gives glibc's `pow()` to the bit, as PHP gets it | Script 4; `**`, `~`, `&`, `\|`, `^`, `<<`, `>>` and `+` before a value from epic 17 (#127), story 2; casts from story 6; `++` and `--` before a variable from story 3; `<=>`, `<>`, `and`, `or`, `xor`, `? :`, `?:` and `??` from story 4 |
 | Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'` and `null` are false) | Script 3 |
 | Loops | `while (...) { ... }`; `for (start; condition; step) { ... }` | Script 3, Script 1 |
 | Function | `rand(min, max)`; `call_user_func(name, ...)`, `function_exists(name)`, `is_callable(name)`, and inside a function `func_num_args()` and `func_get_arg(position)`; `define(name, value)`, `defined(name)`, `constant(name)` | Script 1, Script 2; the others from epic 15, stories 3 and 4 |
@@ -607,9 +607,9 @@ cargo test --release --test web_server_comparison_test -- --ignored --nocapture
 
 Scripts 1, 3 and 4 are compared with `php -n` on PHP 8.5.13 (no
 OPcache, no JIT), which needs about 0.8 s and 17 MB for Script 1,
-0.9 s and 17 MB for Script 3 and 100 s and 17 MB for Script 4 on one
-machine. The limits are the same for all three, on the average of 5
-rounds; only the averages decide:
+0.9 s and 17 MB for Script 3 and 6 s and 17 MB for Script 4 on one
+machine. The limits are the same for all three, on the average of 3
+rounds (5 before epic 17, story 6); only the averages decide:
 
 | Every script | Average time | Average memory |
 |---|---|---|
@@ -627,7 +627,7 @@ variable a whole number, then a float or a string, 25 million times,
 and must print what PHP prints, byte for byte, in every round:
 `12500000 76562500.5 n9`. Script 4 (`comparison/script4/call_function.php`,
 epic 14, rewritten at the end of epic 16) runs everything epics 12 to 17
-built in each turn of a loop that runs two million times, so the
+built in each turn of a loop that runs 100,000 times, so the
 comparison covers all of it: Script 3's work, with values that change
 type, done by functions the loop calls directly, by their name
 (`$label_function(...)` and `call_user_func`, with `func_num_args()` and
@@ -644,8 +644,11 @@ which an error handler, set with `set_error_handler` and taken back with
 number written in hex (epic 17, story 2); and `+=`, `.=`, `++` before a
 variable and `$a = $b = 0` (story 3); and `? :`, `??` and `<=>`
 (story 4); and a label built with `"n{$loop_value}"`, whose first
-character is read with `$label_text[0]` (story 5). The last turn gives a function for the end (`register_shutdown_function`; two million of them would pass
-the memory limit in PHP), which prints `messages: 8000000` after the
+character is read with `$label_text[0]` (story 5); and `(int)` of a
+float, and `isset` and `empty` of a variable that one turn in three gives
+a value and `unset` takes away again (story 6). The last turn gives a
+function for the end (`register_shutdown_function`; one given in each
+turn would only fill PHP's memory), which prints `messages: 400000` after the
 notice the script ends with, which the handler leaves to PHP. Each turn
 then does all of that work again in code from `eval` (the same lines,
 but the `eval`), on the same variables, so that code from `eval` is
@@ -657,21 +660,21 @@ function for the end (which prints the count a second time). Its
 their file. It must print, in every round:
 
 ```text
-2000000 12250000.5 n9
-2000000 16M 6000000 11999990 3999998 4000000 2064734464 25333332 4000000
+100000 612500.5 n9
+100000 16M 300000 599990 199998 200000 103178560 1266666 200000 1249900000 66668 166666
 peak under 8 MB
 
-Notice: done in <its full path> on line 157
-messages: 8000000
-messages: 8000000
+Notice: done in <its full path> on line 183
+messages: 400000
+messages: 400000
 ```
 
 The comparison compiles it in its own folder and runs the program from
 another. The time to compile is not counted. Most of PHP's time for it
 is compiling: `php -n` has no OPcache, so it reads and compiles
 `part.php` twice in every turn, and PHP never keeps compiled code from
-`eval`, so it compiles the 40 lines of the `eval` in every turn too
-(nearly all of its 100 s). nphp keeps both. In compiler mode, code from
+`eval`, so it compiles the 50 lines of the `eval` in every turn too
+(nearly all of its 6 s). nphp keeps both. In compiler mode, code from
 `eval` runs in nphp's interpreter, so the two modes take about the same
 time for it.
 
@@ -682,7 +685,7 @@ outside the process, the same way for PHP and nphp.
 
 The numbers that count come from the test of story 8
 (`crates/nphp/tests/php_comparison_test.rs`), which CI runs in the
-[comparison image](01-comparison-image.md) on every pull request: 5
+[comparison image](01-comparison-image.md) on every pull request: 3
 rounds per script and mode, PHP then nphp in each round, on the same
 machine. It prints every round's time and memory for PHP and nphp, the
 averages, and whether each limit is met. By hand, on any Linux machine
@@ -692,7 +695,8 @@ with PHP:
 cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
-On one machine (Dec 2026, averages of 5 rounds, an Intel i5-10400) it
+On one machine (Dec 2026, averages of 5 rounds, of 3 from epic 17, story 6, on; an
+Intel i5-10400) it
 gave:
 
 | | PHP | Interpreter mode | Compiler mode |
@@ -714,6 +718,10 @@ gave:
 | Script 1 (epic 17, story 5; Dec 16, 2026, the same machine) | 790.0 ms, 17.3 MB | 208.3 ms, 2.5 MB (26.3% and 14.4%) | 128.5 ms, 161 KB (16.3% and 0.9%) |
 | Script 3 (the same day) | 979.3 ms, 17.4 MB | 413.3 ms, 2.5 MB (41.5% and 14.4%) | 200.2 ms, 169 KB (20.8% and 1.0%) |
 | Script 4, with a label built by `"n{$loop_value}"` and its first character read (the same day) | 111,153 ms, 17.5 MB | 23,517 ms, 2.6 MB (21.1% and 15.0%) | 22,962 ms, 1.4 MB (20.7% and 8.1%) |
+| Script 1 (epic 17, story 6; Dec 16, 2026, the same machine) | 751.7 ms, 17.3 MB | 197.9 ms, 2.4 MB (26.3% and 14.1%) | 121.7 ms, 171 KB (16.2% and 1.0%) |
+| Script 3 (the same day) | 950.9 ms, 17.4 MB | 374.1 ms, 2.4 MB (39.9% and 14.1%) | 198.3 ms, 179 KB (20.6% and 1.0%) |
+| Script 4, 100,000 turns, before story 6's lines (the same day) | 5,231 ms, 17.6 MB | 1,127 ms, 2.6 MB (21.8% and 14.6%) | 1,093 ms, 1.5 MB (20.7% and 8.3%) |
+| Script 4, with `(int)`, `isset`, `empty` and `unset` (the same day) | 5,874 ms, 17.5 MB | 1,161 ms, 2.6 MB (19.7% and 15.0%) | 1,148 ms, 1.5 MB (19.6% and 8.7%) |
 
 Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
 for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries
@@ -721,13 +729,15 @@ nphp's reader and interpreter for `eval`: 610,328 bytes, against
 77,181 before the change; Script 1's program, which uses none of epic
 15's features, is 68,182 bytes (68,525 before epic 15).
 
-Scripts 1 and 3 loop 25 million times and Script 4 two million times
-since epic 17, story 4: long enough that PHP's own start (about 8 ms)
+Scripts 1 and 3 loop 25 million times since epic 17, story 4, and
+Script 4 100,000 times since story 6 (it does more in each turn with
+every story): long enough that PHP's own start (about 8 ms)
 is about 1% of the time of every script, and short enough for CI.
 Before, Scripts 1 and 3 looped a million times (epic 12 to epic 14,
 story 5), ten million, then fifty million (epic 17, story 3); Script 4
 ten million times, then, doing far more in each turn, a million (from
-the end of epic 16) and five million (epic 17, story 3). What makes Script 4's
+the end of epic 16), five million (epic 17, story 3) and two million
+(story 4). What makes Script 4's
 calls fast is in
 [functions written in PHP](03-functions.md#fast-calls).
 
@@ -921,7 +931,8 @@ nphp matches.
    values: [comparing](02-values.md#comparing-and-choosing))*
 5. **Strings in every written form.** *(done: [strings and
    joining](02-values.md#strings-and-joining))*
-6. **Casts, and asking about a variable.**
+6. **Casts, and asking about a variable.** *(done: [casts, `isset`,
+   `empty` and `unset`](02-values.md#casts-isset-empty-and-unset))*
 7. **The other statements.**
 
 ## The same output as PHP
@@ -934,6 +945,8 @@ hard to print, strings and their escapes, strings in every written form
 every operator that gives a variable a value with every pair of 29,
 `<=>` and the other comparisons with every pair of 61 (epic 17, story 4),
 choosing and the words `and`, `or` and `xor`,
+every cast of every kind of value, `isset`, `empty` and `unset` (story 6:
+`casts.php` and `variable_checks.php`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
@@ -956,11 +969,11 @@ A script added to the folder is checked from then on.
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
 the core's folders, PHP 8.5.13 passes **12,883** here, and nphp passes
-**83** of them in both modes (60 after epic 17, story 1; 68 after
+**88** of them in both modes (60 after epic 17, story 1; 68 after
 story 2; 69 after story 3; 71 after
-story 4; 83 after story 5). Most of the others it refuses (`not supported`): they use
+story 4; 83 after story 5; 88 after story 6). Most of the others it refuses (`not supported`): they use
 arrays, classes or functions nphp doesn't have yet. Every later epic
-makes the 83 more.
+makes the 88 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.
