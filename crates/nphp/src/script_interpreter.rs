@@ -1159,9 +1159,21 @@ pub(crate) trait EvalHost {
         lower_name: &[u8],
         argument_values: Vec<ScriptValue>,
     ) -> Result<ScriptValue, InstructionFailure>;
-    /// The value of the variable in `slot_index` of the scope that runs
-    /// the code ([`ScriptValue::NoValue`] for none yet).
-    fn read_scope_slot(&mut self, slot_index: u32) -> Result<ScriptValue, InstructionFailure>;
+    /// Puts the variables of the scope that runs the code into
+    /// `slot_cells`, by slot ([`ScriptValue::NoValue`] for none yet): those
+    /// in `shared_slots`, or all of them. They come back when the code
+    /// ends ([`EvalHost::give_scope_slots`]).
+    fn take_scope_slots(
+        &mut self,
+        shared_slots: Option<&[u32]>,
+        slot_cells: &mut [ScriptValue],
+    ) -> Result<(), InstructionFailure>;
+    /// Gives the scope the values the code left in those variables.
+    fn give_scope_slots(
+        &mut self,
+        shared_slots: Option<&[u32]>,
+        slot_cells: &mut [ScriptValue],
+    ) -> Result<(), InstructionFailure>;
     /// The variables the scope made by name, for code that can reach any
     /// of them: it gives back those it leaves.
     fn take_named_values(&mut self) -> Result<NamedValues, InstructionFailure>;
@@ -6048,9 +6060,6 @@ impl<'run> ScriptInterpreter<'run> {
         for (error_level, error_message) in eval_outcome.message_items {
             self.add_message(error_level, error_message);
         }
-        for (variable_slot, left_value) in eval_outcome.slot_values {
-            self.slot_cells[variable_slot as usize] = left_value;
-        }
         if let Some(left_values) = eval_outcome.left_values {
             match self.find_named_scope() {
                 Some(named_scope) => named_scope.variable_map = left_values,
@@ -7790,9 +7799,6 @@ pub(crate) struct EvalPlace<'place> {
 pub(crate) struct EvalOutcome {
     /// What `eval` gives.
     pub(crate) eval_value: ScriptValue,
-    /// What the code left in the scope's variables it can reach, by slot:
-    /// [`ScriptValue::NoValue`] for one it left with no value.
-    pub(crate) slot_values: Vec<(u32, ScriptValue)>,
     /// The variables it made, by name, and what it left in those the scope
     /// made by name.
     pub(crate) made_values: Vec<(Box<[u8]>, ScriptValue)>,
@@ -7820,7 +7826,6 @@ pub(crate) fn run_eval_in(
     let mut value_buffer = ValueBuffer::default();
     let nothing_done = |given_value| EvalOutcome {
         eval_value: given_value,
-        slot_values: Vec::new(),
         made_values: Vec::new(),
         left_values: None,
         message_items: Vec::new(),
@@ -7986,20 +7991,12 @@ pub(crate) fn run_eval_in(
         }
     };
     declare_eval_functions(eval_host, shared_world, &prepared_program)?;
-    // Only the scope's variables the code can reach are copied: all of
-    // them when it finds variables by name.
+    // The code gets only the scope's variables it can reach: all of them
+    // when it finds variables by name.
+    enter_nesting(shared_world)?;
     let shared_slot_items = prepared_program.script_program.shared_slot_items.as_deref();
-    let shared_count = shared_slot_items.map_or(variable_count, <[u32]>::len);
-    let find_shared_slot = |shared_index: usize| {
-        shared_slot_items.map_or(shared_index as u32, |shared_slots| {
-            shared_slots[shared_index]
-        })
-    };
     let mut slot_cells = create_first_cells(&prepared_program);
-    for shared_index in 0..shared_count {
-        let slot_index = find_shared_slot(shared_index);
-        slot_cells[slot_index as usize] = eval_host.read_scope_slot(slot_index)?;
-    }
+    eval_host.take_scope_slots(shared_slot_items, &mut slot_cells[..variable_count])?;
     // Those the scope made by name: all of them when the code finds
     // variables by name, or else those it names itself. These are slots of
     // the code's, which start with their values.
@@ -8023,13 +8020,12 @@ pub(crate) fn run_eval_in(
         }
     }
     let takes_named_values = named_values.is_some();
-    enter_nesting(shared_world)?;
     let mut random_source = RandomSource::create_from_seed(random_seed);
     let mut nested_interpreter = create_interpreter(
         &prepared_program,
         &mut random_source,
         OutputTarget::OutputBuffer(Vec::new()),
-        Some(eval_host),
+        Some(&mut *eval_host),
         Rc::clone(shared_world),
         slot_cells,
     );
@@ -8044,6 +8040,13 @@ pub(crate) fn run_eval_in(
     let run_result = nested_interpreter.run_block(0);
     let flush_result = nested_interpreter.flush_to_host();
     shared_world.borrow_mut().nesting_depth -= 1;
+    let file_return_value = nested_interpreter.file_return_value.take();
+    let mut left_cells = core::mem::take(&mut nested_interpreter.slot_cells);
+    let left_scope = nested_interpreter.named_scope_items.pop();
+    drop(nested_interpreter);
+    // After a failure too: the stack trace shows a call's values.
+    let give_result =
+        eval_host.give_scope_slots(shared_slot_items, &mut left_cells[..variable_count]);
     run_result.map_err(|run_stop| match run_stop {
         // The `eval` (or include) is a frame of the stack trace.
         RunStop::PhpFatal(mut fatal_report) => {
@@ -8058,17 +8061,11 @@ pub(crate) fn run_eval_in(
         run_stop => InstructionFailure::RunStopped(run_stop),
     })?;
     flush_result.map_err(InstructionFailure::RunStopped)?;
-    // The variables the code leaves: the scope's, by slot, then those it
-    // made, by name.
-    let eval_value = nested_interpreter
-        .file_return_value
-        .take()
-        .unwrap_or(value_when_none);
-    let mut left_cells = core::mem::take(&mut nested_interpreter.slot_cells);
+    give_result?;
+    let eval_value = file_return_value.unwrap_or(value_when_none);
+    // The variables the code made, by name.
     let mut made_values: Vec<(Box<[u8]>, ScriptValue)> = Vec::new();
-    let left_values = nested_interpreter
-        .named_scope_items
-        .pop()
+    let left_values = left_scope
         .filter(|named_scope| named_scope.call_depth == 0)
         .map(|named_scope| named_scope.variable_map)
         .unwrap_or_default();
@@ -8078,15 +8075,6 @@ pub(crate) fn run_eval_in(
         made_values.extend(left_values);
         None
     };
-    drop(nested_interpreter);
-    let slot_values = (0..shared_count)
-        .map(|shared_index| {
-            let slot_index = find_shared_slot(shared_index);
-            let left_value =
-                core::mem::replace(&mut left_cells[slot_index as usize], ScriptValue::NoValue);
-            (slot_index, left_value)
-        })
-        .collect();
     let eval_names = &prepared_program.script_program.variable_names;
     left_cells.truncate(eval_names.count_names());
     for ((slot_index, variable_name), left_value) in eval_names
@@ -8101,7 +8089,6 @@ pub(crate) fn run_eval_in(
     }
     Ok(EvalOutcome {
         eval_value,
-        slot_values,
         made_values,
         left_values,
         message_items: Vec::new(),
@@ -8235,8 +8222,33 @@ impl EvalHost for ScriptInterpreter<'_> {
         self.write_output(output_bytes)
     }
 
-    fn read_scope_slot(&mut self, slot_index: u32) -> Result<ScriptValue, InstructionFailure> {
-        Ok(self.slot_cells[slot_index as usize].clone())
+    fn take_scope_slots(
+        &mut self,
+        shared_slots: Option<&[u32]>,
+        slot_cells: &mut [ScriptValue],
+    ) -> Result<(), InstructionFailure> {
+        // The frame has no values of theirs meanwhile: only the code can
+        // reach them.
+        match shared_slots {
+            None => self.slot_cells[..slot_cells.len()].swap_with_slice(slot_cells),
+            Some(shared_slots) => {
+                for &slot_index in shared_slots {
+                    core::mem::swap(
+                        &mut self.slot_cells[slot_index as usize],
+                        &mut slot_cells[slot_index as usize],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn give_scope_slots(
+        &mut self,
+        shared_slots: Option<&[u32]>,
+        slot_cells: &mut [ScriptValue],
+    ) -> Result<(), InstructionFailure> {
+        self.take_scope_slots(shared_slots, slot_cells)
     }
 
     fn take_named_values(&mut self) -> Result<NamedValues, InstructionFailure> {
@@ -8363,7 +8375,6 @@ fn fail_include(
     ));
     Ok(EvalOutcome {
         eval_value: ScriptValue::BooleanValue(false),
-        slot_values: Vec::new(),
         made_values: Vec::new(),
         left_values: None,
         message_items,

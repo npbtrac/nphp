@@ -12,7 +12,7 @@
 //! variable; every statement of PHP but `foreach`, `try` and those of
 //! classes; and nphp's own functions.
 //!
-//! Hostile input: a file over [`MAX_FILE_SIZE`] is refused, nesting
+//! Hostile input: a file over 64 MiB is refused, nesting
 //! deeper than [`MAX_NESTING_DEPTH`] (parentheses, `+` chains, loops,
 //! `=` chains) is refused, and so is a file that includes itself, directly
 //! or not, so no script can overflow the stack or loop while it is read.
@@ -40,9 +40,6 @@ use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, NameFilter, StepDirection,
     ValueView, find_sorted_line,
 };
-
-/// The largest file nphp reads: 64 MiB.
-pub const MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
 
 /// How deep expressions, loops and includes may nest.
 pub const MAX_NESTING_DEPTH: u32 = 1000;
@@ -3643,67 +3640,8 @@ pub fn join_folder_path(file_path: &str, file_name: &str) -> String {
     }
 }
 
-/// A file's bytes, refusing one over [`MAX_FILE_SIZE`]; the error is the
-/// reason, for a message.
-#[cfg(not(nphp_runtime))]
-pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let mut source_file = std::fs::File::open(file_path).map_err(describe_io_error)?;
-    // A folder or a device is not read (PHP doesn't); a file or a pipe
-    // is.
-    let file_metadata = source_file.metadata();
-    if let Ok(file_metadata) = &file_metadata
-        && !file_metadata.is_file()
-        && !std::os::unix::fs::FileTypeExt::is_fifo(&file_metadata.file_type())
-    {
-        return Err(if file_metadata.is_dir() {
-            "it is a folder"
-        } else {
-            "it is not a file"
-        }
-        .to_string());
-    }
-    // A file is as long as Linux says: one read gets all of it, and its
-    // end. Another (a pipe, or a file that grows) is read to its end.
-    let file_size = file_metadata.map_or(0, |file_metadata| file_metadata.len());
-    let mut source_bytes = vec![0; file_size.min(MAX_FILE_SIZE) as usize + 1];
-    let first_length = loop {
-        match source_file.read(&mut source_bytes) {
-            Err(io_error) if io_error.kind() == std::io::ErrorKind::Interrupted => {}
-            read_result => break read_result.map_err(describe_io_error)?,
-        }
-    };
-    source_bytes.truncate(first_length);
-    if first_length as u64 != file_size || file_size == 0 {
-        source_file
-            .take(MAX_FILE_SIZE + 1 - first_length as u64)
-            .read_to_end(&mut source_bytes)
-            .map_err(describe_io_error)?;
-    }
-    if source_bytes.len() as u64 > MAX_FILE_SIZE {
-        return Err(format!(
-            "the file is larger than {} MiB",
-            MAX_FILE_SIZE / 1024 / 1024
-        ));
-    }
-    Ok(source_bytes)
-}
-
-#[cfg(not(nphp_runtime))]
-fn describe_io_error(io_error: std::io::Error) -> String {
-    match io_error.kind() {
-        std::io::ErrorKind::NotFound => "no such file".to_string(),
-        std::io::ErrorKind::PermissionDenied => "permission denied".to_string(),
-        std::io::ErrorKind::IsADirectory => "it is a folder".to_string(),
-        _ if io_error.raw_os_error() == Some(36) => "the path is too long".to_string(),
-        // As a compiled program words it (`runtime/source_files.rs`).
-        _ => "it can't be read".to_string(),
-    }
-}
-
-/// A file's bytes, read with Linux's calls: a compiled program reads the
-/// files code from `eval` includes when it runs.
-#[cfg(nphp_runtime)]
+/// A file's bytes, refusing one over 64 MiB; the error is the reason, for
+/// a message.
 pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     crate::source_files::read_file_bytes(file_path)
 }

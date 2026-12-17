@@ -60,9 +60,12 @@ pub fn read_direct_program(
     let unset_scope = find_unset_scope(&direct_tokens)?;
     block_compiler.unset_scope = unset_scope.clone();
     // Most tokens are a mark or a value of an instruction.
-    let instruction_count = direct_tokens.token_items.len() / 4;
+    let token_count = direct_tokens.token_items.len();
+    let instruction_count = token_count / 3;
     block_compiler.instruction_items.reserve(instruction_count);
     block_compiler.place_items.reserve(instruction_count);
+    block_compiler.constant_items.reserve(token_count / 24);
+    block_compiler.constant_key_items.reserve(token_count / 24);
     let mut direct_reader = DirectReader {
         source_bytes,
         token_items: &direct_tokens.token_items,

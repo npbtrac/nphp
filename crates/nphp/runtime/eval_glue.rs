@@ -143,6 +143,36 @@ impl CompiledHost {
             store_cell: core::ptr::null_mut(),
         }
     }
+
+    /// The cells of the scope's variables in `shared_slots`, or of all of
+    /// them, each with the slot the code sees it in. A call's host has
+    /// none.
+    fn visit_scope_cells(
+        &self,
+        shared_slots: Option<&[u32]>,
+        mut visit_cell: impl FnMut(usize, *mut ValueCell) -> Result<(), InstructionFailure>,
+    ) -> Result<(), InstructionFailure> {
+        let mut visit_slot = |slot_index: usize, variable_slot: u32| {
+            // Safety: the slot is one nphp wrote in the scope's name table,
+            // a cell of the frame at `frame_base`, which runs the code now.
+            visit_cell(slot_index, unsafe { self.frame_base.add(variable_slot as usize) })
+        };
+        match shared_slots {
+            None => {
+                for (slot_index, &variable_slot) in self.slot_items.iter().enumerate() {
+                    visit_slot(slot_index, variable_slot)?;
+                }
+            }
+            Some(shared_slots) => {
+                for &slot_index in shared_slots {
+                    if let Some(&variable_slot) = self.slot_items.get(slot_index as usize) {
+                        visit_slot(slot_index as usize, variable_slot)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The files that were included: the program's marks for those it
@@ -247,21 +277,30 @@ impl ConstantStore {
 }
 
 impl EvalHost for CompiledHost {
-    fn read_scope_slot(&mut self, slot_index: u32) -> Result<ScriptValue, InstructionFailure> {
-        // The interpreter asks only for the scope's variables, whose
-        // slots `slot_items` has; a call's host has none, and a slot it
-        // doesn't have reads as no value instead of a null frame.
-        let Some(&variable_slot) = self.slot_items.get(slot_index as usize) else {
-            return Ok(ScriptValue::NoValue);
-        };
-        // Safety: the slot is one nphp wrote in the scope's name table, a
-        // cell of the frame at `frame_base`, which runs the `eval` now.
-        let variable_cell = unsafe { self.frame_base.add(variable_slot as usize) };
-        if read_tag(variable_cell) == UNSET_TAG {
-            return Ok(ScriptValue::NoValue);
-        }
-        // Safety: the cell has a value (its tag is not unset).
-        unsafe { read_cell_value(variable_cell) }
+    fn take_scope_slots(
+        &mut self,
+        shared_slots: Option<&[u32]>,
+        slot_cells: &mut [ScriptValue],
+    ) -> Result<(), InstructionFailure> {
+        self.visit_scope_cells(shared_slots, |slot_index, variable_cell| {
+            if read_tag(variable_cell) != UNSET_TAG {
+                // Safety: the cell has a value (its tag is not unset).
+                slot_cells[slot_index] = unsafe { read_cell_value(variable_cell)? };
+            }
+            Ok(())
+        })
+    }
+
+    fn give_scope_slots(
+        &mut self,
+        shared_slots: Option<&[u32]>,
+        slot_cells: &mut [ScriptValue],
+    ) -> Result<(), InstructionFailure> {
+        self.visit_scope_cells(shared_slots, |slot_index, variable_cell| {
+            // Safety: the cell is one of the frame, which lives while the
+            // code runs.
+            unsafe { write_left_value(variable_cell, &slot_cells[slot_index]) }
+        })
     }
 
     fn take_named_values(&mut self) -> Result<NamedValues, InstructionFailure> {
@@ -439,17 +478,9 @@ pub unsafe extern "C" fn nphp_run_eval(
         Err(instruction_failure) => return handle_failure(instruction_failure),
     };
     keep_message_items(core::mem::take(&mut eval_outcome.message_items));
-    // The values the code left: the table's variables, by slot, then
-    // the others, by name.
+    // The values the code left in the variables it found by name, then in
+    // those it made.
     let write_result = (|| {
-        for (slot_index, left_value) in &eval_outcome.slot_values {
-            // The interpreter gives back only the slots it read, each below
-            // the table's count of names, which is `slot_items`' length.
-            let variable_slot = slot_items[*slot_index as usize];
-            // Safety: the slot is one nphp wrote in the table, a cell of the
-            // frame, which lives while the `eval` runs.
-            unsafe { write_left_value(frame_base.add(variable_slot as usize), left_value)? };
-        }
         let made_pairs = eval_outcome
             .made_values
             .iter()

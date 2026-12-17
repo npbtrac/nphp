@@ -119,8 +119,8 @@ struct DirectLexer<'code> {
     variable_names: &'code mut ScopeNames,
     /// Which shared variables the code names, by slot.
     named_shared_items: &'code mut [bool],
-    /// Variables found lately: where a name is, its length and its slot.
-    cached_name_items: [(u32, u32, u32); CACHED_NAME_COUNT],
+    /// Variables found lately: a name ([`find_short_number`]) and its slot.
+    cached_name_items: [(u128, u32); CACHED_NAME_COUNT],
 }
 
 /// The tokens of `source_bytes`, whose variables get their slots in
@@ -157,11 +157,32 @@ pub fn read_direct_tokens(
         open_items: Vec::with_capacity(8),
         variable_names,
         named_shared_items,
-        cached_name_items: [(0, 0, 0); CACHED_NAME_COUNT],
+        cached_name_items: [(0, 0); CACHED_NAME_COUNT],
     };
     direct_lexer.read_code_tokens()?;
     Some(direct_lexer.direct_tokens)
 }
+
+/// A name of up to 16 bytes, the first of `source_bytes`, as a number no
+/// other has; 0 for a longer one, or where fewer than 16 bytes are left.
+#[inline(always)]
+fn find_short_number(source_bytes: &[u8], name_length: usize) -> u128 {
+    match source_bytes.first_chunk::<16>() {
+        Some(first_bytes) if name_length <= 16 => {
+            u128::from_le_bytes(*first_bytes) & (u128::MAX >> (128 - 8 * name_length))
+        }
+        _ => 0,
+    }
+}
+
+/// Where a name is in [`DirectLexer::cached_name_items`], if it is there.
+#[inline(always)]
+fn find_cache_index(name_number: u128) -> usize {
+    let half_number = name_number as u64 ^ (name_number >> 64) as u64;
+    (half_number.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+}
+
+const _: () = assert!(CACHED_NAME_COUNT == 1 << (64 - 58));
 
 /// What a byte starts.
 #[derive(Clone, Copy)]
@@ -338,17 +359,15 @@ impl DirectLexer<'_> {
     /// All the code's tokens, then [`DirectKind::FileEnd`].
     fn read_code_tokens(&mut self) -> Option<()> {
         let source_bytes = self.source_bytes;
-        while let Some(&first_byte) = source_bytes.get(self.byte_offset) {
+        loop {
+            // Most blanks are one space between two words: passed with no
+            // step the processor would have to guess.
+            let is_space = source_bytes.get(self.byte_offset) == Some(&b' ');
+            self.byte_offset += usize::from(is_space);
+            let Some(&first_byte) = source_bytes.get(self.byte_offset) else {
+                break;
+            };
             match BYTE_CLASS_ITEMS[first_byte as usize] {
-                // Most blanks are one space between two words.
-                ByteClass::BlankByte
-                    if first_byte == b' '
-                        && source_bytes
-                            .get(self.byte_offset + 1)
-                            .is_some_and(|&next_byte| next_byte > b' ') =>
-                {
-                    self.byte_offset += 1;
-                }
                 ByteClass::BlankByte => {
                     let (blank_count, newline_count) =
                         measure_blank_bytes(&source_bytes[self.byte_offset..]);
@@ -498,14 +517,10 @@ impl DirectLexer<'_> {
         }
         self.byte_offset = name_start + name_length;
         let variable_name = &source_bytes[name_start..self.byte_offset];
-        let last_byte = variable_name[name_length - 1];
-        let cache_index = (first_byte as usize * 5 + last_byte as usize * 19 + name_length * 11)
-            % CACHED_NAME_COUNT;
-        let (cached_start, cached_length, cached_slot) = self.cached_name_items[cache_index];
-        if cached_length as usize == name_length
-            && source_bytes[cached_start as usize..cached_start as usize + name_length]
-                == *variable_name
-        {
+        let name_number = find_short_number(&source_bytes[name_start..], name_length);
+        let cache_index = find_cache_index(name_number);
+        let (cached_number, cached_slot) = self.cached_name_items[cache_index];
+        if cached_number == name_number && name_number != 0 {
             self.push_value(DirectKind::VariableSlot, u64::from(cached_slot));
             return Some(());
         }
@@ -524,8 +539,7 @@ impl DirectLexer<'_> {
             }
             None => self.variable_names.add_name(name_text),
         } as u32;
-        self.cached_name_items[cache_index] =
-            (name_start as u32, name_length as u32, variable_slot);
+        self.cached_name_items[cache_index] = (name_number, variable_slot);
         self.push_value(DirectKind::VariableSlot, u64::from(variable_slot));
         Some(())
     }

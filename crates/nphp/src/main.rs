@@ -36,6 +36,10 @@ mod script_allocator;
 mod script_value;
 mod setting_files;
 mod small_blocks;
+// A compiled program finds paths and the time with it too.
+#[allow(dead_code)]
+#[path = "../runtime/source_files.rs"]
+mod source_files;
 mod source_lexer;
 mod source_words;
 #[cfg(test)]

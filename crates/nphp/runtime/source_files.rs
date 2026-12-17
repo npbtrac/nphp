@@ -1,5 +1,6 @@
-//! The files the code `eval` runs includes, read with Linux's calls: a
-//! compiled program has no standard library.
+//! The files a script includes, read with Linux's calls: a compiled
+//! program has no standard library, and nphp reads as many while a script
+//! runs.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -26,8 +27,7 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
     let mut stat_bytes = [0u64; 18];
     // Safety: the buffer is 144 bytes, the size of Linux's `struct stat` on
     // x86-64.
-    let stat_result =
-        unsafe { call_linux(5, file_descriptor, stat_bytes.as_mut_ptr() as i64, 0) };
+    let stat_result = unsafe { call_linux(5, file_descriptor, stat_bytes.as_mut_ptr() as i64, 0) };
     // st_mode, at offset 24 (a fixed index inside the buffer).
     let file_mode = stat_bytes[3] as u32 & 0o170_000;
     if stat_result == 0 && file_mode != 0o100_000 && file_mode != 0o010_000 {
@@ -168,7 +168,12 @@ fn describe_error(error_number: i64) -> String {
 ///
 /// # Safety
 /// The arguments are right for the call.
-unsafe fn call_linux(call_number: i64, first_value: i64, second_value: i64, third_value: i64) -> i64 {
+unsafe fn call_linux(
+    call_number: i64,
+    first_value: i64,
+    second_value: i64,
+    third_value: i64,
+) -> i64 {
     let call_result;
     // Safety: the syscall instruction changes only rax, rcx and r11, which
     // are marked, and doesn't touch the stack; what the call reads and writes
