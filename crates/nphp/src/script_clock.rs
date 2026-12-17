@@ -2,8 +2,9 @@
 //! (none) when nothing sets it, changed with `-d`, an ini file,
 //! `ini_set` or `set_time_limit`, which start the count again. As PHP on
 //! Linux, it counts the time the script works, not the time it sleeps or
-//! waits: a timer on the CPU time sends a signal when the limit passes,
-//! and the signal only marks that the script must stop. The code looks
+//! waits: a timer on the CPU time sends a signal after each second, and
+//! the signal only counts it and, when the limit passes, marks that the
+//! script must stop. The code looks
 //! for the mark at fixed points: interpreter mode before each step, a
 //! compiled program at the head of each loop and, through the stack
 //! limit its calls already check, at each call.
@@ -157,13 +158,14 @@ fn create_timer(clock_number: u64, notify_kind: i32, thread_id: i32) -> Option<i
     (call_result == 0).then_some(timer_number)
 }
 
-/// Sends the signal once, after `limit_seconds` of the timer's clock; 0
-/// stops the timer.
-fn arm_timer(timer_number: i32, limit_seconds: i64) {
+/// Sends the signal after each second of the timer's clock from now on
+/// when `counts_seconds`, and never again otherwise. The signal's handler
+/// counts the seconds, so a new limit needs no new timer.
+fn arm_timer(timer_number: i32, counts_seconds: bool) {
     let timer_setting = TimerSetting {
-        interval_seconds: 0,
+        interval_seconds: i64::from(counts_seconds),
         interval_nanoseconds: 0,
-        value_seconds: limit_seconds,
+        value_seconds: i64::from(counts_seconds),
         value_nanoseconds: 0,
     };
     // Safety: the setting outlives the call; no old setting is asked for.
@@ -175,8 +177,8 @@ fn arm_timer(timer_number: i32, limit_seconds: i64) {
     }
 }
 
-/// How far the processor's counter goes in a part of a millisecond.
-const TIMER_SLACK_TICKS: u64 = 1_000_000;
+/// How far the processor's counter goes in a few milliseconds.
+const TIMER_SLACK_TICKS: u64 = 10_000_000;
 
 /// The processor's counter of time, which takes no system call to read.
 fn read_tick_count() -> u64 {
@@ -184,8 +186,8 @@ fn read_tick_count() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-/// Whether a timer that was set at `start_ticks` with the same limit may
-/// go on: it was a moment ago, less than anyone can see in a limit of
+/// Whether a timer that was set at `start_ticks` may go on for a limit
+/// that starts now: it was a moment ago, less than anyone can see in a limit of
 /// seconds. A script that sets its limit in each turn of a loop makes
 /// fewer system calls then.
 fn is_timer_fresh(start_ticks: u64, now_ticks: u64) -> bool {
@@ -196,7 +198,7 @@ fn is_timer_fresh(start_ticks: u64, now_ticks: u64) -> bool {
 #[cfg(not(nphp_runtime))]
 mod thread_clock {
     use core::cell::Cell;
-    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 
     /// How many threads' scripts passed their limit and haven't stopped
     /// yet: what the interpreter looks at before each step, so the look
@@ -210,7 +212,9 @@ mod thread_clock {
         is_timed_out: AtomicBool,
         /// `max_execution_time` as the script set it last, for the
         /// error's message.
-        limit_seconds: Cell<i64>,
+        limit_seconds: AtomicI64,
+        /// How many of them passed, counted by the signal.
+        passed_seconds: AtomicI64,
         /// When the timer was set last ([`super::read_tick_count`]); 0
         /// when it isn't running.
         start_ticks: Cell<u64>,
@@ -236,7 +240,8 @@ mod thread_clock {
             ThreadClock {
                 timer_number: Cell::new(-1),
                 is_timed_out: AtomicBool::new(false),
-                limit_seconds: Cell::new(0),
+                limit_seconds: AtomicI64::new(0),
+                passed_seconds: AtomicI64::new(0),
                 start_ticks: Cell::new(0),
             }
         };
@@ -269,7 +274,7 @@ mod thread_clock {
                     return None;
                 }
                 PENDING_COUNT.fetch_sub(1, Ordering::Relaxed);
-                Some(thread_clock.limit_seconds.get())
+                Some(thread_clock.limit_seconds.load(Ordering::Relaxed))
             })
             .ok()
             .flatten()
@@ -279,22 +284,24 @@ mod thread_clock {
     /// counted from now.
     pub fn start_time_limit(limit_seconds: i64) {
         let _ = THREAD_CLOCK.try_with(|thread_clock| {
-            let last_seconds = thread_clock.limit_seconds.replace(limit_seconds);
+            thread_clock
+                .limit_seconds
+                .store(limit_seconds, Ordering::Relaxed);
+            thread_clock.passed_seconds.store(0, Ordering::Relaxed);
             if thread_clock.is_timed_out.load(Ordering::Relaxed) {
                 thread_clock.is_timed_out.store(false, Ordering::Relaxed);
                 PENDING_COUNT.fetch_sub(1, Ordering::Relaxed);
                 thread_clock.start_ticks.set(0);
             }
             let now_ticks = super::read_tick_count();
-            if last_seconds == limit_seconds
-                && super::is_timer_fresh(thread_clock.start_ticks.get(), now_ticks)
+            if limit_seconds > 0 && super::is_timer_fresh(thread_clock.start_ticks.get(), now_ticks)
             {
                 return;
             }
             thread_clock.start_ticks.set(0);
             if limit_seconds <= 0 {
                 if thread_clock.timer_number.get() >= 0 {
-                    super::arm_timer(thread_clock.timer_number.get(), 0);
+                    super::arm_timer(thread_clock.timer_number.get(), false);
                 }
                 return;
             }
@@ -309,7 +316,7 @@ mod thread_clock {
                 };
                 thread_clock.timer_number.set(timer_number);
             }
-            super::arm_timer(thread_clock.timer_number.get(), limit_seconds);
+            super::arm_timer(thread_clock.timer_number.get(), true);
             thread_clock.start_ticks.set(now_ticks);
         });
     }
@@ -319,13 +326,16 @@ mod thread_clock {
         start_time_limit(0);
     }
 
-    /// The timer's signal, on the thread whose time passed. The thread's
+    /// The timer's signal, on the thread that used one more second. The thread's
     /// clock was set up (its destructor registered) by
     /// [`start_time_limit`] before the timer could send it, so this only
-    /// touches an atomic, as a signal's handler may.
+    /// touches atomics, as a signal's handler may.
     extern "C" fn mark_time_out(_signal_number: i32) {
         let _ = THREAD_CLOCK.try_with(|thread_clock| {
-            if !thread_clock.is_timed_out.swap(true, Ordering::Relaxed) {
+            let passed_seconds = thread_clock.passed_seconds.fetch_add(1, Ordering::Relaxed) + 1;
+            if passed_seconds >= thread_clock.limit_seconds.load(Ordering::Relaxed)
+                && !thread_clock.is_timed_out.swap(true, Ordering::Relaxed)
+            {
                 PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
             }
         });
@@ -336,8 +346,8 @@ mod thread_clock {
 #[cfg(nphp_runtime)]
 mod program_clock {
     use crate::native_layout::{
-        DATA_ADDRESS, STACK_LIMIT_FIELD, TIME_LIMIT_ADDRESS, TIME_PENDING_ADDRESS, TIMER_ADDRESS,
-        TIMER_START_ADDRESS,
+        DATA_ADDRESS, STACK_LIMIT_FIELD, TIME_LIMIT_ADDRESS, TIME_PASSED_ADDRESS,
+        TIME_PENDING_ADDRESS, TIMER_ADDRESS, TIMER_START_ADDRESS,
     };
 
     /// Whether the script passed its limit.
@@ -365,17 +375,15 @@ mod program_clock {
     /// The script's limit is now `limit_seconds` (none at 0 or less),
     /// counted from now.
     pub fn start_time_limit(limit_seconds: i64) {
-        let last_seconds = read_field(TIME_LIMIT_ADDRESS) as i64;
         write_field(TIME_LIMIT_ADDRESS, limit_seconds as u64);
+        write_field(TIME_PASSED_ADDRESS, 0);
         if is_time_pending() {
             write_field(TIME_PENDING_ADDRESS, 0);
             write_field(TIMER_START_ADDRESS, 0);
             crate::script_memory::update_stack_limit();
         }
         let now_ticks = super::read_tick_count();
-        if last_seconds == limit_seconds
-            && super::is_timer_fresh(read_field(TIMER_START_ADDRESS), now_ticks)
-        {
+        if limit_seconds > 0 && super::is_timer_fresh(read_field(TIMER_START_ADDRESS), now_ticks) {
             return;
         }
         write_field(TIMER_START_ADDRESS, 0);
@@ -383,7 +391,7 @@ mod program_clock {
         let mut timer_field = read_field(TIMER_ADDRESS);
         if limit_seconds <= 0 {
             if timer_field != 0 {
-                super::arm_timer((timer_field - 1) as i32, 0);
+                super::arm_timer((timer_field - 1) as i32, false);
             }
             return;
         }
@@ -396,13 +404,18 @@ mod program_clock {
             timer_field = timer_number as u64 + 1;
             write_field(TIMER_ADDRESS, timer_field);
         }
-        super::arm_timer((timer_field - 1) as i32, limit_seconds);
+        super::arm_timer((timer_field - 1) as i32, true);
         write_field(TIMER_START_ADDRESS, now_ticks);
     }
 
-    /// The timer's signal: the mark, and a stack limit no call passes,
-    /// so the next call stops too.
+    /// The timer's signal, after each second. When the limit passed: the
+    /// mark, and a stack limit no call passes, so the next call stops too.
     extern "C" fn mark_time_out(_signal_number: i32) {
+        let passed_seconds = read_field(TIME_PASSED_ADDRESS) + 1;
+        write_field(TIME_PASSED_ADDRESS, passed_seconds);
+        if passed_seconds < read_field(TIME_LIMIT_ADDRESS) {
+            return;
+        }
         write_field(TIME_PENDING_ADDRESS, 1);
         write_field(DATA_ADDRESS + u64::from(STACK_LIMIT_FIELD), u64::MAX);
     }

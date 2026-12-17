@@ -459,6 +459,30 @@ const fn find_word_places() -> [u8; PLACE_COUNT] {
     place_items
 }
 
+/// The bit that makes a letter lower case, in 16 bytes. It makes no two
+/// other bytes of names the same.
+const CASE_BITS: u128 = u128::from_le_bytes([0x20; 16]);
+
+/// Each word's bytes with [`CASE_BITS`], as one number, by the word's
+/// number; 0 for one longer than 16 bytes.
+static WORD_NUMBER_ITEMS: [u128; WORD_ITEMS.len() + 1] = find_word_numbers();
+
+const fn find_word_numbers() -> [u128; WORD_ITEMS.len() + 1] {
+    let mut number_items = [0; WORD_ITEMS.len() + 1];
+    let mut word_index = 0;
+    while word_index < WORD_ITEMS.len() {
+        let word_bytes = WORD_ITEMS[word_index].0.as_bytes();
+        let mut byte_index = 0;
+        while byte_index < word_bytes.len() && word_bytes.len() <= 16 {
+            number_items[word_index + 1] |=
+                ((word_bytes[byte_index] | 0x20) as u128) << (8 * byte_index);
+            byte_index += 1;
+        }
+        word_index += 1;
+    }
+    number_items
+}
+
 /// The place of a name that isn't empty, in any case.
 const fn find_word_place(name_bytes: &[u8]) -> usize {
     let name_length = name_bytes.len();
@@ -486,6 +510,27 @@ impl WordKind {
                     .0
                     .eq_ignore_ascii_case(name_text)
             {
+                return WordKind(word_number);
+            }
+            word_place = (word_place + 1) % PLACE_COUNT;
+        }
+    }
+
+    /// The kind of the ASCII name that is the first `name_length` bytes of
+    /// `source_bytes`: [`Self::find_kind`], with no step for each byte
+    /// where there are enough after it.
+    #[inline]
+    pub fn find_kind_at(source_bytes: &[u8], name_length: usize) -> WordKind {
+        let (Some(first_bytes), 1..=16) = (source_bytes.first_chunk::<16>(), name_length) else {
+            return core::str::from_utf8(&source_bytes[..name_length])
+                .map_or(WordKind::OTHER_NAME, WordKind::find_kind);
+        };
+        let name_number = (u128::from_le_bytes(*first_bytes) | CASE_BITS)
+            & (u128::MAX >> (128 - 8 * name_length));
+        let mut word_place = find_word_place(&source_bytes[..name_length]);
+        loop {
+            let word_number = WORD_PLACE_ITEMS[word_place];
+            if word_number == 0 || WORD_NUMBER_ITEMS[word_number as usize] == name_number {
                 return WordKind(word_number);
             }
             word_place = (word_place + 1) % PLACE_COUNT;
@@ -576,6 +621,23 @@ mod source_words_tests {
             assert_eq!(WordKind::find_kind(&word_text.to_uppercase()), word_kind);
             for other_name in [format!("{word_text}s"), format!("_{word_text}")] {
                 assert_eq!(WordKind::find_kind(&other_name), WordKind::OTHER_NAME);
+            }
+        }
+        for &(word_text, _) in WORD_ITEMS {
+            for name_text in [
+                word_text.to_string(),
+                word_text.to_uppercase(),
+                word_text[1..].to_string(),
+                format!("{word_text}s"),
+                format!("_{word_text}"),
+            ] {
+                for end_text in ["", "(1, 2, 3) + 4 + 5"] {
+                    let source_text = format!("{name_text}{end_text}");
+                    assert_eq!(
+                        WordKind::find_kind_at(source_text.as_bytes(), name_text.len()),
+                        WordKind::find_kind(&name_text)
+                    );
+                }
             }
         }
         assert_eq!(WordKind::find_kind(""), WordKind::OTHER_NAME);

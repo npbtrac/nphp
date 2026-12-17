@@ -701,7 +701,7 @@ first nphp took 4.1 times PHP's time in interpreter mode and 3.3 times
 in compiler mode: before, each turn's `eval` had the same text and nphp
 read it once, which hid how slowly nphp read new code. It reads, prepares
 and frees new code about three times faster since (the next rows of the
-table below), and takes 1.36 and 1.32 times PHP's time; the limits are
+table below), and takes 1.30 and 1.24 times PHP's time; the limits are
 0.8 and 0.5. What made it faster:
 
 - tokens borrow their text from the source, and keywords and operators
@@ -714,12 +714,29 @@ table below), and takes 1.36 and 1.32 times PHP's time; the limits are
   (`path_store.rs`, PHP's `realpath_cache_ttl`);
 - instructions are joined into faster steps only where they run again:
   in loops and functions;
-- code from `eval` is kept read only when the same text comes again.
+- code from `eval` is kept read only when the same text comes again;
+- the tokenizer reads names and blanks 16 bytes at a time, and finds a
+  keyword by comparing one number;
+- a new time limit takes no system call when the last one is a few
+  milliseconds old: the timer's signal counts seconds.
 
-Nothing large is left: of interpreter mode's time, about 24% is parsing,
-14% splitting the source into tokens, 20% turning it into instructions,
-9% opening and reading files, and the rest running the turn and the
-code.
+What each part of a turn takes, in microseconds, found by timing
+10,000 turns without the `eval`, with one that does nothing, with one
+that returns at once, and whole:
+
+| | PHP | Interpreter mode | Compiler mode |
+| --- | --- | --- | --- |
+| the turn, without its `eval` | 16 | 22 | 18 |
+| starting an `eval` | 4 | 6 | 5 |
+| reading its code (2,300 bytes) | 51 | 58 | 50 |
+| running its code | 16 | 28 | 34 |
+| the whole turn | 87 | 114 | 108 |
+| the limit | | 70 | 44 |
+
+An `include` takes about 12 of them, twice a turn, against PHP's 10; the
+same `include` alone in a loop takes 5, and PHP's 4: in a turn this long,
+the processor's caches no longer hold the code that reads a file. Each
+other statement takes a little more than in PHP; none stands out.
 
 Time is the whole process, from start to end; memory is the most the
 process holds while it runs (its peak resident memory, `VmHWM`, read just
@@ -773,6 +790,7 @@ gave:
 | Script 1, with new code read faster (the same day) | 774.3 ms, 17.3 MB | 199.7 ms, 2.7 MB (25.8% and 15.5%) | 132.7 ms, 173 KB (17.4% and 1.0%) |
 | Script 3, the same | 965.6 ms, 17.4 MB | 371.8 ms, 2.7 MB (38.5% and 15.6%) | 208.8 ms, 176 KB (21.5% and 1.0%) |
 | Script 4, the same | 9,046 ms, 17.5 MB | 12,268 ms, 3.1 MB (135.6% and 17.7%) | 11,982 ms, 1.4 MB (132.4% and 8.2%) |
+| Script 4, with the tokenizer and the time limit made faster | 9,104 ms, 17.6 MB | 11,821 ms, 3.0 MB (130.0% and 17.3%) | 11,325 ms, 1.5 MB (124.2% and 8.2%) |
 
 Script 4's row is for the script as epic 15 changed it (before: 530.8 ms
 for PHP, 197.9 ms and 99.3 ms for nphp). Its compiled program carries

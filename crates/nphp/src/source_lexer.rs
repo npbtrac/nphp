@@ -19,10 +19,37 @@ use alloc::vec::Vec;
 
 /// A file's tokens, and what PHP warns about while it reads the file. A
 /// name, and a string written with no escape, is its bytes in the source.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct SourceTokens<'source> {
-    pub token_items: Vec<SourceToken<'source>>,
+    pub token_items: TokenList<'source>,
     pub notice_items: Vec<SourceNotice>,
+}
+
+/// A file's tokens.
+#[derive(Debug)]
+pub struct TokenList<'source> {
+    token_items: Vec<SourceToken<'source>>,
+    /// Whether one of them has memory of its own: most files' have none,
+    /// and then nothing looks at each token to free it.
+    owns_memory: bool,
+}
+
+impl<'source> core::ops::Deref for TokenList<'source> {
+    type Target = [SourceToken<'source>];
+
+    fn deref(&self) -> &[SourceToken<'source>] {
+        &self.token_items
+    }
+}
+
+impl Drop for TokenList<'_> {
+    fn drop(&mut self) {
+        if !self.owns_memory {
+            // Safety: no tokens are fewer than there are. Those forgotten
+            // have nothing to free.
+            unsafe { self.token_items.set_len(0) };
+        }
+    }
 }
 
 /// A warning or a deprecation about how the source is written, which PHP
@@ -229,12 +256,16 @@ pub fn read_source_tokens<'source>(
         notice_items: Vec::new(),
         mode_items: Vec::new(),
         may_name_superglobal: false,
+        owns_memory: false,
     };
     source_lexer.read_inline_text()?;
     while source_lexer.byte_offset < source_bytes.len() {
         match source_lexer.mode_items.last() {
             Some(LexerMode::TemplateText(_)) => source_lexer.read_template_part()?,
-            _ => source_lexer.read_code_token()?,
+            _ => {
+                source_lexer.read_plain_tokens();
+                source_lexer.read_code_token()?;
+            }
         }
     }
     if let Some(open_template) =
@@ -292,7 +323,10 @@ pub fn read_source_tokens<'source>(
         word_kind: WordKind::OTHER_NAME,
     });
     Ok(SourceTokens {
-        token_items: source_lexer.token_items,
+        token_items: TokenList {
+            token_items: source_lexer.token_items,
+            owns_memory: source_lexer.owns_memory,
+        },
         notice_items: source_lexer.notice_items,
     })
 }
@@ -338,6 +372,8 @@ struct SourceLexer<'source> {
     /// Whether a variable's name may be one PHP gives every scope: names
     /// are only compared then.
     may_name_superglobal: bool,
+    /// Whether a token has memory of its own to free.
+    owns_memory: bool,
 }
 
 impl<'source> SourceLexer<'source> {
@@ -352,6 +388,15 @@ impl<'source> SourceLexer<'source> {
     }
 
     fn push_token(&mut self, token_kind: TokenKind<'source>, line_number: u32) {
+        self.owns_memory |= matches!(
+            &token_kind,
+            TokenKind::InlineText(_)
+                | TokenKind::TemplateText(_)
+                | TokenKind::TemplateOffset(_)
+                | TokenKind::TemplateDollar(_)
+                | TokenKind::QuotedString(Cow::Owned(_))
+                | TokenKind::VariableName(Cow::Owned(_))
+        );
         self.token_items.push(SourceToken {
             token_kind,
             line_number,
@@ -361,6 +406,7 @@ impl<'source> SourceLexer<'source> {
 
     fn push_name(&mut self, name_text: Cow<'source, str>, line_number: u32) {
         let word_kind = WordKind::find_kind(&name_text);
+        self.owns_memory |= matches!(name_text, Cow::Owned(_));
         self.token_items.push(SourceToken {
             token_kind: TokenKind::NameWord(name_text),
             line_number,
@@ -447,6 +493,83 @@ impl<'source> SourceLexer<'source> {
                 "the short open tag \"<?\"".to_string(),
             ))
         }
+    }
+
+    /// The tokens most code is made of, up to one that isn't: names,
+    /// variables, whole numbers, and marks that are one byte and start no
+    /// other. [`Self::read_code_token`] reads the next one, whatever it is.
+    fn read_plain_tokens(&mut self) {
+        let source_bytes = self.source_bytes;
+        let mut byte_offset = self.byte_offset;
+        while let Some(&first_byte) = source_bytes.get(byte_offset) {
+            let token_kind = match PLAIN_KIND_ITEMS[first_byte as usize] {
+                PlainKind::BlankByte => {
+                    let (blank_count, newline_count) =
+                        measure_blank_bytes(&source_bytes[byte_offset..]);
+                    self.line_number = self.line_number.saturating_add(newline_count);
+                    byte_offset += blank_count;
+                    continue;
+                }
+                PlainKind::NameByte => {
+                    let (name_length, is_ascii) = measure_name_bytes(&source_bytes[byte_offset..]);
+                    let name_end = byte_offset + name_length;
+                    // `b'...'` is a string.
+                    if !is_ascii
+                        || (name_length == 1
+                            && matches!(source_bytes.get(name_end), Some(b'\'' | b'"' | b'<')))
+                    {
+                        break;
+                    }
+                    // Safety: ASCII bytes are UTF-8.
+                    let name_text = unsafe {
+                        core::str::from_utf8_unchecked(&source_bytes[byte_offset..name_end])
+                    };
+                    let word_kind =
+                        WordKind::find_kind_at(&source_bytes[byte_offset..], name_length);
+                    byte_offset = name_end;
+                    self.token_items.push(SourceToken {
+                        token_kind: TokenKind::NameWord(Cow::Borrowed(name_text)),
+                        line_number: self.line_number,
+                        word_kind,
+                    });
+                    continue;
+                }
+                PlainKind::DollarSign => {
+                    let name_start = byte_offset + 1;
+                    let (name_length, is_ascii) = measure_name_bytes(&source_bytes[name_start..]);
+                    if name_length == 0 || !is_ascii || source_bytes[name_start].is_ascii_digit() {
+                        break;
+                    }
+                    byte_offset = name_start + name_length;
+                    // Safety: as above.
+                    let variable_name = unsafe {
+                        core::str::from_utf8_unchecked(&source_bytes[name_start..byte_offset])
+                    };
+                    self.may_name_superglobal |= matches!(source_bytes[name_start], b'_' | b'G');
+                    TokenKind::VariableName(Cow::Borrowed(variable_name))
+                }
+                PlainKind::DigitByte => {
+                    let Some((digits_value, digit_count)) =
+                        read_plain_digits(&source_bytes[byte_offset..])
+                    else {
+                        break;
+                    };
+                    byte_offset += digit_count;
+                    TokenKind::IntegerLiteral(digits_value)
+                }
+                PlainKind::SingleMark(mark_kind) => {
+                    byte_offset += 1;
+                    TokenKind::PunctuationMark(mark_kind)
+                }
+                PlainKind::OtherByte => break,
+            };
+            self.token_items.push(SourceToken {
+                token_kind,
+                line_number: self.line_number,
+                word_kind: WordKind::OTHER_NAME,
+            });
+        }
+        self.byte_offset = byte_offset;
     }
 
     /// One token of code, or the closing tag and the text after it.
@@ -582,10 +705,7 @@ impl<'source> SourceLexer<'source> {
 
     /// The length of the name that starts at `name_start`.
     fn measure_name(&self, name_start: usize) -> usize {
-        self.source_bytes[name_start..]
-            .iter()
-            .position(|&name_byte| !NAME_BYTE_ITEMS[name_byte as usize])
-            .unwrap_or(self.source_bytes.len() - name_start)
+        measure_name_bytes(&self.source_bytes[name_start..]).0
     }
 
     /// The text of the name of `name_length` bytes at `name_start`.
@@ -627,26 +747,6 @@ impl<'source> SourceLexer<'source> {
     /// `1_`) is the next token, as in PHP, which makes it a syntax error.
     fn read_number_literal(&mut self, token_line: u32) -> Result<(), ScriptError> {
         let number_bytes = &self.source_bytes[self.byte_offset..];
-        // Most are a few digits and nothing else.
-        let mut digits_value = 0;
-        let mut digit_count = 0;
-        while let Some(&digit_byte) = number_bytes.get(digit_count)
-            && digit_byte.is_ascii_digit()
-            && digit_count < 18
-        {
-            digits_value = digits_value * 10 + i64::from(digit_byte - b'0');
-            digit_count += 1;
-        }
-        if digit_count > 0
-            && (number_bytes[0] != b'0' || digit_count == 1)
-            && !number_bytes.get(digit_count).is_some_and(|&next_byte| {
-                next_byte == b'.' || next_byte == b'_' || next_byte.is_ascii_alphanumeric()
-            })
-        {
-            self.byte_offset += digit_count;
-            self.push_token(TokenKind::IntegerLiteral(digits_value), token_line);
-            return Ok(());
-        }
         let radix_number = match number_bytes.get(..2) {
             Some([b'0', b'x' | b'X']) => 16,
             Some([b'0', b'b' | b'B']) => 2,
@@ -1466,6 +1566,142 @@ impl<'source> SourceLexer<'source> {
     }
 }
 
+/// What [`SourceLexer::read_plain_tokens`] does at a byte.
+#[derive(Clone, Copy)]
+enum PlainKind {
+    BlankByte,
+    NameByte,
+    DollarSign,
+    DigitByte,
+    SingleMark(MarkKind),
+    OtherByte,
+}
+
+static PLAIN_KIND_ITEMS: [PlainKind; 256] = find_plain_kinds();
+
+const fn find_plain_kinds() -> [PlainKind; 256] {
+    let mut plain_kind_items = [PlainKind::OtherByte; 256];
+    let mut first_byte = 0;
+    while first_byte < 256 {
+        plain_kind_items[first_byte] = match first_byte as u8 {
+            b' ' | b'\t' | b'\n' | b'\r' => PlainKind::BlankByte,
+            b'$' => PlainKind::DollarSign,
+            b'0'..=b'9' => PlainKind::DigitByte,
+            b';' => PlainKind::SingleMark(mark!(";")),
+            b',' => PlainKind::SingleMark(mark!(",")),
+            b')' => PlainKind::SingleMark(mark!(")")),
+            b'[' => PlainKind::SingleMark(mark!("[")),
+            b']' => PlainKind::SingleMark(mark!("]")),
+            b'@' => PlainKind::SingleMark(mark!("@")),
+            name_byte if is_name_start(name_byte) => PlainKind::NameByte,
+            _ => PlainKind::OtherByte,
+        };
+        first_byte += 1;
+    }
+    plain_kind_items
+}
+
+/// How many bytes of a name `name_bytes` starts with, and whether they are
+/// all ASCII. Sixteen are looked at in a few steps: the end of a name is
+/// nothing the processor could guess.
+#[inline]
+fn measure_name_bytes(name_bytes: &[u8]) -> (usize, bool) {
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi8, _mm_cmpeq_epi8, _mm_cmplt_epi8, _mm_loadu_si128, _mm_movemask_epi8,
+        _mm_or_si128, _mm_set1_epi8,
+    };
+    if let Some(first_bytes) = name_bytes.first_chunk::<16>() {
+        // Safety: the load reads the 16 bytes; every x86-64 processor has
+        // these instructions.
+        let (name_mask, high_mask) = unsafe {
+            let byte_items = _mm_loadu_si128(first_bytes.as_ptr() as *const __m128i);
+            // Those in a range of `count` bytes from `first` are the lowest
+            // signed numbers once moved down by it.
+            let find_range = |moved_items: __m128i, range_start: u8, byte_count: u8| {
+                _mm_cmplt_epi8(
+                    _mm_add_epi8(
+                        moved_items,
+                        _mm_set1_epi8(0x80u8.wrapping_sub(range_start) as i8),
+                    ),
+                    _mm_set1_epi8(0x80u8.wrapping_add(byte_count) as i8),
+                )
+            };
+            let letter_items = find_range(_mm_or_si128(byte_items, _mm_set1_epi8(0x20)), b'a', 26);
+            let other_items = _mm_or_si128(
+                find_range(byte_items, b'0', 10),
+                _mm_cmpeq_epi8(byte_items, _mm_set1_epi8(b'_' as i8)),
+            );
+            let high_mask = _mm_movemask_epi8(byte_items) as u32;
+            let name_mask = _mm_movemask_epi8(_mm_or_si128(letter_items, other_items)) as u32;
+            (name_mask | high_mask, high_mask)
+        };
+        let name_length = (!name_mask).trailing_zeros() as usize;
+        if name_length < 16 {
+            return (name_length, high_mask & ((1 << name_length) - 1) == 0);
+        }
+    }
+    let name_length = name_bytes
+        .iter()
+        .position(|&name_byte| !NAME_BYTE_ITEMS[name_byte as usize])
+        .unwrap_or(name_bytes.len());
+    (name_length, name_bytes[..name_length].is_ascii())
+}
+
+/// How many of the first bytes are blank, one at least, and how many of
+/// them end a line: up to 16 at once.
+#[inline]
+fn measure_blank_bytes(blank_bytes: &[u8]) -> (usize, u32) {
+    use core::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8,
+    };
+    let Some(first_bytes) = blank_bytes.first_chunk::<16>() else {
+        return (1, u32::from(blank_bytes[0] == b'\n'));
+    };
+    // Most are one space: a step the processor guesses right, and goes on
+    // without waiting for the count.
+    if first_bytes[0] == b' ' && first_bytes[1] > b' ' {
+        return (1, 0);
+    }
+    // Safety: the load reads the 16 bytes; every x86-64 processor has
+    // these instructions.
+    let (blank_mask, newline_mask) = unsafe {
+        let byte_items = _mm_loadu_si128(first_bytes.as_ptr() as *const __m128i);
+        let find_byte =
+            |wanted_byte: u8| _mm_cmpeq_epi8(byte_items, _mm_set1_epi8(wanted_byte as i8));
+        let newline_items = find_byte(b'\n');
+        let blank_items = _mm_or_si128(
+            _mm_or_si128(find_byte(b' '), newline_items),
+            _mm_or_si128(find_byte(b'\t'), find_byte(b'\r')),
+        );
+        (
+            _mm_movemask_epi8(blank_items) as u32,
+            _mm_movemask_epi8(newline_items) as u32,
+        )
+    };
+    let blank_count = (!blank_mask).trailing_zeros();
+    let newline_count = (newline_mask & ((1 << blank_count) - 1)).count_ones();
+    (blank_count as usize, newline_count)
+}
+
+/// A whole number of a few digits with nothing of a longer number after
+/// it, and how many digits it has.
+fn read_plain_digits(number_bytes: &[u8]) -> Option<(i64, usize)> {
+    let mut digits_value = 0;
+    let mut digit_count = 0;
+    while let Some(&digit_byte) = number_bytes.get(digit_count)
+        && digit_byte.is_ascii_digit()
+        && digit_count < 18
+    {
+        digits_value = digits_value * 10 + i64::from(digit_byte - b'0');
+        digit_count += 1;
+    }
+    let is_whole = (number_bytes[0] != b'0' || digit_count == 1)
+        && !number_bytes.get(digit_count).is_some_and(|&next_byte| {
+            next_byte == b'.' || next_byte == b'_' || next_byte.is_ascii_alphanumeric()
+        });
+    is_whole.then_some((digits_value, digit_count))
+}
+
 /// Whether each byte can be in a name, after its first.
 static NAME_BYTE_ITEMS: [bool; 256] = find_name_bytes();
 
@@ -1591,9 +1827,37 @@ mod source_lexer_tests {
         read_source_tokens(source_text.as_bytes(), "t.php")
             .expect("valid")
             .token_items
-            .into_iter()
-            .map(|source_token| source_token.token_kind)
+            .iter()
+            .map(|source_token| source_token.token_kind.clone())
             .collect()
+    }
+
+    /// Names, blanks and numbers are the same whether 16 bytes are left
+    /// after them or the source ends, and however long they are.
+    #[test]
+    fn reads_any_length_the_same() {
+        for byte_count in 1..40 {
+            let long_name = "n".repeat(byte_count);
+            let blank_text = " \n".repeat(byte_count);
+            for end_text in ["", " // a comment of more than 16 bytes"] {
+                let source_text =
+                    format!("<?php {long_name}{blank_text}${long_name}{blank_text}7{end_text}");
+                let source_tokens =
+                    read_source_tokens(source_text.as_bytes(), "t.php").expect("valid");
+                let token_items = &source_tokens.token_items;
+                assert_eq!(
+                    token_items[0].token_kind,
+                    TokenKind::NameWord(long_name.as_str().into())
+                );
+                assert_eq!(
+                    token_items[1].token_kind,
+                    TokenKind::VariableName(long_name.as_str().into())
+                );
+                assert_eq!(token_items[2].token_kind, TokenKind::IntegerLiteral(7));
+                assert_eq!(token_items[1].line_number, 1 + byte_count as u32);
+                assert_eq!(token_items[2].line_number, 1 + 2 * byte_count as u32);
+            }
+        }
     }
 
     fn read_error_text(source_text: &str) -> String {
