@@ -135,10 +135,6 @@ const SAVED_THIRD_FIELD: u32 = 56;
 const SAVED_FOURTH_FIELD: u32 = 64;
 /// Set while an error is reported: writing the output may fail then.
 const IN_ERROR_FIELD: u32 = 72;
-/// 24 bytes, where a number is written in decimal, ending at
-/// `NUMBER_FIELD + NUMBER_FIELD_SIZE`.
-const NUMBER_FIELD: u32 = 80;
-const NUMBER_FIELD_SIZE: u32 = 24;
 /// How many calls are running.
 const CALL_DEPTH_FIELD: u32 = 120;
 const _: () = assert!(HEAP_STATE_FIELD >= SERVER_FIELDS_END);
@@ -464,7 +460,6 @@ struct RuntimeLabels {
     write_all: Option<CodeLabel>,
     flush_output: Option<CodeLabel>,
     write_output: Option<CodeLabel>,
-    format_number: Option<CodeLabel>,
     echo_number: Option<CodeLabel>,
     produce_bits: Option<CodeLabel>,
     pick_number: Option<CodeLabel>,
@@ -700,7 +695,6 @@ impl NativeCompiler<'_> {
             &mut runtime_labels.write_all,
             &mut runtime_labels.flush_output,
             &mut runtime_labels.write_output,
-            &mut runtime_labels.format_number,
             &mut runtime_labels.echo_number,
             &mut runtime_labels.produce_bits,
             &mut runtime_labels.pick_number,
@@ -968,7 +962,6 @@ impl NativeCompiler<'_> {
         self.emit_write_all();
         self.emit_flush_output();
         self.emit_write_output();
-        self.emit_format_number();
         self.emit_echo_number();
         self.emit_produce_bits();
         self.emit_pick_number();
@@ -1076,56 +1069,173 @@ impl NativeCompiler<'_> {
         assembler.place_label(copy_label);
         assembler.emit_load_effective(RDI_REGISTER, OUTPUT_BUFFER_FIELD);
         assembler.emit_add_memory(RDI_REGISTER, BUFFER_LENGTH_FIELD);
+        assembler.emit_add_into_memory(BUFFER_LENGTH_FIELD, RDX_REGISTER);
+        self.emit_copy_bytes();
+    }
+
+    /// Copies rdx bytes from rsi to rdi, and returns. Up to 512 bytes go
+    /// in pieces that may overlap, the last one ending at the end: `rep
+    /// movsb` takes about 30 cycles to start.
+    fn emit_copy_bytes(&mut self) {
+        let assembler = &mut self.code_assembler;
+        let piece_label = assembler.create_label();
+        let short_label = assembler.create_label();
+        let shorter_label = assembler.create_label();
+        let shortest_label = assembler.create_label();
+        let done_label = assembler.create_label();
+        let long_label = assembler.create_label();
+        assembler.emit_compare_constant(RDX_REGISTER, 16);
+        assembler.emit_jump_if(BELOW_CONDITION, short_label);
+        assembler.emit_compare_constant(RDX_REGISTER, 512);
+        assembler.emit_jump_if(ABOVE_CONDITION, long_label);
+        assembler.emit_bytes(&[
+            0x4C, 0x8D, 0x42, 0xF0, // lea r8, [rdx - 16]
+            0x31, 0xC9, // xor ecx, ecx
+            0x42, 0x0F, 0x10, 0x04, 0x06, // movups xmm0, [rsi + r8]
+        ]);
+        assembler.place_label(piece_label);
+        assembler.emit_bytes(&[
+            0x0F, 0x10, 0x0C, 0x0E, // movups xmm1, [rsi + rcx]
+            0x0F, 0x11, 0x0C, 0x0F, // movups [rdi + rcx], xmm1
+            0x48, 0x83, 0xC1, 0x10, // add rcx, 16
+            0x4C, 0x39, 0xC1, // cmp rcx, r8
+        ]);
+        assembler.emit_jump_if(BELOW_CONDITION, piece_label);
+        assembler.emit_bytes(&[0x42, 0x0F, 0x11, 0x04, 0x07]); // movups [rdi + r8], xmm0
+        assembler.emit_return();
+        assembler.place_label(short_label);
+        assembler.emit_compare_constant(RDX_REGISTER, 8);
+        assembler.emit_jump_if(BELOW_CONDITION, shorter_label);
+        assembler.emit_bytes(&[
+            0x48, 0x8B, 0x06, // mov rax, [rsi]
+            0x48, 0x8B, 0x4C, 0x16, 0xF8, // mov rcx, [rsi + rdx - 8]
+            0x48, 0x89, 0x07, // mov [rdi], rax
+            0x48, 0x89, 0x4C, 0x17, 0xF8, // mov [rdi + rdx - 8], rcx
+        ]);
+        assembler.emit_return();
+        assembler.place_label(shorter_label);
+        assembler.emit_compare_constant(RDX_REGISTER, 4);
+        assembler.emit_jump_if(BELOW_CONDITION, shortest_label);
+        assembler.emit_bytes(&[
+            0x8B, 0x06, // mov eax, [rsi]
+            0x8B, 0x4C, 0x16, 0xFC, // mov ecx, [rsi + rdx - 4]
+            0x89, 0x07, // mov [rdi], eax
+            0x89, 0x4C, 0x17, 0xFC, // mov [rdi + rdx - 4], ecx
+        ]);
+        assembler.emit_return();
+        assembler.place_label(shortest_label);
+        assembler.emit_register_operation(TEST_OPCODE, RDX_REGISTER, RDX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, done_label);
+        // The first, the middle and the last of one to three bytes.
+        assembler.emit_bytes(&[
+            0x0F, 0xB6, 0x06, // movzx eax, byte [rsi]
+            0x0F, 0xB6, 0x4C, 0x16, 0xFF, // movzx ecx, byte [rsi + rdx - 1]
+            0x88, 0x07, // mov [rdi], al
+            0x49, 0x89, 0xD0, // mov r8, rdx
+            0x49, 0xD1, 0xE8, // shr r8, 1
+            0x42, 0x0F, 0xB6, 0x04, 0x06, // movzx eax, byte [rsi + r8]
+            0x42, 0x88, 0x04, 0x07, // mov [rdi + r8], al
+            0x88, 0x4C, 0x17, 0xFF, // mov [rdi + rdx - 1], cl
+        ]);
+        assembler.place_label(done_label);
+        assembler.emit_return();
+        assembler.place_label(long_label);
         assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RDX_REGISTER);
         assembler.emit_bytes(&[0xF3, 0xA4]); // rep movsb
-        assembler.emit_add_into_memory(BUFFER_LENGTH_FIELD, RDX_REGISTER);
         assembler.emit_return();
     }
 
-    /// format_number(rdi = value): writes it in decimal; gives rsi = the
-    /// text, rdx = its length.
-    fn emit_format_number(&mut self) {
-        let routine_label = self.find_label(self.runtime_labels.format_number);
-        let number_end = NUMBER_FIELD + NUMBER_FIELD_SIZE;
-        let assembler = &mut self.code_assembler;
-        let positive_label = assembler.create_label();
-        let digit_label = assembler.create_label();
-        let end_label = assembler.create_label();
-        assembler.place_label(routine_label);
-        assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDI_REGISTER);
-        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
-        assembler.emit_jump_if(NOT_SIGN_CONDITION, positive_label);
-        assembler.emit_negate(RAX_REGISTER);
-        assembler.place_label(positive_label);
-        assembler.emit_load_effective(RSI_REGISTER, number_end);
-        assembler.emit_load_constant(RCX_REGISTER, 10);
-        assembler.place_label(digit_label);
-        assembler.emit_bytes(&[0x31, 0xD2]); // xor edx, edx
-        assembler.emit_divide(RCX_REGISTER);
-        assembler.emit_bytes(&[0x80, 0xC2, b'0']); // add dl, '0'
-        assembler.emit_bytes(&[0x48, 0xFF, 0xCE]); // dec rsi
-        assembler.emit_bytes(&[0x88, 0x16]); // mov [rsi], dl
-        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, digit_label);
-        assembler.emit_register_operation(TEST_OPCODE, RDI_REGISTER, RDI_REGISTER);
-        assembler.emit_jump_if(NOT_SIGN_CONDITION, end_label);
-        assembler.emit_bytes(&[0x48, 0xFF, 0xCE]); // dec rsi
-        assembler.emit_bytes(&[0xC6, 0x06, b'-']); // mov byte [rsi], '-'
-        assembler.place_label(end_label);
-        assembler.emit_load_effective(RDX_REGISTER, number_end);
-        assembler.emit_register_operation(SUB_OPCODE, RDX_REGISTER, RSI_REGISTER);
-        assembler.emit_return();
-    }
-
-    /// echo_number(rdi = value).
+    /// echo_number(rdi = value): writes it in decimal straight into the
+    /// output buffer, two digits at a time, from the last; its length
+    /// comes first, from the number's highest bit and a table of powers of
+    /// ten.
     fn emit_echo_number(&mut self) {
         let routine_label = self.find_label(self.runtime_labels.echo_number);
-        let format_label = self.find_label(self.runtime_labels.format_number);
-        let write_label = self.find_label(self.runtime_labels.write_output);
+        let flush_label = self.find_label(self.runtime_labels.flush_output);
+        let power_bytes: Vec<u8> = (0..20)
+            // 0 for the first, so that 0 has one digit.
+            .map(|exponent_value| match exponent_value {
+                0 => 0,
+                _ => 10u64.pow(exponent_value),
+            })
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        let power_offset = self.add_constant(&power_bytes);
+        let pair_offset = self.add_constant(&crate::value_rules::DIGIT_PAIRS);
         let assembler = &mut self.code_assembler;
+        let pair_label = assembler.create_label();
+        let last_label = assembler.create_label();
+        let single_label = assembler.create_label();
+        let full_label = assembler.create_label();
         assembler.place_label(routine_label);
-        assembler.emit_call(format_label);
-        assembler.emit_jump(write_label);
+        // r9 = the pairs of digits, r10 = the powers of ten.
+        assembler.emit_load_extended_address(1, pair_offset);
+        assembler.emit_load_extended_address(2, power_offset);
+        assembler.emit_bytes(&[
+            0x48, 0x89, 0xF8, // mov rax, rdi
+            0x49, 0x89, 0xFB, // mov r11, rdi
+            0x49, 0xC1, 0xFB, 0x3F, // sar r11, 63
+            0x4C, 0x31, 0xD8, // xor rax, r11
+            0x4C, 0x29, 0xD8, // sub rax, r11: without its sign
+            0x48, 0x89, 0xC1, // mov rcx, rax
+            0x48, 0x83, 0xC9, 0x01, // or rcx, 1
+            0x48, 0x0F, 0xBD, 0xC9, // bsr rcx, rcx
+            0x83, 0xC1, 0x01, // add ecx, 1
+            0x69, 0xC9, 0xD1, 0x04, 0x00, 0x00, // imul ecx, ecx, 1233
+            0xC1, 0xE9, 0x0C, // shr ecx, 12: its bits * log10(2)
+            0x49, 0x3B, 0x04, 0xCA, // cmp rax, [r10 + rcx * 8]
+            0x48, 0x83, 0xD9, 0xFF, // sbb rcx, -1: one more from there on
+            0x4C, 0x29, 0xD9, // sub rcx, r11: and one for the sign
+        ]);
+        assembler.emit_load_memory(RDX_REGISTER, BUFFER_LENGTH_FIELD);
+        assembler.emit_register_operation(ADD_OPCODE, RDX_REGISTER, RCX_REGISTER);
+        assembler.emit_compare_constant(RDX_REGISTER, OUTPUT_BUFFER_SIZE as i32);
+        assembler.emit_jump_if(ABOVE_CONDITION, full_label);
+        assembler.emit_load_effective(RSI_REGISTER, OUTPUT_BUFFER_FIELD);
+        assembler.emit_add_memory(RSI_REGISTER, BUFFER_LENGTH_FIELD);
+        assembler.emit_store_memory(BUFFER_LENGTH_FIELD, RDX_REGISTER);
+        assembler.emit_bytes(&[
+            0xC6, 0x06, b'-', // mov byte [rsi], '-': a digit's place without one
+            0x48, 0x01, 0xCE, // add rsi, rcx: the end
+            0x49, 0xB8, 0xC3, 0xF5, 0x28, 0x5C, 0x8F, 0xC2, 0xF5,
+            0x28, // mov r8, 2^66 / 25: n / 100 is (n / 4) * r8 / 2^66
+        ]);
+        assembler.place_label(pair_label);
+        assembler.emit_compare_constant(RAX_REGISTER, 100);
+        assembler.emit_jump_if(BELOW_CONDITION, last_label);
+        assembler.emit_bytes(&[
+            0x48, 0x89, 0xC1, // mov rcx, rax
+            0x48, 0xC1, 0xE8, 0x02, // shr rax, 2
+            0x49, 0xF7, 0xE0, // mul r8
+            0x48, 0xC1, 0xEA, 0x02, // shr rdx, 2: the number / 100
+            0x48, 0x6B, 0xC2, 0x64, // imul rax, rdx, 100
+            0x48, 0x29, 0xC1, // sub rcx, rax: its last two digits
+            0x41, 0x0F, 0xB7, 0x0C, 0x49, // movzx ecx, word [r9 + rcx * 2]
+            0x48, 0x83, 0xEE, 0x02, // sub rsi, 2
+            0x66, 0x89, 0x0E, // mov [rsi], cx
+            0x48, 0x89, 0xD0, // mov rax, rdx
+        ]);
+        assembler.emit_jump(pair_label);
+        assembler.place_label(last_label);
+        assembler.emit_compare_constant(RAX_REGISTER, 10);
+        assembler.emit_jump_if(BELOW_CONDITION, single_label);
+        assembler.emit_bytes(&[
+            0x41, 0x0F, 0xB7, 0x0C, 0x41, // movzx ecx, word [r9 + rax * 2]
+            0x66, 0x89, 0x4E, 0xFE, // mov [rsi - 2], cx
+        ]);
+        assembler.emit_return();
+        assembler.place_label(single_label);
+        assembler.emit_bytes(&[
+            0x04, b'0', // add al, '0'
+            0x88, 0x46, 0xFF, // mov [rsi - 1], al
+        ]);
+        assembler.emit_return();
+        // No room: the buffer is written, and is empty then.
+        assembler.place_label(full_label);
+        assembler.emit_push(RDI_REGISTER);
+        assembler.emit_call(flush_label);
+        assembler.emit_pop(RDI_REGISTER);
+        assembler.emit_jump(routine_label);
     }
 
     /// produce_bits(): 64 random bits in rax (wyrand, as interpreter

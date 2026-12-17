@@ -673,10 +673,10 @@ gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 1,002 ms, 16,968 KiB | 401 ms, 2,747 KiB (40.0% and 16.2% of PHP's) | 100 ms, 209 KiB (10.0% and 1.2%) |
-| the same, without its includes | 2,379 ms, 16,895 KiB | 496 ms, 2,805 KiB (20.8% and 16.6%) | 277 ms, 273 KiB (11.6% and 1.6%) |
-| the whole script | 22,225 ms, 17,024 KiB | 2,167 ms, 2,815 KiB (9.8% and 16.5%) | 366 ms, 284 KiB (1.6% and 1.7%) |
-| `script-overall.php` | 7,046 ms, 16,999 KiB | 703 ms, 2,729 KiB (10.0% and 16.1%) | 140 ms, 241 KiB (2.0% and 1.4%) |
+| `script-epic-12.php`, only numbers and loops | 1,004 ms, 16,924 KiB | 385 ms, 2,788 KiB (38.4% and 16.5% of PHP's) | 99 ms, 211 KiB (9.8% and 1.2%) |
+| the same, without its includes | 2,423 ms, 17,031 KiB | 477 ms, 2,844 KiB (19.7% and 16.7%) | 125 ms, 273 KiB (5.2% and 1.6%) |
+| the whole script | 21,994 ms, 17,059 KiB | 2,152 ms, 2,809 KiB (9.8% and 16.5%) | 160 ms, 283 KiB (0.7% and 1.7%) |
+| `script-overall.php` | 6,836 ms, 16,900 KiB | 684 ms, 2,725 KiB (10.0% and 16.1%) | 48 ms, 243 KiB (0.7% and 1.4%) |
 
 With the paths of the included files in variables, every file is opened
 and read in every turn in both modes, as PHP does (best of 3 runs, one of
@@ -684,14 +684,14 @@ PHP; not part of the test):
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, 3 files a turn | 23.1 s | 14.1 s (61%) | 13.0 s (56%) |
-| `script-overall.php`, 1 file a turn | 7.1 s | 4.5 s (63%) | 4.0 s (56%) |
+| `script-epic-12.php`, 3 files a turn | 22.8 s | 13.8 s (61%) | 12.6 s (55%) |
+| `script-overall.php`, 1 file a turn | 7.6 s | 4.7 s (62%) | 3.8 s (50%) |
 
 About 4 µs of each such include are Linux opening, reading and closing the
-file. In compiler mode it takes more than the 50% the limit allows for the
-scripts as they are.
+file. In compiler mode the first is over the 50% the limit allows for the
+scripts as they are, and the second is right at it.
 
-The scripts' programs are 192,112 and 151,080 bytes.
+The scripts' programs are 192,344 and 151,312 bytes.
 
 What makes compiled loops fast (improvement 12.1):
 
@@ -705,6 +705,11 @@ What makes compiled loops fast (improvement 12.1):
   variable found by its name may write any, so nothing is known after
   them. A loop gets a copy when at least a quarter of its instructions
   gain from it, and the copy is at most 2,048 instructions long;
+- a whole number is printed straight into the output buffer, two digits at
+  a time, with multiplications in place of a division for each digit; a
+  short text is copied with a few moves in place of `rep movsb`, which
+  takes about 30 cycles to start (two numbers and a text, 3 million
+  times: 485 ms to 57 ms);
 - `rand()` with two written numbers is made in place: its range is known,
   so only the generator's two multiplications are left.
 

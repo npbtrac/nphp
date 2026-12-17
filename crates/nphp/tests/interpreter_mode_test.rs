@@ -1,5 +1,5 @@
-//! Interpreter mode, `nphp <file.php>`, on the comparison's scripts and on scripts
-//! it must refuse, as a user runs it.
+//! Interpreter mode, `nphp <file.php>`, on the comparison's scripts and
+//! on scripts it must refuse, as a user runs it.
 
 mod common;
 use common::RunLimit;
@@ -481,4 +481,23 @@ fn survive_hostile_scripts() {
     let (exit_code, output_text, _) =
         run_files("bytes", &[("main.php", "\u{0}\u{ff}<?php echo 1;")]);
     assert_eq!((exit_code, output_text.as_str()), (Some(0), "\u{0}\u{ff}1"));
+}
+
+/// A function of the script that fails when code from `eval` called it:
+/// the script's variables go back to its frame, not to the function's
+/// smaller one. PHP 8.5.13 prints the same.
+#[test]
+fn fail_in_function_called_from_eval() {
+    let (exit_code, output_text, _) = run_files(
+        "eval-failure",
+        &[(
+            "main.php",
+            "<?php\nfunction find_half($value) {\n    return $value % 2;\n}\nfunction ask_half($value) {\n    return find_half($value);\n}\n$first = 1; $second = 2; $third = 3; $fourth = 4; $fifth = 5; $sixth = 6;\n$name = 'sixth';\neval('echo $$name, \"\\n\"; echo ask_half(\"x\");');\n",
+        )],
+    );
+    assert_eq!(exit_code, Some(FAILURE_EXIT_CODE), "{output_text}");
+    assert_eq!(
+        output_text,
+        "6\n\nFatal error: Uncaught TypeError: Unsupported operand types: string % int in ROOT/main.php:3\nStack trace:\n#0 ROOT/main.php(6): find_half('x')\n#1 ROOT/main.php(10) : eval()'d code(1): ask_half('x')\n#2 ROOT/main.php(10): eval()\n#3 {main}\n  thrown in ROOT/main.php on line 3\n"
+    );
 }

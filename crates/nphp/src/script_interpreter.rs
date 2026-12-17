@@ -1516,6 +1516,10 @@ impl CharacterKey {
 enum RunInstruction {
     /// Any [`CodeInstruction`] with no faster form.
     GeneralStep(CodeInstruction),
+    /// `echo $variable`.
+    EchoSlot { slot_index: u32 },
+    /// Text outside the tags.
+    PrintText { text_index: u32 },
     /// `target = $left + $right`.
     AddSlots {
         target_slot: u32,
@@ -4623,6 +4627,21 @@ impl<'run> ScriptInterpreter<'run> {
                 | RunInstruction::JoinParts { .. } => {
                     go_to_found!(self.run_text_step(run_instruction, find_next_index!()))
                 }
+                RunInstruction::EchoSlot { slot_index } => {
+                    if let ScriptValue::IntegerNumber(echo_number) =
+                        self.slot_cells[slot_index as usize]
+                    {
+                        self.echo_number(echo_number)
+                    } else {
+                        go_to_found!(self.run_general_step(
+                            CodeInstruction::EchoValue {
+                                echo_operand: ValueOperand::SlotValue(slot_index),
+                            },
+                            find_next_index!(),
+                        ))
+                    }
+                }
+                RunInstruction::PrintText { text_index } => self.print_text(text_index),
                 RunInstruction::GeneralStep(code_instruction) => {
                     go_to_found!(self.run_general_step(code_instruction, find_next_index!()))
                 }
@@ -5347,11 +5366,7 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                 }
             }
-            CodeInstruction::PrintText { text_index } => {
-                let bytecode_program = self.bytecode_program;
-                self.write_output(&bytecode_program.text_items[text_index as usize])
-                    .map_err(InstructionFailure::RunStopped)
-            }
+            CodeInstruction::PrintText { text_index } => self.print_text(text_index),
             CodeInstruction::IncludeFile {
                 file_index,
                 target_slot,
@@ -6017,7 +6032,12 @@ impl<'run> ScriptInterpreter<'run> {
         let run_result = self.run_block_above(function_block, call_base);
         self.trace_base = trace_base;
         if let Err(run_stop) = run_result {
-            self.call_record_items.truncate(call_base);
+            // Each call that failed gives its caller's variables back: the
+            // code that called from another interpreter still holds some.
+            while self.call_record_items.len() > call_base {
+                self.leave_function(ScriptValue::NullValue);
+            }
+            self.slot_cells.pop();
             self.include_record_items.truncate(include_count);
             return Err(InstructionFailure::RunStopped(run_stop));
         }
@@ -7757,6 +7777,22 @@ impl<'run> ScriptInterpreter<'run> {
                 .map(|(declared_file, declared_line)| (declared_file.as_str(), *declared_line)),
         );
         describe_failure(call_failure.find_stop_kind(), error_message, None)
+    }
+
+    /// `echo` of a whole number.
+    #[inline(never)]
+    fn echo_number(&mut self, echo_number: i64) -> Result<(), InstructionFailure> {
+        let mut integer_buffer = [0; 20];
+        self.write_output(format_integer(echo_number, &mut integer_buffer))
+            .map_err(InstructionFailure::RunStopped)
+    }
+
+    /// Text outside the tags.
+    #[inline(never)]
+    fn print_text(&mut self, text_index: u32) -> Result<(), InstructionFailure> {
+        let bytecode_program = self.bytecode_program;
+        self.write_output(&bytecode_program.text_items[text_index as usize])
+            .map_err(InstructionFailure::RunStopped)
     }
 
     fn write_output(&mut self, output_bytes: &[u8]) -> Result<(), RunStop> {
@@ -10143,6 +10179,10 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             step_direction,
             variable_slot,
         },
+        CodeInstruction::EchoValue {
+            echo_operand: ValueOperand::SlotValue(slot_index),
+        } => RunInstruction::EchoSlot { slot_index },
+        CodeInstruction::PrintText { text_index } => RunInstruction::PrintText { text_index },
         _ => RunInstruction::GeneralStep(code_instruction),
     }
 }
