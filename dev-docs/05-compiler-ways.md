@@ -6,7 +6,8 @@ This page describes each way: how it works (built in epic 15, #107, or
 only designed), what it costs in program size and speed, and what a
 later epic must not do, so the way stays open.
 
-The costs were measured on one machine (Dec 2026, an Intel i5-10400,
+The costs were measured with the comparison scripts of that time (Scripts
+1 to 4, removed by improvement 12.1, #196) on one machine (Dec 2026, an Intel i5-10400,
 release build). A compiled program that uses none of these features is
 the same as before epic 15: a script that echoes one variable compiles
 to 66,930 bytes, and Script 1 to 68,182 (68,525 before epic 15).

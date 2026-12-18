@@ -2,7 +2,7 @@
 //! [`crate::direct_reader`]: small ones of one size, with each variable's
 //! slot and each bracket's other end in them, so that the reader needs no
 //! second look at the source. It knows only what most code is made of:
-//! anything else (a heredoc, `?>`, an object, a mistake) gives `None`, and
+//! anything else (a heredoc, an object, a mistake) gives `None`, and
 //! [`crate::source_lexer`] reads the code from its start, which also says
 //! what is wrong with it.
 
@@ -31,6 +31,8 @@ pub enum DirectKind {
     /// The same, with its escapes read: its index in
     /// [`DirectTokens::owned_text_items`].
     OwnedText,
+    /// Text outside the tags: where.
+    InlineText,
     TemplateStart,
     TemplateEnd,
     /// `(int)` and the other casts: its name is the word's number.
@@ -140,22 +142,13 @@ pub fn read_direct_tokens(
     variable_names: &mut ScopeNames,
     named_shared_items: &mut [bool],
 ) -> Option<DirectTokens> {
-    // `<?php` and a space or the end of the line, which is the first
-    // thing in almost every file.
-    let after_tag = source_bytes.strip_prefix(b"<?php")?;
-    let start_offset = match after_tag {
-        [b'\r', b'\n', ..] => 7,
-        [b' ' | b'\t' | b'\n' | b'\r', ..] => 6,
-        _ => return None,
-    };
     if u32::try_from(source_bytes.len()).is_err() {
         return None;
     }
-    let line_number = 1 + u32::from(source_bytes[start_offset - 1] == b'\n');
     let mut direct_lexer = DirectLexer {
         source_bytes,
-        byte_offset: start_offset,
-        line_number,
+        byte_offset: 0,
+        line_number: 1,
         direct_tokens: DirectTokens {
             token_items: Vec::with_capacity(source_bytes.len() / 3 + 8),
             owned_text_items: Vec::new(),
@@ -168,6 +161,7 @@ pub fn read_direct_tokens(
         named_shared_items,
         cached_name_items: [(0, 0); CACHED_NAME_COUNT],
     };
+    direct_lexer.read_inline_text()?;
     direct_lexer.read_code_tokens()?;
     Some(direct_lexer.direct_tokens)
 }
@@ -301,7 +295,7 @@ fn find_operator_mark(mark_bytes: &[u8]) -> Option<(MarkKind, usize)> {
         (b':', ..) => (mark!(":"), 1),
         (b'?', b'?', b'=') => (mark!("??="), 3),
         (b'?', b'?', _) => (mark!("??"), 2),
-        (b'?', b'>', _) | (b'?', b'-', b'>') => return None,
+        (b'?', b'-', b'>') => return None,
         (b'?', ..) => (mark!("?"), 1),
         _ => return None,
     })
@@ -422,6 +416,10 @@ impl DirectLexer<'_> {
                         self.skip_comment()?;
                         continue;
                     }
+                    if first_byte == b'?' && source_bytes.get(self.byte_offset + 1) == Some(&b'>') {
+                        self.read_close_tag()?;
+                        continue;
+                    }
                     let (mark_kind, byte_count) =
                         find_operator_mark(&source_bytes[self.byte_offset..])?;
                     self.byte_offset += byte_count;
@@ -442,8 +440,62 @@ impl DirectLexer<'_> {
         Some(())
     }
 
-    /// `// ...`, `# ...` or `/* ... */`. A `?>` ends the first two: the
-    /// other lexer's.
+    /// `?>`, which is a `;`, with the end of its line and the text after
+    /// it. Inside `(` or `[` it is left to the other lexer.
+    fn read_close_tag(&mut self) -> Option<()> {
+        if self
+            .open_items
+            .last()
+            .is_some_and(|open_bracket| open_bracket.close_mark != mark!("}"))
+        {
+            return None;
+        }
+        self.push_mark(mark!(";"));
+        self.byte_offset += 2;
+        match &self.source_bytes[self.byte_offset..] {
+            [b'\n', ..] => self.byte_offset += 1,
+            [b'\r', b'\n', ..] => self.byte_offset += 2,
+            _ => return self.read_inline_text(),
+        }
+        self.line_number = self.line_number.saturating_add(1);
+        self.read_inline_text()
+    }
+
+    /// Text outside the tags up to the next one, and that tag.
+    fn read_inline_text(&mut self) -> Option<()> {
+        let text_start = self.byte_offset;
+        let remaining_bytes = &self.source_bytes[text_start..];
+        let tag_distance = remaining_bytes
+            .windows(2)
+            .position(|byte_pair| byte_pair == b"<?");
+        let text_length = tag_distance.unwrap_or(remaining_bytes.len());
+        if text_length > 0 {
+            self.push_value(
+                DirectKind::InlineText,
+                text_start as u64 | (text_length as u64) << 32,
+            );
+            self.count_text_lines(text_start, text_start + text_length);
+            self.byte_offset += text_length;
+        }
+        if tag_distance.is_none() {
+            return Some(());
+        }
+        let tag_length = match &remaining_bytes[text_length + 2..] {
+            [b'=', ..] => {
+                self.push_token(DirectKind::NameWord, (MarkKind::NoMark, word!("echo")), 0);
+                3
+            }
+            [b'p', b'h', b'p', b'\r', b'\n', ..] => 7,
+            [b'p', b'h', b'p', b' ' | b'\t' | b'\n' | b'\r', ..] => 6,
+            _ => return None,
+        };
+        self.byte_offset += tag_length;
+        let ends_line = self.source_bytes[self.byte_offset - 1] == b'\n';
+        self.line_number = self.line_number.saturating_add(u32::from(ends_line));
+        Some(())
+    }
+
+    /// `// ...`, `# ...` or `/* ... */`. A `?>` ends the first two.
     fn skip_comment(&mut self) -> Option<()> {
         let comment_bytes = &self.source_bytes[self.byte_offset..];
         if comment_bytes.starts_with(b"/*") {
@@ -465,7 +517,11 @@ impl DirectLexer<'_> {
                     self.byte_offset += byte_distance;
                     return Some(());
                 }
-                b'?' if comment_bytes.get(byte_distance + 1) == Some(&b'>') => return None,
+                // Read as any other tag.
+                b'?' if comment_bytes.get(byte_distance + 1) == Some(&b'>') => {
+                    self.byte_offset += byte_distance;
+                    return Some(());
+                }
                 _ => {}
             }
         }

@@ -8,8 +8,8 @@
 # - comparison: in the comparison image, every script in
 #   comparison/same_output printed byte for byte as PHP 8.5.13 prints it
 #   (epic 13, story 6; crates/nphp/tests/same_output_test.rs), then
-#   Scripts 1, 3 and 4 timed against PHP (epic 12, story 8; epic 14,
-#   story 5; crates/nphp/tests/php_comparison_test.rs), and the marks of
+#   the comparison's scripts timed against PHP (epic 12, story 8, and
+#   improvement 12.1; crates/nphp/tests/php_comparison_test.rs), and the marks of
 #   what can block compiler mode against PHP's own list of its core's
 #   functions and classes (epic 15, story 1;
 #   crates/nphp/tests/blocker_marks_test.rs), and PHP's own tests of the
@@ -18,7 +18,7 @@
 #   The timed scripts (epic 13, story 7) are judged on their
 #   averages over 3 rounds only, which leaves room for a shared runner's
 #   noise;
-# - web-servers: Script 2 behind nginx and Apache, over FastCGI and
+# - web-servers: script-web.php behind nginx and Apache, over FastCGI and
 #   plain HTTP, in both modes, answers as PHP-FPM 8.5.13 does behind the
 #   same web server, in the same image (epic 13, #97;
 #   crates/nphp/tests/web_server_comparison_test.rs).
@@ -64,8 +64,7 @@ jobs:
   comparison:
     name: Comparison with PHP 8.5.13 (both nPHP modes)
     runs-on: ubuntu-24.04
-    # About 20 minutes when it passes (PHP's runs of Script 4 take most
-    # of it), more when the image is built without its cache.
+    # About 20 minutes when it passes, more when the image is built without its cache.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -128,7 +127,7 @@ jobs:
           cargo test --release --test php_comparison_test -- --ignored --nocapture
 
   web-servers:
-    name: Script 2 behind nginx and Apache, the same answers as PHP-FPM 8.5.13 (both nPHP modes)
+    name: script-web.php behind nginx and Apache, the same answers as PHP-FPM 8.5.13 (both nPHP modes)
     runs-on: ubuntu-24.04
     # About 2 minutes when it passes, more when the image is built
     # without its cache.

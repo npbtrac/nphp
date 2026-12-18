@@ -102,7 +102,7 @@ body:
       label: Manual Testing Notes
       description: |
         Steps a reviewer runs by hand to see it working, with the expected result,
-        for example `cargo run -q -- loop_sum.php`, or the speed comparison.
+        for example `cargo run -q -- script.php`, or the speed comparison.
       placeholder: |
         1. ...
         2. Expected: ...

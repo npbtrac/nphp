@@ -23,7 +23,9 @@ use alloc::rc::Rc;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
+use crate::path_store::FolderStore;
 use crate::php_messages::{E_DEPRECATED, E_WARNING};
 use crate::scope_names::ScopeNames;
 use crate::script_error::{ErrorKind, ScriptError};
@@ -32,6 +34,7 @@ use crate::script_program::{
     LogicOperator, MatchArm, NameMap, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction,
     ScriptProgram, ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
 };
+use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::source_lexer::{
     SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
 };
@@ -58,19 +61,32 @@ const PHP_FUNCTION_NAMES: &str = include_str!("php_function_names.txt");
 /// what `php -n` lists with `get_defined_constants()`. They exist, so
 /// `define` can't make them, and nphp doesn't have their values yet.
 const PHP_CONSTANT_NAMES: &str = include_str!("php_constant_names.txt");
+/// When the files a script includes by a fixed name are read.
+#[cfg(not(nphp_runtime))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileReading {
+    /// Once, before anything runs: compiler mode fixes the site's code.
+    ReadOnce,
+    /// Before anything runs, and again at an include that finds the file
+    /// changed: interpreter mode.
+    CheckedAtIncludes,
+}
+
 /// Reads the script at `script_path` (named `file_name` in messages)
 /// and every file it includes.
 #[cfg(not(nphp_runtime))]
 pub fn read_script_program(
     script_path: &std::path::Path,
     file_name: &str,
+    file_reading: FileReading,
 ) -> Result<ScriptProgram, ScriptError> {
     let mut program_reader = ProgramReader::create_reader();
+    program_reader.checks_files = file_reading == FileReading::CheckedAtIncludes;
     let script_path = script_path.to_string_lossy();
     let source_bytes = read_file_bytes(&script_path).map_err(|error_text| {
         ScriptError::create_error(ErrorKind::FileProblem, error_text, file_name, 0)
     })?;
-    program_reader.load_file(&script_path, file_name, &source_bytes)?;
+    program_reader.load_file(&script_path, file_name, &source_bytes, None)?;
     program_reader.finish_program()
 }
 
@@ -81,7 +97,7 @@ pub fn read_script_source(
     file_name: &str,
 ) -> Result<ScriptProgram, ScriptError> {
     let mut program_reader = ProgramReader::create_reader();
-    program_reader.load_file(file_name, file_name, source_bytes)?;
+    program_reader.load_file(file_name, file_name, source_bytes, None)?;
     program_reader.finish_program()
 }
 
@@ -154,7 +170,7 @@ fn read_arriving_code(
     program_reader.shared_variable_count = variable_names.count_names();
     program_reader.named_shared_items = vec![false; variable_names.count_names()];
     program_reader.scope_items[0].finds_variables_by_name = true;
-    program_reader.load_file(code_path, code_name, source_bytes)?;
+    program_reader.load_file(code_path, code_name, source_bytes, None)?;
     program_reader.finish_program()
 }
 
@@ -230,13 +246,19 @@ struct ProgramReader {
     /// The files being read, the script first: an include of one of them
     /// would never end.
     reading_path_items: Vec<String>,
+    /// Whether a file an include runs is looked at again each time
+    /// ([`FileReading::CheckedAtIncludes`]).
+    checks_files: bool,
+    /// When it read its first included file ([`read_file_second`]).
+    start_second: Option<u64>,
+    folder_store: FolderStore,
     /// Whether a file has `eval` in it.
     uses_eval: bool,
     /// Whether the program is code that arrives while the script runs
     /// (from `eval`, or an include with a worked-out path).
     is_eval_code: bool,
-    /// The real path of the first file, when it is known, so that it needs
-    /// no look on the disk.
+    /// The real path of the file read next, when it is known, so that it
+    /// needs no look on the disk.
     first_real_path: Option<String>,
     /// For code that arrives while the script runs: how many of the top
     /// scope's variables are the scope's that runs it, and which of them
@@ -320,6 +342,7 @@ impl ProgramReader {
         file_path: &str,
         file_name: &str,
         source_bytes: &[u8],
+        file_check: Option<FileCheck>,
     ) -> Result<usize, ScriptError> {
         let SourceTokens {
             token_items,
@@ -366,6 +389,7 @@ impl ProgramReader {
             frame_function,
             declared_function_items,
             notice_items,
+            file_check: file_check.map(RefCell::new),
         });
         Ok(file_index)
     }
@@ -665,6 +689,8 @@ impl<'reader> FileParser<'reader> {
     ) -> Result<Vec<ScriptStatement>, ScriptError> {
         let mut statement_list = Vec::new();
         self.add_statements(list_end, &mut statement_list)?;
+        // Every list stays until the whole program is read.
+        statement_list.shrink_to_fit();
         Ok(statement_list)
     }
 
@@ -2936,9 +2962,7 @@ impl<'reader> FileParser<'reader> {
         let code_value = self.parse_expression()?;
         self.leave_nesting();
         self.expect_mark(mark!(")"))?;
-        self.program_reader.uses_eval = true;
-        self.program_reader.mark_any_variable();
-        self.program_reader.mark_any_unset();
+        self.mark_arriving_code();
         Ok(ScriptExpression::EvalCode {
             code_value: Box::new(code_value),
             line_number,
@@ -3000,20 +3024,31 @@ impl<'reader> FileParser<'reader> {
             && let Some(file_index) =
                 self.read_fixed_include(include_name, include_kind, line_number)?
         {
+            let checked_name = self.program_reader.checks_files.then(|| {
+                // What the file holds by then may do anything.
+                self.mark_arriving_code();
+                include_name.to_string()
+            });
             return Ok(ScriptExpression::IncludeFile {
                 file_index,
                 include_kind,
+                checked_name,
                 line_number,
             });
         }
-        self.program_reader.uses_eval = true;
-        self.program_reader.mark_any_variable();
-        self.program_reader.mark_any_unset();
+        self.mark_arriving_code();
         Ok(ScriptExpression::IncludePath {
             path_value: Box::new(path_value),
             include_kind,
             line_number,
         })
+    }
+
+    /// The scope being read runs code that is read while the script runs.
+    fn mark_arriving_code(&mut self) {
+        self.program_reader.uses_eval = true;
+        self.program_reader.mark_any_variable();
+        self.program_reader.mark_any_unset();
     }
 
     /// The file an include of a fixed name runs, read now; `None` when it
@@ -3051,14 +3086,42 @@ impl<'reader> FileParser<'reader> {
                 line_number,
             ));
         }
-        let Ok(source_bytes) = read_file_bytes(&include_path) else {
-            return Ok(None);
+        let mut real_path = None;
+        let (file_check, source_bytes) = if self.program_reader.checks_files {
+            let file_second = *self
+                .program_reader
+                .start_second
+                .get_or_insert_with(read_file_second);
+            let folder_store = &mut self.program_reader.folder_store;
+            let checked_file = FileCheck::read_file(&include_path, file_second, || {
+                // The folders are looked for once, at the start.
+                match folder_store.open_file(&include_path, 0) {
+                    Some((file_path, opened_file)) => {
+                        real_path = Some(file_path);
+                        Some(opened_file)
+                    }
+                    None => OpenedFile::open_file(&include_path).ok(),
+                }
+            });
+            let Some((file_check, source_bytes)) = checked_file else {
+                return Ok(None);
+            };
+            (Some(file_check), source_bytes)
+        } else {
+            let Ok(source_bytes) = read_file_bytes(&include_path) else {
+                return Ok(None);
+            };
+            (None, source_bytes)
         };
         let include_file_name = name_include_file(self.file_name, include_name);
         self.enter_nesting(line_number)?;
-        let file_index =
-            self.program_reader
-                .load_file(&include_path, &include_file_name, &source_bytes)?;
+        self.program_reader.first_real_path = real_path;
+        let file_index = self.program_reader.load_file(
+            &include_path,
+            &include_file_name,
+            &source_bytes,
+            file_check,
+        )?;
         self.leave_nesting();
         Ok(Some(file_index))
     }
@@ -3613,9 +3676,13 @@ pub fn find_canonical_path(file_path: &str) -> String {
 /// be found.
 #[cfg(not(nphp_runtime))]
 pub fn follow_path(file_path: &str) -> Option<String> {
-    std::fs::canonicalize(file_path)
-        .ok()
-        .map(|canonical_path| canonical_path.to_string_lossy().into_owned())
+    // Three calls of Linux's; the standard library takes one for each
+    // folder of the path, but needs no `/proc`.
+    crate::source_files::follow_path(file_path).or_else(|| {
+        std::fs::canonicalize(file_path)
+            .ok()
+            .map(|canonical_path| canonical_path.to_string_lossy().into_owned())
+    })
 }
 
 #[cfg(nphp_runtime)]

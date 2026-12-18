@@ -3,13 +3,14 @@
 [![CI](https://github.com/npbtrac/nphp/actions/workflows/ci.yml/badge.svg)](https://github.com/npbtrac/nphp/actions/workflows/ci.yml)
 
 A new, very simple PHP engine written in Rust, built from nothing. For now
-it runs **two scripts and nothing else**, and aims to run them fast from
-the first day, in two modes:
+it runs **what its [list](dev-docs/00-overview.md#what-nphp-understands)
+says and nothing else**, and aims to run it fast from the first day, in two
+modes:
 
 - **interpreter mode** reads a script and runs it, as `php` does, in at
-  most 80% of PHP 8.5.13's time (with no OPcache) on Script 1;
+  most 80% of PHP 8.5.13's time (with no OPcache);
 - **compiler mode** turns a script into a machine code program, which must
-  run Script 1 in at most 50% of PHP's time;
+  run in at most 50% of PHP's time;
 - and both use at most 25% of PHP's memory.
 
 Choose interpreter mode to run PHP as flexibly as `php` does: a changed
@@ -37,9 +38,9 @@ nphp is starting fresh (epic 12, #79). The first engine, which ran
 WordPress 7 and Laravel 13 unmodified, is kept on the
 [`legacy/main`](https://github.com/npbtrac/nphp/tree/legacy/main) branch.
 
-The new `nphp` program exists, but neither mode is built yet. The
-[overview](dev-docs/00-overview.md) has the two scripts, the complete list
-of what nphp understands, the speed targets and the roadmap.
+Both modes of the new `nphp` work. The
+[overview](dev-docs/00-overview.md) has the complete list of what nphp
+understands, the speed targets and the roadmap.
 
 ## Getting started
 
@@ -48,24 +49,24 @@ library (`libc6-dev`, part of `build-essential` on Debian and Ubuntu).
 
 ```sh
 cargo build --release
-target/release/nphp comparison/script1/loop_sum.php    # interpreter mode
-target/release/nphp comparison/script2/index.php
+target/release/nphp comparison/script-overall.php    # interpreter mode
+target/release/nphp comparison/script-web.php
 ```
 
 Compiler mode writes a program for Linux on x86-64 that runs with no nphp
 and no PHP installed:
 
 ```sh
-target/release/nphp compile comparison/script1/loop_sum.php -o loop_sum
-./loop_sum
+target/release/nphp compile comparison/script-overall.php -o script-overall
+./script-overall
 ```
 
 Both modes also serve a folder's scripts over HTTP, or over FastCGI for
 Apache and nginx:
 
 ```sh
-target/release/nphp serve comparison/script2 --http 8080    # interpreter mode
-target/release/nphp compile comparison/script2/index.php -o index
+target/release/nphp serve comparison --http 8080    # interpreter mode
+target/release/nphp compile comparison/script-web.php -o index
 ./index --fastcgi 9000                                        # compiler mode
 ```
 

@@ -39,6 +39,7 @@ fn main() {
         "src/script_program.rs",
         "src/scope_names.rs",
         "src/path_store.rs",
+        "src/included_code.rs",
         "src/small_blocks.rs",
         "src/direct_lexer.rs",
         "src/direct_reader.rs",
@@ -47,6 +48,7 @@ fn main() {
         "src/script_value.rs",
         "src/random_source.rs",
         "src/script_interpreter.rs",
+        "src/number_steps.rs",
         "src/php_function_names.txt",
         "src/php_constant_names.txt",
     ] {

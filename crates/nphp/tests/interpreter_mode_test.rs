@@ -1,5 +1,5 @@
-//! Interpreter mode, `nphp <file.php>`, on the two scripts and on scripts
-//! it must refuse, as a user runs it.
+//! Interpreter mode, `nphp <file.php>`, on the comparison's scripts and
+//! on scripts it must refuse, as a user runs it.
 
 mod common;
 use common::RunLimit;
@@ -66,34 +66,38 @@ fn check_refusal(test_name: &str, file_items: &[(&str, &str)], expected_error: &
     assert_eq!(error_text, format!("{expected_error}\n"), "{test_name}");
 }
 
-/// Script 1 adds 25 million numbers from 1 to 10: the sum is about
-/// 137,500,000 (the chance of it being outside 137,340,000 to
-/// 137,660,000, eleven standard deviations, is far below one in a
-/// billion).
+/// A loop adds a million numbers from 1 to 10: the sum is about
+/// 5,500,000 (the chance of it being outside 5,468,000 to 5,532,000,
+/// eleven standard deviations, is far below one in a billion).
 #[test]
-fn run_script_one() {
-    let script_output = run_nphp_in(&find_comparison_folder("script1"), &["loop_sum.php"]);
-    assert_eq!(script_output.status.code(), Some(0));
-    assert!(script_output.stderr.is_empty());
-    let printed_sum: i64 = String::from_utf8_lossy(&script_output.stdout)
+fn run_random_sum() {
+    let (exit_code, output_text, error_text) = run_files(
+        "random-sum",
+        &[(
+            "main.php",
+            "<?php\n$sum = 0;\nfor ($i = 0; $i < 1000000; $i++) {\n    $sum = $sum + rand(1, 10);\n}\necho $sum;",
+        )],
+    );
+    assert_eq!((exit_code, error_text.as_str()), (Some(0), ""));
+    let printed_sum: i64 = output_text
         .parse()
         .expect("a whole number and nothing else");
     assert!(
-        (137_340_000..=137_660_000).contains(&printed_sum),
+        (5_468_000..=5_532_000).contains(&printed_sum),
         "{printed_sum}"
     );
 }
 
-/// Script 2 prints `<strong> Value is N1`, N from 2 to 200, as PHP
+/// `script-web.php` prints `<strong> Value is N1`, N from 2 to 200, as PHP
 /// 8.5.13 does; run from its folder and from another.
 #[test]
-fn run_script_two() {
-    let script_folder = find_comparison_folder("script2");
+fn run_web_script() {
+    let script_folder = find_comparison_folder(".");
     for (working_folder, script_path) in [
-        (script_folder.clone(), "index.php".to_string()),
-        (script_folder.join(".."), "script2/index.php".to_string()),
+        (script_folder.clone(), "script-web.php"),
+        (script_folder.join(".."), "comparison/script-web.php"),
     ] {
-        let script_output = run_nphp_in(&working_folder, &[&script_path]);
+        let script_output = run_nphp_in(&working_folder, &[script_path]);
         assert_eq!(script_output.status.code(), Some(0));
         let output_text = String::from_utf8_lossy(&script_output.stdout).into_owned();
         let value_text = output_text
@@ -102,6 +106,218 @@ fn run_script_two() {
             .unwrap_or_else(|| panic!("{output_text:?}"));
         let printed_sum: i64 = value_text.parse().expect("a whole number");
         assert!((2..=200).contains(&printed_sum), "{output_text}");
+    }
+}
+
+/// Runs `main.php` while its files change: the script waits at each
+/// include of `gate1.php`, `gate2.php`..., pipes, until the change of the
+/// same number is made. With `is_settled`, the files are old enough for
+/// nphp to trust their times when the script starts; with `is_compiled`,
+/// it runs as a compiled program.
+fn run_changing_files(
+    test_name: &str,
+    file_items: &[(&str, &str)],
+    change_items: &[fn(&Path)],
+    (is_settled, is_compiled): (bool, bool),
+) -> String {
+    let test_folder = create_test_folder(&format!("{test_name}-{is_settled}-{is_compiled}"));
+    for (file_name, file_text) in file_items {
+        std::fs::write(test_folder.join(file_name), file_text).expect("test file");
+    }
+    let gate_paths: Vec<PathBuf> = (1..=change_items.len())
+        .map(|gate_number| test_folder.join(format!("gate{gate_number}.php")))
+        .collect();
+    for gate_path in &gate_paths {
+        let pipe_status = Command::new("mkfifo").arg(gate_path).status();
+        assert!(pipe_status.expect("mkfifo runs").success());
+    }
+    if is_compiled {
+        let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+        assert_eq!(compile_output.status.code(), Some(0));
+    }
+    if is_settled {
+        std::thread::sleep(std::time::Duration::from_millis(3200));
+    }
+    let script_output = std::thread::scope(|test_scope| {
+        // Opening a pipe waits for the script to open it too. A script
+        // that ends before a gate would leave this thread waiting, so each
+        // opens its pipe to read as well, once the script has ended.
+        let change_thread = test_scope.spawn(|| {
+            for (gate_path, change_files) in gate_paths.iter().zip(change_items) {
+                let gate_file = std::fs::OpenOptions::new().write(true).open(gate_path);
+                change_files(&test_folder);
+                drop(gate_file);
+            }
+        });
+        let script_output = match is_compiled {
+            false => run_nphp_in(&test_folder, &["main.php"]),
+            true => Command::new(test_folder.join("main"))
+                .arg("--root")
+                .arg(&test_folder)
+                .output_within_limit()
+                .expect("the program runs"),
+        };
+        for gate_path in &gate_paths {
+            if !change_thread.is_finished() {
+                let _ = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(gate_path)
+                    .map(|gate_file| {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        drop(gate_file);
+                    });
+            }
+        }
+        script_output
+    });
+    let _ = std::fs::remove_dir_all(&test_folder);
+    let folder_text = test_folder.to_string_lossy().into_owned();
+    String::from_utf8_lossy(&script_output.stdout).replace(&folder_text, "ROOT")
+}
+
+/// Writes the file again in its place, with its earlier time of change.
+fn rewrite_file(file_path: &Path, file_text: &str) {
+    let written_time = std::fs::metadata(file_path)
+        .and_then(|file_metadata| file_metadata.modified())
+        .expect("a time");
+    std::fs::write(file_path, file_text).expect("test file");
+    std::fs::File::options()
+        .write(true)
+        .open(file_path)
+        .and_then(|open_file| open_file.set_modified(written_time))
+        .expect("the time is set");
+}
+
+/// The code of files included many times by a path worked out while the
+/// script runs is kept, in both modes, and read again once its file, or
+/// one that file includes, is written again with the same size and time,
+/// replaced, or removed. PHP 8.5.13 prints the same (it changes the files
+/// itself: it doesn't include a pipe).
+#[test]
+fn read_changed_kept_code_again() {
+    for run_mode in [(false, false), (true, false), (false, true), (true, true)] {
+        assert_eq!(
+            run_changing_files(
+                "kept-code",
+                &[
+                    (
+                        "main.php",
+                        "<?php\n$a = 0;\nfunction f($p) { $a = 10; for ($i = 0; $i < 3; $i++) { echo include $p; } return $a; }\nfor ($r = 1; $r <= 5; $r++) {\nfor ($i = 0; $i < 3; $i++) { $p = __DIR__ . '/part.php'; echo include $p; }\necho $a, ' ', f($p), \"\\n\";\nif ($r < 5) { include \"gate$r.php\"; }\n}\n",
+                    ),
+                    (
+                        "part.php",
+                        "<?php $a++; return include __DIR__ . '/inner.php';"
+                    ),
+                    ("inner.php", "<?php return 'x';"),
+                ],
+                &[
+                    |test_folder| {
+                        rewrite_file(&test_folder.join("inner.php"), "<?php return 'y';");
+                    },
+                    |test_folder| {
+                        rewrite_file(
+                            &test_folder.join("part.php"),
+                            "<?php $a--; return include __DIR__ . '/inner.php';",
+                        );
+                    },
+                    |test_folder| {
+                        let new_path = test_folder.join("new.php");
+                        std::fs::write(&new_path, "<?php $b = 1; return 'z' . $a;")
+                            .expect("a file");
+                        std::fs::rename(new_path, test_folder.join("part.php")).expect("renamed");
+                    },
+                    |test_folder| {
+                        std::fs::remove_file(test_folder.join("part.php")).expect("removed");
+                    },
+                ],
+                run_mode,
+            ),
+            "xxx3 xxx13\nyyy6 yyy13\nyyy3 yyy7\nz3z3z33 z10z10z1010\n\nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 5\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 5\n\nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 5\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 5\n\nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 5\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 5\n3 \nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 3\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 3\n\nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 3\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 3\n\nWarning: include(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 3\n\nWarning: include(): Failed opening 'ROOT/part.php' for inclusion (include_path='.:/usr/share/php') in ROOT/main.php on line 3\n10\n"
+        );
+    }
+}
+
+/// A file included by its fixed name that changes while the script runs
+/// is read again, though nphp read it before the start: written again
+/// with the same size and time, replaced, or removed; in a function, and
+/// with functions of its own. PHP 8.5.13 prints the same (its pipes are
+/// read with `file_get_contents`: it doesn't include one).
+#[test]
+fn read_changed_files_again() {
+    for is_settled in [false, true] {
+        assert_eq!(
+            run_changing_files(
+                "rewritten",
+                &[
+                    (
+                        "main.php",
+                        "<?php\n$a = 1;\nfor ($i = 1; $i <= 3; $i++) { echo include 'part.php', $a, ' '; if ($i < 3) { include \"gate$i.php\"; } }\n",
+                    ),
+                    ("part.php", "<?php $a++; return \"x\";"),
+                ],
+                &[
+                    |test_folder| {
+                        rewrite_file(&test_folder.join("part.php"), "<?php $a--; return \"y\";");
+                    },
+                    |test_folder| {
+                        let new_path = test_folder.join("new.php");
+                        std::fs::write(&new_path, "<?php $a=9; return \"z\";").expect("a file");
+                        std::fs::rename(new_path, test_folder.join("part.php")).expect("renamed");
+                    },
+                ],
+                (is_settled, false),
+            ),
+            "x2 y1 z9 "
+        );
+        assert_eq!(
+            run_changing_files(
+                "removed",
+                &[
+                    (
+                        "main.php",
+                        "<?php\nfunction f() { $v = 5; $r = include 'part.php'; echo $v, '|', $r, \"\\n\"; }\nf();\ninclude 'gate1.php';\nf();\ninclude 'gate2.php';\nf();\necho include_once 'part.php', include_once './part.php';\ninclude 'gate3.php';\necho include_once 'part.php';\nrequire 'part.php';",
+                    ),
+                    ("part.php", "<?php $v = 6;"),
+                ],
+                &[
+                    |test_folder| {
+                        rewrite_file(&test_folder.join("part.php"), "<?php unset($v);");
+                    },
+                    |test_folder| {
+                        rewrite_file(
+                            &test_folder.join("part.php"),
+                            "<?php eval('$v = $v . \"e\";'); return \"r\";",
+                        );
+                    },
+                    |test_folder| {
+                        std::fs::remove_file(test_folder.join("part.php")).expect("removed");
+                    },
+                ],
+                (is_settled, false),
+            ),
+            "6|1\n\nWarning: Undefined variable $v in ROOT/main.php on line 2\n|1\n5e|r\n111\nWarning: require(ROOT/part.php): Failed to open stream: No such file or directory in ROOT/main.php on line 11\n\nFatal error: Uncaught Error: Failed opening required 'part.php' (include_path='.:/usr/share/php') in ROOT/main.php:11\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 11\n"
+        );
+        assert_eq!(
+            run_changing_files(
+                "new-functions",
+                &[
+                    (
+                        "main.php",
+                        "<?php\ninclude 'gate1.php'; include 'lib.php';\necho help_it(4), HELP_IT(5), function_exists('help_it'), \"\\n\"; $x = 'help_it'; echo $x(2), call_user_func('help_it', 3);\ninclude 'lib.php';",
+                    ),
+                    ("lib.php", "<?php function help_it($n) { return $n * 2; }"),
+                ],
+                &[|test_folder| {
+                    rewrite_file(
+                        &test_folder.join("lib.php"),
+                        "<?php function other_one() { return 1; } function help_it($n) { return other_one() + $n * 100; }",
+                    );
+                }],
+                (is_settled, false),
+            ),
+            "4015011\n201301\nFatal error: Cannot redeclare function other_one() (previously declared in ROOT/lib.php:1) in ROOT/lib.php on line 1\nStack trace:\n#0 {main}\n"
+        );
     }
 }
 
@@ -326,4 +542,23 @@ fn survive_hostile_scripts() {
     let (exit_code, output_text, _) =
         run_files("bytes", &[("main.php", "\u{0}\u{ff}<?php echo 1;")]);
     assert_eq!((exit_code, output_text.as_str()), (Some(0), "\u{0}\u{ff}1"));
+}
+
+/// A function of the script that fails when code from `eval` called it:
+/// the script's variables go back to its frame, not to the function's
+/// smaller one. PHP 8.5.13 prints the same.
+#[test]
+fn fail_in_function_called_from_eval() {
+    let (exit_code, output_text, _) = run_files(
+        "eval-failure",
+        &[(
+            "main.php",
+            "<?php\nfunction find_half($value) {\n    return $value % 2;\n}\nfunction ask_half($value) {\n    return find_half($value);\n}\n$first = 1; $second = 2; $third = 3; $fourth = 4; $fifth = 5; $sixth = 6;\n$name = 'sixth';\neval('echo $$name, \"\\n\"; echo ask_half(\"x\");');\n",
+        )],
+    );
+    assert_eq!(exit_code, Some(FAILURE_EXIT_CODE), "{output_text}");
+    assert_eq!(
+        output_text,
+        "6\n\nFatal error: Uncaught TypeError: Unsupported operand types: string % int in ROOT/main.php:3\nStack trace:\n#0 ROOT/main.php(6): find_half('x')\n#1 ROOT/main.php(10) : eval()'d code(1): ask_half('x')\n#2 ROOT/main.php(10): eval()\n#3 {main}\n  thrown in ROOT/main.php on line 3\n"
+    );
 }

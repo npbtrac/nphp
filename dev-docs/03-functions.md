@@ -84,7 +84,7 @@ have every function from the start. An included file's functions are
 `DeclareFunction f` for each function it declares, which stops the
 script if `f` is on already, and turns it on. `StartCall` checks the
 switch of an included file's function (the script's own are on from the
-start and need no check), so Script 4's calls pay nothing for it.
+start and need no check), so calls of those pay nothing for it.
 Interpreter mode keeps the switches in a list; compiler mode keeps a byte
 for each function after the script's slots.
 
@@ -134,9 +134,10 @@ a deep recursion gives its memory back when it ends.
 
 ## Fast calls
 
-Script 4 (`comparison/script4/call_function.php`) did Script 3's work
-with three functions that a loop calls ten million times: 15.5 million
-calls (until the end of epic 16, when it was rewritten). PHP 8.5.13 (`php -n`) needs about 530 ms for it, against 380 ms
+The numbers here are of epic 14's comparison script, called Script 4, and
+of epic 13's, Script 3; improvement 12.1 (#196) removed both, and epic 14
+gets a script of its own. Script 4 did Script 3's work with three functions that a loop calls ten million times: 15.5 million
+calls. PHP 8.5.13 (`php -n`) needs about 530 ms for it, against 380 ms
 for Script 3 at ten million turns: about 10 ns a call. A call made as
 above costs nphp about 20 ns in interpreter mode, which would miss the
 limit of 80%. Two things make calls fast.
@@ -189,7 +190,7 @@ since each instruction checks the types it gets.
 The numbers below are for Script 4 as epics 14 and 15 wrote it, ten
 million turns of three calls. At the end of epic 16 it was rewritten to
 run everything epics 12 to 16 built in each turn of its loop; its
-numbers now are in the [overview](00-overview.md#the-targets).
+last version is `comparison/same_output/every_feature.php`.
 
 On one machine (Dec 2026, averages of 5 rounds, an Intel i5-10400,
 `php_comparison_test`):

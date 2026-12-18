@@ -23,7 +23,7 @@ pub enum ErrorKind {
 }
 
 /// An error with its place: `nphp: not supported: the operator "-" in
-/// loop_sum.php on line 4`.
+/// script.php on line 4`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptError {
     pub error_kind: ErrorKind,

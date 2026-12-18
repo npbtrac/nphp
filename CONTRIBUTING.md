@@ -5,9 +5,9 @@ most projects: what it prints must be what PHP prints. You don't need to
 have built a compiler before. You do need to check everything against real
 PHP.
 
-nphp is being rebuilt from nothing (epic 12, #79): it runs two scripts in
-two modes and refuses everything else. Start with
-[dev-docs/00-overview.md](dev-docs/00-overview.md): the two scripts, the
+nphp is being rebuilt from nothing (epic 12, #79): it runs what its
+list says, in two modes, and refuses everything else. Start with
+[dev-docs/00-overview.md](dev-docs/00-overview.md): the
 complete list of what nphp understands, the two modes, the speed targets
 and the roadmap.
 
@@ -20,7 +20,7 @@ output, byte for byte. Never write behavior from memory of how PHP
 "should" work. Ask PHP:
 
 ```bash
-php -n loop_sum.php
+php -n script.php
 ```
 
 Make nphp agree, then add a test that proves it. If you think PHP itself is
@@ -61,7 +61,7 @@ pull request must pass it like the tests. Run it by hand with:
 cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
-It also checks that Script 2 behind nginx and Apache answers as PHP-FPM
+It also checks that `comparison/script-web.php` behind nginx and Apache answers as PHP-FPM
 8.5.13 does behind the same web server, byte for byte:
 `crates/nphp/tests/web_server_comparison_test.rs`, which needs PHP-FPM
 8.5.13, nginx and Apache (all in the comparison image). By hand:
@@ -159,7 +159,7 @@ hand from the Actions tab.
 |---|---|
 | Rust (fmt, clippy, tests) | with the Rust of `rust-toolchain.toml`: `cargo fmt --check`, clippy with warnings as errors, and `cargo test` |
 | Comparison with PHP 8.5.13 (both nPHP modes) | in the comparison image: every script in `comparison/same_output` prints the same bytes in both modes as with `php -n` (`same_output_test`), the functions of epic 16 take their parameters as PHP's Reflection gives them (`function_parameter_test`), every function and class of PHP's core is marked in [the list of what can block compiler mode](dev-docs/04-compiler-blockers.md) (`blocker_marks_test`), every test of PHP's own on [the list of passing tests](comparison/php_tests/passing_tests.txt) passes in both modes (`php_tests_test`, [PHP's own tests](dev-docs/07-php-tests.md)), and the speed and memory comparison (`php_comparison_test`) |
-| Script 2 behind nginx and Apache, the same answers as PHP-FPM 8.5.13 | in the comparison image: each answer of nphp behind nginx and Apache, over FastCGI and plain HTTP, in both modes, against PHP-FPM's behind the same web server (`web_server_comparison_test`) |
+| script-web.php behind nginx and Apache, the same answers as PHP-FPM 8.5.13 | in the comparison image: each answer of nphp behind nginx and Apache, over FastCGI and plain HTTP, in both modes, against PHP-FPM's behind the same web server (`web_server_comparison_test`) |
 | Comparison image builds and checks out | only when `docker/`, `comparison/` or its workflow change: builds the image and runs `comparison/check_image.sh` (the pinned versions, and right answers from PHP) |
 
 No CI checks the title and commit messages: the [pull request

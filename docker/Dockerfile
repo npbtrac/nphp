@@ -1,5 +1,5 @@
 # The comparison image (epic 12, #79, story 2): everything needed to time
-# nphp against PHP 8.5.13 on Script 1, and to serve Script 2 behind
+# nphp against PHP 8.5.13, and to serve comparison/script-web.php behind
 # Apache and nginx next to PHP-FPM, at pinned versions, so a later run
 # compares the same things. See dev-docs/01-comparison-image.md.
 #
@@ -9,7 +9,7 @@
 # (snapshot.debian.org keeps every snapshot, so the versions stay
 # installable). Change one in a commit of its own, and measure again.
 
-# PHP-FPM 8.5.13, PHP's reference behind nginx and Apache for Script 2
+# PHP-FPM 8.5.13, PHP's reference behind nginx and Apache for script-web.php
 # (crates/nphp/tests/web_server_comparison_test.rs): only its php-fpm
 # program is taken, below. The official fpm image is built from the same
 # PHP source, on the same Debian, as the CLI image.

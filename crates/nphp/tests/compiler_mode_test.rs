@@ -1,6 +1,6 @@
 //! Compiler mode, `nphp compile <file.php> -o <program>`: the program it
-//! writes must behave as interpreter mode does, on the two scripts and on
-//! every kind of script and error. The programs run on Linux on x86-64
+//! writes must behave as interpreter mode does, on the
+//! comparison's scripts and on every kind of script and error. The programs run on Linux on x86-64
 //! only, so these tests do too.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -93,12 +93,16 @@ fn check_same_answer(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer 
     program_answer
 }
 
+/// Adds a million random numbers from 1 to 10: about 5,500,000.
+const RANDOM_SUM_SCRIPT: &str = "<?php\n$sum = 0;\nfor ($i = 0; $i < 1000000; $i++) {\n    $sum = $sum + rand(1, 10);\n}\necho $sum;\n";
+
 #[test]
-fn compile_script_one() {
-    let test_folder = create_test_folder("script-one");
+fn compile_random_sum() {
+    let test_folder = create_test_folder("random-sum");
+    std::fs::write(test_folder.join("loop_sum.php"), RANDOM_SUM_SCRIPT).expect("a script");
     let program_path = test_folder.join("loop_sum");
     let compile_output = run_nphp_in(
-        &find_comparison_folder("script1"),
+        &test_folder,
         &[
             "compile",
             "loop_sum.php",
@@ -117,7 +121,7 @@ fn compile_script_one() {
         .parse()
         .expect("a whole number");
     assert!(
-        (137_340_000..=137_660_000).contains(&printed_sum),
+        (5_468_000..=5_532_000).contains(&printed_sum),
         "{printed_sum}"
     );
 }
@@ -125,14 +129,14 @@ fn compile_script_one() {
 /// The program reads view.php's text when it is compiled: it runs from
 /// any folder, with no PHP files next to it.
 #[test]
-fn compile_script_two() {
-    let test_folder = create_test_folder("script-two");
+fn compile_web_script() {
+    let test_folder = create_test_folder("web-script");
     let program_path = test_folder.join("index");
     let compile_output = run_nphp_in(
-        &find_comparison_folder("script2"),
+        &find_comparison_folder("."),
         &[
             "compile",
-            "index.php",
+            "script-web.php",
             "-o",
             program_path.to_str().expect("utf-8"),
         ],
@@ -433,6 +437,37 @@ After <?php echo 'it'; # also ends at the tag ?>
 
 /// PHP's warnings, notices, deprecations and errors (epic 16, story 2),
 /// and nphp's own limits, the same in both modes.
+/// Loops that work with whole numbers until one grows too large, changes
+/// type or loses its value: the copy of the loop without type checks is
+/// left at the right place. The texts looked for are PHP's.
+#[test]
+fn leave_whole_number_loops_like_php() {
+    let script_folder = find_comparison_folder("same_output");
+    let read_script = |file_name: &str| {
+        std::fs::read_to_string(script_folder.join(file_name)).expect("a script of the comparison")
+    };
+    let (_, output_bytes, _) = check_same_answer(
+        "whole-loops",
+        &[
+            ("main.php", &read_script("whole_loops.php")),
+            ("whole_loops_part.inc", &read_script("whole_loops_part.inc")),
+        ],
+    );
+    let output_text = String::from_utf8_lossy(&output_bytes);
+    for expected_text in [
+        "9223372036854775807 -9223372036854775808 3.75E+20 9.2233720368548E+18\n9.2233720368548E+18 ",
+        "0 1 3 1.5 5.5 10 16 23 31 none ",
+        " 68:98 70:34 72 11 992\n2 6 1 8 24 58 \n6 9 10 5.5 14.5 \n",
+        "\n5 1.5 az null\n",
+        "Modulo by zero",
+    ] {
+        assert!(
+            output_text.contains(expected_text),
+            "{expected_text}: {output_text}"
+        );
+    }
+}
+
 #[test]
 fn report_the_same_errors() {
     for (test_name, file_items, (expected_code, expected_output, expected_error)) in [
@@ -805,17 +840,18 @@ fn refuse_like_interpreter_mode() {
     let _ = std::fs::remove_dir_all(&test_folder);
 }
 
-/// The compiled Script 1 stays a small program that sets aside little
+/// A compiled loop of random numbers stays a small program that sets aside little
 /// memory (epic 12, story 6: at most 25% of PHP's, about 4.2 MB): its
 /// file and the memory its ELF headers ask for are checked here, so a
 /// change can't quietly make it larger. Story 8's test measures the
 /// running program against PHP.
 #[test]
-fn keep_script_one_small() {
+fn keep_small_program() {
     let test_folder = create_test_folder("small");
+    std::fs::write(test_folder.join("loop_sum.php"), RANDOM_SUM_SCRIPT).expect("a script");
     let program_path = test_folder.join("loop_sum");
     let compile_output = run_nphp_in(
-        &find_comparison_folder("script1"),
+        &test_folder,
         &[
             "compile",
             "loop_sum.php",
@@ -832,7 +868,7 @@ fn keep_script_one_small() {
         // the pages it runs.
         // Epic 16, story 2 adds PHP's reports of errors, with their
         // stack traces. Epic 17 adds a string's characters and parts, and
-        // faster comparisons (14 KB); Script 1 runs none of them, so its
+        // faster comparisons (14 KB); this script runs none of them, so its
         // memory stays at about 160 KB.
         program_bytes.len() < 144 * 1024,
         "the file is {} bytes",

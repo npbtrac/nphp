@@ -12,8 +12,10 @@ use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use crate::scope_names::ScopeNames;
+use crate::source_files::FileCheck;
 use crate::source_lexer::SourceNotice;
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, StepDirection, is_integer_range,
@@ -111,6 +113,10 @@ pub struct ScriptFile {
     /// What PHP warns about in how the file is written: given each time
     /// the file runs, before its first statement.
     pub notice_items: Vec<SourceNotice>,
+    /// In interpreter mode, what says at each `include` whether the file
+    /// changed since it was read; `None` for a file that is never read
+    /// again (the script's own, and all of them in compiler mode).
+    pub file_check: Option<RefCell<FileCheck>>,
 }
 
 impl ScriptProgram {
@@ -572,6 +578,9 @@ pub enum ScriptExpression {
     IncludeFile {
         file_index: usize,
         include_kind: IncludeKind,
+        /// The name as written, when the file may be read again
+        /// ([`ScriptFile::file_check`]).
+        checked_name: Option<String>,
         line_number: u32,
     },
     /// `include <path>` with a path worked out while the script runs:

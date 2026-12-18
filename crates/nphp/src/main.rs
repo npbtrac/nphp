@@ -1,6 +1,6 @@
-//! `nphp`: a new, simple PHP engine (epic 12, #79). It runs two scripts,
-//! `loop_sum.php` and an `index.php` that includes `view.php`, and
-//! refuses everything else, in two modes:
+//! `nphp`: a new, simple PHP engine (epic 12, #79). It runs what
+//! `dev-docs/00-overview.md` lists and refuses everything else, in two
+//! modes:
 //!
 //! - interpreter mode, `nphp <file.php>`, reads a script and runs it;
 //! - compiler mode, `nphp compile <file.php> -o <program>`, writes a
@@ -13,6 +13,7 @@ extern crate alloc;
 mod direct_lexer;
 mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
+mod included_code;
 mod name_hasher;
 #[allow(dead_code)]
 mod native_layout;
@@ -46,6 +47,7 @@ mod source_words;
 #[path = "../runtime/text_heap.rs"]
 mod text_heap;
 mod value_rules;
+mod whole_loops;
 mod x86_assembler;
 
 use std::io::Write;
@@ -54,7 +56,7 @@ use std::process::ExitCode;
 
 use random_source::RandomSource;
 use script_interpreter::{RunStop, run_script_program};
-use script_reader::read_script_program;
+use script_reader::{FileReading, read_script_program};
 use setting_files::{SettingOptions, StartSettings, find_start_settings, keep_start_settings};
 
 /// The exit code of a script that is refused or stops with an error, as
@@ -72,7 +74,7 @@ const RUN_STACK_SIZE: usize = if cfg!(debug_assertions) {
 };
 
 const USAGE_TEXT: &str = "\
-nphp - a new, simple PHP engine (epic 12: two scripts, two modes)
+nphp - a new, simple PHP engine with two modes
 
 Usage:
   nphp [settings] <file.php>              Run a script (interpreter mode)
@@ -96,8 +98,7 @@ Settings, as php's:
   -c <file or folder>                     Read this ini file (else PHPRC's)
   -n                                      Read no ini file
 
-nphp understands only what its two scripts use; dev-docs/00-overview.md
-has the list.";
+nphp understands only a part of PHP; dev-docs/00-overview.md has the list.";
 
 fn main() -> ExitCode {
     let argument_items: Vec<String> = std::env::args().skip(1).collect();
@@ -202,7 +203,11 @@ fn run_on_large_stack(mode_function: impl FnOnce() -> ExitCode + Send + 'static)
 }
 
 fn run_script_file(script_path: &str) -> ExitCode {
-    let script_program = match read_script_program(Path::new(script_path), script_path) {
+    let script_program = match read_script_program(
+        Path::new(script_path),
+        script_path,
+        FileReading::CheckedAtIncludes,
+    ) {
         Ok(script_program) => script_program,
         Err(script_error) => return report_reading_error(script_error),
     };
@@ -391,14 +396,15 @@ fn compile_script_file(compile_options: &CompileOptions) -> ExitCode {
         }
     };
     let program_bytes =
-        match read_script_program(Path::new(script_path), script_path).and_then(|script_program| {
-            report_outside_files(&script_program, &site_root);
-            native_compiler::compile_native_program(
-                &script_program,
-                &site_root,
-                find_start_settings(),
-            )
-        }) {
+        match read_script_program(Path::new(script_path), script_path, FileReading::ReadOnce)
+            .and_then(|mut script_program| {
+                report_outside_files(&script_program, &site_root);
+                native_compiler::compile_native_program(
+                    &mut script_program,
+                    &site_root,
+                    find_start_settings(),
+                )
+            }) {
             Ok(program_bytes) => program_bytes,
             Err(script_error) => return report_reading_error(script_error),
         };

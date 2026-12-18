@@ -1,4 +1,4 @@
-//! Script 2 behind nginx and Apache, compared with PHP 8.5.13 behind the
+//! `script-web.php` behind nginx and Apache, compared with PHP 8.5.13 behind the
 //! same web server (epic 13, #97). Each web server answers through these
 //! routes, all with the same web server configuration but the backend:
 //!
@@ -15,7 +15,7 @@
 //! `X-Powered-By`, PHP's own advertising, which nphp doesn't send; in any
 //! order) and the same body, byte for byte.
 //!
-//! Script 2 adds two `rand(1, 100)`, so its sum changes from one answer to
+//! The script adds two `rand(1, 100)`, so its sum changes from one answer to
 //! the next: its page is compared with the sum taken out, once checked to
 //! be from 2 to 200. A copy whose `rand()` calls have one possible value
 //! each (`rand(49, 49)`) is compared byte for byte, whole.
@@ -60,8 +60,8 @@ const REQUEST_TARGET_ITEMS: [&str; 6] = [
 const ROUND_COUNT: usize = 3;
 /// Headers that may differ (their names in lower case).
 const IGNORED_HEADER_ITEMS: [&str; 2] = ["date", "x-powered-by"];
-const SCRIPT_TWO_PREFIX: &[u8] = b"<strong> Value is ";
-const SCRIPT_TWO_RAND_CALL: &str = "rand(1, 100) + rand(1, 100)";
+const PAGE_PREFIX: &[u8] = b"<strong> Value is ";
+const RANDOM_RAND_CALL: &str = "rand(1, 100) + rand(1, 100)";
 const FIXED_RAND_CALL: &str = "rand(49, 49) + rand(49, 49)";
 /// The FastCGI parameters nginx sends, the same for PHP-FPM and nphp
 /// (those of Debian's `fastcgi_params`).
@@ -256,19 +256,21 @@ fn start_listening_process(
     running_process
 }
 
-/// The two folders: Script 2 as it is, and a copy with a fixed sum.
+/// The two folders, each with `script-web.php` as its `index.php`: as it
+/// is, and with a fixed sum.
 fn create_script_folders(work_folder: &Path) -> Vec<ScriptFolder> {
-    let source_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../comparison/script2");
+    let source_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../comparison");
     let mut folder_items = Vec::new();
-    for (folder_name, is_sum_random) in [("script2", true), ("script2-fixed-sum", false)] {
+    for (folder_name, is_sum_random) in [("script-web", true), ("script-web-fixed-sum", false)] {
         let folder_path = work_folder.join(folder_name);
         std::fs::create_dir_all(&folder_path).expect("a folder");
-        for file_name in ["index.php", "view.php"] {
+        for (source_name, file_name) in [("script-web.php", "index.php"), ("view.php", "view.php")]
+        {
             let mut file_text =
-                std::fs::read_to_string(source_folder.join(file_name)).expect("Script 2's file");
+                std::fs::read_to_string(source_folder.join(source_name)).expect("the script");
             if !is_sum_random && file_name == "index.php" {
-                assert!(file_text.contains(SCRIPT_TWO_RAND_CALL), "{file_text}");
-                file_text = file_text.replace(SCRIPT_TWO_RAND_CALL, FIXED_RAND_CALL);
+                assert!(file_text.contains(RANDOM_RAND_CALL), "{file_text}");
+                file_text = file_text.replace(RANDOM_RAND_CALL, FIXED_RAND_CALL);
             }
             std::fs::write(folder_path.join(file_name), file_text).expect("a script");
         }
@@ -609,12 +611,12 @@ fn parse_web_answer(answer_bytes: &[u8]) -> Result<WebAnswer, String> {
     })
 }
 
-/// Takes the sum out of Script 2's page, `<strong> Value is N1` with N from
+/// Takes the sum out of the script's page, `<strong> Value is N1` with N from
 /// 2 to 200, so pages with different sums compare equal; any other body
 /// is left as it is, so it shows in the difference.
 fn mask_script_two_sum(body_bytes: &[u8]) -> Vec<u8> {
     let sum_bytes = body_bytes
-        .strip_prefix(SCRIPT_TWO_PREFIX)
+        .strip_prefix(PAGE_PREFIX)
         .and_then(|rest_bytes| rest_bytes.strip_suffix(b"1"));
     let sum_value = sum_bytes
         .filter(|sum_bytes| {
@@ -626,7 +628,7 @@ fn mask_script_two_sum(body_bytes: &[u8]) -> Vec<u8> {
         .and_then(|sum_text| sum_text.parse::<i64>().ok());
     match sum_value {
         Some(sum_value) if (2..=200).contains(&sum_value) => {
-            [SCRIPT_TWO_PREFIX, b"<sum from 2 to 200>1"].concat()
+            [PAGE_PREFIX, b"<sum from 2 to 200>1"].concat()
         }
         _ => body_bytes.to_vec(),
     }
@@ -910,7 +912,7 @@ fn describe_every_difference() {
 
 #[test]
 fn write_matching_web_configs() {
-    let root_folder = Path::new("/srv/script2");
+    let root_folder = Path::new("/srv/script-web");
     let fastcgi_backend = WebBackend {
         backend_protocol: BackendProtocol::FastCgi,
         backend_port: 9001,
@@ -932,7 +934,7 @@ fn write_matching_web_configs() {
     assert_eq!(find_listen_port(&nginx_http), 8002);
     let apache_fastcgi = create_apache_virtual_host(8003, root_folder, fastcgi_backend);
     assert!(apache_fastcgi.contains("SetHandler \"proxy:fcgi://127.0.0.1:9001\""));
-    assert!(apache_fastcgi.contains("DocumentRoot /srv/script2\n"));
+    assert!(apache_fastcgi.contains("DocumentRoot /srv/script-web\n"));
     assert_eq!(find_listen_port(&apache_fastcgi), 8003);
     let apache_http = create_apache_virtual_host(8004, root_folder, http_backend);
     assert!(apache_http.contains("RewriteCond %{REQUEST_FILENAME} \\.php$\n"));

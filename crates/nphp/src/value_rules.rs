@@ -1855,17 +1855,36 @@ fn parse_exponent(exponent_text: &[u8]) -> i32 {
 /// Room for the longest 64-bit number, `-9223372036854775808`.
 pub type IntegerBuffer = [u8; 20];
 
+/// `00`, `01` and on to `99`: the two digits of each number below 100.
+pub const DIGIT_PAIRS: [u8; 200] = {
+    let mut digit_bytes = [0; 200];
+    let mut pair_number = 0;
+    while pair_number < 100 {
+        digit_bytes[pair_number * 2] = b'0' + (pair_number / 10) as u8;
+        digit_bytes[pair_number * 2 + 1] = b'0' + (pair_number % 10) as u8;
+        pair_number += 1;
+    }
+    digit_bytes
+};
+
 /// A whole number in decimal, at the end of `integer_buffer`.
 pub fn format_integer(integer_value: i64, integer_buffer: &mut IntegerBuffer) -> &[u8] {
     let mut remaining_value = integer_value.unsigned_abs();
     let mut start_offset = integer_buffer.len();
-    loop {
-        start_offset -= 1;
-        integer_buffer[start_offset] = b'0' + (remaining_value % 10) as u8;
-        remaining_value /= 10;
+    // Two digits at a time: half the divisions.
+    while remaining_value >= 10 {
+        let pair_offset = (remaining_value % 100) as usize * 2;
+        remaining_value /= 100;
+        start_offset -= 2;
+        integer_buffer[start_offset..start_offset + 2]
+            .copy_from_slice(&DIGIT_PAIRS[pair_offset..pair_offset + 2]);
         if remaining_value == 0 {
             break;
         }
+    }
+    if remaining_value != 0 || start_offset == integer_buffer.len() {
+        start_offset -= 1;
+        integer_buffer[start_offset] = b'0' + remaining_value as u8;
     }
     if integer_value < 0 {
         start_offset -= 1;
