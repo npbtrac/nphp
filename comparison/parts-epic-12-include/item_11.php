@@ -16,3 +16,11 @@ $number_check = $number_check + $item_number + 11;
 function add_item_11($item_number) {
     return $item_number + 11;
 }
+
+// Epic 15: __FILE__, __DIR__ and __LINE__ in an included file, and the
+// file's own return value, which include gives.
+if (__FILE__ === __DIR__ . '/item_11.php') {
+    $number_total = $number_total + __LINE__;
+    $number_check = $number_check + 23;
+}
+return 1;

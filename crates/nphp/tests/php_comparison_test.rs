@@ -3,7 +3,9 @@
 //! (`include`, on 100 files, each once), `comparison/script-epic-13.php`
 //! (everything epic 13 built: floats, strings, comparisons, `if`, `while`),
 //! `comparison/script-epic-14.php` (everything epic 14 built: functions,
-//! `return`, functions that call themselves) and
+//! `return`, functions that call themselves),
+//! `comparison/script-epic-15.php` (everything epic 15 built but
+//! `include`: names, constants, `eval`, `__FILE__`) and
 //! `comparison/script-overall.php` (some of what each epic built), run by `php -n` and by nphp in both of its modes, in 3
 //! rounds. Each round runs PHP once, then each mode. Only the averages
 //! decide: over the 3 rounds nphp takes at most 80% (interpreter mode) or
@@ -432,6 +434,13 @@ fn compare_scripts_with_php() {
             ScriptPart::WholeScript,
             "",
             "script-epic-14.php",
+            TURN_COUNT,
+        ),
+        (
+            "script-epic-15.php",
+            ScriptPart::WholeScript,
+            "",
+            "script-epic-15.php",
             TURN_COUNT,
         ),
         (
