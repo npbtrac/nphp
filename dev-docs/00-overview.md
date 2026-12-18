@@ -672,23 +672,31 @@ with PHP:
 cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
-On one machine (Dec 18, 2026, averages of 3 rounds, an Intel i5-10400) it
-gave:
+On one machine (Dec 18, 2026, after improvement 13.1, averages of 3
+rounds, an Intel i5-10400) it gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 994 ms, 16,983 KiB | 330 ms, 2,768 KiB (33.2% and 16.3% of PHP's) | 100 ms, 208 KiB (10.1% and 1.2%) |
-| the whole script | 2,391 ms, 17,016 KiB | 397 ms, 2,824 KiB (16.6% and 16.6%) | 124 ms, 276 KiB (5.2% and 1.6%) |
-| `script-epic-12-include.php` | 8.49 ms, 16,995 KiB | 1.79 ms, 2,967 KiB (21.1% and 17.5%) | 0.92 ms, 1,221 KiB (10.9% and 7.2%) |
-| `script-overall.php` | 1,185 ms, 16,928 KiB | 117 ms, 2,771 KiB (9.9% and 16.4%) | 38 ms, 243 KiB (3.2% and 1.4%) |
+| `script-epic-12.php`, only numbers and loops | 1,011 ms, 16,951 KiB | 326 ms, 3,777 KiB (32.2% and 22.3% of PHP's) | 103 ms, 215 KiB (10.2% and 1.3%) |
+| the whole script | 2,407 ms, 17,004 KiB | 409 ms, 3,839 KiB (17.0% and 22.6%) | 124 ms, 281 KiB (5.2% and 1.7%) |
+| `script-epic-12-include.php` | 8.38 ms, 17,079 KiB | 1.70 ms, 3,977 KiB (20.3% and 23.3%) | 0.91 ms, 1,237 KiB (10.9% and 7.2%) |
+| `script-epic-13.php` | 5,634 ms, 17,103 KiB | 1,674 ms, 3,911 KiB (29.7% and 22.9%) | 1,006 ms, 329 KiB (17.9% and 1.9%) |
+| `script-overall.php` | 2,672 ms, 16,943 KiB | 373 ms, 3,803 KiB (13.9% and 22.4%) | 199 ms, 260 KiB (7.4% and 1.5%) |
+
+Most of interpreter mode's memory is its own program's code, which Linux
+counts once its pages are read. How Linux keeps a program's file in
+memory changes that count: on this machine, after many runs, the same
+program counts about 1 MiB more than a fresh copy of it (2,650 KiB for
+`script-overall.php` over 40 runs of a fresh copy, as before improvement
+13.1).
 
 Most of PHP's time for `script-epic-12-include.php` is PHP starting. Less
 the time of a script that only prints 1, its 100 includes take about
 2.0 ms in PHP, 1.4 ms in interpreter mode and 0.8 ms in compiler mode
 (averages of 300 runs, by hand).
 
-The scripts' programs are 184,608, 1,446,728 (it carries nphp's
-interpreter, for the worked-out paths) and 149,696 bytes.
+The scripts' compiled programs are 188,864, 1,465,136 (it carries nphp's
+interpreter, for the worked-out paths), 230,600 and 165,184 bytes.
 
 What makes compiled loops fast (improvement 12.1):
 
