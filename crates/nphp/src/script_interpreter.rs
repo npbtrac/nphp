@@ -8567,29 +8567,36 @@ pub(crate) fn run_eval_in(
     }
     let takes_named_values = named_values.is_some();
     let mut random_source = RandomSource::create_from_seed(random_seed);
-    let mut nested_interpreter = create_interpreter(
-        &prepared_program,
-        &mut random_source,
-        OutputTarget::OutputBuffer(Vec::new()),
-        Some(&mut *eval_host),
-        Rc::clone(shared_world),
-        slot_cells,
-    );
-    if let Some(variable_map) = named_values
-        && !variable_map.is_empty()
-    {
-        nested_interpreter.named_scope_items.push(NamedScope {
-            call_depth: 0,
-            variable_map,
-        });
-    }
-    let run_result = nested_interpreter.run_block(0);
-    let flush_result = nested_interpreter.flush_to_host();
-    shared_world.borrow_mut().nesting_depth -= 1;
-    let file_return_value = nested_interpreter.file_return_value.take();
-    let mut left_cells = core::mem::take(&mut nested_interpreter.slot_cells);
-    let left_scope = nested_interpreter.named_scope_items.pop();
-    drop(nested_interpreter);
+    // The interpreter ends with its block, where it is: a `drop` of it
+    // would copy all of it first.
+    let (run_result, flush_result, file_return_value, mut left_cells, left_scope) = {
+        let mut nested_interpreter = create_interpreter(
+            &prepared_program,
+            &mut random_source,
+            OutputTarget::OutputBuffer(Vec::new()),
+            Some(&mut *eval_host),
+            Rc::clone(shared_world),
+            slot_cells,
+        );
+        if let Some(variable_map) = named_values
+            && !variable_map.is_empty()
+        {
+            nested_interpreter.named_scope_items.push(NamedScope {
+                call_depth: 0,
+                variable_map,
+            });
+        }
+        let run_result = nested_interpreter.run_block(0);
+        let flush_result = nested_interpreter.flush_to_host();
+        shared_world.borrow_mut().nesting_depth -= 1;
+        (
+            run_result,
+            flush_result,
+            nested_interpreter.file_return_value.take(),
+            core::mem::take(&mut nested_interpreter.slot_cells),
+            nested_interpreter.named_scope_items.pop(),
+        )
+    };
     // After a failure too: the stack trace shows a call's values.
     let give_result =
         eval_host.give_scope_slots(shared_slot_items, &mut left_cells[..variable_count]);
