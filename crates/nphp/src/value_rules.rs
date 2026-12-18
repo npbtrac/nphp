@@ -2355,12 +2355,28 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 31] = [
     ("die", DIE_FUNCTION),
 ];
 
-/// The name of one of nphp's own functions, by its number.
+/// Says at once, for most names (in any case), that none of nphp's own
+/// functions has it: a name a script asks about is most often its own.
+pub static OWN_NAME_FILTER: NameFilter = NameFilter::create_from_items(&OWN_FUNCTION_ITEMS);
+
+/// The names of nphp's own functions, by the opposite of their number
+/// (their numbers are below 0), worked out when nphp is compiled.
+const OWN_NAME_ITEMS: [Option<&str>; 64] = {
+    let mut own_name_items = [None; 64];
+    let mut item_index = 0;
+    while item_index < OWN_FUNCTION_ITEMS.len() {
+        let (own_name, own_number) = OWN_FUNCTION_ITEMS[item_index];
+        own_name_items[(-own_number) as usize] = Some(own_name);
+        item_index += 1;
+    }
+    own_name_items
+};
+
+/// The name of one of nphp's own functions, by its number: every call of
+/// one asks, so it is one look in a table.
 pub fn find_own_name(function_number: i64) -> Option<&'static str> {
-    OWN_FUNCTION_ITEMS
-        .iter()
-        .find(|(_, own_number)| *own_number == function_number)
-        .map(|(own_name, _)| *own_name)
+    let name_index = usize::try_from(function_number.checked_neg()?).ok()?;
+    *OWN_NAME_ITEMS.get(name_index)?
 }
 
 /// Whether `sorted_text`, lines sorted by their bytes (each ending with a
@@ -2416,6 +2432,26 @@ impl NameFilter {
                 name_hash = NameFilter::add_byte(name_hash, text_bytes[byte_index]);
             }
             byte_index += 1;
+        }
+        NameFilter { hash_bits }
+    }
+
+    /// The filter for the names of `name_items`, worked out when nphp is
+    /// compiled.
+    pub const fn create_from_items(name_items: &[(&str, i64)]) -> NameFilter {
+        let mut hash_bits = [0; NameFilter::WORD_COUNT];
+        let mut item_index = 0;
+        while item_index < name_items.len() {
+            let name_bytes = name_items[item_index].0.as_bytes();
+            let mut name_hash = NameFilter::START_HASH;
+            let mut byte_index = 0;
+            while byte_index < name_bytes.len() {
+                name_hash = NameFilter::add_byte(name_hash, name_bytes[byte_index]);
+                byte_index += 1;
+            }
+            let bit_index = NameFilter::find_bit(name_hash);
+            hash_bits[bit_index / 64] |= 1 << (bit_index % 64);
+            item_index += 1;
         }
         NameFilter { hash_bits }
     }
@@ -2523,10 +2559,11 @@ pub fn find_named_constant<'name>(
         Some(ValueView::BooleanValue(false))
     } else if bare_name.eq_ignore_ascii_case(b"null") {
         Some(ValueView::NullValue)
+    } else if bare_name.starts_with(b"E_") {
+        // The levels of errors all start so: most names are none of them.
+        find_level_constant(bare_name).map(ValueView::IntegerNumber)
     } else {
-        find_level_constant(bare_name)
-            .map(ValueView::IntegerNumber)
-            .or_else(|| find_number_constant(bare_name))
+        find_number_constant(bare_name)
     };
     let is_known = known_value.is_some() || is_php_constant(bare_name);
     match (constant_kind, known_value) {

@@ -41,8 +41,8 @@ use crate::script_bytecode::{
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
 use crate::script_reader::{
-    is_php_constant, is_php_function, name_include_file, open_eval_code, read_eval_code,
-    read_file_bytes, read_included_code, resolve_include_path,
+    is_php_constant, is_php_function, name_include_file, read_eval_code, read_file_bytes,
+    read_included_code, resolve_include_path,
 };
 use crate::script_value::{ScriptValue, TextValue};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
@@ -53,17 +53,18 @@ use crate::value_rules::{
     FindKind, FunctionFailure, GET_HANDLER_FUNCTION, ILLEGAL_KEY_PARTS, INI_ALTER_FUNCTION,
     INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LOADED_FILE_FUNCTION,
     MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NameFailure,
-    NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, OperationFailure,
-    PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
-    RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION,
-    STACK_LIMIT_MESSAGE, StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
-    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value,
-    check_argument_position, check_own_count, check_special_name, check_unset_offset,
-    combine_text_bytes, compare_loosely, compare_values, compute_arithmetic, compute_number_pair,
-    compute_plain_numbers, convert_error_level, convert_exit_argument, convert_time_limit,
-    convert_to_integer_argument, convert_to_text_argument, find_container_failure, find_log_target,
-    find_named_constant, find_named_function, find_own_name, find_text_offset, find_usage_value,
-    find_user_level, format_float, format_integer, format_value, increment_text, is_text_operation,
+    NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OffsetReadKind,
+    OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION,
+    SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, STACK_LIMIT_MESSAGE, StepDirection, StepOutcome,
+    TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
+    ValueBuffer, ValueView, cast_value, check_argument_position, check_own_count,
+    check_special_name, check_unset_offset, combine_text_bytes, compare_loosely, compare_values,
+    compute_arithmetic, compute_number_pair, compute_plain_numbers, convert_error_level,
+    convert_exit_argument, convert_time_limit, convert_to_integer_argument,
+    convert_to_text_argument, find_container_failure, find_log_target, find_named_constant,
+    find_named_function, find_own_name, find_text_offset, find_usage_value, find_user_level,
+    format_float, format_integer, format_value, increment_text, is_text_operation,
     measure_text_operation, read_plain_number, step_value, test_condition, warn_other_container,
 };
 
@@ -529,6 +530,10 @@ fn create_interpreter<'run>(
     }
 }
 
+/// How many values a call of one of nphp's own functions may have to be
+/// made with no list of them ([`ScriptInterpreter::call_found`]).
+const MAX_MOVED_ARGUMENTS: usize = 4;
+
 /// What every interpreter of a run shares: the script's, and those that
 /// run code `eval` read.
 pub(crate) struct SharedWorld {
@@ -926,6 +931,11 @@ impl SharedWorld {
     /// lower case).
     pub(crate) fn has_eval_function(&self, lower_name: &[u8]) -> bool {
         self.eval_function_map.contains_key(lower_name)
+    }
+
+    /// Whether code from `eval` has declared any function.
+    pub(crate) fn has_any_eval_function(&self) -> bool {
+        !self.eval_function_map.is_empty()
     }
 }
 
@@ -1349,10 +1359,35 @@ struct NamedScope {
     variable_map: NamedValues,
 }
 
+/// The longest name [`CopiedName`] keeps with no memory of its own.
+const SHORT_NAME_LENGTH: usize = 40;
+
+/// The text of a value used as a variable's name, copied out of it: a
+/// short one, as most are, takes no memory, though it is read each time.
+enum CopiedName {
+    ShortName([u8; SHORT_NAME_LENGTH], u8),
+    LongName(Vec<u8>),
+}
+
+impl CopiedName {
+    fn view_bytes(&self) -> &[u8] {
+        match self {
+            CopiedName::ShortName(name_store, name_length) => &name_store[..*name_length as usize],
+            CopiedName::LongName(name_bytes) => name_bytes,
+        }
+    }
+}
+
 /// The text of a value used as a variable's name, as `echo` prints it.
-fn find_name_bytes(name_view: ValueView<'_>, notice_list: &NoticeList) -> Vec<u8> {
+fn find_name_bytes(name_view: ValueView<'_>, notice_list: &NoticeList) -> CopiedName {
     let mut value_buffer = ValueBuffer::default();
-    format_value(name_view, &mut value_buffer, notice_list).to_vec()
+    let name_bytes = format_value(name_view, &mut value_buffer, notice_list);
+    if name_bytes.len() > SHORT_NAME_LENGTH {
+        return CopiedName::LongName(name_bytes.to_vec());
+    }
+    let mut name_store = [0; SHORT_NAME_LENGTH];
+    name_store[..name_bytes.len()].copy_from_slice(name_bytes);
+    CopiedName::ShortName(name_store, name_bytes.len() as u8)
 }
 
 /// `rand(min, max)`'s values, as whole numbers.
@@ -1439,6 +1474,9 @@ fn find_switched_function(
     let lower_name = create_lower_name(bare_name);
     if let Some(&function_number) = function_name_map.get(&*lower_name) {
         return function_switch_items[function_number as usize].then_some(function_number);
+    }
+    if !OWN_NAME_FILTER.may_have(&lower_name) {
+        return None;
     }
     OWN_FUNCTION_ITEMS
         .iter()
@@ -5432,8 +5470,8 @@ impl<'run> ScriptInterpreter<'run> {
                 let name_view = self
                     .view_operand(name_operand)
                     .ok_or(InstructionFailure::UnsetOperand(0))?;
-                let name_bytes = find_name_bytes(name_view, &self.notice_list);
-                self.unset_named_value(&name_bytes, frame_index)?;
+                let copied_name = find_name_bytes(name_view, &self.notice_list);
+                self.unset_named_value(copied_name.view_bytes(), frame_index)?;
                 self.check_notices()
             }
             CodeInstruction::UnsetOffset {
@@ -5853,14 +5891,16 @@ impl<'run> ScriptInterpreter<'run> {
                 let name_view = self
                     .view_operand(name_operand)
                     .ok_or(InstructionFailure::UnsetOperand(0))?;
-                let name_bytes = find_name_bytes(name_view, &self.notice_list);
-                let found_value = match self.find_named_value(&name_bytes, frame_index)? {
+                // Read only: the name is used where it is, with no copy.
+                let mut value_buffer = ValueBuffer::default();
+                let name_bytes = format_value(name_view, &mut value_buffer, &self.notice_list);
+                let found_value = match self.find_named_value(name_bytes, frame_index)? {
                     Some(found_value) => found_value,
                     None if is_quiet => ScriptValue::NullValue,
                     None => {
                         let mut error_message = String::new();
                         let _ =
-                            NameFailure::UnsetName(&name_bytes).write_message(&mut error_message);
+                            NameFailure::UnsetName(name_bytes).write_message(&mut error_message);
                         self.add_message(E_WARNING, error_message);
                         ScriptValue::NullValue
                     }
@@ -5876,7 +5916,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let name_view = self
                     .view_operand(name_operand)
                     .ok_or(InstructionFailure::UnsetOperand(0))?;
-                let name_bytes = find_name_bytes(name_view, &self.notice_list);
+                let copied_name = find_name_bytes(name_view, &self.notice_list);
                 let source_value = match source_operand {
                     ValueOperand::ConstantValue(integer_value) => {
                         ScriptValue::IntegerNumber(integer_value)
@@ -5888,7 +5928,7 @@ impl<'run> ScriptInterpreter<'run> {
                         self.slot_cells[slot_index as usize].clone()
                     }
                 };
-                self.write_named_value(name_bytes, frame_index, source_value)?;
+                self.write_named_value(copied_name.view_bytes(), frame_index, source_value)?;
                 self.check_notices()
             }
             CodeInstruction::FindFunction {
@@ -6204,14 +6244,14 @@ impl<'run> ScriptInterpreter<'run> {
     /// value: one of its slots, or one it makes by name.
     fn write_named_value(
         &mut self,
-        name_bytes: Vec<u8>,
+        name_bytes: &[u8],
         frame_index: u32,
         source_value: ScriptValue,
     ) -> Result<(), InstructionFailure> {
-        check_special_name(&name_bytes, true).map_err(describe_name_failure)?;
+        check_special_name(name_bytes, true).map_err(describe_name_failure)?;
         if let Some(variable_slot) = self
             .find_frame_names(frame_index)
-            .find_slot_by_bytes(&name_bytes)
+            .find_slot_by_bytes(name_bytes)
         {
             self.write_slot(variable_slot, source_value);
             return Ok(());
@@ -6232,12 +6272,15 @@ impl<'run> ScriptInterpreter<'run> {
             .last_mut()
             .expect("pushed just above")
             .variable_map;
-        if variable_map.len() >= MAX_NAMED_VARIABLES
-            && !variable_map.contains_key(name_bytes.as_slice())
-        {
+        // A variable made before keeps its name: no memory is taken for it.
+        if let Some(named_value) = variable_map.get_mut(name_bytes) {
+            *named_value = source_value;
+            return Ok(());
+        }
+        if variable_map.len() >= MAX_NAMED_VARIABLES {
             return Err(describe_name_failure(NameFailure::TooManyNames));
         }
-        variable_map.insert(name_bytes.into_boxed_slice(), source_value);
+        variable_map.insert(name_bytes.into(), source_value);
         Ok(())
     }
 
@@ -6335,6 +6378,13 @@ impl<'run> ScriptInterpreter<'run> {
     /// (any case), when one can be called: declared by code from `eval`,
     /// or of the program that runs this one's `eval`.
     fn find_outside_function(&mut self, bare_name: &[u8]) -> Option<i64> {
+        // Most scripts have none: no name is worked out for nothing.
+        if self.outside_function_map.is_empty()
+            && self.eval_host.is_none()
+            && !self.shared_world.borrow().has_any_eval_function()
+        {
+            return None;
+        }
         let lower_name = create_lower_name(bare_name);
         if let Some(&function_number) = self.outside_function_map.get(&*lower_name) {
             return Some(function_number);
@@ -6489,7 +6539,7 @@ impl<'run> ScriptInterpreter<'run> {
             }
         }
         for (variable_name, made_value) in eval_outcome.made_values {
-            self.write_named_value(variable_name.into_vec(), frame_index, made_value)?;
+            self.write_named_value(&variable_name, frame_index, made_value)?;
         }
         Ok(eval_outcome.eval_value)
     }
@@ -6539,10 +6589,23 @@ impl<'run> ScriptInterpreter<'run> {
             argument_count -= 1;
         }
         if function_number < 0 {
-            let argument_values = self.slot_cells
-                [argument_slot as usize..(argument_slot + argument_count) as usize]
-                .to_vec();
-            let own_value = self.call_own_function(function_number, &argument_values)?;
+            let argument_range = argument_slot as usize..(argument_slot + argument_count) as usize;
+            let own_value = if argument_range.len() <= MAX_MOVED_ARGUMENTS {
+                // The values are in temporary slots of their own, which
+                // nothing reads again: they are moved, with no list made.
+                let mut moved_items: [ScriptValue; MAX_MOVED_ARGUMENTS] =
+                    core::array::from_fn(|_| ScriptValue::NoValue);
+                for (moved_item, argument_cell) in moved_items
+                    .iter_mut()
+                    .zip(&mut self.slot_cells[argument_range.clone()])
+                {
+                    core::mem::swap(moved_item, argument_cell);
+                }
+                self.call_own_function(function_number, &moved_items[..argument_range.len()])?
+            } else {
+                let argument_values = self.slot_cells[argument_range].to_vec();
+                self.call_own_function(function_number, &argument_values)?
+            };
             self.write_slot(target_slot, own_value);
             return self.check_messages();
         }
@@ -7008,14 +7071,17 @@ impl<'run> ScriptInterpreter<'run> {
 
     /// `defined(name)`.
     /// Whether `name_bytes` is one of PHP's own constants: never one the
-    /// script made (`define` refuses PHP's), which is looked at first.
+    /// script made (`define` refuses PHP's). PHP's names are looked at
+    /// first, as most names are none of them, which their filter says at
+    /// once; so a name the script made is looked for only once.
     fn is_own_constant(&self, name_bytes: &[u8]) -> bool {
-        self.shared_world
-            .borrow()
-            .constant_store
-            .find_value(name_bytes)
-            .is_none()
-            && is_php_constant(name_bytes)
+        is_php_constant(name_bytes)
+            && self
+                .shared_world
+                .borrow()
+                .constant_store
+                .find_value(name_bytes)
+                .is_none()
     }
 
     fn check_constant(&self, argument_values: &[ScriptValue]) -> Result<bool, InstructionFailure> {
@@ -8298,7 +8364,8 @@ pub(crate) fn run_eval_in(
                 let code_name = name_eval_code(eval_place.file_name, eval_place.line_number);
                 let code_path = name_eval_code(eval_place.file_path, eval_place.line_number);
                 let direct_program = read_direct_program(
-                    &open_eval_code(code_bytes),
+                    code_bytes,
+                    true,
                     &code_name,
                     (&code_path, &code_path),
                     scope_names,
@@ -8432,6 +8499,7 @@ pub(crate) fn run_eval_in(
                 };
                 let direct_program = read_direct_program(
                     &source_bytes,
+                    false,
                     &file_name,
                     (&include_path, &real_path),
                     scope_names,

@@ -19,12 +19,14 @@ use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{ValueCell, copy_cell, keep_message, view_cell, write_failure};
 use crate::value_rules::{
     ConstantKind, FunctionFailure, MAX_CONSTANTS, NamedConstant, OperationFailure, ValueBuffer,
-    ValueView, find_named_constant, find_sorted_line,
+    NameFilter, ValueView, find_named_constant, find_sorted_line,
 };
 use crate::variable_names::{StoreFailure, find_stored_cell, make_stored_cell};
 
 /// The names of PHP 8.5.13's own constants, one a line, which exist.
 const PHP_CONSTANT_NAMES: &str = include_str!("../src/php_constant_names.txt");
+/// Says at once that most names are none of PHP's constants.
+static PHP_NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_CONSTANT_NAMES);
 
 /// `target = <NAME>` the first time a place reads it: the constant named
 /// by the string in `name_cell` (which nphp checked is no keyword and
@@ -240,12 +242,13 @@ unsafe fn find_constant<'name>(
         unsafe { view_cell(name_cell) },
         constant_kind,
         value_buffer,
-        // One the script made is never PHP's (`define` refuses PHP's), and is
-        // looked at first.
+        // One the script made is never PHP's (`define` refuses PHP's); the
+        // filter says at once that most names are none of PHP's.
         |name_bytes| {
-            // Safety: `store_cell` is the program's cell for its constants.
-            unsafe { find_stored_cell(store_cell, name_bytes) }.is_none()
+            PHP_NAME_FILTER.may_have(name_bytes)
                 && find_sorted_line(PHP_CONSTANT_NAMES, name_bytes)
+                // Safety: `store_cell` is the program's cell for its constants.
+                && unsafe { find_stored_cell(store_cell, name_bytes) }.is_none()
         },
         notice_list,
     )

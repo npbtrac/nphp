@@ -62,20 +62,14 @@ impl ScopeNames {
 
     /// The slot of the variable named `variable_name`.
     pub fn find_slot(&self, variable_name: &str) -> Option<usize> {
-        let name_key = (find_text_key(variable_name.as_bytes()) >> 32) as u32;
-        let mut scope_names = self;
-        loop {
-            if let Some(variable_slot) = scope_names.find_own_slot(variable_name, name_key) {
-                return Some(variable_slot);
-            }
-            scope_names = scope_names.shared_names.as_deref()?;
-        }
+        self.find_byte_slot(variable_name.as_bytes())
     }
 
-    /// [`ScopeNames::find_slot`], by a name's bytes: no variable the code
-    /// names has a name that isn't UTF-8.
+    /// [`ScopeNames::find_slot`], by a name's bytes, which are compared as
+    /// they are: no variable the code names has a name that isn't UTF-8,
+    /// so such a name is found nowhere, with no step to check it.
     pub fn find_slot_by_bytes(&self, name_bytes: &[u8]) -> Option<u32> {
-        self.find_slot(core::str::from_utf8(name_bytes).ok()?)
+        self.find_byte_slot(name_bytes)
             .map(|variable_slot| variable_slot as u32)
     }
 
@@ -115,12 +109,24 @@ impl ScopeNames {
         (self.shared_count..).zip(self.own_names.iter().map(|own_name| &**own_name))
     }
 
+    fn find_byte_slot(&self, name_bytes: &[u8]) -> Option<usize> {
+        let name_key = (find_text_key(name_bytes) >> 32) as u32;
+        let mut scope_names = self;
+        loop {
+            if let Some(variable_slot) = scope_names.find_own_slot(name_bytes, name_key) {
+                return Some(variable_slot);
+            }
+            scope_names = scope_names.shared_names.as_deref()?;
+        }
+    }
+
     #[inline]
-    fn find_own_slot(&self, variable_name: &str, name_key: u32) -> Option<usize> {
+    fn find_own_slot(&self, name_bytes: &[u8], name_key: u32) -> Option<usize> {
         if !self.slot_map.is_empty() {
+            // The map's names are text: one that isn't is in none.
             return self
                 .slot_map
-                .get(variable_name)
+                .get(core::str::from_utf8(name_bytes).ok()?)
                 .map(|&variable_slot| variable_slot as usize);
         }
         for (piece_index, key_piece) in self.own_key_items.chunks(8).enumerate() {
@@ -139,7 +145,7 @@ impl ScopeNames {
                     .iter()
                     .zip(piece_names)
                     .position(|(&own_key, own_name)| {
-                        own_key == name_key && **own_name == *variable_name
+                        own_key == name_key && own_name.as_bytes() == name_bytes
                     })
             {
                 return Some(self.shared_count + first_index + own_index);

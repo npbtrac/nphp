@@ -3036,11 +3036,17 @@ impl NativeCompiler<'_> {
         let failed_label = assembler.create_label();
         let other_label = assembler.create_label();
         let script_label = assembler.create_label();
+        let direct_label = assembler.create_label();
         let entrance_labels: Vec<CodeLabel> = function_index_items
             .iter()
             .map(|_| assembler.create_label())
             .collect();
         assembler.place_label(routine_label);
+        // A function of the script (a number below their count, which the
+        // others aren't, unsigned) needs nothing worked out first.
+        let function_count = bytecode_program.function_block_items.len() as i32;
+        assembler.emit_compare_constant(RAX_REGISTER, function_count);
+        assembler.emit_jump_if(BELOW_CONDITION, direct_label);
         // The call's state, which the runtime works out, on the stack
         // (which is then aligned for calls).
         assembler.emit_move_stack(24, false);
@@ -3085,6 +3091,7 @@ impl NativeCompiler<'_> {
         assembler.emit_stack_operation(0x8B, RSI_REGISTER, 8);
         assembler.emit_stack_operation(0x8B, RDX_REGISTER, 16);
         assembler.emit_move_stack(24, true);
+        assembler.place_label(direct_label);
         if let Some(eval_labels) = self.eval_labels {
             assembler.place_label(eval_labels.function_dispatch);
         }
@@ -3144,11 +3151,21 @@ impl NativeCompiler<'_> {
         assembler.emit_move_stack(frame_size, false);
         assembler.emit_compare_memory(RSP_REGISTER, STACK_LIMIT_FIELD);
         assembler.emit_jump_if(BELOW_CONDITION, large_label);
-        const _: () = assert!(UNSET_TAG == 0);
-        assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
-        assembler.emit_load_constant(RCX_REGISTER, i64::from(frame_size / 8));
-        assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
-        assembler.emit_bytes(&[0xF3, 0x48, 0xAB]); // rep stosq
+        // As a call written in the script: a small frame gets its tags
+        // written one by one, which is faster than `rep stosq` starts.
+        let slot_count = frame_size / CELL_SIZE;
+        if slot_count <= 16 {
+            for slot_index in 0..slot_count {
+                assembler
+                    .emit_store_stack_byte(CELL_SIZE * slot_index + CELL_TAG_OFFSET, UNSET_TAG);
+            }
+        } else {
+            const _: () = assert!(UNSET_TAG == 0);
+            assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
+            assembler.emit_load_constant(RCX_REGISTER, i64::from(frame_size / 8));
+            assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
+            assembler.emit_bytes(&[0xF3, 0x48, 0xAB]); // rep stosq
+        }
         assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
         assembler.emit_load_constant(RCX_REGISTER, i64::from(parameter_count));
         assembler.emit_load_extended_constant(0, count_slot);

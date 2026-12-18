@@ -56,9 +56,9 @@ use crate::value_rules::{
     USER_ERROR_FUNCTION, convert_error_level, convert_to_text_argument, find_log_target,
     find_user_level, ValueView,
     DEFINED_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE,
-    MISSING_FUNCTION, OWN_FUNCTION_ITEMS, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION,
+    MISSING_FUNCTION, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION,
     ValueBuffer, check_argument_position, check_own_count, compare_function_names,
-    convert_to_integer_argument, find_named_function, find_sorted_line,
+    convert_to_integer_argument, find_named_function, find_sorted_line, NameFilter,
 };
 
 /// The names of PHP 8.5.13's built-in functions, in lower case, one a
@@ -1237,10 +1237,18 @@ unsafe fn find_switched_function(
             return Some(EVAL_FUNCTION_BASE + eval_number);
         }
     }
-    for (own_name, own_number) in OWN_FUNCTION_ITEMS {
-        if compare_function_names(bare_name, own_name.as_bytes()).is_eq() {
-            return Some(own_number);
+    if OWN_NAME_FILTER.may_have(bare_name) {
+        for (own_name, own_number) in OWN_FUNCTION_ITEMS {
+            if compare_function_names(bare_name, own_name.as_bytes()).is_eq() {
+                return Some(own_number);
+            }
         }
+    }
+    // Most names a script asks about are none of PHP's: the filter says so
+    // without a search.
+    static PHP_NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_FUNCTION_NAMES);
+    if !PHP_NAME_FILTER.may_have(bare_name) {
+        return None;
     }
     // PHP's names are short: a longer one is none of them.
     let mut lower_bytes = [0u8; MAX_PHP_NAME_LENGTH];

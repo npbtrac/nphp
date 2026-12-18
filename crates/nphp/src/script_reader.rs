@@ -128,7 +128,7 @@ pub fn read_eval_code(
 }
 
 /// The code `eval` runs as a file has it: after a tag.
-pub fn open_eval_code(code_bytes: &[u8]) -> Vec<u8> {
+fn open_eval_code(code_bytes: &[u8]) -> Vec<u8> {
     const OPEN_TAG: &[u8] = b"<?php ";
     let mut source_bytes = Vec::with_capacity(OPEN_TAG.len() + code_bytes.len());
     source_bytes.extend_from_slice(OPEN_TAG);
