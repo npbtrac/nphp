@@ -674,16 +674,18 @@ with PHP:
 cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
-On one machine (Dec 18, 2026, after improvement 13.1, averages of 3
-rounds, an Intel i5-10400) it gave:
+On one machine (Dec 18, 2026, after improvement 15.1, averages of 3
+rounds, an Intel i5-10400, with other programs running) it gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 1,011 ms, 16,951 KiB | 326 ms, 3,777 KiB (32.2% and 22.3% of PHP's) | 103 ms, 215 KiB (10.2% and 1.3%) |
-| the whole script | 2,407 ms, 17,004 KiB | 409 ms, 3,839 KiB (17.0% and 22.6%) | 124 ms, 281 KiB (5.2% and 1.7%) |
-| `script-epic-12-include.php` | 8.38 ms, 17,079 KiB | 1.70 ms, 3,977 KiB (20.3% and 23.3%) | 0.91 ms, 1,237 KiB (10.9% and 7.2%) |
-| `script-epic-13.php` | 5,634 ms, 17,103 KiB | 1,674 ms, 3,911 KiB (29.7% and 22.9%) | 1,006 ms, 329 KiB (17.9% and 1.9%) |
-| `script-overall.php` | 2,672 ms, 16,943 KiB | 373 ms, 3,803 KiB (13.9% and 22.4%) | 199 ms, 260 KiB (7.4% and 1.5%) |
+| `script-epic-12.php`, only numbers and loops | 1,022 ms, 16,672 KiB | 340 ms, 2,853 KiB (33.2% and 17.1% of PHP's) | 119 ms, 212 KiB (11.6% and 1.3%) |
+| the whole script | 2,418 ms, 16,777 KiB | 414 ms, 2,916 KiB (17.1% and 17.4%) | 125 ms, 281 KiB (5.2% and 1.7%) |
+| `script-epic-12-include.php` | 10.48 ms, 16,929 KiB | 3.11 ms, 3,585 KiB (29.7% and 21.2%) | 2.04 ms, 2,012 KiB (19.5% and 11.9%) |
+| `script-epic-13.php` | 5,669 ms, 16,865 KiB | 1,536 ms, 2,987 KiB (27.1% and 17.7%) | 984 ms, 331 KiB (17.4% and 2.0%) |
+| `script-epic-14.php` | 3,184 ms, 16,875 KiB | 1,632 ms, 3,089 KiB (51.2% and 18.3%) | 439 ms, 308 KiB (13.8% and 1.8%) |
+| `script-epic-15.php` | 6,791 ms, 16,859 KiB | 3,469 ms, 3,121 KiB (51.1% and 18.5%) | 2,649 ms, 1,425 KiB (39.0% and 8.5%) |
+| `script-overall.php` | 3,135 ms, 16,879 KiB | 1,196 ms, 3,043 KiB (38.2% and 18.0%) | 456 ms, 467 KiB (14.5% and 2.8%) |
 
 Most of interpreter mode's memory is its own program's code, which Linux
 counts once its pages are read. How Linux keeps a program's file in
@@ -794,6 +796,41 @@ What makes calls to functions written in PHP fast in interpreter mode
 - a call enters the function, and a `return` goes back to the caller,
   without leaving the loop of steps; `return` of a value written in the
   script, and `return;`, are a step of their own (`ReturnConstant`).
+
+What makes finding by name fast (improvement 15.1):
+
+- `$$name` read and written, `function_exists` and `is_callable` are
+  steps of their own in interpreter mode (`ReadByName`, `WriteByName`,
+  `CheckFunctionNamed`); a name's key is worked out once, its bytes are
+  never copied, and a scope's names have a filter of 256 bits, so most
+  names it doesn't have are refused at once; the variables a scope made
+  by name, and the functions by name, are a short list until there are
+  128 (`NamedItems` in `scope_names.rs`);
+- names are put in lower case on the stack, and capitals and `::` are
+  looked for eight bytes at a time (`has_matching_byte`); the function a
+  call by name found last is kept with its name's value, not a copy;
+- a function that reads its call's values (`func_get_arg`) is called in
+  one step too, directly and by name, the values past its parameters at
+  its frame's end; a call by name moves its values into the new frame;
+- `defined()` and `constant()` of a constant the script made, its name
+  a text as written, are answered from the constants in a few steps, in
+  both modes; any other name goes the long way, with PHP's messages;
+- in interpreter mode (and `eval`, and files included while running),
+  `__FILE__` and `__DIR__` are texts written in the code, so
+  `__DIR__ . '/a.php' === __FILE__` is worked out when reading, as PHP
+  does; a compiled program still makes them where it runs;
+- compiled programs compare names eight bytes at a time (the runtime has
+  no libc: a slice compare is a call that reads a byte at a time); a
+  frame's table of names has a filter of 128 bits, so a name the frame
+  doesn't have goes to its hash table with one hash, worked out eight
+  bytes at a time;
+- `eval`'s interpreter ends where it is, with no copy of it first.
+
+The one cache: in interpreter mode, the function a call by name found
+last, with its name's value; the next call compares the name byte for
+byte, and a different name is looked up again. Each turn of
+`script-epic-15.php` builds its names and code with `rand()`, so most
+turns look up again; `eval`'s code is read every time.
 
 What makes reading new code fast (epic 17, story 7):
 
