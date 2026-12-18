@@ -648,7 +648,7 @@ listed here, and in the pull request that changes it:
 | The real paths of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds, PHP's `realpath_cache_ttl` |
 | The real paths of the folders of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds |
 | The value of a constant read by its name | both modes, at each place that reads it | a value for each place | never: a constant can't change |
-| The last function called by a worked-out name | interpreter mode | one name | when another name is called: a function can't go away |
+| The functions called by a worked-out name (since improvement 15.1) | interpreter mode | the last 8 names, each with the string it was (shared, not copied); a ninth takes the oldest's place | never: a function can't go away, and a name is compared with all its bytes |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
 | The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | its instructions, for at most 512 KiB in interpreter mode and 1.5 MiB in a compiled program, from at most 64 places, and no text longer than 4,096 bytes; pieces read at one place share what describes the program; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code; its functions are declared, and its messages given, each time it runs |
 
@@ -677,17 +677,31 @@ cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
 On one machine (Dec 18, 2026, after improvement 15.1, averages of 3
-rounds, an Intel i5-10400, with other programs running) it gave:
+rounds, an Intel i5-10400, with other programs running, PHP 8.5.14) it
+gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 1,014 ms, 16,683 KiB | 328 ms, 2,896 KiB (32.3% and 17.4% of PHP's) | 104 ms, 213 KiB (10.2% and 1.3%) |
-| the whole script | 2,407 ms, 16,793 KiB | 406 ms, 2,959 KiB (16.9% and 17.6%) | 122 ms, 283 KiB (5.1% and 1.7%) |
-| `script-epic-12-include.php` | 9.72 ms, 16,885 KiB | 2.93 ms, 3,556 KiB (30.1% and 21.1%) | 1.66 ms, 2,048 KiB (17.1% and 12.1%) |
-| `script-epic-13.php` | 5,435 ms, 17,005 KiB | 1,575 ms, 3,029 KiB (29.0% and 17.8%) | 1,003 ms, 329 KiB (18.5% and 1.9%) |
-| `script-epic-14.php` | 3,267 ms, 16,884 KiB | 1,602 ms, 3,004 KiB (49.0% and 17.8%) | 439 ms, 309 KiB (13.4% and 1.8%) |
-| `script-epic-15.php` | 6,845 ms, 16,891 KiB | 3,066 ms, 3,689 KiB (44.8% and 21.8%) | 1,722 ms, 2,909 KiB (25.2% and 17.2%) |
-| `script-overall.php` | 3,129 ms, 16,865 KiB | 1,132 ms, 2,992 KiB (36.2% and 17.7%) | 455 ms, 465 KiB (14.6% and 2.8%) |
+| `script-epic-12.php`, only numbers and loops | 1,008 ms, 16,697 KiB | 328 ms, 2,872 KiB (32.6% and 17.2% of PHP's) | 100 ms, 213 KiB (9.9% and 1.3%) |
+| the whole script | 2,466 ms, 16,763 KiB | 414 ms, 2,933 KiB (16.8% and 17.5%) | 125 ms, 280 KiB (5.1% and 1.7%) |
+| `script-epic-12-include.php` | 10.72 ms, 16,969 KiB | 3.06 ms, 3,481 KiB (28.5% and 20.5%) | 1.71 ms, 2,036 KiB (15.9% and 12.0%) |
+| `script-epic-13.php` | 5,566 ms, 16,932 KiB | 1,492 ms, 3,004 KiB (26.8% and 17.7%) | 1,005 ms, 331 KiB (18.1% and 2.0%) |
+| `script-epic-14.php` | 3,117 ms, 16,923 KiB | 1,532 ms, 2,981 KiB (49.1% and 17.6%) | 449 ms, 309 KiB (14.4% and 1.8%) |
+| `script-epic-15.php` | 6,846 ms, 16,903 KiB | 2,937 ms, 3,617 KiB (42.9% and 21.4%) | 1,630 ms, 2,907 KiB (23.8% and 17.2%) |
+| `script-overall.php` | 3,080 ms, 16,736 KiB | 1,050 ms, 2,921 KiB (34.1% and 17.5%) | 459 ms, 463 KiB (14.9% and 2.8%) |
+
+Each part of `script-epic-15.php` alone, in a loop of 1,000,000 turns
+(best of 5 runs, best of 3 for PHP, by hand):
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `function_exists`, `is_callable` | 216 ms | 179 ms (83%) | 89 ms (41%) |
+| `define`, `defined`, `constant` | 293 ms | 229 ms (78%) | 142 ms (48%) |
+| `$$name`, `${...}` | 171 ms | 166 ms (97%) | 86 ms (50%) |
+| `$name()`, `call_user_func`, `func_get_arg` | 327 ms | 316 ms (97%) | 155 ms (47%) |
+| `eval` | 3,532 ms | 2,277 ms (64%) | 1,400 ms (40%) |
+| `__FILE__`, `__DIR__`, `__LINE__` | 21 ms | 15 ms (71%) | 7 ms (33%) |
+| `echo` | 2,913 ms | 1,344 ms (46%) | 503 ms (17%) |
 
 Most of interpreter mode's memory is its own program's code, which Linux
 counts once its pages are read. How Linux keeps a program's file in
@@ -809,31 +823,48 @@ What makes finding by name fast (improvement 15.1):
   by name, and the functions by name, are a short list until there are
   128 (`NamedItems` in `scope_names.rs`);
 - names are put in lower case on the stack, and capitals and `::` are
-  looked for eight bytes at a time (`has_matching_byte`); the function a
-  call by name found last is kept with its name's value, not a copy;
+  looked for eight bytes at a time (`has_matching_byte`); the functions
+  the last 8 calls by name found are kept with their names' values, not
+  copies, and a name is compared by its last 8 bytes and length first;
 - a function that reads its call's values (`func_get_arg`) is called in
   one step too, directly and by name, the values past its parameters at
   its frame's end; a call by name moves its values into the new frame;
+  `func_num_args()` and `func_get_arg()` of a number written in the code
+  are steps of their own (`CountArgumentsIn`, `ReadArgumentAt`); a frame
+  given back keeps its length, so the next call of the same function
+  only clears it;
+- two sums or products in a row, of a number written in the code, are
+  one step (`ArithmeticTwice`), and a string written in the code that is
+  compared with `===` or `!==` to another right after goes straight to
+  where the answer leads (`CopyConstantTo`);
+- a failure's message is made only when there is one: a step that reads
+  a value no longer builds what describes the failure first;
 - `defined()` and `constant()` of a constant the script made, its name
   a text as written, are answered from the constants in a few steps, in
   both modes; any other name goes the long way, with PHP's messages;
 - in interpreter mode (and `eval`, and files included while running),
   `__FILE__` and `__DIR__` are texts written in the code, so
   `__DIR__ . '/a.php' === __FILE__` is worked out when reading, as PHP
-  does; a compiled program still makes them where it runs;
-- compiled programs compare names eight bytes at a time (the runtime has
-  no libc: a slice compare is a call that reads a byte at a time); a
+  does; a compiled program still makes them where it runs, once, when it
+  starts, with what is joined to them in the code (`__DIR__ . '/a.php'`
+  is one text made at start, not a join at each turn);
+- compiled programs compare names eight bytes at a time, and a name's
+  last bytes, fewer than 8, in two reads that may overlap (the runtime
+  has no libc: a slice compare is a call that reads a byte at a time); a
   frame's table of names has a filter of 128 bits, so a name the frame
   doesn't have goes to its hash table with one hash, worked out eight
-  bytes at a time;
+  bytes at a time, its length spread over all its bits; the hash table
+  takes a name's place from the hash's highest bits, which every byte of
+  the name reaches (in its lowest, `LIMIT_1` and `LIMIT_2` would share
+  one);
 - `eval`'s interpreter ends where it is, with no copy of it first;
 - the code `eval` read is kept by its text, place and scope
   (`eval_code_store.rs`), within a limit of memory, and pieces read at
   one place share what describes the program.
 
-Two caches: in interpreter mode, the function a call by name found
-last, with its name's value; the next call compares the name byte for
-byte, and a different name is looked up again. And in both modes, the
+Two caches: in interpreter mode, the functions the last 8 calls by name
+found, with their names' values; a call compares its name with all its
+bytes, and a name not kept is looked up again. And in both modes, the
 code `eval` read (see "What nphp keeps"). Each turn of
 `script-epic-15.php` builds its names and code with `rand()`, so most
 turns look names up again; its `eval` texts repeat (2,002 in all), and
