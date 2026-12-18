@@ -766,6 +766,13 @@ What makes floats, strings and values of several types fast
   code of whole numbers and floats does the work;
 - in compiler mode, `++` and `--` on a float, and `/` of a negative
   whole number by a power of two, are done in the machine code.
+- in interpreter mode, a comparison of a whole number with a float, or of
+  two floats, is worked out in the step (as floats, as PHP does), and any
+  other pair of values goes straight to the rules of comparing
+  (`compare_present_cells`), without the general way's setup. Copying a
+  written string, float, `true`, `false` or `null` (`CopyConstant`), `!`
+  on a variable (`NotSlot`) and `+` with `true`, `false`, `null` or a
+  string that is a number are steps of their own too.
 
 What makes reading new code fast (epic 17, story 7):
 

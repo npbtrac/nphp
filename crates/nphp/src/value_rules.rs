@@ -1926,7 +1926,7 @@ const TEN_POWERS: [u128; 39] = {
 /// stay. A half rounds to the even digit, as PHP's `zend_dtoa` does. PHP
 /// keeps the zeros when a whole number of 15 digits ends in 5 and rounds
 /// down (`120000000000005.0` prints `1.2000000000000E+14`). `None` for
-/// floats below 10^-9 or from 2^128, which take the slower way.
+/// floats below 10^-9 or from 2^127, which take the slower way.
 fn find_float_digits(float_value: f64) -> Option<(u64, i32, bool)> {
     let float_bits = float_value.to_bits();
     let exponent_bits = ((float_bits >> 52) & 0x7FF) as i32;
@@ -3507,6 +3507,71 @@ mod value_rules_tests {
                 (&slow_bytes[..slow_count], slow_exponent),
                 "{float_value:e}"
             );
+        }
+    }
+
+    /// The same on floats where the fast way works (10^-9 to 2^127):
+    /// random ones, powers of ten and their neighbours, and whole
+    /// numbers of 15 to 23 digits that end in 5 (ties).
+    #[test]
+    fn finds_digits_in_the_fast_range() {
+        let check_float = |float_value: f64| {
+            let Some((digit_number, exponent_value, keeps_zeros)) = find_float_digits(float_value)
+            else {
+                panic!("no fast digits for {float_value:e}");
+            };
+            let mut fast_bytes = [b'0'; 14];
+            write_fourteen_digits(digit_number, &mut fast_bytes);
+            let mut fast_count = 14;
+            while !keeps_zeros && fast_count > 1 && fast_bytes[fast_count - 1] == b'0' {
+                fast_count -= 1;
+            }
+            let mut slow_bytes = [b'0'; 14];
+            let (slow_count, slow_exponent) = find_slow_digits(float_value, &mut slow_bytes);
+            let slow_count = if keeps_zeros { 14 } else { slow_count };
+            assert_eq!(
+                (&fast_bytes[..fast_count], exponent_value),
+                (&slow_bytes[..slow_count], slow_exponent),
+                "{float_value:e}"
+            );
+        };
+        let mut random_state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next_random = || {
+            random_state ^= random_state << 13;
+            random_state ^= random_state >> 7;
+            random_state ^= random_state << 17;
+            random_state
+        };
+        for _ in 0..300_000 {
+            let random_bits = next_random();
+            // A biased exponent from 2^-29 (below 10^-9 is 2^-30) to 2^126
+            // (a float from 2^127 has 128 bits once shifted).
+            let exponent_bits = 1023 - 29 + (random_bits >> 52) % 156;
+            check_float(f64::from_bits(
+                (exponent_bits << 52) | (random_bits & ((1 << 52) - 1)),
+            ));
+        }
+        for power_index in -8..=38 {
+            let power_value = 10f64.powi(power_index);
+            if power_value >= 2f64.powi(127) {
+                continue;
+            }
+            for neighbour_value in [
+                power_value,
+                f64::from_bits(power_value.to_bits() - 1),
+                f64::from_bits(power_value.to_bits() + 1),
+            ] {
+                check_float(neighbour_value);
+            }
+        }
+        for digit_count in 15..=23 {
+            for _ in 0..2_000 {
+                let base_value = 10f64.powi(digit_count - 1);
+                let whole_value =
+                    (base_value * (1.0 + (next_random() % 9_000) as f64 / 1_000.0)).round();
+                check_float(whole_value);
+                check_float(whole_value + 5.0);
+            }
         }
     }
 

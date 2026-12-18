@@ -1879,6 +1879,15 @@ enum RunInstruction {
     },
     /// `target = <value>`: a copy of a variable or a constant.
     CopySlot { target_slot: u32, source_slot: u32 },
+    /// `target = <constant>`: a copy of a value written in the script
+    /// (a string, a float, `true`, `false` or `null`).
+    CopyConstant {
+        target_slot: u32,
+        constant_index: u32,
+    },
+    /// `target = !$source`, at once when the source is `true`, `false`,
+    /// `null` or a whole number.
+    NotSlot { target_slot: u32, source_slot: u32 },
     /// A [`RunInstruction::ModuloNumber`] into a slot, a copy of that
     /// slot (a value passed to a function copied in its place), and a
     /// [`RunInstruction::ModuloCompareJump`] of the copy that keeps no
@@ -2195,40 +2204,55 @@ impl CompareTest {
                 compare_text_values(self.comparison_operator, left_text, right_text)
                     == self.is_jump_when(),
             ),
-            (ScriptValue::FloatNumber(left_number), ScriptValue::FloatNumber(right_number)) => {
-                let is_true = match self.comparison_operator {
-                    ComparisonOperator::IsEqual | ComparisonOperator::IsIdentical => {
-                        left_number == right_number
-                    }
-                    ComparisonOperator::NotEqual | ComparisonOperator::NotIdentical => {
-                        left_number != right_number
-                    }
-                    ComparisonOperator::IsLess => left_number < right_number,
-                    ComparisonOperator::IsLessOrEqual => left_number <= right_number,
-                    ComparisonOperator::IsGreater => left_number > right_number,
-                    ComparisonOperator::IsGreaterOrEqual => left_number >= right_number,
-                };
-                Some(is_true == self.is_jump_when())
-            }
-            _ => self.test_other_jump(left_cell, right_cell),
+            _ => compare_present_cells(self.comparison_operator, left_cell, right_cell)
+                .map(|is_true| is_true == self.is_jump_when()),
         }
-    }
-
-    /// The same for the other types.
-    #[inline(never)]
-    fn test_other_jump(self, left_cell: &ScriptValue, right_cell: &ScriptValue) -> Option<bool> {
-        Some(
-            compare_values(
-                self.comparison_operator,
-                view_value(left_cell)?,
-                view_value(right_cell)?,
-            ) == self.is_jump_when(),
-        )
     }
 
     fn is_jump_when(self) -> bool {
         self.jump_mask & JUMP_WHEN_BIT != 0
     }
+}
+
+/// `left <operator> right` on two values, when both are there; `None`
+/// when one is a variable with no value, which warns. A whole number and
+/// a float, or two floats, are compared here as PHP compares them (as
+/// floats, and NAN equal to nothing); the other types by
+/// [`compare_values`].
+#[inline(never)]
+fn compare_present_cells(
+    comparison_operator: ComparisonOperator,
+    left_cell: &ScriptValue,
+    right_cell: &ScriptValue,
+) -> Option<bool> {
+    let (left_float, right_float, is_same_type) = match (left_cell, right_cell) {
+        (ScriptValue::FloatNumber(left_float), ScriptValue::FloatNumber(right_float)) => {
+            (*left_float, *right_float, true)
+        }
+        (ScriptValue::IntegerNumber(left_integer), ScriptValue::FloatNumber(right_float)) => {
+            (*left_integer as f64, *right_float, false)
+        }
+        (ScriptValue::FloatNumber(left_float), ScriptValue::IntegerNumber(right_integer)) => {
+            (*left_float, *right_integer as f64, false)
+        }
+        _ => {
+            return Some(compare_values(
+                comparison_operator,
+                view_value(left_cell)?,
+                view_value(right_cell)?,
+            ));
+        }
+    };
+    Some(match comparison_operator {
+        ComparisonOperator::IsEqual => left_float == right_float,
+        ComparisonOperator::NotEqual => left_float != right_float,
+        ComparisonOperator::IsIdentical => is_same_type && left_float == right_float,
+        ComparisonOperator::NotIdentical => !(is_same_type && left_float == right_float),
+        ComparisonOperator::IsLess => left_float < right_float,
+        ComparisonOperator::IsLessOrEqual => left_float <= right_float,
+        ComparisonOperator::IsGreater => left_float > right_float,
+        ComparisonOperator::IsGreaterOrEqual => left_float >= right_float,
+    })
 }
 
 /// What an `if` or its `else` does, inside a step that joins it with the
@@ -3742,6 +3766,20 @@ impl<'run> ScriptInterpreter<'run> {
                         self.write_number(target_slot, number_value);
                         go_next!()
                     }
+                    // `true`, `false`, `null` and strings that are numbers
+                    // with no message, then the general way.
+                    (left_value, right_value)
+                        if let (Some(left_view), Some(right_view)) =
+                            (view_value(left_value), view_value(right_value))
+                            && let Some(number_value) = compute_plain_numbers(
+                                ArithmeticOperator::AddOperator,
+                                left_view,
+                                right_view,
+                            ) =>
+                    {
+                        self.write_number(target_slot, number_value);
+                        go_next!()
+                    }
                     _ => self.compute_general(
                         ArithmeticOperator::AddOperator,
                         target_slot,
@@ -4091,6 +4129,38 @@ impl<'run> ScriptInterpreter<'run> {
                     // The `%` as it is, then the jump after it.
                     _ => self.compute_modulo(target_slot, left_slot, divisor_number),
                 },
+                RunInstruction::CopyConstant {
+                    target_slot,
+                    constant_index,
+                } => {
+                    let copied_value = self.constant_values[constant_index as usize].clone();
+                    self.write_slot(target_slot, copied_value);
+                    go_next!()
+                }
+                RunInstruction::NotSlot {
+                    target_slot,
+                    source_slot,
+                } => {
+                    let is_false = match self.slot_cells[source_slot as usize] {
+                        ScriptValue::BooleanValue(boolean_value) => Some(!boolean_value),
+                        ScriptValue::NullValue => Some(true),
+                        ScriptValue::IntegerNumber(integer_value) => Some(integer_value == 0),
+                        _ => None,
+                    };
+                    match is_false {
+                        Some(not_result) => {
+                            self.write_slot(target_slot, ScriptValue::BooleanValue(not_result));
+                            go_next!()
+                        }
+                        None => go_to_found!(self.run_general_step(
+                            CodeInstruction::NotValue {
+                                target_slot,
+                                source_operand: ValueOperand::SlotValue(source_slot),
+                            },
+                            find_next_index!(),
+                        )),
+                    }
+                }
                 RunInstruction::CopySlot {
                     target_slot,
                     source_slot,
@@ -4485,6 +4555,14 @@ impl<'run> ScriptInterpreter<'run> {
                             target_index
                         )
                     }
+                    None if let Some(is_true) = compare_present_cells(
+                        comparison_operator,
+                        &self.slot_cells[left_slot as usize],
+                        &self.slot_cells[right_slot as usize],
+                    ) =>
+                    {
+                        go_to_if!(is_true == jump_when, target_index)
+                    }
                     None => match self.compare_slots(comparison_operator, left_slot, right_slot) {
                         Ok(is_true) => go_to_if!(is_true == jump_when, target_index),
                         Err(instruction_failure) => Err(instruction_failure),
@@ -4517,6 +4595,15 @@ impl<'run> ScriptInterpreter<'run> {
                 ) {
                     Some((left_number, right_number)) => {
                         let is_true = is_jump_taken(true_mask, left_number, right_number);
+                        self.write_slot(target_slot, ScriptValue::BooleanValue(is_true));
+                        go_next!()
+                    }
+                    None if let Some(is_true) = compare_present_cells(
+                        comparison_operator,
+                        &self.slot_cells[left_slot as usize],
+                        &self.slot_cells[right_slot as usize],
+                    ) =>
+                    {
                         self.write_slot(target_slot, ScriptValue::BooleanValue(is_true));
                         go_next!()
                     }
@@ -10487,6 +10574,20 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_slot,
             source_operand: ValueOperand::SlotValue(source_slot),
         } => RunInstruction::CopySlot {
+            target_slot,
+            source_slot,
+        },
+        CodeInstruction::CopyValue {
+            target_slot,
+            source_operand: ValueOperand::ConstantItem(constant_index),
+        } => RunInstruction::CopyConstant {
+            target_slot,
+            constant_index,
+        },
+        CodeInstruction::NotValue {
+            target_slot,
+            source_operand: ValueOperand::SlotValue(source_slot),
+        } => RunInstruction::NotSlot {
             target_slot,
             source_slot,
         },
