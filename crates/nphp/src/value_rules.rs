@@ -2541,9 +2541,11 @@ pub fn find_named_constant<'name>(
         ConstantKind::MakeConstant => name_bytes,
         _ => name_bytes.strip_prefix(b"\\").unwrap_or(name_bytes),
     };
-    if let Some(class_length) = bare_name
-        .windows(2)
-        .position(|name_pair| name_pair == b"::")
+    // Most names have no `:`: no pair of bytes is looked at.
+    if has_matching_byte(bare_name, match_colon_bytes)
+        && let Some(class_length) = bare_name
+            .windows(2)
+            .position(|name_pair| name_pair == b"::")
     {
         return match constant_kind {
             ConstantKind::MakeConstant => Err(FunctionFailure::ClassConstantDefined),
@@ -2972,6 +2974,75 @@ pub fn find_log_target<'path>(
     }
 }
 
+/// 1 in each byte of a number.
+const BYTE_ONES: u64 = 0x0101_0101_0101_0101;
+
+/// Whether `match_bytes`, given eight bytes of `text_bytes` at a time,
+/// finds one: its result has the highest bit set of a byte that matches
+/// (and of no byte when none does). A short text is read in one or two
+/// loads, with no step for each byte; its missing bytes are 0, which
+/// must not match.
+#[inline(always)]
+pub fn has_matching_byte(text_bytes: &[u8], match_bytes: impl Fn(u64) -> u64) -> bool {
+    let byte_count = text_bytes.len();
+    let read_number = |byte_offset: usize| {
+        u64::from_le_bytes(
+            text_bytes[byte_offset..byte_offset + 8]
+                .try_into()
+                .expect("8 bytes"),
+        )
+    };
+    match byte_count {
+        8..=16 => match_bytes(read_number(0)) | match_bytes(read_number(byte_count - 8)) != 0,
+        // Read with no copy: two pieces of 4 bytes that overlap, or the
+        // first, middle and last byte. A byte read twice is still one of
+        // the text's.
+        4..8 => {
+            let read_quarter = |byte_offset: usize| {
+                u64::from(u32::from_le_bytes(
+                    text_bytes[byte_offset..byte_offset + 4]
+                        .try_into()
+                        .expect("4 bytes"),
+                ))
+            };
+            match_bytes(read_quarter(0) | read_quarter(byte_count - 4) << 32) != 0
+        }
+        1..4 => {
+            let short_number = u64::from(text_bytes[0])
+                | u64::from(text_bytes[byte_count / 2]) << 8
+                | u64::from(text_bytes[byte_count - 1]) << 16;
+            match_bytes(short_number) != 0
+        }
+        0 => false,
+        _ => text_bytes.chunks(8).any(|text_chunk| {
+            let mut chunk_bytes = [0; 8];
+            chunk_bytes[..text_chunk.len()].copy_from_slice(text_chunk);
+            match_bytes(u64::from_le_bytes(chunk_bytes)) != 0
+        }),
+    }
+}
+
+/// [`has_matching_byte`]'s test for `:`.
+#[inline(always)]
+pub fn match_colon_bytes(text_number: u64) -> u64 {
+    // A byte that is `:` is 0 once `:` is taken away.
+    let colon_number = text_number ^ (u64::from(b':') * BYTE_ONES);
+    colon_number.wrapping_sub(BYTE_ONES) & !colon_number & (BYTE_ONES << 7)
+}
+
+/// [`has_matching_byte`]'s test for a byte from `A` to `Z`.
+#[inline(always)]
+pub fn match_upper_bytes(text_number: u64) -> u64 {
+    // With its highest bit set first, no byte borrows from the next: a
+    // byte from `A` is still high once `A` is taken away, and a byte
+    // from `[` still high once `[` is.
+    let high_number = text_number | (BYTE_ONES << 7);
+    high_number.wrapping_sub(u64::from(b'A') * BYTE_ONES)
+        & !high_number.wrapping_sub(u64::from(b'[') * BYTE_ONES)
+        & !text_number
+        & (BYTE_ONES << 7)
+}
+
 /// What a value names, when a function is looked for by it: the
 /// function's number (its index, or one of nphp's own), `None` when
 /// `function_exists` or `is_callable` find nothing, or why the call
@@ -3008,9 +3079,11 @@ pub fn find_named_function<'name>(
         }
     };
     let bare_name = name_bytes.strip_prefix(b"\\").unwrap_or(name_bytes);
-    if let Some(class_length) = bare_name
-        .windows(2)
-        .position(|name_pair| name_pair == b"::")
+    // Most names have no `:`: no pair of bytes is looked at.
+    if has_matching_byte(bare_name, match_colon_bytes)
+        && let Some(class_length) = bare_name
+            .windows(2)
+            .position(|name_pair| name_pair == b"::")
     {
         return match find_kind {
             FindKind::ExistsCheck | FindKind::CallableCheck => Ok(None),
@@ -3313,6 +3386,57 @@ pub fn check_argument_position(
 /// Compares a name as written with a name in lower case, letters in any
 /// case (ASCII, as PHP does for functions).
 #[allow(dead_code)]
+/// Whether a name as written (any case) is `lower_name`, which is in
+/// lower case: a short one in a few steps, eight bytes at a time.
+#[inline]
+pub fn is_same_function_name(written_name: &[u8], lower_name: &[u8]) -> bool {
+    let byte_count = written_name.len();
+    if byte_count != lower_name.len() {
+        return false;
+    }
+    if byte_count > 16 {
+        return compare_function_names(written_name, lower_name).is_eq();
+    }
+    // Both read the same way: every byte, once or twice.
+    let (written_first, written_last) = read_short_numbers(written_name);
+    let (lower_first, lower_last) = read_short_numbers(lower_name);
+    let lower_number = |text_number: u64| text_number | (match_upper_bytes(text_number) >> 2);
+    lower_number(written_first) == lower_first && lower_number(written_last) == lower_last
+}
+
+/// All the bytes of a text of at most 16, in two numbers: pieces that
+/// overlap, or for under 4 bytes the first, middle and last. Two texts of
+/// the same length are the same when their numbers are.
+#[inline(always)]
+fn read_short_numbers(text_bytes: &[u8]) -> (u64, u64) {
+    let byte_count = text_bytes.len();
+    let read_number = |byte_offset: usize| {
+        u64::from_le_bytes(
+            text_bytes[byte_offset..byte_offset + 8]
+                .try_into()
+                .expect("8 bytes"),
+        )
+    };
+    let read_quarter = |byte_offset: usize| {
+        u64::from(u32::from_le_bytes(
+            text_bytes[byte_offset..byte_offset + 4]
+                .try_into()
+                .expect("4 bytes"),
+        ))
+    };
+    match byte_count {
+        8..=16 => (read_number(0), read_number(byte_count - 8)),
+        4..8 => (read_quarter(0) | read_quarter(byte_count - 4) << 32, 0),
+        1..4 => (
+            u64::from(text_bytes[0])
+                | u64::from(text_bytes[byte_count / 2]) << 8
+                | u64::from(text_bytes[byte_count - 1]) << 16,
+            0,
+        ),
+        _ => (0, 0),
+    }
+}
+
 pub fn compare_function_names(written_name: &[u8], lower_name: &[u8]) -> core::cmp::Ordering {
     let written_bytes = written_name.iter().map(u8::to_ascii_lowercase);
     written_bytes.cmp(lower_name.iter().copied())
@@ -3384,8 +3508,11 @@ impl NameFailure<'_> {
 
 /// Whether a variable found by its name is one PHP gives a meaning of its
 /// own: a superglobal, or `$this` when it is written.
+#[inline]
 pub fn check_special_name(name_bytes: &[u8], is_written: bool) -> Result<(), NameFailure<'_>> {
-    if SUPERGLOBAL_NAMES.contains(&name_bytes) {
+    // Every superglobal's name starts with `_` but `GLOBALS`: any other
+    // name needs no search.
+    if matches!(name_bytes.first(), Some(b'_' | b'G')) && SUPERGLOBAL_NAMES.contains(&name_bytes) {
         return Err(NameFailure::SpecialName(name_bytes));
     }
     if is_written && name_bytes == b"this" {
@@ -3437,6 +3564,58 @@ fn write_shown_name(name_bytes: &[u8], message_writer: &mut impl Write) -> core:
 #[cfg(test)]
 mod value_rules_tests {
     use super::*;
+
+    /// The tests eight bytes at a time give what a test of each byte
+    /// gives: every byte, at every place, in texts of every length to 40.
+    #[test]
+    fn matches_bytes_as_each_byte() {
+        use super::{has_matching_byte, match_colon_bytes, match_upper_bytes};
+        for byte_count in 1..=40 {
+            for byte_place in 0..byte_count {
+                for placed_byte in 0..=255u8 {
+                    let mut text_bytes = vec![b'a'; byte_count];
+                    text_bytes[byte_place] = placed_byte;
+                    assert_eq!(
+                        has_matching_byte(&text_bytes, match_upper_bytes),
+                        placed_byte.is_ascii_uppercase(),
+                        "{text_bytes:?}"
+                    );
+                    assert_eq!(
+                        has_matching_byte(&text_bytes, match_colon_bytes),
+                        placed_byte == b':',
+                        "{text_bytes:?}"
+                    );
+                }
+            }
+        }
+        assert!(!has_matching_byte(b"", match_upper_bytes));
+    }
+
+    /// A name as written is the same as one in lower case just when each
+    /// byte, made lower case, is: every byte, at every place, to 20.
+    #[test]
+    fn compares_names_as_each_byte() {
+        use super::is_same_function_name;
+        for byte_count in 1..=20 {
+            for byte_place in 0..byte_count {
+                for placed_byte in 0..=255u8 {
+                    let lower_name = vec![b'k'; byte_count];
+                    let mut written_name = lower_name.clone();
+                    written_name[byte_place] = placed_byte;
+                    assert_eq!(
+                        is_same_function_name(&written_name, &lower_name),
+                        placed_byte.eq_ignore_ascii_case(&b'k'),
+                        "{written_name:?}"
+                    );
+                }
+            }
+            assert!(!is_same_function_name(
+                &vec![b'k'; byte_count],
+                &vec![b'k'; byte_count + 1]
+            ));
+        }
+        assert!(is_same_function_name(b"", b""));
+    }
 
     /// Every line of a sorted list is found, and nothing between them.
     #[test]

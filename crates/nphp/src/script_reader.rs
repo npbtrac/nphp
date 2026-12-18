@@ -82,6 +82,7 @@ pub fn read_script_program(
 ) -> Result<ScriptProgram, ScriptError> {
     let mut program_reader = ProgramReader::create_reader();
     program_reader.checks_files = file_reading == FileReading::CheckedAtIncludes;
+    program_reader.fixes_place_paths = file_reading == FileReading::CheckedAtIncludes;
     let script_path = script_path.to_string_lossy();
     let source_bytes = read_file_bytes(&script_path).map_err(|error_text| {
         ScriptError::create_error(ErrorKind::FileProblem, error_text, file_name, 0)
@@ -166,6 +167,7 @@ fn read_arriving_code(
     variable_names: &Rc<ScopeNames>,
 ) -> Result<ScriptProgram, ScriptError> {
     program_reader.is_eval_code = true;
+    program_reader.fixes_place_paths = true;
     program_reader.scope_items[0].variable_names = ScopeNames::share_names(variable_names);
     program_reader.shared_variable_count = variable_names.count_names();
     program_reader.named_shared_items = vec![false; variable_names.count_names()];
@@ -249,6 +251,11 @@ struct ProgramReader {
     /// Whether a file an include runs is looked at again each time
     /// ([`FileReading::CheckedAtIncludes`]).
     checks_files: bool,
+    /// Whether `__FILE__` and `__DIR__` are texts written in the code,
+    /// as PHP has them: in interpreter mode, and for code that arrives
+    /// while a program runs, which runs where it was read. A program
+    /// compiled reads them where it runs ([`ScriptExpression::PlacePath`]).
+    fixes_place_paths: bool,
     /// When it read its first included file ([`read_file_second`]).
     start_second: Option<u64>,
     folder_store: FolderStore,
@@ -2786,7 +2793,16 @@ impl<'reader> FileParser<'reader> {
                     || word_kind == word!("__dir__")
                     || word_kind == word!("__line__") =>
             {
+                let fixes_place_paths = self.program_reader.fixes_place_paths;
                 Ok(match word_kind.find_text() {
+                    "__file__" if fixes_place_paths => ScriptExpression::ConstantValue(
+                        ScriptConstant::TextBytes(self.canonical_path.as_bytes().to_vec()),
+                    ),
+                    "__dir__" if fixes_place_paths => {
+                        ScriptExpression::ConstantValue(ScriptConstant::TextBytes(
+                            find_folder_path(self.canonical_path).as_bytes().to_vec(),
+                        ))
+                    }
                     "__file__" => ScriptExpression::PlacePath {
                         place_text: self.canonical_path.to_string(),
                     },

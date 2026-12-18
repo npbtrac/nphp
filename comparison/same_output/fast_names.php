@@ -139,6 +139,25 @@ echo constant('E_ALL'), ' ', constant('E_MINE'), ' ', constant('ELSE_MINE'), ' '
 echo define('MADE_LIMIT', 41) + 0, ' ', MADE_LIMIT, "\n";
 echo define('E_ALL', 1) + 0, "\n";
 
+// A function that reads its call's values, called directly and by name
+// with more values than it has parameters, and with a variable that has
+// no value; true and false in arithmetic with whole numbers.
+function read_values($first_value) {
+    return func_num_args() . ':' . func_get_arg(func_num_args() - 1) . ':' . $first_value;
+}
+for ($value_index = 0; $value_index < 3; $value_index++) {
+    $read_name = 'Read_Values';
+    echo read_values($value_index), ' ', read_values($value_index, 7), ' ',
+        read_values($value_index, 7, rand(8, 8), $value_index * 2), ' ',
+        $read_name($value_index, 5), ' ', call_user_func('read_values', 1, 2, 3), ' ';
+}
+echo "\n", read_values(1, $no_value), "\n";
+$true_value = 3 < 4;
+$false_value = 4 < 3;
+echo 2 * $true_value, ' ', 2 * $false_value, ' ', $true_value + $true_value, ' ',
+    $false_value - $true_value, ' ', PHP_INT_MAX + $true_value, ' ', $true_value * PHP_INT_MIN, "\n";
+echo (__DIR__ . '/fast_names.php' === __FILE__) + 0, ' ', __LINE__ - __LINE__, "\n";
+
 function add_one($added_value) {
     return $added_value + 1;
 }

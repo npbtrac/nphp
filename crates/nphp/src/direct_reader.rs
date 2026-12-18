@@ -2261,17 +2261,8 @@ impl DirectReader<'_> {
             } else {
                 find_folder_path(self.real_path)
             };
-            let place_index = self.block_compiler.find_place_index(place_text);
-            return Some(PendingValue::create_pending(
-                PendingKind::LastInstruction(
-                    CodeInstruction::LoadPlacePath {
-                        target_slot: 0,
-                        place_index,
-                    },
-                    InstructionPlace::default(),
-                ),
-                0,
-            ));
+            // Read where it runs: a text written in the code, as PHP has it.
+            ScriptConstant::TextBytes(place_text.as_bytes().to_vec())
         } else {
             return None;
         };

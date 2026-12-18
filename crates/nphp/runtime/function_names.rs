@@ -57,7 +57,7 @@ use crate::value_rules::{
     find_user_level, ValueView,
     DEFINED_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE,
     MISSING_FUNCTION, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION,
-    ValueBuffer, check_argument_position, check_own_count, compare_function_names,
+    ValueBuffer, check_argument_position, check_own_count, is_same_function_name,
     convert_to_integer_argument, find_named_function, find_sorted_line, NameFilter,
 };
 
@@ -1239,7 +1239,7 @@ unsafe fn find_switched_function(
     }
     if OWN_NAME_FILTER.may_have(bare_name) {
         for (own_name, own_number) in OWN_FUNCTION_ITEMS {
-            if compare_function_names(bare_name, own_name.as_bytes()).is_eq() {
+            if is_same_function_name(bare_name, own_name.as_bytes()) {
                 return Some(own_number);
             }
         }
@@ -1279,7 +1279,11 @@ pub(crate) unsafe fn find_table_function(
         let lower_name =
             // Safety: the table nphp wrote has the name's bytes at that offset.
             unsafe { core::slice::from_raw_parts(function_table.add(name_offset), name_length) };
-        if compare_function_names(bare_name, lower_name).is_ne() {
+        // Names that differ often differ in their last byte: one compare
+        // says so ([`is_same_function_name`] reads them all).
+        if bare_name.last().map(u8::to_ascii_lowercase) != lower_name.last().copied()
+            || !is_same_function_name(bare_name, lower_name)
+        {
             continue;
         }
         let function_index = read_table_number(function_table, entry_offset + 8);
