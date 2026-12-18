@@ -3137,6 +3137,12 @@ impl BlockCompiler {
                 let false_jumps = self.compile_branch(script_expression, false);
                 self.emit_boolean_value(false_jumps, target_slot);
             }
+            ScriptExpression::JoinValues { line_number, .. }
+                if !is_constant_expression(script_expression)
+                    && count_join_parts(script_expression) >= 3 =>
+            {
+                self.compile_join_chain(script_expression, *line_number, target_slot);
+            }
             ScriptExpression::ArithmeticValue { .. }
             | ScriptExpression::JoinValues { .. }
             | ScriptExpression::CompareValues { .. } => {
@@ -4036,6 +4042,110 @@ impl BlockCompiler {
         self.emit_joined_parts(joined_slot, &waiting_items, waiting_line, target_slot);
     }
 
+    /// `a . b . c . ...` (`(a . b) . c`), its parts joined in as few
+    /// steps as can be, with written values joined now. PHP works out the
+    /// second part, then reads both variables and joins them; from the
+    /// third on, it joins each part as soon as it has it. So a part that
+    /// runs code, from the third on, first joins the variables waiting;
+    /// and a second part that may have no value is joined with the first
+    /// at once, as its warning comes before the first is turned into text.
+    fn compile_join_chain(
+        &mut self,
+        script_expression: &ScriptExpression,
+        line_number: u32,
+        target_slot: u32,
+    ) {
+        let mut part_values = Vec::new();
+        list_join_parts(script_expression, &mut part_values);
+        let mut joined_slot = None;
+        let mut waiting_items: Vec<CompiledValue> = Vec::new();
+        for part_value in part_values {
+            let is_variable = matches!(part_value, ScriptExpression::VariableRead { .. });
+            let is_waiting_variable = waiting_items.iter().any(|waiting_compiled| {
+                matches!(waiting_compiled.value_operand, ValueOperand::SlotValue(_))
+            });
+            let is_third = joined_slot.is_some() || waiting_items.len() >= 2;
+            if !is_variable
+                && !is_constant_expression(part_value)
+                && is_third
+                && is_waiting_variable
+            {
+                self.flush_join_parts(&mut joined_slot, &mut waiting_items, line_number);
+            }
+            let mut part_compiled = self.compile_value(part_value);
+            if let ValueOperand::SlotValue(slot_index) = part_compiled.value_operand
+                && part_compiled.read_line > 0
+                && !self.surely_set_slots.contains(&slot_index)
+                && !is_third
+                && is_waiting_variable
+            {
+                waiting_items.push(part_compiled);
+                self.flush_join_parts(&mut joined_slot, &mut waiting_items, line_number);
+                continue;
+            }
+            if !matches!(part_compiled.value_operand, ValueOperand::SlotValue(_)) {
+                // A value written in the script, as text, with the one
+                // before it when that is written too.
+                let empty_operand = self.add_text(b"");
+                let (left_operand, joins_last) = match waiting_items.last() {
+                    Some(last_compiled)
+                        if !matches!(last_compiled.value_operand, ValueOperand::SlotValue(_)) =>
+                    {
+                        (last_compiled.value_operand, true)
+                    }
+                    _ => (empty_operand, false),
+                };
+                match self.fold_pair(
+                    PairOperation::JoinText,
+                    left_operand,
+                    part_compiled.value_operand,
+                ) {
+                    Some(folded_operand) if joins_last => {
+                        if let Some(last_compiled) = waiting_items.last_mut() {
+                            last_compiled.value_operand = folded_operand;
+                        }
+                        continue;
+                    }
+                    Some(folded_operand) => part_compiled.value_operand = folded_operand,
+                    // A float that is not a number warns where it runs.
+                    None => {
+                        let part_slot = self.allocate_temporary();
+                        self.emit_instruction(
+                            CodeInstruction::CopyValue {
+                                target_slot: part_slot,
+                                source_operand: part_compiled.value_operand,
+                            },
+                            InstructionPlace::default(),
+                        );
+                        part_compiled.value_operand = ValueOperand::SlotValue(part_slot);
+                    }
+                }
+            }
+            if waiting_items.len() == JOINED_PART_COUNT {
+                self.flush_join_parts(&mut joined_slot, &mut waiting_items, line_number);
+            }
+            waiting_items.push(part_compiled);
+        }
+        self.emit_joined_parts(joined_slot, &waiting_items, Some(line_number), target_slot);
+    }
+
+    /// Joins the parts waiting in a chain of `.` into the string joined
+    /// so far, a temporary value.
+    fn flush_join_parts(
+        &mut self,
+        joined_slot: &mut Option<u32>,
+        waiting_items: &mut Vec<CompiledValue>,
+        line_number: u32,
+    ) {
+        if waiting_items.is_empty() {
+            return;
+        }
+        let next_slot = joined_slot.unwrap_or_else(|| self.allocate_temporary());
+        self.emit_joined_parts(*joined_slot, waiting_items, Some(line_number), next_slot);
+        *joined_slot = Some(next_slot);
+        waiting_items.clear();
+    }
+
     /// `target = joined . parts`: `joined_slot` holds the parts joined
     /// before, if any. When it is the target too, it grows where it is.
     fn emit_joined_parts(
@@ -4776,6 +4886,32 @@ fn is_same_constant(left_constant: &ScriptConstant, right_constant: &ScriptConst
 }
 
 /// A value written in the script, or an operation on such values.
+/// How many parts a chain of `.` has: `a . b . c` is `(a . b) . c`, 3.
+fn count_join_parts(script_expression: &ScriptExpression) -> usize {
+    match script_expression {
+        ScriptExpression::JoinValues { left_value, .. } => count_join_parts(left_value) + 1,
+        _ => 1,
+    }
+}
+
+/// The parts of a chain of `.`, from the first.
+fn list_join_parts<'expression>(
+    script_expression: &'expression ScriptExpression,
+    part_values: &mut Vec<&'expression ScriptExpression>,
+) {
+    match script_expression {
+        ScriptExpression::JoinValues {
+            left_value,
+            right_value,
+            ..
+        } => {
+            list_join_parts(left_value, part_values);
+            part_values.push(right_value);
+        }
+        _ => part_values.push(script_expression),
+    }
+}
+
 fn is_constant_expression(script_expression: &ScriptExpression) -> bool {
     match script_expression {
         ScriptExpression::ConstantValue(_) => true,

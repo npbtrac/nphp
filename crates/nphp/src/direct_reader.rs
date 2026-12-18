@@ -1536,6 +1536,9 @@ impl DirectReader<'_> {
         min_level: u8,
     ) -> Option<PendingValue> {
         let start_depth = self.nesting_depth;
+        // A chain of three `.` or more is joined in fewer steps by the
+        // other reader (`compile_join_chain`).
+        let mut join_count = 0;
         while let Some((joining_operator, operator_level)) = self
             .peek_token()
             .find_mark()
@@ -1562,6 +1565,12 @@ impl DirectReader<'_> {
                     );
                 }
                 JoiningOperator::PairOperator(pair_operation) => {
+                    if matches!(pair_operation, PairOperation::JoinText) {
+                        join_count += 1;
+                        if join_count == 2 {
+                            return None;
+                        }
+                    }
                     let is_left_written = left_value.find_written().is_some();
                     let left_compiled = self.finish_value(left_value)?;
                     if let Some(right_compiled) = self.take_plain_value() {

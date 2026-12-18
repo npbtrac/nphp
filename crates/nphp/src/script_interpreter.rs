@@ -57,14 +57,14 @@ use crate::value_rules::{
     PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
     RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION,
     STACK_LIMIT_MESSAGE, StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
-    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value,
+    TextNumber, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value,
     check_argument_position, check_own_count, check_special_name, check_unset_offset,
     combine_text_bytes, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
     convert_exit_argument, convert_time_limit, convert_to_integer_argument,
     convert_to_text_argument, find_container_failure, find_log_target, find_named_constant,
     find_named_function, find_own_name, find_text_offset, find_usage_value, find_user_level,
-    format_integer, format_value, increment_text, is_text_operation, measure_text_operation,
-    step_value, test_condition, warn_other_container,
+    format_float, format_integer, format_value, increment_text, is_text_operation,
+    measure_text_operation, parse_numeric_text, step_value, test_condition, warn_other_container,
 };
 
 #[path = "number_steps.rs"]
@@ -1559,6 +1559,16 @@ enum RunInstruction {
         left_slot: u32,
         right_number: i64,
     },
+    /// `target = $left <operator> <constant>`, or, when it `is_turned`,
+    /// `<constant> <operator> $left`, with a constant that is not a whole
+    /// number: at once for numbers when one of them is a float.
+    ArithmeticItem {
+        arithmetic_operator: ArithmeticOperator,
+        is_turned: bool,
+        target_slot: u32,
+        left_slot: u32,
+        constant_index: u32,
+    },
     /// `target = rand(low, high)` with constant bounds: the range is
     /// measured once ([`measure_range`]).
     RandomFrom {
@@ -1647,6 +1657,14 @@ enum RunInstruction {
         part_items: [PartOperand; JOINED_PART_COUNT],
         part_count: u8,
         is_target_read: bool,
+    },
+    /// `target = <left> . <right>` with two slots or constants: at once
+    /// when each is a string, a number, `true`, `false` or `null`. Not for
+    /// `$a .= ...`, whose string grows where it is.
+    JoinTwoParts {
+        target_slot: u32,
+        left_part: PartOperand,
+        right_part: PartOperand,
     },
     /// Goes to `target_index`.
     JumpAlways { target_index: u32 },
@@ -3137,7 +3155,7 @@ impl<'run> ScriptInterpreter<'run> {
             core::mem::take(&mut self.slot_cells[target_slot as usize])
         };
         let mut number_buffers =
-            [const { core::mem::MaybeUninit::<[u8; 20]>::uninit() }; JOINED_PART_COUNT];
+            [const { core::mem::MaybeUninit::<[u8; 32]>::uninit() }; JOINED_PART_COUNT];
         let mut text_items: [&[u8]; JOINED_PART_COUNT] = [b""; JOINED_PART_COUNT];
         let mut joined_length = 0;
         let mut is_known = true;
@@ -3153,8 +3171,24 @@ impl<'run> ScriptInterpreter<'run> {
             *text_item = match part_value {
                 Some(ScriptValue::TextString(text_value)) => text_value.find_bytes(),
                 Some(ScriptValue::IntegerNumber(integer_value)) => {
-                    format_integer(*integer_value, number_buffer.write([0; 20]))
+                    let (integer_buffer, _) = number_buffer
+                        .write([0; 32])
+                        .split_first_chunk_mut::<20>()
+                        .expect("20 bytes");
+                    format_integer(*integer_value, integer_buffer)
                 }
+                Some(ScriptValue::FloatNumber(float_value)) => {
+                    match format_float(*float_value, number_buffer.write([0; 32])) {
+                        Ok(float_text) => float_text,
+                        // NAN warns: the long way.
+                        Err(()) => {
+                            is_known = false;
+                            break;
+                        }
+                    }
+                }
+                Some(ScriptValue::BooleanValue(true)) => b"1",
+                Some(ScriptValue::BooleanValue(false) | ScriptValue::NullValue) => b"",
                 _ => {
                     is_known = false;
                     break;
@@ -3730,6 +3764,42 @@ impl<'run> ScriptInterpreter<'run> {
                         ValueOperand::SlotValue(right_slot),
                     ),
                 },
+                RunInstruction::ArithmeticItem {
+                    arithmetic_operator,
+                    is_turned,
+                    target_slot,
+                    left_slot,
+                    constant_index,
+                } => {
+                    let (slot_value, constant_value) = (
+                        &self.slot_cells[left_slot as usize],
+                        &self.constant_values[constant_index as usize],
+                    );
+                    let float_result = if is_turned {
+                        compute_floats(arithmetic_operator, constant_value, slot_value)
+                    } else {
+                        compute_floats(arithmetic_operator, slot_value, constant_value)
+                    };
+                    if let Some(number_value) = float_result {
+                        self.write_number(target_slot, number_value);
+                        go_next!()
+                    }
+                    let (slot_operand, constant_operand) = (
+                        ValueOperand::SlotValue(left_slot),
+                        ValueOperand::ConstantItem(constant_index),
+                    );
+                    let (left_operand, right_operand) = if is_turned {
+                        (constant_operand, slot_operand)
+                    } else {
+                        (slot_operand, constant_operand)
+                    };
+                    self.compute_general(
+                        arithmetic_operator,
+                        target_slot,
+                        left_operand,
+                        right_operand,
+                    )
+                }
                 RunInstruction::ArithmeticConstant {
                     arithmetic_operator,
                     target_slot,
@@ -3884,6 +3954,15 @@ impl<'run> ScriptInterpreter<'run> {
                         self.write_number(target_slot, number_value);
                         go_next!()
                     }
+                    _ if let Some(number_value) = compute_floats(
+                        ArithmeticOperator::DivideOperator,
+                        &self.slot_cells[left_slot as usize],
+                        &ScriptValue::IntegerNumber(i64::from(divisor_number)),
+                    ) =>
+                    {
+                        self.write_number(target_slot, number_value);
+                        go_next!()
+                    }
                     _ => self.compute_general(
                         ArithmeticOperator::DivideOperator,
                         target_slot,
@@ -3974,6 +4053,17 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                     (Some(old_number), StepDirection::StepDown) if old_number > i64::MIN => {
                         self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number - 1));
+                        go_next!()
+                    }
+                    _ if let ScriptValue::FloatNumber(old_number) =
+                        self.slot_cells[variable_slot as usize] =>
+                    {
+                        let new_number = match step_direction {
+                            StepDirection::StepUp => old_number + 1.0,
+                            StepDirection::StepDown => old_number - 1.0,
+                        };
+                        self.slot_cells[variable_slot as usize] =
+                            ScriptValue::FloatNumber(new_number);
                         go_next!()
                     }
                     _ => self
@@ -4676,6 +4766,27 @@ impl<'run> ScriptInterpreter<'run> {
                 | RunInstruction::WriteCharacter { .. }
                 | RunInstruction::JoinParts { .. } => {
                     go_to_found!(self.run_text_step(run_instruction, find_next_index!()))
+                }
+                RunInstruction::JoinTwoParts {
+                    target_slot,
+                    left_part,
+                    right_part,
+                } => {
+                    let is_target_read = left_part.find_slot() == Some(target_slot)
+                        || right_part.find_slot() == Some(target_slot);
+                    if self.join_known_parts(target_slot, &[left_part, right_part], is_target_read)
+                    {
+                        Ok(())
+                    } else {
+                        go_to_found!(self.run_general_step(
+                            CodeInstruction::JoinValues {
+                                target_slot,
+                                left_operand: left_part.find_operand().expect("a part"),
+                                right_operand: right_part.find_operand().expect("a part"),
+                            },
+                            find_next_index!(),
+                        ))
+                    }
                 }
                 RunInstruction::EchoSlot { slot_index } => {
                     if let ScriptValue::IntegerNumber(echo_number) =
@@ -6927,6 +7038,12 @@ impl<'run> ScriptInterpreter<'run> {
         right_operand: ValueOperand,
     ) -> Result<(), InstructionFailure> {
         let (left_view, right_view) = self.view_operand_pair(left_operand, right_operand)?;
+        if let Some(number_value) =
+            compute_plain_numbers(arithmetic_operator, left_view, right_view)
+        {
+            self.write_number(target_slot, number_value);
+            return Ok(());
+        }
         if let (ValueView::TextBytes(left_bytes), right_view) = (left_view, right_view)
             && is_text_operation(arithmetic_operator, left_view, right_view)
         {
@@ -8659,6 +8776,18 @@ fn take_remainder(left_number: i64, divisor_number: u32, divisor_magic: u64) -> 
 /// quotient when it comes out even, else the float PHP gives.
 #[inline(always)]
 fn divide_number(left_number: i64, divisor_number: u32, divisor_magic: u64) -> Option<NumberValue> {
+    if left_number < 0 {
+        // -a / d is -(a / d), whole or not: a negation is exact.
+        let size_number = i64::try_from(left_number.unsigned_abs()).ok()?;
+        return match divide_number(size_number, divisor_number, divisor_magic)? {
+            NumberValue::IntegerNumber(quotient_number) => {
+                Some(NumberValue::IntegerNumber(-quotient_number))
+            }
+            NumberValue::FloatNumber(quotient_number) => {
+                Some(NumberValue::FloatNumber(-quotient_number))
+            }
+        };
+    }
     let left_bits = u32::try_from(left_number).ok()?;
     if divisor_number.is_power_of_two() {
         // A shift, or a product with the exact inverse (2^-k), which
@@ -8740,6 +8869,69 @@ fn compute_floats(
         _ => return None,
     };
     Some(NumberValue::FloatNumber(float_result))
+}
+
+/// A value as a number when PHP takes it as one with no message: a
+/// number, `true`, `false`, `null`, or a string that is a number with
+/// white space around it at most.
+#[inline(always)]
+fn read_plain_number(value_view: ValueView) -> Option<NumberValue> {
+    match value_view {
+        ValueView::IntegerNumber(integer_value) => Some(NumberValue::IntegerNumber(integer_value)),
+        ValueView::FloatNumber(float_value) => Some(NumberValue::FloatNumber(float_value)),
+        ValueView::BooleanValue(boolean_value) => {
+            Some(NumberValue::IntegerNumber(i64::from(boolean_value)))
+        }
+        ValueView::NullValue => Some(NumberValue::IntegerNumber(0)),
+        ValueView::TextBytes(text_bytes) => match parse_numeric_text(text_bytes) {
+            TextNumber::WholeText(number_value) => Some(number_value),
+            _ => None,
+        },
+    }
+}
+
+/// `left <operator> right` for `+`, `-`, `*` and `/` on two values that
+/// are numbers with no message ([`read_plain_number`]), when it gives a
+/// value; `None` sends it to the rules of every type (a failure, or a
+/// message to give).
+#[inline(never)]
+fn compute_plain_numbers(
+    arithmetic_operator: ArithmeticOperator,
+    left_view: ValueView,
+    right_view: ValueView,
+) -> Option<NumberValue> {
+    if !matches!(
+        arithmetic_operator,
+        ArithmeticOperator::AddOperator
+            | ArithmeticOperator::SubtractOperator
+            | ArithmeticOperator::MultiplyOperator
+            | ArithmeticOperator::DivideOperator
+    ) {
+        return None;
+    }
+    match (
+        read_plain_number(left_view)?,
+        read_plain_number(right_view)?,
+    ) {
+        (NumberValue::IntegerNumber(left_number), NumberValue::IntegerNumber(right_number)) => {
+            compute_integers(arithmetic_operator, left_number, right_number)
+        }
+        (left_number, right_number) => {
+            let as_float = |number_value| match number_value {
+                NumberValue::IntegerNumber(integer_value) => integer_value as f64,
+                NumberValue::FloatNumber(float_value) => float_value,
+            };
+            let (left_float, right_float) = (as_float(left_number), as_float(right_number));
+            let float_result = match arithmetic_operator {
+                ArithmeticOperator::AddOperator => left_float + right_float,
+                ArithmeticOperator::SubtractOperator => left_float - right_float,
+                ArithmeticOperator::MultiplyOperator => left_float * right_float,
+                _ if right_float != 0.0 => left_float / right_float,
+                _ => return None,
+            };
+            Some(NumberValue::FloatNumber(float_result))
+        }
+    }
 }
 
 /// A copy of a slot's value, when it has one.
@@ -10092,6 +10284,22 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             constant_index,
             right_slot,
         },
+        CodeInstruction::JoinValues {
+            target_slot,
+            left_operand,
+            right_operand,
+        } if left_operand != ValueOperand::SlotValue(target_slot)
+            && let (Some(left_part), Some(right_part)) = (
+                PartOperand::create_part(left_operand),
+                PartOperand::create_part(right_operand),
+            ) =>
+        {
+            RunInstruction::JoinTwoParts {
+                target_slot,
+                left_part,
+                right_part,
+            }
+        }
         CodeInstruction::ReadOffset {
             target_slot,
             container_operand: ValueOperand::SlotValue(container_slot),
@@ -10213,6 +10421,30 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
                 divisor_magic: u64::MAX / u64::from(divisor_number) + 1,
             }
         }
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator,
+            target_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::ConstantItem(constant_index),
+        } => RunInstruction::ArithmeticItem {
+            arithmetic_operator,
+            is_turned: false,
+            target_slot,
+            left_slot,
+            constant_index,
+        },
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator,
+            target_slot,
+            left_operand: ValueOperand::ConstantItem(constant_index),
+            right_operand: ValueOperand::SlotValue(left_slot),
+        } => RunInstruction::ArithmeticItem {
+            arithmetic_operator,
+            is_turned: true,
+            target_slot,
+            left_slot,
+            constant_index,
+        },
         CodeInstruction::CopyValue {
             target_slot,
             source_operand: ValueOperand::SlotValue(source_slot),
