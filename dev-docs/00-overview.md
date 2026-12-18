@@ -650,10 +650,12 @@ listed here, and in the pull request that changes it:
 | The value of a constant read by its name | both modes, at each place that reads it | a value for each place | never: a constant can't change |
 | The last function called by a worked-out name | interpreter mode | one name | when another name is called: a function can't go away |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
+| The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | its instructions, for at most 512 KiB in interpreter mode and 1.5 MiB in a compiled program, from at most 64 places, and no text longer than 4,096 bytes; pieces read at one place share what describes the program; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code; its functions are declared, and its messages given, each time it runs |
 
-Code from `eval` is not kept: it is read each time it runs, and its memory
-is freed when it ends. (Until improvement 12.1 the same text was read
-once.) A compiled program has the files included by a written name in it,
+Code from `eval` is kept only as the table says: code that doesn't fit is
+read each time it runs, and its memory is freed when it ends. (Until
+improvement 12.1 the same text was read once, with no limit; from 12.1 to
+15.1 nothing was kept.) A compiled program has the files included by a written name in it,
 as machine code: that is compiling, not a cache, and a change needs
 compiling again.
 
@@ -679,13 +681,13 @@ rounds, an Intel i5-10400, with other programs running) it gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 1,022 ms, 16,672 KiB | 340 ms, 2,853 KiB (33.2% and 17.1% of PHP's) | 119 ms, 212 KiB (11.6% and 1.3%) |
-| the whole script | 2,418 ms, 16,777 KiB | 414 ms, 2,916 KiB (17.1% and 17.4%) | 125 ms, 281 KiB (5.2% and 1.7%) |
-| `script-epic-12-include.php` | 10.48 ms, 16,929 KiB | 3.11 ms, 3,585 KiB (29.7% and 21.2%) | 2.04 ms, 2,012 KiB (19.5% and 11.9%) |
-| `script-epic-13.php` | 5,669 ms, 16,865 KiB | 1,536 ms, 2,987 KiB (27.1% and 17.7%) | 984 ms, 331 KiB (17.4% and 2.0%) |
-| `script-epic-14.php` | 3,184 ms, 16,875 KiB | 1,632 ms, 3,089 KiB (51.2% and 18.3%) | 439 ms, 308 KiB (13.8% and 1.8%) |
-| `script-epic-15.php` | 6,791 ms, 16,859 KiB | 3,469 ms, 3,121 KiB (51.1% and 18.5%) | 2,649 ms, 1,425 KiB (39.0% and 8.5%) |
-| `script-overall.php` | 3,135 ms, 16,879 KiB | 1,196 ms, 3,043 KiB (38.2% and 18.0%) | 456 ms, 467 KiB (14.5% and 2.8%) |
+| `script-epic-12.php`, only numbers and loops | 1,014 ms, 16,683 KiB | 328 ms, 2,896 KiB (32.3% and 17.4% of PHP's) | 104 ms, 213 KiB (10.2% and 1.3%) |
+| the whole script | 2,407 ms, 16,793 KiB | 406 ms, 2,959 KiB (16.9% and 17.6%) | 122 ms, 283 KiB (5.1% and 1.7%) |
+| `script-epic-12-include.php` | 9.72 ms, 16,885 KiB | 2.93 ms, 3,556 KiB (30.1% and 21.1%) | 1.66 ms, 2,048 KiB (17.1% and 12.1%) |
+| `script-epic-13.php` | 5,435 ms, 17,005 KiB | 1,575 ms, 3,029 KiB (29.0% and 17.8%) | 1,003 ms, 329 KiB (18.5% and 1.9%) |
+| `script-epic-14.php` | 3,267 ms, 16,884 KiB | 1,602 ms, 3,004 KiB (49.0% and 17.8%) | 439 ms, 309 KiB (13.4% and 1.8%) |
+| `script-epic-15.php` | 6,845 ms, 16,891 KiB | 3,066 ms, 3,689 KiB (44.8% and 21.8%) | 1,722 ms, 2,909 KiB (25.2% and 17.2%) |
+| `script-overall.php` | 3,129 ms, 16,865 KiB | 1,132 ms, 2,992 KiB (36.2% and 17.7%) | 455 ms, 465 KiB (14.6% and 2.8%) |
 
 Most of interpreter mode's memory is its own program's code, which Linux
 counts once its pages are read. How Linux keeps a program's file in
@@ -824,13 +826,19 @@ What makes finding by name fast (improvement 15.1):
   frame's table of names has a filter of 128 bits, so a name the frame
   doesn't have goes to its hash table with one hash, worked out eight
   bytes at a time;
-- `eval`'s interpreter ends where it is, with no copy of it first.
+- `eval`'s interpreter ends where it is, with no copy of it first;
+- the code `eval` read is kept by its text, place and scope
+  (`eval_code_store.rs`), within a limit of memory, and pieces read at
+  one place share what describes the program.
 
-The one cache: in interpreter mode, the function a call by name found
+Two caches: in interpreter mode, the function a call by name found
 last, with its name's value; the next call compares the name byte for
-byte, and a different name is looked up again. Each turn of
+byte, and a different name is looked up again. And in both modes, the
+code `eval` read (see "What nphp keeps"). Each turn of
 `script-epic-15.php` builds its names and code with `rand()`, so most
-turns look up again; `eval`'s code is read every time.
+turns look names up again; its `eval` texts repeat (2,002 in all), and
+their code is mostly found kept: within the 512 KiB of interpreter mode
+some of it, and all of it within the 1.5 MiB of a compiled program.
 
 What makes reading new code fast (epic 17, story 7):
 

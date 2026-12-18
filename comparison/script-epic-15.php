@@ -3,8 +3,10 @@
 // variables and functions found by their names, constants made while
 // the script runs, eval, __FILE__, __DIR__ and __LINE__, and return
 // from eval. Every name and every piece of code is put together from
-// rand(), so no turn can use what another found or read. Totals that
-// must be the same are counted in two ways and printed in pairs.
+// rand(), so a turn finds by name what another may not have. The code
+// given to eval repeats (2,002 texts in all), and nphp keeps the code it
+// read, as the overview lists. Totals that must be the same are counted
+// in two ways and printed in pairs.
 // include has a script of its own: its files have epic 15's lines.
 $named_total = 0;
 $named_check = 0;
