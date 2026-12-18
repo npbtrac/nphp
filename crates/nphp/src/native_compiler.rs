@@ -36,7 +36,7 @@ use crate::request_protocol::find_script_name;
 use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout, InlineSite,
-    InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand,
+    InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, PlaceItem,
     SetVariableMap, ValueOperand, compile_bytecode, find_character_jump, find_jump_target,
     find_set_variables, list_operands, replace_operand, view_constant,
 };
@@ -5491,25 +5491,26 @@ pub fn find_site_part(canonical_path: &str, site_root: &str) -> String {
 /// The parts below the site's root of the texts `__FILE__` and
 /// `__DIR__` give, for `nphp_make_place_texts` (`runtime/site_places.rs`):
 /// how many, 4 unused bytes, then for each where its bytes are from the
-/// table's start and their length; the bytes follow. Empty when there
-/// are none.
-fn create_place_table(place_path_items: &[String], site_root: &str) -> Vec<u8> {
+/// table's start, their length, the length of the text joined to the
+/// path (which follows its part) and 4 unused bytes; the bytes follow.
+/// Empty when there are none.
+fn create_place_table(place_path_items: &[PlaceItem], site_root: &str) -> Vec<u8> {
     if place_path_items.is_empty() {
         return Vec::new();
     }
-    let site_part_items: Vec<String> = place_path_items
-        .iter()
-        .map(|place_path| find_site_part(place_path, site_root))
-        .collect();
     let mut table_bytes = Vec::new();
-    table_bytes.extend_from_slice(&(site_part_items.len() as u32).to_le_bytes());
+    table_bytes.extend_from_slice(&(place_path_items.len() as u32).to_le_bytes());
     table_bytes.extend_from_slice(&0u32.to_le_bytes());
-    let parts_start = 8 + 8 * site_part_items.len();
+    let parts_start = 8 + 16 * place_path_items.len();
     let mut part_bytes = Vec::new();
-    for site_part in &site_part_items {
+    for place_item in place_path_items {
+        let site_part = find_site_part(&place_item.place_text, site_root);
         table_bytes.extend_from_slice(&((parts_start + part_bytes.len()) as u32).to_le_bytes());
         table_bytes.extend_from_slice(&(site_part.len() as u32).to_le_bytes());
+        table_bytes.extend_from_slice(&(place_item.added_bytes.len() as u32).to_le_bytes());
+        table_bytes.extend_from_slice(&0u32.to_le_bytes());
         part_bytes.extend_from_slice(site_part.as_bytes());
+        part_bytes.extend_from_slice(&place_item.added_bytes);
     }
     table_bytes.extend_from_slice(&part_bytes);
     table_bytes

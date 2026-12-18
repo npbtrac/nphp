@@ -1156,7 +1156,7 @@ unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, I
         ValueView::IntegerNumber(integer_value) => ScriptValue::IntegerNumber(integer_value),
         ValueView::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
         ValueView::TextBytes(text_bytes) => ScriptValue::TextString(
-            TextValue::create_joined(text_bytes, b"").ok_or(InstructionFailure::OperationFailed(
+            TextValue::create_joined(text_bytes, b"").ok_or_else(|| InstructionFailure::OperationFailed(
                 crate::script_memory::find_text_failure(),
             ))?,
         ),

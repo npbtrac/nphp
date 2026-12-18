@@ -2043,11 +2043,7 @@ impl<'reader> FileParser<'reader> {
                         line_number: operator_line,
                     }
                 }
-                BinaryOperator::JoinMark => ScriptExpression::JoinValues {
-                    left_value: Box::new(left_value),
-                    right_value: Box::new(right_value),
-                    line_number: operator_line,
-                },
+                BinaryOperator::JoinMark => join_place_text(left_value, right_value, operator_line),
                 BinaryOperator::ComparisonOperation(comparison_operator) => {
                     ScriptExpression::CompareValues {
                         comparison_operator,
@@ -2805,9 +2801,11 @@ impl<'reader> FileParser<'reader> {
                     }
                     "__file__" => ScriptExpression::PlacePath {
                         place_text: self.canonical_path.to_string(),
+                        added_bytes: Vec::new(),
                     },
                     "__dir__" => ScriptExpression::PlacePath {
                         place_text: find_folder_path(self.canonical_path).to_string(),
+                        added_bytes: Vec::new(),
                     },
                     _ => ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(i64::from(
                         line_number,
@@ -3642,6 +3640,37 @@ fn create_assign_target(
     ))
 }
 
+/// `<left> . <right>`; a text joined to `__FILE__` or `__DIR__` (in a
+/// compiled program) is kept with the path, which is joined with it once,
+/// when the program starts, rather than at each turn of a loop. Joining
+/// two strings gives no warning, so nothing else changes.
+fn join_place_text(
+    left_value: ScriptExpression,
+    right_value: ScriptExpression,
+    line_number: u32,
+) -> ScriptExpression {
+    match (left_value, right_value) {
+        (
+            ScriptExpression::PlacePath {
+                place_text,
+                mut added_bytes,
+            },
+            ScriptExpression::ConstantValue(ScriptConstant::TextBytes(text_bytes)),
+        ) => {
+            added_bytes.extend_from_slice(&text_bytes);
+            ScriptExpression::PlacePath {
+                place_text,
+                added_bytes,
+            }
+        }
+        (left_value, right_value) => ScriptExpression::JoinValues {
+            left_value: Box::new(left_value),
+            right_value: Box::new(right_value),
+            line_number,
+        },
+    }
+}
+
 /// The text of a path written with fixed parts only: texts, `__FILE__`,
 /// `__DIR__`, and `.` between them (`__DIR__ . '/lib/part.php'`), so that
 /// an `include` of it is read before the script runs and compiled in.
@@ -3650,7 +3679,10 @@ fn find_fixed_text(path_value: &ScriptExpression) -> Option<Vec<u8>> {
         ScriptExpression::ConstantValue(ScriptConstant::TextBytes(text_bytes)) => {
             Some(text_bytes.clone())
         }
-        ScriptExpression::PlacePath { place_text } => Some(place_text.as_bytes().to_vec()),
+        ScriptExpression::PlacePath {
+            place_text,
+            added_bytes,
+        } => Some([place_text.as_bytes(), added_bytes].concat()),
         ScriptExpression::JoinValues {
             left_value,
             right_value,

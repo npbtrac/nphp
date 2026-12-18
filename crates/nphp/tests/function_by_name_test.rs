@@ -454,6 +454,99 @@ fn survive_hostile_calls() {
     );
 }
 
+/// More names than are kept (8), in two cases and with a leading `\\`,
+/// long names that differ only at their end, a function code from
+/// `eval` declares once names are kept, `func_num_args` and
+/// `func_get_arg` of a position written in the script (a parameter
+/// `unset`, a value past the parameters, then one past the values),
+/// and two steps of arithmetic and a known comparison, which run as one
+/// step each: what PHP 8.5 prints.
+#[test]
+fn keep_names_found_by_calls() {
+    check_answer(
+        "kept-names",
+        &[(
+            "main.php",
+            r#"<?php
+function f_0($v) { return $v; }
+function f_1($v) { return $v + 1; }
+function f_2($v) { return $v + 2; }
+function f_3($v) { return $v + 3; }
+function f_4($v) { return $v + 4; }
+function f_5($v) { return $v + 5; }
+function f_6($v) { return $v + 6; }
+function f_7($v) { return $v + 7; }
+function f_8($v) { return $v + 8; }
+function f_9($v) { return $v + 9; }
+function f_10($v) { return $v + 10; }
+function long_function_name_number_1($v) { return $v * 10; }
+function long_function_name_number_2($v) { return $v * 20; }
+$total = 0;
+for ($i = 0; $i < 60; $i++) {
+    $n = $i % 11;
+    $name = 'f_' . $n;
+    $upper = 'F_' . $n;
+    $total += $name($i) + call_user_func($upper, 1) + call_user_func('\\' . $name, 2);
+    $long = 'long_function_name_number_' . ($i % 2 + 1);
+    $total += $long(1) + call_user_func('LONG_FUNCTION_NAME_NUMBER_' . ($i % 2 + 1), 1);
+    if ($i === 30) {
+        eval('function f_late($v) { return -$v; }');
+    }
+    if ($i > 30) {
+        $late = 'F_LATE';
+        $total += $late(1);
+    }
+}
+echo $total, "\n";
+function count_values($first) {
+    unset($first);
+    return func_num_args() . ':' . (func_get_arg(0) === null ? 'null' : 'set') . ':' . func_get_arg(2);
+}
+for ($i = 0; $i < 3; $i++) {
+    echo count_values(5, 6, 7 + $i), "\n";
+}
+$big = 9223372036854775807;
+$fits = 5;
+for ($i = 0; $i < 2; $i++) {
+    $over = $big + 1 - 1;
+    $under = $fits * 3 - 2;
+    echo $over, ' ', $under, "\n";
+    $path = '/a';
+    if ($path === '/a') { echo "same\n"; }
+    $path = '/b';
+    if ($path !== '/a') { echo "differ\n"; }
+}
+function short_count($first) {
+    return func_get_arg(1);
+}
+echo short_count(1), "\n";
+"#,
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            r#"4576
+3:null:7
+3:null:8
+3:null:9
+9.2233720368548E+18 13
+same
+differ
+9.2233720368548E+18 13
+same
+differ
+
+Fatal error: Uncaught ValueError: func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function in ROOT/main.php:51
+Stack trace:
+#0 ROOT/main.php(51): func_get_arg(1)
+#1 ROOT/main.php(53): short_count(1)
+#2 {main}
+  thrown in ROOT/main.php on line 51
+"#,
+            "",
+        ),
+    );
+}
+
 /// Only a program whose script finds functions by name carries the
 /// runtime's piece for names.
 #[test]
