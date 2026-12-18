@@ -3422,25 +3422,77 @@ pub fn check_argument_position(
 /// filled with zeros, and the length mixed in), for compiled programs:
 /// nphp puts it in a frame's table of names, and the runtime finds
 /// names by it.
+#[inline]
 pub fn hash_name_bytes(name_bytes: &[u8]) -> u64 {
     let mix_piece = |name_hash: u64, piece_number: u64| {
         let mixed_hash = (name_hash ^ piece_number).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         mixed_hash ^ (mixed_hash >> 29)
     };
-    let mut name_hash: u64 = 0xCBF2_9CE4_8422_2325 ^ name_bytes.len() as u64;
+    // The length spread over every bit: in the lowest only, it would
+    // cancel a short last piece's first byte (`aaaa`, `baaaaaa`).
+    let mut name_hash: u64 =
+        0xCBF2_9CE4_8422_2325 ^ (name_bytes.len() as u64).wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     let (name_pieces, last_bytes) = name_bytes.as_chunks::<8>();
     for name_piece in name_pieces {
         name_hash = mix_piece(name_hash, u64::from_le_bytes(*name_piece));
     }
     if !last_bytes.is_empty() {
-        // Byte by byte: a copy would be a call where there is no libc.
-        let mut piece_number = 0;
-        for (byte_index, &name_byte) in last_bytes.iter().enumerate() {
-            piece_number |= u64::from(name_byte) << (8 * byte_index);
-        }
-        name_hash = mix_piece(name_hash, piece_number);
+        name_hash = mix_piece(name_hash, read_short_piece(last_bytes));
     }
     name_hash
+}
+
+/// A number for a piece shorter than 8 bytes, different for every two
+/// different pieces of the same length: two reads that may overlap (its
+/// first 4 bytes and its last 4, or 2 and 2), where a copy would be a
+/// call to a function that reads one byte at a time, with no libc.
+#[inline(always)]
+pub fn read_short_piece(short_bytes: &[u8]) -> u64 {
+    let byte_count = short_bytes.len();
+    if byte_count >= 4 {
+        let first_part = u32::from_le_bytes(short_bytes[..4].try_into().expect("4 bytes"));
+        let last_part =
+            u32::from_le_bytes(short_bytes[byte_count - 4..].try_into().expect("4 bytes"));
+        u64::from(first_part) | u64::from(last_part) << 32
+    } else if byte_count >= 2 {
+        let first_part = u16::from_le_bytes(short_bytes[..2].try_into().expect("2 bytes"));
+        let last_part =
+            u16::from_le_bytes(short_bytes[byte_count - 2..].try_into().expect("2 bytes"));
+        u64::from(first_part) | u64::from(last_part) << 16
+    } else {
+        short_bytes
+            .first()
+            .map_or(0, |&first_byte| u64::from(first_byte))
+    }
+}
+
+/// Whether two names are the same bytes: eight at a time, the last eight
+/// overlapping the piece before, and a short name in at most three reads.
+#[inline]
+#[cfg_attr(not(nphp_runtime), allow(dead_code))]
+pub fn is_same_name(left_name: &[u8], right_name: &[u8]) -> bool {
+    let byte_count = left_name.len();
+    if byte_count != right_name.len() {
+        return false;
+    }
+    if byte_count < 8 {
+        return read_short_piece(left_name) == read_short_piece(right_name);
+    }
+    let read_piece = |name_bytes: &[u8], byte_offset: usize| {
+        u64::from_le_bytes(
+            name_bytes[byte_offset..byte_offset + 8]
+                .try_into()
+                .expect("8 bytes"),
+        )
+    };
+    let mut byte_offset = 0;
+    while byte_offset + 8 < byte_count {
+        if read_piece(left_name, byte_offset) != read_piece(right_name, byte_offset) {
+            return false;
+        }
+        byte_offset += 8;
+    }
+    read_piece(left_name, byte_count - 8) == read_piece(right_name, byte_count - 8)
 }
 
 /// The two bits, of 128, that a name with this hash sets in the filter
@@ -3682,6 +3734,68 @@ mod value_rules_tests {
         assert_ne!(hash_name_bytes(b"a"), hash_name_bytes(b"a\0"));
         assert_ne!(hash_name_bytes(b""), hash_name_bytes(b"\0"));
         assert_eq!(seen_hashes.len(), 21 + (1..=20).sum::<usize>());
+    }
+
+    /// Names that differ only in their last byte take different places of
+    /// a table of 32, which a table's place takes from the highest bits
+    /// of their hashes: in the lowest, every byte past the fourth is lost.
+    #[test]
+    fn spreads_names_in_tables() {
+        for name_head in ["LIMIT_", "slot_value_", "a_much_longer_name_number_"] {
+            let place_set: std::collections::HashSet<u64> = (b'0'..=b'9')
+                .map(|last_byte| {
+                    let name_bytes = [name_head.as_bytes(), &[last_byte]].concat();
+                    hash_name_bytes(&name_bytes) >> 59
+                })
+                .collect();
+            assert!(place_set.len() >= 8, "{name_head}: {}", place_set.len());
+        }
+    }
+
+    /// Two names are the same, read eight bytes at a time, only when
+    /// they are byte for byte: every byte at every place, every length
+    /// to 20.
+    #[test]
+    fn tells_names_apart() {
+        for left_length in 0..=20 {
+            for right_length in [0, 1, 3, 4, 7, 8, 9, 16, 17, 20] {
+                for byte_place in 0..left_length.max(1) {
+                    for placed_byte in [0, 1, b'a', b'b', 127, 128, 255] {
+                        let mut left_name = vec![b'a'; left_length];
+                        if byte_place < left_length {
+                            left_name[byte_place] = placed_byte;
+                        }
+                        let right_name = vec![b'a'; right_length];
+                        assert_eq!(
+                            is_same_name(&left_name, &right_name),
+                            left_name == right_name,
+                            "{left_name:?} {right_name:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every two different pieces of the same length, shorter than 8,
+    /// are different numbers: each byte at each place changed.
+    #[test]
+    fn reads_short_pieces() {
+        for byte_count in 0..8 {
+            let base_piece = vec![b'a'; byte_count];
+            let mut seen_numbers = std::collections::HashSet::new();
+            assert!(seen_numbers.insert(read_short_piece(&base_piece)));
+            for byte_place in 0..byte_count {
+                for placed_byte in [0, b'b', 255] {
+                    let mut changed_piece = base_piece.clone();
+                    changed_piece[byte_place] = placed_byte;
+                    assert!(
+                        seen_numbers.insert(read_short_piece(&changed_piece)),
+                        "{changed_piece:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Names are put in the order of their bytes, eight at a time as

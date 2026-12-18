@@ -24,7 +24,7 @@ use crate::value_cells::{
 };
 use crate::value_rules::{
     MAX_NAMED_VARIABLES, NameFailure, OperationFailure, ValueBuffer, check_special_name,
-    compare_name_bytes, find_filter_places, format_value, hash_name_bytes,
+    compare_name_bytes, find_filter_places, format_value, hash_name_bytes, is_same_name,
 };
 
 /// The bytes before a name table's entries: how many, the hidden
@@ -448,6 +448,7 @@ pub(crate) fn find_table_slot(name_bytes: &[u8], name_table: *const u8) -> Optio
 
 /// [`find_table_slot`], with the name's hash: the table's filter says at
 /// once that it has none of most names it doesn't have.
+#[inline(always)]
 fn find_hashed_slot(name_bytes: &[u8], name_hash: u64, name_table: *const u8) -> Option<u32> {
     // Safety: the filter is the 16 bytes after the table's count and slot.
     let name_filter = unsafe { core::ptr::read_unaligned(name_table.add(8) as *const u128) };
@@ -478,6 +479,7 @@ fn find_hashed_slot(name_bytes: &[u8], name_hash: u64, name_table: *const u8) ->
 }
 
 /// A name's hash, for the tables of names and the hash tables.
+#[inline(always)]
 fn hash_name(name_bytes: &[u8]) -> u64 {
     hash_name_bytes(name_bytes)
 }
@@ -503,8 +505,12 @@ unsafe fn find_stored_entry(
     name_bytes: &[u8],
 ) -> (u64, bool) {
     // Safety: the caller passes a table; its capacity is a power of two.
-    let index_mask = unsafe { (*name_store).entry_capacity } - 1;
-    let mut entry_index = name_hash & index_mask;
+    let entry_capacity = unsafe { (*name_store).entry_capacity };
+    let index_mask = entry_capacity - 1;
+    // The highest bits: the hash's last product carries every byte of
+    // the name up to them, where its lowest bits lose the bytes past the
+    // fourth of each piece (`LIMIT_1` and `LIMIT_2` would share a place).
+    let mut entry_index = name_hash >> (64 - entry_capacity.trailing_zeros());
     loop {
         // Safety: the index is masked below the capacity.
         let stored_variable = unsafe { find_entry(name_store, entry_index) };
@@ -522,9 +528,7 @@ unsafe fn find_stored_entry(
                     (*name_block).text_length as usize,
                 )
             };
-            if stored_name.len() == name_bytes.len()
-                && compare_name_bytes(stored_name, name_bytes).is_eq()
-            {
+            if is_same_name(stored_name, name_bytes) {
                 return (entry_index, true);
             }
         }
