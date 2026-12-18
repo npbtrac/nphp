@@ -607,8 +607,9 @@ long loop: the loop would show only how fast a file is the second time.
 | Script | What it has |
 |---|---|
 | `script-epic-12.php` | everything epic 12 built but `include`, in many cases: `rand`, `=`, `+`, `++`, `for`, `<`, `echo`, text outside the tags. Its numbers and loops are timed on their own too |
-| `script-epic-12-include.php` | `include`, on the 100 files of `parts-epic-12-include/`: 10 pages that include 3 blocks each, each with 2 items. Every file is included once, so nothing kept from an earlier include can help: 50 by written names, 50 by worked-out paths |
+| `script-epic-12-include.php` | `include`, on the 100 files of `parts-epic-12-include/`: 10 pages that include 3 blocks each, each with 2 items. Every file is included once, so nothing kept from an earlier include can help: 50 by written names, 50 by worked-out paths. It is the only script for `include`: later epics add their lines to its files, and each item declares a function (epic 14) and calls it above its declaration |
 | `script-epic-13.php` | everything epic 13 built, in many cases: floats, strings in both quotes, `true`, `false`, `null`, `-`, `*`, `/`, `%`, `.`, every comparison, `!`, `&&`, `\|\|`, `--`, `if`, `elseif`, `else`, `while`, comments, `echo` with several values. Floats are eighths, so their totals are exact in any order |
+| `script-epic-14.php` | everything epic 14 built, in many cases: functions with no parameter up to three, a call in a call, `return` of every type, `return;`, no `return`, names in mixed case, calls above the declaration, extra values worked out and dropped, parameters that are copies, functions that call themselves and each other, `return` from inside `if`, `while` and `for` |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
 
 Every epic since epic 12 gets its own script, one at a time, with its own
@@ -773,6 +774,25 @@ What makes floats, strings and values of several types fast
   written string, float, `true`, `false` or `null` (`CopyConstant`), `!`
   on a variable (`NotSlot`) and `+` with `true`, `false`, `null` or a
   string that is a number are steps of their own too.
+
+What makes calls to functions written in PHP fast in interpreter mode
+(improvement 14.1):
+
+- a call whose values are worked out between its start and its end
+  (`sum_down($depth - 1)`, `add_two($left, rand(0, 9))`) is made in one
+  step too (`CallDirect`), at its `FinishCall`, once the values are
+  there; its `StartCall` and `PassArgument`s do nothing
+  (`find_direct_call`). A variable passed before other values are worked
+  out is read when the call is made only when what follows writes
+  temporary values alone: no call, `include` or `eval` that could change
+  it (`$k` in `f($k, $k = 7)` takes the long way). Up to 4 parameters;
+  numbers and other values written in the script are passed as they are;
+- values past the parameters are worked out and dropped; a variable among
+  them is only looked at, for PHP's warning when it has no value
+  (`CheckArgument`);
+- a call enters the function, and a `return` goes back to the caller,
+  without leaving the loop of steps; `return` of a value written in the
+  script, and `return;`, are a step of their own (`ReturnConstant`).
 
 What makes reading new code fast (epic 17, story 7):
 

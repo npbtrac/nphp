@@ -35,8 +35,8 @@ use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, JOINED_PART_COUNT,
     MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, StoredOperand, ValueOperand, compile_bytecode,
-    find_character_jump, find_jump_target, list_operands, read_direct_program, replace_operand,
-    view_constant,
+    find_character_jump, find_jump_target, find_written_slot, list_operands, read_direct_program,
+    replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
@@ -1339,8 +1339,6 @@ enum BlockExit {
     BlockEnded,
     /// A call's function (this block) runs next; its record is on top.
     FunctionEntered(usize),
-    /// `return $slot` ended the function, with this value.
-    ValueReturned(ScriptValue),
 }
 
 /// The variables a scope made by name that are not among its slots
@@ -1483,14 +1481,14 @@ fn describe_name_failure(name_failure: NameFailure<'_>) -> InstructionFailure {
 /// A call that runs: where its caller goes on, and the caller's frame.
 struct CallRecord<'run> {
     /// The block of the function called, for a stack trace.
-    callee_block: usize,
+    callee_block: u32,
     /// The instruction a stack trace shows as the place of a call made
     /// for this interpreter (an error handler's: where the warning is).
-    shown_place: Option<(usize, usize)>,
+    shown_place: Option<(u32, u32)>,
     caller_cells: Vec<ScriptValue>,
     target_slot: u32,
-    return_block: usize,
-    return_index: usize,
+    return_block: u32,
+    return_index: u32,
     return_items: &'run [RunInstruction],
 }
 
@@ -2000,16 +1998,21 @@ enum RunInstruction {
         /// See [`mark_number_loops`].
         turns_numbers: bool,
     },
-    /// A whole call in one step: a [`CodeInstruction::StartCall`], a
+    /// A whole call in one step, of a function the script's own file
+    /// declares: a [`CodeInstruction::StartCall`], a
     /// [`CodeInstruction::PassArgument`] of a variable or a temporary
     /// value for each parameter (at most [`MAX_DIRECT_ARGUMENTS`]), and
-    /// the [`CodeInstruction::FinishCall`] just after them, of a function
-    /// the script's own file declares. The caller goes on after the
-    /// FinishCall, at `finish_index + 1`.
+    /// the [`CodeInstruction::FinishCall`]. When nothing is worked out
+    /// between them it stands at the StartCall; otherwise at the
+    /// FinishCall, once the values are worked out ([`find_direct_call`]).
+    /// The caller goes on after the FinishCall, at `finish_index + 1`.
     CallDirect {
         function_block: u32,
         frame_size: u32,
         argument_slots: [u32; MAX_DIRECT_ARGUMENTS],
+        /// Two bits for each value ([`ArgumentKind`]): what its number in
+        /// `argument_slots` is.
+        argument_kinds: u8,
         argument_count: u8,
         target_slot: u32,
         finish_index: u32,
@@ -2023,6 +2026,17 @@ enum RunInstruction {
     },
     /// `return $slot;`: ends the function, which gives the slot's value.
     ReturnSlot { return_slot: u32 },
+    /// `return <value written in the script>;`, and `return;`: ends the
+    /// function, which gives that value.
+    ReturnConstant { return_operand: ValueOperand },
+    /// Nothing: the [`CodeInstruction::StartCall`] and the
+    /// [`CodeInstruction::PassArgument`]s of a call a
+    /// [`RunInstruction::CallDirect`] makes at its FinishCall.
+    SkipStep,
+    /// The [`CodeInstruction::PassArgument`] of a variable past the
+    /// parameters of a call a [`RunInstruction::CallDirect`] makes at its
+    /// FinishCall: dropped, after PHP's warning when it has no value.
+    CheckArgument { slot_index: u32 },
     /// [`CodeInstruction::FindFunction`], in its own step: the function
     /// found last by the same name is kept, so a loop's call by name
     /// finds it again with one compare.
@@ -2881,8 +2895,21 @@ fn turn_empty_loop(
     Some(turn_number >= limit_number)
 }
 
+/// What the number of a value a [`RunInstruction::CallDirect`] passes
+/// is, in two bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum ArgumentKind {
+    /// A slot's value.
+    FromSlot = 0,
+    /// A whole number written in the script, of 32 bits.
+    WrittenNumber = 1,
+    /// A value written in the script, by its constant index.
+    WrittenConstant = 2,
+}
+
 /// How many values a [`RunInstruction::CallDirect`] passes, at most.
-const MAX_DIRECT_ARGUMENTS: usize = 2;
+const MAX_DIRECT_ARGUMENTS: usize = 4;
 
 /// What a [`RunInstruction::CallDirect`] needs of a function: its block,
 /// its frame's size and how many parameters it has.
@@ -3346,10 +3373,6 @@ impl<'run> ScriptInterpreter<'run> {
                     (block_index, run_instruction_items, start_index) =
                         self.leave_function(return_value);
                 }
-                BlockExit::ValueReturned(return_value) => {
-                    (block_index, run_instruction_items, start_index) =
-                        self.leave_function(return_value);
-                }
             }
         }
     }
@@ -3365,8 +3388,8 @@ impl<'run> ScriptInterpreter<'run> {
             .call_record_items
             .last_mut()
             .expect("a call that is entered has its record");
-        call_record.return_block = return_block;
-        call_record.return_index = return_index;
+        call_record.return_block = return_block as u32;
+        call_record.return_index = return_index as u32;
         call_record.return_items = return_items;
     }
 
@@ -3378,17 +3401,17 @@ impl<'run> ScriptInterpreter<'run> {
     #[inline(never)]
     fn start_direct_call(
         &mut self,
-        (function_block, frame_size, argument_slots, argument_count, target_slot): (
+        (function_block, frame_size, argument_slots, argument_kinds, argument_count, target_slot): (
             u32,
             u32,
             [u32; MAX_DIRECT_ARGUMENTS],
+            u8,
             u8,
             u32,
         ),
         (return_block, return_items, return_index): (usize, &'run [RunInstruction], usize),
     ) -> Result<(), (InstructionFailure, usize)> {
         let finish_index = return_index - 1;
-        let start_index = finish_index - argument_count as usize - 1;
         let frame_size = frame_size as usize;
         let frame_slot_count = self.frame_slot_count + frame_size;
         if self.call_depth >= MAX_CALL_DEPTH {
@@ -3409,10 +3432,30 @@ impl<'run> ScriptInterpreter<'run> {
         let mut callee_cells = self.spare_frame_items.pop().unwrap_or_default();
         callee_cells.resize(frame_size, ScriptValue::NoValue);
         for argument_index in 0..argument_count as usize {
-            match &self.slot_cells[argument_slots[argument_index] as usize] {
+            let argument_number = argument_slots[argument_index];
+            const SLOT_KIND: u8 = ArgumentKind::FromSlot as u8;
+            const NUMBER_KIND: u8 = ArgumentKind::WrittenNumber as u8;
+            match (argument_kinds >> (2 * argument_index)) & 3 {
+                SLOT_KIND => {}
+                NUMBER_KIND => {
+                    callee_cells[argument_index] =
+                        ScriptValue::IntegerNumber(i64::from(argument_number as i32));
+                    continue;
+                }
+                _ => {
+                    callee_cells[argument_index] =
+                        self.constant_values[argument_number as usize].clone();
+                    continue;
+                }
+            }
+            match &self.slot_cells[argument_number as usize] {
                 // PHP warns, and passes `null`.
                 ScriptValue::NoValue => {
-                    let pass_index = start_index + 1 + argument_index;
+                    let pass_index = find_pass_index(
+                        &self.bytecode_program.block_items[return_block].instruction_items,
+                        finish_index,
+                        argument_index,
+                    );
                     if let Err(run_stop) = self.warn_unset_operand(return_block, pass_index, 0) {
                         self.spare_frame_items.push(callee_cells);
                         return Err((InstructionFailure::RunStopped(run_stop), pass_index));
@@ -3426,12 +3469,12 @@ impl<'run> ScriptInterpreter<'run> {
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
         self.call_record_items.push(CallRecord {
-            callee_block: function_block as usize,
+            callee_block: function_block,
             shown_place: None,
             caller_cells,
             target_slot,
-            return_block,
-            return_index,
+            return_block: return_block as u32,
+            return_index: return_index as u32,
             return_items,
         });
         Ok(())
@@ -3485,12 +3528,12 @@ impl<'run> ScriptInterpreter<'run> {
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
         self.call_record_items.push(CallRecord {
-            callee_block: direct_call.function_block as usize,
+            callee_block: direct_call.function_block,
             shown_place: None,
             caller_cells,
             target_slot,
-            return_block,
-            return_index,
+            return_block: return_block as u32,
+            return_index: return_index as u32,
             return_items,
         });
         Some(direct_call.function_block as usize)
@@ -3593,7 +3636,7 @@ impl<'run> ScriptInterpreter<'run> {
 
     /// The function that runs ends and gives `return_value`: back to its
     /// caller, whose block, instructions and next index it gives.
-    #[inline(never)]
+    #[inline(always)]
     fn leave_function(
         &mut self,
         return_value: ScriptValue,
@@ -3617,9 +3660,9 @@ impl<'run> ScriptInterpreter<'run> {
         }
         self.write_slot(call_record.target_slot, return_value);
         (
-            call_record.return_block,
+            call_record.return_block as usize,
             call_record.return_items,
-            call_record.return_index,
+            call_record.return_index as usize,
         )
     }
 
@@ -3631,8 +3674,8 @@ impl<'run> ScriptInterpreter<'run> {
     #[inline(never)]
     fn run_instructions(
         &mut self,
-        block_index: usize,
-        run_instruction_items: &'run [RunInstruction],
+        mut block_index: usize,
+        mut run_instruction_items: &'run [RunInstruction],
         start_index: usize,
     ) -> Result<BlockExit, RunStop> {
         self.running_block = block_index;
@@ -3689,6 +3732,17 @@ impl<'run> ScriptInterpreter<'run> {
                 () => {
                     run_instruction_items.len() - left_items.len()
                 };
+            }
+            /// On to the first step of a function's block, whose call is
+            /// ready: in the same loop.
+            macro_rules! go_into_block {
+                ($function_block:expr) => {{
+                    block_index = $function_block;
+                    run_instruction_items = &self.run_block_items[block_index];
+                    self.running_block = block_index;
+                    left_items = run_instruction_items.iter();
+                    continue 'step_loop;
+                }};
             }
             /// On to the step at the index a slower way gives, or its failure.
             macro_rules! go_to_found {
@@ -4223,6 +4277,7 @@ impl<'run> ScriptInterpreter<'run> {
                     function_block,
                     frame_size,
                     argument_slots,
+                    argument_kinds,
                     argument_count,
                     target_slot,
                     finish_index,
@@ -4231,6 +4286,7 @@ impl<'run> ScriptInterpreter<'run> {
                         function_block,
                         frame_size,
                         argument_slots,
+                        argument_kinds,
                         argument_count,
                         target_slot,
                     ),
@@ -4240,7 +4296,7 @@ impl<'run> ScriptInterpreter<'run> {
                         finish_index as usize + 1,
                     ),
                 ) {
-                    Ok(()) => return Ok(BlockExit::FunctionEntered(function_block as usize)),
+                    Ok(()) => go_into_block!(function_block as usize),
                     Err((instruction_failure, failure_index)) => {
                         left_items = run_instruction_items[failure_index + 1..].iter();
                         Err(instruction_failure)
@@ -4271,9 +4327,34 @@ impl<'run> ScriptInterpreter<'run> {
                         ScriptValue::NoValue,
                     ) {
                         ScriptValue::NoValue => Err(InstructionFailure::UnsetOperand(0)),
-                        // The frame ends now: its value moves.
-                        return_value => return Ok(BlockExit::ValueReturned(return_value)),
+                        // The frame ends now: its value moves, and the
+                        // caller goes on in the same loop.
+                        return_value => {
+                            let return_index;
+                            (block_index, run_instruction_items, return_index) =
+                                self.leave_function(return_value);
+                            self.running_block = block_index;
+                            left_items = run_instruction_items[return_index..].iter();
+                            continue 'step_loop;
+                        }
                     }
+                }
+                RunInstruction::ReturnConstant { return_operand } => {
+                    let return_value = match return_operand {
+                        ValueOperand::ConstantValue(integer_value) => {
+                            ScriptValue::IntegerNumber(integer_value)
+                        }
+                        ValueOperand::ConstantItem(constant_index) => {
+                            self.constant_values[constant_index as usize].clone()
+                        }
+                        ValueOperand::SlotValue(_) => unreachable!("a slot returns by ReturnSlot"),
+                    };
+                    let return_index;
+                    (block_index, run_instruction_items, return_index) =
+                        self.leave_function(return_value);
+                    self.running_block = block_index;
+                    left_items = run_instruction_items[return_index..].iter();
+                    continue 'step_loop;
                 }
                 RunInstruction::CompareNumberInto {
                     comparison_operator,
@@ -4898,7 +4979,7 @@ impl<'run> ScriptInterpreter<'run> {
                         (target_slot, callee_slot, argument_slot, argument_count),
                         (block_index, run_instruction_items, find_next_index!()),
                     ) {
-                        return Ok(BlockExit::FunctionEntered(function_block));
+                        go_into_block!(function_block);
                     }
                     go_to_found!(self.run_general_step(
                         CodeInstruction::CallFound {
@@ -4954,6 +5035,16 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                 }
                 RunInstruction::PrintText { text_index } => self.print_text(text_index),
+                RunInstruction::SkipStep => go_next!(),
+                RunInstruction::CheckArgument { slot_index } => {
+                    if matches!(self.slot_cells[slot_index as usize], ScriptValue::NoValue) {
+                        let pass_index = find_next_index!() - 1;
+                        self.warn_unset_operand(block_index, pass_index, 0)
+                            .map_err(InstructionFailure::RunStopped)
+                    } else {
+                        go_next!()
+                    }
+                }
                 RunInstruction::GeneralStep(code_instruction) => {
                     go_to_found!(self.run_general_step(code_instruction, find_next_index!()))
                 }
@@ -7125,8 +7216,11 @@ impl<'run> ScriptInterpreter<'run> {
         let caller_cells = core::mem::replace(&mut self.slot_cells, pending_call.slot_cells);
         self.call_depth += 1;
         self.call_record_items.push(CallRecord {
-            callee_block: block_index,
-            shown_place: self.shown_call_place.take(),
+            callee_block: block_index as u32,
+            shown_place: self
+                .shown_call_place
+                .take()
+                .map(|(shown_block, shown_index)| (shown_block as u32, shown_index as u32)),
             caller_cells,
             target_slot,
             return_block: 0,
@@ -8009,7 +8103,8 @@ impl<'run> ScriptInterpreter<'run> {
                 Some(inner_record) => &inner_record.caller_cells,
                 None => &self.slot_cells,
             };
-            let frame_index = bytecode_program.block_items[call_record.callee_block].frame_index;
+            let frame_index =
+                bytecode_program.block_items[call_record.callee_block as usize].frame_index;
             let function_index = bytecode_program.frame_items[frame_index]
                 .function_index
                 .expect("a call runs a function");
@@ -8041,17 +8136,16 @@ impl<'run> ScriptInterpreter<'run> {
             // A call made for another interpreter has no place here; one
             // made for this one (an error handler's) has the place it
             // shows.
-            let call_place =
-                if !call_record.return_items.is_empty() {
-                    Some(self.find_instruction_place(
-                        call_record.return_block,
-                        call_record.return_index - 1,
-                    ))
-                } else {
-                    call_record.shown_place.map(|(shown_block, shown_index)| {
-                        self.find_instruction_place(shown_block, shown_index)
-                    })
-                };
+            let call_place = if !call_record.return_items.is_empty() {
+                Some(self.find_instruction_place(
+                    call_record.return_block as usize,
+                    call_record.return_index as usize - 1,
+                ))
+            } else {
+                call_record.shown_place.map(|(shown_block, shown_index)| {
+                    self.find_instruction_place(shown_block as usize, shown_index as usize)
+                })
+            };
             fatal_report.frame_items.push(TraceFrame {
                 call_place,
                 call_text,
@@ -9306,20 +9400,42 @@ fn create_run_block(
             },
         )
         .collect();
-    // A call whose values are slots, all passed one after the other: the
-    // whole call at its StartCall. The PassArgument and FinishCall stay,
-    // to explain a failure; nothing jumps to them.
+    // A call whose values are slots: the whole call in one step. When
+    // they are passed one after the other, at its StartCall, and the
+    // PassArgument and FinishCall stay, to explain a failure; nothing
+    // jumps to them. When values are worked out between, at its
+    // FinishCall, and the StartCall and PassArguments do nothing.
     let has_direct_calls = direct_call_items.iter().any(Option::is_some);
-    for (start_index, code_instruction) in instruction_items.iter().enumerate() {
+    for (finish_index, code_instruction) in instruction_items.iter().enumerate() {
         if !has_direct_calls {
             break;
         }
-        if let &CodeInstruction::StartCall { function_index } = code_instruction
+        if let &CodeInstruction::FinishCall { function_index, .. } = code_instruction
             && let Some(direct_call) = direct_call_items[function_index as usize]
-            && let Some(direct_instruction) =
-                create_direct_call(&instruction_items[start_index..], start_index, direct_call)
+            && let Some(found_call) =
+                find_direct_call(instruction_items, finish_index, direct_call, variable_count)
         {
-            run_instruction_items[start_index] = direct_instruction;
+            if found_call.is_worked_out {
+                run_instruction_items[found_call.start_index] = RunInstruction::SkipStep;
+                for (argument_index, &pass_index) in found_call.pass_indexes
+                    [..found_call.pass_count]
+                    .iter()
+                    .enumerate()
+                {
+                    run_instruction_items[pass_index] = match instruction_items[pass_index] {
+                        CodeInstruction::PassArgument {
+                            argument_operand: ValueOperand::SlotValue(slot_index),
+                            ..
+                        } if found_call.checked_mask & (1 << argument_index) != 0 => {
+                            RunInstruction::CheckArgument { slot_index }
+                        }
+                        _ => RunInstruction::SkipStep,
+                    };
+                }
+                run_instruction_items[finish_index] = found_call.direct_instruction;
+            } else {
+                run_instruction_items[found_call.start_index] = found_call.direct_instruction;
+            }
         }
     }
     // Nothing else joins where each instruction runs once.
@@ -10216,53 +10332,177 @@ fn add_joined_steps(run_instruction_items: &mut [RunInstruction], joined_range: 
     }
 }
 
-/// The [`RunInstruction::CallDirect`] for the call that starts
-/// `call_items`, at `start_index`, when it passes a slot for each
-/// parameter, at most [`MAX_DIRECT_ARGUMENTS`], and nothing else.
-fn create_direct_call(
-    call_items: &[CodeInstruction],
+/// How far back from its FinishCall a call's StartCall is looked for:
+/// a longer call is made the long way.
+const MAX_CALL_LENGTH: usize = 256;
+
+/// A call [`find_direct_call`] makes one step.
+struct DirectFound {
+    direct_instruction: RunInstruction,
     start_index: usize,
-    direct_call: DirectCall,
-) -> Option<RunInstruction> {
-    let argument_count = direct_call.parameter_count as usize;
-    if argument_count > MAX_DIRECT_ARGUMENTS {
-        return None;
-    }
-    let mut argument_slots = [0; MAX_DIRECT_ARGUMENTS];
-    for (argument_index, argument_slot) in
-        argument_slots.iter_mut().enumerate().take(argument_count)
-    {
-        let CodeInstruction::PassArgument {
-            argument_index: passed_index,
-            argument_operand: ValueOperand::SlotValue(slot_index),
-            ..
-        } = *call_items.get(1 + argument_index)?
-        else {
-            return None;
-        };
-        if passed_index as usize != argument_index {
-            return None;
+    /// Whether values are worked out between the StartCall and the
+    /// FinishCall: the step then stands at the FinishCall.
+    is_worked_out: bool,
+    /// Where the call's PassArguments are, by the value's index: the
+    /// first `pass_count`.
+    pass_indexes: [usize; MAX_CALL_VALUES],
+    pass_count: usize,
+    /// The values, by index, that are variables past the parameters,
+    /// one bit each: their PassArguments become
+    /// [`RunInstruction::CheckArgument`]s.
+    checked_mask: u8,
+}
+
+/// How many values a call that is made one step passes, at most:
+/// those past the parameters are worked out and dropped.
+const MAX_CALL_VALUES: usize = 8;
+
+/// The index of the StartCall of the call whose FinishCall is at
+/// `finish_index`, and where its PassArguments are, by value: `None`
+/// past [`MAX_CALL_LENGTH`] or [`MAX_CALL_VALUES`]. A call inside its
+/// values has its own StartCall and FinishCall, which are skipped.
+fn find_call_parts(
+    instruction_items: &[CodeInstruction],
+    finish_index: usize,
+) -> Option<(usize, [usize; MAX_CALL_VALUES])> {
+    let mut pass_indexes = [usize::MAX; MAX_CALL_VALUES];
+    let mut inner_depth = 0usize;
+    let first_index = finish_index.saturating_sub(MAX_CALL_LENGTH);
+    for instruction_index in (first_index..finish_index).rev() {
+        match instruction_items[instruction_index] {
+            CodeInstruction::FinishCall { .. } => inner_depth += 1,
+            CodeInstruction::StartCall { .. } if inner_depth == 0 => {
+                return Some((instruction_index, pass_indexes));
+            }
+            CodeInstruction::StartCall { .. } => inner_depth -= 1,
+            CodeInstruction::PassArgument { argument_index, .. } if inner_depth == 0 => {
+                *pass_indexes.get_mut(argument_index as usize)? = instruction_index;
+            }
+            _ => {}
         }
-        *argument_slot = slot_index;
     }
+    None
+}
+
+/// Where the PassArgument of value `argument_index` of the call whose
+/// FinishCall is at `finish_index` is, for a message.
+fn find_pass_index(
+    instruction_items: &[CodeInstruction],
+    finish_index: usize,
+    argument_index: usize,
+) -> usize {
+    find_call_parts(instruction_items, finish_index).map_or(finish_index, |(_, pass_indexes)| {
+        pass_indexes[argument_index]
+    })
+}
+
+/// The [`RunInstruction::CallDirect`] for the call whose FinishCall is at
+/// `finish_index`, when it passes a slot for each parameter, at most
+/// [`MAX_DIRECT_ARGUMENTS`], and the values past them are temporary
+/// values or written in the script (worked out, and dropped). A value
+/// read when the call is made must still be what was passed: a
+/// variable's is, when nothing but PassArguments follows it; a temporary
+/// value is written once.
+fn find_direct_call(
+    instruction_items: &[CodeInstruction],
+    finish_index: usize,
+    direct_call: DirectCall,
+    variable_count: u32,
+) -> Option<DirectFound> {
     let CodeInstruction::FinishCall {
         argument_count: finish_count,
         target_slot,
         ..
-    } = *call_items.get(1 + argument_count)?
+    } = instruction_items[finish_index]
     else {
         return None;
     };
-    if finish_count as usize != argument_count {
+    let parameter_count = direct_call.parameter_count as usize;
+    let pass_count = finish_count as usize;
+    if parameter_count > MAX_DIRECT_ARGUMENTS || pass_count < parameter_count {
         return None;
     }
-    Some(RunInstruction::CallDirect {
-        function_block: direct_call.function_block,
-        frame_size: direct_call.frame_size,
-        argument_slots,
-        argument_count: argument_count as u8,
-        target_slot,
-        finish_index: (start_index + 1 + argument_count) as u32,
+    let (start_index, pass_indexes) = find_call_parts(instruction_items, finish_index)?;
+    if pass_count > MAX_CALL_VALUES
+        || pass_indexes[..pass_count].contains(&usize::MAX)
+        || pass_indexes[pass_count..]
+            .iter()
+            .any(|&pass_index| pass_index != usize::MAX)
+    {
+        return None;
+    }
+    let is_passed_last = |pass_index: usize| {
+        instruction_items[pass_index + 1..finish_index]
+            .iter()
+            .all(|code_instruction| {
+                matches!(code_instruction, CodeInstruction::PassArgument { .. })
+            })
+    };
+    // What follows a variable's PassArgument writes temporary values
+    // only: no call, `include` or `eval`, which could change it.
+    let is_kept_after = |pass_index: usize| {
+        instruction_items[pass_index + 1..finish_index]
+            .iter()
+            .all(|&code_instruction| match code_instruction {
+                CodeInstruction::PassArgument { .. } => true,
+                CodeInstruction::StepSlot { .. } | CodeInstruction::StepInto { .. } => false,
+                _ => find_written_slot(code_instruction)
+                    .is_some_and(|written_slot| written_slot >= variable_count),
+            })
+    };
+    let mut argument_slots = [0; MAX_DIRECT_ARGUMENTS];
+    let mut argument_kinds = 0u8;
+    let mut checked_mask = 0u8;
+    for (argument_index, &pass_index) in pass_indexes[..pass_count].iter().enumerate() {
+        let CodeInstruction::PassArgument {
+            argument_operand, ..
+        } = instruction_items[pass_index]
+        else {
+            return None;
+        };
+        match argument_operand {
+            // Past the parameters, a variable is only looked at: it may
+            // have no value, which PHP warns of.
+            ValueOperand::SlotValue(slot_index)
+                if argument_index >= parameter_count && slot_index < variable_count =>
+            {
+                checked_mask |= 1 << argument_index;
+            }
+            ValueOperand::SlotValue(_) if argument_index >= parameter_count => {}
+            ValueOperand::SlotValue(slot_index)
+                if slot_index >= variable_count || is_kept_after(pass_index) =>
+            {
+                argument_slots[argument_index] = slot_index;
+            }
+            ValueOperand::ConstantValue(_) | ValueOperand::ConstantItem(_)
+                if argument_index >= parameter_count => {}
+            ValueOperand::ConstantValue(written_number) => {
+                argument_slots[argument_index] = i32::try_from(written_number).ok()? as u32;
+                argument_kinds |= (ArgumentKind::WrittenNumber as u8) << (2 * argument_index);
+            }
+            ValueOperand::ConstantItem(constant_index) => {
+                argument_slots[argument_index] = constant_index;
+                argument_kinds |= (ArgumentKind::WrittenConstant as u8) << (2 * argument_index);
+            }
+            _ => return None,
+        }
+    }
+    let is_worked_out = !is_passed_last(start_index) || checked_mask != 0;
+    Some(DirectFound {
+        direct_instruction: RunInstruction::CallDirect {
+            function_block: direct_call.function_block,
+            frame_size: direct_call.frame_size,
+            argument_slots,
+            argument_kinds,
+            argument_count: parameter_count as u8,
+            target_slot,
+            finish_index: finish_index as u32,
+        },
+        start_index,
+        is_worked_out,
+        pass_indexes,
+        pass_count,
+        checked_mask,
     })
 }
 
@@ -10291,6 +10531,9 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
         CodeInstruction::ReturnValue {
             return_operand: ValueOperand::SlotValue(return_slot),
         } => RunInstruction::ReturnSlot { return_slot },
+        CodeInstruction::ReturnValue { return_operand } => {
+            RunInstruction::ReturnConstant { return_operand }
+        }
         CodeInstruction::CompareValues {
             comparison_operator,
             target_slot,

@@ -1070,7 +1070,7 @@ fn list_read_slots(code_instruction: CodeInstruction) -> [Option<u32>; JOINED_PA
 }
 
 /// The slot a simple instruction writes; `None` for any other.
-fn find_written_slot(code_instruction: CodeInstruction) -> Option<u32> {
+pub fn find_written_slot(code_instruction: CodeInstruction) -> Option<u32> {
     match code_instruction {
         CodeInstruction::CopyValue { target_slot, .. }
         | CodeInstruction::ArithmeticValue { target_slot, .. }
