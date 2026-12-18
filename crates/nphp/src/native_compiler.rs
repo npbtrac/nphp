@@ -43,8 +43,8 @@ use crate::script_bytecode::{
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FunctionFailure, GIVEN_VALUE, RAND_FUNCTION,
-    StepDirection, ValueBuffer, format_value,
+    ArithmeticOperator, CastKind, ComparisonOperator, FunctionFailure, GIVEN_VALUE, NumberValue,
+    RAND_FUNCTION, StepDirection, ValueBuffer, format_value, read_plain_number,
 };
 use crate::whole_loops::{SlotSet, WholeLoop, find_whole_loops, has_whole_form};
 use crate::x86_assembler::*;
@@ -4182,27 +4182,51 @@ impl NativeCompiler<'_> {
     ) {
         let general_label = self.code_assembler.create_label();
         let done_label = self.code_assembler.create_label();
-        let has_fast_path = !matches!(left_operand, ValueOperand::ConstantItem(_))
-            && !matches!(right_operand, ValueOperand::ConstantItem(_));
-        if has_fast_path {
+        // A constant written in the script that PHP takes as a number with
+        // no message (a float, `true`, `false`, `null`, a string that is a
+        // number) is that number here; another (a string that is not)
+        // goes the general way, which also gives every message with the
+        // constant as it is written.
+        let find_number = |value_operand| match value_operand {
+            ValueOperand::ConstantItem(constant_index) => {
+                let script_constant = bytecode_program
+                    .constant_items
+                    .get(constant_index as usize)?;
+                match read_plain_number(view_constant(script_constant))? {
+                    NumberValue::IntegerNumber(integer_value) => {
+                        Some((ValueOperand::ConstantValue(integer_value), None))
+                    }
+                    NumberValue::FloatNumber(float_value) => {
+                        Some((value_operand, Some(float_value)))
+                    }
+                }
+            }
+            _ => Some((value_operand, None)),
+        };
+        let number_pair = find_number(left_operand).zip(find_number(right_operand));
+        if let Some(((fast_left, left_float), (fast_right, right_float))) = number_pair {
             let float_label = self.code_assembler.create_label();
-            self.emit_integer_check(left_operand, float_label);
-            self.emit_integer_check(right_operand, float_label);
-            self.emit_integer_arithmetic(
-                arithmetic_operator,
-                (target_slot, left_operand, right_operand),
-                (general_label, done_label),
-            );
+            if left_float.is_none() && right_float.is_none() {
+                self.emit_integer_check(fast_left, float_label);
+                self.emit_integer_check(fast_right, float_label);
+                self.emit_integer_arithmetic(
+                    arithmetic_operator,
+                    (target_slot, fast_left, fast_right),
+                    (general_label, done_label),
+                );
+            }
             self.code_assembler.place_label(float_label);
             self.emit_float_arithmetic(
                 arithmetic_operator,
-                (target_slot, left_operand, right_operand),
+                (target_slot, fast_left, fast_right),
+                (left_float, right_float),
                 general_label,
             );
             // Any other type: out of the way.
             self.code_assembler.emit_jump(done_label);
             self.code_assembler.begin_cold_code();
         }
+        let has_fast_path = number_pair.is_some();
         self.code_assembler.place_label(general_label);
         let operand_lines = instruction_place.operand_lines;
         self.emit_operand_address(
@@ -4306,20 +4330,24 @@ impl NativeCompiler<'_> {
                     && (2..1 << 31).contains(&divisor_number)
                     && divisor_number.is_power_of_two() =>
             {
-                // A power of two and a left side from 0 up: the low bits
-                // are the remainder, a shift gives the quotient. Below 0
-                // goes the general way.
+                // A power of two: the low bits are the remainder of a left
+                // side from 0 up (below 0 goes the general way), and a
+                // shift that keeps the sign gives a quotient that comes
+                // out even, also below 0.
                 let low_mask = divisor_number as i32 - 1;
-                assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
-                assembler.emit_jump_if(SIGN_CONDITION, general_label);
                 if arithmetic_operator == ArithmeticOperator::ModuloOperator {
+                    assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                    assembler.emit_jump_if(SIGN_CONDITION, general_label);
                     assembler.emit_and_constant(RAX_REGISTER, low_mask);
                     self.emit_store_slot(target_slot, RAX_REGISTER);
                 } else {
                     let uneven_label = assembler.create_label();
                     assembler.emit_test_constant(RAX_REGISTER, low_mask);
                     assembler.emit_jump_if(NOT_EQUAL_CONDITION, uneven_label);
-                    assembler.emit_shift_right(RAX_REGISTER, divisor_number.trailing_zeros() as u8);
+                    assembler.emit_shift_right_signed(
+                        RAX_REGISTER,
+                        divisor_number.trailing_zeros() as u8,
+                    );
                     self.emit_store_slot(target_slot, RAX_REGISTER);
                     self.code_assembler.emit_jump(done_label);
                     let assembler = &mut self.code_assembler;
@@ -4405,6 +4433,7 @@ impl NativeCompiler<'_> {
         &mut self,
         arithmetic_operator: ArithmeticOperator,
         (target_slot, left_operand, right_operand): (u32, ValueOperand, ValueOperand),
+        (left_float, right_float): (Option<f64>, Option<f64>),
         general_label: CodeLabel,
     ) {
         let operation_opcode = match arithmetic_operator {
@@ -4417,8 +4446,19 @@ impl NativeCompiler<'_> {
                 return;
             }
         };
-        self.emit_load_number(0, left_operand, general_label);
-        self.emit_load_number(1, right_operand, general_label);
+        for (float_register, value_operand, written_float) in [
+            (0, left_operand, left_float),
+            (1, right_operand, right_float),
+        ] {
+            match written_float {
+                Some(float_value) => {
+                    let assembler = &mut self.code_assembler;
+                    assembler.emit_load_constant(RAX_REGISTER, float_value.to_bits() as i64);
+                    assembler.emit_float_from_bits(float_register, RAX_REGISTER);
+                }
+                None => self.emit_load_number(float_register, value_operand, general_label),
+            }
+        }
         let assembler = &mut self.code_assembler;
         if arithmetic_operator == ArithmeticOperator::DivideOperator {
             assembler.emit_compare_float_zero();
@@ -4494,9 +4534,31 @@ impl NativeCompiler<'_> {
         if let Some(target_slot) = target_slot {
             self.emit_store_slot(target_slot, RAX_REGISTER);
         }
-        // Any other type, or a float to come: out of the way.
+        // Any other type, or a float to come: out of the way. A float
+        // is stepped here too.
         self.code_assembler.begin_cold_code();
         self.code_assembler.place_label(general_label);
+        let runtime_label = self.code_assembler.create_label();
+        let assembler = &mut self.code_assembler;
+        assembler.emit_compare_byte(find_tag_field(self.slot_base, variable_slot), FLOAT_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, runtime_label);
+        assembler.emit_load_float(0, find_cell_field(self.slot_base, variable_slot));
+        // The value before, for the target, which may be the variable.
+        assembler.emit_float_bits(RCX_REGISTER);
+        assembler.emit_load_constant(RAX_REGISTER, 1.0f64.to_bits() as i64);
+        assembler.emit_float_from_bits(1, RAX_REGISTER);
+        assembler.emit_float_operation(match step_direction {
+            StepDirection::StepUp => FLOAT_ADD_OPCODE,
+            StepDirection::StepDown => FLOAT_SUBTRACT_OPCODE,
+        });
+        assembler.emit_float_bits(RAX_REGISTER);
+        assembler.emit_store_memory(find_cell_field(self.slot_base, variable_slot), RAX_REGISTER);
+        if let Some(target_slot) = target_slot {
+            self.emit_store_tagged(target_slot, RCX_REGISTER, FLOAT_TAG);
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_jump(done_label);
+        assembler.place_label(runtime_label);
         let stub_label = self.add_runtime_stub(block_index, line_number);
         let assembler = &mut self.code_assembler;
         assembler.emit_load_constant(RDI_REGISTER, step_direction as i64);

@@ -132,6 +132,13 @@ pub unsafe extern "C" fn nphp_compute_arithmetic(
     };
     // Safety: the code checked that both cells have values.
     let (left_view, right_view) = unsafe { (view_cell(left_cell), view_cell(right_cell)) };
+    if let Some(number_value) =
+        value_rules::compute_plain_numbers(arithmetic_operator, left_view, right_view)
+    {
+        // Safety: as below.
+        unsafe { write_number(target_cell, number_value) };
+        return 0;
+    }
     if let value_rules::ValueView::TextBytes(left_bytes) = left_view
         && value_rules::is_text_operation(arithmetic_operator, left_view, right_view)
     {

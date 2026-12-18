@@ -1738,6 +1738,95 @@ fn wrap_float(float_value: f64) -> i64 {
     }
 }
 
+/// A value as a number when PHP takes it as one with no message: a
+/// number, `true`, `false`, `null`, or a string that is a number with
+/// white space around it at most.
+#[inline(always)]
+pub fn read_plain_number(value_view: ValueView) -> Option<NumberValue> {
+    match value_view {
+        ValueView::IntegerNumber(integer_value) => Some(NumberValue::IntegerNumber(integer_value)),
+        ValueView::FloatNumber(float_value) => Some(NumberValue::FloatNumber(float_value)),
+        ValueView::BooleanValue(boolean_value) => {
+            Some(NumberValue::IntegerNumber(i64::from(boolean_value)))
+        }
+        ValueView::NullValue => Some(NumberValue::IntegerNumber(0)),
+        ValueView::TextBytes(text_bytes) => match parse_numeric_text(text_bytes) {
+            TextNumber::WholeText(number_value) => Some(number_value),
+            _ => None,
+        },
+    }
+}
+
+/// `left <operator> right` for `+`, `-`, `*` and `/` on two values that
+/// are numbers with no message ([`read_plain_number`]), when it gives a
+/// value; `None` sends it to [`compute_arithmetic`] (a failure, or a
+/// message to give). Both modes take this way first.
+#[inline(never)]
+pub fn compute_plain_numbers(
+    arithmetic_operator: ArithmeticOperator,
+    left_view: ValueView,
+    right_view: ValueView,
+) -> Option<NumberValue> {
+    if !matches!(
+        arithmetic_operator,
+        ArithmeticOperator::AddOperator
+            | ArithmeticOperator::SubtractOperator
+            | ArithmeticOperator::MultiplyOperator
+            | ArithmeticOperator::DivideOperator
+    ) {
+        return None;
+    }
+    compute_number_pair(
+        arithmetic_operator,
+        read_plain_number(left_view)?,
+        read_plain_number(right_view)?,
+    )
+}
+
+/// `left <operator> right` for `+`, `-`, `*` and `/` (any other operator
+/// gives `None`) on two numbers, when it gives a value with no message:
+/// `None` for a whole number past 64 bits or a division by 0.
+#[inline(always)]
+pub fn compute_number_pair(
+    arithmetic_operator: ArithmeticOperator,
+    left_number: NumberValue,
+    right_number: NumberValue,
+) -> Option<NumberValue> {
+    let as_float = |number_value| match number_value {
+        NumberValue::IntegerNumber(integer_value) => integer_value as f64,
+        NumberValue::FloatNumber(float_value) => float_value,
+    };
+    if let (NumberValue::IntegerNumber(left_integer), NumberValue::IntegerNumber(right_integer)) =
+        (left_number, right_number)
+    {
+        let integer_result = match arithmetic_operator {
+            ArithmeticOperator::AddOperator => left_integer.checked_add(right_integer),
+            ArithmeticOperator::SubtractOperator => left_integer.checked_sub(right_integer),
+            ArithmeticOperator::MultiplyOperator => left_integer.checked_mul(right_integer),
+            ArithmeticOperator::DivideOperator => match left_integer.checked_rem(right_integer)? {
+                0 => left_integer.checked_div(right_integer),
+                _ => {
+                    return Some(NumberValue::FloatNumber(
+                        left_integer as f64 / right_integer as f64,
+                    ));
+                }
+            },
+            _ => None,
+        };
+        // A whole number that doesn't fit 64 bits: the long way.
+        return integer_result.map(NumberValue::IntegerNumber);
+    }
+    let (left_float, right_float) = (as_float(left_number), as_float(right_number));
+    let float_result = match arithmetic_operator {
+        ArithmeticOperator::AddOperator => left_float + right_float,
+        ArithmeticOperator::SubtractOperator => left_float - right_float,
+        ArithmeticOperator::MultiplyOperator => left_float * right_float,
+        ArithmeticOperator::DivideOperator if right_float != 0.0 => left_float / right_float,
+        _ => return None,
+    };
+    Some(NumberValue::FloatNumber(float_result))
+}
+
 /// Room for a float's text: the longest is `-1.7976931348623E+308`.
 pub type FloatBuffer = [u8; 32];
 
@@ -1746,27 +1835,25 @@ pub type FloatBuffer = [u8; 32];
 /// `E` when the exponent is below -4 or above 14 (PHP's `zend_gcvt`).
 /// `INF` and `-INF` as they are; NAN can't be printed.
 pub fn format_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Result<&[u8], ()> {
-    let mut text_writer = BufferWriter {
-        buffer_bytes: float_buffer,
-        written_length: 0,
-    };
     if float_value.is_nan() {
         return Err(());
     }
+    let mut written_length = 0;
+    // The text is at most 21 bytes (`-1.7976931348623E+308`): it fits.
+    let mut push_bytes = |pushed_bytes: &[u8]| {
+        float_buffer[written_length..written_length + pushed_bytes.len()]
+            .copy_from_slice(pushed_bytes);
+        written_length += pushed_bytes.len();
+    };
+    if float_value.is_sign_negative() {
+        push_bytes(b"-");
+    }
     if float_value.is_infinite() {
-        let infinity_text = if float_value < 0.0 { "-INF" } else { "INF" };
-        let _ = text_writer.write_str(infinity_text);
-        let written_length = text_writer.written_length;
+        push_bytes(b"INF");
         return Ok(&float_buffer[..written_length]);
     }
     if float_value == 0.0 {
-        let zero_text = if float_value.is_sign_negative() {
-            "-0"
-        } else {
-            "0"
-        };
-        let _ = text_writer.write_str(zero_text);
-        let written_length = text_writer.written_length;
+        push_bytes(b"0");
         return Ok(&float_buffer[..written_length]);
     }
     // 14 significant digits, correctly rounded, as PHP rounds them.
@@ -1782,46 +1869,43 @@ pub fn format_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Result<
         }
         None => find_slow_digits(float_value.abs(), &mut digit_bytes),
     };
-    let digit_text = core::str::from_utf8(&digit_bytes[..digit_count]).unwrap_or("0");
+    let digit_text = &digit_bytes[..digit_count];
     // Where the point goes, counted from the first digit.
     let point_position = exponent_value + 1;
-    if float_value < 0.0 {
-        let _ = text_writer.write_str("-");
-    }
     if !(-3..=14).contains(&point_position) {
-        let _ = text_writer.write_str(&digit_text[..1]);
-        let _ = text_writer.write_str(".");
-        let _ = text_writer.write_str(if digit_count == 1 {
-            "0"
+        push_bytes(&digit_text[..1]);
+        push_bytes(b".");
+        push_bytes(if digit_count == 1 {
+            b"0"
         } else {
             &digit_text[1..]
         });
-        let exponent_sign = if exponent_value < 0 { '-' } else { '+' };
-        let _ = write!(
-            text_writer,
-            "E{exponent_sign}{}",
-            exponent_value.unsigned_abs()
-        );
-    } else if point_position <= 0 {
-        let _ = text_writer.write_str("0.");
-        for _ in 0..-point_position {
-            let _ = text_writer.write_str("0");
+        push_bytes(if exponent_value < 0 { b"E-" } else { b"E+" });
+        let exponent_size = exponent_value.unsigned_abs() as usize;
+        if exponent_size >= 100 {
+            push_bytes(&[b'0' + (exponent_size / 100) as u8]);
         }
-        let _ = text_writer.write_str(digit_text);
+        if exponent_size >= 10 {
+            let pair_index = exponent_size % 100 * 2;
+            push_bytes(&DIGIT_PAIRS[pair_index..pair_index + 2]);
+        } else {
+            push_bytes(&[b'0' + exponent_size as u8]);
+        }
+    } else if point_position <= 0 {
+        push_bytes(b"0.");
+        push_bytes(&b"000"[..(-point_position) as usize]);
+        push_bytes(digit_text);
     } else {
         let whole_length = point_position as usize;
         if digit_count <= whole_length {
-            let _ = text_writer.write_str(digit_text);
-            for _ in digit_count..whole_length {
-                let _ = text_writer.write_str("0");
-            }
+            push_bytes(digit_text);
+            push_bytes(&b"00000000000000"[..whole_length - digit_count]);
         } else {
-            let _ = text_writer.write_str(&digit_text[..whole_length]);
-            let _ = text_writer.write_str(".");
-            let _ = text_writer.write_str(&digit_text[whole_length..]);
+            push_bytes(&digit_text[..whole_length]);
+            push_bytes(b".");
+            push_bytes(&digit_text[whole_length..]);
         }
     }
-    let written_length = text_writer.written_length;
     Ok(&float_buffer[..written_length])
 }
 

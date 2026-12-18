@@ -406,6 +406,11 @@ impl CodeAssembler {
         self.emit_bytes(&[0x48, 0xC1, 0xE8 | register_code, shift_count]);
     }
 
+    /// `sar reg, count`: a shift that keeps the sign.
+    pub fn emit_shift_right_signed(&mut self, register_code: RegisterCode, shift_count: u8) {
+        self.emit_bytes(&[0x48, 0xC1, 0xF8 | register_code, shift_count]);
+    }
+
     /// `shl reg, cl` (left) or `sar reg, cl`.
     pub fn emit_shift_by_count(&mut self, register_code: RegisterCode, is_left: bool) {
         let shift_code = if is_left { 0xE0 } else { 0xF8 };
@@ -477,6 +482,17 @@ impl CodeAssembler {
     /// xmm1 is 0 (or NAN, which also sets ZF).
     pub fn emit_compare_float_zero(&mut self) {
         self.emit_bytes(&[0x66, 0x0F, 0x57, 0xD2, 0x66, 0x0F, 0x2E, 0xCA]);
+    }
+
+    /// `movq xmm, reg`: a float from its bits.
+    pub fn emit_float_from_bits(&mut self, float_register: u8, register_code: RegisterCode) {
+        self.emit_bytes(&[
+            0x66,
+            0x48,
+            0x0F,
+            0x6E,
+            0xC0 | (float_register << 3) | register_code,
+        ]);
     }
 
     /// `movq reg, xmm0`: a float's bits.

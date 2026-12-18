@@ -57,14 +57,14 @@ use crate::value_rules::{
     PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
     RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION,
     STACK_LIMIT_MESSAGE, StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
-    TextNumber, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value,
+    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value,
     check_argument_position, check_own_count, check_special_name, check_unset_offset,
-    combine_text_bytes, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
-    convert_exit_argument, convert_time_limit, convert_to_integer_argument,
-    convert_to_text_argument, find_container_failure, find_log_target, find_named_constant,
-    find_named_function, find_own_name, find_text_offset, find_usage_value, find_user_level,
-    format_float, format_integer, format_value, increment_text, is_text_operation,
-    measure_text_operation, parse_numeric_text, step_value, test_condition, warn_other_container,
+    combine_text_bytes, compare_loosely, compare_values, compute_arithmetic, compute_number_pair,
+    compute_plain_numbers, convert_error_level, convert_exit_argument, convert_time_limit,
+    convert_to_integer_argument, convert_to_text_argument, find_container_failure, find_log_target,
+    find_named_constant, find_named_function, find_own_name, find_text_offset, find_usage_value,
+    find_user_level, format_float, format_integer, format_value, increment_text, is_text_operation,
+    measure_text_operation, read_plain_number, step_value, test_condition, warn_other_container,
 };
 
 #[path = "number_steps.rs"]
@@ -440,6 +440,7 @@ fn prepare_bytecode(
                 &direct_call_items,
                 joined_range,
             );
+            add_number_constants(&mut run_instruction_items, &bytecode_program.constant_items);
             if has_joined_steps {
                 add_character_jumps(
                     &mut run_instruction_items,
@@ -1568,6 +1569,19 @@ enum RunInstruction {
         target_slot: u32,
         left_slot: u32,
         constant_index: u32,
+    },
+    /// An [`RunInstruction::ArithmeticItem`] whose constant is `true`,
+    /// `false`, `null` or a string that is a number: its number, read
+    /// once ([`add_number_constants`]).
+    ArithmeticKnown {
+        arithmetic_operator: ArithmeticOperator,
+        is_turned: bool,
+        target_slot: u32,
+        left_slot: u32,
+        constant_index: u32,
+        /// The number's bits: a float's when `is_float_constant`.
+        constant_bits: u64,
+        is_float_constant: bool,
     },
     /// `target = rand(low, high)` with constant bounds: the range is
     /// measured once ([`measure_range`]).
@@ -3764,6 +3778,56 @@ impl<'run> ScriptInterpreter<'run> {
                         ValueOperand::SlotValue(right_slot),
                     ),
                 },
+                RunInstruction::ArithmeticKnown {
+                    arithmetic_operator,
+                    is_turned,
+                    target_slot,
+                    left_slot,
+                    constant_index,
+                    constant_bits,
+                    is_float_constant,
+                } => {
+                    let constant_number = if is_float_constant {
+                        NumberValue::FloatNumber(f64::from_bits(constant_bits))
+                    } else {
+                        NumberValue::IntegerNumber(constant_bits as i64)
+                    };
+                    let slot_number = match self.slot_cells[left_slot as usize] {
+                        ScriptValue::IntegerNumber(integer_value) => {
+                            Some(NumberValue::IntegerNumber(integer_value))
+                        }
+                        ScriptValue::FloatNumber(float_value) => {
+                            Some(NumberValue::FloatNumber(float_value))
+                        }
+                        _ => None,
+                    };
+                    let number_result = slot_number.and_then(|slot_number| {
+                        if is_turned {
+                            compute_number_pair(arithmetic_operator, constant_number, slot_number)
+                        } else {
+                            compute_number_pair(arithmetic_operator, slot_number, constant_number)
+                        }
+                    });
+                    if let Some(number_value) = number_result {
+                        self.write_number(target_slot, number_value);
+                        go_next!()
+                    }
+                    let (slot_operand, constant_operand) = (
+                        ValueOperand::SlotValue(left_slot),
+                        ValueOperand::ConstantItem(constant_index),
+                    );
+                    let (left_operand, right_operand) = if is_turned {
+                        (constant_operand, slot_operand)
+                    } else {
+                        (slot_operand, constant_operand)
+                    };
+                    self.compute_general(
+                        arithmetic_operator,
+                        target_slot,
+                        left_operand,
+                        right_operand,
+                    )
+                }
                 RunInstruction::ArithmeticItem {
                     arithmetic_operator,
                     is_turned,
@@ -8871,69 +8935,6 @@ fn compute_floats(
     Some(NumberValue::FloatNumber(float_result))
 }
 
-/// A value as a number when PHP takes it as one with no message: a
-/// number, `true`, `false`, `null`, or a string that is a number with
-/// white space around it at most.
-#[inline(always)]
-fn read_plain_number(value_view: ValueView) -> Option<NumberValue> {
-    match value_view {
-        ValueView::IntegerNumber(integer_value) => Some(NumberValue::IntegerNumber(integer_value)),
-        ValueView::FloatNumber(float_value) => Some(NumberValue::FloatNumber(float_value)),
-        ValueView::BooleanValue(boolean_value) => {
-            Some(NumberValue::IntegerNumber(i64::from(boolean_value)))
-        }
-        ValueView::NullValue => Some(NumberValue::IntegerNumber(0)),
-        ValueView::TextBytes(text_bytes) => match parse_numeric_text(text_bytes) {
-            TextNumber::WholeText(number_value) => Some(number_value),
-            _ => None,
-        },
-    }
-}
-
-/// `left <operator> right` for `+`, `-`, `*` and `/` on two values that
-/// are numbers with no message ([`read_plain_number`]), when it gives a
-/// value; `None` sends it to the rules of every type (a failure, or a
-/// message to give).
-#[inline(never)]
-fn compute_plain_numbers(
-    arithmetic_operator: ArithmeticOperator,
-    left_view: ValueView,
-    right_view: ValueView,
-) -> Option<NumberValue> {
-    if !matches!(
-        arithmetic_operator,
-        ArithmeticOperator::AddOperator
-            | ArithmeticOperator::SubtractOperator
-            | ArithmeticOperator::MultiplyOperator
-            | ArithmeticOperator::DivideOperator
-    ) {
-        return None;
-    }
-    match (
-        read_plain_number(left_view)?,
-        read_plain_number(right_view)?,
-    ) {
-        (NumberValue::IntegerNumber(left_number), NumberValue::IntegerNumber(right_number)) => {
-            compute_integers(arithmetic_operator, left_number, right_number)
-        }
-        (left_number, right_number) => {
-            let as_float = |number_value| match number_value {
-                NumberValue::IntegerNumber(integer_value) => integer_value as f64,
-                NumberValue::FloatNumber(float_value) => float_value,
-            };
-            let (left_float, right_float) = (as_float(left_number), as_float(right_number));
-            let float_result = match arithmetic_operator {
-                ArithmeticOperator::AddOperator => left_float + right_float,
-                ArithmeticOperator::SubtractOperator => left_float - right_float,
-                ArithmeticOperator::MultiplyOperator => left_float * right_float,
-                _ if right_float != 0.0 => left_float / right_float,
-                _ => return None,
-            };
-            Some(NumberValue::FloatNumber(float_result))
-        }
-    }
-}
-
 /// A copy of a slot's value, when it has one.
 #[inline(always)]
 fn view_set_value(slot_value: &ScriptValue) -> Option<ScriptValue> {
@@ -9084,6 +9085,43 @@ fn read_number_pair(left_value: &ScriptValue, right_value: &ScriptValue) -> Opti
 
 /// A character read and compared by the jump after it: both in one step.
 /// The jump stays where it is, for a read that takes the general step.
+/// Turns each [`RunInstruction::ArithmeticItem`] whose constant PHP
+/// takes as a number with no message, and isn't a float, into a
+/// [`RunInstruction::ArithmeticKnown`] with that number.
+fn add_number_constants(
+    run_instruction_items: &mut [RunInstruction],
+    constant_items: &[ScriptConstant],
+) {
+    for run_instruction in run_instruction_items {
+        if let RunInstruction::ArithmeticItem {
+            arithmetic_operator,
+            is_turned,
+            target_slot,
+            left_slot,
+            constant_index,
+        } = *run_instruction
+            && let Some(script_constant) = constant_items.get(constant_index as usize)
+            && !matches!(script_constant, ScriptConstant::FloatNumber(_))
+            && let Some(constant_number) =
+                read_plain_number(crate::script_bytecode::view_constant(script_constant))
+        {
+            let (constant_bits, is_float_constant) = match constant_number {
+                NumberValue::IntegerNumber(integer_value) => (integer_value as u64, false),
+                NumberValue::FloatNumber(float_value) => (float_value.to_bits(), true),
+            };
+            *run_instruction = RunInstruction::ArithmeticKnown {
+                arithmetic_operator,
+                is_turned,
+                target_slot,
+                left_slot,
+                constant_index,
+                constant_bits,
+                is_float_constant,
+            };
+        }
+    }
+}
+
 fn add_character_jumps(
     run_instruction_items: &mut [RunInstruction],
     instruction_items: &[CodeInstruction],

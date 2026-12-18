@@ -732,6 +732,33 @@ What makes the first `include` of a file fast (improvement 12.1):
 - a file included by a written name is turned into instructions one at a
   time, and its tree is freed right after.
 
+What makes floats, strings and values of several types fast
+(improvement 13.1):
+
+- a float's 14 digits are worked out with whole numbers of 128 bits
+  (`find_float_digits` in `value_rules.rs`), exactly and with a half
+  rounded to the even digit, as PHP's `zend_dtoa` does, in place of
+  Rust's formatting; floats under 10^-9 or from 2^128 on take the long
+  way. The text is written byte by byte, with no formatting machinery.
+  Both modes share it. A test compares the two ways on 200,000 random
+  floats;
+- a chain of `.` with three parts or more is one instruction that joins
+  up to 8 parts at once, with each written part already joined to the
+  next; it keeps PHP's order: a part that runs code, or a variable that
+  may be unset, still comes at its turn (`compile_join_chain` in
+  `script_bytecode.rs`). In interpreter mode, `$a = $b . $c` is one step
+  of its own (`JoinTwoParts`), and floats, `true`, `false` and `null` are
+  turned into text on the stack;
+- `+`, `-`, `*` and `/` on values that PHP takes as numbers with no
+  message (`true`, `false`, `null`, a string that is a number) take one
+  short way in both modes (`compute_plain_numbers`) before the general
+  one. A written constant of that kind is a number from the start: in
+  interpreter mode a step holds it (`ArithmeticKnown`), and in compiler
+  mode it is written into the machine code like a written float, so the
+  code of whole numbers and floats does the work;
+- in compiler mode, `++` and `--` on a float, and `/` of a negative
+  whole number by a power of two, are done in the machine code.
+
 What makes reading new code fast (epic 17, story 7):
 
 - code that arrives while the script runs is read straight into
