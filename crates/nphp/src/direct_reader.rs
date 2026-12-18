@@ -2958,6 +2958,19 @@ mod direct_reader_tests {
         else {
             return false;
         };
+        // Code that starts with `<?php ` reads the same from inside the
+        // tags, as `eval` reads its code (improvement 15.1, #202).
+        if let Some(code_bytes) = source_bytes.strip_prefix(b"<?php ") {
+            let (inside_program, inside_bytecode) =
+                read_direct_program(code_bytes, true, code_name, code_places, &outer_names)
+                    .unwrap_or_else(|| panic!("{code_name}: not read from inside the tags"));
+            assert_eq!(inside_program, direct_program, "{code_name}");
+            assert_eq!(
+                describe_bytecode(&inside_bytecode),
+                describe_bytecode(&direct_bytecode),
+                "{code_name}"
+            );
+        }
         let mut whole_program: ScriptProgram =
             read_included_code(source_bytes, code_name, code_places, &outer_names)
                 .unwrap_or_else(|script_error| panic!("{code_name}: {script_error}"));

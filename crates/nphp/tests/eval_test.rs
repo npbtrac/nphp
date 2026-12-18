@@ -427,6 +427,38 @@ fn survive_hostile_eval() {
     );
 }
 
+/// 100,000 different pieces of code (improvement 15.1, #202): each read
+/// on its own, as there is no cache of code, and the memory they used
+/// given back, so a script holds no more after the last than after the
+/// thousandth. Code read from inside the tags (as `eval` reads it now)
+/// still leaves them with `?>` and ends at the code's last byte.
+#[test]
+fn hold_no_memory_for_eval() {
+    check_answer(
+        "many-different",
+        "<?php
+$total = 0;
+for ($i = 0; $i < 100000; $i++) {
+    $total = $total + eval('return ' . $i . ' + $i - ' . $i . ';');
+    if ($i == 999) { $first_memory = memory_get_usage(); }
+}
+echo $total, ' ', memory_get_usage() - $first_memory < 65536;",
+        (0, "4999950000 1", ""),
+    );
+    check_answer(
+        "code-ends",
+        "<?php
+$abcdefghijklmnop = 16;
+$v = 1;
+echo eval('return $abcdefghijklmnop;'), eval('return $v;'), eval('return 1;');
+eval('echo 2?>3<?php echo 4;');
+eval('?>5<?= 6 ?>');
+eval('echo 7;?>');
+echo eval('RETURN $v+$v;');",
+        (0, "16112345672", ""),
+    );
+}
+
 /// Code of 60 MiB, as the ticket asks. Each mode gives the result, or
 /// stops with an error that names the file and the line of the `eval`
 /// and keeps what was printed before it (PHP's for its memory limit, as

@@ -304,6 +304,16 @@ fn survive_hostile_names() {
             "nphp: error: more than 1048576 variables made by name in one scope in main.php on line 3\n",
         ),
     );
+    // Ten thousand names, each written again and again where it is
+    // (improvement 15.1, #202), and read back.
+    check_answer(
+        "ten-thousand",
+        &[(
+            "main.php",
+            "<?php\nfor ($r = 0; $r < 3; $r++) {\n    for ($i = 0; $i < 10000; $i++) {\n        ${'v' . $i} = $i + $r;\n    }\n}\n$t = 0;\nfor ($i = 0; $i < 10000; $i++) {\n    $t = $t + ${'v' . $i};\n}\necho $t, ' ', $v9999;",
+        )],
+        (0, "50015000 10001", ""),
+    );
     let nested_script = format!("<?php\n$a = 'a';\necho {}a;", "$".repeat(100_000));
     check_answer(
         "nested",
