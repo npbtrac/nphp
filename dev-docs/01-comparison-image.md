@@ -10,8 +10,9 @@ image, so anyone gets the same comparison with one command.
 | File | What it is |
 |---|---|
 | `comparison/script-epic-12.php` | everything epic 12 built but `include`, in 1,000,000 turns |
-| `comparison/script-epic-12-include.php`, `parts-epic-12-include/` | 100 files that include each other, each included once |
+| `comparison/script-epic-12-include.php`, `parts-epic-12-include/` | 100 files that include each other, each included once; the 60 items declare and call a function each |
 | `comparison/script-epic-13.php` | everything epic 13 built (floats, strings, comparisons, `if`, `while`), in 1,000,000 turns |
+| `comparison/script-epic-14.php` | everything epic 14 built (functions, `return`, functions that call themselves), in 1,000,000 turns |
 | `comparison/script-overall.php` | some of what each epic built, in 1,000,000 turns |
 | `comparison/script-web.php`, `view.php` | the page for the web servers: it adds two `rand(1, 100)` and echoes `include('view.php')`, which prints `<strong> Value is <sum>`; PHP then prints `1`, what `include` returns |
 | `docker/Dockerfile` | the image |
@@ -65,6 +66,7 @@ ok: PHP-FPM: PHP 8.5.13 (fpm-fcgi)
 ok: php -n script-epic-12.php: 1000000
 ok: php -n script-epic-12-include.php: 100
 ok: php -n script-epic-13.php: 1000000
+ok: php -n script-epic-14.php: 1000000
 ok: php -n script-overall.php: 1000000
 ok: php -n script-web.php: <strong> Value is 531
 ```
