@@ -133,6 +133,27 @@ pub(crate) unsafe fn find_constant_value(
     is_reading: bool,
     notice_list: &NoticeList,
 ) -> u64 {
+    // A string that names a constant the script made, as written (no `\\`
+    // first): its value or `true`, with no look at PHP's names (`define`
+    // made none of them).
+    // Safety: the caller gives a cell with a value, and the program's cell for its constants.
+    if let ValueView::TextBytes(name_bytes) = unsafe { view_cell(name_cell) }
+        && name_bytes.first() != Some(&b'\\')
+        && let Some(stored_cell) = unsafe { find_stored_cell(store_cell, name_bytes) }
+    {
+        // Safety: the target is a cell with no value; a stored cell has one.
+        unsafe {
+            if is_reading {
+                copy_cell(target_cell, stored_cell);
+            } else {
+                *target_cell = ValueCell {
+                    cell_payload: 0,
+                    cell_tag: u64::from(FALSE_TAG + 1),
+                };
+            }
+        }
+        return 0;
+    }
     let constant_kind = if is_reading {
         ConstantKind::ReadValue
     } else {

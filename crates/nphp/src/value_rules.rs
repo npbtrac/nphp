@@ -2415,21 +2415,27 @@ pub struct NameFilter {
 
 impl NameFilter {
     const WORD_COUNT: usize = 256;
-    const START_HASH: u32 = 0x811C_9DC5;
+    const START_HASH: u64 = 0x811C_9DC5;
+    /// `0x20` in each byte: letters that differ only in case count as
+    /// the same.
+    const CASE_BITS: u64 = 0x2020_2020_2020_2020;
 
     /// The filter for `sorted_text`, worked out when nphp is compiled.
     pub const fn create_filter(sorted_text: &str) -> NameFilter {
         let text_bytes = sorted_text.as_bytes();
         let mut hash_bits = [0; NameFilter::WORD_COUNT];
-        let mut name_hash = NameFilter::START_HASH;
+        let mut line_start = 0;
         let mut byte_index = 0;
         while byte_index < text_bytes.len() {
             if text_bytes[byte_index] == b'\n' {
-                let bit_index = NameFilter::find_bit(name_hash);
+                let line_bytes = text_bytes
+                    .split_at(line_start)
+                    .1
+                    .split_at(byte_index - line_start)
+                    .0;
+                let bit_index = NameFilter::find_bit(NameFilter::hash_name(line_bytes));
                 hash_bits[bit_index / 64] |= 1 << (bit_index % 64);
-                name_hash = NameFilter::START_HASH;
-            } else {
-                name_hash = NameFilter::add_byte(name_hash, text_bytes[byte_index]);
+                line_start = byte_index + 1;
             }
             byte_index += 1;
         }
@@ -2442,13 +2448,7 @@ impl NameFilter {
         let mut hash_bits = [0; NameFilter::WORD_COUNT];
         let mut item_index = 0;
         while item_index < name_items.len() {
-            let name_bytes = name_items[item_index].0.as_bytes();
-            let mut name_hash = NameFilter::START_HASH;
-            let mut byte_index = 0;
-            while byte_index < name_bytes.len() {
-                name_hash = NameFilter::add_byte(name_hash, name_bytes[byte_index]);
-                byte_index += 1;
-            }
+            let name_hash = NameFilter::hash_name(name_items[item_index].0.as_bytes());
             let bit_index = NameFilter::find_bit(name_hash);
             hash_bits[bit_index / 64] |= 1 << (bit_index % 64);
             item_index += 1;
@@ -2457,19 +2457,54 @@ impl NameFilter {
     }
 
     /// Whether the list may have `wanted_name`; `false` is sure.
+    #[inline]
     pub fn may_have(&self, wanted_name: &[u8]) -> bool {
-        let name_hash = wanted_name
-            .iter()
-            .fold(NameFilter::START_HASH, |name_hash, &name_byte| {
-                NameFilter::add_byte(name_hash, name_byte)
-            });
-        let bit_index = NameFilter::find_bit(name_hash);
+        // As [`NameFilter::hash_name`], eight bytes in one load.
+        let mut name_hash = NameFilter::START_HASH ^ wanted_name.len() as u64;
+        let (name_pieces, last_bytes) = wanted_name.as_chunks::<8>();
+        for name_piece in name_pieces {
+            let piece_number = u64::from_le_bytes(*name_piece);
+            name_hash = NameFilter::add_piece(name_hash, piece_number | NameFilter::CASE_BITS);
+        }
+        if !last_bytes.is_empty() {
+            // Byte by byte: a copy would be a call where there is no libc.
+            let mut piece_number = 0;
+            for (byte_index, &name_byte) in last_bytes.iter().enumerate() {
+                piece_number |= u64::from(name_byte | 0x20) << (8 * byte_index);
+            }
+            name_hash = NameFilter::add_piece(name_hash, piece_number);
+        }
+        let bit_index = NameFilter::find_bit(NameFilter::finish_hash(name_hash));
         self.hash_bits[bit_index / 64] >> (bit_index % 64) & 1 == 1
     }
 
-    /// Letters that differ only in case count as the same.
-    const fn add_byte(name_hash: u32, name_byte: u8) -> u32 {
-        (name_hash ^ (name_byte | 0x20) as u32).wrapping_mul(0x0100_0193)
+    /// A name's hash, eight bytes at a time, each byte with `0x20` set.
+    const fn hash_name(name_bytes: &[u8]) -> u32 {
+        let mut name_hash = NameFilter::START_HASH ^ name_bytes.len() as u64;
+        let mut piece_start = 0;
+        while piece_start < name_bytes.len() {
+            let mut piece_number = 0u64;
+            let mut byte_offset = 0;
+            while byte_offset < 8 && piece_start + byte_offset < name_bytes.len() {
+                piece_number |=
+                    ((name_bytes[piece_start + byte_offset] | 0x20) as u64) << (8 * byte_offset);
+                byte_offset += 1;
+            }
+            name_hash = NameFilter::add_piece(name_hash, piece_number);
+            piece_start += 8;
+        }
+        NameFilter::finish_hash(name_hash)
+    }
+
+    #[inline(always)]
+    const fn add_piece(name_hash: u64, piece_number: u64) -> u64 {
+        let mixed_hash = (name_hash ^ piece_number).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        mixed_hash ^ (mixed_hash >> 29)
+    }
+
+    #[inline(always)]
+    const fn finish_hash(name_hash: u64) -> u32 {
+        (name_hash ^ (name_hash >> 32)) as u32
     }
 
     const fn find_bit(name_hash: u32) -> usize {
@@ -3383,12 +3418,74 @@ pub fn check_argument_position(
     Ok(position_number as u64)
 }
 
-/// Compares a name as written with a name in lower case, letters in any
-/// case (ASCII, as PHP does for functions).
-#[allow(dead_code)]
+/// A variable's name's hash, eight bytes at a time (the last piece
+/// filled with zeros, and the length mixed in), for compiled programs:
+/// nphp puts it in a frame's table of names, and the runtime finds
+/// names by it.
+pub fn hash_name_bytes(name_bytes: &[u8]) -> u64 {
+    let mix_piece = |name_hash: u64, piece_number: u64| {
+        let mixed_hash = (name_hash ^ piece_number).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        mixed_hash ^ (mixed_hash >> 29)
+    };
+    let mut name_hash: u64 = 0xCBF2_9CE4_8422_2325 ^ name_bytes.len() as u64;
+    let (name_pieces, last_bytes) = name_bytes.as_chunks::<8>();
+    for name_piece in name_pieces {
+        name_hash = mix_piece(name_hash, u64::from_le_bytes(*name_piece));
+    }
+    if !last_bytes.is_empty() {
+        // Byte by byte: a copy would be a call where there is no libc.
+        let mut piece_number = 0;
+        for (byte_index, &name_byte) in last_bytes.iter().enumerate() {
+            piece_number |= u64::from(name_byte) << (8 * byte_index);
+        }
+        name_hash = mix_piece(name_hash, piece_number);
+    }
+    name_hash
+}
+
+/// The two bits, of 128, that a name with this hash sets in the filter
+/// of a frame's table of names.
+pub fn find_filter_places(name_hash: u64) -> (u32, u32) {
+    (
+        (name_hash >> 40) as u32 & 127,
+        (name_hash >> 52) as u32 & 127,
+    )
+}
+
+/// The order of two names' bytes, as `[u8]`'s: eight bytes at a time,
+/// read with the first byte highest, so the numbers' order is the bytes'.
+#[inline]
+#[cfg_attr(not(nphp_runtime), allow(dead_code))]
+pub fn compare_name_bytes(left_name: &[u8], right_name: &[u8]) -> core::cmp::Ordering {
+    let shared_length = left_name.len().min(right_name.len());
+    let mut byte_offset = 0;
+    while byte_offset + 8 <= shared_length {
+        let read_piece = |name_bytes: &[u8]| {
+            u64::from_be_bytes(
+                name_bytes[byte_offset..byte_offset + 8]
+                    .try_into()
+                    .expect("8 bytes"),
+            )
+        };
+        let (left_piece, right_piece) = (read_piece(left_name), read_piece(right_name));
+        if left_piece != right_piece {
+            return left_piece.cmp(&right_piece);
+        }
+        byte_offset += 8;
+    }
+    while byte_offset < shared_length {
+        if left_name[byte_offset] != right_name[byte_offset] {
+            return left_name[byte_offset].cmp(&right_name[byte_offset]);
+        }
+        byte_offset += 1;
+    }
+    left_name.len().cmp(&right_name.len())
+}
+
 /// Whether a name as written (any case) is `lower_name`, which is in
 /// lower case: a short one in a few steps, eight bytes at a time.
 #[inline]
+#[cfg_attr(not(nphp_runtime), allow(dead_code))]
 pub fn is_same_function_name(written_name: &[u8], lower_name: &[u8]) -> bool {
     let byte_count = written_name.len();
     if byte_count != lower_name.len() {
@@ -3437,6 +3534,9 @@ fn read_short_numbers(text_bytes: &[u8]) -> (u64, u64) {
     }
 }
 
+/// Compares a name as written with a name in lower case, letters in any
+/// case (ASCII, as PHP does for functions).
+#[allow(dead_code)]
 pub fn compare_function_names(written_name: &[u8], lower_name: &[u8]) -> core::cmp::Ordering {
     let written_bytes = written_name.iter().map(u8::to_ascii_lowercase);
     written_bytes.cmp(lower_name.iter().copied())
@@ -3564,6 +3664,77 @@ fn write_shown_name(name_bytes: &[u8], message_writer: &mut impl Write) -> core:
 #[cfg(test)]
 mod value_rules_tests {
     use super::*;
+
+    /// The hash of names tells names apart that differ in one byte, or
+    /// only in zeros at their end.
+    #[test]
+    fn hashes_names_apart() {
+        let mut seen_hashes = std::collections::HashSet::new();
+        for name_length in 0..=20 {
+            let base_name = vec![b'a'; name_length];
+            assert!(seen_hashes.insert(hash_name_bytes(&base_name)));
+            for byte_place in 0..name_length {
+                let mut changed_name = base_name.clone();
+                changed_name[byte_place] = b'b';
+                seen_hashes.insert(hash_name_bytes(&changed_name));
+            }
+        }
+        assert_ne!(hash_name_bytes(b"a"), hash_name_bytes(b"a\0"));
+        assert_ne!(hash_name_bytes(b""), hash_name_bytes(b"\0"));
+        assert_eq!(seen_hashes.len(), 21 + (1..=20).sum::<usize>());
+    }
+
+    /// Names are put in the order of their bytes, eight at a time as
+    /// one at a time: every byte at every place, every length to 20.
+    #[test]
+    fn orders_names_as_bytes() {
+        for left_length in 0..=20 {
+            for right_length in [0, 1, 7, 8, 9, 16, 17, 20] {
+                for byte_place in 0..left_length.max(1) {
+                    for placed_byte in [0, 1, b'a', b'b', 127, 128, 255] {
+                        let mut left_name = vec![b'a'; left_length];
+                        if byte_place < left_length {
+                            left_name[byte_place] = placed_byte;
+                        }
+                        let right_name = vec![b'a'; right_length];
+                        assert_eq!(
+                            compare_name_bytes(&left_name, &right_name),
+                            left_name.cmp(&right_name),
+                            "{left_name:?} {right_name:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A filter has every name of its list, in any case, read eight
+    /// bytes at a time as when it was made one byte at a time.
+    #[test]
+    fn keeps_every_listed_name() {
+        let listed_text = "a\nab\nabcdefg\nabcdefgh\nabcdefghi\nfunction_exists\nphp_int_max\nzz_a_very_long_name_of_thirty\n";
+        let list_filter = NameFilter::create_filter(listed_text);
+        for listed_name in listed_text.lines() {
+            assert!(
+                list_filter.may_have(listed_name.as_bytes()),
+                "{listed_name}"
+            );
+            let upper_name = listed_name.to_ascii_uppercase();
+            assert!(list_filter.may_have(upper_name.as_bytes()), "{upper_name}");
+        }
+        let item_filter = NameFilter::create_from_items(&OWN_FUNCTION_ITEMS);
+        for (own_name, _) in OWN_FUNCTION_ITEMS {
+            assert!(
+                item_filter.may_have(own_name.to_ascii_uppercase().as_bytes()),
+                "{own_name}"
+            );
+        }
+        // Most other names are not let through.
+        let passed_count = (0..1000)
+            .filter(|name_number| list_filter.may_have(format!("other_{name_number}").as_bytes()))
+            .count();
+        assert!(passed_count < 20, "{passed_count}");
+    }
 
     /// The tests eight bytes at a time give what a test of each byte
     /// gives: every byte, at every place, in texts of every length to 40.

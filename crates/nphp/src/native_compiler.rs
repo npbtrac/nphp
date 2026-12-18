@@ -5619,7 +5619,8 @@ fn emit_number_search(
 
 /// A frame's table of names, for the runtime's piece for variables
 /// found by name (`runtime/variable_names.rs`): how many names, the slot
-/// of the frame's hidden store, then for each name, sorted by its bytes,
+/// of the frame's hidden store, a filter of 128 bits (two of them for
+/// each name, from its hash), then for each name, sorted by its bytes,
 /// where its bytes are from the table's start, their length and its
 /// slot; then the names' bytes.
 fn create_name_table(variable_names: &ScopeNames, store_slot: u32) -> Vec<u8> {
@@ -5632,7 +5633,14 @@ fn create_name_table(variable_names: &ScopeNames, store_slot: u32) -> Vec<u8> {
     let mut table_bytes = Vec::new();
     table_bytes.extend_from_slice(&(sorted_names.len() as u32).to_le_bytes());
     table_bytes.extend_from_slice(&store_slot.to_le_bytes());
-    let mut name_offset = 8 + 12 * sorted_names.len();
+    let mut name_filter = 0u128;
+    for &(name_bytes, _) in &sorted_names {
+        let (first_place, second_place) =
+            crate::value_rules::find_filter_places(crate::value_rules::hash_name_bytes(name_bytes));
+        name_filter |= 1 << first_place | 1 << second_place;
+    }
+    table_bytes.extend_from_slice(&name_filter.to_le_bytes());
+    let mut name_offset = 24 + 12 * sorted_names.len();
     for &(name_bytes, variable_slot) in &sorted_names {
         table_bytes.extend_from_slice(&(name_offset as u32).to_le_bytes());
         table_bytes.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());

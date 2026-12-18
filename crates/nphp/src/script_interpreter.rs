@@ -3631,10 +3631,19 @@ impl<'run> ScriptInterpreter<'run> {
         let mut callee_cells = self.spare_frame_items.pop().unwrap_or_default();
         callee_cells.resize(frame_size, ScriptValue::NoValue);
         let parameter_count = direct_call.parameter_count as usize;
-        let argument_cells = &self.slot_cells[argument_range];
-        callee_cells[..parameter_count].clone_from_slice(&argument_cells[..parameter_count]);
-        callee_cells[frame_size - extra_count..]
-            .clone_from_slice(&argument_cells[parameter_count..]);
+        // The values are in temporary slots of their own, which nothing
+        // reads again: they are moved, with no copy.
+        let argument_cells = &mut self.slot_cells[argument_range];
+        let (parameter_cells, extra_cells) = argument_cells.split_at_mut(parameter_count);
+        let (callee_parameters, callee_rest) = callee_cells.split_at_mut(parameter_count);
+        let extra_start = callee_rest.len() - extra_count;
+        for (callee_cell, argument_cell) in callee_parameters
+            .iter_mut()
+            .zip(parameter_cells)
+            .chain(callee_rest[extra_start..].iter_mut().zip(extra_cells))
+        {
+            core::mem::swap(callee_cell, argument_cell);
+        }
         if let Some(count_slot) = direct_call.kept_count_slot {
             callee_cells[count_slot as usize] =
                 ScriptValue::IntegerNumber(i64::from(argument_count));
@@ -5102,6 +5111,14 @@ impl<'run> ScriptInterpreter<'run> {
                         (block_index, run_instruction_items, find_next_index!()),
                     ) {
                         go_into_block!(function_block);
+                    }
+                    if self.read_known_constant((
+                        target_slot,
+                        callee_slot,
+                        argument_slot,
+                        argument_count,
+                    )) {
+                        go_next!()
                     }
                     go_to_found!(self.run_general_step(
                         CodeInstruction::CallFound {
@@ -6683,6 +6700,46 @@ impl<'run> ScriptInterpreter<'run> {
         let is_found = self.check_function(view_argument(&checked_value), find_kind)?;
         self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
         Ok(())
+    }
+
+    /// `defined(name)` or `constant(name)` of a constant the script made,
+    /// its name a text as written (no `\\` first): the answer is written
+    /// in a few steps, and `true` given. Any other call is left for the
+    /// long way, which gives PHP's warnings and errors.
+    #[inline(never)]
+    fn read_known_constant(
+        &mut self,
+        (target_slot, callee_slot, argument_slot, argument_count): (u32, u32, u32, u32),
+    ) -> bool {
+        let ScriptValue::IntegerNumber(function_number) = self.slot_cells[callee_slot as usize]
+        else {
+            return false;
+        };
+        if argument_count != 1 || !matches!(function_number, DEFINED_FUNCTION | CONSTANT_FUNCTION) {
+            return false;
+        }
+        let ScriptValue::TextString(name_text) = &self.slot_cells[argument_slot as usize] else {
+            return false;
+        };
+        let name_bytes = name_text.find_bytes();
+        if name_bytes.first() == Some(&b'\\') {
+            return false;
+        }
+        let Some(found_value) = self
+            .shared_world
+            .borrow()
+            .constant_store
+            .find_value(name_bytes)
+        else {
+            return false;
+        };
+        let known_value = if function_number == DEFINED_FUNCTION {
+            ScriptValue::BooleanValue(true)
+        } else {
+            found_value
+        };
+        self.write_slot(target_slot, known_value);
+        true
     }
 
     /// Calls the function whose number is in `callee_slot` with the

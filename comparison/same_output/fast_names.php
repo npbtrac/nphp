@@ -158,6 +158,16 @@ echo 2 * $true_value, ' ', 2 * $false_value, ' ', $true_value + $true_value, ' '
     $false_value - $true_value, ' ', PHP_INT_MAX + $true_value, ' ', $true_value * PHP_INT_MIN, "\n";
 echo (__DIR__ . '/fast_names.php' === __FILE__) + 0, ' ', __LINE__ - __LINE__, "\n";
 
+// defined() and constant() of constants the script made, as written,
+// with a \ first, in another case, PHP's own, and none.
+define('MADE_' . rand(1, 1), 'made one');
+$made_name = 'MADE_1';
+for ($made_index = 0; $made_index < 2; $made_index++) {
+    echo defined($made_name) + 0, defined('\\' . $made_name) + 0, defined('made_1') + 0,
+        defined('PHP_INT_SIZE') + 0, defined('MADE_2') + 0, defined('true') + 0, ' ',
+        constant($made_name), ' ', constant('\\MADE_1'), ' ', constant('PHP_INT_MAX'), "\n";
+}
+
 function add_one($added_value) {
     return $added_value + 1;
 }
