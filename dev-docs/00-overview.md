@@ -608,6 +608,7 @@ long loop: the loop would show only how fast a file is the second time.
 |---|---|
 | `script-epic-12.php` | everything epic 12 built but `include`, in many cases: `rand`, `=`, `+`, `++`, `for`, `<`, `echo`, text outside the tags. Its numbers and loops are timed on their own too |
 | `script-epic-12-include.php` | `include`, on the 100 files of `parts-epic-12-include/`: 10 pages that include 3 blocks each, each with 2 items. Every file is included once, so nothing kept from an earlier include can help: 50 by written names, 50 by worked-out paths |
+| `script-epic-13.php` | everything epic 13 built, in many cases: floats, strings in both quotes, `true`, `false`, `null`, `-`, `*`, `/`, `%`, `.`, every comparison, `!`, `&&`, `\|\|`, `--`, `if`, `elseif`, `else`, `while`, comments, `echo` with several values. Floats are eighths, so their totals are exact in any order |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
 
 Every epic since epic 12 gets its own script, one at a time, with its own

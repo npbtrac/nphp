@@ -6,6 +6,9 @@
 $number_total = 0;
 $number_check = 0;
 $turn_count = 0;
+$mixed_total = 0.5;
+$mixed_check = 0.5;
+$label_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
     $first_number = rand(-1000000, -1) + rand(0, 1000000);
@@ -21,6 +24,23 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     echo $first_number;
     ?> first
 <?php
+    // Epic 13: floats, strings, comparisons, if, elseif, else, while, --.
+    $eighths = rand(-8000, 8000) / 8;
+    $mixed_total = $mixed_total + $eighths * 2 - 0.5;
+    $mixed_check = $mixed_check + $eighths + $eighths - 0.5;
+    $label_text = 'n' . $end_number . ' ' . $eighths;
+    if ($end_number == '1' && $eighths >= 0) {
+        $label_count++;
+    } elseif ($label_text < 'n3') {
+        $label_count--;
+    } else {
+        $label_count = $label_count + 2;
+    }
+    $while_index = rand(0, 3);
+    while ($while_index > 0) {
+        $while_index--;
+    }
+    echo $label_text, "\n";
     $turn_count++;
 }
 ?>
@@ -33,6 +53,8 @@ echo $number_check;
 ?>
 
 <?php
+echo $mixed_total, ' ', $mixed_check, "\n";
+echo $label_count, "\n";
 echo $turn_count;
 ?> <?php
 echo $turn_index;
