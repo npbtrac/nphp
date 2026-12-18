@@ -1738,6 +1738,95 @@ fn wrap_float(float_value: f64) -> i64 {
     }
 }
 
+/// A value as a number when PHP takes it as one with no message: a
+/// number, `true`, `false`, `null`, or a string that is a number with
+/// white space around it at most.
+#[inline(always)]
+pub fn read_plain_number(value_view: ValueView) -> Option<NumberValue> {
+    match value_view {
+        ValueView::IntegerNumber(integer_value) => Some(NumberValue::IntegerNumber(integer_value)),
+        ValueView::FloatNumber(float_value) => Some(NumberValue::FloatNumber(float_value)),
+        ValueView::BooleanValue(boolean_value) => {
+            Some(NumberValue::IntegerNumber(i64::from(boolean_value)))
+        }
+        ValueView::NullValue => Some(NumberValue::IntegerNumber(0)),
+        ValueView::TextBytes(text_bytes) => match parse_numeric_text(text_bytes) {
+            TextNumber::WholeText(number_value) => Some(number_value),
+            _ => None,
+        },
+    }
+}
+
+/// `left <operator> right` for `+`, `-`, `*` and `/` on two values that
+/// are numbers with no message ([`read_plain_number`]), when it gives a
+/// value; `None` sends it to [`compute_arithmetic`] (a failure, or a
+/// message to give). Both modes take this way first.
+#[inline(never)]
+pub fn compute_plain_numbers(
+    arithmetic_operator: ArithmeticOperator,
+    left_view: ValueView,
+    right_view: ValueView,
+) -> Option<NumberValue> {
+    if !matches!(
+        arithmetic_operator,
+        ArithmeticOperator::AddOperator
+            | ArithmeticOperator::SubtractOperator
+            | ArithmeticOperator::MultiplyOperator
+            | ArithmeticOperator::DivideOperator
+    ) {
+        return None;
+    }
+    compute_number_pair(
+        arithmetic_operator,
+        read_plain_number(left_view)?,
+        read_plain_number(right_view)?,
+    )
+}
+
+/// `left <operator> right` for `+`, `-`, `*` and `/` (any other operator
+/// gives `None`) on two numbers, when it gives a value with no message:
+/// `None` for a whole number past 64 bits or a division by 0.
+#[inline(always)]
+pub fn compute_number_pair(
+    arithmetic_operator: ArithmeticOperator,
+    left_number: NumberValue,
+    right_number: NumberValue,
+) -> Option<NumberValue> {
+    let as_float = |number_value| match number_value {
+        NumberValue::IntegerNumber(integer_value) => integer_value as f64,
+        NumberValue::FloatNumber(float_value) => float_value,
+    };
+    if let (NumberValue::IntegerNumber(left_integer), NumberValue::IntegerNumber(right_integer)) =
+        (left_number, right_number)
+    {
+        let integer_result = match arithmetic_operator {
+            ArithmeticOperator::AddOperator => left_integer.checked_add(right_integer),
+            ArithmeticOperator::SubtractOperator => left_integer.checked_sub(right_integer),
+            ArithmeticOperator::MultiplyOperator => left_integer.checked_mul(right_integer),
+            ArithmeticOperator::DivideOperator => match left_integer.checked_rem(right_integer)? {
+                0 => left_integer.checked_div(right_integer),
+                _ => {
+                    return Some(NumberValue::FloatNumber(
+                        left_integer as f64 / right_integer as f64,
+                    ));
+                }
+            },
+            _ => None,
+        };
+        // A whole number that doesn't fit 64 bits: the long way.
+        return integer_result.map(NumberValue::IntegerNumber);
+    }
+    let (left_float, right_float) = (as_float(left_number), as_float(right_number));
+    let float_result = match arithmetic_operator {
+        ArithmeticOperator::AddOperator => left_float + right_float,
+        ArithmeticOperator::SubtractOperator => left_float - right_float,
+        ArithmeticOperator::MultiplyOperator => left_float * right_float,
+        ArithmeticOperator::DivideOperator if right_float != 0.0 => left_float / right_float,
+        _ => return None,
+    };
+    Some(NumberValue::FloatNumber(float_result))
+}
+
 /// Room for a float's text: the longest is `-1.7976931348623E+308`.
 pub type FloatBuffer = [u8; 32];
 
@@ -1746,43 +1835,216 @@ pub type FloatBuffer = [u8; 32];
 /// `E` when the exponent is below -4 or above 14 (PHP's `zend_gcvt`).
 /// `INF` and `-INF` as they are; NAN can't be printed.
 pub fn format_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Result<&[u8], ()> {
-    let mut text_writer = BufferWriter {
-        buffer_bytes: float_buffer,
-        written_length: 0,
-    };
     if float_value.is_nan() {
         return Err(());
     }
+    let mut written_length = 0;
+    // The text is at most 21 bytes (`-1.7976931348623E+308`): it fits.
+    let mut push_bytes = |pushed_bytes: &[u8]| {
+        float_buffer[written_length..written_length + pushed_bytes.len()]
+            .copy_from_slice(pushed_bytes);
+        written_length += pushed_bytes.len();
+    };
+    if float_value.is_sign_negative() {
+        push_bytes(b"-");
+    }
     if float_value.is_infinite() {
-        let infinity_text = if float_value < 0.0 { "-INF" } else { "INF" };
-        let _ = text_writer.write_str(infinity_text);
-        let written_length = text_writer.written_length;
+        push_bytes(b"INF");
         return Ok(&float_buffer[..written_length]);
     }
     if float_value == 0.0 {
-        let zero_text = if float_value.is_sign_negative() {
-            "-0"
-        } else {
-            "0"
-        };
-        let _ = text_writer.write_str(zero_text);
-        let written_length = text_writer.written_length;
+        push_bytes(b"0");
         return Ok(&float_buffer[..written_length]);
     }
-    // 14 significant digits, correctly rounded: "d.ddddddddddddde<exp>".
+    // 14 significant digits, correctly rounded, as PHP rounds them.
+    let mut digit_bytes = [b'0'; 14];
+    let (digit_count, exponent_value) = match find_float_digits(float_value.abs()) {
+        Some((digit_number, exponent_value, keeps_zeros)) => {
+            write_fourteen_digits(digit_number, &mut digit_bytes);
+            let mut digit_count = digit_bytes.len();
+            while !keeps_zeros && digit_count > 1 && digit_bytes[digit_count - 1] == b'0' {
+                digit_count -= 1;
+            }
+            (digit_count, exponent_value)
+        }
+        None => find_slow_digits(float_value.abs(), &mut digit_bytes),
+    };
+    let digit_text = &digit_bytes[..digit_count];
+    // Where the point goes, counted from the first digit.
+    let point_position = exponent_value + 1;
+    if !(-3..=14).contains(&point_position) {
+        push_bytes(&digit_text[..1]);
+        push_bytes(b".");
+        push_bytes(if digit_count == 1 {
+            b"0"
+        } else {
+            &digit_text[1..]
+        });
+        push_bytes(if exponent_value < 0 { b"E-" } else { b"E+" });
+        let exponent_size = exponent_value.unsigned_abs() as usize;
+        if exponent_size >= 100 {
+            push_bytes(&[b'0' + (exponent_size / 100) as u8]);
+        }
+        if exponent_size >= 10 {
+            let pair_index = exponent_size % 100 * 2;
+            push_bytes(&DIGIT_PAIRS[pair_index..pair_index + 2]);
+        } else {
+            push_bytes(&[b'0' + exponent_size as u8]);
+        }
+    } else if point_position <= 0 {
+        push_bytes(b"0.");
+        push_bytes(&b"000"[..(-point_position) as usize]);
+        push_bytes(digit_text);
+    } else {
+        let whole_length = point_position as usize;
+        if digit_count <= whole_length {
+            push_bytes(digit_text);
+            push_bytes(&b"00000000000000"[..whole_length - digit_count]);
+        } else {
+            push_bytes(&digit_text[..whole_length]);
+            push_bytes(b".");
+            push_bytes(&digit_text[whole_length..]);
+        }
+    }
+    Ok(&float_buffer[..written_length])
+}
+
+/// The powers of ten that fit 128 bits, from 10^0 to 10^38.
+const TEN_POWERS: [u128; 39] = {
+    let mut power_items = [1u128; 39];
+    let mut power_index = 1;
+    while power_index < 39 {
+        power_items[power_index] = power_items[power_index - 1] * 10;
+        power_index += 1;
+    }
+    power_items
+};
+
+/// The 14 significant digits of a positive float, worked out exactly
+/// with whole numbers: the digits as one number from 10^13 to 10^14 - 1,
+/// the exponent of the first digit, and whether the zeros at the end
+/// stay. A half rounds to the even digit, as PHP's `zend_dtoa` does. PHP
+/// keeps the zeros when a whole number of 15 digits ends in 5 and rounds
+/// down (`120000000000005.0` prints `1.2000000000000E+14`). `None` for
+/// floats below 10^-9 or from 2^127, which take the slower way.
+fn find_float_digits(float_value: f64) -> Option<(u64, i32, bool)> {
+    let float_bits = float_value.to_bits();
+    let exponent_bits = ((float_bits >> 52) & 0x7FF) as i32;
+    if exponent_bits == 0 || exponent_bits == 0x7FF {
+        return None;
+    }
+    let mantissa_value = (float_bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    // The float is mantissa_value * 2^binary_shift.
+    let binary_shift = exponent_bits - 1075;
+    // floor(log10) of the float is this or one more.
+    let mut decimal_exponent = ((exponent_bits - 1023) * 78913) >> 18;
+    loop {
+        let (whole_part, half_order) =
+            scale_float(mantissa_value, binary_shift, 13 - decimal_exponent)?;
+        if whole_part >= 100_000_000_000_000 {
+            decimal_exponent += 1;
+            continue;
+        }
+        let mut digit_number = whole_part as u64;
+        let mut keeps_zeros = false;
+        match half_order {
+            core::cmp::Ordering::Greater => digit_number += 1,
+            core::cmp::Ordering::Equal if digit_number & 1 == 1 => digit_number += 1,
+            core::cmp::Ordering::Equal => keeps_zeros = decimal_exponent == 14,
+            core::cmp::Ordering::Less => {}
+        }
+        if digit_number == 100_000_000_000_000 {
+            digit_number = 10_000_000_000_000;
+            decimal_exponent += 1;
+        }
+        return Some((digit_number, decimal_exponent, keeps_zeros));
+    }
+}
+
+/// `mantissa_value * 2^binary_shift * 10^decimal_scale`: its whole part,
+/// and how what is left compares with a half. `None` when the numbers
+/// don't fit 128 bits.
+fn scale_float(
+    mantissa_value: u64,
+    binary_shift: i32,
+    decimal_scale: i32,
+) -> Option<(u128, core::cmp::Ordering)> {
+    if decimal_scale >= 0 {
+        if decimal_scale > 22 {
+            return None;
+        }
+        let scaled_number = u128::from(mantissa_value) * TEN_POWERS[decimal_scale as usize];
+        if binary_shift >= 0 {
+            if scaled_number.leading_zeros() <= binary_shift as u32 {
+                return None;
+            }
+            return Some((scaled_number << binary_shift, core::cmp::Ordering::Less));
+        }
+        let shift_count = (-binary_shift) as u32;
+        if shift_count >= 128 {
+            return None;
+        }
+        let left_part = scaled_number & ((1u128 << shift_count) - 1);
+        let half_part = 1u128 << (shift_count - 1);
+        return Some((scaled_number >> shift_count, left_part.cmp(&half_part)));
+    }
+    if -decimal_scale > 38 {
+        return None;
+    }
+    let ten_power = TEN_POWERS[(-decimal_scale) as usize];
+    let (whole_number, divisor_number) = if binary_shift >= 0 {
+        if u128::from(mantissa_value).leading_zeros() <= binary_shift as u32 {
+            return None;
+        }
+        (u128::from(mantissa_value) << binary_shift, ten_power)
+    } else {
+        let shift_count = (-binary_shift) as u32;
+        if ten_power.leading_zeros() <= shift_count {
+            return None;
+        }
+        (u128::from(mantissa_value), ten_power << shift_count)
+    };
+    let (whole_part, left_part) = if whole_number >> 64 == 0 && divisor_number >> 64 == 0 {
+        let (small_number, small_divisor) = (whole_number as u64, divisor_number as u64);
+        (
+            u128::from(small_number / small_divisor),
+            u128::from(small_number % small_divisor),
+        )
+    } else {
+        (whole_number / divisor_number, whole_number % divisor_number)
+    };
+    Some((whole_part, (left_part * 2).cmp(&divisor_number)))
+}
+
+/// A number from 10^13 to 10^14 - 1 as its 14 digits.
+fn write_fourteen_digits(digit_number: u64, digit_bytes: &mut [u8; 14]) {
+    let mut left_number = digit_number;
+    let mut write_offset = digit_bytes.len();
+    while write_offset > 0 {
+        let pair_index = (left_number % 100) as usize * 2;
+        left_number /= 100;
+        write_offset -= 2;
+        digit_bytes[write_offset] = DIGIT_PAIRS[pair_index];
+        digit_bytes[write_offset + 1] = DIGIT_PAIRS[pair_index + 1];
+    }
+}
+
+/// The 14 significant digits of a positive float that
+/// [`find_float_digits`] can't work out, by Rust's formatting: how many
+/// there are without the zeros at the end, and the exponent of the first.
+fn find_slow_digits(float_value: f64, digit_bytes: &mut [u8; 14]) -> (usize, i32) {
     let mut scientific_buffer = [0u8; 40];
     let mut scientific_writer = BufferWriter {
         buffer_bytes: &mut scientific_buffer,
         written_length: 0,
     };
-    let _ = write!(scientific_writer, "{:.13e}", float_value.abs());
+    let _ = write!(scientific_writer, "{:.13e}", float_value);
     let scientific_length = scientific_writer.written_length;
     let scientific_text = &scientific_buffer[..scientific_length];
     let exponent_offset = scientific_text
         .iter()
         .position(|&text_byte| text_byte == b'e')
         .unwrap_or(scientific_length);
-    let mut digit_bytes = [0u8; 14];
     let mut digit_count = 0;
     for &text_byte in &scientific_text[..exponent_offset] {
         if text_byte.is_ascii_digit() && digit_count < digit_bytes.len() {
@@ -1793,48 +2055,12 @@ pub fn format_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Result<
     while digit_count > 1 && digit_bytes[digit_count - 1] == b'0' {
         digit_count -= 1;
     }
-    let digit_text = core::str::from_utf8(&digit_bytes[..digit_count]).unwrap_or("0");
-    let exponent_value = parse_exponent(&scientific_text[exponent_offset + 1..]);
-    // Where the point goes, counted from the first digit.
-    let point_position = exponent_value + 1;
-    if float_value < 0.0 {
-        let _ = text_writer.write_str("-");
-    }
-    if !(-3..=14).contains(&point_position) {
-        let _ = text_writer.write_str(&digit_text[..1]);
-        let _ = text_writer.write_str(".");
-        let _ = text_writer.write_str(if digit_count == 1 {
-            "0"
-        } else {
-            &digit_text[1..]
-        });
-        let exponent_sign = if exponent_value < 0 { '-' } else { '+' };
-        let _ = write!(
-            text_writer,
-            "E{exponent_sign}{}",
-            exponent_value.unsigned_abs()
-        );
-    } else if point_position <= 0 {
-        let _ = text_writer.write_str("0.");
-        for _ in 0..-point_position {
-            let _ = text_writer.write_str("0");
-        }
-        let _ = text_writer.write_str(digit_text);
+    let exponent_value = if exponent_offset < scientific_length {
+        parse_exponent(&scientific_text[exponent_offset + 1..])
     } else {
-        let whole_length = point_position as usize;
-        if digit_count <= whole_length {
-            let _ = text_writer.write_str(digit_text);
-            for _ in digit_count..whole_length {
-                let _ = text_writer.write_str("0");
-            }
-        } else {
-            let _ = text_writer.write_str(&digit_text[..whole_length]);
-            let _ = text_writer.write_str(".");
-            let _ = text_writer.write_str(&digit_text[whole_length..]);
-        }
-    }
-    let written_length = text_writer.written_length;
-    Ok(&float_buffer[..written_length])
+        0
+    };
+    (digit_count, exponent_value)
 }
 
 fn parse_exponent(exponent_text: &[u8]) -> i32 {
@@ -3232,10 +3458,121 @@ mod value_rules_tests {
             (0.1, "0.1"),
             (100.0, "100"),
             (1.2345678901234568, "1.2345678901235"),
+            // A half goes to the even digit; a whole number of 15 digits
+            // that rounds down that way keeps its zeros, as in PHP.
+            (100_000_000_000_005.0, "1.0000000000000E+14"),
+            (120_000_000_000_005.0, "1.2000000000000E+14"),
+            (120_000_000_000_015.0, "1.2000000000002E+14"),
+            (100_000_000_000_004.0, "1.0E+14"),
+            (199_999_999_999_996.0, "2.0E+14"),
+            (999_999_999_999_995.0, "1.0E+15"),
+            (10_000_000_000_000.5, "10000000000000"),
+            (1_000_000_000_000.25, "1000000000000.2"),
+            (1e-9, "1.0E-9"),
+            (3.5e38, "3.5E+38"),
         ] {
             assert_eq!(format_text(float_value), php_text, "{float_value:e}");
         }
         assert_eq!(format_text(f64::NAN), "(NAN)");
+    }
+
+    /// The fast way to the 14 digits and Rust's exact formatting agree,
+    /// apart from the zeros PHP keeps after a half (see
+    /// `find_float_digits`).
+    #[test]
+    fn finds_digits_as_exact_formatting() {
+        let mut random_state = 0x9E37_79B9_7F4A_7C15_u64;
+        for _ in 0..200_000 {
+            random_state ^= random_state << 13;
+            random_state ^= random_state >> 7;
+            random_state ^= random_state << 17;
+            let float_value = f64::from_bits(random_state >> 1);
+            if !float_value.is_finite() || float_value == 0.0 {
+                continue;
+            }
+            let Some((digit_number, exponent_value, keeps_zeros)) = find_float_digits(float_value)
+            else {
+                continue;
+            };
+            let mut fast_bytes = [b'0'; 14];
+            write_fourteen_digits(digit_number, &mut fast_bytes);
+            let mut fast_count = 14;
+            while !keeps_zeros && fast_count > 1 && fast_bytes[fast_count - 1] == b'0' {
+                fast_count -= 1;
+            }
+            let mut slow_bytes = [b'0'; 14];
+            let (slow_count, slow_exponent) = find_slow_digits(float_value, &mut slow_bytes);
+            assert_eq!(
+                (&fast_bytes[..fast_count], exponent_value),
+                (&slow_bytes[..slow_count], slow_exponent),
+                "{float_value:e}"
+            );
+        }
+    }
+
+    /// The same on floats where the fast way works (10^-9 to 2^127):
+    /// random ones, powers of ten and their neighbours, and whole
+    /// numbers of 15 to 23 digits that end in 5 (ties).
+    #[test]
+    fn finds_digits_in_the_fast_range() {
+        let check_float = |float_value: f64| {
+            let Some((digit_number, exponent_value, keeps_zeros)) = find_float_digits(float_value)
+            else {
+                panic!("no fast digits for {float_value:e}");
+            };
+            let mut fast_bytes = [b'0'; 14];
+            write_fourteen_digits(digit_number, &mut fast_bytes);
+            let mut fast_count = 14;
+            while !keeps_zeros && fast_count > 1 && fast_bytes[fast_count - 1] == b'0' {
+                fast_count -= 1;
+            }
+            let mut slow_bytes = [b'0'; 14];
+            let (slow_count, slow_exponent) = find_slow_digits(float_value, &mut slow_bytes);
+            let slow_count = if keeps_zeros { 14 } else { slow_count };
+            assert_eq!(
+                (&fast_bytes[..fast_count], exponent_value),
+                (&slow_bytes[..slow_count], slow_exponent),
+                "{float_value:e}"
+            );
+        };
+        let mut random_state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next_random = || {
+            random_state ^= random_state << 13;
+            random_state ^= random_state >> 7;
+            random_state ^= random_state << 17;
+            random_state
+        };
+        for _ in 0..300_000 {
+            let random_bits = next_random();
+            // A biased exponent from 2^-29 (below 10^-9 is 2^-30) to 2^126
+            // (a float from 2^127 has 128 bits once shifted).
+            let exponent_bits = 1023 - 29 + (random_bits >> 52) % 156;
+            check_float(f64::from_bits(
+                (exponent_bits << 52) | (random_bits & ((1 << 52) - 1)),
+            ));
+        }
+        for power_index in -8..=38 {
+            let power_value = 10f64.powi(power_index);
+            if power_value >= 2f64.powi(127) {
+                continue;
+            }
+            for neighbour_value in [
+                power_value,
+                f64::from_bits(power_value.to_bits() - 1),
+                f64::from_bits(power_value.to_bits() + 1),
+            ] {
+                check_float(neighbour_value);
+            }
+        }
+        for digit_count in 15..=23 {
+            for _ in 0..2_000 {
+                let base_value = 10f64.powi(digit_count - 1);
+                let whole_value =
+                    (base_value * (1.0 + (next_random() % 9_000) as f64 / 1_000.0)).round();
+                check_float(whole_value);
+                check_float(whole_value + 5.0);
+            }
+        }
     }
 
     /// Strings as numbers: `php -n` 8.5.13 adds 0 to each without a

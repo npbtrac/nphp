@@ -608,6 +608,7 @@ long loop: the loop would show only how fast a file is the second time.
 |---|---|
 | `script-epic-12.php` | everything epic 12 built but `include`, in many cases: `rand`, `=`, `+`, `++`, `for`, `<`, `echo`, text outside the tags. Its numbers and loops are timed on their own too |
 | `script-epic-12-include.php` | `include`, on the 100 files of `parts-epic-12-include/`: 10 pages that include 3 blocks each, each with 2 items. Every file is included once, so nothing kept from an earlier include can help: 50 by written names, 50 by worked-out paths |
+| `script-epic-13.php` | everything epic 13 built, in many cases: floats, strings in both quotes, `true`, `false`, `null`, `-`, `*`, `/`, `%`, `.`, every comparison, `!`, `&&`, `\|\|`, `--`, `if`, `elseif`, `else`, `while`, comments, `echo` with several values. Floats are eighths, so their totals are exact in any order |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
 
 Every epic since epic 12 gets its own script, one at a time, with its own
@@ -671,23 +672,31 @@ with PHP:
 cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
-On one machine (Dec 18, 2026, averages of 3 rounds, an Intel i5-10400) it
-gave:
+On one machine (Dec 18, 2026, after improvement 13.1, averages of 3
+rounds, an Intel i5-10400) it gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 994 ms, 16,983 KiB | 330 ms, 2,768 KiB (33.2% and 16.3% of PHP's) | 100 ms, 208 KiB (10.1% and 1.2%) |
-| the whole script | 2,391 ms, 17,016 KiB | 397 ms, 2,824 KiB (16.6% and 16.6%) | 124 ms, 276 KiB (5.2% and 1.6%) |
-| `script-epic-12-include.php` | 8.49 ms, 16,995 KiB | 1.79 ms, 2,967 KiB (21.1% and 17.5%) | 0.92 ms, 1,221 KiB (10.9% and 7.2%) |
-| `script-overall.php` | 1,185 ms, 16,928 KiB | 117 ms, 2,771 KiB (9.9% and 16.4%) | 38 ms, 243 KiB (3.2% and 1.4%) |
+| `script-epic-12.php`, only numbers and loops | 1,011 ms, 16,951 KiB | 326 ms, 3,777 KiB (32.2% and 22.3% of PHP's) | 103 ms, 215 KiB (10.2% and 1.3%) |
+| the whole script | 2,407 ms, 17,004 KiB | 409 ms, 3,839 KiB (17.0% and 22.6%) | 124 ms, 281 KiB (5.2% and 1.7%) |
+| `script-epic-12-include.php` | 8.38 ms, 17,079 KiB | 1.70 ms, 3,977 KiB (20.3% and 23.3%) | 0.91 ms, 1,237 KiB (10.9% and 7.2%) |
+| `script-epic-13.php` | 5,634 ms, 17,103 KiB | 1,674 ms, 3,911 KiB (29.7% and 22.9%) | 1,006 ms, 329 KiB (17.9% and 1.9%) |
+| `script-overall.php` | 2,672 ms, 16,943 KiB | 373 ms, 3,803 KiB (13.9% and 22.4%) | 199 ms, 260 KiB (7.4% and 1.5%) |
+
+Most of interpreter mode's memory is its own program's code, which Linux
+counts once its pages are read. How Linux keeps a program's file in
+memory changes that count: on this machine, after many runs, the same
+program counts about 1 MiB more than a fresh copy of it (2,650 KiB for
+`script-overall.php` over 40 runs of a fresh copy, as before improvement
+13.1).
 
 Most of PHP's time for `script-epic-12-include.php` is PHP starting. Less
 the time of a script that only prints 1, its 100 includes take about
 2.0 ms in PHP, 1.4 ms in interpreter mode and 0.8 ms in compiler mode
 (averages of 300 runs, by hand).
 
-The scripts' programs are 184,608, 1,446,728 (it carries nphp's
-interpreter, for the worked-out paths) and 149,696 bytes.
+The scripts' compiled programs are 188,864, 1,465,136 (it carries nphp's
+interpreter, for the worked-out paths), 230,600 and 165,184 bytes.
 
 What makes compiled loops fast (improvement 12.1):
 
@@ -730,6 +739,40 @@ What makes the first `include` of a file fast (improvement 12.1):
 - a file with text outside the tags is read straight into instructions too;
 - a file included by a written name is turned into instructions one at a
   time, and its tree is freed right after.
+
+What makes floats, strings and values of several types fast
+(improvement 13.1):
+
+- a float's 14 digits are worked out with whole numbers of 128 bits
+  (`find_float_digits` in `value_rules.rs`), exactly and with a half
+  rounded to the even digit, as PHP's `zend_dtoa` does, in place of
+  Rust's formatting; floats under 10^-9 or from 2^128 on take the long
+  way. The text is written byte by byte, with no formatting machinery.
+  Both modes share it. A test compares the two ways on 200,000 random
+  floats;
+- a chain of `.` with three parts or more is one instruction that joins
+  up to 8 parts at once, with each written part already joined to the
+  next; it keeps PHP's order: a part that runs code, or a variable that
+  may be unset, still comes at its turn (`compile_join_chain` in
+  `script_bytecode.rs`). In interpreter mode, `$a = $b . $c` is one step
+  of its own (`JoinTwoParts`), and floats, `true`, `false` and `null` are
+  turned into text on the stack;
+- `+`, `-`, `*` and `/` on values that PHP takes as numbers with no
+  message (`true`, `false`, `null`, a string that is a number) take one
+  short way in both modes (`compute_plain_numbers`) before the general
+  one. A written constant of that kind is a number from the start: in
+  interpreter mode a step holds it (`ArithmeticKnown`), and in compiler
+  mode it is written into the machine code like a written float, so the
+  code of whole numbers and floats does the work;
+- in compiler mode, `++` and `--` on a float, and `/` of a negative
+  whole number by a power of two, are done in the machine code.
+- in interpreter mode, a comparison of a whole number with a float, or of
+  two floats, is worked out in the step (as floats, as PHP does), and any
+  other pair of values goes straight to the rules of comparing
+  (`compare_present_cells`), without the general way's setup. Copying a
+  written string, float, `true`, `false` or `null` (`CopyConstant`), `!`
+  on a variable (`NotSlot`) and `+` with `true`, `false`, `null` or a
+  string that is a number are steps of their own too.
 
 What makes reading new code fast (epic 17, story 7):
 

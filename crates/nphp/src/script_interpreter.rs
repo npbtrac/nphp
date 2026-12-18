@@ -59,12 +59,12 @@ use crate::value_rules::{
     STACK_LIMIT_MESSAGE, StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
     USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value,
     check_argument_position, check_own_count, check_special_name, check_unset_offset,
-    combine_text_bytes, compare_loosely, compare_values, compute_arithmetic, convert_error_level,
-    convert_exit_argument, convert_time_limit, convert_to_integer_argument,
-    convert_to_text_argument, find_container_failure, find_log_target, find_named_constant,
-    find_named_function, find_own_name, find_text_offset, find_usage_value, find_user_level,
-    format_integer, format_value, increment_text, is_text_operation, measure_text_operation,
-    step_value, test_condition, warn_other_container,
+    combine_text_bytes, compare_loosely, compare_values, compute_arithmetic, compute_number_pair,
+    compute_plain_numbers, convert_error_level, convert_exit_argument, convert_time_limit,
+    convert_to_integer_argument, convert_to_text_argument, find_container_failure, find_log_target,
+    find_named_constant, find_named_function, find_own_name, find_text_offset, find_usage_value,
+    find_user_level, format_float, format_integer, format_value, increment_text, is_text_operation,
+    measure_text_operation, read_plain_number, step_value, test_condition, warn_other_container,
 };
 
 #[path = "number_steps.rs"]
@@ -440,6 +440,7 @@ fn prepare_bytecode(
                 &direct_call_items,
                 joined_range,
             );
+            add_number_constants(&mut run_instruction_items, &bytecode_program.constant_items);
             if has_joined_steps {
                 add_character_jumps(
                     &mut run_instruction_items,
@@ -1559,6 +1560,29 @@ enum RunInstruction {
         left_slot: u32,
         right_number: i64,
     },
+    /// `target = $left <operator> <constant>`, or, when it `is_turned`,
+    /// `<constant> <operator> $left`, with a constant that is not a whole
+    /// number: at once for numbers when one of them is a float.
+    ArithmeticItem {
+        arithmetic_operator: ArithmeticOperator,
+        is_turned: bool,
+        target_slot: u32,
+        left_slot: u32,
+        constant_index: u32,
+    },
+    /// An [`RunInstruction::ArithmeticItem`] whose constant is `true`,
+    /// `false`, `null` or a string that is a number: its number, read
+    /// once ([`add_number_constants`]).
+    ArithmeticKnown {
+        arithmetic_operator: ArithmeticOperator,
+        is_turned: bool,
+        target_slot: u32,
+        left_slot: u32,
+        constant_index: u32,
+        /// The number's bits: a float's when `is_float_constant`.
+        constant_bits: u64,
+        is_float_constant: bool,
+    },
     /// `target = rand(low, high)` with constant bounds: the range is
     /// measured once ([`measure_range`]).
     RandomFrom {
@@ -1647,6 +1671,14 @@ enum RunInstruction {
         part_items: [PartOperand; JOINED_PART_COUNT],
         part_count: u8,
         is_target_read: bool,
+    },
+    /// `target = <left> . <right>` with two slots or constants: at once
+    /// when each is a string, a number, `true`, `false` or `null`. Not for
+    /// `$a .= ...`, whose string grows where it is.
+    JoinTwoParts {
+        target_slot: u32,
+        left_part: PartOperand,
+        right_part: PartOperand,
     },
     /// Goes to `target_index`.
     JumpAlways { target_index: u32 },
@@ -1847,6 +1879,15 @@ enum RunInstruction {
     },
     /// `target = <value>`: a copy of a variable or a constant.
     CopySlot { target_slot: u32, source_slot: u32 },
+    /// `target = <constant>`: a copy of a value written in the script
+    /// (a string, a float, `true`, `false` or `null`).
+    CopyConstant {
+        target_slot: u32,
+        constant_index: u32,
+    },
+    /// `target = !$source`, at once when the source is `true`, `false`,
+    /// `null` or a whole number.
+    NotSlot { target_slot: u32, source_slot: u32 },
     /// A [`RunInstruction::ModuloNumber`] into a slot, a copy of that
     /// slot (a value passed to a function copied in its place), and a
     /// [`RunInstruction::ModuloCompareJump`] of the copy that keeps no
@@ -2163,40 +2204,55 @@ impl CompareTest {
                 compare_text_values(self.comparison_operator, left_text, right_text)
                     == self.is_jump_when(),
             ),
-            (ScriptValue::FloatNumber(left_number), ScriptValue::FloatNumber(right_number)) => {
-                let is_true = match self.comparison_operator {
-                    ComparisonOperator::IsEqual | ComparisonOperator::IsIdentical => {
-                        left_number == right_number
-                    }
-                    ComparisonOperator::NotEqual | ComparisonOperator::NotIdentical => {
-                        left_number != right_number
-                    }
-                    ComparisonOperator::IsLess => left_number < right_number,
-                    ComparisonOperator::IsLessOrEqual => left_number <= right_number,
-                    ComparisonOperator::IsGreater => left_number > right_number,
-                    ComparisonOperator::IsGreaterOrEqual => left_number >= right_number,
-                };
-                Some(is_true == self.is_jump_when())
-            }
-            _ => self.test_other_jump(left_cell, right_cell),
+            _ => compare_present_cells(self.comparison_operator, left_cell, right_cell)
+                .map(|is_true| is_true == self.is_jump_when()),
         }
-    }
-
-    /// The same for the other types.
-    #[inline(never)]
-    fn test_other_jump(self, left_cell: &ScriptValue, right_cell: &ScriptValue) -> Option<bool> {
-        Some(
-            compare_values(
-                self.comparison_operator,
-                view_value(left_cell)?,
-                view_value(right_cell)?,
-            ) == self.is_jump_when(),
-        )
     }
 
     fn is_jump_when(self) -> bool {
         self.jump_mask & JUMP_WHEN_BIT != 0
     }
+}
+
+/// `left <operator> right` on two values, when both are there; `None`
+/// when one is a variable with no value, which warns. A whole number and
+/// a float, or two floats, are compared here as PHP compares them (as
+/// floats, and NAN equal to nothing); the other types by
+/// [`compare_values`].
+#[inline(never)]
+fn compare_present_cells(
+    comparison_operator: ComparisonOperator,
+    left_cell: &ScriptValue,
+    right_cell: &ScriptValue,
+) -> Option<bool> {
+    let (left_float, right_float, is_same_type) = match (left_cell, right_cell) {
+        (ScriptValue::FloatNumber(left_float), ScriptValue::FloatNumber(right_float)) => {
+            (*left_float, *right_float, true)
+        }
+        (ScriptValue::IntegerNumber(left_integer), ScriptValue::FloatNumber(right_float)) => {
+            (*left_integer as f64, *right_float, false)
+        }
+        (ScriptValue::FloatNumber(left_float), ScriptValue::IntegerNumber(right_integer)) => {
+            (*left_float, *right_integer as f64, false)
+        }
+        _ => {
+            return Some(compare_values(
+                comparison_operator,
+                view_value(left_cell)?,
+                view_value(right_cell)?,
+            ));
+        }
+    };
+    Some(match comparison_operator {
+        ComparisonOperator::IsEqual => left_float == right_float,
+        ComparisonOperator::NotEqual => left_float != right_float,
+        ComparisonOperator::IsIdentical => is_same_type && left_float == right_float,
+        ComparisonOperator::NotIdentical => !(is_same_type && left_float == right_float),
+        ComparisonOperator::IsLess => left_float < right_float,
+        ComparisonOperator::IsLessOrEqual => left_float <= right_float,
+        ComparisonOperator::IsGreater => left_float > right_float,
+        ComparisonOperator::IsGreaterOrEqual => left_float >= right_float,
+    })
 }
 
 /// What an `if` or its `else` does, inside a step that joins it with the
@@ -3137,7 +3193,7 @@ impl<'run> ScriptInterpreter<'run> {
             core::mem::take(&mut self.slot_cells[target_slot as usize])
         };
         let mut number_buffers =
-            [const { core::mem::MaybeUninit::<[u8; 20]>::uninit() }; JOINED_PART_COUNT];
+            [const { core::mem::MaybeUninit::<[u8; 32]>::uninit() }; JOINED_PART_COUNT];
         let mut text_items: [&[u8]; JOINED_PART_COUNT] = [b""; JOINED_PART_COUNT];
         let mut joined_length = 0;
         let mut is_known = true;
@@ -3153,8 +3209,24 @@ impl<'run> ScriptInterpreter<'run> {
             *text_item = match part_value {
                 Some(ScriptValue::TextString(text_value)) => text_value.find_bytes(),
                 Some(ScriptValue::IntegerNumber(integer_value)) => {
-                    format_integer(*integer_value, number_buffer.write([0; 20]))
+                    let (integer_buffer, _) = number_buffer
+                        .write([0; 32])
+                        .split_first_chunk_mut::<20>()
+                        .expect("20 bytes");
+                    format_integer(*integer_value, integer_buffer)
                 }
+                Some(ScriptValue::FloatNumber(float_value)) => {
+                    match format_float(*float_value, number_buffer.write([0; 32])) {
+                        Ok(float_text) => float_text,
+                        // NAN warns: the long way.
+                        Err(()) => {
+                            is_known = false;
+                            break;
+                        }
+                    }
+                }
+                Some(ScriptValue::BooleanValue(true)) => b"1",
+                Some(ScriptValue::BooleanValue(false) | ScriptValue::NullValue) => b"",
                 _ => {
                     is_known = false;
                     break;
@@ -3694,6 +3766,20 @@ impl<'run> ScriptInterpreter<'run> {
                         self.write_number(target_slot, number_value);
                         go_next!()
                     }
+                    // `true`, `false`, `null` and strings that are numbers
+                    // with no message, then the general way.
+                    (left_value, right_value)
+                        if let (Some(left_view), Some(right_view)) =
+                            (view_value(left_value), view_value(right_value))
+                            && let Some(number_value) = compute_plain_numbers(
+                                ArithmeticOperator::AddOperator,
+                                left_view,
+                                right_view,
+                            ) =>
+                    {
+                        self.write_number(target_slot, number_value);
+                        go_next!()
+                    }
                     _ => self.compute_general(
                         ArithmeticOperator::AddOperator,
                         target_slot,
@@ -3730,6 +3816,92 @@ impl<'run> ScriptInterpreter<'run> {
                         ValueOperand::SlotValue(right_slot),
                     ),
                 },
+                RunInstruction::ArithmeticKnown {
+                    arithmetic_operator,
+                    is_turned,
+                    target_slot,
+                    left_slot,
+                    constant_index,
+                    constant_bits,
+                    is_float_constant,
+                } => {
+                    let constant_number = if is_float_constant {
+                        NumberValue::FloatNumber(f64::from_bits(constant_bits))
+                    } else {
+                        NumberValue::IntegerNumber(constant_bits as i64)
+                    };
+                    let slot_number = match self.slot_cells[left_slot as usize] {
+                        ScriptValue::IntegerNumber(integer_value) => {
+                            Some(NumberValue::IntegerNumber(integer_value))
+                        }
+                        ScriptValue::FloatNumber(float_value) => {
+                            Some(NumberValue::FloatNumber(float_value))
+                        }
+                        _ => None,
+                    };
+                    let number_result = slot_number.and_then(|slot_number| {
+                        if is_turned {
+                            compute_number_pair(arithmetic_operator, constant_number, slot_number)
+                        } else {
+                            compute_number_pair(arithmetic_operator, slot_number, constant_number)
+                        }
+                    });
+                    if let Some(number_value) = number_result {
+                        self.write_number(target_slot, number_value);
+                        go_next!()
+                    }
+                    let (slot_operand, constant_operand) = (
+                        ValueOperand::SlotValue(left_slot),
+                        ValueOperand::ConstantItem(constant_index),
+                    );
+                    let (left_operand, right_operand) = if is_turned {
+                        (constant_operand, slot_operand)
+                    } else {
+                        (slot_operand, constant_operand)
+                    };
+                    self.compute_general(
+                        arithmetic_operator,
+                        target_slot,
+                        left_operand,
+                        right_operand,
+                    )
+                }
+                RunInstruction::ArithmeticItem {
+                    arithmetic_operator,
+                    is_turned,
+                    target_slot,
+                    left_slot,
+                    constant_index,
+                } => {
+                    let (slot_value, constant_value) = (
+                        &self.slot_cells[left_slot as usize],
+                        &self.constant_values[constant_index as usize],
+                    );
+                    let float_result = if is_turned {
+                        compute_floats(arithmetic_operator, constant_value, slot_value)
+                    } else {
+                        compute_floats(arithmetic_operator, slot_value, constant_value)
+                    };
+                    if let Some(number_value) = float_result {
+                        self.write_number(target_slot, number_value);
+                        go_next!()
+                    }
+                    let (slot_operand, constant_operand) = (
+                        ValueOperand::SlotValue(left_slot),
+                        ValueOperand::ConstantItem(constant_index),
+                    );
+                    let (left_operand, right_operand) = if is_turned {
+                        (constant_operand, slot_operand)
+                    } else {
+                        (slot_operand, constant_operand)
+                    };
+                    self.compute_general(
+                        arithmetic_operator,
+                        target_slot,
+                        left_operand,
+                        right_operand,
+                    )
+                }
                 RunInstruction::ArithmeticConstant {
                     arithmetic_operator,
                     target_slot,
@@ -3884,6 +4056,15 @@ impl<'run> ScriptInterpreter<'run> {
                         self.write_number(target_slot, number_value);
                         go_next!()
                     }
+                    _ if let Some(number_value) = compute_floats(
+                        ArithmeticOperator::DivideOperator,
+                        &self.slot_cells[left_slot as usize],
+                        &ScriptValue::IntegerNumber(i64::from(divisor_number)),
+                    ) =>
+                    {
+                        self.write_number(target_slot, number_value);
+                        go_next!()
+                    }
                     _ => self.compute_general(
                         ArithmeticOperator::DivideOperator,
                         target_slot,
@@ -3948,6 +4129,38 @@ impl<'run> ScriptInterpreter<'run> {
                     // The `%` as it is, then the jump after it.
                     _ => self.compute_modulo(target_slot, left_slot, divisor_number),
                 },
+                RunInstruction::CopyConstant {
+                    target_slot,
+                    constant_index,
+                } => {
+                    let copied_value = self.constant_values[constant_index as usize].clone();
+                    self.write_slot(target_slot, copied_value);
+                    go_next!()
+                }
+                RunInstruction::NotSlot {
+                    target_slot,
+                    source_slot,
+                } => {
+                    let is_false = match self.slot_cells[source_slot as usize] {
+                        ScriptValue::BooleanValue(boolean_value) => Some(!boolean_value),
+                        ScriptValue::NullValue => Some(true),
+                        ScriptValue::IntegerNumber(integer_value) => Some(integer_value == 0),
+                        _ => None,
+                    };
+                    match is_false {
+                        Some(not_result) => {
+                            self.write_slot(target_slot, ScriptValue::BooleanValue(not_result));
+                            go_next!()
+                        }
+                        None => go_to_found!(self.run_general_step(
+                            CodeInstruction::NotValue {
+                                target_slot,
+                                source_operand: ValueOperand::SlotValue(source_slot),
+                            },
+                            find_next_index!(),
+                        )),
+                    }
+                }
                 RunInstruction::CopySlot {
                     target_slot,
                     source_slot,
@@ -3974,6 +4187,17 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                     (Some(old_number), StepDirection::StepDown) if old_number > i64::MIN => {
                         self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number - 1));
+                        go_next!()
+                    }
+                    _ if let ScriptValue::FloatNumber(old_number) =
+                        self.slot_cells[variable_slot as usize] =>
+                    {
+                        let new_number = match step_direction {
+                            StepDirection::StepUp => old_number + 1.0,
+                            StepDirection::StepDown => old_number - 1.0,
+                        };
+                        self.slot_cells[variable_slot as usize] =
+                            ScriptValue::FloatNumber(new_number);
                         go_next!()
                     }
                     _ => self
@@ -4331,6 +4555,14 @@ impl<'run> ScriptInterpreter<'run> {
                             target_index
                         )
                     }
+                    None if let Some(is_true) = compare_present_cells(
+                        comparison_operator,
+                        &self.slot_cells[left_slot as usize],
+                        &self.slot_cells[right_slot as usize],
+                    ) =>
+                    {
+                        go_to_if!(is_true == jump_when, target_index)
+                    }
                     None => match self.compare_slots(comparison_operator, left_slot, right_slot) {
                         Ok(is_true) => go_to_if!(is_true == jump_when, target_index),
                         Err(instruction_failure) => Err(instruction_failure),
@@ -4363,6 +4595,15 @@ impl<'run> ScriptInterpreter<'run> {
                 ) {
                     Some((left_number, right_number)) => {
                         let is_true = is_jump_taken(true_mask, left_number, right_number);
+                        self.write_slot(target_slot, ScriptValue::BooleanValue(is_true));
+                        go_next!()
+                    }
+                    None if let Some(is_true) = compare_present_cells(
+                        comparison_operator,
+                        &self.slot_cells[left_slot as usize],
+                        &self.slot_cells[right_slot as usize],
+                    ) =>
+                    {
                         self.write_slot(target_slot, ScriptValue::BooleanValue(is_true));
                         go_next!()
                     }
@@ -4676,6 +4917,27 @@ impl<'run> ScriptInterpreter<'run> {
                 | RunInstruction::WriteCharacter { .. }
                 | RunInstruction::JoinParts { .. } => {
                     go_to_found!(self.run_text_step(run_instruction, find_next_index!()))
+                }
+                RunInstruction::JoinTwoParts {
+                    target_slot,
+                    left_part,
+                    right_part,
+                } => {
+                    let is_target_read = left_part.find_slot() == Some(target_slot)
+                        || right_part.find_slot() == Some(target_slot);
+                    if self.join_known_parts(target_slot, &[left_part, right_part], is_target_read)
+                    {
+                        Ok(())
+                    } else {
+                        go_to_found!(self.run_general_step(
+                            CodeInstruction::JoinValues {
+                                target_slot,
+                                left_operand: left_part.find_operand().expect("a part"),
+                                right_operand: right_part.find_operand().expect("a part"),
+                            },
+                            find_next_index!(),
+                        ))
+                    }
                 }
                 RunInstruction::EchoSlot { slot_index } => {
                     if let ScriptValue::IntegerNumber(echo_number) =
@@ -6927,6 +7189,12 @@ impl<'run> ScriptInterpreter<'run> {
         right_operand: ValueOperand,
     ) -> Result<(), InstructionFailure> {
         let (left_view, right_view) = self.view_operand_pair(left_operand, right_operand)?;
+        if let Some(number_value) =
+            compute_plain_numbers(arithmetic_operator, left_view, right_view)
+        {
+            self.write_number(target_slot, number_value);
+            return Ok(());
+        }
         if let (ValueView::TextBytes(left_bytes), right_view) = (left_view, right_view)
             && is_text_operation(arithmetic_operator, left_view, right_view)
         {
@@ -8659,6 +8927,18 @@ fn take_remainder(left_number: i64, divisor_number: u32, divisor_magic: u64) -> 
 /// quotient when it comes out even, else the float PHP gives.
 #[inline(always)]
 fn divide_number(left_number: i64, divisor_number: u32, divisor_magic: u64) -> Option<NumberValue> {
+    if left_number < 0 {
+        // -a / d is -(a / d), whole or not: a negation is exact.
+        let size_number = i64::try_from(left_number.unsigned_abs()).ok()?;
+        return match divide_number(size_number, divisor_number, divisor_magic)? {
+            NumberValue::IntegerNumber(quotient_number) => {
+                Some(NumberValue::IntegerNumber(-quotient_number))
+            }
+            NumberValue::FloatNumber(quotient_number) => {
+                Some(NumberValue::FloatNumber(-quotient_number))
+            }
+        };
+    }
     let left_bits = u32::try_from(left_number).ok()?;
     if divisor_number.is_power_of_two() {
         // A shift, or a product with the exact inverse (2^-k), which
@@ -8892,6 +9172,43 @@ fn read_number_pair(left_value: &ScriptValue, right_value: &ScriptValue) -> Opti
 
 /// A character read and compared by the jump after it: both in one step.
 /// The jump stays where it is, for a read that takes the general step.
+/// Turns each [`RunInstruction::ArithmeticItem`] whose constant PHP
+/// takes as a number with no message, and isn't a float, into a
+/// [`RunInstruction::ArithmeticKnown`] with that number.
+fn add_number_constants(
+    run_instruction_items: &mut [RunInstruction],
+    constant_items: &[ScriptConstant],
+) {
+    for run_instruction in run_instruction_items {
+        if let RunInstruction::ArithmeticItem {
+            arithmetic_operator,
+            is_turned,
+            target_slot,
+            left_slot,
+            constant_index,
+        } = *run_instruction
+            && let Some(script_constant) = constant_items.get(constant_index as usize)
+            && !matches!(script_constant, ScriptConstant::FloatNumber(_))
+            && let Some(constant_number) =
+                read_plain_number(crate::script_bytecode::view_constant(script_constant))
+        {
+            let (constant_bits, is_float_constant) = match constant_number {
+                NumberValue::IntegerNumber(integer_value) => (integer_value as u64, false),
+                NumberValue::FloatNumber(float_value) => (float_value.to_bits(), true),
+            };
+            *run_instruction = RunInstruction::ArithmeticKnown {
+                arithmetic_operator,
+                is_turned,
+                target_slot,
+                left_slot,
+                constant_index,
+                constant_bits,
+                is_float_constant,
+            };
+        }
+    }
+}
+
 fn add_character_jumps(
     run_instruction_items: &mut [RunInstruction],
     instruction_items: &[CodeInstruction],
@@ -10092,6 +10409,22 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             constant_index,
             right_slot,
         },
+        CodeInstruction::JoinValues {
+            target_slot,
+            left_operand,
+            right_operand,
+        } if left_operand != ValueOperand::SlotValue(target_slot)
+            && let (Some(left_part), Some(right_part)) = (
+                PartOperand::create_part(left_operand),
+                PartOperand::create_part(right_operand),
+            ) =>
+        {
+            RunInstruction::JoinTwoParts {
+                target_slot,
+                left_part,
+                right_part,
+            }
+        }
         CodeInstruction::ReadOffset {
             target_slot,
             container_operand: ValueOperand::SlotValue(container_slot),
@@ -10213,10 +10546,48 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
                 divisor_magic: u64::MAX / u64::from(divisor_number) + 1,
             }
         }
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator,
+            target_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::ConstantItem(constant_index),
+        } => RunInstruction::ArithmeticItem {
+            arithmetic_operator,
+            is_turned: false,
+            target_slot,
+            left_slot,
+            constant_index,
+        },
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator,
+            target_slot,
+            left_operand: ValueOperand::ConstantItem(constant_index),
+            right_operand: ValueOperand::SlotValue(left_slot),
+        } => RunInstruction::ArithmeticItem {
+            arithmetic_operator,
+            is_turned: true,
+            target_slot,
+            left_slot,
+            constant_index,
+        },
         CodeInstruction::CopyValue {
             target_slot,
             source_operand: ValueOperand::SlotValue(source_slot),
         } => RunInstruction::CopySlot {
+            target_slot,
+            source_slot,
+        },
+        CodeInstruction::CopyValue {
+            target_slot,
+            source_operand: ValueOperand::ConstantItem(constant_index),
+        } => RunInstruction::CopyConstant {
+            target_slot,
+            constant_index,
+        },
+        CodeInstruction::NotValue {
+            target_slot,
+            source_operand: ValueOperand::SlotValue(source_slot),
+        } => RunInstruction::NotSlot {
             target_slot,
             source_slot,
         },

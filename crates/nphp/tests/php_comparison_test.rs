@@ -1,7 +1,8 @@
 //! The comparison with PHP: `comparison/script-epic-12.php` (everything
 //! epic 12 built but `include`), `comparison/script-epic-12-include.php`
-//! (`include`, on 100 files, each once) and `comparison/script-overall.php` (some of
-//! what each epic built), run by `php -n` and by nphp in both of its modes, in 3
+//! (`include`, on 100 files, each once), `comparison/script-epic-13.php`
+//! (everything epic 13 built: floats, strings, comparisons, `if`, `while`)
+//! and `comparison/script-overall.php` (some of what each epic built), run by `php -n` and by nphp in both of its modes, in 3
 //! rounds. Each round runs PHP once, then each mode. Only the averages
 //! decide: over the 3 rounds nphp takes at most 80% (interpreter mode) or
 //! 50% (compiler mode) of PHP's time, and at most 25% of its memory.
@@ -228,19 +229,19 @@ fn check_totals(run_name: &str, run_output: &[u8], expected_count: i64) -> usize
         .unwrap_or_else(|| panic!("{run_name} printed no totals"));
     let mut last_total = None;
     for total_line in total_text.lines() {
-        let total_items: Vec<i64> = total_line
-            .split(' ')
-            .map(|number_text| {
-                number_text
-                    .parse()
-                    .unwrap_or_else(|_| panic!("{run_name} printed {total_text:?}"))
-            })
-            .collect();
+        // A total may be a float: the two ways print the same text.
+        let total_items: Vec<&str> = total_line.split(' ').collect();
+        assert!(
+            total_items
+                .iter()
+                .all(|total_text| total_text.parse::<f64>().is_ok()),
+            "{run_name} printed {total_text:?}"
+        );
         assert!(
             total_items.iter().all(|total| *total == total_items[0]),
             "{run_name}: two ways of one total differ: {total_line}"
         );
-        last_total = Some(total_items[0]);
+        last_total = total_items[0].parse::<i64>().ok();
     }
     assert_eq!(last_total, Some(expected_count), "{run_name}: the turns");
     output_text.lines().count()
@@ -416,6 +417,13 @@ fn compare_scripts_with_php() {
             "",
             "script-epic-12-include.php",
             FILE_COUNT,
+        ),
+        (
+            "script-epic-13.php",
+            ScriptPart::WholeScript,
+            "",
+            "script-epic-13.php",
+            TURN_COUNT,
         ),
         (
             "script-overall.php",

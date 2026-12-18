@@ -37,7 +37,7 @@ expect_line "$(dpkg-query -W -f '${Version}' apache2 nginx)" "2.4.71-1~deb13u11.
 # The scripts of the comparison count each total in two ways: after the
 # line "totals", the numbers of a line are the same, and the last line is
 # the number of turns, or of files included.
-for script_name in script-epic-12.php script-epic-12-include.php script-overall.php; do
+for script_name in script-epic-12.php script-epic-12-include.php script-epic-13.php script-overall.php; do
     case "$script_name" in
         *-include.php) expected_count=100 ;;
         *) expected_count=1000000 ;;
