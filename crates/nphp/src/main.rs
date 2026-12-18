@@ -13,6 +13,7 @@ extern crate alloc;
 mod direct_lexer;
 mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
+mod eval_code_store;
 mod included_code;
 mod name_hasher;
 #[allow(dead_code)]

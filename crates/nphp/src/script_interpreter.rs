@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::Range;
 
+use crate::eval_code_store::{EvalCodeStore, EvalSpot};
 use crate::included_code::{IncludedCode, IncludedPlace};
 use crate::path_store::PathStore;
 use crate::php_messages::{
@@ -369,7 +370,9 @@ pub(crate) fn write_fatal_output(
 /// A program ready to run: the script's, or code `eval` ran, whose
 /// functions can be called while the script runs.
 struct PreparedProgram {
-    script_program: ScriptProgram,
+    /// Shared by the pieces of code an `eval` read at one place, when
+    /// they are the same ([`EvalCodeStore`]).
+    script_program: Rc<ScriptProgram>,
     bytecode_program: BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
     run_block_items: Vec<Box<[RunInstruction]>>,
@@ -388,6 +391,59 @@ impl PreparedProgram {
             code_block.place_items.shrink_to_fit();
         }
         self.constant_values.shrink_to_fit();
+    }
+
+    /// About how many bytes it holds, kept: without what describes the
+    /// program when `shares_program` (another holds it).
+    fn count_kept_bytes(&self, shares_program: bool) -> usize {
+        let bytecode_program = &self.bytecode_program;
+        let block_bytes: usize = bytecode_program
+            .block_items
+            .iter()
+            .map(|code_block| {
+                size_of::<crate::script_bytecode::CodeBlock>()
+                    + code_block.instruction_items.capacity() * size_of::<CodeInstruction>()
+                    + code_block.place_items.capacity()
+                        * size_of::<crate::script_bytecode::InstructionPlace>()
+            })
+            .sum();
+        let run_bytes: usize = self
+            .run_block_items
+            .iter()
+            .map(|run_block| size_of::<Box<[RunInstruction]>>() + size_of_val(&**run_block))
+            .sum();
+        let program_bytes = match shares_program {
+            true => 0,
+            false => {
+                let script_program = &*self.script_program;
+                size_of::<ScriptProgram>()
+                    + script_program
+                        .file_items
+                        .iter()
+                        .map(|script_file| {
+                            size_of_val(script_file)
+                                + script_file.file_name.len()
+                                + script_file.file_path.len()
+                                + script_file.canonical_path.len()
+                        })
+                        .sum::<usize>()
+                    + script_program.function_items.len()
+                        * size_of::<crate::script_program::ScriptFunction>()
+                    + script_program.variable_names.count_names() * 32
+            }
+        };
+        size_of::<PreparedProgram>()
+            + block_bytes
+            + run_bytes
+            + bytecode_program.frame_items.len() * size_of::<crate::script_bytecode::FrameLayout>()
+            + bytecode_program
+                .text_items
+                .iter()
+                .map(Vec::len)
+                .sum::<usize>()
+            + self.direct_call_items.len() * size_of::<Option<DirectCall>>()
+            + self.constant_values.capacity() * size_of::<ScriptValue>()
+            + program_bytes
     }
 }
 
@@ -455,7 +511,7 @@ fn prepare_bytecode(
     // `constant_values` has them.
     bytecode_program.constant_items = Vec::new();
     PreparedProgram {
-        script_program,
+        script_program: Rc::new(script_program),
         bytecode_program,
         run_block_items,
         direct_call_items,
@@ -545,6 +601,8 @@ pub(crate) struct SharedWorld {
     path_store: PathStore,
     /// The code of those that were included again.
     included_code: IncludedCode<PreparedProgram>,
+    /// The code `eval` ran, by its text and place.
+    eval_code: EvalCodeStore<PreparedProgram>,
     /// The functions code from `eval` declared, by name in lower case:
     /// their program, and their index in it.
     eval_function_map: NameMap<Box<[u8]>, (Rc<PreparedProgram>, u32)>,
@@ -657,6 +715,7 @@ impl SharedWorld {
             included_store,
             path_store: PathStore::default(),
             included_code: IncludedCode::default(),
+            eval_code: EvalCodeStore::default(),
             eval_function_map: NameMap::default(),
             nesting_depth: 0,
             handler_depth: 0,
@@ -8574,6 +8633,20 @@ pub(crate) fn run_eval_in(
                 if code_bytes.is_empty() {
                     return Ok(nothing_done(ScriptValue::BooleanValue(false)));
                 }
+                let eval_spot = EvalSpot {
+                    file_name: eval_place.file_name,
+                    file_path: eval_place.file_path,
+                    line_number: eval_place.line_number,
+                    scope_names,
+                };
+                // The same text at the same place was read before.
+                let kept_program = shared_world
+                    .borrow()
+                    .eval_code
+                    .find_code(code_bytes, eval_spot);
+                if let Some(kept_program) = kept_program {
+                    break 'find_program (kept_program, ScriptValue::NullValue);
+                }
                 let code_name = name_eval_code(eval_place.file_name, eval_place.line_number);
                 let code_path = name_eval_code(eval_place.file_path, eval_place.line_number);
                 let direct_program = read_direct_program(
@@ -8583,7 +8656,7 @@ pub(crate) fn run_eval_in(
                     (&code_path, &code_path),
                     scope_names,
                 );
-                let prepared_program = Rc::new(match direct_program {
+                let mut prepared_program = match direct_program {
                     Some((eval_program, bytecode_program)) => {
                         prepare_bytecode(eval_program, bytecode_program)
                     }
@@ -8592,7 +8665,37 @@ pub(crate) fn run_eval_in(
                             |script_error| stop_at_reading(script_error, code_path.clone()),
                         )?,
                     ),
-                });
+                };
+                if !shared_world
+                    .borrow_mut()
+                    .eval_code
+                    .has_room(code_bytes.len())
+                {
+                    break 'find_program (Rc::new(prepared_program), ScriptValue::NullValue);
+                }
+                prepared_program.free_spare_room();
+                // Code read at the same place again often differs only in
+                // its values: it shares what describes it.
+                let shares_program = {
+                    let shared_world = shared_world.borrow();
+                    match shared_world.eval_code.find_last_code(eval_spot) {
+                        Some(last_program)
+                            if last_program.script_program == prepared_program.script_program =>
+                        {
+                            prepared_program.script_program =
+                                Rc::clone(&last_program.script_program);
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                let code_byte_count = prepared_program.count_kept_bytes(shares_program);
+                let prepared_program = Rc::new(prepared_program);
+                shared_world.borrow_mut().eval_code.keep_code(
+                    code_bytes,
+                    eval_spot,
+                    (&prepared_program, code_byte_count),
+                );
                 (prepared_program, ScriptValue::NullValue)
             }
             CodeSource::IncludedFile(path_value, include_kind) => {

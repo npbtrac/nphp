@@ -161,9 +161,10 @@ fn share_variables_made_by_name() {
     );
 }
 
-/// Code from `eval` that runs again is read again: the same text, at
-/// another place or in another scope, gives what PHP 8.5.13 gives, and a
-/// function it declares again is PHP's error.
+/// Code from `eval` that runs again is kept (`eval_code_store.rs`), but
+/// only for its place and scope: the same text, at another place or in
+/// another scope, gives what PHP 8.5.13 gives, and a function it declares
+/// again is PHP's error.
 #[test]
 fn run_same_code_again() {
     check_answer(
@@ -174,6 +175,17 @@ fn run_same_code_again() {
             "0,t1f1 1,t1f1 2,t1f1 3,t1f1 4,t1f1 5,t1f1 6,t1f1 7,t1f1 8,t1f1 9,t1f1 10,t1f1 11,t1f1 12,t1f1 13,t1f1 14,t1f1 15,t1f1 16,t1f1 17,t1f1 18,t1f1 19,t1f1 0,t1f1 1,t1f1 2,t1f1 3,t1f1 4,t1f1 5,t1f1 6,t1f1 7,t1f1 8,t1f1 9,t1f1 10,t1f1 11,t1f1 12,t1f1 13,t1f1 14,t1f1 15,t1f1 16,t1f1 17,t1f1 18,t1f1 19,t1f1 \nsame\n1\n\nFatal error: Cannot redeclare function made_once() (previously declared in ROOT/main.php(13) : eval()'d code:1) in ROOT/main.php(13) : eval()'d code on line 1\nStack trace:\n#0 {main}\n",
             "",
         ),
+    );
+}
+
+/// More texts than there is room to keep, texts too long to keep, and kept
+/// code that makes a variable in two scopes: what PHP 8.5.13 gives.
+#[test]
+fn keep_code_within_limits() {
+    check_answer(
+        "kept-code-limits",
+        "<?php\n$code_total = 0;\nfor ($loop_index = 0; $loop_index < 40000; $loop_index++) {\n    $code_number = ($loop_index * 7919) % 12000;\n    $code_total = $code_total + eval('return ' . $code_number . ' + 1;');\n}\necho $code_total, \"\\n\";\n$padding_text = '';\nfor ($loop_index = 0; $loop_index < 5000; $loop_index++) {\n    $padding_text = $padding_text . ' ';\n}\n$long_total = 0;\nfor ($loop_index = 0; $loop_index < 3; $loop_index++) {\n    $long_total = $long_total + eval($padding_text . 'return ' . $loop_index . ' + __LINE__;');\n}\necho $long_total, \"\\n\";\nfunction make_copy($copy_number) { eval('$made_copy = ' . ($copy_number % 3) . ';'); return $made_copy; }\n$copy_text = '';\nfor ($loop_index = 0; $loop_index < 9; $loop_index++) {\n    eval('$made_copy = ' . ($loop_index % 3) . ' * 10;');\n    $copy_text = $copy_text . make_copy($loop_index) . $made_copy . ' ';\n}\necho $copy_text, \"\\n\";\n",
+        (0, "240016000\n6\n00 110 220 00 110 220 00 110 220 \n", ""),
     );
 }
 
