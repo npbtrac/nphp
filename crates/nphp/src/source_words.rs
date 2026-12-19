@@ -494,6 +494,20 @@ const fn find_word_place(name_bytes: &[u8]) -> usize {
     (first_byte * 31 + middle_byte * 97 + last_byte * 7 + name_length * 131) % PLACE_COUNT
 }
 
+/// The first 16 bytes of `source_bytes`, with zeros after its end when it
+/// is shorter: code from `eval` often ends a few bytes after a name.
+#[inline(always)]
+pub fn load_first_bytes(source_bytes: &[u8]) -> [u8; 16] {
+    match source_bytes.first_chunk::<16>() {
+        Some(first_bytes) => *first_bytes,
+        None => {
+            let mut first_bytes = [0; 16];
+            first_bytes[..source_bytes.len()].copy_from_slice(source_bytes);
+            first_bytes
+        }
+    }
+}
+
 impl WordKind {
     /// No word the reader knows.
     pub const OTHER_NAME: WordKind = WordKind(0);
@@ -523,11 +537,11 @@ impl WordKind {
     /// where there are enough after it.
     #[inline]
     pub fn find_kind_at(source_bytes: &[u8], name_length: usize) -> WordKind {
-        let (Some(first_bytes), 1..=16) = (source_bytes.first_chunk::<16>(), name_length) else {
+        if !(1..=16).contains(&name_length) {
             return core::str::from_utf8(&source_bytes[..name_length])
                 .map_or(WordKind::OTHER_NAME, WordKind::find_kind);
-        };
-        let name_number = (u128::from_le_bytes(*first_bytes) | CASE_BITS)
+        }
+        let name_number = (u128::from_le_bytes(load_first_bytes(source_bytes)) | CASE_BITS)
             & (u128::MAX >> (128 - 8 * name_length));
         let mut word_place = find_word_place(&source_bytes[..name_length]);
         loop {

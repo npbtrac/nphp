@@ -179,6 +179,17 @@ pub const BUILT_IN_MEMORY_LIMIT: u64 = 128 * 1024 * 1024;
 /// the runtime's own routines: calls stop before they take it.
 pub const STACK_MARGIN_SIZE: u64 = 1024 * 1024;
 
+/// Just before a compiled program's switches of its functions: the
+/// functions the last calls by name found (`runtime/function_names.rs`),
+/// the index of the next one to replace (8 bytes), then
+/// [`FOUND_NAME_COUNT`] entries of [`FOUND_ENTRY_SIZE`] bytes: the name's
+/// length and the kind of lookup (a byte each), the function's number at
+/// 8, and the name's bytes at 16, at most [`MAX_FOUND_NAME_LENGTH`].
+pub const FOUND_NAME_COUNT: usize = 8;
+pub const FOUND_ENTRY_SIZE: usize = 48;
+pub const MAX_FOUND_NAME_LENGTH: usize = FOUND_ENTRY_SIZE - 16;
+pub const FOUND_NAMES_SIZE: u32 = 8 + (FOUND_NAME_COUNT * FOUND_ENTRY_SIZE) as u32;
+
 /// A value (a variable, or a temporary value) takes 16 bytes: its
 /// payload (a whole number, a float's bits, or a string's block) at
 /// offset 0, and the byte that says its type at [`CELL_TAG_OFFSET`].

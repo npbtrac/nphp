@@ -43,9 +43,11 @@ const MAX_DIRECT_DEPTH: u32 = 200;
 
 /// The program of code that arrives, with its instructions, as
 /// [`crate::script_reader::read_included_code`] takes it; `None` when it
-/// has anything this reader doesn't know.
+/// has anything this reader doesn't know. Code from `eval` starts inside
+/// the tags (`starts_in_code`), as if `<?php ` were before it.
 pub fn read_direct_program(
     source_bytes: &[u8],
+    starts_in_code: bool,
     code_name: &str,
     (code_path, real_path): (&str, &str),
     variable_names: &Rc<ScopeNames>,
@@ -53,8 +55,12 @@ pub fn read_direct_program(
     let shared_count = variable_names.count_names();
     let mut scope_names = ScopeNames::share_names(variable_names);
     let mut named_shared_items = vec![false; shared_count];
-    let direct_tokens =
-        read_direct_tokens(source_bytes, &mut scope_names, &mut named_shared_items)?;
+    let direct_tokens = read_direct_tokens(
+        source_bytes,
+        starts_in_code,
+        &mut scope_names,
+        &mut named_shared_items,
+    )?;
     let variable_count = scope_names.count_names() as u32;
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
     let unset_scope = find_unset_scope(&direct_tokens)?;
@@ -2255,17 +2261,8 @@ impl DirectReader<'_> {
             } else {
                 find_folder_path(self.real_path)
             };
-            let place_index = self.block_compiler.find_place_index(place_text);
-            return Some(PendingValue::create_pending(
-                PendingKind::LastInstruction(
-                    CodeInstruction::LoadPlacePath {
-                        target_slot: 0,
-                        place_index,
-                    },
-                    InstructionPlace::default(),
-                ),
-                0,
-            ));
+            // Read where it runs: a text written in the code, as PHP has it.
+            ScriptConstant::TextBytes(place_text.as_bytes().to_vec())
         } else {
             return None;
         };
@@ -2948,10 +2945,23 @@ mod direct_reader_tests {
         let outer_names = Rc::new(outer_names);
         let code_places = (code_name, "/real/folder/code.php");
         let Some((mut direct_program, direct_bytecode)) =
-            read_direct_program(source_bytes, code_name, code_places, &outer_names)
+            read_direct_program(source_bytes, false, code_name, code_places, &outer_names)
         else {
             return false;
         };
+        // Code that starts with `<?php ` reads the same from inside the
+        // tags, as `eval` reads its code (improvement 15.1, #202).
+        if let Some(code_bytes) = source_bytes.strip_prefix(b"<?php ") {
+            let (inside_program, inside_bytecode) =
+                read_direct_program(code_bytes, true, code_name, code_places, &outer_names)
+                    .unwrap_or_else(|| panic!("{code_name}: not read from inside the tags"));
+            assert_eq!(inside_program, direct_program, "{code_name}");
+            assert_eq!(
+                describe_bytecode(&inside_bytecode),
+                describe_bytecode(&direct_bytecode),
+                "{code_name}"
+            );
+        }
         let mut whole_program: ScriptProgram =
             read_included_code(source_bytes, code_name, code_places, &outer_names)
                 .unwrap_or_else(|script_error| panic!("{code_name}: {script_error}"));

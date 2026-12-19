@@ -91,10 +91,12 @@ pub fn visit_site_path(path_part: &[u8], mut visit_piece: impl FnMut(&[u8])) {
 }
 
 /// Makes the texts of the script's `__FILE__` and `__DIR__`, once, when
-/// the program starts: each is the root and a part of `place_table`
-/// (how many, 4 unused bytes, then for each where its bytes are from the
-/// table's start and their length; the bytes follow), a string the
-/// program never frees, put in its cell of `place_cells`.
+/// the program starts: each is the root and a part of `place_table`,
+/// then the text the script joins to it (how many, 4 unused bytes, then
+/// for each where its bytes are from the table's start, their length,
+/// the joined text's length and 4 unused bytes; the bytes follow: each
+/// part, then its joined text), a string the program never frees, put
+/// in its cell of `place_cells`.
 ///
 /// # Safety
 /// The table is the program's; `place_cells` has a cell for each part.
@@ -106,16 +108,20 @@ pub unsafe extern "C" fn nphp_make_place_texts(place_table: *const u8, place_cel
         core::ptr::read_unaligned(place_table.add(byte_offset) as *const u32)
     } as usize;
     for place_index in 0..read_number(0) {
-        let entry_offset = 8 + 8 * place_index;
+        let entry_offset = 8 + 16 * place_index;
+        let part_length = read_number(entry_offset + 4);
         // Safety: each entry names bytes inside the table, which follow its
-        // entries.
-        let path_part = unsafe {
-            core::slice::from_raw_parts(
-                place_table.add(read_number(entry_offset)),
-                read_number(entry_offset + 4),
+        // entries: the part, then the text joined to the path.
+        let (path_part, added_bytes) = unsafe {
+            (
+                core::slice::from_raw_parts(place_table.add(read_number(entry_offset)), part_length),
+                core::slice::from_raw_parts(
+                    place_table.add(read_number(entry_offset) + part_length),
+                    read_number(entry_offset + 8),
+                ),
             )
         };
-        let mut text_length = 0;
+        let mut text_length = added_bytes.len();
         visit_site_path(path_part, |path_piece| text_length += path_piece.len());
         // Safety: the code gives a cell for each part in `place_cells`.
         let place_cell = unsafe { &mut *place_cells.add(place_index) };
@@ -139,6 +145,11 @@ pub unsafe extern "C" fn nphp_make_place_texts(place_table: *const u8, place_cel
                 );
                 written_length += path_piece.len();
             });
+            core::ptr::copy_nonoverlapping(
+                added_bytes.as_ptr(),
+                text_bytes.add(written_length),
+                added_bytes.len(),
+            );
             (*text_block).reference_count = STATIC_COUNT;
         }
         place_cell.cell_payload = text_block as u64;

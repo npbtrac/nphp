@@ -811,12 +811,10 @@ pub unsafe extern "C" fn nphp_join_values(
         )
     };
     let notice_list = NoticeList::default();
-    let left_text =
-        // Safety: the code checked that both cells have values.
-        value_rules::format_value(unsafe { view_cell(left_cell) }, left_buffer, &notice_list);
-    let right_text =
-        // Safety: as above.
-        value_rules::format_value(unsafe { view_cell(right_cell) }, right_buffer, &notice_list);
+    // Safety: the code checked that both cells have values.
+    let left_text = unsafe { format_join_part(left_cell, left_buffer, &notice_list) };
+    // Safety: as above.
+    let right_text = unsafe { format_join_part(right_cell, right_buffer, &notice_list) };
     keep_notices(&notice_list);
     let joined_length = left_text.len() + right_text.len();
     // `$a .= ...` on a string nothing else uses: the string grows where it
@@ -856,6 +854,38 @@ pub unsafe extern "C" fn nphp_join_values(
     // Safety: the target is a cell, and the texts are of other cells unless
     // `is_target_read`.
     unsafe { write_joined_text(target_cell, &[left_text, right_text], joined_length, is_target_read) }
+}
+
+/// A part of a join as text: a string's bytes and a whole number's digits
+/// at once, any other value as [`value_rules::format_value`] gives it.
+///
+/// # Safety
+/// `value_cell` is a cell with a value.
+#[inline(always)]
+unsafe fn format_join_part<'cell>(
+    value_cell: *const ValueCell,
+    value_buffer: &'cell mut value_rules::ValueBuffer,
+    notice_list: &NoticeList,
+) -> &'cell [u8] {
+    // Safety: the caller gives a cell; a string's tag says it holds a
+    // live block.
+    unsafe {
+        match value_cells::read_tag(value_cell) {
+            TEXT_TAG => {
+                let text_block = (*value_cell).cell_payload as *mut text_heap::TextBlock;
+                core::slice::from_raw_parts(
+                    text_heap::find_text_bytes(text_block),
+                    (*text_block).text_length as usize,
+                )
+            }
+            INTEGER_TAG => {
+                let integer_buffer = (value_buffer as *mut value_rules::ValueBuffer)
+                    .cast::<value_rules::IntegerBuffer>();
+                value_rules::format_integer((*value_cell).cell_payload as i64, &mut *integer_buffer)
+            }
+            _ => value_rules::format_value(view_cell(value_cell), value_buffer, notice_list),
+        }
+    }
 }
 
 /// Puts the string of all `text_items`, `joined_length` bytes, in a cell:

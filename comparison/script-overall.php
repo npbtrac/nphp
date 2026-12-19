@@ -10,6 +10,8 @@ $mixed_total = 0.5;
 $mixed_check = 0.5;
 $label_count = 0;
 $call_total = 0;
+$name_total = 0;
+$name_check = 0;
 $call_check = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
@@ -48,6 +50,13 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $call_total = $call_total + add_numbers($call_number, $end_number) + count_down($call_number);
     $call_check = $call_check + $call_number + $end_number + $call_number * ($call_number + 1) / 2;
     $turn_count++;
+    // Epic 15: a variable and a function found by their names.
+    $name_number = rand(0, 1);
+    $value_name = 'name_value_' . $name_number;
+    $$value_name = rand(0, 6);
+    $function_name = $name_number ? 'add_numbers' : 'count_down';
+    $name_total = $name_total + $function_name($$value_name, $name_number);
+    $name_check = $name_check + ($name_number ? $$value_name + 1 : count_down($$value_name));
 }
 
 function add_numbers($first_number, $second_number) {
@@ -72,6 +81,7 @@ echo $number_check;
 echo $mixed_total, ' ', $mixed_check, "\n";
 echo $label_count, "\n";
 echo $call_total, ' ', $call_check, "\n";
+echo $name_total, ' ', $name_check, "\n";
 echo $turn_count;
 ?> <?php
 echo $turn_index;

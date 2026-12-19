@@ -86,9 +86,26 @@ impl Hasher for NameHasher {
                 read_number(byte_count - 8) ^ byte_count as u64,
             );
         } else {
-            let mut last_bytes = [0; 8];
-            last_bytes[..byte_count].copy_from_slice(key_bytes);
-            self.fold_numbers(u64::from_le_bytes(last_bytes), byte_count as u64);
+            // Read with no copy, so with no call: two pieces of 4 bytes
+            // that overlap, or three bytes. With the length, they are all
+            // of the key, so two keys never give the same numbers.
+            let short_number = if byte_count >= 4 {
+                let read_quarter = |byte_offset: usize| {
+                    u64::from(u32::from_le_bytes(
+                        key_bytes[byte_offset..byte_offset + 4]
+                            .try_into()
+                            .expect("4 bytes"),
+                    ))
+                };
+                read_quarter(0) | read_quarter(byte_count - 4) << 32
+            } else if byte_count > 0 {
+                u64::from(key_bytes[0]) << 16
+                    | u64::from(key_bytes[byte_count / 2]) << 8
+                    | u64::from(key_bytes[byte_count - 1])
+            } else {
+                0
+            };
+            self.fold_numbers(short_number, byte_count as u64);
         }
     }
 
@@ -150,5 +167,40 @@ mod name_hasher_tests {
             .map(|byte_count| hash_builder.hash_one(vec![0u8; byte_count].as_slice()))
             .collect();
         assert_eq!(zero_hashes.len(), 100);
+    }
+
+    /// Keys shorter than 8 bytes, read without a copy, still each have a
+    /// hash of their own: every key of up to 7 bytes of three letters, and
+    /// every key of two bytes.
+    #[test]
+    fn keeps_short_keys_apart() {
+        let hash_builder = NameHashBuilder::default();
+        let mut key_items: Vec<Vec<u8>> = vec![Vec::new()];
+        let mut last_items = key_items.clone();
+        for _ in 0..7 {
+            last_items = last_items
+                .iter()
+                .flat_map(|key_bytes| {
+                    b"abc".map(|key_byte| {
+                        let mut longer_key = key_bytes.clone();
+                        longer_key.push(key_byte);
+                        longer_key
+                    })
+                })
+                .collect();
+            key_items.extend(last_items.iter().cloned());
+        }
+        for first_byte in 0..=255u8 {
+            for second_byte in 0..=255u8 {
+                key_items.push(vec![first_byte, second_byte]);
+            }
+        }
+        key_items.sort();
+        key_items.dedup();
+        let short_hashes: HashSet<u64> = key_items
+            .iter()
+            .map(|key_bytes| hash_builder.hash_one(key_bytes.as_slice()))
+            .collect();
+        assert_eq!(short_hashes.len(), key_items.len());
     }
 }

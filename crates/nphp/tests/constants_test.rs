@@ -372,6 +372,17 @@ fn survive_hostile_constants() {
             "",
         ),
     );
+    // Names of 1 MiB that start as PHP's do, past the filters of
+    // improvement 15.1 (#202): the level constants', PHP's numbers', and
+    // true's, in any case.
+    check_answer(
+        "huge-like-php",
+        &[(
+            "main.php",
+            "<?php\n$n = 'a';\nfor ($i = 0; $i < 20; $i++) { $n = $n . $n; }\necho defined('E_' . $n) + 0, defined('E_ALL' . $n) + 0, defined('PHP_INT_MAX' . $n) + 0, defined('TRUE' . $n) + 0, defined('true') + 0;\ndefine('E_' . $n, 1);\necho constant('E_' . $n), defined('e_' . $n) + 0;",
+        )],
+        (0, "0000110", ""),
+    );
     check_answer(
         "ten-million",
         &[(

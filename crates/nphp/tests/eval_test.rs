@@ -161,9 +161,10 @@ fn share_variables_made_by_name() {
     );
 }
 
-/// Code from `eval` that runs again is read again: the same text, at
-/// another place or in another scope, gives what PHP 8.5.13 gives, and a
-/// function it declares again is PHP's error.
+/// Code from `eval` that runs again is kept (`eval_code_store.rs`), but
+/// only for its place and scope: the same text, at another place or in
+/// another scope, gives what PHP 8.5.13 gives, and a function it declares
+/// again is PHP's error.
 #[test]
 fn run_same_code_again() {
     check_answer(
@@ -174,6 +175,17 @@ fn run_same_code_again() {
             "0,t1f1 1,t1f1 2,t1f1 3,t1f1 4,t1f1 5,t1f1 6,t1f1 7,t1f1 8,t1f1 9,t1f1 10,t1f1 11,t1f1 12,t1f1 13,t1f1 14,t1f1 15,t1f1 16,t1f1 17,t1f1 18,t1f1 19,t1f1 0,t1f1 1,t1f1 2,t1f1 3,t1f1 4,t1f1 5,t1f1 6,t1f1 7,t1f1 8,t1f1 9,t1f1 10,t1f1 11,t1f1 12,t1f1 13,t1f1 14,t1f1 15,t1f1 16,t1f1 17,t1f1 18,t1f1 19,t1f1 \nsame\n1\n\nFatal error: Cannot redeclare function made_once() (previously declared in ROOT/main.php(13) : eval()'d code:1) in ROOT/main.php(13) : eval()'d code on line 1\nStack trace:\n#0 {main}\n",
             "",
         ),
+    );
+}
+
+/// More texts than there is room to keep, texts too long to keep, and kept
+/// code that makes a variable in two scopes: what PHP 8.5.13 gives.
+#[test]
+fn keep_code_within_limits() {
+    check_answer(
+        "kept-code-limits",
+        "<?php\n$code_total = 0;\nfor ($loop_index = 0; $loop_index < 40000; $loop_index++) {\n    $code_number = ($loop_index * 7919) % 12000;\n    $code_total = $code_total + eval('return ' . $code_number . ' + 1;');\n}\necho $code_total, \"\\n\";\n$padding_text = '';\nfor ($loop_index = 0; $loop_index < 5000; $loop_index++) {\n    $padding_text = $padding_text . ' ';\n}\n$long_total = 0;\nfor ($loop_index = 0; $loop_index < 3; $loop_index++) {\n    $long_total = $long_total + eval($padding_text . 'return ' . $loop_index . ' + __LINE__;');\n}\necho $long_total, \"\\n\";\nfunction make_copy($copy_number) { eval('$made_copy = ' . ($copy_number % 3) . ';'); return $made_copy; }\n$copy_text = '';\nfor ($loop_index = 0; $loop_index < 9; $loop_index++) {\n    eval('$made_copy = ' . ($loop_index % 3) . ' * 10;');\n    $copy_text = $copy_text . make_copy($loop_index) . $made_copy . ' ';\n}\necho $copy_text, \"\\n\";\n",
+        (0, "240016000\n6\n00 110 220 00 110 220 00 110 220 \n", ""),
     );
 }
 
@@ -424,6 +436,38 @@ fn survive_hostile_eval() {
         "many-pieces",
         "<?php\n$total = 0;\nfor ($i = 0; $i < 10000; $i++) { eval('function f' . $i . '() { return 1; }'); }\nfor ($i = 0; $i < 10000; $i++) { $total = $total + call_user_func('f' . $i); }\necho $total;",
         (0, "10000", ""),
+    );
+}
+
+/// 100,000 different pieces of code (improvement 15.1, #202): each read
+/// on its own, as there is no cache of code, and the memory they used
+/// given back, so a script holds no more after the last than after the
+/// thousandth. Code read from inside the tags (as `eval` reads it now)
+/// still leaves them with `?>` and ends at the code's last byte.
+#[test]
+fn hold_no_memory_for_eval() {
+    check_answer(
+        "many-different",
+        "<?php
+$total = 0;
+for ($i = 0; $i < 100000; $i++) {
+    $total = $total + eval('return ' . $i . ' + $i - ' . $i . ';');
+    if ($i == 999) { $first_memory = memory_get_usage(); }
+}
+echo $total, ' ', memory_get_usage() - $first_memory < 65536;",
+        (0, "4999950000 1", ""),
+    );
+    check_answer(
+        "code-ends",
+        "<?php
+$abcdefghijklmnop = 16;
+$v = 1;
+echo eval('return $abcdefghijklmnop;'), eval('return $v;'), eval('return 1;');
+eval('echo 2?>3<?php echo 4;');
+eval('?>5<?= 6 ?>');
+eval('echo 7;?>');
+echo eval('RETURN $v+$v;');",
+        (0, "16112345672", ""),
     );
 }
 

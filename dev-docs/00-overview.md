@@ -607,10 +607,12 @@ long loop: the loop would show only how fast a file is the second time.
 | Script | What it has |
 |---|---|
 | `script-epic-12.php` | everything epic 12 built but `include`, in many cases: `rand`, `=`, `+`, `++`, `for`, `<`, `echo`, text outside the tags. Its numbers and loops are timed on their own too |
-| `script-epic-12-include.php` | `include`, on the 100 files of `parts-epic-12-include/`: 10 pages that include 3 blocks each, each with 2 items. Every file is included once, so nothing kept from an earlier include can help: 50 by written names, 50 by worked-out paths. It is the only script for `include`: later epics add their lines to its files, and each item declares a function (epic 14) and calls it above its declaration |
+| `script-epic-12-include.php` | `include`, on the 100 files of `parts-epic-12-include/`: 10 pages that include 3 blocks each, each with 2 items. Every file is included once, so nothing kept from an earlier include can help: 50 by written names, 50 by worked-out paths. It is the only script for `include`: later epics add their lines to its files, and each item declares a function (epic 14) and calls it above its declaration, and checks `__FILE__` against `__DIR__`, adds `__LINE__` and ends with `return 1;` (epic 15); each block includes with `require` and `include_once`, and each page with `require_once` |
 | `script-epic-13.php` | everything epic 13 built, in many cases: floats, strings in both quotes, `true`, `false`, `null`, `-`, `*`, `/`, `%`, `.`, every comparison, `!`, `&&`, `\|\|`, `--`, `if`, `elseif`, `else`, `while`, comments, `echo` with several values. Floats are eighths, so their totals are exact in any order |
 | `script-epic-14.php` | everything epic 14 built, in many cases: functions with no parameter up to three, a call in a call, `return` of every type, `return;`, no `return`, names in mixed case, calls above the declaration, extra values worked out and dropped, parameters that are copies, functions that call themselves and each other, `return` from inside `if`, `while` and `for` |
+| `script-epic-15.php` | everything epic 15 built but `include`, in many cases: `$$name` and `${...}`, `$name()` and `call_user_func` in any case, `func_num_args`, `func_get_arg`, `function_exists`, `is_callable`, `define`, `defined`, `constant`, `eval` with new code in each turn and its `return`, `__FILE__`, `__DIR__`, `__LINE__` |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
+| `parts-epic-15/*.php` | each part of `script-epic-15.php` alone, in its loop, measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
 
 Every epic since epic 12 gets its own script, one at a time, with its own
 ticket for speed ("Improvement 12.1" is epic 12's). Until improvement 12.1
@@ -647,12 +649,15 @@ listed here, and in the pull request that changes it:
 | The real paths of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds, PHP's `realpath_cache_ttl` |
 | The real paths of the folders of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds |
 | The value of a constant read by its name | both modes, at each place that reads it | a value for each place | never: a constant can't change |
-| The last function called by a worked-out name | interpreter mode | one name | when another name is called: a function can't go away |
+| The functions called by a worked-out name (since improvement 15.1) | interpreter mode | the last 8 names, each with the string it was (shared, not copied); a ninth takes the oldest's place | never: a function can't go away, and a name is compared with all its bytes |
+| The functions found by a worked-out name, a call or a check that finds one (since improvement 15.1) | compiled programs (`runtime/function_names.rs`) | the last 8 names of at most 32 bytes, with the kind of lookup, in 392 bytes before the functions' switches; a ninth takes the oldest's place; a name not found is not kept | never: a function can't go away, a string names the same one each time, and a name is compared with all its bytes |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
+| The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | its instructions, for at most 512 KiB in interpreter mode and 1.5 MiB in a compiled program, from at most 64 places, and no text longer than 4,096 bytes; pieces read at one place share what describes the program; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code; its functions are declared, and its messages given, each time it runs |
 
-Code from `eval` is not kept: it is read each time it runs, and its memory
-is freed when it ends. (Until improvement 12.1 the same text was read
-once.) A compiled program has the files included by a written name in it,
+Code from `eval` is kept only as the table says: code that doesn't fit is
+read each time it runs, and its memory is freed when it ends. (Until
+improvement 12.1 the same text was read once, with no limit; from 12.1 to
+15.1 nothing was kept.) A compiled program has the files included by a written name in it,
 as machine code: that is compiling, not a cache, and a change needs
 compiling again.
 
@@ -673,23 +678,33 @@ with PHP:
 cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
-On one machine (Dec 18, 2026, after improvement 13.1, averages of 3
-rounds, an Intel i5-10400) it gave:
+On one machine (Dec 19, 2026, after improvement 15.1, averages of 3
+rounds, an Intel i5-10400, with other programs running, PHP 8.5.14) it
+gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 1,011 ms, 16,951 KiB | 326 ms, 3,777 KiB (32.2% and 22.3% of PHP's) | 103 ms, 215 KiB (10.2% and 1.3%) |
-| the whole script | 2,407 ms, 17,004 KiB | 409 ms, 3,839 KiB (17.0% and 22.6%) | 124 ms, 281 KiB (5.2% and 1.7%) |
-| `script-epic-12-include.php` | 8.38 ms, 17,079 KiB | 1.70 ms, 3,977 KiB (20.3% and 23.3%) | 0.91 ms, 1,237 KiB (10.9% and 7.2%) |
-| `script-epic-13.php` | 5,634 ms, 17,103 KiB | 1,674 ms, 3,911 KiB (29.7% and 22.9%) | 1,006 ms, 329 KiB (17.9% and 1.9%) |
-| `script-overall.php` | 2,672 ms, 16,943 KiB | 373 ms, 3,803 KiB (13.9% and 22.4%) | 199 ms, 260 KiB (7.4% and 1.5%) |
+| `script-epic-12.php`, only numbers and loops | 1,001 ms, 16,751 KiB | 324 ms, 3,000 KiB (32.3% and 17.9% of PHP's) | 103 ms, 212 KiB (10.3% and 1.3%) |
+| the whole script | 2,399 ms, 16,735 KiB | 414 ms, 3,063 KiB (17.3% and 18.3%) | 123 ms, 280 KiB (5.1% and 1.7%) |
+| `script-epic-12-include.php` | 10.27 ms, 16,853 KiB | 3.16 ms, 3,607 KiB (30.8% and 21.4%) | 1.82 ms, 2,049 KiB (17.7% and 12.2%) |
+| `script-epic-13.php` | 5,508 ms, 16,932 KiB | 1,490 ms, 3,135 KiB (27.1% and 18.5%) | 941 ms, 329 KiB (17.1% and 1.9%) |
+| `script-epic-14.php` | 3,175 ms, 16,896 KiB | 1,500 ms, 3,109 KiB (47.2% and 18.4%) | 425 ms, 313 KiB (13.4% and 1.9%) |
+| `script-epic-15.php` | 6,880 ms, 16,839 KiB | 2,849 ms, 3,744 KiB (41.4% and 22.2%) | 1,584 ms, 2,913 KiB (23.0% and 17.3%) |
+| `script-overall.php` | 3,120 ms, 16,793 KiB | 1,067 ms, 3,051 KiB (34.2% and 18.2%) | 431 ms, 469 KiB (13.8% and 2.8%) |
+
+Each part of `script-epic-15.php` alone, with the time and memory of PHP
+and of both modes, and what to look at next, is in
+[08-benchmarks.md](08-benchmarks.md).
 
 Most of interpreter mode's memory is its own program's code, which Linux
 counts once its pages are read. How Linux keeps a program's file in
 memory changes that count: on this machine, after many runs, the same
 program counts about 1 MiB more than a fresh copy of it (2,650 KiB for
 `script-overall.php` over 40 runs of a fresh copy, as before improvement
-13.1).
+13.1). The interpreter mode memory in the table above is about 130 KiB
+more than a day before, with the same scripts; fresh copies of the two
+programs, run one after the other, hold 2,604 and 2,768 KiB for
+`script-epic-12.php`, against 2,704 and 2,804 KiB for the older one.
 
 Most of PHP's time for `script-epic-12-include.php` is PHP starting. Less
 the time of a script that only prints 1, its 100 includes take about
@@ -793,6 +808,75 @@ What makes calls to functions written in PHP fast in interpreter mode
 - a call enters the function, and a `return` goes back to the caller,
   without leaving the loop of steps; `return` of a value written in the
   script, and `return;`, are a step of their own (`ReturnConstant`).
+
+What makes finding by name fast (improvement 15.1):
+
+- `$$name` read and written, `function_exists` and `is_callable` are
+  steps of their own in interpreter mode (`ReadByName`, `WriteByName`,
+  `CheckFunctionNamed`); a name's key is worked out once, its bytes are
+  never copied, and a scope's names have a filter of 256 bits, so most
+  names it doesn't have are refused at once; the variables a scope made
+  by name, and the functions by name, are a short list until there are
+  128 (`NamedItems` in `scope_names.rs`);
+- names are put in lower case on the stack, and capitals and `::` are
+  looked for eight bytes at a time (`has_matching_byte`); the functions
+  the last 8 calls by name found are kept with their names' values, not
+  copies, and a name is compared by its last 8 bytes and length first;
+- a function that reads its call's values (`func_get_arg`) is called in
+  one step too, directly and by name, the values past its parameters at
+  its frame's end; a call by name moves its values into the new frame;
+  `func_num_args()` and `func_get_arg()` of a number written in the code
+  are steps of their own (`CountArgumentsIn`, `ReadArgumentAt`); a frame
+  given back keeps its length, so the next call of the same function
+  only clears it;
+- two sums or products in a row, of a number written in the code, are
+  one step (`ArithmeticTwice`), and a string written in the code that is
+  compared with `===` or `!==` to another right after goes straight to
+  where the answer leads (`CopyConstantTo`);
+- a failure's message is made only when there is one: a step that reads
+  a value no longer builds what describes the failure first;
+- `${'<text>' . $value}` read, whose joined name nothing else reads,
+  puts the name together on the stack, with no string made, in both
+  modes (`ReadByJoinedName`, `nphp_read_by_joined_name`); when the
+  variable has no value, or the name is longer than 64 bytes, the join
+  and the read run as written, with PHP's warnings;
+- `'<text>' . $value` is built where its target is, in interpreter
+  mode; in a compiled program, a join takes a string's bytes and a
+  whole number's digits at once;
+- compiled programs keep the functions the last 8 calls by name found
+  (see "What nphp keeps");
+- `defined()` and `constant()` of a constant the script made, its name
+  a text as written, are answered from the constants in a few steps, in
+  both modes; any other name goes the long way, with PHP's messages;
+- in interpreter mode (and `eval`, and files included while running),
+  `__FILE__` and `__DIR__` are texts written in the code, so
+  `__DIR__ . '/a.php' === __FILE__` is worked out when reading, as PHP
+  does; a compiled program still makes them where it runs, once, when it
+  starts, with what is joined to them in the code (`__DIR__ . '/a.php'`
+  is one text made at start, not a join at each turn);
+- compiled programs compare names eight bytes at a time, and a name's
+  last bytes, fewer than 8, in two reads that may overlap (the runtime
+  has no libc: a slice compare is a call that reads a byte at a time); a
+  frame's table of names has a filter of 128 bits, so a name the frame
+  doesn't have goes to its hash table with one hash, worked out eight
+  bytes at a time, its length spread over all its bits; the hash table
+  takes a name's place from the hash's highest bits, which every byte of
+  the name reaches (in its lowest, `LIMIT_1` and `LIMIT_2` would share
+  one);
+- `eval`'s interpreter ends where it is, with no copy of it first;
+- the code `eval` read is kept by its text, place and scope
+  (`eval_code_store.rs`), within a limit of memory, and pieces read at
+  one place share what describes the program.
+
+Three caches: the functions the last 8 calls by name found, in
+interpreter mode with their names' values and in compiled programs
+with their names' bytes (at most 32); a call compares its name with all
+its bytes, and a name not kept is looked up again. And in both modes, the
+code `eval` read (see "What nphp keeps"). Each turn of
+`script-epic-15.php` builds its names and code with `rand()`, so most
+turns look names up again; its `eval` texts repeat (2,002 in all), and
+their code is mostly found kept: within the 512 KiB of interpreter mode
+some of it, and all of it within the 1.5 MiB of a compiled program.
 
 What makes reading new code fast (epic 17, story 7):
 
@@ -1145,6 +1229,9 @@ comparison/                the scripts that compare nphp with PHP, one
                            for each finished epic and one for all, the
                            page for the web servers (script-web.php),
                            and the image's check (check_image.sh);
+                           parts-epic-15/ has each part of epic 15's
+                           script alone, and compare_parts.py, which
+                           measures them against PHP;
                            php_tests/ fetches PHP's own tests and lists
                            those that pass
 docker/Dockerfile          the comparison image
@@ -1157,6 +1244,8 @@ dev-docs/                  this documentation
                            what a later epic must not do
   07-php-tests.md          PHP's own tests: how they run, how each ends,
                            the counts for each folder
+  08-benchmarks.md         every benchmark against PHP, time and memory
+                           in both modes, and what to look at next
 .github/workflows/         ci.yml, the checks on every pull request (the
                            tests, and the comparisons with PHP), and
                            comparison-image.yml, which builds and checks

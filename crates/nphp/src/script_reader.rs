@@ -82,6 +82,7 @@ pub fn read_script_program(
 ) -> Result<ScriptProgram, ScriptError> {
     let mut program_reader = ProgramReader::create_reader();
     program_reader.checks_files = file_reading == FileReading::CheckedAtIncludes;
+    program_reader.fixes_place_paths = file_reading == FileReading::CheckedAtIncludes;
     let script_path = script_path.to_string_lossy();
     let source_bytes = read_file_bytes(&script_path).map_err(|error_text| {
         ScriptError::create_error(ErrorKind::FileProblem, error_text, file_name, 0)
@@ -128,7 +129,7 @@ pub fn read_eval_code(
 }
 
 /// The code `eval` runs as a file has it: after a tag.
-pub fn open_eval_code(code_bytes: &[u8]) -> Vec<u8> {
+fn open_eval_code(code_bytes: &[u8]) -> Vec<u8> {
     const OPEN_TAG: &[u8] = b"<?php ";
     let mut source_bytes = Vec::with_capacity(OPEN_TAG.len() + code_bytes.len());
     source_bytes.extend_from_slice(OPEN_TAG);
@@ -166,6 +167,7 @@ fn read_arriving_code(
     variable_names: &Rc<ScopeNames>,
 ) -> Result<ScriptProgram, ScriptError> {
     program_reader.is_eval_code = true;
+    program_reader.fixes_place_paths = true;
     program_reader.scope_items[0].variable_names = ScopeNames::share_names(variable_names);
     program_reader.shared_variable_count = variable_names.count_names();
     program_reader.named_shared_items = vec![false; variable_names.count_names()];
@@ -249,6 +251,11 @@ struct ProgramReader {
     /// Whether a file an include runs is looked at again each time
     /// ([`FileReading::CheckedAtIncludes`]).
     checks_files: bool,
+    /// Whether `__FILE__` and `__DIR__` are texts written in the code,
+    /// as PHP has them: in interpreter mode, and for code that arrives
+    /// while a program runs, which runs where it was read. A program
+    /// compiled reads them where it runs ([`ScriptExpression::PlacePath`]).
+    fixes_place_paths: bool,
     /// When it read its first included file ([`read_file_second`]).
     start_second: Option<u64>,
     folder_store: FolderStore,
@@ -2036,11 +2043,7 @@ impl<'reader> FileParser<'reader> {
                         line_number: operator_line,
                     }
                 }
-                BinaryOperator::JoinMark => ScriptExpression::JoinValues {
-                    left_value: Box::new(left_value),
-                    right_value: Box::new(right_value),
-                    line_number: operator_line,
-                },
+                BinaryOperator::JoinMark => join_place_text(left_value, right_value, operator_line),
                 BinaryOperator::ComparisonOperation(comparison_operator) => {
                     ScriptExpression::CompareValues {
                         comparison_operator,
@@ -2786,12 +2789,23 @@ impl<'reader> FileParser<'reader> {
                     || word_kind == word!("__dir__")
                     || word_kind == word!("__line__") =>
             {
+                let fixes_place_paths = self.program_reader.fixes_place_paths;
                 Ok(match word_kind.find_text() {
+                    "__file__" if fixes_place_paths => ScriptExpression::ConstantValue(
+                        ScriptConstant::TextBytes(self.canonical_path.as_bytes().to_vec()),
+                    ),
+                    "__dir__" if fixes_place_paths => {
+                        ScriptExpression::ConstantValue(ScriptConstant::TextBytes(
+                            find_folder_path(self.canonical_path).as_bytes().to_vec(),
+                        ))
+                    }
                     "__file__" => ScriptExpression::PlacePath {
                         place_text: self.canonical_path.to_string(),
+                        added_bytes: Vec::new(),
                     },
                     "__dir__" => ScriptExpression::PlacePath {
                         place_text: find_folder_path(self.canonical_path).to_string(),
+                        added_bytes: Vec::new(),
                     },
                     _ => ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(i64::from(
                         line_number,
@@ -3626,6 +3640,37 @@ fn create_assign_target(
     ))
 }
 
+/// `<left> . <right>`; a text joined to `__FILE__` or `__DIR__` (in a
+/// compiled program) is kept with the path, which is joined with it once,
+/// when the program starts, rather than at each turn of a loop. Joining
+/// two strings gives no warning, so nothing else changes.
+fn join_place_text(
+    left_value: ScriptExpression,
+    right_value: ScriptExpression,
+    line_number: u32,
+) -> ScriptExpression {
+    match (left_value, right_value) {
+        (
+            ScriptExpression::PlacePath {
+                place_text,
+                mut added_bytes,
+            },
+            ScriptExpression::ConstantValue(ScriptConstant::TextBytes(text_bytes)),
+        ) => {
+            added_bytes.extend_from_slice(&text_bytes);
+            ScriptExpression::PlacePath {
+                place_text,
+                added_bytes,
+            }
+        }
+        (left_value, right_value) => ScriptExpression::JoinValues {
+            left_value: Box::new(left_value),
+            right_value: Box::new(right_value),
+            line_number,
+        },
+    }
+}
+
 /// The text of a path written with fixed parts only: texts, `__FILE__`,
 /// `__DIR__`, and `.` between them (`__DIR__ . '/lib/part.php'`), so that
 /// an `include` of it is read before the script runs and compiled in.
@@ -3634,7 +3679,10 @@ fn find_fixed_text(path_value: &ScriptExpression) -> Option<Vec<u8>> {
         ScriptExpression::ConstantValue(ScriptConstant::TextBytes(text_bytes)) => {
             Some(text_bytes.clone())
         }
-        ScriptExpression::PlacePath { place_text } => Some(place_text.as_bytes().to_vec()),
+        ScriptExpression::PlacePath {
+            place_text,
+            added_bytes,
+        } => Some([place_text.as_bytes(), added_bytes].concat()),
         ScriptExpression::JoinValues {
             left_value,
             right_value,

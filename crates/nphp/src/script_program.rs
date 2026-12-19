@@ -380,11 +380,15 @@ pub enum CombineOperator {
 pub enum ScriptExpression {
     ConstantValue(ScriptConstant),
     /// `__FILE__` or `__DIR__`: the full path of a file of the site, or
-    /// its folder. Interpreter mode gives `place_text`; a compiled program
-    /// gives the root of the place it runs in and the part of
-    /// `place_text` below the site's root (epic 16, story 1).
+    /// its folder, then `added_bytes`. Interpreter mode gives
+    /// `place_text`; a compiled program gives the root of the place it
+    /// runs in and the part of `place_text` below the site's root (epic
+    /// 16, story 1). `added_bytes` are texts written after it with `.`
+    /// (`__DIR__ . '/lib'`), which the path is joined with once, when it
+    /// is made.
     PlacePath {
         place_text: String,
+        added_bytes: Vec<u8>,
     },
     /// Reading a variable; stops the script if it has no value yet.
     VariableRead {

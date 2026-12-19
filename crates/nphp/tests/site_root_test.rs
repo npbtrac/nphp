@@ -80,12 +80,14 @@ function show_folder() { return __DIR__; }
 echo show_folder(), \"\\n\";
 $once_path = 'lib/part.php';
 echo include_once $once_path, \"\\n\";
+echo __DIR__ . 'z' . '/a', \"\\n\";
 ";
 
 /// The ticket's scenario: compiled in one folder, the program and the
 /// file it includes by a worked-out path are copied to another, and it
 /// gives the second folder everywhere; the file it includes by
-/// `__DIR__` and a fixed text is compiled in, and needs no copy.
+/// `__DIR__` and a fixed text is compiled in, and needs no copy. A text
+/// joined to `__DIR__` is joined to the second folder, even with no `/`.
 #[test]
 fn give_running_folder_everywhere() {
     let (build_folder, build_real) = create_test_folder("build");
@@ -112,7 +114,7 @@ fn give_running_folder_everywhere() {
     assert_eq!(
         read_text(&program_output.stdout),
         format!(
-            "{run_real}\npart {run_real}/lib/part.php\nother {run_real}/lib\n1\n{run_real}/main.php(7) : eval()'d code\n{run_real}\n1\n"
+            "{run_real}\npart {run_real}/lib/part.php\nother {run_real}/lib\n1\n{run_real}/main.php(7) : eval()'d code\n{run_real}\n1\n{run_real}z/a\n"
         ),
         "{}",
         read_text(&program_output.stderr)

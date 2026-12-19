@@ -5,6 +5,7 @@
 //! takes no time for the names the scope already has.
 
 use crate::script_program::NameMap;
+use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
@@ -22,6 +23,11 @@ pub struct ScopeNames {
     own_names: Vec<Rc<str>>,
     /// The highest half of each own name's [`find_text_key`].
     own_key_items: Vec<u32>,
+    /// Two bits for each own name, from its key: a name with either bit
+    /// not set isn't one of them, which takes a few steps to know where
+    /// reading every key takes many (a name made by `$$name` is never
+    /// one of the names the code has).
+    key_filter: [u64; 4],
     /// The slot of each of its own names; empty until there are
     /// [`MAPPED_NAME_COUNT`].
     slot_map: NameMap<Rc<str>, u32>,
@@ -40,6 +46,7 @@ impl ScopeNames {
             shared_count: shared_names.count_names(),
             own_names: Vec::new(),
             own_key_items: Vec::new(),
+            key_filter: [0; 4],
             slot_map: NameMap::default(),
         }
     }
@@ -62,21 +69,27 @@ impl ScopeNames {
 
     /// The slot of the variable named `variable_name`.
     pub fn find_slot(&self, variable_name: &str) -> Option<usize> {
-        let name_key = (find_text_key(variable_name.as_bytes()) >> 32) as u32;
+        self.find_byte_slot(variable_name.as_bytes())
+    }
+
+    /// [`ScopeNames::find_slot`], by a name's bytes, which are compared as
+    /// they are: no variable the code names has a name that isn't UTF-8,
+    /// so such a name is found nowhere, with no step to check it.
+    pub fn find_slot_by_bytes(&self, name_bytes: &[u8]) -> Option<u32> {
+        self.find_slot_by_key(name_bytes, find_name_key(name_bytes))
+    }
+
+    /// [`ScopeNames::find_slot_by_bytes`], with the name's
+    /// [`find_name_key`] worked out already.
+    #[inline]
+    pub fn find_slot_by_key(&self, name_bytes: &[u8], name_key: u32) -> Option<u32> {
         let mut scope_names = self;
         loop {
-            if let Some(variable_slot) = scope_names.find_own_slot(variable_name, name_key) {
-                return Some(variable_slot);
+            if let Some(variable_slot) = scope_names.find_own_slot(name_bytes, name_key) {
+                return Some(variable_slot as u32);
             }
             scope_names = scope_names.shared_names.as_deref()?;
         }
-    }
-
-    /// [`ScopeNames::find_slot`], by a name's bytes: no variable the code
-    /// names has a name that isn't UTF-8.
-    pub fn find_slot_by_bytes(&self, name_bytes: &[u8]) -> Option<u32> {
-        self.find_slot(core::str::from_utf8(name_bytes).ok()?)
-            .map(|variable_slot| variable_slot as u32)
     }
 
     /// Adds a name that has no slot yet; gives its slot.
@@ -85,6 +98,9 @@ impl ScopeNames {
         let name_key = find_text_key(variable_name.as_bytes());
         let variable_name: Rc<str> = variable_name.into();
         self.own_key_items.push((name_key >> 32) as u32);
+        for filter_bit in find_filter_bits((name_key >> 32) as u32) {
+            self.key_filter[filter_bit >> 6] |= 1 << (filter_bit & 63);
+        }
         self.own_names.push(Rc::clone(&variable_name));
         if !self.slot_map.is_empty() {
             self.slot_map.insert(variable_name, variable_slot as u32);
@@ -115,13 +131,25 @@ impl ScopeNames {
         (self.shared_count..).zip(self.own_names.iter().map(|own_name| &**own_name))
     }
 
+    fn find_byte_slot(&self, name_bytes: &[u8]) -> Option<usize> {
+        self.find_slot_by_key(name_bytes, find_name_key(name_bytes))
+            .map(|variable_slot| variable_slot as usize)
+    }
+
     #[inline]
-    fn find_own_slot(&self, variable_name: &str, name_key: u32) -> Option<usize> {
+    fn find_own_slot(&self, name_bytes: &[u8], name_key: u32) -> Option<usize> {
         if !self.slot_map.is_empty() {
+            // The map's names are text: one that isn't is in none.
             return self
                 .slot_map
-                .get(variable_name)
+                .get(core::str::from_utf8(name_bytes).ok()?)
                 .map(|&variable_slot| variable_slot as usize);
+        }
+        if find_filter_bits(name_key)
+            .iter()
+            .any(|&filter_bit| self.key_filter[filter_bit >> 6] & (1 << (filter_bit & 63)) == 0)
+        {
+            return None;
         }
         for (piece_index, key_piece) in self.own_key_items.chunks(8).enumerate() {
             // Every key of the piece, with no stop at one: in few steps.
@@ -139,7 +167,7 @@ impl ScopeNames {
                     .iter()
                     .zip(piece_names)
                     .position(|(&own_key, own_name)| {
-                        own_key == name_key && **own_name == *variable_name
+                        own_key == name_key && is_same_bytes(own_name.as_bytes(), name_bytes)
                     })
             {
                 return Some(self.shared_count + first_index + own_index);
@@ -147,6 +175,247 @@ impl ScopeNames {
         }
         None
     }
+}
+
+/// Values by name, for the variables a scope makes by name
+/// (`$$name = ...`). Few, as most scopes have, are found by their keys in
+/// a short list, which takes fewer steps than a map's hash; past
+/// [`MAPPED_NAME_COUNT`] they are a map, which holds nothing more.
+#[derive(Debug, Clone)]
+pub enum NamedItems<Value> {
+    FewItems {
+        /// The highest half of each name's [`find_text_key`].
+        key_items: Vec<u32>,
+        name_items: Vec<Box<[u8]>>,
+        value_items: Vec<Value>,
+    },
+    ManyItems(NameMap<Box<[u8]>, Value>),
+}
+
+impl<Value> Default for NamedItems<Value> {
+    fn default() -> NamedItems<Value> {
+        NamedItems::FewItems {
+            key_items: Vec::new(),
+            name_items: Vec::new(),
+            value_items: Vec::new(),
+        }
+    }
+}
+
+impl<Value> NamedItems<Value> {
+    pub fn count_items(&self) -> usize {
+        match self {
+            NamedItems::FewItems { key_items, .. } => key_items.len(),
+            NamedItems::ManyItems(value_map) => value_map.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count_items() == 0
+    }
+
+    #[inline]
+    pub fn get(&self, name_bytes: &[u8]) -> Option<&Value> {
+        self.get_by_key(name_bytes, find_name_key(name_bytes))
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, name_bytes: &[u8]) -> Option<&mut Value> {
+        self.get_mut_by_key(name_bytes, find_name_key(name_bytes))
+    }
+
+    /// [`NamedItems::get`], with the name's [`find_name_key`] worked out
+    /// already.
+    #[inline]
+    pub fn get_by_key(&self, name_bytes: &[u8], name_key: u32) -> Option<&Value> {
+        match self {
+            NamedItems::FewItems {
+                key_items,
+                name_items,
+                value_items,
+            } => find_item_index(key_items, name_items, name_bytes, name_key)
+                .map(|item_index| &value_items[item_index]),
+            NamedItems::ManyItems(value_map) => value_map.get(name_bytes),
+        }
+    }
+
+    #[inline]
+    pub fn get_mut_by_key(&mut self, name_bytes: &[u8], name_key: u32) -> Option<&mut Value> {
+        match self {
+            NamedItems::FewItems {
+                key_items,
+                name_items,
+                value_items,
+            } => find_item_index(key_items, name_items, name_bytes, name_key)
+                .map(|item_index| &mut value_items[item_index]),
+            NamedItems::ManyItems(value_map) => value_map.get_mut(name_bytes),
+        }
+    }
+
+    /// Gives `name_bytes` the value; gives the value it had.
+    pub fn insert(&mut self, name_bytes: Box<[u8]>, item_value: Value) -> Option<Value> {
+        if let Some(old_value) = self.get_mut(&name_bytes) {
+            return Some(core::mem::replace(old_value, item_value));
+        }
+        match self {
+            NamedItems::FewItems {
+                key_items,
+                name_items,
+                value_items,
+            } if key_items.len() < MAPPED_NAME_COUNT => {
+                key_items.push(find_name_key(&name_bytes));
+                name_items.push(name_bytes);
+                value_items.push(item_value);
+            }
+            NamedItems::FewItems {
+                name_items,
+                value_items,
+                ..
+            } => {
+                let mut value_map: NameMap<Box<[u8]>, Value> = core::mem::take(name_items)
+                    .into_iter()
+                    .zip(core::mem::take(value_items))
+                    .collect();
+                value_map.insert(name_bytes, item_value);
+                *self = NamedItems::ManyItems(value_map);
+            }
+            NamedItems::ManyItems(value_map) => {
+                value_map.insert(name_bytes, item_value);
+            }
+        }
+        None
+    }
+
+    pub fn remove(&mut self, name_bytes: &[u8]) -> Option<Value> {
+        match self {
+            NamedItems::FewItems {
+                key_items,
+                name_items,
+                value_items,
+            } => {
+                let item_index =
+                    find_item_index(key_items, name_items, name_bytes, find_name_key(name_bytes))?;
+                key_items.swap_remove(item_index);
+                name_items.swap_remove(item_index);
+                Some(value_items.swap_remove(item_index))
+            }
+            NamedItems::ManyItems(value_map) => value_map.remove(name_bytes),
+        }
+    }
+
+    pub fn iter(&self) -> NamedItemsIter<'_, Value> {
+        match self {
+            NamedItems::FewItems {
+                name_items,
+                value_items,
+                ..
+            } => NamedItemsIter::FewItems(name_items.iter().zip(value_items.iter())),
+            NamedItems::ManyItems(value_map) => NamedItemsIter::ManyItems(value_map.iter()),
+        }
+    }
+}
+
+/// The names and values of [`NamedItems`].
+pub enum NamedItemsIter<'items, Value> {
+    FewItems(
+        core::iter::Zip<core::slice::Iter<'items, Box<[u8]>>, core::slice::Iter<'items, Value>>,
+    ),
+    ManyItems(<&'items NameMap<Box<[u8]>, Value> as IntoIterator>::IntoIter),
+}
+
+impl<'items, Value> Iterator for NamedItemsIter<'items, Value> {
+    type Item = (&'items Box<[u8]>, &'items Value);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            NamedItemsIter::FewItems(item_iter) => item_iter.next(),
+            NamedItemsIter::ManyItems(item_iter) => item_iter.next(),
+        }
+    }
+}
+
+impl<'items, Value> IntoIterator for &'items NamedItems<Value> {
+    type Item = (&'items Box<[u8]>, &'items Value);
+    type IntoIter = NamedItemsIter<'items, Value>;
+
+    fn into_iter(self) -> NamedItemsIter<'items, Value> {
+        self.iter()
+    }
+}
+
+impl<Value> IntoIterator for NamedItems<Value> {
+    type Item = (Box<[u8]>, Value);
+    type IntoIter = alloc::vec::IntoIter<(Box<[u8]>, Value)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let item_list: Vec<(Box<[u8]>, Value)> = match self {
+            NamedItems::FewItems {
+                name_items,
+                value_items,
+                ..
+            } => name_items.into_iter().zip(value_items).collect(),
+            NamedItems::ManyItems(value_map) => value_map.into_iter().collect(),
+        };
+        item_list.into_iter()
+    }
+}
+
+/// Where `name_bytes` is in a short list of names and their keys.
+#[inline]
+fn find_item_index(
+    key_items: &[u32],
+    name_items: &[Box<[u8]>],
+    name_bytes: &[u8],
+    name_key: u32,
+) -> Option<usize> {
+    key_items
+        .iter()
+        .zip(name_items)
+        .position(|(&item_key, item_name)| {
+            item_key == name_key && is_same_bytes(item_name, name_bytes)
+        })
+}
+
+/// The key a name is found by in [`ScopeNames`] and [`NamedItems`]: the
+/// highest half of its [`find_text_key`].
+#[inline(always)]
+pub fn find_name_key(name_bytes: &[u8]) -> u32 {
+    (find_text_key(name_bytes) >> 32) as u32
+}
+
+/// Whether two names are the same, with no call for a short one.
+#[inline(always)]
+pub(crate) fn is_same_bytes(left_bytes: &[u8], right_bytes: &[u8]) -> bool {
+    let byte_count = left_bytes.len();
+    if byte_count != right_bytes.len() {
+        return false;
+    }
+    let read_number = |text_bytes: &[u8], byte_offset: usize| {
+        u64::from_le_bytes(
+            text_bytes[byte_offset..byte_offset + 8]
+                .try_into()
+                .expect("8 bytes"),
+        )
+    };
+    match byte_count {
+        // Two pieces of 8 bytes that overlap: all of each.
+        8..=16 => {
+            read_number(left_bytes, 0) == read_number(right_bytes, 0)
+                && read_number(left_bytes, byte_count - 8)
+                    == read_number(right_bytes, byte_count - 8)
+        }
+        0..8 => left_bytes
+            .iter()
+            .zip(right_bytes)
+            .all(|(left_byte, right_byte)| left_byte == right_byte),
+        _ => left_bytes == right_bytes,
+    }
+}
+
+/// The two bits of [`ScopeNames`]'s filter for a name's key.
+#[inline(always)]
+fn find_filter_bits(name_key: u32) -> [usize; 2] {
+    [(name_key & 255) as usize, ((name_key >> 8) & 255) as usize]
 }
 
 /// A string's key: its length, and its first and last eight bytes.

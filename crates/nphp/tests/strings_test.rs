@@ -426,3 +426,40 @@ fn refuse_broken_strings() {
         );
     }
 }
+
+/// `'<text>' . $value` built where the target is: a string another
+/// variable shares stays as it was, the right side may be the target's
+/// own old string, and a long string becomes a short one. The output is
+/// PHP 8.5's.
+#[test]
+fn join_into_the_target() {
+    check_answer(
+        "join-in-place",
+        &[(
+            "main.php",
+            r#"<?php
+for ($turn = 0; $turn < 4; $turn++) {
+    $joined = 'part_' . $turn;
+    $copy = $joined;
+    $joined = 'other_' . $turn;
+    $text = 'abc';
+    $joined_text = 'x_' . $text;
+    $text = 'z_' . $text;
+    $long = 'a much longer piece of text that does not fit in a short string ' . $turn;
+    $short = 'p' . $turn;
+    $long = 's' . $turn;
+    echo $copy, ' ', $joined, ' ', $joined_text, ' ', $text, ' ', $long, ' ', $short, "\n";
+}
+"#,
+        )],
+        (
+            0,
+            r#"part_0 other_0 x_abc z_abc s0 p0
+part_1 other_1 x_abc z_abc s1 p1
+part_2 other_2 x_abc z_abc s2 p2
+part_3 other_3 x_abc z_abc s3 p3
+"#,
+            "",
+        ),
+    );
+}

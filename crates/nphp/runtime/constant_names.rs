@@ -19,12 +19,14 @@ use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{ValueCell, copy_cell, keep_message, view_cell, write_failure};
 use crate::value_rules::{
     ConstantKind, FunctionFailure, MAX_CONSTANTS, NamedConstant, OperationFailure, ValueBuffer,
-    ValueView, find_named_constant, find_sorted_line,
+    NameFilter, ValueView, find_named_constant, find_sorted_line,
 };
 use crate::variable_names::{StoreFailure, find_stored_cell, make_stored_cell};
 
 /// The names of PHP 8.5.13's own constants, one a line, which exist.
 const PHP_CONSTANT_NAMES: &str = include_str!("../src/php_constant_names.txt");
+/// Says at once that most names are none of PHP's constants.
+static PHP_NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_CONSTANT_NAMES);
 
 /// `target = <NAME>` the first time a place reads it: the constant named
 /// by the string in `name_cell` (which nphp checked is no keyword and
@@ -131,6 +133,27 @@ pub(crate) unsafe fn find_constant_value(
     is_reading: bool,
     notice_list: &NoticeList,
 ) -> u64 {
+    // A string that names a constant the script made, as written (no `\\`
+    // first): its value or `true`, with no look at PHP's names (`define`
+    // made none of them).
+    // Safety: the caller gives a cell with a value, and the program's cell for its constants.
+    if let ValueView::TextBytes(name_bytes) = unsafe { view_cell(name_cell) }
+        && name_bytes.first() != Some(&b'\\')
+        && let Some(stored_cell) = unsafe { find_stored_cell(store_cell, name_bytes) }
+    {
+        // Safety: the target is a cell with no value; a stored cell has one.
+        unsafe {
+            if is_reading {
+                copy_cell(target_cell, stored_cell);
+            } else {
+                *target_cell = ValueCell {
+                    cell_payload: 0,
+                    cell_tag: u64::from(FALSE_TAG + 1),
+                };
+            }
+        }
+        return 0;
+    }
     let constant_kind = if is_reading {
         ConstantKind::ReadValue
     } else {
@@ -240,12 +263,13 @@ unsafe fn find_constant<'name>(
         unsafe { view_cell(name_cell) },
         constant_kind,
         value_buffer,
-        // One the script made is never PHP's (`define` refuses PHP's), and is
-        // looked at first.
+        // One the script made is never PHP's (`define` refuses PHP's); the
+        // filter says at once that most names are none of PHP's.
         |name_bytes| {
-            // Safety: `store_cell` is the program's cell for its constants.
-            unsafe { find_stored_cell(store_cell, name_bytes) }.is_none()
+            PHP_NAME_FILTER.may_have(name_bytes)
                 && find_sorted_line(PHP_CONSTANT_NAMES, name_bytes)
+                // Safety: `store_cell` is the program's cell for its constants.
+                && unsafe { find_stored_cell(store_cell, name_bytes) }.is_none()
         },
         notice_list,
     )

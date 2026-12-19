@@ -56,9 +56,9 @@ use crate::value_rules::{
     USER_ERROR_FUNCTION, convert_error_level, convert_to_text_argument, find_log_target,
     find_user_level, ValueView,
     DEFINED_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE,
-    MISSING_FUNCTION, OWN_FUNCTION_ITEMS, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION,
-    ValueBuffer, check_argument_position, check_own_count, compare_function_names,
-    convert_to_integer_argument, find_named_function, find_sorted_line,
+    MISSING_FUNCTION, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION,
+    ValueBuffer, check_argument_position, check_own_count, is_same_function_name,
+    convert_to_integer_argument, find_named_function, find_sorted_line, NameFilter,
 };
 
 /// The names of PHP 8.5.13's built-in functions, in lower case, one a
@@ -1186,6 +1186,103 @@ pub(crate) unsafe fn find_function(
     switch_base: *const u8,
     notice_list: &NoticeList,
 ) -> Result<Option<i64>, u64> {
+    // Safety: the found names are just before the switches, in the
+    // program's memory.
+    let found_store = unsafe {
+        switch_base.sub(crate::native_layout::FOUND_NAMES_SIZE as usize) as *mut u8
+    };
+    let kept_name = match name_view {
+        crate::value_rules::ValueView::TextBytes(name_bytes)
+            if (1..=crate::native_layout::MAX_FOUND_NAME_LENGTH).contains(&name_bytes.len()) =>
+        {
+            // Safety: as above.
+            if let Some(function_number) =
+                unsafe { find_kept_function(found_store, name_bytes, find_kind) }
+            {
+                return Ok(Some(function_number));
+            }
+            Some(name_bytes)
+        }
+        _ => None,
+    };
+    // Safety: the table and switches are the program's, as the caller
+    // promises.
+    let found_result = unsafe {
+        find_looked_function(name_view, find_kind, function_table, switch_base, notice_list)
+    };
+    if let (Some(name_bytes), Ok(Some(function_number))) = (kept_name, found_result) {
+        // Safety: as above.
+        unsafe { keep_found_function(found_store, name_bytes, find_kind, function_number) };
+    }
+    found_result
+}
+
+/// The function a call by name found by these bytes and this kind of
+/// lookup before, if it is kept: a function can't go away, and a string
+/// names the same one each time, with no messages.
+///
+/// # Safety
+/// `found_store` is the program's found names.
+unsafe fn find_kept_function(
+    found_store: *const u8,
+    name_bytes: &[u8],
+    find_kind: FindKind,
+) -> Option<i64> {
+    use crate::native_layout::{FOUND_ENTRY_SIZE, FOUND_NAME_COUNT};
+    for entry_index in 0..FOUND_NAME_COUNT {
+        // Safety: the entries are in the store, as the caller promises.
+        unsafe {
+            let found_entry = found_store.add(8 + entry_index * FOUND_ENTRY_SIZE);
+            if usize::from(*found_entry) == name_bytes.len()
+                && *found_entry.add(1) == find_kind as u8
+                && crate::value_rules::is_same_name(
+                    core::slice::from_raw_parts(found_entry.add(16), name_bytes.len()),
+                    name_bytes,
+                )
+            {
+                return Some(core::ptr::read_unaligned(found_entry.add(8) as *const i64));
+            }
+        }
+    }
+    None
+}
+
+/// Keeps the function found by these bytes, in place of the oldest.
+///
+/// # Safety
+/// `found_store` is the program's found names; the name is at most
+/// [`crate::native_layout::MAX_FOUND_NAME_LENGTH`] bytes.
+unsafe fn keep_found_function(
+    found_store: *mut u8,
+    name_bytes: &[u8],
+    find_kind: FindKind,
+    function_number: i64,
+) {
+    use crate::native_layout::{FOUND_ENTRY_SIZE, FOUND_NAME_COUNT};
+    // Safety: the store's index and entries, as the caller promises.
+    unsafe {
+        let next_index = core::ptr::read_unaligned(found_store as *const u64) as usize
+            % FOUND_NAME_COUNT;
+        core::ptr::write_unaligned(found_store as *mut u64, ((next_index + 1) % FOUND_NAME_COUNT) as u64);
+        let found_entry = found_store.add(8 + next_index * FOUND_ENTRY_SIZE);
+        *found_entry = name_bytes.len() as u8;
+        *found_entry.add(1) = find_kind as u8;
+        core::ptr::write_unaligned(found_entry.add(8) as *mut i64, function_number);
+        crate::runtime_support::copy_text_part(found_entry.add(16), name_bytes.as_ptr(), name_bytes.len());
+    }
+}
+
+/// [`find_function`], with no kept names.
+///
+/// # Safety
+/// The table and switches are the program's.
+unsafe fn find_looked_function(
+    name_view: crate::value_rules::ValueView<'_>,
+    find_kind: FindKind,
+    function_table: *const u8,
+    switch_base: *const u8,
+    notice_list: &NoticeList,
+) -> Result<Option<i64>, u64> {
     // Safety: the scratch field has 64 bytes of the program's memory, more than a buffer's 32, and nothing else uses it while a name is looked up.
     let value_buffer = unsafe { &mut *(SCRATCH_ADDRESS as *mut ValueBuffer) };
     find_named_function(
@@ -1237,10 +1334,18 @@ unsafe fn find_switched_function(
             return Some(EVAL_FUNCTION_BASE + eval_number);
         }
     }
-    for (own_name, own_number) in OWN_FUNCTION_ITEMS {
-        if compare_function_names(bare_name, own_name.as_bytes()).is_eq() {
-            return Some(own_number);
+    if OWN_NAME_FILTER.may_have(bare_name) {
+        for (own_name, own_number) in OWN_FUNCTION_ITEMS {
+            if is_same_function_name(bare_name, own_name.as_bytes()) {
+                return Some(own_number);
+            }
         }
+    }
+    // Most names a script asks about are none of PHP's: the filter says so
+    // without a search.
+    static PHP_NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_FUNCTION_NAMES);
+    if !PHP_NAME_FILTER.may_have(bare_name) {
+        return None;
     }
     // PHP's names are short: a longer one is none of them.
     let mut lower_bytes = [0u8; MAX_PHP_NAME_LENGTH];
@@ -1271,7 +1376,11 @@ pub(crate) unsafe fn find_table_function(
         let lower_name =
             // Safety: the table nphp wrote has the name's bytes at that offset.
             unsafe { core::slice::from_raw_parts(function_table.add(name_offset), name_length) };
-        if compare_function_names(bare_name, lower_name).is_ne() {
+        // Names that differ often differ in their last byte: one compare
+        // says so ([`is_same_function_name`] reads them all).
+        if bare_name.last().map(u8::to_ascii_lowercase) != lower_name.last().copied()
+            || !is_same_function_name(bare_name, lower_name)
+        {
             continue;
         }
         let function_index = read_table_number(function_table, entry_offset + 8);

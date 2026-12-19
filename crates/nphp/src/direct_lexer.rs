@@ -10,8 +10,9 @@ use crate::scope_names::ScopeNames;
 use crate::source_lexer::{
     CAST_NAME_ITEMS, NAME_BYTE_ITEMS, measure_blank_bytes, measure_name_bytes,
 };
-use crate::source_words::{MarkKind, WordKind, mark, word};
+use crate::source_words::{MarkKind, WordKind, load_first_bytes, mark, word};
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 /// What a token is; what its number says depends on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,14 +132,20 @@ struct DirectLexer<'code> {
     /// Which shared variables the code names, by slot.
     named_shared_items: &'code mut [bool],
     /// Variables found lately: a name ([`find_short_number`]) and its slot.
-    cached_name_items: [(u128, u32); CACHED_NAME_COUNT],
+    /// Only the entries whose bit `filled_name_mask` has are written: so
+    /// a short piece of code doesn't pay for clearing all of them.
+    cached_name_items: [MaybeUninit<(u128, u32)>; CACHED_NAME_COUNT],
+    /// Which entries of `cached_name_items` are written.
+    filled_name_mask: u64,
 }
 
 /// The tokens of `source_bytes`, whose variables get their slots in
 /// `variable_names`; `None` when the code has anything this lexer doesn't
-/// know (`variable_names` may have more names then).
+/// know (`variable_names` may have more names then). Code from `eval`
+/// starts inside the tags (`starts_in_code`).
 pub fn read_direct_tokens(
     source_bytes: &[u8],
+    starts_in_code: bool,
     variable_names: &mut ScopeNames,
     named_shared_items: &mut [bool],
 ) -> Option<DirectTokens> {
@@ -156,26 +163,27 @@ pub fn read_direct_tokens(
             finds_by_name: false,
             unset_token_items: Vec::new(),
         },
-        open_items: Vec::with_capacity(8),
+        open_items: Vec::new(),
         variable_names,
         named_shared_items,
-        cached_name_items: [(0, 0); CACHED_NAME_COUNT],
+        cached_name_items: [const { MaybeUninit::uninit() }; CACHED_NAME_COUNT],
+        filled_name_mask: 0,
     };
-    direct_lexer.read_inline_text()?;
+    if !starts_in_code {
+        direct_lexer.read_inline_text()?;
+    }
     direct_lexer.read_code_tokens()?;
     Some(direct_lexer.direct_tokens)
 }
 
 /// A name of up to 16 bytes, the first of `source_bytes`, as a number no
-/// other has; 0 for a longer one, or where fewer than 16 bytes are left.
+/// other has; 0 for a longer one.
 #[inline(always)]
 fn find_short_number(source_bytes: &[u8], name_length: usize) -> u128 {
-    match source_bytes.first_chunk::<16>() {
-        Some(first_bytes) if name_length <= 16 => {
-            u128::from_le_bytes(*first_bytes) & (u128::MAX >> (128 - 8 * name_length))
-        }
-        _ => 0,
+    if !(1..=16).contains(&name_length) {
+        return 0;
     }
+    u128::from_le_bytes(load_first_bytes(source_bytes)) & (u128::MAX >> (128 - 8 * name_length))
 }
 
 /// Where a name is in [`DirectLexer::cached_name_items`], if it is there.
@@ -584,7 +592,12 @@ impl DirectLexer<'_> {
         let variable_name = &source_bytes[name_start..self.byte_offset];
         let name_number = find_short_number(&source_bytes[name_start..], name_length);
         let cache_index = find_cache_index(name_number);
-        let (cached_number, cached_slot) = self.cached_name_items[cache_index];
+        let cache_bit = 1 << cache_index;
+        // Safety: an entry whose bit is set was written.
+        let (cached_number, cached_slot) = match self.filled_name_mask & cache_bit {
+            0 => (0, 0),
+            _ => unsafe { self.cached_name_items[cache_index].assume_init() },
+        };
         if cached_number == name_number && name_number != 0 {
             self.push_value(DirectKind::VariableSlot, u64::from(cached_slot));
             return Some(());
@@ -604,7 +617,8 @@ impl DirectLexer<'_> {
             }
             None => self.variable_names.add_name(name_text),
         } as u32;
-        self.cached_name_items[cache_index] = (name_number, variable_slot);
+        self.cached_name_items[cache_index] = MaybeUninit::new((name_number, variable_slot));
+        self.filled_name_mask |= cache_bit;
         self.push_value(DirectKind::VariableSlot, u64::from(variable_slot));
         Some(())
     }

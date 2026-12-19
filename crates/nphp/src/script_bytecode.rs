@@ -598,6 +598,14 @@ impl SetVariableMap {
     }
 }
 
+/// A path `__FILE__` or `__DIR__` gives ([`CodeInstruction::LoadPlacePath`]):
+/// the file's or folder's, then the text joined to it in the script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceItem {
+    pub place_text: String,
+    pub added_bytes: Vec<u8>,
+}
+
 /// The whole program's instructions.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BytecodeProgram {
@@ -623,7 +631,7 @@ pub struct BytecodeProgram {
     pub constant_site_count: u32,
     /// The paths `__FILE__` and `__DIR__` give, for
     /// [`CodeInstruction::LoadPlacePath`]: each once.
-    pub place_path_items: Vec<String>,
+    pub place_path_items: Vec<PlaceItem>,
     /// The calls whose function's body is copied into the caller
     /// ([`InstructionPlace::inline_site`]).
     pub inline_site_items: Vec<InlineSite>,
@@ -841,7 +849,7 @@ struct BlockCompiler {
     /// How many places read a constant by its name, so far.
     constant_site_count: u32,
     /// The paths `__FILE__` and `__DIR__` give, so far.
-    place_path_items: Vec<String>,
+    place_path_items: Vec<PlaceItem>,
     /// The calls whose function's body is copied, so far.
     inline_site_items: Vec<InlineSite>,
     /// For each function, by index: its name, when a call to it is a
@@ -1942,14 +1950,17 @@ impl BlockCompiler {
         constant_index
     }
 
-    /// The index of a path `__FILE__` or `__DIR__` gives.
-    fn find_place_index(&mut self, place_text: &str) -> u32 {
-        let known_index = self
-            .place_path_items
-            .iter()
-            .position(|known_text| known_text == place_text);
+    /// The index of a path `__FILE__` or `__DIR__` gives, with the text
+    /// joined to it.
+    fn find_place_index(&mut self, place_text: &str, added_bytes: &[u8]) -> u32 {
+        let known_index = self.place_path_items.iter().position(|place_item| {
+            place_item.place_text == place_text && place_item.added_bytes == added_bytes
+        });
         known_index.unwrap_or_else(|| {
-            self.place_path_items.push(String::from(place_text));
+            self.place_path_items.push(PlaceItem {
+                place_text: String::from(place_text),
+                added_bytes: added_bytes.to_vec(),
+            });
             self.place_path_items.len() - 1
         }) as u32
     }
@@ -3372,8 +3383,11 @@ impl BlockCompiler {
                     create_place(*line_number, [checked_compiled.read_line, 0]),
                 );
             }
-            ScriptExpression::PlacePath { place_text } => {
-                let place_index = self.find_place_index(place_text);
+            ScriptExpression::PlacePath {
+                place_text,
+                added_bytes,
+            } => {
+                let place_index = self.find_place_index(place_text, added_bytes);
                 self.emit_instruction(
                     CodeInstruction::LoadPlacePath {
                         target_slot,
@@ -5409,7 +5423,22 @@ mod script_bytecode_tests {
                 ))
         );
         // __FILE__ and __DIR__ are the program's two place paths.
-        assert_eq!(bytecode_program.place_path_items.len(), 2);
+        // __FILE__, and __DIR__ with each text joined to it, which the
+        // path is made with once.
+        let place_items: Vec<(&str, &[u8])> = bytecode_program
+            .place_path_items
+            .iter()
+            .map(|place_item| (place_item.place_text.as_str(), &*place_item.added_bytes))
+            .collect();
+        assert_eq!(
+            place_items,
+            [
+                ("every_feature.php", &b""[..]),
+                (".", b"/every_feature.php"),
+                (".", b"/included_"),
+                (".", b"/required_"),
+            ]
+        );
         // The functions keep their own blocks, for other calls.
         assert_eq!(
             bytecode_program.block_items.len(),

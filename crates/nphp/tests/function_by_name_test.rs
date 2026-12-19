@@ -454,6 +454,99 @@ fn survive_hostile_calls() {
     );
 }
 
+/// More names than are kept (8), in two cases and with a leading `\\`,
+/// long names that differ only at their end, a function code from
+/// `eval` declares once names are kept, `func_num_args` and
+/// `func_get_arg` of a position written in the script (a parameter
+/// `unset`, a value past the parameters, then one past the values),
+/// and two steps of arithmetic and a known comparison, which run as one
+/// step each: what PHP 8.5 prints.
+#[test]
+fn keep_names_found_by_calls() {
+    check_answer(
+        "kept-names",
+        &[(
+            "main.php",
+            r#"<?php
+function f_0($v) { return $v; }
+function f_1($v) { return $v + 1; }
+function f_2($v) { return $v + 2; }
+function f_3($v) { return $v + 3; }
+function f_4($v) { return $v + 4; }
+function f_5($v) { return $v + 5; }
+function f_6($v) { return $v + 6; }
+function f_7($v) { return $v + 7; }
+function f_8($v) { return $v + 8; }
+function f_9($v) { return $v + 9; }
+function f_10($v) { return $v + 10; }
+function long_function_name_number_1($v) { return $v * 10; }
+function long_function_name_number_2($v) { return $v * 20; }
+$total = 0;
+for ($i = 0; $i < 60; $i++) {
+    $n = $i % 11;
+    $name = 'f_' . $n;
+    $upper = 'F_' . $n;
+    $total += $name($i) + call_user_func($upper, 1) + call_user_func('\\' . $name, 2);
+    $long = 'long_function_name_number_' . ($i % 2 + 1);
+    $total += $long(1) + call_user_func('LONG_FUNCTION_NAME_NUMBER_' . ($i % 2 + 1), 1);
+    if ($i === 30) {
+        eval('function f_late($v) { return -$v; }');
+    }
+    if ($i > 30) {
+        $late = 'F_LATE';
+        $total += $late(1);
+    }
+}
+echo $total, "\n";
+function count_values($first) {
+    unset($first);
+    return func_num_args() . ':' . (func_get_arg(0) === null ? 'null' : 'set') . ':' . func_get_arg(2);
+}
+for ($i = 0; $i < 3; $i++) {
+    echo count_values(5, 6, 7 + $i), "\n";
+}
+$big = 9223372036854775807;
+$fits = 5;
+for ($i = 0; $i < 2; $i++) {
+    $over = $big + 1 - 1;
+    $under = $fits * 3 - 2;
+    echo $over, ' ', $under, "\n";
+    $path = '/a';
+    if ($path === '/a') { echo "same\n"; }
+    $path = '/b';
+    if ($path !== '/a') { echo "differ\n"; }
+}
+function short_count($first) {
+    return func_get_arg(1);
+}
+echo short_count(1), "\n";
+"#,
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            r#"4576
+3:null:7
+3:null:8
+3:null:9
+9.2233720368548E+18 13
+same
+differ
+9.2233720368548E+18 13
+same
+differ
+
+Fatal error: Uncaught ValueError: func_get_arg(): Argument #1 ($position) must be less than the number of the arguments passed to the currently executed function in ROOT/main.php:51
+Stack trace:
+#0 ROOT/main.php(51): func_get_arg(1)
+#1 ROOT/main.php(53): short_count(1)
+#2 {main}
+  thrown in ROOT/main.php on line 51
+"#,
+            "",
+        ),
+    );
+}
+
 /// Only a program whose script finds functions by name carries the
 /// runtime's piece for names.
 #[test]
@@ -482,4 +575,51 @@ fn carry_the_piece_only_when_needed() {
     }
     let _ = std::fs::remove_dir_all(&test_folder);
     assert_eq!(header_counts, [3, 4]);
+}
+
+/// Compiled programs keep the functions the last 8 calls by name found:
+/// 10 names in turn, other cases and a leading `\\`, names of 32 and 33
+/// bytes, `function_exists` of a name that is not found until `eval`
+/// declares it. The output is PHP 8.5's.
+#[test]
+fn keep_names_in_compiled_programs() {
+    check_answer(
+        "compiled-kept-names",
+        &[(
+            "main.php",
+            r#"<?php
+function f_0() { return 0; } function f_1() { return 1; } function f_2() { return 2; }
+function f_3() { return 3; } function f_4() { return 4; } function f_5() { return 5; }
+function f_6() { return 6; } function f_7() { return 7; } function f_8() { return 8; }
+function f_9() { return 9; }
+function name_of_exactly_thirty_two_bytes() { return 32; }
+function name_of_exactly_thirty_three_bytes() { return 33; }
+$total = 0;
+for ($turn = 0; $turn < 40; $turn++) {
+    $number = $turn % 10;
+    $name = 'f_' . $number;
+    $total += $name() + call_user_func('F_' . $number);
+    if (function_exists('\\f_' . $number) && is_callable($name)) {
+        $total += 100;
+    }
+    if (!function_exists('late_' . $number)) {
+        $total += 1000;
+    }
+    $total += call_user_func('name_of_exactly_thirty_two_bytes') + call_user_func('Name_Of_Exactly_Thirty_Three_Bytes');
+    if ($turn == 20) {
+        eval('function late_3() { return 3; }');
+    }
+}
+echo $total, ' ', function_exists('late_3') ? 'late' : 'none', "\n";
+echo call_user_func('late_' . 3), "\n";
+"#,
+        )],
+        (
+            0,
+            r#"44960 late
+3
+"#,
+            "",
+        ),
+    );
 }
