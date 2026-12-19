@@ -2,7 +2,8 @@
 // Improvement 16.1: ini_get finds PHP's settings by halves, ini_restore of
 // the time limit keeps its timer, and a handler's name is the script's
 // own string. Every setting name here is looked for as PHP has it, and
-// with a byte changed, missing or added.
+// with a byte changed, missing or added. Not include_path: it is where
+// each build of PHP has its own files.
 function show_setting($setting_name) {
     $found_value = ini_get($setting_name);
     if ($found_value === false) {
@@ -66,7 +67,6 @@ show_setting('HTML_ERRORS');
 show_setting('date.timezone');
 show_setting('default_charset');
 show_setting('error_log');
-show_setting('include_path');
 show_setting('precision');
 show_setting('serialize_precision');
 show_setting('short_open_tag');
