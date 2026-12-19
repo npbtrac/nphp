@@ -658,7 +658,7 @@ listed here, and in the pull request that changes it:
 | The real paths of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds, PHP's `realpath_cache_ttl` |
 | The real paths of the folders of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds |
 | The value of a constant read by its name | both modes, at each place that reads it | a value for each place | never: a constant can't change |
-| The functions called by a worked-out name (since improvement 15.1) | interpreter mode | the last 8 names, each with the string it was (shared, not copied); a ninth takes the oldest's place | never: a function can't go away, and a name is compared with all its bytes |
+| The functions called by a worked-out name (since improvement 15.1), and those `set_error_handler` was given by a plain name (since improvement 16.2) | interpreter mode | the last 8 names, each with the string it was (shared, not copied) and the kind of lookup; a ninth takes the oldest's place | never: a function can't go away, and a name is compared with all its bytes |
 | The functions found by a worked-out name, a call or a check that finds one (since improvement 15.1) | compiled programs (`runtime/function_names.rs`) | the last 8 names of at most 32 bytes, with the kind of lookup, in 392 bytes before the functions' switches; a ninth takes the oldest's place; a name not found is not kept | never: a function can't go away, a string names the same one each time, and a name is compared with all its bytes |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
 | The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | its instructions, for at most 512 KiB in interpreter mode and 1.5 MiB in a compiled program, from at most 64 places, and no text longer than 4,096 bytes; pieces read at one place share what describes the program; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code; its functions are declared, and its messages given, each time it runs |
@@ -843,6 +843,31 @@ What makes calls cheaper since improvement 14.2:
 - a loop whose start is known to be below its limit goes straight into
   its first turn, and a loop of at most 4 turns is not handed to the
   loop of turns, whose setup costs more than it saves there.
+
+What makes error handlers cheaper since improvement 16.2:
+
+- in interpreter mode, a call of one of nphp's own functions named in
+  the script is a step of its own (`CallOwnSlots`), and
+  `get_error_handler()` and `restore_error_handler()` are steps that do
+  their work at once (`ReadHandlerInto`, `RestoreHandlerInto`);
+  `set_error_handler` with a name found before and its levels a whole
+  number, and `trigger_error` with a string and a level written as a
+  number, take a few steps (`run_handler_call`); anything else takes the
+  long way, which gives PHP's warnings and errors;
+- a message of `trigger_error` whose level no handler takes and
+  `error_reporting` leaves out is not made at all, in both modes: it
+  would show nothing;
+- the message of `trigger_error` goes to the handler as the script's own
+  string, with no copy (`user_message_text`), and is printed from it
+  when no handler takes it; it is printed, or goes to the handler, as
+  soon as the step ends;
+- the handler is called the way of a direct call, with a frame kept from
+  an earlier call (`start_handler_call`), when its function doesn't keep
+  its call's values: its parameters take the first of the four values,
+  and the others are dropped;
+- in compiled programs, a handler keeps the script's string of its name,
+  shared, and `get_error_handler` and `set_error_handler` give it with
+  no copy.
 
 What makes finding by name fast (improvement 15.1):
 

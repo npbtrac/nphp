@@ -4,7 +4,8 @@
 //! builds this file to read and change. The state is a block of the
 //! heap, at the address in `HANDLER_STATE_ADDRESS` (0 until a function
 //! sets one). A handler is kept with the number of its function, found
-//! when it is set, and its name, which `get_error_handler` gives.
+//! when it is set, and its name, which `get_error_handler` gives: the
+//! script's own string, shared, as PHP keeps it.
 
 use crate::native_layout::{
     FALSE_TAG, HANDLER_CALL_ADDRESS, HANDLER_STATE_ADDRESS, INTEGER_TAG, RETURN_CELL_ADDRESS,
@@ -49,7 +50,8 @@ pub type HandlerCallRoutine =
     unsafe extern "C" fn(i64, *const ValueCell, u64, *const u8, u64) -> u64;
 
 /// An error handler: its function, the levels it takes, and its name (a
-/// block of the heap, null for no handler).
+/// string of the heap, which the entry holds one use of; null for no
+/// handler).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HandlerEntry {
@@ -113,7 +115,9 @@ impl HandlerEntry {
 
     /// A handler, with a copy of its name; none when there is no memory.
     pub fn create_entry(function_number: i64, level_mask: i64, name_bytes: &[u8]) -> Option<HandlerEntry> {
-        let name_block = allocate_uncounted(name_bytes.len() as u64);
+        // Safety: the program's only heap state.
+        let name_block =
+            unsafe { text_heap::allocate_text(find_heap_state(), name_bytes.len() as u64) };
         if name_block.is_null() {
             return None;
         }
@@ -130,6 +134,21 @@ impl HandlerEntry {
             level_mask,
             name_block,
         })
+    }
+
+    /// A handler named by the script's string `name_block`, shared: the
+    /// entry takes one use of it, with no copy.
+    ///
+    /// # Safety
+    /// `name_block` is a live string of the program's heap.
+    pub unsafe fn create_shared(function_number: i64, level_mask: i64, name_block: *mut TextBlock) -> HandlerEntry {
+        // Safety: the caller gives a live string.
+        unsafe { text_heap::retain_text(name_block) };
+        HandlerEntry {
+            function_number,
+            level_mask,
+            name_block,
+        }
     }
 
     /// Whether this is a handler.
@@ -156,8 +175,9 @@ impl HandlerEntry {
     pub fn release_entry(self) {
         if !self.name_block.is_null() {
             // Safety: the entry is taken by value, and the state keeps
-            // each entry in one place only, so the name is let go of once.
-            unsafe { release_uncounted(self.name_block) };
+            // each entry in one place only, so its use of the name is let
+            // go of once.
+            unsafe { text_heap::release_text(find_heap_state(), self.name_block) };
         }
     }
 }
