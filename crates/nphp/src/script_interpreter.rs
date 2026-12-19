@@ -627,6 +627,9 @@ fn read_name_tail(name_bytes: &[u8]) -> u64 {
 /// ([`ScriptInterpreter::find_kept_function`]): a few, which a loop
 /// calls by turns.
 const FOUND_NAME_COUNT: usize = 8;
+/// The longest name [`RunInstruction::ReadByJoinedName`] puts together on
+/// the stack; a longer one is joined as written.
+const JOINED_NAME_SIZE: usize = 64;
 
 /// What every interpreter of a run shares: the script's, and those that
 /// run code `eval` read.
@@ -1782,6 +1785,18 @@ enum RunInstruction {
         loop_slot: u32,
         limit_value: i64,
         loop_start_index: u32,
+    },
+    /// `${<constant> . $right}`, read: the name is put together on the
+    /// stack, with no string made, and the [`RunInstruction::ReadByName`]
+    /// after it is skipped. When the variable has no value, or the name
+    /// doesn't fit, the join is done as written and the read runs, with
+    /// PHP's warning.
+    ReadByJoinedName {
+        target_slot: u32,
+        join_slot: u32,
+        constant_index: u32,
+        right_slot: u32,
+        frame_index: u32,
     },
     /// `target = <constant> . $right`: built at once when the constant is
     /// a string and `$right` a whole number or a string.
@@ -5317,6 +5332,25 @@ impl<'run> ScriptInterpreter<'run> {
                 RunInstruction::CountArgumentsIn { .. } | RunInstruction::ReadArgumentAt { .. } => {
                     go_to_found!(self.run_argument_step(run_instruction, find_next_index!()))
                 }
+                RunInstruction::ReadByJoinedName {
+                    target_slot,
+                    join_slot,
+                    constant_index,
+                    right_slot,
+                    frame_index,
+                } => {
+                    let next_index = find_next_index!();
+                    go_to_found!(self.read_by_joined_name(
+                        [
+                            target_slot,
+                            join_slot,
+                            constant_index,
+                            right_slot,
+                            frame_index
+                        ],
+                        next_index,
+                    ))
+                }
                 RunInstruction::JoinTextSlot { .. }
                 | RunInstruction::ReadCharacterAt { .. }
                 | RunInstruction::ReadCharacterSlot { .. }
@@ -5518,6 +5552,68 @@ impl<'run> ScriptInterpreter<'run> {
         mut instruction_index: usize,
     ) -> Result<usize, InstructionFailure> {
         let step_result = match *run_instruction {
+            RunInstruction::JoinTextSlot {
+                target_slot,
+                constant_index,
+                right_slot,
+            } if target_slot != right_slot
+                && let ScriptValue::TextString(left_text) =
+                    &self.constant_values[constant_index as usize] =>
+            {
+                // The target is built where it is: its string is used
+                // again when nothing else holds it.
+                let left_bytes = left_text.find_bytes();
+                let mut integer_buffer = [0; 20];
+                let right_number = match &self.slot_cells[right_slot as usize] {
+                    ScriptValue::IntegerNumber(right_number) => Some(Some(*right_number)),
+                    ScriptValue::TextString(_) => Some(None),
+                    _ => None,
+                };
+                let join_result = match right_number {
+                    Some(Some(right_number)) => {
+                        let right_bytes = format_integer(right_number, &mut integer_buffer);
+                        let joined_length = left_bytes.len() + right_bytes.len();
+                        Some(write_joined_text(
+                            &mut self.slot_cells[target_slot as usize],
+                            &[left_bytes, right_bytes],
+                            joined_length,
+                        ))
+                    }
+                    Some(None) => {
+                        let Ok([target_value, right_value]) = self
+                            .slot_cells
+                            .get_disjoint_mut([target_slot as usize, right_slot as usize])
+                        else {
+                            unreachable!("the target is not the right side")
+                        };
+                        let ScriptValue::TextString(right_text) = &*right_value else {
+                            unreachable!("matched as a string")
+                        };
+                        let right_bytes = right_text.find_bytes();
+                        let joined_length = left_bytes.len() + right_bytes.len();
+                        Some(write_joined_text(
+                            target_value,
+                            &[left_bytes, right_bytes],
+                            joined_length,
+                        ))
+                    }
+                    None => None,
+                };
+                match join_result {
+                    Some(true) => Ok(()),
+                    Some(false) => Err(create_text_failure()),
+                    None => self
+                        .run_general_step(
+                            CodeInstruction::JoinValues {
+                                target_slot,
+                                left_operand: ValueOperand::ConstantItem(constant_index),
+                                right_operand: ValueOperand::SlotValue(right_slot),
+                            },
+                            instruction_index,
+                        )
+                        .map(|next_index| instruction_index = next_index),
+                }
+            }
             RunInstruction::JoinTextSlot {
                 target_slot,
                 constant_index,
@@ -6542,6 +6638,71 @@ impl<'run> ScriptInterpreter<'run> {
             Some(ScriptValue::NoValue) | None => Ok(None),
             Some(found_value) => Ok(Some(found_value.clone())),
         }
+    }
+
+    /// [`RunInstruction::ReadByJoinedName`]: the index after the read when
+    /// the variable was found, or `next_index` when the join was done as
+    /// written for the read to run. `step_slots` are the target, the
+    /// join's target, the constant, the right side and the frame's layout.
+    #[inline(never)]
+    fn read_by_joined_name(
+        &mut self,
+        step_slots: [u32; 5],
+        next_index: usize,
+    ) -> Result<usize, InstructionFailure> {
+        let [
+            target_slot,
+            join_slot,
+            constant_index,
+            right_slot,
+            frame_index,
+        ] = step_slots;
+        let mut name_buffer = [0u8; JOINED_NAME_SIZE];
+        let mut integer_buffer = [0; 20];
+        let name_length = match (
+            &self.constant_values[constant_index as usize],
+            &self.slot_cells[right_slot as usize],
+        ) {
+            (ScriptValue::TextString(left_text), right_value) => {
+                let right_bytes = match right_value {
+                    ScriptValue::IntegerNumber(right_number) => {
+                        Some(format_integer(*right_number, &mut integer_buffer))
+                    }
+                    ScriptValue::TextString(right_text) => Some(right_text.find_bytes()),
+                    _ => None,
+                };
+                let left_bytes = left_text.find_bytes();
+                match right_bytes {
+                    Some(right_bytes)
+                        if left_bytes.len() + right_bytes.len() <= JOINED_NAME_SIZE =>
+                    {
+                        let name_length = left_bytes.len() + right_bytes.len();
+                        name_buffer[..left_bytes.len()].copy_from_slice(left_bytes);
+                        name_buffer[left_bytes.len()..name_length].copy_from_slice(right_bytes);
+                        Some(name_length)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(name_length) = name_length
+            && let Ok(Some(found_value)) =
+                self.find_named_value(&name_buffer[..name_length], frame_index)
+        {
+            self.write_slot(target_slot, found_value);
+            self.check_messages()?;
+            return Ok(next_index + 1);
+        }
+        // As written: the join, then the read, which gives PHP's messages.
+        self.run_text_step(
+            &RunInstruction::JoinTextSlot {
+                target_slot: join_slot,
+                constant_index,
+                right_slot,
+            },
+            next_index,
+        )
     }
 
     /// `$$name` read: the value of the variable named by `name_operand`.
@@ -10393,6 +10554,7 @@ fn create_run_block(
     add_joined_steps(&mut run_instruction_items, &joined_range);
     add_empty_loops(&mut run_instruction_items, &joined_range);
     join_arithmetic_pairs(&mut run_instruction_items, &joined_range, is_read_again);
+    join_named_reads(&mut run_instruction_items, &joined_range, is_read_again);
     join_additions(&mut run_instruction_items, &joined_range, is_read_again);
     mark_number_loops(&mut run_instruction_items, &joined_range);
     run_instruction_items.into()
@@ -10733,6 +10895,45 @@ fn join_additions(
                 first_target,
                 slot_items,
                 slot_count: slot_count as u8,
+            };
+        }
+    }
+}
+
+/// `${<constant> . $right}` read, whose joined name nothing else reads: a
+/// [`RunInstruction::ReadByJoinedName`] at the join. Both stay as they
+/// were otherwise, and the read stays for a jump to it.
+fn join_named_reads(
+    run_instruction_items: &mut [RunInstruction],
+    joined_range: &Range<usize>,
+    is_read_again: impl Fn(u32) -> bool,
+) {
+    for join_index in joined_range.start..joined_range.end.saturating_sub(1) {
+        if let (
+            RunInstruction::JoinTextSlot {
+                target_slot: join_slot,
+                constant_index,
+                right_slot,
+            },
+            RunInstruction::ReadByName {
+                target_slot,
+                name_operand: ValueOperand::SlotValue(name_slot),
+                frame_index,
+                ..
+            },
+        ) = (
+            run_instruction_items[join_index],
+            run_instruction_items[join_index + 1],
+        ) && name_slot == join_slot
+            && join_slot != right_slot
+            && !is_read_again(join_slot)
+        {
+            run_instruction_items[join_index] = RunInstruction::ReadByJoinedName {
+                target_slot,
+                join_slot,
+                constant_index,
+                right_slot,
+                frame_index,
             };
         }
     }

@@ -351,3 +351,95 @@ fn carry_the_piece_only_when_needed() {
     let _ = std::fs::remove_dir_all(&test_folder);
     assert_eq!(header_counts, [3, 4]);
 }
+
+/// `${'<text>' . $value}` read in a loop and in a function, where its
+/// name is put together on the stack: a frame's variable, one made by
+/// name, missing ones and `$this` (PHP's warnings), a float and `null`
+/// on the right, a name too long for the stack, an empty text on the
+/// left. The output is PHP 8.5's.
+#[test]
+fn read_joined_names() {
+    check_answer(
+        "joined-names",
+        &[(
+            "main.php",
+            r#"<?php
+$slot_0 = 'zero';
+$is_part = 'is';
+$half = 1.5;
+$null_value = null;
+$long_part = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
+function read_joined($number) {
+    $value_1 = 'one';
+    ${'made_' . $number} = $number * 2;
+    return ${'made_' . $number} . '|' . ${'value_' . $number};
+}
+for ($turn = 0; $turn < 3; $turn++) {
+    echo read_joined($turn), "\n";
+    ${'item_' . $turn} = $turn + 10;
+    echo ${'item_' . $turn}, ' ', ${'slot_' . $turn} ?? 'none', "\n";
+    echo ${'item_' . $half}, "|\n";
+    echo ${'missing_' . $turn}, "|\n";
+    ${'p_' . $long_part} = $turn;
+    echo ${'p_' . $long_part}, "\n";
+    ${'item_'} = 'bare';
+    echo ${'item_' . $null_value}, "\n";
+    echo ${'th' . $is_part}, "|\n";
+    $name_text = 'turn';
+    echo ${'' . $name_text}, "\n";
+}
+"#,
+        )],
+        (
+            0,
+            r#"
+Warning: Undefined variable $value_0 in ROOT/main.php on line 10
+0|
+10 zero
+
+Warning: Undefined variable $item_1.5 in ROOT/main.php on line 16
+|
+
+Warning: Undefined variable $missing_0 in ROOT/main.php on line 17
+|
+0
+bare
+
+Warning: Undefined variable $this in ROOT/main.php on line 22
+|
+0
+2|one
+11 none
+
+Warning: Undefined variable $item_1.5 in ROOT/main.php on line 16
+|
+
+Warning: Undefined variable $missing_1 in ROOT/main.php on line 17
+|
+1
+bare
+
+Warning: Undefined variable $this in ROOT/main.php on line 22
+|
+1
+
+Warning: Undefined variable $value_2 in ROOT/main.php on line 10
+4|
+12 none
+
+Warning: Undefined variable $item_1.5 in ROOT/main.php on line 16
+|
+
+Warning: Undefined variable $missing_2 in ROOT/main.php on line 17
+|
+2
+bare
+
+Warning: Undefined variable $this in ROOT/main.php on line 22
+|
+2
+"#,
+            "",
+        ),
+    );
+}
