@@ -631,8 +631,11 @@ pub(crate) fn write_error_level(error_level: i64) {
 /// as the interpreter sees it.
 pub(crate) fn read_error_handler() -> Option<ErrorHandler> {
     let current_handler = find_handler_state()?.current_handler;
-    current_handler.is_handler().then(|| ErrorHandler {
-        handler_name: current_handler.view_name().into(),
+    if !current_handler.is_handler() {
+        return None;
+    }
+    Some(ErrorHandler {
+        handler_name: crate::script_value::TextValue::create_joined(current_handler.view_name(), b"")?,
         level_mask: current_handler.level_mask,
         // Found again by its name: no program has this key.
         function_number: 0,
@@ -651,11 +654,11 @@ pub(crate) fn push_error_handler(
     let new_entry = error_handler
         .and_then(|error_handler| {
             let function_number =
-                find_handler_number(&error_handler.handler_name, is_eval_function)?;
+                find_handler_number(error_handler.handler_name.find_bytes(), is_eval_function)?;
             HandlerEntry::create_entry(
                 function_number,
                 error_handler.level_mask,
-                &error_handler.handler_name,
+                error_handler.handler_name.find_bytes(),
             )
         })
         .unwrap_or(HandlerEntry::create_empty());

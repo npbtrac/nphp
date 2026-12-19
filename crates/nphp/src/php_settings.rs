@@ -114,24 +114,128 @@ pub fn find_php_setting(setting_name: &[u8]) -> Option<PhpSetting> {
     if setting_name.is_empty() {
         return None;
     }
-    for setting_line in PHP_SETTING_ITEMS
-        .as_bytes()
-        .split(|&text_byte| text_byte == b'\n')
-    {
-        let mut line_parts = setting_line.splitn(3, |&text_byte| text_byte == b'\t');
-        if line_parts.next() != Some(setting_name) {
-            continue;
+    let setting_line = find_setting_line(setting_name)?;
+    let mut line_parts = setting_line.splitn(3, |&text_byte| text_byte == b'\t');
+    line_parts.next();
+    let access_bits = line_parts
+        .next()
+        .and_then(|access_text| access_text.first())
+        .map_or(0, |access_digit| access_digit.wrapping_sub(b'0'));
+    Some(PhpSetting {
+        access_bits,
+        built_in_value: line_parts.next(),
+    })
+}
+
+/// How many settings [`PHP_SETTING_ITEMS`] has: one a line, each ended
+/// by a newline.
+const SETTING_COUNT: usize = count_setting_lines(PHP_SETTING_ITEMS.as_bytes());
+
+/// Where each line of [`PHP_SETTING_ITEMS`] starts, found when nphp is
+/// built: the search goes straight to a line, with no bytes read to find
+/// its edges.
+static SETTING_STARTS: [u16; SETTING_COUNT] = find_setting_starts(PHP_SETTING_ITEMS.as_bytes());
+
+/// For each first byte, the first line whose name starts with that byte
+/// or a later one (the last entry is [`SETTING_COUNT`]): the search
+/// looks only at the lines of the name's first byte.
+static FIRST_BYTE_LINES: [u8; 257] = find_first_byte_lines(PHP_SETTING_ITEMS.as_bytes());
+
+// A line's number fits in a byte.
+const _: () = assert!(SETTING_COUNT < 256);
+
+const fn find_first_byte_lines(item_bytes: &[u8]) -> [u8; 257] {
+    let start_items = find_setting_starts(item_bytes);
+    let mut line_items = [0u8; 257];
+    let mut first_byte = 0;
+    let mut line_index = 0;
+    while first_byte < 257 {
+        while line_index < SETTING_COUNT
+            && (item_bytes[start_items[line_index] as usize] as usize) < first_byte
+        {
+            line_index += 1;
         }
-        let access_bits = line_parts
-            .next()
-            .and_then(|access_text| access_text.first())
-            .map_or(0, |access_digit| access_digit.wrapping_sub(b'0'));
-        return Some(PhpSetting {
-            access_bits,
-            built_in_value: line_parts.next(),
-        });
+        line_items[first_byte] = line_index as u8;
+        first_byte += 1;
     }
-    None
+    line_items
+}
+
+const fn count_setting_lines(item_bytes: &[u8]) -> usize {
+    assert!(
+        item_bytes.len() < u16::MAX as usize,
+        "the starts fit in 16 bits"
+    );
+    let mut byte_index = 0;
+    let mut line_count = 0;
+    while byte_index < item_bytes.len() {
+        if item_bytes[byte_index] == b'\n' {
+            line_count += 1;
+        }
+        byte_index += 1;
+    }
+    line_count
+}
+
+const fn find_setting_starts(item_bytes: &[u8]) -> [u16; SETTING_COUNT] {
+    let mut start_items = [0u16; SETTING_COUNT];
+    let mut byte_index = 0;
+    let mut line_index = 1;
+    while byte_index < item_bytes.len() {
+        if item_bytes[byte_index] == b'\n' && line_index < SETTING_COUNT {
+            start_items[line_index] = (byte_index + 1) as u16;
+            line_index += 1;
+        }
+        byte_index += 1;
+    }
+    start_items
+}
+
+/// How the name a line of [`PHP_SETTING_ITEMS`] starts with (up to its
+/// tab or newline) compares with `setting_name`, byte by byte, in one
+/// pass.
+fn compare_line_name(line_bytes: &[u8], setting_name: &[u8]) -> core::cmp::Ordering {
+    let is_name_end = |byte_index: usize| {
+        line_bytes
+            .get(byte_index)
+            .is_none_or(|&line_byte| line_byte == b'\t' || line_byte == b'\n')
+    };
+    for (byte_index, &name_byte) in setting_name.iter().enumerate() {
+        if is_name_end(byte_index) {
+            return core::cmp::Ordering::Less;
+        }
+        let line_byte = line_bytes[byte_index];
+        if line_byte != name_byte {
+            return line_byte.cmp(&name_byte);
+        }
+    }
+    if is_name_end(setting_name.len()) {
+        core::cmp::Ordering::Equal
+    } else {
+        core::cmp::Ordering::Greater
+    }
+}
+
+/// The line of [`PHP_SETTING_ITEMS`] for this name, without its newline:
+/// the lines are sorted by name, byte by byte (a test below checks it),
+/// so the search halves the lines left at each look.
+fn find_setting_line(setting_name: &[u8]) -> Option<&'static [u8]> {
+    let item_bytes = PHP_SETTING_ITEMS.as_bytes();
+    let first_byte = *setting_name.first()? as usize;
+    let first_line = FIRST_BYTE_LINES[first_byte] as usize;
+    let end_line = FIRST_BYTE_LINES[first_byte + 1] as usize;
+    let line_index = first_line
+        + SETTING_STARTS[first_line..end_line]
+            .binary_search_by(|&line_start| {
+                compare_line_name(&item_bytes[line_start as usize..], setting_name)
+            })
+            .ok()?;
+    let line_start = SETTING_STARTS[line_index] as usize;
+    let line_end = SETTING_STARTS
+        .get(line_index + 1)
+        .map_or(item_bytes.len(), |&next_start| next_start as usize)
+        - 1;
+    Some(&item_bytes[line_start..line_end])
 }
 
 /// Where a mode keeps the values of nphp's own settings: interpreter
@@ -711,5 +815,63 @@ pub fn write_settings_record(record_value: Option<&[u8]>, mut add_bytes: impl Fn
             add_bytes(record_bytes);
         }
         None => add_bytes(&NULL_RECORD.to_le_bytes()),
+    }
+}
+
+#[cfg(test)]
+mod php_settings_tests {
+    use super::{PHP_SETTING_ITEMS, find_php_setting, find_setting_line};
+
+    /// The search halves the list, so the list must be sorted by name,
+    /// byte by byte, with one line for each name.
+    #[test]
+    fn keeps_settings_sorted() {
+        let name_items: Vec<&str> = PHP_SETTING_ITEMS
+            .lines()
+            .map(|setting_line| setting_line.split('\t').next().unwrap_or_default())
+            .collect();
+        assert!(
+            name_items
+                .windows(2)
+                .all(|name_pair| name_pair[0] < name_pair[1])
+        );
+    }
+
+    /// Every setting is found by its name, and no other name is.
+    #[test]
+    fn finds_every_setting() {
+        for setting_line in PHP_SETTING_ITEMS.lines() {
+            let setting_name = setting_line.split('\t').next().unwrap_or_default();
+            assert_eq!(
+                find_setting_line(setting_name.as_bytes()),
+                Some(setting_line.as_bytes()),
+                "{setting_name}"
+            );
+            for other_name in [
+                format!("{setting_name}_"),
+                format!("{setting_name}\t"),
+                setting_name[..setting_name.len() - 1].to_string(),
+                setting_name.to_uppercase(),
+            ] {
+                if !PHP_SETTING_ITEMS
+                    .lines()
+                    .any(|other_line| other_line.split('\t').next() == Some(other_name.as_str()))
+                {
+                    assert_eq!(
+                        find_setting_line(other_name.as_bytes()),
+                        None,
+                        "{other_name}"
+                    );
+                }
+            }
+        }
+        for missing_name in ["", "\n", "0", "a", "zzz", "\u{ff}", "html_errors\nx"] {
+            assert!(
+                find_php_setting(missing_name.as_bytes()).is_none(),
+                "{missing_name:?}"
+            );
+        }
+        let html_setting = find_php_setting(b"html_errors").expect("html_errors");
+        assert_eq!(html_setting.built_in_value, Some(&b"0"[..]));
     }
 }

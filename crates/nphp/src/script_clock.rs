@@ -283,6 +283,19 @@ mod thread_clock {
     /// The script's limit is now `limit_seconds` (none at 0 or less),
     /// counted from now.
     pub fn start_time_limit(limit_seconds: i64) {
+        change_time_limit(limit_seconds, false);
+    }
+
+    /// The script ended: its timer stops.
+    pub fn end_time_limit() {
+        change_time_limit(0, true);
+    }
+
+    /// Sets the limit, and the timer. A timer set a moment ago goes on,
+    /// also for no limit (its signal then counts nothing), so a script
+    /// that sets and takes back its limit in each turn of a loop makes no
+    /// system call; when the script ends, the timer stops.
+    fn change_time_limit(limit_seconds: i64, is_ending: bool) {
         let _ = THREAD_CLOCK.try_with(|thread_clock| {
             thread_clock
                 .limit_seconds
@@ -294,13 +307,15 @@ mod thread_clock {
                 thread_clock.start_ticks.set(0);
             }
             let now_ticks = super::read_tick_count();
-            if limit_seconds > 0 && super::is_timer_fresh(thread_clock.start_ticks.get(), now_ticks)
-            {
+            let start_ticks = thread_clock.start_ticks.get();
+            if !is_ending && super::is_timer_fresh(start_ticks, now_ticks) {
                 return;
             }
             thread_clock.start_ticks.set(0);
             if limit_seconds <= 0 {
-                if thread_clock.timer_number.get() >= 0 {
+                // A timer that isn't running is left as it is: no system
+                // call (one left running after a time out counts nothing).
+                if thread_clock.timer_number.get() >= 0 && (start_ticks != 0 || is_ending) {
                     super::arm_timer(thread_clock.timer_number.get(), false);
                 }
                 return;
@@ -321,11 +336,6 @@ mod thread_clock {
         });
     }
 
-    /// The script ended: its timer stops.
-    pub fn end_time_limit() {
-        start_time_limit(0);
-    }
-
     /// The timer's signal, on the thread that used one more second. The thread's
     /// clock was set up (its destructor registered) by
     /// [`start_time_limit`] before the timer could send it, so this only
@@ -333,7 +343,10 @@ mod thread_clock {
     extern "C" fn mark_time_out(_signal_number: i32) {
         let _ = THREAD_CLOCK.try_with(|thread_clock| {
             let passed_seconds = thread_clock.passed_seconds.fetch_add(1, Ordering::Relaxed) + 1;
-            if passed_seconds >= thread_clock.limit_seconds.load(Ordering::Relaxed)
+            let limit_seconds = thread_clock.limit_seconds.load(Ordering::Relaxed);
+            // A timer left running for no limit counts nothing.
+            if limit_seconds > 0
+                && passed_seconds >= limit_seconds
                 && !thread_clock.is_timed_out.swap(true, Ordering::Relaxed)
             {
                 PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -383,14 +396,21 @@ mod program_clock {
             crate::script_memory::update_stack_limit();
         }
         let now_ticks = super::read_tick_count();
-        if limit_seconds > 0 && super::is_timer_fresh(read_field(TIMER_START_ADDRESS), now_ticks) {
+        // A timer set a moment ago goes on, also for no limit (its signal
+        // then counts nothing): no system call for a script that sets and
+        // takes back its limit in each turn of a loop. The timer ends
+        // with the program.
+        let start_ticks = read_field(TIMER_START_ADDRESS);
+        if super::is_timer_fresh(start_ticks, now_ticks) {
             return;
         }
         write_field(TIMER_START_ADDRESS, 0);
         // The field keeps the timer's number plus 1: 0 is none yet.
         let mut timer_field = read_field(TIMER_ADDRESS);
         if limit_seconds <= 0 {
-            if timer_field != 0 {
+            // A timer that isn't running is left as it is: no system call
+            // (one left running after a time out counts nothing).
+            if timer_field != 0 && start_ticks != 0 {
                 super::arm_timer((timer_field - 1) as i32, false);
             }
             return;
@@ -413,7 +433,9 @@ mod program_clock {
     extern "C" fn mark_time_out(_signal_number: i32) {
         let passed_seconds = read_field(TIME_PASSED_ADDRESS) + 1;
         write_field(TIME_PASSED_ADDRESS, passed_seconds);
-        if passed_seconds < read_field(TIME_LIMIT_ADDRESS) {
+        // A timer left running for no limit counts nothing.
+        let limit_seconds = read_field(TIME_LIMIT_ADDRESS) as i64;
+        if limit_seconds <= 0 || (passed_seconds as i64) < limit_seconds {
             return;
         }
         write_field(TIME_PENDING_ADDRESS, 1);
