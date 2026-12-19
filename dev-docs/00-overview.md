@@ -612,6 +612,7 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-14.php` | everything epic 14 built, in many cases: functions with no parameter up to three, a call in a call, `return` of every type, `return;`, no `return`, names in mixed case, calls above the declaration, extra values worked out and dropped, parameters that are copies, functions that call themselves and each other, `return` from inside `if`, `while` and `for` |
 | `script-epic-15.php` | everything epic 15 built but `include`, in many cases: `$$name` and `${...}`, `$name()` and `call_user_func` in any case, `func_num_args`, `func_get_arg`, `function_exists`, `is_callable`, `define`, `defined`, `constant`, `eval` with new code in each turn and its `return`, `__FILE__`, `__DIR__`, `__LINE__` |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
+| `parts-epic-15/*.php` | each part of `script-epic-15.php` alone, in its loop, measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
 
 Every epic since epic 12 gets its own script, one at a time, with its own
 ticket for speed ("Improvement 12.1" is epic 12's). Until improvement 12.1
@@ -691,22 +692,9 @@ gave:
 | `script-epic-15.php` | 6,880 ms, 16,839 KiB | 2,849 ms, 3,744 KiB (41.4% and 22.2%) | 1,584 ms, 2,913 KiB (23.0% and 17.3%) |
 | `script-overall.php` | 3,120 ms, 16,793 KiB | 1,067 ms, 3,051 KiB (34.2% and 18.2%) | 431 ms, 469 KiB (13.8% and 2.8%) |
 
-Each part of `script-epic-15.php` alone, in a loop of 1,000,000 turns:
-PHP, interpreter mode and the compiled program run in turn, 20 times
-(6 for `eval`), and each number is the middle one. Runs on a busy
-machine move by 5 to 10%, so one run of each says little about a gap
-of a few percent; in turn, the middle half of the runs of each stayed
-within about 3%.
-
-| Part | PHP | Interpreter mode | Compiler mode |
-|---|---|---|---|
-| `function_exists`, `is_callable` | 220 ms | 169 ms (76.6%) | 83 ms (37.5%) |
-| `define`, `defined`, `constant` | 297 ms | 212 ms (71.4%) | 129 ms (43.4%) |
-| `$$name`, `${...}` | 171 ms | 134 ms (78.5%) | 76 ms (44.3%) |
-| `$name()`, `call_user_func`, `func_get_arg` | 330 ms | 282 ms (85.2%) | 137 ms (41.5%) |
-| `eval` | 3,577 ms | 2,344 ms (65.5%) | 1,388 ms (38.8%) |
-| `__FILE__`, `__DIR__`, `__LINE__` | 22 ms | 16 ms (75.6%) | 9 ms (39.9%) |
-| `echo` | 2,909 ms | 1,355 ms (46.6%) | 481 ms (16.5%) |
+Each part of `script-epic-15.php` alone, with the time and memory of PHP
+and of both modes, and what to look at next, is in
+[08-benchmarks.md](08-benchmarks.md).
 
 Most of interpreter mode's memory is its own program's code, which Linux
 counts once its pages are read. How Linux keeps a program's file in
@@ -1241,6 +1229,9 @@ comparison/                the scripts that compare nphp with PHP, one
                            for each finished epic and one for all, the
                            page for the web servers (script-web.php),
                            and the image's check (check_image.sh);
+                           parts-epic-15/ has each part of epic 15's
+                           script alone, and compare_parts.py, which
+                           measures them against PHP;
                            php_tests/ fetches PHP's own tests and lists
                            those that pass
 docker/Dockerfile          the comparison image
@@ -1253,6 +1244,8 @@ dev-docs/                  this documentation
                            what a later epic must not do
   07-php-tests.md          PHP's own tests: how they run, how each ends,
                            the counts for each folder
+  08-benchmarks.md         every benchmark against PHP, time and memory
+                           in both modes, and what to look at next
 .github/workflows/         ci.yml, the checks on every pull request (the
                            tests, and the comparisons with PHP), and
                            comparison-image.yml, which builds and checks
