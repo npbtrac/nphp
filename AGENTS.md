@@ -29,6 +29,15 @@ Read these before changing anything:
   the environment, the machine, the clock, the request) is read when it
   runs, never fixed when compiling. Both must be faster than PHP and hold
   less memory, and memory matters most.
+- [.claude/skills/nphp-benchmarks/SKILL.md](.claude/skills/nphp-benchmarks/SKILL.md):
+  how nphp is measured against PHP. Each part of what an epic built is
+  measured alone, in its own script in `comparison/parts-epic-N/`, on
+  inputs from `rand()` (never the same input again, so no cache helps),
+  and must take below 50% of PHP's time and 20% of its memory in
+  interpreter mode, below 25% and 10% in compiler mode. Each epic has
+  `comparison/script-epic-N.php` with all its parts and adds its lines
+  to `script-overall.php`; every part's numbers go in
+  `dev-docs/08-benchmarks.md`.
 - [dev-docs/00-overview.md](dev-docs/00-overview.md): what the new nphp
   runs (epic 12, #79, and the epics since), the complete list of what it
   understands, its two modes, the roadmap and how the code is organized.

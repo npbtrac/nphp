@@ -703,13 +703,13 @@ pub(crate) fn find_show_rule(
 }
 
 /// The function `set_error_handler` set: its name, as the script gave
-/// it, the levels it is called for, and its number, as a call by name
+/// it (the script's own string, shared: no copy is made), the levels it is called for, and its number, as a call by name
 /// finds it in the interpreter numbered `program_key` (another numbers
 /// the functions code from `eval` declares its own way, and finds it by
 /// its name).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub(crate) struct ErrorHandler {
-    pub(crate) handler_name: Box<[u8]>,
+    pub(crate) handler_name: TextValue,
     pub(crate) level_mask: i64,
     pub(crate) function_number: i64,
     pub(crate) program_key: usize,
@@ -723,7 +723,7 @@ static INTERPRETER_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::
 
 /// A handler's name, number and program ([`ErrorHandler`]).
 #[cfg(not(nphp_runtime))]
-type HandlerName = (Box<[u8]>, i64, usize);
+type HandlerName = (TextValue, i64, usize);
 
 /// A function `register_shutdown_function` set, with its values.
 #[derive(Debug, Clone)]
@@ -961,9 +961,9 @@ impl SharedWorld {
         &mut self,
         error_handler: Option<ErrorHandler>,
     ) -> Option<Option<ErrorHandler>> {
-        let is_eval_function = error_handler
-            .as_ref()
-            .is_some_and(|error_handler| self.is_eval_name(&error_handler.handler_name));
+        let is_eval_function = error_handler.as_ref().is_some_and(|error_handler| {
+            self.is_eval_name(error_handler.handler_name.find_bytes())
+        });
         crate::eval_glue::push_error_handler(error_handler, is_eval_function)
     }
 
@@ -1331,7 +1331,7 @@ fn fail_function_call(
 /// name, or `null`.
 fn view_handler(error_handler: Option<ErrorHandler>) -> ScriptValue {
     match error_handler {
-        Some(error_handler) => create_text_value(&error_handler.handler_name),
+        Some(error_handler) => ScriptValue::TextString(error_handler.handler_name),
         None => ScriptValue::NullValue,
     }
 }
@@ -7409,17 +7409,27 @@ impl<'run> ScriptInterpreter<'run> {
                     &self.notice_list,
                 )
                 .to_vec();
-                // The frame shows the message as the function took it.
-                let mut shown_values = argument_values.to_vec();
-                if matches!(shown_values[0], ScriptValue::NullValue) {
-                    shown_values[0] = create_text_value(b"");
-                }
+                // The frame shows the message as the function took it:
+                // made only for an error, which needs a frame.
+                let find_shown_values = || {
+                    let mut shown_values = argument_values.to_vec();
+                    if matches!(shown_values[0], ScriptValue::NullValue) {
+                        shown_values[0] = create_text_value(b"");
+                    }
+                    shown_values
+                };
                 let error_level = find_user_level(own_name, argument_view(1), &self.notice_list)
                     .map_err(|function_failure| {
-                        fail_function_call(function_failure, own_name, &shown_values)
+                        fail_function_call(function_failure, own_name, &find_shown_values())
                     })?;
-                let error_message = String::from_utf8_lossy(&message_bytes).into_owned();
+                // The bytes become the message with no second copy, when
+                // they are UTF-8.
+                let error_message =
+                    String::from_utf8(message_bytes).unwrap_or_else(|utf8_failure| {
+                        String::from_utf8_lossy(utf8_failure.as_bytes()).into_owned()
+                    });
                 if error_level == E_USER_ERROR {
+                    let shown_values = find_shown_values();
                     self.add_message(
                         E_DEPRECATED,
                         String::from(
@@ -7470,7 +7480,7 @@ impl<'run> ScriptInterpreter<'run> {
                 };
                 let error_handler = match &argument_values[0] {
                     ScriptValue::TextString(handler_name) => Some(ErrorHandler {
-                        handler_name: handler_name.find_bytes().into(),
+                        handler_name: handler_name.clone(),
                         // PHP keeps it in a C `int`.
                         level_mask: i64::from(level_mask as i32),
                         function_number: function_number.expect("a handler is a function"),
@@ -7581,7 +7591,8 @@ impl<'run> ScriptInterpreter<'run> {
     ) -> Result<ScriptValue, InstructionFailure> {
         let own_name = find_own_name(function_number).unwrap_or("?");
         let mut name_buffer = ValueBuffer::default();
-        let first_text = match argument_values.first() {
+        // The name is read where it is, with no copy made.
+        let first_text: &[u8] = match argument_values.first() {
             Some(first_value) => convert_to_text_argument(
                 ArgumentSpot {
                     function_name: own_name,
@@ -7595,9 +7606,8 @@ impl<'run> ScriptInterpreter<'run> {
                 view_argument(first_value),
                 &mut name_buffer,
                 &self.notice_list,
-            )
-            .to_vec(),
-            None => Vec::new(),
+            ),
+            None => b"",
         };
         let give_text = |found_text: Option<Vec<u8>>| match found_text {
             Some(found_text) => create_text_value(&found_text),
@@ -7606,10 +7616,10 @@ impl<'run> ScriptInterpreter<'run> {
         match function_number {
             INI_GET_FUNCTION => {
                 let shared_world = self.shared_world.borrow();
-                Ok(give_text(
-                    find_setting_value(&*shared_world, &first_text)
-                        .map(|found_value| found_value.unwrap_or_default().to_vec()),
-                ))
+                Ok(match find_setting_value(&*shared_world, first_text) {
+                    Some(found_value) => create_text_value(found_value.unwrap_or_default()),
+                    None => ScriptValue::BooleanValue(false),
+                })
             }
             INI_SET_FUNCTION | INI_ALTER_FUNCTION => {
                 // `null` is "", with no deprecation: the parameter takes it.
@@ -7620,14 +7630,14 @@ impl<'run> ScriptInterpreter<'run> {
                     &self.notice_list,
                 )
                 .to_vec();
-                let Some(old_value) = find_setting_value(&*self.shared_world.borrow(), &first_text)
+                let Some(old_value) = find_setting_value(&*self.shared_world.borrow(), first_text)
                     .map(|found_value| found_value.unwrap_or_default().to_vec())
                 else {
                     return Ok(ScriptValue::BooleanValue(false));
                 };
                 let setting_change = change_setting(
                     &mut *self.shared_world.borrow_mut(),
-                    &first_text,
+                    first_text,
                     &value_bytes,
                 );
                 match setting_change {
@@ -7662,18 +7672,18 @@ impl<'run> ScriptInterpreter<'run> {
                         Ok(ScriptValue::BooleanValue(false))
                     }
                     SettingChange::FixedSetting => Err(fail_function_call(
-                        FunctionFailure::FixedSetting(&first_text),
+                        FunctionFailure::FixedSetting(first_text),
                         own_name,
                         argument_values,
                     )),
                 }
             }
             INI_RESTORE_FUNCTION => {
-                restore_setting(&mut *self.shared_world.borrow_mut(), &first_text);
+                restore_setting(&mut *self.shared_world.borrow_mut(), first_text);
                 Ok(ScriptValue::NullValue)
             }
             CONFIG_VALUE_FUNCTION => Ok(give_text(
-                self.shared_world.borrow().read_config_entry(&first_text),
+                self.shared_world.borrow().read_config_entry(first_text),
             )),
             LOADED_FILE_FUNCTION => {
                 Ok(give_text(self.shared_world.borrow().read_setting_files().0))
@@ -7682,10 +7692,10 @@ impl<'run> ScriptInterpreter<'run> {
                 Ok(give_text(self.shared_world.borrow().read_setting_files().1))
             }
             _ => {
-                let (quantity_number, quantity_warning) = read_quantity(&first_text, true);
+                let (quantity_number, quantity_warning) = read_quantity(first_text, true);
                 if let Some(quantity_warning) = quantity_warning {
                     let mut warning_text = String::new();
-                    let _ = quantity_warning.write_message(&first_text, &mut warning_text);
+                    let _ = quantity_warning.write_message(first_text, &mut warning_text);
                     self.add_message(E_WARNING, warning_text);
                 }
                 Ok(ScriptValue::IntegerNumber(quantity_number as i64))
@@ -8430,7 +8440,7 @@ impl<'run> ScriptInterpreter<'run> {
             Ok(error_handler.function_number)
         } else {
             self.find_any_function(
-                ValueView::TextBytes(&error_handler.handler_name),
+                ValueView::TextBytes(error_handler.handler_name.find_bytes()),
                 FindKind::HandlerCheck,
             )
             .map(|function_number| function_number.expect("a handler is a function"))

@@ -13,6 +13,9 @@ $call_total = 0;
 $name_total = 0;
 $name_check = 0;
 $call_check = 0;
+$notice_total = 0;
+$notice_check = 0;
+set_error_handler('take_notice');
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
     $first_number = rand(-1000000, -1) + rand(0, 1000000);
@@ -57,6 +60,14 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $function_name = $name_number ? 'add_numbers' : 'count_down';
     $name_total = $name_total + $function_name($$value_name, $name_number);
     $name_check = $name_check + ($name_number ? $$value_name + 1 : count_down($$value_name));
+    // Epic 16: a notice the script's handler takes, a variable with no
+    // value read with @, and a setting read.
+    $notice_number = rand(0, 1);
+    if ($notice_number) {
+        trigger_error('notice ' . $call_number, E_USER_NOTICE);
+    }
+    $notice_total = $notice_total + @$missing_value + ($notice_number && ini_get('display_errors') === '1');
+    $notice_check = $notice_check + $notice_number;
 }
 
 function add_numbers($first_number, $second_number) {
@@ -67,6 +78,12 @@ function count_down($call_number) {
         return 0;
     }
     return $call_number + count_down($call_number - 1);
+}
+function take_notice($error_level, $error_text) {
+    if (error_reporting() & $error_level) {
+        echo $error_text, ' ';
+    }
+    return true;
 }
 ?>
 
@@ -82,6 +99,7 @@ echo $mixed_total, ' ', $mixed_check, "\n";
 echo $label_count, "\n";
 echo $call_total, ' ', $call_check, "\n";
 echo $name_total, ' ', $name_check, "\n";
+echo $notice_total, ' ', $notice_check, "\n";
 echo $turn_count;
 ?> <?php
 echo $turn_index;

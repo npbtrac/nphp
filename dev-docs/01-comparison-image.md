@@ -14,6 +14,8 @@ image, so anyone gets the same comparison with one command.
 | `comparison/script-epic-13.php` | everything epic 13 built (floats, strings, comparisons, `if`, `while`), in 1,000,000 turns |
 | `comparison/script-epic-14.php` | everything epic 14 built (functions, `return`, functions that call themselves), in 1,000,000 turns |
 | `comparison/script-epic-15.php` | everything epic 15 built but `include` (names, constants, `eval`, `__FILE__`, `__DIR__`, `__LINE__`), in 1,000,000 turns |
+| `comparison/script-epic-16.php` | everything epic 16 built (PHP's messages, `@`, the functions a script sets for them and for the end, settings, the limits on memory and time), in 1,000,000 turns |
+| `comparison/parts-epic-N/`, `compare_parts.py` | each part of an epic's script alone, measured against PHP by hand ([08-benchmarks.md](08-benchmarks.md)) |
 | `comparison/script-overall.php` | some of what each epic built, in 1,000,000 turns |
 | `comparison/script-web.php`, `view.php` | the page for the web servers: it adds two `rand(1, 100)` and echoes `include('view.php')`, which prints `<strong> Value is <sum>`; PHP then prints `1`, what `include` returns |
 | `docker/Dockerfile` | the image |
@@ -69,6 +71,7 @@ ok: php -n script-epic-12-include.php: 100
 ok: php -n script-epic-13.php: 1000000
 ok: php -n script-epic-14.php: 1000000
 ok: php -n script-epic-15.php: 1000000
+ok: php -n script-epic-16.php: 1000000
 ok: php -n script-overall.php: 1000000
 ok: php -n script-web.php: <strong> Value is 531
 ```

@@ -1,7 +1,7 @@
 <?php
 // One part of script-epic-15.php alone, in its loop of 1,000,000
 // turns: $$name and ${...}. The numbers are in
-// dev-docs/08-benchmarks.md; compare_parts.py measures them.
+// dev-docs/08-benchmarks.md; comparison/compare_parts.py measures them.
 $named_total = 0;
 $named_check = 0;
 $call_total = 0;

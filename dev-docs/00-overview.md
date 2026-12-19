@@ -611,8 +611,9 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-13.php` | everything epic 13 built, in many cases: floats, strings in both quotes, `true`, `false`, `null`, `-`, `*`, `/`, `%`, `.`, every comparison, `!`, `&&`, `\|\|`, `--`, `if`, `elseif`, `else`, `while`, comments, `echo` with several values. Floats are eighths, so their totals are exact in any order |
 | `script-epic-14.php` | everything epic 14 built, in many cases: functions with no parameter up to three, a call in a call, `return` of every type, `return;`, no `return`, names in mixed case, calls above the declaration, extra values worked out and dropped, parameters that are copies, functions that call themselves and each other, `return` from inside `if`, `while` and `for` |
 | `script-epic-15.php` | everything epic 15 built but `include`, in many cases: `$$name` and `${...}`, `$name()` and `call_user_func` in any case, `func_num_args`, `func_get_arg`, `function_exists`, `is_callable`, `define`, `defined`, `constant`, `eval` with new code in each turn and its `return`, `__FILE__`, `__DIR__`, `__LINE__` |
+| `script-epic-16.php` | everything epic 16 built, in many cases: PHP's own warning (a variable with no value) read with `@` and without, `trigger_error` and `user_error` at a level from `rand()`, `display_errors` set and read, deprecations printed, `error_reporting` read and changed, `set_error_handler` with and without a mask, `get_error_handler`, `restore_error_handler`, `register_shutdown_function`, `ini_get`, `ini_set`, `ini_alter`, `ini_restore`, `ini_parse_quantity`, `set_time_limit`, `memory_limit`, `memory_get_usage` and `memory_get_peak_usage`. What it prints after its totals is the function for the end's line |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
-| `parts-epic-15/*.php` | each part of `script-epic-15.php` alone, in its loop, measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
+| `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 16), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
 
 Every epic since epic 12 gets its own script, one at a time, with its own
 ticket for speed ("Improvement 12.1" is epic 12's). Until improvement 12.1
@@ -626,6 +627,14 @@ rounds; only the averages decide:
 |---|---|---|
 | interpreter mode, `nphp <script>` | not more than 80% of PHP's | not more than 25% of PHP's |
 | compiler mode, the compiled program | not more than 50% of PHP's | not more than 25% of PHP's |
+
+Each part of an epic, measured alone, has stricter goals (the owner,
+2026-12-19: "we need to be greedy"): below 50% of PHP's time and 20% of
+its memory in interpreter mode, below 25% and 10% in compiler mode.
+[08-benchmarks.md](08-benchmarks.md) has every part's numbers, and the
+parts that miss a goal, and
+[the benchmarks skill](../.claude/skills/nphp-benchmarks/SKILL.md) the
+rules.
 
 These limits are the least nphp must do, in both modes and for
 everything it learns. Memory matters most: nphp is written in Rust to
@@ -678,23 +687,24 @@ with PHP:
 cargo test --release --test php_comparison_test -- --ignored --nocapture
 ```
 
-On one machine (Dec 19, 2026, after improvement 15.1, averages of 3
+On one machine (Dec 19, 2026, after improvement 16.1, averages of 3
 rounds, an Intel i5-10400, with other programs running, PHP 8.5.14) it
 gave:
 
 | | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 1,001 ms, 16,751 KiB | 324 ms, 3,000 KiB (32.3% and 17.9% of PHP's) | 103 ms, 212 KiB (10.3% and 1.3%) |
-| the whole script | 2,399 ms, 16,735 KiB | 414 ms, 3,063 KiB (17.3% and 18.3%) | 123 ms, 280 KiB (5.1% and 1.7%) |
-| `script-epic-12-include.php` | 10.27 ms, 16,853 KiB | 3.16 ms, 3,607 KiB (30.8% and 21.4%) | 1.82 ms, 2,049 KiB (17.7% and 12.2%) |
-| `script-epic-13.php` | 5,508 ms, 16,932 KiB | 1,490 ms, 3,135 KiB (27.1% and 18.5%) | 941 ms, 329 KiB (17.1% and 1.9%) |
-| `script-epic-14.php` | 3,175 ms, 16,896 KiB | 1,500 ms, 3,109 KiB (47.2% and 18.4%) | 425 ms, 313 KiB (13.4% and 1.9%) |
-| `script-epic-15.php` | 6,880 ms, 16,839 KiB | 2,849 ms, 3,744 KiB (41.4% and 22.2%) | 1,584 ms, 2,913 KiB (23.0% and 17.3%) |
-| `script-overall.php` | 3,120 ms, 16,793 KiB | 1,067 ms, 3,051 KiB (34.2% and 18.2%) | 431 ms, 469 KiB (13.8% and 2.8%) |
+| `script-epic-12.php`, only numbers and loops | 1,051 ms, 16,743 KiB | 336 ms, 2,873 KiB (31.9% and 17.2% of PHP's) | 101 ms, 212 KiB (9.6% and 1.3%) |
+| the whole script | 2,433 ms, 16,696 KiB | 436 ms, 2,933 KiB (17.9% and 17.6%) | 128 ms, 280 KiB (5.3% and 1.7%) |
+| `script-epic-12-include.php` | 11.07 ms, 16,939 KiB | 3.72 ms, 3,619 KiB (33.6% and 21.4%) | 1.86 ms, 2,187 KiB (16.8% and 12.9%) |
+| `script-epic-13.php` | 5,818 ms, 16,843 KiB | 1,575 ms, 3,005 KiB (27.1% and 17.8%) | 1,017 ms, 328 KiB (17.5% and 1.9%) |
+| `script-epic-14.php` | 3,361 ms, 16,879 KiB | 1,694 ms, 2,983 KiB (50.4% and 17.7%) | 440 ms, 315 KiB (13.1% and 1.9%) |
+| `script-epic-15.php` | 7,147 ms, 16,899 KiB | 3,130 ms, 3,683 KiB (43.8% and 21.8%) | 1,717 ms, 2,921 KiB (24.0% and 17.3%) |
+| `script-epic-16.php` | 9,746 ms, 16,884 KiB | 3,464 ms, 2,967 KiB (35.5% and 17.6%) | 1,556 ms, 491 KiB (16.0% and 2.9%) |
+| `script-overall.php` | 4,207 ms, 16,895 KiB | 1,820 ms, 3,001 KiB (43.3% and 17.8%) | 715 ms, 485 KiB (17.0% and 2.9%) |
 
-Each part of `script-epic-15.php` alone, with the time and memory of PHP
-and of both modes, and what to look at next, is in
-[08-benchmarks.md](08-benchmarks.md).
+Each part of the scripts of epics 12 to 16 alone, with the time and
+memory of PHP and of both modes, against the goals of each part, and
+what to look at next, is in [08-benchmarks.md](08-benchmarks.md).
 
 Most of interpreter mode's memory is its own program's code, which Linux
 counts once its pages are read. How Linux keeps a program's file in
@@ -877,6 +887,25 @@ code `eval` read (see "What nphp keeps"). Each turn of
 turns look names up again; its `eval` texts repeat (2,002 in all), and
 their code is mostly found kept: within the 512 KiB of interpreter mode
 some of it, and all of it within the 1.5 MiB of a compiled program.
+
+What makes messages, handlers and settings fast (improvement 16.1):
+
+- `ini_get` of one of PHP's settings that nphp keeps at PHP's value
+  finds it in PHP's sorted list by halves, with two tables made when
+  nphp is built (`const fn` in `php_settings.rs`): where each line
+  starts, and the lines of each first byte; the name is compared in one
+  pass (1 µs before, 43 ns now);
+- the time limit: a timer set a moment ago goes on when the limit is
+  taken back (`ini_restore`, `set_time_limit(0)`), and its signal then
+  counts nothing; a timer that isn't running isn't stopped again; so a
+  script that sets and takes back its limit in each turn makes no
+  system call; when the script ends, the timer stops;
+- `set_error_handler` keeps the script's own string as the handler's
+  name (shared, not copied), so `get_error_handler` and the value
+  `set_error_handler` gives cost no copy;
+- the setting functions read the setting's name where it is, and
+  `trigger_error` copies its values only for an error, and its message
+  once.
 
 What makes reading new code fast (epic 17, story 7):
 
@@ -1229,8 +1258,8 @@ comparison/                the scripts that compare nphp with PHP, one
                            for each finished epic and one for all, the
                            page for the web servers (script-web.php),
                            and the image's check (check_image.sh);
-                           parts-epic-15/ has each part of epic 15's
-                           script alone, and compare_parts.py, which
+                           parts-epic-N/ has each part of an epic's
+                           script alone, and compare_parts.py
                            measures them against PHP;
                            php_tests/ fetches PHP's own tests and lists
                            those that pass

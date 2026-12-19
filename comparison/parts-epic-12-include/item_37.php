@@ -16,4 +16,8 @@ if (__FILE__ === __DIR__ . '/item_37.php') {
     $number_total = $number_total + __LINE__;
     $number_check = $number_check + 16;
 }
+
+// Epic 16: a variable with no value read with @, and a setting read.
+$number_total = $number_total + @$missing_value + (ini_get('display_errors') === '1');
+$number_check = $number_check + 1;
 return 1;
