@@ -819,6 +819,31 @@ What makes calls to functions written in PHP fast in interpreter mode
   without leaving the loop of steps; `return` of a value written in the
   script, and `return;`, are a step of their own (`ReturnConstant`).
 
+What makes calls cheaper since improvement 14.2:
+
+- in both modes, the body of a short function (up to 16 instructions)
+  is copied where it is called also when it has an `if`, a `?:`, `&&`,
+  a loop or a `return` before its end (`copy_body_paths`): each jump
+  goes to its copy, each `return` writes the call's value and jumps past
+  the copy, and the body's end gives `null`. A body is copied only when
+  every variable it reads surely has a value whichever way it went
+  there (`find_set_variables`): a copy in a loop would find a variable
+  of an earlier turn set where PHP warns. `isset` and `??` in a body,
+  and calls in it, keep it a call;
+- a call with more values than its function has parameters is copied
+  too: the extra values are worked out in order and dropped, and a
+  variable among them is copied into a slot of its own, for PHP's
+  warning and for a stack trace, which shows every value passed;
+- in interpreter mode, the usual call that is not copied (a function
+  that calls itself) takes a frame kept from an earlier call and enters
+  it in a few steps (`start_slot_call`), with values from slots or
+  written in the script; anything else takes the long way
+  (`start_direct_call`). The call is made at the first step of its
+  values, which do nothing;
+- a loop whose start is known to be below its limit goes straight into
+  its first turn, and a loop of at most 4 turns is not handed to the
+  loop of turns, whose setup costs more than it saves there.
+
 What makes finding by name fast (improvement 15.1):
 
 - `$$name` read and written, `function_exists` and `is_callable` are
