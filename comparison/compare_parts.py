@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Each part of script-epic-15.php alone, against PHP (dev-docs/08-benchmarks.md).
+"""Each part of an epic's script alone, against PHP (dev-docs/08-benchmarks.md).
 
 PHP, nphp's interpreter mode and the compiled program run in turn, ROUNDS
 times (10 when not set), and the middle time and the middle peak memory
@@ -10,7 +10,9 @@ reads it. A parent's wait4 would count the memory of the forked process
 before it became the program, and a traced process stops at each signal
 it gets, which takes time.
 
-    python3 comparison/parts-epic-15/compare_parts.py [part.php ...]
+    python3 comparison/compare_parts.py [part.php ...]
+
+With no part named, every part of every comparison/parts-epic-N/ folder.
 
 NPHP_BINARY names nphp (target/release/nphp when not set) and
 PHP_BINARY names PHP (php when not set). Linux on x86-64 only.
@@ -32,8 +34,8 @@ PTRACE_SETOPTIONS = 0x4200
 PTRACE_O_TRACEEXIT = 0x40
 PTRACE_EVENT_EXIT = 6
 
-PARTS_FOLDER = Path(__file__).resolve().parent
-REPOSITORY_FOLDER = PARTS_FOLDER.parent.parent
+COMPARISON_FOLDER = Path(__file__).resolve().parent
+REPOSITORY_FOLDER = COMPARISON_FOLDER.parent
 
 system_library = ctypes.CDLL(None, use_errno=True)
 system_library.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
@@ -106,7 +108,7 @@ def compare_part(part_path, nphp_binary, php_binary, round_count, work_folder):
             memory_map[mode_name].append(measure_memory(command_items))
     middle_times = {mode_name: statistics.median(time_items) for mode_name, time_items in time_map.items()}
     middle_memory = {mode_name: statistics.median(memory_items) for mode_name, memory_items in memory_map.items()}
-    report_parts = [part_path.name]
+    report_parts = [f"{part_path.parent.name}/{part_path.name}"]
     for mode_name in command_map:
         share_text = ""
         if mode_name != "PHP":
@@ -126,7 +128,7 @@ def run_comparison():
     php_binary = os.environ.get("PHP_BINARY", "php")
     round_count = int(os.environ.get("ROUNDS", "10"))
     part_paths = [Path(part_name).resolve() for part_name in sys.argv[1:]] or sorted(
-        PARTS_FOLDER.glob("*.php")
+        COMPARISON_FOLDER.glob("parts-epic-*/*.php")
     )
     with tempfile.TemporaryDirectory() as work_folder:
         for part_path in part_paths:

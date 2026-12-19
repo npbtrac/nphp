@@ -36,13 +36,14 @@ expect_line "$(dpkg-query -W -f '${Version}' apache2 nginx)" "2.4.71-1~deb13u11.
 
 # The scripts of the comparison count each total in two ways: after the
 # line "totals", the numbers of a line are the same, and the last line is
-# the number of turns, or of files included.
-for script_name in script-epic-12.php script-epic-12-include.php script-epic-13.php script-epic-14.php script-epic-15.php script-overall.php; do
+# the number of turns, or of files included. What a script prints after
+# its totals (a function for the end) is not a total.
+for script_name in script-epic-12.php script-epic-12-include.php script-epic-13.php script-epic-14.php script-epic-15.php script-epic-16.php script-overall.php; do
     case "$script_name" in
         *-include.php) expected_count=100 ;;
         *) expected_count=1000000 ;;
     esac
-    total_text=$(cd comparison && php -n "$script_name" | sed '1,/^totals$/d')
+    total_text=$(cd comparison && php -n "$script_name" | sed '1,/^totals$/d' | grep -E '^-?[0-9]')
     for total_line in $(printf '%s\n' "$total_text" | tr ' ' ':'); do
         if [ "${total_line%%:*}" != "${total_line##*:}" ]; then
             fail_check "php -n $script_name: two ways of one total differ: $total_line"

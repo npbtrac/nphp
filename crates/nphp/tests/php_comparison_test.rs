@@ -5,7 +5,10 @@
 //! `comparison/script-epic-14.php` (everything epic 14 built: functions,
 //! `return`, functions that call themselves),
 //! `comparison/script-epic-15.php` (everything epic 15 built but
-//! `include`: names, constants, `eval`, `__FILE__`) and
+//! `include`: names, constants, `eval`, `__FILE__`),
+//! `comparison/script-epic-16.php` (everything epic 16 built: PHP's
+//! messages, the functions a script sets for them and for the end,
+//! settings, and the limits on memory and time) and
 //! `comparison/script-overall.php` (some of what each epic built), run by `php -n` and by nphp in both of its modes, in 3
 //! rounds. Each round runs PHP once, then each mode. Only the averages
 //! decide: over the 3 rounds nphp takes at most 80% (interpreter mode) or
@@ -17,8 +20,10 @@
 //! ([`ScriptPart`]). The same limits hold.
 //!
 //! The scripts use random numbers, so what they print differs from run to
-//! run. Each counts its totals in two ways, which must agree, and prints
-//! as many lines as under PHP ([`check_totals`]). The time to compile is
+//! run. Each counts its totals in two ways, which must agree, prints as
+//! many lines as under PHP, leaving out PHP's messages (how many are shown
+//! can depend on what `rand()` picked), and ends with what PHP ends with
+//! after its totals ([`check_totals`]). The time to compile is
 //! not counted.
 //!
 //! Time is the whole process, from start to end; memory is its peak
@@ -223,24 +228,35 @@ fn cut_script(script_text: &str, script_part: ScriptPart) -> String {
     format!("{}{}", &script_text[..cut_start], &script_text[loop_end..])
 }
 
-/// Checks the lines after `totals`: the numbers of a line are one total,
-/// counted in two ways; the last line is how many turns (or files)
-/// there were, `expected_count`. Gives how many lines there are in all.
-fn check_totals(run_name: &str, run_output: &[u8], expected_count: i64) -> usize {
+/// The beginnings of PHP's messages: each is a blank line, then one of
+/// these, the message and its place, on one line.
+const MESSAGE_STARTS: [&str; 4] = ["Deprecated: ", "Notice: ", "Warning: ", "Fatal error: "];
+
+/// Checks a run's totals: every line after `totals` that is made of
+/// numbers has the same number twice, and the last of them is the count
+/// of turns. Gives how many lines the run printed, leaving out the two
+/// lines of each of PHP's messages, and what it printed after its totals
+/// (a function for the end, for example), which must be what PHP prints.
+fn check_totals(run_name: &str, run_output: &[u8], expected_count: i64) -> (usize, String) {
     let output_text = String::from_utf8_lossy(run_output);
     let (_, total_text) = output_text
         .rsplit_once("\ntotals\n")
         .unwrap_or_else(|| panic!("{run_name} printed no totals"));
     let mut last_total = None;
+    let mut end_text = String::new();
     for total_line in total_text.lines() {
         // A total may be a float: the two ways print the same text.
         let total_items: Vec<&str> = total_line.split(' ').collect();
-        assert!(
-            total_items
+        if !end_text.is_empty()
+            || !total_items
                 .iter()
-                .all(|total_text| total_text.parse::<f64>().is_ok()),
-            "{run_name} printed {total_text:?}"
-        );
+                .all(|total_text| total_text.parse::<f64>().is_ok())
+        {
+            assert!(last_total.is_some(), "{run_name} printed {total_text:?}");
+            end_text.push_str(total_line);
+            end_text.push('\n');
+            continue;
+        }
         assert!(
             total_items.iter().all(|total| *total == total_items[0]),
             "{run_name}: two ways of one total differ: {total_line}"
@@ -248,7 +264,15 @@ fn check_totals(run_name: &str, run_output: &[u8], expected_count: i64) -> usize
         last_total = total_items[0].parse::<i64>().ok();
     }
     assert_eq!(last_total, Some(expected_count), "{run_name}: the turns");
-    output_text.lines().count()
+    let message_count = output_text
+        .lines()
+        .filter(|output_line| {
+            MESSAGE_STARTS
+                .iter()
+                .any(|message_start| output_line.starts_with(message_start))
+        })
+        .count();
+    (output_text.lines().count() - 2 * message_count, end_text)
 }
 
 fn find_php_binary() -> PathBuf {
@@ -299,7 +323,7 @@ fn compare_script(
     for round_number in 1..=ROUND_COUNT {
         let mut php_measure = measure_run(&php_binary, &["-n", script_name], script_folder);
         let php_output = core::mem::take(&mut php_measure.run_output);
-        let php_lines = check_totals("php -n", &php_output, expected_count);
+        let (php_lines, php_end) = check_totals("php -n", &php_output, expected_count);
         drop(php_output);
         let mut round_text = format!(
             "  round {round_number}: php {:.2} ms {} KiB",
@@ -315,10 +339,11 @@ fn compare_script(
             );
             let run_name = format!("{script_label} in {}", compared_mode.mode_name);
             let nphp_output = core::mem::take(&mut nphp_measure.run_output);
+            let (nphp_lines, nphp_end) = check_totals(&run_name, &nphp_output, expected_count);
+            assert_eq!(nphp_lines, php_lines, "{run_name}: as many lines as PHP");
             assert_eq!(
-                check_totals(&run_name, &nphp_output, expected_count),
-                php_lines,
-                "{run_name}: as many lines as PHP"
+                nphp_end, php_end,
+                "{run_name}: what PHP prints after its totals"
             );
             round_text.push_str(&format!(
                 ", {} {:.2} ms {} KiB",
@@ -441,6 +466,13 @@ fn compare_scripts_with_php() {
             ScriptPart::WholeScript,
             "",
             "script-epic-15.php",
+            TURN_COUNT,
+        ),
+        (
+            "script-epic-16.php",
+            ScriptPart::WholeScript,
+            "",
+            "script-epic-16.php",
             TURN_COUNT,
         ),
         (
