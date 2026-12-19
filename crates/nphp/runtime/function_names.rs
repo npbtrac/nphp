@@ -21,7 +21,9 @@
 
 use core::fmt::Write;
 use crate::constant_names::{define_constant, find_constant_value};
-use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
+use crate::error_handlers::{
+    HandlerEntry, create_handler_state, find_handler_state, find_level_handler,
+};
 use crate::native_layout::{
     ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, FALSE_TAG, INTEGER_TAG,
     NULL_TAG, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
@@ -471,7 +473,11 @@ unsafe fn resolve_own_call(
                 // Safety: the call state is unchanged, so it still holds the call's cells.
                 return unsafe { append_own_frame(message_length, call_state) };
             }
-            keep_message(error_level, |message_writer| message_writer.write_bytes(message_bytes));
+            // A message no handler takes and the level doesn't report
+            // shows nothing: none is kept.
+            if error_level & read_error_level() != 0 || find_level_handler(error_level).is_some() {
+                keep_message(error_level, |message_writer| message_writer.write_bytes(message_bytes));
+            }
             give_value(call_state, 0, TRUE_TAG);
         }
         SET_HANDLER_FUNCTION => {
@@ -522,6 +528,17 @@ unsafe fn resolve_own_call(
                 E_ALL
             };
             let new_handler = match handler_view {
+                // The script's string, shared.
+                ValueView::TextBytes(_) if read_tag(argument_cells) == TEXT_TAG => {
+                    // Safety: a cell tagged as a string holds a live string.
+                    unsafe {
+                        HandlerEntry::create_shared(
+                            function_number,
+                            level_mask,
+                            (*argument_cells).cell_payload as *mut TextBlock,
+                        )
+                    }
+                }
                 ValueView::TextBytes(handler_name) => {
                     match HandlerEntry::create_entry(function_number, level_mask, handler_name) {
                         Some(new_handler) => new_handler,
@@ -827,29 +844,16 @@ fn give_found_text(call_state: &mut CallState, found_text: Option<&[u8]>) -> u64
 }
 
 /// What `set_error_handler` and `get_error_handler` give: the name of
-/// `error_handler`, a new string, or `null`. Gives 0, or the length of a
-/// message when there is no memory for it.
+/// `error_handler`, the entry's string, or `null`. Gives 0.
 fn give_handler_name(call_state: &mut CallState, error_handler: &HandlerEntry) -> u64 {
     if !error_handler.is_handler() {
         give_value(call_state, 0, NULL_TAG);
         return 0;
     }
-    let name_bytes = error_handler.view_name();
-    let text_block =
-        // Safety: the heap's state is the program's.
-        unsafe { text_heap::allocate_text(find_heap_state(), name_bytes.len() as u64) };
-    if text_block.is_null() {
-        return write_failure(crate::script_memory::find_text_failure());
-    }
-    // Safety: the block was just made with room for the name's bytes.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            name_bytes.as_ptr(),
-            text_heap::find_text_bytes(text_block),
-            name_bytes.len(),
-        );
-    }
-    give_value(call_state, text_block as u64, TEXT_TAG);
+    // The entry's string, one use more: no copy.
+    // Safety: a handler's entry holds a live string.
+    unsafe { text_heap::retain_text(error_handler.name_block) };
+    give_value(call_state, error_handler.name_block as u64, TEXT_TAG);
     0
 }
 
