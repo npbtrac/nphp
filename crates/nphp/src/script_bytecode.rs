@@ -896,6 +896,9 @@ struct InlineBody {
     parameter_count: u32,
     /// Whether the body changes each parameter, by index.
     written_parameter_items: Vec<bool>,
+    /// Whether the body jumps, or has a `return` before its end: then
+    /// each `return` is a copy and a jump to the copy's end.
+    has_paths: bool,
 }
 
 /// How many variables that surely have a value a scope with an `unset` (or
@@ -954,44 +957,53 @@ fn find_inline_bodies(
             if instruction_count > MAX_INLINE_SIZE {
                 return None;
             }
-            // Variables that have a value at each point: the parameters,
-            // then each variable the body writes.
-            let mut set_variable_items = vec![false; variable_count as usize];
-            for set_item in set_variable_items
-                .iter_mut()
-                .take(function_body.parameter_count)
-            {
-                *set_item = true;
-            }
-            for (instruction_index, &code_instruction) in
-                code_block.instruction_items.iter().enumerate()
-            {
-                let is_last = instruction_index + 1 == instruction_count;
-                let is_simple = match code_instruction {
-                    CodeInstruction::ReturnValue { .. } => is_last,
-                    _ => {
-                        find_written_slot(code_instruction).is_some()
-                            || matches!(
-                                code_instruction,
-                                CodeInstruction::PrintText { .. }
-                                    | CodeInstruction::EchoValue { .. }
-                            )
-                    }
-                };
-                if !is_simple {
-                    return None;
+            let instruction_items = &code_block.instruction_items;
+            let is_simple = |code_instruction: CodeInstruction| match code_instruction {
+                CodeInstruction::ReturnValue { .. } => true,
+                // An `isset` or `??` of a variable, which a copy could
+                // find set from an earlier turn, isn't copied.
+                CodeInstruction::JumpIfPresent { .. } => false,
+                _ if let Some(target_index) = find_jump_target(code_instruction) => {
+                    target_index as usize <= instruction_count
                 }
+                _ => {
+                    find_written_slot(code_instruction).is_some()
+                        || matches!(
+                            code_instruction,
+                            CodeInstruction::PrintText { .. } | CodeInstruction::EchoValue { .. }
+                        )
+                }
+            };
+            if !instruction_items
+                .iter()
+                .all(|&code_instruction| is_simple(code_instruction))
+            {
+                return None;
+            }
+            let set_variable_map = find_set_variables(
+                instruction_items,
+                (variable_count, function_body.parameter_count as u32),
+                &function_body.unset_scope,
+            );
+            // Each variable read has a value whichever way the body went
+            // there: a copy finds a variable of an earlier turn set, where
+            // PHP warns of one with no value.
+            for (instruction_index, &code_instruction) in instruction_items.iter().enumerate() {
                 for read_slot in list_read_slots(code_instruction).into_iter().flatten() {
-                    if read_slot < variable_count && !set_variable_items[read_slot as usize] {
+                    if read_slot < variable_count
+                        && !set_variable_map.is_set_before(instruction_index, read_slot)
+                    {
                         return None;
                     }
                 }
-                if let Some(written_slot) = find_written_slot(code_instruction)
-                    && written_slot < variable_count
-                {
-                    set_variable_items[written_slot as usize] = true;
-                }
             }
+            let has_paths = instruction_items.iter().enumerate().any(
+                |(instruction_index, &code_instruction)| {
+                    find_jump_target(code_instruction).is_some()
+                        || (matches!(code_instruction, CodeInstruction::ReturnValue { .. })
+                            && instruction_index + 1 != instruction_count)
+                },
+            );
             let mut written_parameter_items = vec![false; function_body.parameter_count];
             for &code_instruction in &code_block.instruction_items {
                 let step_slot = match code_instruction {
@@ -1017,6 +1029,7 @@ fn find_inline_bodies(
                 variable_count,
                 parameter_count: function_body.parameter_count as u32,
                 written_parameter_items,
+                has_paths,
             })
         })
         .collect()
@@ -1067,6 +1080,19 @@ fn list_read_slots(code_instruction: CodeInstruction) -> [Option<u32>; JOINED_PA
             key_operand,
             ..
         } => (read_slot(container_operand), read_slot(key_operand)),
+        CodeInstruction::JumpIfCompare {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JumpIfLess {
+            left_operand,
+            right_operand,
+            ..
+        } => (read_slot(left_operand), read_slot(right_operand)),
+        CodeInstruction::JumpIfValue {
+            condition_operand, ..
+        } => (read_slot(condition_operand), None),
         CodeInstruction::StepSlot { variable_slot, .. }
         | CodeInstruction::StepInto { variable_slot, .. } => (Some(variable_slot), None),
         _ => (None, None),
@@ -1516,6 +1542,37 @@ fn move_slots(
             target_slot: target_slot + slot_offset,
             place_index,
         },
+        CodeInstruction::JumpIfCompare {
+            comparison_operator,
+            jump_when,
+            left_operand,
+            right_operand,
+            target_index,
+        } => CodeInstruction::JumpIfCompare {
+            comparison_operator,
+            jump_when,
+            left_operand: move_operand(left_operand),
+            right_operand: move_operand(right_operand),
+            target_index,
+        },
+        CodeInstruction::JumpIfLess {
+            left_operand,
+            right_operand,
+            target_index,
+        } => CodeInstruction::JumpIfLess {
+            left_operand: move_operand(left_operand),
+            right_operand: move_operand(right_operand),
+            target_index,
+        },
+        CodeInstruction::JumpIfValue {
+            condition_operand,
+            jump_when,
+            target_index,
+        } => CodeInstruction::JumpIfValue {
+            condition_operand: move_operand(condition_operand),
+            jump_when,
+            target_index,
+        },
         other_instruction => other_instruction,
     }
 }
@@ -1586,7 +1643,9 @@ impl BlockCompiler {
     /// A call whose function's body is copied here: the function's slots
     /// are new temporary values of this frame, each value is copied into
     /// its parameter as soon as it is worked out, as a call passes it,
-    /// and the value the body gives goes into `target_slot`.
+    /// and the value the body gives goes into `target_slot`. Values past
+    /// the parameters are worked out, in their order, and dropped; a
+    /// stack trace still shows them, as PHP's does.
     fn compile_inline_call(
         &mut self,
         inline_body: &InlineBody,
@@ -1605,9 +1664,32 @@ impl BlockCompiler {
             has_later_write = has_later_write || is_changing_variables(argument_value);
         }
         let mut parameter_operands: Vec<ValueOperand> = Vec::with_capacity(argument_items.len());
+        let parameter_count = inline_body.parameter_count as usize;
+        let mut extra_operands: Vec<ValueOperand> = Vec::new();
         for (argument_index, argument_value) in argument_items.iter().enumerate() {
             let temporary_start = self.slot_count;
             let compiled_value = self.compile_value(argument_value);
+            if argument_index >= parameter_count {
+                // A variable is copied, as a call passes it (one with no
+                // value warns), into a slot of its own, kept for a trace.
+                let extra_operand = match compiled_value.value_operand {
+                    ValueOperand::SlotValue(slot_index) if slot_index < temporary_start => {
+                        let copy_slot = self.slot_count;
+                        self.slot_count += 1;
+                        self.emit_instruction(
+                            CodeInstruction::CopyValue {
+                                target_slot: copy_slot,
+                                source_operand: compiled_value.value_operand,
+                            },
+                            create_place(call_line, [compiled_value.read_line, 0]),
+                        );
+                        ValueOperand::SlotValue(copy_slot)
+                    }
+                    other_operand => other_operand,
+                };
+                extra_operands.push(extra_operand);
+                continue;
+            }
             let parameter_slot = slot_offset + argument_index as u32;
             // A variable is copied, as a call passes it: one with no value
             // warns once, and the parameter is `null`. One that surely has
@@ -1663,13 +1745,24 @@ impl BlockCompiler {
         };
         let mut return_operand = self.add_constant(ScriptConstant::NullValue);
         let mut last_written_index = None;
+        let mut site_operands = parameter_operands.clone();
+        site_operands.extend(extra_operands);
         self.inline_site_items.push(InlineSite {
             function_index: inline_body.function_index,
             call_line,
             slot_offset,
-            parameter_operands: parameter_operands.clone(),
+            parameter_operands: site_operands,
         });
         let inline_site = self.inline_site_items.len() as u32;
+        if inline_body.has_paths {
+            self.copy_body_paths(
+                inline_body,
+                (slot_offset, &move_operand),
+                inline_site,
+                target_slot,
+            );
+            return;
+        }
         for (&code_instruction, &instruction_place) in inline_body
             .instruction_items
             .iter()
@@ -1711,6 +1804,79 @@ impl BlockCompiler {
                 source_operand: return_operand,
             },
             InstructionPlace::default(),
+        );
+    }
+
+    /// The instructions of a body with jumps, or a `return` before its
+    /// end ([`InlineBody::has_paths`]), copied where the call is: each
+    /// jump goes where its instruction's copy is, each `return` copies its
+    /// value where the call's goes and jumps past the copy, and the
+    /// body's end gives `null`.
+    fn copy_body_paths(
+        &mut self,
+        inline_body: &InlineBody,
+        (slot_offset, move_operand): (u32, &dyn Fn(ValueOperand) -> ValueOperand),
+        inline_site: u32,
+        target_slot: u32,
+    ) {
+        // Where each instruction's copy starts: a `return` takes two.
+        let mut copy_index = self.instruction_items.len() as u32;
+        let mut copy_items = Vec::with_capacity(inline_body.instruction_items.len() + 1);
+        for code_instruction in &inline_body.instruction_items {
+            copy_items.push(copy_index);
+            copy_index += match code_instruction {
+                CodeInstruction::ReturnValue { .. } => 2,
+                _ => 1,
+            };
+        }
+        // The body's end: `null`, then past the copy.
+        copy_items.push(copy_index);
+        let past_index = copy_index + 1;
+        let null_operand = self.add_constant(ScriptConstant::NullValue);
+        let mut end_place = InstructionPlace {
+            inline_site,
+            ..InstructionPlace::default()
+        };
+        for (&code_instruction, &instruction_place) in inline_body
+            .instruction_items
+            .iter()
+            .zip(&inline_body.place_items)
+        {
+            let copy_place = InstructionPlace {
+                inline_site,
+                ..instruction_place
+            };
+            end_place = copy_place;
+            match move_slots(code_instruction, slot_offset, move_operand) {
+                CodeInstruction::ReturnValue { return_operand } => {
+                    self.emit_instruction(
+                        CodeInstruction::CopyValue {
+                            target_slot,
+                            source_operand: return_operand,
+                        },
+                        copy_place,
+                    );
+                    self.emit_instruction(
+                        CodeInstruction::JumpTo {
+                            target_index: past_index,
+                        },
+                        copy_place,
+                    );
+                }
+                moved_instruction => {
+                    let jump_index = self.emit_instruction(moved_instruction, copy_place);
+                    if let Some(target_index) = find_jump_target(moved_instruction) {
+                        self.patch_jump(jump_index, copy_items[target_index as usize]);
+                    }
+                }
+            }
+        }
+        self.emit_instruction(
+            CodeInstruction::CopyValue {
+                target_slot,
+                source_operand: null_operand,
+            },
+            end_place,
         );
     }
 
@@ -3275,7 +3441,7 @@ impl BlockCompiler {
                 line_number,
             } if self.current_file_index == 0
                 && let Some(Some(inline_body)) = self.inline_body_items.get(*function_index)
-                && inline_body.parameter_count as usize == argument_items.len() =>
+                && inline_body.parameter_count as usize <= argument_items.len() =>
             {
                 let inline_body = inline_body.clone();
                 self.compile_inline_call(&inline_body, argument_items, *line_number, target_slot);
@@ -5467,13 +5633,84 @@ mod script_bytecode_tests {
                 source_operand: ValueOperand::SlotValue(0),
             }
         );
+        // read_unset() reads a variable with no value, and call_other()
+        // makes a call: both stay calls. count_up()'s loop is copied.
         let call_count = instruction_items
             .iter()
             .filter(|code_instruction| {
                 matches!(code_instruction, CodeInstruction::StartCall { .. })
             })
             .count();
-        assert_eq!(call_count, 3, "{instruction_items:?}");
+        assert_eq!(call_count, 2, "{instruction_items:?}");
+        // Each jump of the copied loop goes to an instruction of the copy,
+        // and its `return` jumps past the copy's `null`.
+        let copy_start = instruction_items
+            .iter()
+            .rposition(|code_instruction| {
+                matches!(code_instruction, CodeInstruction::FinishCall { .. })
+            })
+            .expect("a call")
+            + 2;
+        for (instruction_index, &code_instruction) in
+            instruction_items.iter().enumerate().skip(copy_start)
+        {
+            if let Some(target_index) = super::find_jump_target(code_instruction) {
+                assert!(
+                    (copy_start as u32..instruction_items.len() as u32).contains(&target_index)
+                        && target_index as usize != instruction_index,
+                    "{instruction_items:?}"
+                );
+            }
+        }
+        assert!(matches!(
+            instruction_items.last(),
+            Some(CodeInstruction::EchoValue { .. })
+        ));
+    }
+
+    /// A call with more values than its function has parameters: the
+    /// body is copied, the extra values are worked out in order, and a
+    /// variable among them is copied into a slot of its own, kept for a
+    /// stack trace.
+    #[test]
+    fn inline_calls_with_extra_values() {
+        let mut script_program = read_script_source(
+            b"<?php\nfunction keep_first($first_value) { return $first_value; }\n$a = 1;\necho keep_first(2, $a, rand(1, 3));\n",
+            "extra.php",
+        )
+        .expect("valid");
+        let bytecode_program = compile_bytecode(&mut script_program);
+        let instruction_items = &bytecode_program.block_items[0].instruction_items;
+        assert!(
+            !instruction_items.iter().any(|code_instruction| matches!(
+                code_instruction,
+                CodeInstruction::StartCall { .. }
+            )),
+            "{instruction_items:?}"
+        );
+        assert!(
+            instruction_items.iter().any(|code_instruction| matches!(
+                code_instruction,
+                CodeInstruction::CopyValue {
+                    target_slot: 1..,
+                    source_operand: ValueOperand::SlotValue(0),
+                }
+            )),
+            "{instruction_items:?}"
+        );
+        assert!(
+            instruction_items.iter().any(|code_instruction| matches!(
+                code_instruction,
+                CodeInstruction::RandomInto { .. }
+            )),
+            "{instruction_items:?}"
+        );
+        assert_eq!(
+            bytecode_program.inline_site_items[0]
+                .parameter_operands
+                .len(),
+            3
+        );
     }
 
     /// A loop of random numbers is four instructions a turn: rand, add, increment

@@ -3153,6 +3153,22 @@ enum ArgumentKind {
 /// How many values a [`RunInstruction::CallDirect`] passes, at most.
 const MAX_DIRECT_ARGUMENTS: usize = 4;
 
+/// A frame kept from another function, given `frame_size` slots: those
+/// it had have no value. Kept apart from the loop of steps.
+#[cold]
+#[inline(never)]
+fn fit_spare_frame(callee_cells: &mut Vec<ScriptValue>, frame_size: usize) {
+    callee_cells.resize(frame_size, ScriptValue::NoValue);
+}
+
+/// A copy of the value written in the script at `constant_index`, for a
+/// call that passes it. Kept apart from the loop of steps.
+#[cold]
+#[inline(never)]
+fn copy_constant_value(constant_values: &[ScriptValue], constant_index: u32) -> ScriptValue {
+    constant_values[constant_index as usize].clone()
+}
+
 /// What a [`RunInstruction::CallDirect`] needs of a function: its block,
 /// its frame's size and how many parameters it has.
 #[derive(Debug, Clone, Copy)]
@@ -3640,22 +3656,26 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     /// The usual [`RunInstruction::CallDirect`], in a few steps: a value
-    /// from a slot for each parameter and no more, each set, a frame kept
-    /// from an earlier call, and room in what
-    /// is counted ahead for frames. `false` leaves the call to
-    /// [`Self::start_direct_call`], which explains the others.
+    /// for each parameter and no more, each a slot that is set or a value
+    /// written in the script, a frame kept from an earlier call, and room
+    /// in what is counted ahead for frames. `false` leaves the call to
+    /// [`Self::start_direct_call`], which explains the others. What is
+    /// rare is kept out of the loop of steps, which keeps its registers.
     #[inline(always)]
     fn start_slot_call(
         &mut self,
-        (function_block, frame_size, argument_slots, argument_count, target_slot): (
+        (function_block, frame_size, argument_slots, argument_kinds, argument_count, target_slot): (
             u32,
             u32,
             &[u32; MAX_DIRECT_ARGUMENTS],
+            u8,
             u8,
             u32,
         ),
         (return_block, return_items, return_index): (usize, &'run [RunInstruction], usize),
     ) -> bool {
+        const SLOT_KIND: u8 = ArgumentKind::FromSlot as u8;
+        const NUMBER_KIND: u8 = ArgumentKind::WrittenNumber as u8;
         let frame_size = frame_size as usize;
         let frame_slot_count = self.frame_slot_count + frame_size;
         let frame_memory_bytes = self.frame_memory_bytes + find_frame_bytes(frame_size);
@@ -3664,24 +3684,33 @@ impl<'run> ScriptInterpreter<'run> {
             || frame_memory_bytes > self.frame_reserved_bytes
             || frame_slot_count as u64 * SLOT_SIZE > FRAME_MEMORY_SIZE - 1024 * 1024
             || self.spare_frame_items.is_empty()
-            || passed_slots.iter().any(|&argument_slot| {
-                matches!(
-                    self.slot_cells[argument_slot as usize],
-                    ScriptValue::NoValue
-                )
-            })
+            || passed_slots
+                .iter()
+                .enumerate()
+                .any(|(argument_index, &argument_slot)| {
+                    (argument_kinds >> (2 * argument_index)) & 3 == SLOT_KIND
+                        && matches!(
+                            self.slot_cells[argument_slot as usize],
+                            ScriptValue::NoValue
+                        )
+                })
         {
             return false;
         }
         let Some(mut callee_cells) = self.spare_frame_items.pop() else {
             return false;
         };
-        // A frame kept from another function: its slots have no value.
         if callee_cells.len() != frame_size {
-            callee_cells.resize(frame_size, ScriptValue::NoValue);
+            fit_spare_frame(&mut callee_cells, frame_size);
         }
-        for (callee_cell, &argument_slot) in callee_cells.iter_mut().zip(passed_slots) {
-            *callee_cell = self.slot_cells[argument_slot as usize].clone();
+        for (argument_index, (callee_cell, &argument_number)) in
+            callee_cells.iter_mut().zip(passed_slots).enumerate()
+        {
+            *callee_cell = match (argument_kinds >> (2 * argument_index)) & 3 {
+                SLOT_KIND => self.slot_cells[argument_number as usize].clone(),
+                NUMBER_KIND => ScriptValue::IntegerNumber(i64::from(argument_number as i32)),
+                _ => copy_constant_value(self.constant_values, argument_number),
+            };
         }
         self.frame_memory_bytes = frame_memory_bytes;
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
@@ -4654,14 +4683,14 @@ impl<'run> ScriptInterpreter<'run> {
                     target_slot,
                     finish_index,
                 } => {
-                    if argument_kinds == 0
-                        && argument_count == parameter_count
+                    if argument_count == parameter_count
                         && kept_count_slot == u32::MAX
                         && self.start_slot_call(
                             (
                                 function_block,
                                 frame_size,
                                 &argument_slots,
+                                argument_kinds,
                                 argument_count,
                                 target_slot,
                             ),
