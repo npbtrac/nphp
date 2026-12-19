@@ -2637,6 +2637,10 @@ struct LoopEnd {
     loop_limit: LoopLimit,
 }
 
+/// The most turns of a loop from 0 that [`LoopLimit::is_short_loop`]
+/// calls few.
+const SHORT_LOOP_TURNS: i64 = 4;
+
 /// What a loop counts up to: a whole number, or a variable's slot. The
 /// number is in two halves, so the step that holds it stays at 48 bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2672,6 +2676,19 @@ impl LoopLimit {
                 ScriptValue::IntegerNumber(limit_number) => Some(limit_number),
                 _ => None,
             },
+        }
+    }
+
+    /// Whether the loop turns only a few times from 0: a limit written in
+    /// the code, at most [`SHORT_LOOP_TURNS`]. Setting up a loop of turns
+    /// of its own ([`turn_compare_loop`]) costs more than such a loop.
+    fn is_short_loop(self) -> bool {
+        match self {
+            LoopLimit::NumberLimit {
+                low_half,
+                high_half,
+            } => ((i64::from(high_half) << 32) | i64::from(low_half)) <= SHORT_LOOP_TURNS,
+            LoopLimit::SlotLimit(_) => false,
         }
     }
 }
@@ -3620,6 +3637,66 @@ impl<'run> ScriptInterpreter<'run> {
         call_record.return_block = return_block as u32;
         call_record.return_index = return_index as u32;
         call_record.return_items = return_items;
+    }
+
+    /// The usual [`RunInstruction::CallDirect`], in a few steps: a value
+    /// from a slot for each parameter and no more, each set, a frame kept
+    /// from an earlier call, and room in what
+    /// is counted ahead for frames. `false` leaves the call to
+    /// [`Self::start_direct_call`], which explains the others.
+    #[inline(always)]
+    fn start_slot_call(
+        &mut self,
+        (function_block, frame_size, argument_slots, argument_count, target_slot): (
+            u32,
+            u32,
+            &[u32; MAX_DIRECT_ARGUMENTS],
+            u8,
+            u32,
+        ),
+        (return_block, return_items, return_index): (usize, &'run [RunInstruction], usize),
+    ) -> bool {
+        let frame_size = frame_size as usize;
+        let frame_slot_count = self.frame_slot_count + frame_size;
+        let frame_memory_bytes = self.frame_memory_bytes + find_frame_bytes(frame_size);
+        let passed_slots = &argument_slots[..usize::from(argument_count)];
+        if self.call_depth >= MAX_CALL_DEPTH
+            || frame_memory_bytes > self.frame_reserved_bytes
+            || frame_slot_count as u64 * SLOT_SIZE > FRAME_MEMORY_SIZE - 1024 * 1024
+            || self.spare_frame_items.is_empty()
+            || passed_slots.iter().any(|&argument_slot| {
+                matches!(
+                    self.slot_cells[argument_slot as usize],
+                    ScriptValue::NoValue
+                )
+            })
+        {
+            return false;
+        }
+        let Some(mut callee_cells) = self.spare_frame_items.pop() else {
+            return false;
+        };
+        // A frame kept from another function: its slots have no value.
+        if callee_cells.len() != frame_size {
+            callee_cells.resize(frame_size, ScriptValue::NoValue);
+        }
+        for (callee_cell, &argument_slot) in callee_cells.iter_mut().zip(passed_slots) {
+            *callee_cell = self.slot_cells[argument_slot as usize].clone();
+        }
+        self.frame_memory_bytes = frame_memory_bytes;
+        let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
+        self.call_depth += 1;
+        self.frame_slot_count = frame_slot_count;
+        self.call_record_items.push(CallRecord {
+            callee_block: function_block,
+            shown_place: None,
+            caller_cells,
+            target_slot,
+            return_block: return_block as u32,
+            return_index: return_index as u32,
+            return_items,
+        });
+        true
     }
 
     /// A [`RunInstruction::CallDirect`]: the function's frame gets a copy
@@ -4576,27 +4653,49 @@ impl<'run> ScriptInterpreter<'run> {
                     kept_count_slot,
                     target_slot,
                     finish_index,
-                } => match self.start_direct_call(
-                    (
-                        function_block,
-                        frame_size,
-                        argument_slots,
-                        argument_kinds,
-                        (argument_count, parameter_count, kept_count_slot),
-                        target_slot,
-                    ),
-                    (
-                        block_index,
-                        run_instruction_items,
-                        finish_index as usize + 1,
-                    ),
-                ) {
-                    Ok(()) => go_into_block!(function_block as usize),
-                    Err((instruction_failure, failure_index)) => {
-                        left_items = run_instruction_items[failure_index + 1..].iter();
-                        Err(instruction_failure)
+                } => {
+                    if argument_kinds == 0
+                        && argument_count == parameter_count
+                        && kept_count_slot == u32::MAX
+                        && self.start_slot_call(
+                            (
+                                function_block,
+                                frame_size,
+                                &argument_slots,
+                                argument_count,
+                                target_slot,
+                            ),
+                            (
+                                block_index,
+                                run_instruction_items,
+                                finish_index as usize + 1,
+                            ),
+                        )
+                    {
+                        go_into_block!(function_block as usize)
                     }
-                },
+                    match self.start_direct_call(
+                        (
+                            function_block,
+                            frame_size,
+                            argument_slots,
+                            argument_kinds,
+                            (argument_count, parameter_count, kept_count_slot),
+                            target_slot,
+                        ),
+                        (
+                            block_index,
+                            run_instruction_items,
+                            finish_index as usize + 1,
+                        ),
+                    ) {
+                        Ok(()) => go_into_block!(function_block as usize),
+                        Err((instruction_failure, failure_index)) => {
+                            left_items = run_instruction_items[failure_index + 1..].iter();
+                            Err(instruction_failure)
+                        }
+                    }
+                }
                 RunInstruction::ReadCached {
                     target_slot,
                     name_operand,
@@ -4797,6 +4896,20 @@ impl<'run> ScriptInterpreter<'run> {
                     {
                         go_to!(loop_end.start_index)
                     } else {
+                        // The last turn: counted here, as the loop's end
+                        // would, and on past it.
+                        if let Some(&RunInstruction::IncrementJumpIfBelow {
+                            variable_slot,
+                            compare_index,
+                            ..
+                        }) = run_instruction_items.get(loop_end_index as usize)
+                            && let ScriptValue::IntegerNumber(loop_number) =
+                                &mut slot_cells[variable_slot as usize]
+                            && *loop_number < i64::MAX
+                        {
+                            *loop_number += 1;
+                            go_to!(compare_index + 1)
+                        }
                         core::hint::cold_path();
                         go_to!(loop_end_index)
                     }
@@ -10313,6 +10426,17 @@ fn create_run_block(
                         _ => RunInstruction::SkipStep,
                     };
                 }
+                // The call also stands at the first of the steps that do
+                // nothing just before its FinishCall: what runs reaches
+                // it there, and a jump to one of the others still finds
+                // it at the FinishCall.
+                let mut call_index = finish_index;
+                while call_index > found_call.start_index + 1
+                    && run_instruction_items[call_index - 1] == RunInstruction::SkipStep
+                {
+                    call_index -= 1;
+                }
+                run_instruction_items[call_index] = found_call.direct_instruction;
                 run_instruction_items[finish_index] = found_call.direct_instruction;
             } else {
                 run_instruction_items[found_call.start_index] = found_call.direct_instruction;
@@ -10567,7 +10691,43 @@ fn create_run_block(
     join_named_reads(&mut run_instruction_items, &joined_range, is_read_again);
     join_additions(&mut run_instruction_items, &joined_range, is_read_again);
     mark_number_loops(&mut run_instruction_items, &joined_range);
+    enter_loops_at_once(&mut run_instruction_items);
     run_instruction_items.into()
+}
+
+/// `$name = <number>;` and then the jump to the test of its loop,
+/// `$name < <number>` (the start of a `for` or a `while`): the test is
+/// known when reading, so the copy goes on where the test would.
+fn enter_loops_at_once(run_instruction_items: &mut [RunInstruction]) {
+    for item_index in 0..run_instruction_items.len() {
+        let RunInstruction::CopyNumber {
+            target_slot,
+            copied_number,
+            next_index,
+        } = run_instruction_items[item_index]
+        else {
+            continue;
+        };
+        if let Some(&RunInstruction::JumpIfBelow {
+            variable_slot,
+            limit_value,
+            target_index,
+        }) = run_instruction_items.get(next_index as usize)
+            && variable_slot == target_slot
+            && next_index as usize != item_index
+        {
+            let entered_index = if copied_number < limit_value {
+                target_index
+            } else {
+                next_index + 1
+            };
+            if let RunInstruction::CopyNumber { next_index, .. } =
+                &mut run_instruction_items[item_index]
+            {
+                *next_index = entered_index;
+            }
+        }
+    }
 }
 
 /// A comparison and its jump, as the steps that join it take it.
@@ -10672,6 +10832,7 @@ fn join_loop_end(
         && let Some(turning_end) =
             LoopEnd::find_turning_end(join_two_additions(single_items, else_index).as_ref())
         && turning_end.loop_end.start_index as usize == test_index
+        && !turning_end.loop_end.loop_limit.is_short_loop()
         && let then_step = SmallStep::find_small_step(
             &single_items[test_index + 1],
             turning_end.loop_end.list_loop_slots(),
@@ -10721,7 +10882,8 @@ fn join_loop_end(
     Some(RunInstruction::JumpLoopEnd {
         compare_test: first_compare.compare_test,
         is_turning: loop_end.start_index as usize == test_index
-            && then_step != SmallStep::OtherSteps,
+            && then_step != SmallStep::OtherSteps
+            && !loop_end.loop_limit.is_short_loop(),
         left_slot: first_compare.left_slot,
         right_value: first_compare.right_value,
         then_step,
