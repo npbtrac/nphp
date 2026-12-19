@@ -1186,6 +1186,103 @@ pub(crate) unsafe fn find_function(
     switch_base: *const u8,
     notice_list: &NoticeList,
 ) -> Result<Option<i64>, u64> {
+    // Safety: the found names are just before the switches, in the
+    // program's memory.
+    let found_store = unsafe {
+        switch_base.sub(crate::native_layout::FOUND_NAMES_SIZE as usize) as *mut u8
+    };
+    let kept_name = match name_view {
+        crate::value_rules::ValueView::TextBytes(name_bytes)
+            if (1..=crate::native_layout::MAX_FOUND_NAME_LENGTH).contains(&name_bytes.len()) =>
+        {
+            // Safety: as above.
+            if let Some(function_number) =
+                unsafe { find_kept_function(found_store, name_bytes, find_kind) }
+            {
+                return Ok(Some(function_number));
+            }
+            Some(name_bytes)
+        }
+        _ => None,
+    };
+    // Safety: the table and switches are the program's, as the caller
+    // promises.
+    let found_result = unsafe {
+        find_looked_function(name_view, find_kind, function_table, switch_base, notice_list)
+    };
+    if let (Some(name_bytes), Ok(Some(function_number))) = (kept_name, found_result) {
+        // Safety: as above.
+        unsafe { keep_found_function(found_store, name_bytes, find_kind, function_number) };
+    }
+    found_result
+}
+
+/// The function a call by name found by these bytes and this kind of
+/// lookup before, if it is kept: a function can't go away, and a string
+/// names the same one each time, with no messages.
+///
+/// # Safety
+/// `found_store` is the program's found names.
+unsafe fn find_kept_function(
+    found_store: *const u8,
+    name_bytes: &[u8],
+    find_kind: FindKind,
+) -> Option<i64> {
+    use crate::native_layout::{FOUND_ENTRY_SIZE, FOUND_NAME_COUNT};
+    for entry_index in 0..FOUND_NAME_COUNT {
+        // Safety: the entries are in the store, as the caller promises.
+        unsafe {
+            let found_entry = found_store.add(8 + entry_index * FOUND_ENTRY_SIZE);
+            if usize::from(*found_entry) == name_bytes.len()
+                && *found_entry.add(1) == find_kind as u8
+                && crate::value_rules::is_same_name(
+                    core::slice::from_raw_parts(found_entry.add(16), name_bytes.len()),
+                    name_bytes,
+                )
+            {
+                return Some(core::ptr::read_unaligned(found_entry.add(8) as *const i64));
+            }
+        }
+    }
+    None
+}
+
+/// Keeps the function found by these bytes, in place of the oldest.
+///
+/// # Safety
+/// `found_store` is the program's found names; the name is at most
+/// [`crate::native_layout::MAX_FOUND_NAME_LENGTH`] bytes.
+unsafe fn keep_found_function(
+    found_store: *mut u8,
+    name_bytes: &[u8],
+    find_kind: FindKind,
+    function_number: i64,
+) {
+    use crate::native_layout::{FOUND_ENTRY_SIZE, FOUND_NAME_COUNT};
+    // Safety: the store's index and entries, as the caller promises.
+    unsafe {
+        let next_index = core::ptr::read_unaligned(found_store as *const u64) as usize
+            % FOUND_NAME_COUNT;
+        core::ptr::write_unaligned(found_store as *mut u64, ((next_index + 1) % FOUND_NAME_COUNT) as u64);
+        let found_entry = found_store.add(8 + next_index * FOUND_ENTRY_SIZE);
+        *found_entry = name_bytes.len() as u8;
+        *found_entry.add(1) = find_kind as u8;
+        core::ptr::write_unaligned(found_entry.add(8) as *mut i64, function_number);
+        crate::runtime_support::copy_text_part(found_entry.add(16), name_bytes.as_ptr(), name_bytes.len());
+    }
+}
+
+/// [`find_function`], with no kept names.
+///
+/// # Safety
+/// The table and switches are the program's.
+unsafe fn find_looked_function(
+    name_view: crate::value_rules::ValueView<'_>,
+    find_kind: FindKind,
+    function_table: *const u8,
+    switch_base: *const u8,
+    notice_list: &NoticeList,
+) -> Result<Option<i64>, u64> {
     // Safety: the scratch field has 64 bytes of the program's memory, more than a buffer's 32, and nothing else uses it while a name is looked up.
     let value_buffer = unsafe { &mut *(SCRATCH_ADDRESS as *mut ValueBuffer) };
     find_named_function(

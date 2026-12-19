@@ -14,7 +14,7 @@
 //! The messages are those of interpreter mode: both write them with
 //! `value_rules.rs`.
 
-use crate::native_layout::{NULL_TAG, STORE_TAG, TEXT_TAG, UNSET_TAG};
+use crate::native_layout::{INTEGER_TAG, NULL_TAG, STORE_TAG, TEXT_TAG, UNSET_TAG};
 use crate::php_messages::{E_WARNING, NoticeList};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
@@ -119,6 +119,79 @@ pub unsafe extern "C" fn nphp_read_by_name(
     }
     // Safety: both are cells with values; `copy_cell` counts the string
     // once more before letting go of the target's, so they may be the same.
+    unsafe { copy_cell(target_cell, found_cell) };
+    0
+}
+
+/// The longest name [`nphp_read_by_joined_name`] puts together on the
+/// stack.
+const JOINED_NAME_SIZE: usize = 64;
+
+/// `target = ${'<text>' . $right}`, when the joined name is read nowhere
+/// else: the name is put together on the stack, with no string made. 0
+/// when the variable was found and copied; 1, with nothing done, when it
+/// has no value, the right side is not a whole number or a string, or the
+/// name doesn't fit: the join and the read then run as written, with
+/// PHP's messages.
+///
+/// # Safety
+/// `target_cell` and `right_cell` are cells, the right one with a value;
+/// `left_bytes` is `left_length` bytes of constant data; `frame_base` is
+/// the frame's first slot; `name_table` is its table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_read_by_joined_name(
+    target_cell: *mut ValueCell,
+    right_cell: *const ValueCell,
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+    left_bytes: *const u8,
+    left_length: u64,
+) -> u64 {
+    let mut value_buffer = ValueBuffer::default();
+    let right_bytes = match read_tag(right_cell) {
+        // Safety: the right cell has a value of that type.
+        TEXT_TAG | INTEGER_TAG => {
+            let notice_list = NoticeList::default();
+            format_value(unsafe { view_cell(right_cell) }, &mut value_buffer, &notice_list)
+        }
+        _ => return 1,
+    };
+    let left_length = left_length as usize;
+    let name_length = left_length + right_bytes.len();
+    if name_length > JOINED_NAME_SIZE {
+        return 1;
+    }
+    let mut name_buffer = [0u8; JOINED_NAME_SIZE];
+    // Safety: the caller gives `left_length` bytes of constant data, and
+    // both parts fit in the buffer.
+    unsafe {
+        crate::runtime_support::copy_text_part(name_buffer.as_mut_ptr(), left_bytes, left_length);
+        crate::runtime_support::copy_text_part(
+            name_buffer.as_mut_ptr().add(left_length),
+            right_bytes.as_ptr(),
+            right_bytes.len(),
+        );
+    }
+    let name_bytes = &name_buffer[..name_length];
+    if check_special_name(name_bytes, false).is_err() {
+        return 1;
+    }
+    let name_hash = hash_name(name_bytes);
+    let found_cell = match find_hashed_slot(name_bytes, name_hash, name_table) {
+        // Safety: as in [`nphp_read_by_name`].
+        Some(variable_slot) => unsafe { frame_base.add(variable_slot as usize) },
+        None => {
+            // Safety: as in [`nphp_read_by_name`].
+            let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
+            // Safety: as in [`nphp_read_by_name`].
+            unsafe { find_hashed_cell(store_cell, name_bytes, name_hash) }
+                .unwrap_or(core::ptr::null_mut())
+        }
+    };
+    if found_cell.is_null() || read_tag(found_cell) == UNSET_TAG {
+        return 1;
+    }
+    // Safety: both are cells with values.
     unsafe { copy_cell(target_cell, found_cell) };
     0
 }
@@ -316,6 +389,7 @@ pub(crate) unsafe fn find_stored_cell(
 ///
 /// # Safety
 /// `store_cell` is unset or points at a table.
+#[inline(always)]
 unsafe fn find_hashed_cell(
     store_cell: *mut ValueCell,
     name_bytes: &[u8],
@@ -351,6 +425,7 @@ pub(crate) unsafe fn make_stored_cell(
 ///
 /// # Safety
 /// `store_cell` is unset or points at a table.
+#[inline(always)]
 unsafe fn make_hashed_cell(
     store_cell: *mut ValueCell,
     name_bytes: &[u8],
@@ -499,6 +574,7 @@ unsafe fn find_entry(name_store: *mut NameStore, entry_index: u64) -> *mut Store
 ///
 /// # Safety
 /// `name_store` is a table, never full.
+#[inline(always)]
 unsafe fn find_stored_entry(
     name_store: *mut NameStore,
     name_hash: u64,

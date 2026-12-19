@@ -576,3 +576,50 @@ fn carry_the_piece_only_when_needed() {
     let _ = std::fs::remove_dir_all(&test_folder);
     assert_eq!(header_counts, [3, 4]);
 }
+
+/// Compiled programs keep the functions the last 8 calls by name found:
+/// 10 names in turn, other cases and a leading `\\`, names of 32 and 33
+/// bytes, `function_exists` of a name that is not found until `eval`
+/// declares it. The output is PHP 8.5's.
+#[test]
+fn keep_names_in_compiled_programs() {
+    check_answer(
+        "compiled-kept-names",
+        &[(
+            "main.php",
+            r#"<?php
+function f_0() { return 0; } function f_1() { return 1; } function f_2() { return 2; }
+function f_3() { return 3; } function f_4() { return 4; } function f_5() { return 5; }
+function f_6() { return 6; } function f_7() { return 7; } function f_8() { return 8; }
+function f_9() { return 9; }
+function name_of_exactly_thirty_two_bytes() { return 32; }
+function name_of_exactly_thirty_three_bytes() { return 33; }
+$total = 0;
+for ($turn = 0; $turn < 40; $turn++) {
+    $number = $turn % 10;
+    $name = 'f_' . $number;
+    $total += $name() + call_user_func('F_' . $number);
+    if (function_exists('\\f_' . $number) && is_callable($name)) {
+        $total += 100;
+    }
+    if (!function_exists('late_' . $number)) {
+        $total += 1000;
+    }
+    $total += call_user_func('name_of_exactly_thirty_two_bytes') + call_user_func('Name_Of_Exactly_Thirty_Three_Bytes');
+    if ($turn == 20) {
+        eval('function late_3() { return 3; }');
+    }
+}
+echo $total, ' ', function_exists('late_3') ? 'late' : 'none', "\n";
+echo call_user_func('late_' . 3), "\n";
+"#,
+        )],
+        (
+            0,
+            r#"44960 late
+3
+"#,
+            "",
+        ),
+    );
+}
