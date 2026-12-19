@@ -81,7 +81,7 @@ function count_down($call_number) {
 }
 function take_notice($error_level, $error_text) {
     if (error_reporting() & $error_level) {
-        echo $error_text, "\n";
+        echo $error_text, ' ';
     }
     return true;
 }

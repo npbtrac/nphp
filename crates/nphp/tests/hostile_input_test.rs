@@ -611,6 +611,24 @@ fn survive_hostile_checks() {
             "<?php\nfunction h($l, $m) { global_free($m); return true; }\nfunction global_free($m) { unset($m); echo isset($m) ? 1 : 2; }\nset_error_handler('h');\nfor ($i = 0; $i < 3; $i++) { echo $u; unset($u); $u = 'x'; unset($u); }\n",
             (0, "222"),
         ),
+        // Improvement 16.1: PHP's settings found by halves, on names of
+        // every length and byte; a timer kept running when the limit is
+        // taken back still stops the script; handlers swapped many times.
+        create_case(
+            "setting-names-of-every-length",
+            "<?php\n$n = 'S'; for ($i = 0; $i < 20; $i++) { $n .= $n; }\necho ini_get($n) === false ? 1 : 2, ini_get('SMTP' . $n) === false ? 1 : 2, ini_get(\"SMTP\\0\") === false ? 1 : 2, ini_get(\"\\0\") === false ? 1 : 2, ini_get(\"\\xff\") === false ? 1 : 2, ini_get('zlib.output_handler' . \"\\0\") === false ? 1 : 2;\n",
+            (0, "111111"),
+        ),
+        create_case(
+            "time-limit-taken-back-in-loop",
+            "<?php\nfor ($i = 0; $i < 100000; $i++) { set_time_limit(1); ini_restore('max_execution_time'); ini_alter('max_execution_time', '1'); set_time_limit(0); }\nset_time_limit(1);\nwhile (true) { $i++; }\n",
+            (FAILURE_EXIT_CODE, TIME_TEXT),
+        ),
+        create_case(
+            "handlers-swapped-in-loop",
+            "<?php\nfunction h($l, $m) { return true; }\n$n = 'h';\nfor ($i = 0; $i < 100000; $i++) { set_error_handler($n); set_error_handler(get_error_handler()); restore_error_handler(); $n = $n . ''; }\nfor ($i = 0; $i < 100001; $i++) { restore_error_handler(); }\ntrigger_error('end');\necho get_error_handler() === null ? 'none' : 'one';\n",
+            (0, "none"),
+        ),
     ]);
 }
 
