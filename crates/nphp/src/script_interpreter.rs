@@ -378,8 +378,9 @@ struct PreparedProgram {
     run_block_items: Vec<Box<[RunInstruction]>>,
     /// What a direct call needs of each function, by its index.
     direct_call_items: Vec<Option<DirectCall>>,
-    /// The steps of the light functions ([`find_light_program`]).
-    light_program: LightProgram,
+    /// The steps of the light functions ([`find_light_program`]), when it
+    /// has any: most code from `eval` has none, and takes no room for them.
+    light_program: Option<Box<LightProgram>>,
     /// The values written in the program, by constant index, then the
     /// texts of its place paths.
     constant_values: Vec<ScriptValue>,
@@ -414,7 +415,9 @@ impl PreparedProgram {
             .iter()
             .map(|run_block| size_of::<Box<[RunInstruction]>>() + size_of_val(&**run_block))
             .sum::<usize>()
-            + self.light_program.count_bytes();
+            + self.light_program.as_ref().map_or(0, |light_program| {
+                size_of::<LightProgram>() + light_program.count_bytes()
+            });
         let program_bytes = match shares_program {
             true => 0,
             false => {
@@ -517,22 +520,9 @@ fn prepare_bytecode(
     // The script's own code is never light: code with no function, as
     // most code from `eval` is, has nothing to look for.
     let (light_program, run_block_items) = if run_block_items.len() < 2 {
-        (LightProgram::default(), run_block_items)
+        (None, run_block_items)
     } else {
-        let light_program =
-            find_light_program(&bytecode_program, &run_block_items, &constant_values);
-        let run_block_items = run_block_items
-            .into_iter()
-            .map(|mut run_instruction_items| {
-                mark_light_calls(
-                    &mut run_instruction_items,
-                    &light_program,
-                    &bytecode_program,
-                );
-                run_instruction_items
-            })
-            .collect();
-        (light_program, run_block_items)
+        add_light_program(&bytecode_program, run_block_items, &constant_values)
     };
     // `constant_values` has them.
     bytecode_program.constant_items = Vec::new();
@@ -544,6 +534,31 @@ fn prepare_bytecode(
         light_program,
         constant_values,
     }
+}
+
+/// The light functions of a program with functions ([`find_light_program`]),
+/// and its blocks with their calls to them marked. Kept out of
+/// [`prepare_bytecode`]: inlined there, it made the code every new `eval`
+/// runs three times larger.
+#[cold]
+#[inline(never)]
+fn add_light_program(
+    bytecode_program: &BytecodeProgram,
+    run_block_items: Vec<Box<[RunInstruction]>>,
+    constant_values: &[ScriptValue],
+) -> (Option<Box<LightProgram>>, Vec<Box<[RunInstruction]>>) {
+    let light_program = find_light_program(bytecode_program, &run_block_items, constant_values);
+    if light_program.light_steps.is_empty() {
+        return (None, run_block_items);
+    }
+    let run_block_items = run_block_items
+        .into_iter()
+        .map(|mut run_instruction_items| {
+            mark_light_calls(&mut run_instruction_items, &light_program, bytecode_program);
+            run_instruction_items
+        })
+        .collect();
+    (Some(Box::new(light_program)), run_block_items)
 }
 
 /// The cells of the first file's own code. A temporary value is always
@@ -580,7 +595,7 @@ fn create_interpreter<'run>(
         bytecode_program,
         run_block_items: &prepared_program.run_block_items,
         direct_call_items: &prepared_program.direct_call_items,
-        light_program: &prepared_program.light_program,
+        light_program: prepared_program.light_program.as_deref(),
         handed_place: (0, 0),
         slot_cells,
         constant_values,
@@ -3503,8 +3518,8 @@ struct ScriptInterpreter<'run> {
     /// What a direct call needs of each function, by its index: a call
     /// by name takes it too ([`RunInstruction::CallFoundSlots`]).
     direct_call_items: &'run [Option<DirectCall>],
-    /// The steps of the light functions.
-    light_program: &'run LightProgram,
+    /// The steps of the light functions, when there are any.
+    light_program: Option<&'run LightProgram>,
     /// Where the usual loop goes on after light calls were handed back
     /// to it ([`LightExit::HandedBack`]): a block, and an index there.
     handed_place: (usize, usize),
@@ -4416,7 +4431,10 @@ impl<'run> ScriptInterpreter<'run> {
         else {
             return LightExit::NotStarted;
         };
-        let light_program = self.light_program;
+        // A call is marked light only when the program has light steps.
+        let Some(light_program) = self.light_program else {
+            return LightExit::NotStarted;
+        };
         let frame_bytes = find_frame_bytes(frame_size as usize);
         // Each frame takes at least CALL_FRAME_SIZE bytes, and SLOT_SIZE
         // for each slot: one room is less than every limit.
@@ -4528,6 +4546,7 @@ impl<'run> ScriptInterpreter<'run> {
         for (handed_index, handed_frame) in handed_items.iter().enumerate().rev() {
             let (block_index, step_index) = self
                 .light_program
+                .expect("light frames were handed back")
                 .find_place(handed_frame.step_index as usize);
             let frame_size = self.bytecode_program.frame_items
                 [self.bytecode_program.block_items[block_index].frame_index]
@@ -10208,13 +10227,13 @@ pub(crate) fn run_eval_in(
                 if let Some(kept_program) = kept_program {
                     break 'find_program (kept_program, ScriptValue::NullValue);
                 }
-                let code_name = name_eval_code(eval_place.file_name, eval_place.line_number);
-                let code_path = name_eval_code(eval_place.file_path, eval_place.line_number);
+                let (code_names, name_length) = name_eval_code(eval_place);
+                let (code_name, code_path) = code_names.split_at(name_length);
                 let direct_program = read_direct_program(
                     code_bytes,
                     true,
-                    &code_name,
-                    (&code_path, &code_path),
+                    code_name,
+                    (code_path, code_path),
                     scope_names,
                 );
                 let mut prepared_program = match direct_program {
@@ -10222,8 +10241,8 @@ pub(crate) fn run_eval_in(
                         prepare_bytecode(eval_program, bytecode_program)
                     }
                     None => prepare_program(
-                        read_eval_code(code_bytes, &code_name, &code_path, scope_names).map_err(
-                            |script_error| stop_at_reading(script_error, code_path.clone()),
+                        read_eval_code(code_bytes, code_name, code_path, scope_names).map_err(
+                            |script_error| stop_at_reading(script_error, code_path.into()),
                         )?,
                     ),
                 };
@@ -10525,18 +10544,25 @@ pub(crate) fn run_eval_in(
     })
 }
 
-/// The name of code from `eval` at `line_number` of `file_name`.
-fn name_eval_code(file_name: &str, line_number: u32) -> String {
+/// The name of code from `eval` at `eval_place` (its file's name, the
+/// line and PHP's ending), then its path (the same with the file's path),
+/// in one text, with the length of the name: one text, and the line
+/// written once, for each `eval` of new code.
+fn name_eval_code(eval_place: &EvalPlace<'_>) -> (String, usize) {
     const CODE_ENDING: &str = ") : eval()'d code";
     let mut integer_buffer = [0; 20];
-    let line_digits = format_integer(i64::from(line_number), &mut integer_buffer);
-    let mut code_name =
-        String::with_capacity(file_name.len() + 1 + line_digits.len() + CODE_ENDING.len());
-    code_name.push_str(file_name);
-    code_name.push('(');
-    code_name.extend(line_digits.iter().map(|&digit_byte| char::from(digit_byte)));
-    code_name.push_str(CODE_ENDING);
-    code_name
+    let line_digits = format_integer(i64::from(eval_place.line_number), &mut integer_buffer);
+    let ending_length = 1 + line_digits.len() + CODE_ENDING.len();
+    let mut code_names = String::with_capacity(
+        eval_place.file_name.len() + eval_place.file_path.len() + 2 * ending_length,
+    );
+    for file_text in [eval_place.file_name, eval_place.file_path] {
+        code_names.push_str(file_text);
+        code_names.push('(');
+        code_names.extend(line_digits.iter().map(|&digit_byte| char::from(digit_byte)));
+        code_names.push_str(CODE_ENDING);
+    }
+    (code_names, eval_place.file_name.len() + ending_length)
 }
 
 /// The frame of an `eval` in a stack trace, or of an include: its word

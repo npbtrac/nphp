@@ -441,8 +441,20 @@ pub(crate) fn find_text_key(text_bytes: &[u8]) -> u64 {
 /// The same names in the same order, however they are shared.
 impl PartialEq for ScopeNames {
     fn eq(&self, other_names: &ScopeNames) -> bool {
-        self.count_names() == other_names.count_names()
-            && self.list_names().eq(other_names.list_names())
+        if self.count_names() != other_names.count_names() {
+            return false;
+        }
+        // Code read again in the same scope shares that scope's names:
+        // only its own are left to compare.
+        match (&self.shared_names, &other_names.shared_names) {
+            (Some(shared_names), Some(other_shared))
+                if Rc::ptr_eq(shared_names, other_shared)
+                    && self.shared_count == other_names.shared_count =>
+            {
+                self.own_names == other_names.own_names
+            }
+            _ => self.list_names().eq(other_names.list_names()),
+        }
     }
 }
 
@@ -487,5 +499,39 @@ mod scope_names_tests {
             inner_names.forget_slots();
             assert_eq!(inner_names.find_slot("inner0"), Some(name_count));
         }
+    }
+
+    /// Names that share a scope are the same when their own are; names
+    /// that share another scope with the same names are too.
+    #[test]
+    fn compares_shared_and_own_names() {
+        let create_outer = || {
+            let mut outer_names = ScopeNames::default();
+            for variable_name in ["first", "second"] {
+                outer_names.add_name(variable_name);
+            }
+            Rc::new(outer_names)
+        };
+        let create_inner = |outer_names: &Rc<ScopeNames>, own_name_items: &[&str]| {
+            let mut inner_names = ScopeNames::share_names(outer_names);
+            for own_name in own_name_items {
+                inner_names.add_name(own_name);
+            }
+            inner_names
+        };
+        let outer_names = create_outer();
+        let other_outer = create_outer();
+        let inner_names = create_inner(&outer_names, &["third"]);
+        assert!(inner_names == create_inner(&outer_names, &["third"]));
+        assert!(inner_names == create_inner(&other_outer, &["third"]));
+        assert!(inner_names != create_inner(&outer_names, &["fourth"]));
+        assert!(inner_names != create_inner(&other_outer, &["fourth"]));
+        assert!(inner_names != create_inner(&outer_names, &["third", "fourth"]));
+        // The same names, shared or each scope's own.
+        let mut whole_names = ScopeNames::default();
+        for variable_name in ["first", "second", "third"] {
+            whole_names.add_name(variable_name);
+        }
+        assert!(inner_names == whole_names);
     }
 }

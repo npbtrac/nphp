@@ -4,7 +4,7 @@
 //! step there is.
 
 use super::{
-    ArithmeticOperator, ComparedValue, RandomSource, RunInstruction, ScriptValue, add_to_slot,
+    ArithmeticOperator, RandomSource, RunInstruction, ScriptValue, SmallStep, add_to_slot,
     compute_floats, compute_integers, create_number_value, is_jump_taken, read_number_pair,
 };
 use crate::value_rules::NumberValue;
@@ -478,31 +478,28 @@ pub(super) fn run_number_steps<'run>(
                 else_index,
                 loop_end_index,
             } => {
-                let Some(left_number) = read_integer(slot_cells, left_slot) else {
+                let Some(is_taken) =
+                    right_value.test_numbers(slot_cells, left_slot, compare_test.jump_mask)
+                else {
                     break;
                 };
-                let right_number = match right_value {
-                    ComparedValue::WholeNumber(right_number) => i64::from(right_number),
-                    ComparedValue::SlotValue(right_slot) => {
-                        let Some(right_number) = read_integer(slot_cells, right_slot) else {
-                            break;
-                        };
-                        right_number
-                    }
-                    ComparedValue::ConstantText(_) => break,
-                };
-                if is_jump_taken(compare_test.jump_mask, left_number, right_number) {
-                    if !else_step.run_step(slot_cells) {
-                        go_to!(else_index);
-                    }
-                } else {
-                    core::hint::cold_path();
-                    if !then_step.run_step(slot_cells) {
-                        left_steps = next_steps;
-                        continue;
+                // What the `if` or its `else` does: its own steps, nothing,
+                // or a small step, run out of this loop so that it takes
+                // none of the registers the other steps keep their values in.
+                match (is_taken, if is_taken { else_step } else { then_step }) {
+                    (true, SmallStep::OtherSteps) => go_to!(else_index),
+                    (false, SmallStep::OtherSteps) => {}
+                    (_, SmallStep::NoStep) => go_to!(loop_end_index),
+                    (_, small_step) => {
+                        if run_small_step(slot_cells, small_step) {
+                            go_to!(loop_end_index);
+                        }
+                        // A value of another type: its own steps run it.
+                        if is_taken {
+                            go_to!(else_index);
+                        }
                     }
                 }
-                go_to!(loop_end_index)
             }
             _ => break,
         }
@@ -510,4 +507,12 @@ pub(super) fn run_number_steps<'run>(
     }
     *random_source = step_source;
     left_steps
+}
+
+/// [`SmallStep::run_step`], kept out of [`run_number_steps`]: inlined
+/// there, it took registers from every step, which then kept their
+/// values on the stack.
+#[inline(never)]
+fn run_small_step(slot_cells: &mut [ScriptValue], small_step: SmallStep) -> bool {
+    small_step.run_step(slot_cells)
 }
