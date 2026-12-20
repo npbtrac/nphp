@@ -1765,17 +1765,74 @@ fn describe_name_failure(name_failure: NameFailure<'_>) -> InstructionFailure {
 }
 
 /// A call that runs: where its caller goes on, and the caller's frame.
+///
+/// Every field is a whole word, two numbers in one where they are small:
+/// a record of 4-byte parts is built on the stack in parts and then
+/// copied into the list in 16-byte pieces, and the processor makes each
+/// piece wait about 15 cycles for parts that are not yet in memory.
 struct CallRecord<'run> {
-    /// The block of the function called, for a stack trace.
-    callee_block: u32,
-    /// The instruction a stack trace shows as the place of a call made
-    /// for this interpreter (an error handler's: where the warning is).
-    shown_place: Option<(u32, u32)>,
     caller_cells: Vec<ScriptValue>,
-    target_slot: u32,
-    return_block: u32,
-    return_index: u32,
     return_items: &'run [RunInstruction],
+    /// The block the caller goes on in (high half) and the index there.
+    return_place: u64,
+    /// The block of the function called, for a stack trace (high half),
+    /// and the caller's slot that gets the value the function gives.
+    callee_target: u64,
+    /// The instruction a stack trace shows as the place of a call made
+    /// for this interpreter (an error handler's: where the warning is),
+    /// its block plus 1 in the high half; 0 when there is none.
+    shown_place: u64,
+}
+
+impl<'run> CallRecord<'run> {
+    #[inline(always)]
+    fn create_record(
+        (callee_block, target_slot): (u32, u32),
+        shown_place: Option<(u32, u32)>,
+        caller_cells: Vec<ScriptValue>,
+        (return_block, return_index, return_items): (u32, u32, &'run [RunInstruction]),
+    ) -> CallRecord<'run> {
+        CallRecord {
+            caller_cells,
+            return_items,
+            return_place: join_halves(return_block, return_index),
+            callee_target: join_halves(callee_block, target_slot),
+            shown_place: shown_place.map_or(0, |(shown_block, shown_index)| {
+                join_halves(shown_block + 1, shown_index)
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn read_callee_block(&self) -> u32 {
+        (self.callee_target >> 32) as u32
+    }
+
+    #[inline(always)]
+    fn read_target_slot(&self) -> u32 {
+        self.callee_target as u32
+    }
+
+    #[inline(always)]
+    fn read_return_block(&self) -> usize {
+        (self.return_place >> 32) as usize
+    }
+
+    #[inline(always)]
+    fn read_return_index(&self) -> usize {
+        self.return_place as u32 as usize
+    }
+
+    fn read_shown_place(&self) -> Option<(u32, u32)> {
+        (self.shown_place != 0)
+            .then(|| ((self.shown_place >> 32) as u32 - 1, self.shown_place as u32))
+    }
+}
+
+/// Two 32-bit numbers in one word, the first in the high half.
+#[inline(always)]
+fn join_halves(high_half: u32, low_half: u32) -> u64 {
+    (u64::from(high_half) << 32) | u64::from(low_half)
 }
 
 /// A call started and not yet run: the function, and its frame, which
@@ -3807,8 +3864,7 @@ impl<'run> ScriptInterpreter<'run> {
             .call_record_items
             .last_mut()
             .expect("a call that is entered has its record");
-        call_record.return_block = return_block as u32;
-        call_record.return_index = return_index as u32;
+        call_record.return_place = join_halves(return_block as u32, return_index as u32);
         call_record.return_items = return_items;
     }
 
@@ -3860,28 +3916,35 @@ impl<'run> ScriptInterpreter<'run> {
         if callee_cells.len() != frame_size {
             fit_spare_frame(&mut callee_cells, frame_size);
         }
+        // Each kind written where it is made: one value made for every
+        // kind is built on the stack in parts and then copied whole, and
+        // the processor makes the copy wait for the parts.
         for (argument_index, (callee_cell, &argument_number)) in
             callee_cells.iter_mut().zip(passed_slots).enumerate()
         {
-            *callee_cell = match (argument_kinds >> (2 * argument_index)) & 3 {
-                SLOT_KIND => self.slot_cells[argument_number as usize].clone(),
-                NUMBER_KIND => ScriptValue::IntegerNumber(i64::from(argument_number as i32)),
-                _ => copy_constant_value(self.constant_values, argument_number),
-            };
+            match (argument_kinds >> (2 * argument_index)) & 3 {
+                SLOT_KIND => match self.slot_cells[argument_number as usize] {
+                    ScriptValue::IntegerNumber(integer_value) => {
+                        *callee_cell = ScriptValue::IntegerNumber(integer_value);
+                    }
+                    ref other_value => *callee_cell = other_value.clone(),
+                },
+                NUMBER_KIND => {
+                    *callee_cell = ScriptValue::IntegerNumber(i64::from(argument_number as i32));
+                }
+                _ => *callee_cell = copy_constant_value(self.constant_values, argument_number),
+            }
         }
         self.frame_memory_bytes = frame_memory_bytes;
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
-        self.call_record_items.push(CallRecord {
-            callee_block: function_block,
-            shown_place: None,
+        self.call_record_items.push(CallRecord::create_record(
+            (function_block, target_slot),
+            None,
             caller_cells,
-            target_slot,
-            return_block: return_block as u32,
-            return_index: return_index as u32,
-            return_items,
-        });
+            (return_block as u32, return_index as u32, return_items),
+        ));
         true
     }
 
@@ -3982,15 +4045,12 @@ impl<'run> ScriptInterpreter<'run> {
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
-        self.call_record_items.push(CallRecord {
-            callee_block: function_block,
-            shown_place: None,
+        self.call_record_items.push(CallRecord::create_record(
+            (function_block, target_slot),
+            None,
             caller_cells,
-            target_slot,
-            return_block: return_block as u32,
-            return_index: return_index as u32,
-            return_items,
-        });
+            (return_block as u32, return_index as u32, return_items),
+        ));
         Ok(())
     }
 
@@ -4038,18 +4098,16 @@ impl<'run> ScriptInterpreter<'run> {
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
-        self.call_record_items.push(CallRecord {
-            callee_block: direct_call.function_block,
-            shown_place: self
-                .shown_call_place
-                .take()
-                .map(|(shown_block, shown_index)| (shown_block as u32, shown_index as u32)),
-            target_slot: caller_cells.len() as u32 - 1,
+        let shown_place = self
+            .shown_call_place
+            .take()
+            .map(|(shown_block, shown_index)| (shown_block as u32, shown_index as u32));
+        self.call_record_items.push(CallRecord::create_record(
+            (direct_call.function_block, caller_cells.len() as u32 - 1),
+            shown_place,
             caller_cells,
-            return_block: 0,
-            return_index: 0,
-            return_items: &[],
-        });
+            (0, 0, &[]),
+        ));
         true
     }
 
@@ -4122,15 +4180,12 @@ impl<'run> ScriptInterpreter<'run> {
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
-        self.call_record_items.push(CallRecord {
-            callee_block: direct_call.function_block,
-            shown_place: None,
+        self.call_record_items.push(CallRecord::create_record(
+            (direct_call.function_block, target_slot),
+            None,
             caller_cells,
-            target_slot,
-            return_block: return_block as u32,
-            return_index: return_index as u32,
-            return_items,
-        });
+            (return_block as u32, return_index as u32, return_items),
+        ));
         Some(direct_call.function_block as usize)
     }
 
@@ -4263,6 +4318,11 @@ impl<'run> ScriptInterpreter<'run> {
             .call_record_items
             .pop()
             .expect("a function that ends has its record");
+        let (target_slot, return_block, return_index) = (
+            call_record.read_target_slot(),
+            call_record.read_return_block(),
+            call_record.read_return_index(),
+        );
         let callee_cells = core::mem::replace(&mut self.slot_cells, call_record.caller_cells);
         if let Some(named_scope) = self.named_scope_items.last()
             && named_scope.call_depth >= self.call_depth
@@ -4273,12 +4333,8 @@ impl<'run> ScriptInterpreter<'run> {
         self.frame_slot_count -= callee_cells.len();
         self.release_frame_memory(callee_cells.len());
         self.keep_spare_frame(callee_cells);
-        self.write_slot(call_record.target_slot, return_value);
-        (
-            call_record.return_block as usize,
-            call_record.return_items,
-            call_record.return_index as usize,
-        )
+        self.write_slot(target_slot, return_value);
+        (return_block, call_record.return_items, return_index)
     }
 
     /// Runs a block's instructions from `instruction_index` to its end,
@@ -4474,6 +4530,22 @@ impl<'run> ScriptInterpreter<'run> {
                         &self.slot_cells[left_slot as usize],
                         &self.slot_cells[right_slot as usize],
                     ) =>
+                    {
+                        self.write_number(target_slot, number_value);
+                        go_next!()
+                    }
+                    // `true` and `false` with a whole number: 1 and 0.
+                    _ if matches!(
+                        arithmetic_operator,
+                        ArithmeticOperator::AddOperator
+                            | ArithmeticOperator::SubtractOperator
+                            | ArithmeticOperator::MultiplyOperator
+                    ) && let Some(left_number) =
+                        read_whole_value(&self.slot_cells[left_slot as usize])
+                        && let Some(right_number) =
+                            read_whole_value(&self.slot_cells[right_slot as usize])
+                        && let Some(number_value) =
+                            compute_integers(arithmetic_operator, left_number, right_number) =>
                     {
                         self.write_number(target_slot, number_value);
                         go_next!()
@@ -8679,18 +8751,16 @@ impl<'run> ScriptInterpreter<'run> {
             .expect("a call that started has a function");
         let caller_cells = core::mem::replace(&mut self.slot_cells, pending_call.slot_cells);
         self.call_depth += 1;
-        self.call_record_items.push(CallRecord {
-            callee_block: block_index as u32,
-            shown_place: self
-                .shown_call_place
-                .take()
-                .map(|(shown_block, shown_index)| (shown_block as u32, shown_index as u32)),
+        let shown_place = self
+            .shown_call_place
+            .take()
+            .map(|(shown_block, shown_index)| (shown_block as u32, shown_index as u32));
+        self.call_record_items.push(CallRecord::create_record(
+            (block_index as u32, target_slot),
+            shown_place,
             caller_cells,
-            target_slot,
-            return_block: 0,
-            return_index: 0,
-            return_items: &[],
-        });
+            (0, 0, &[]),
+        ));
         Err(InstructionFailure::EnterFunction(block_index))
     }
 
@@ -9197,7 +9267,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let function_block = self
                     .call_record_items
                     .last()
-                    .map_or(0, |call_record| call_record.callee_block as usize);
+                    .map_or(0, |call_record| call_record.read_callee_block() as usize);
                 self.run_entered_call(function_block, true)
             } else {
                 self.slot_cells.pop();
@@ -9654,7 +9724,7 @@ impl<'run> ScriptInterpreter<'run> {
                 None => &self.slot_cells,
             };
             let frame_index =
-                bytecode_program.block_items[call_record.callee_block as usize].frame_index;
+                bytecode_program.block_items[call_record.read_callee_block() as usize].frame_index;
             let function_index = bytecode_program.frame_items[frame_index]
                 .function_index
                 .expect("a call runs a function");
@@ -9688,13 +9758,15 @@ impl<'run> ScriptInterpreter<'run> {
             // shows.
             let call_place = if !call_record.return_items.is_empty() {
                 Some(self.find_instruction_place(
-                    call_record.return_block as usize,
-                    call_record.return_index as usize - 1,
+                    call_record.read_return_block(),
+                    call_record.read_return_index() - 1,
                 ))
             } else {
-                call_record.shown_place.map(|(shown_block, shown_index)| {
-                    self.find_instruction_place(shown_block as usize, shown_index as usize)
-                })
+                call_record
+                    .read_shown_place()
+                    .map(|(shown_block, shown_index)| {
+                        self.find_instruction_place(shown_block as usize, shown_index as usize)
+                    })
             };
             fatal_report.frame_items.push(TraceFrame {
                 call_place,
@@ -10849,6 +10921,17 @@ fn compare_texts_generally(
         ValueView::TextBytes(left_text.find_bytes()),
         ValueView::TextBytes(right_text.find_bytes()),
     )
+}
+
+/// A value `+`, `-` and `*` take as a whole number, with no message: a
+/// whole number, `false` (0) or `true` (1).
+#[inline(always)]
+fn read_whole_value(script_value: &ScriptValue) -> Option<i64> {
+    match script_value {
+        ScriptValue::IntegerNumber(integer_value) => Some(*integer_value),
+        ScriptValue::BooleanValue(is_true) => Some(i64::from(*is_true)),
+        _ => None,
+    }
 }
 
 /// Two values a comparison takes as whole numbers: two whole numbers, or

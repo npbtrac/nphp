@@ -1657,7 +1657,7 @@ impl NativeCompiler<'_> {
             let frame_index = bytecode_program.block_items[block_index].frame_index;
             // Its end gives `null`; a `return` has given its value.
             self.code_assembler
-                .emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, NULL_TAG);
+                .emit_store_tag(RETURN_CELL_FIELD + CELL_TAG_OFFSET, NULL_TAG);
             self.code_assembler.place_label(self.function_end_label);
             self.emit_function_end(&bytecode_program.frame_items[frame_index]);
         } else {
@@ -2383,7 +2383,7 @@ impl NativeCompiler<'_> {
                 self.code_assembler.emit_load_constant(RAX_REGISTER, 0);
                 self.emit_release_check(variable_slot, RAX_REGISTER);
                 self.code_assembler
-                    .emit_store_low_byte(find_tag_field(self.slot_base, variable_slot), 0);
+                    .emit_store_memory(find_tag_field(self.slot_base, variable_slot), RAX_REGISTER);
             }
             CodeInstruction::UnsetByName {
                 name_operand,
@@ -3092,7 +3092,7 @@ impl NativeCompiler<'_> {
         assembler.emit_load_memory(RCX_REGISTER, RETURN_CELL_FIELD + CELL_TAG_OFFSET);
         assembler.emit_store_memory(find_cell_field(self.slot_base, target_slot), RAX_REGISTER);
         assembler.emit_store_memory(find_tag_field(self.slot_base, target_slot), RCX_REGISTER);
-        assembler.emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, UNSET_TAG);
+        assembler.emit_store_tag(RETURN_CELL_FIELD + CELL_TAG_OFFSET, UNSET_TAG);
     }
 
     /// call_found(rax = a function's number, rsi = the first of its
@@ -3145,7 +3145,7 @@ impl NativeCompiler<'_> {
         assembler.emit_stack_operation(0x8B, RSI_REGISTER, 16);
         assembler.emit_call(pick_label);
         assembler.emit_store_memory(RETURN_CELL_FIELD, RAX_REGISTER);
-        assembler.emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, INTEGER_TAG);
+        assembler.emit_store_tag(RETURN_CELL_FIELD + CELL_TAG_OFFSET, INTEGER_TAG);
         assembler.emit_move_stack(24, true);
         assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
         assembler.emit_return();
@@ -3233,6 +3233,7 @@ impl NativeCompiler<'_> {
         let slot_count = frame_size / CELL_SIZE;
         if slot_count <= 16 {
             for slot_index in 0..slot_count {
+                // Read as a byte only, until a value is written whole.
                 assembler
                     .emit_store_stack_byte(CELL_SIZE * slot_index + CELL_TAG_OFFSET, UNSET_TAG);
             }
@@ -3365,7 +3366,7 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_store_byte(mark_field, 1);
         // Unset until the file's `return` gives a value.
-        assembler.emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, UNSET_TAG);
+        assembler.emit_store_tag(RETURN_CELL_FIELD + CELL_TAG_OFFSET, UNSET_TAG);
         // The include, for a stack trace, on the stack while it runs: a
         // pad, its record, the frame, the include before.
         assembler.emit_move_stack(32, false);
@@ -3610,6 +3611,7 @@ impl NativeCompiler<'_> {
         let slot_count = frame_size / CELL_SIZE;
         if slot_count <= 16 {
             for slot_index in 0..slot_count {
+                // Read as a byte only, until a value is written whole.
                 assembler
                     .emit_store_stack_byte(CELL_SIZE * slot_index + CELL_TAG_OFFSET, UNSET_TAG);
             }
@@ -3664,7 +3666,7 @@ impl NativeCompiler<'_> {
                 let assembler = &mut self.code_assembler;
                 assembler.emit_load_constant(RAX_REGISTER, integer_value);
                 assembler.emit_stack_operation(MOV_OPCODE, RAX_REGISTER, cell_offset);
-                assembler.emit_store_stack_byte(cell_offset + CELL_TAG_OFFSET, INTEGER_TAG);
+                assembler.emit_store_stack_tag(cell_offset + CELL_TAG_OFFSET, INTEGER_TAG);
                 return;
             }
             ValueOperand::SlotValue(slot_index) => {
@@ -3684,7 +3686,17 @@ impl NativeCompiler<'_> {
                 );
                 assembler.emit_jump(done_label);
             }
-            ValueOperand::ConstantItem(_) => {}
+            ValueOperand::ConstantItem(_) => {
+                if let Some((value_tag, cell_payload)) =
+                    Self::find_plain_constant(bytecode_program, argument_operand)
+                {
+                    let assembler = &mut self.code_assembler;
+                    assembler.emit_load_constant(RAX_REGISTER, cell_payload as i64);
+                    assembler.emit_stack_operation(MOV_OPCODE, RAX_REGISTER, cell_offset);
+                    assembler.emit_store_stack_tag(cell_offset + CELL_TAG_OFFSET, value_tag);
+                    return;
+                }
+            }
         }
         self.code_assembler.place_label(general_label);
         self.emit_operand_address(
@@ -3765,7 +3777,7 @@ impl NativeCompiler<'_> {
             let count_offset = CELL_SIZE * count_slot;
             assembler.emit_load_constant(RAX_REGISTER, i64::from(argument_count));
             assembler.emit_stack_operation(MOV_OPCODE, RAX_REGISTER, count_offset);
-            assembler.emit_store_stack_byte(count_offset + CELL_TAG_OFFSET, INTEGER_TAG);
+            assembler.emit_store_stack_tag(count_offset + CELL_TAG_OFFSET, INTEGER_TAG);
         }
         assembler.emit_push(RBP_REGISTER);
         assembler.emit_bytes(&[0x48, 0x8D, 0x6C, 0x24, 0x08]); // lea rbp, [rsp + 8]
@@ -3803,7 +3815,7 @@ impl NativeCompiler<'_> {
                 let assembler = &mut self.code_assembler;
                 assembler.emit_load_constant(RAX_REGISTER, integer_value);
                 assembler.emit_store_memory(RETURN_CELL_FIELD, RAX_REGISTER);
-                assembler.emit_store_byte(RETURN_CELL_FIELD + CELL_TAG_OFFSET, INTEGER_TAG);
+                assembler.emit_store_tag(RETURN_CELL_FIELD + CELL_TAG_OFFSET, INTEGER_TAG);
             }
             ValueOperand::SlotValue(slot_index) => {
                 self.emit_value_check(slot_index, block_index, read_line);
@@ -3814,19 +3826,28 @@ impl NativeCompiler<'_> {
                     .emit_load_memory(RCX_REGISTER, find_tag_field(self.slot_base, slot_index));
                 assembler.emit_store_memory(RETURN_CELL_FIELD, RAX_REGISTER);
                 assembler.emit_store_memory(RETURN_CELL_FIELD + CELL_TAG_OFFSET, RCX_REGISTER);
-                assembler.emit_store_byte(find_tag_field(self.slot_base, slot_index), UNSET_TAG);
+                assembler.emit_store_tag(find_tag_field(self.slot_base, slot_index), UNSET_TAG);
             }
             ValueOperand::ConstantItem(_) => {
-                self.emit_operand_address(
-                    bytecode_program,
-                    RSI_REGISTER,
-                    return_operand,
-                    block_index,
-                    0,
-                );
-                let assembler = &mut self.code_assembler;
-                assembler.emit_load_effective(RDI_REGISTER, RETURN_CELL_FIELD);
-                assembler.emit_call_address(NPHP_COPY_VALUE_ADDRESS);
+                if let Some((value_tag, cell_payload)) =
+                    Self::find_plain_constant(bytecode_program, return_operand)
+                {
+                    let assembler = &mut self.code_assembler;
+                    assembler.emit_load_constant(RAX_REGISTER, cell_payload as i64);
+                    assembler.emit_store_memory(RETURN_CELL_FIELD, RAX_REGISTER);
+                    assembler.emit_store_tag(RETURN_CELL_FIELD + CELL_TAG_OFFSET, value_tag);
+                } else {
+                    self.emit_operand_address(
+                        bytecode_program,
+                        RSI_REGISTER,
+                        return_operand,
+                        block_index,
+                        0,
+                    );
+                    let assembler = &mut self.code_assembler;
+                    assembler.emit_load_effective(RDI_REGISTER, RETURN_CELL_FIELD);
+                    assembler.emit_call_address(NPHP_COPY_VALUE_ADDRESS);
+                }
             }
         }
         self.code_assembler.emit_jump(self.function_end_label);
@@ -4122,7 +4143,7 @@ impl NativeCompiler<'_> {
             .emit_add_small(RAX_REGISTER, FALSE_TAG as i8);
         self.emit_release_check(slot_index, RAX_REGISTER);
         self.code_assembler
-            .emit_store_low_byte(find_tag_field(self.slot_base, slot_index), 0);
+            .emit_store_memory(find_tag_field(self.slot_base, slot_index), RAX_REGISTER);
     }
 
     /// Lets go of the string a slot holds, out of the way
@@ -4224,6 +4245,21 @@ impl NativeCompiler<'_> {
                 self.code_assembler.place_label(done_label);
             }
             ValueOperand::ConstantItem(_) => {
+                if let Some((value_tag, cell_payload)) =
+                    Self::find_plain_constant(bytecode_program, source_operand)
+                {
+                    self.code_assembler
+                        .emit_load_constant(RAX_REGISTER, cell_payload as i64);
+                    self.emit_release_check(target_slot, RAX_REGISTER);
+                    let assembler = &mut self.code_assembler;
+                    assembler.emit_store_memory(
+                        find_cell_field(self.slot_base, target_slot),
+                        RAX_REGISTER,
+                    );
+                    assembler
+                        .emit_store_tag(find_tag_field(self.slot_base, target_slot), value_tag);
+                    return;
+                }
                 self.emit_runtime_copy(bytecode_program, block_index, target_slot, source_operand);
             }
         }
@@ -4363,6 +4399,22 @@ impl NativeCompiler<'_> {
         }
         let has_fast_path = number_pair.is_some();
         self.code_assembler.place_label(general_label);
+        if let Some(((fast_left, None), (fast_right, None))) = number_pair
+            && matches!(
+                arithmetic_operator,
+                ArithmeticOperator::AddOperator
+                    | ArithmeticOperator::SubtractOperator
+                    | ArithmeticOperator::MultiplyOperator
+            )
+        {
+            let runtime_label = self.code_assembler.create_label();
+            self.emit_boolean_arithmetic(
+                arithmetic_operator,
+                (target_slot, fast_left, fast_right),
+                (runtime_label, done_label),
+            );
+            self.code_assembler.place_label(runtime_label);
+        }
         let operand_lines = instruction_place.operand_lines;
         self.emit_operand_address(
             bytecode_program,
@@ -4391,6 +4443,64 @@ impl NativeCompiler<'_> {
             assembler.end_cold_code();
         }
         assembler.place_label(done_label);
+    }
+
+    /// `+`, `-` and `*` with `true` or `false` on one side or both, and a
+    /// whole number or a boolean on the other: as whole numbers, `false`
+    /// 0 and `true` 1, as PHP works them out, with no message. Any other
+    /// type, or an overflow (a float), goes to `other_label`.
+    fn emit_boolean_arithmetic(
+        &mut self,
+        arithmetic_operator: ArithmeticOperator,
+        (target_slot, left_operand, right_operand): (u32, ValueOperand, ValueOperand),
+        (other_label, done_label): (CodeLabel, CodeLabel),
+    ) {
+        for (register_code, value_operand) in
+            [(RAX_REGISTER, left_operand), (RCX_REGISTER, right_operand)]
+        {
+            let assembler = &mut self.code_assembler;
+            match value_operand {
+                ValueOperand::ConstantValue(constant_value) => {
+                    assembler.emit_load_constant(register_code, constant_value);
+                }
+                ValueOperand::ConstantItem(_) => {
+                    assembler.emit_jump(other_label);
+                    return;
+                }
+                ValueOperand::SlotValue(slot_index) => {
+                    let integer_label = assembler.create_label();
+                    let loaded_label = assembler.create_label();
+                    assembler
+                        .emit_load_byte(register_code, find_tag_field(self.slot_base, slot_index));
+                    assembler.emit_compare_constant(register_code, i32::from(INTEGER_TAG));
+                    assembler.emit_jump_if(EQUAL_CONDITION, integer_label);
+                    // FALSE_TAG + 1 is TRUE_TAG: 0 or 1, and any other type above.
+                    assembler.emit_add_small(register_code, -(FALSE_TAG as i8));
+                    assembler.emit_compare_constant(register_code, 1);
+                    assembler.emit_jump_if(ABOVE_CONDITION, other_label);
+                    assembler.emit_jump(loaded_label);
+                    assembler.place_label(integer_label);
+                    assembler.emit_load_memory(
+                        register_code,
+                        find_cell_field(self.slot_base, slot_index),
+                    );
+                    assembler.place_label(loaded_label);
+                }
+            }
+        }
+        let assembler = &mut self.code_assembler;
+        match arithmetic_operator {
+            ArithmeticOperator::AddOperator => {
+                assembler.emit_register_operation(ADD_OPCODE, RAX_REGISTER, RCX_REGISTER);
+            }
+            ArithmeticOperator::SubtractOperator => {
+                assembler.emit_register_operation(SUB_OPCODE, RAX_REGISTER, RCX_REGISTER);
+            }
+            _ => assembler.emit_bytes(&[0x48, 0x0F, 0xAF, 0xC1]), // imul rax, rcx
+        }
+        assembler.emit_jump_if(OVERFLOW_CONDITION, other_label);
+        self.emit_store_slot(target_slot, RAX_REGISTER);
+        self.code_assembler.emit_jump(done_label);
     }
 
     /// The arithmetic of two whole numbers, here: `+`, `-` and `*` that
@@ -4862,6 +4972,31 @@ impl NativeCompiler<'_> {
         }
     }
 
+    /// The type and payload of a constant written in the script that is
+    /// not a string (`true`, `false`, `null`, a float): a copy of it is
+    /// two stores, with no use to count.
+    fn find_plain_constant(
+        bytecode_program: &BytecodeProgram,
+        value_operand: ValueOperand,
+    ) -> Option<(u8, u64)> {
+        let ValueOperand::ConstantItem(constant_index) = value_operand else {
+            return None;
+        };
+        match bytecode_program
+            .constant_items
+            .get(constant_index as usize)?
+        {
+            ScriptConstant::NullValue => Some((NULL_TAG, 0)),
+            ScriptConstant::BooleanValue(false) => Some((FALSE_TAG, 0)),
+            ScriptConstant::BooleanValue(true) => Some((TRUE_TAG, 0)),
+            ScriptConstant::IntegerNumber(integer_value) => {
+                Some((INTEGER_TAG, *integer_value as u64))
+            }
+            ScriptConstant::FloatNumber(float_value) => Some((FLOAT_TAG, float_value.to_bits())),
+            ScriptConstant::TextBytes(_) => None,
+        }
+    }
+
     /// The cell of one of the script's constants in the constant data.
     fn find_constant_cell(&mut self, script_constant: &ScriptConstant) -> u32 {
         let (cell_tag, cell_payload) = match script_constant {
@@ -4936,7 +5071,7 @@ impl NativeCompiler<'_> {
         assembler.emit_jump_if(EQUAL_CONDITION, warning_label);
         assembler.begin_cold_code();
         assembler.place_label(null_label);
-        assembler.emit_store_byte(tag_field, NULL_TAG);
+        assembler.emit_store_tag(tag_field, NULL_TAG);
         assembler.emit_jump(check_label);
         assembler.end_cold_code();
     }
@@ -4988,7 +5123,7 @@ impl NativeCompiler<'_> {
         self.emit_release_check(slot_index, register_code);
         let assembler = &mut self.code_assembler;
         assembler.emit_store_memory(find_cell_field(self.slot_base, slot_index), register_code);
-        assembler.emit_store_byte(find_tag_field(self.slot_base, slot_index), value_tag);
+        assembler.emit_store_tag(find_tag_field(self.slot_base, slot_index), value_tag);
     }
 
     /// An error nphp knows when it compiles, that ends the script at

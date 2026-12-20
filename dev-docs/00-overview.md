@@ -849,6 +849,40 @@ What makes calls cheaper since improvement 14.2:
   its first turn, and a loop of at most 4 turns is not handed to the
   loop of turns, whose setup costs more than it saves there.
 
+What makes calls, and the values they move, cheaper since improvement
+14.3:
+
+- a compiled program writes a value's type as the whole 8-byte word that
+  holds it (`emit_store_tag`), its other bytes 0, where it wrote one
+  byte. A copy of the value reads the word whole, and the processor
+  gives a read the value of a write still on its way to memory only when
+  the write covers the read: after a 1-byte write the copy waited about
+  15 cycles. A step that writes a value and a step that copies it come
+  one after the other all the time (a value worked out and then passed
+  to a call, a sum and then its `return`). The types of a new frame's
+  slots, which are read only as a byte until a value is written whole,
+  stay 1-byte writes, which are shorter;
+- in a compiled program, `+`, `-` and `*` with `true` or `false` on one
+  side or both and a whole number or a boolean on the other are worked
+  out where the step runs, as whole numbers (`emit_boolean_arithmetic`);
+  past the whole numbers they take the general way, which gives a float.
+  Interpreter mode does the same (`read_whole_value`);
+- a compiled program copies `true`, `false`, `null`, a whole number or
+  a float written in the script with two writes where it called the
+  runtime: when it is assigned, passed to a function or returned
+  (`find_plain_constant`);
+- in interpreter mode, each value a call is given is written where it is
+  made, and a call's record (where the caller goes on) is made of whole
+  words (`CallRecord`): a value made the same way for every kind of
+  value, or a record of 4-byte parts, is built on the stack in parts and
+  then copied whole, and the copy waited for the parts in the same way.
+  A value of interpreter mode is still a block of 16 bytes, which Rust
+  builds on the stack: with a float kept as its bits and `true` and
+  `false` as kinds of their own, Rust keeps a value in two registers,
+  which made `recursive-calls` 10% faster but other parts 4 to 7%
+  slower (`while-loops`, `typed-returns`, `value-comparisons`), so it
+  was left for epic 33.
+
 What makes error handlers cheaper since improvement 16.2:
 
 - in interpreter mode, a call of one of nphp's own functions named in

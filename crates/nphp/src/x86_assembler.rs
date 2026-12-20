@@ -199,6 +199,15 @@ impl CodeAssembler {
         self.emit_bytes(&[byte_value]);
     }
 
+    /// `mov qword [rbx + disp], value`: a cell's type, written as the
+    /// whole word that holds it, its other bytes 0. A copy of the cell
+    /// reads the word whole, and the processor gives a read the value of
+    /// a write that is not yet in memory only when the write covers it:
+    /// after a 1-byte write, that read waits about 15 cycles.
+    pub fn emit_store_tag(&mut self, memory_offset: u32, value_tag: u8) {
+        self.emit_store_constant(memory_offset, i32::from(value_tag));
+    }
+
     /// `mov qword [rbx + disp], simm32`.
     pub fn emit_store_constant(&mut self, memory_offset: u32, constant_value: i32) {
         let (base_register, displacement) = split_memory_offset(memory_offset);
@@ -219,11 +228,20 @@ impl CodeAssembler {
         self.emit_bytes(&stack_offset.to_le_bytes());
     }
 
-    /// `mov byte [rsp + disp], value`.
+    /// `mov byte [rsp + disp], value`: the type of a new frame's cell,
+    /// read only as a byte until a value is written whole.
     pub fn emit_store_stack_byte(&mut self, stack_offset: u32, byte_value: u8) {
         self.emit_bytes(&[0xC6, 0x84, 0x24]);
         self.emit_bytes(&stack_offset.to_le_bytes());
         self.emit_bytes(&[byte_value]);
+    }
+
+    /// `mov qword [rsp + disp], value`: a cell's type, written as the
+    /// whole word that holds it (see [`Self::emit_store_tag`]).
+    pub fn emit_store_stack_tag(&mut self, stack_offset: u32, value_tag: u8) {
+        self.emit_bytes(&[0x48, 0xC7, 0x84, 0x24]);
+        self.emit_bytes(&stack_offset.to_le_bytes());
+        self.emit_bytes(&u32::from(value_tag).to_le_bytes());
     }
 
     /// `sub rsp, imm32` (`add` when `is_adding`).
