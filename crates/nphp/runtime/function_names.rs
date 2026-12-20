@@ -36,12 +36,13 @@ use crate::php_settings::{
     restore_setting, write_failed_limit, write_limit_warning,
 };
 use crate::program_settings::{
-    ProgramPlace, read_config_entry, read_loaded_file, read_scanned_files,
+    FixedValue, ProgramPlace, find_fixed_value, read_config_entry, read_loaded_file, read_own_block,
+    read_scanned_files, write_level_value, write_own_block,
 };
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_stop_kind,
-    keep_message, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
+    keep_message, keep_message_bytes, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
     write_failure, write_stop,
 };
 use crate::value_rules::{
@@ -360,9 +361,7 @@ unsafe fn resolve_own_call(
                 match convert_error_level(level_view, notice_list) {
                     Ok(Some(new_level)) if new_level != old_level => {
                         // The setting `error_reporting` takes the number.
-                        let mut integer_buffer = [0; 20];
-                        let level_text = format_integer(new_level, &mut integer_buffer);
-                        if !ProgramPlace.write_own_value(OwnSetting::ErrorReporting, level_text) {
+                        if !write_level_value(new_level) {
                             write_error_level(new_level);
                         }
                     }
@@ -476,7 +475,7 @@ unsafe fn resolve_own_call(
             // A message no handler takes and the level doesn't report
             // shows nothing: none is kept.
             if error_level & read_error_level() != 0 || find_level_handler(error_level).is_some() {
-                keep_message(error_level, |message_writer| message_writer.write_bytes(message_bytes));
+                keep_message_bytes(error_level, message_bytes);
             }
             give_value(call_state, 0, TRUE_TAG);
         }
@@ -707,6 +706,10 @@ unsafe fn resolve_own_call(
 unsafe fn call_setting_function(call_state: &mut CallState, notice_list: &NoticeList) -> u64 {
     let argument_cells = call_state.argument_cells as *const ValueCell;
     let function_number = call_state.function_number;
+    // Safety: the call's cells have values.
+    if unsafe { give_shared_setting(call_state, argument_cells) } {
+        return 0;
+    }
     let mut name_buffer = ValueBuffer::default();
     let first_text: &[u8] = if call_state.argument_count > 0 {
         let first_spot = ArgumentSpot {
@@ -808,6 +811,64 @@ unsafe fn call_setting_function(call_state: &mut CallState, notice_list: &Notice
             0
         }
     }
+}
+
+/// `ini_get` of a string, and `ini_set` and `ini_alter` of a string to
+/// a string (but of `memory_limit`): the value given is a string the
+/// settings keep, one use more, and the value set is the script's
+/// string, with no copy made. False, with nothing done, for any other
+/// call, or when there is no memory: the long way does it.
+///
+/// # Safety
+/// The call's cells have values.
+unsafe fn give_shared_setting(call_state: &mut CallState, argument_cells: *const ValueCell) -> bool {
+    if !matches!(call_state.function_number, INI_GET_FUNCTION | INI_SET_FUNCTION | INI_ALTER_FUNCTION)
+        || call_state.argument_count == 0
+        || read_tag(argument_cells) != TEXT_TAG
+    {
+        return false;
+    }
+    // Safety: a string cell holds a live block.
+    let name_block = unsafe { (*argument_cells).cell_payload } as *mut TextBlock;
+    // Safety: as above.
+    let name_bytes = unsafe {
+        core::slice::from_raw_parts(text_heap::find_text_bytes(name_block), (*name_block).text_length as usize)
+    };
+    let own_setting = OwnSetting::find_own_setting(name_bytes);
+    match (call_state.function_number, own_setting) {
+        (INI_GET_FUNCTION, Some(own_setting)) => {
+            let value_block = read_own_block(own_setting);
+            if value_block.is_null() {
+                return false;
+            }
+            give_value(call_state, value_block as u64, TEXT_TAG);
+        }
+        (INI_GET_FUNCTION, None) => match find_fixed_value(name_block) {
+            FixedValue::GivenText(value_block) => give_value(call_state, value_block as u64, TEXT_TAG),
+            FixedValue::NoSetting => give_value(call_state, 0, FALSE_TAG),
+            FixedValue::NoMemory => return false,
+        },
+        (INI_SET_FUNCTION | INI_ALTER_FUNCTION, Some(own_setting))
+            if own_setting != OwnSetting::MemoryLimit
+                // Safety: check_own_count gives `ini_set` and `ini_alter` exactly 2 values.
+                && read_tag(unsafe { argument_cells.add(1) }) == TEXT_TAG =>
+        {
+            // Safety: as above; a string cell holds a live block.
+            let value_block = unsafe { (*argument_cells.add(1)).cell_payload } as *mut TextBlock;
+            let old_block = read_own_block(own_setting);
+            if old_block.is_null() {
+                return false;
+            }
+            if !write_own_block(own_setting, value_block) {
+                // Safety: the use read_own_block gave, given back.
+                unsafe { text_heap::release_text(find_heap_state(), old_block) };
+                return false;
+            }
+            give_value(call_state, old_block as u64, TEXT_TAG);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// A new string of these bytes; null when there is no memory for it.

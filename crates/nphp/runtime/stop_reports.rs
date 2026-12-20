@@ -757,9 +757,10 @@ unsafe fn write_notices(output_writer: &mut OutputWriter, place_record: *const u
             }
         }
     }
+    // Kept for the next message.
     // Safety: the block came from keep_message, uncounted, and nothing else
     // holds it now.
-    unsafe { release_uncounted(pending_block) };
+    unsafe { crate::error_handlers::release_pending(pending_block) };
     0
 }
 
@@ -1128,17 +1129,22 @@ impl PathCollector {
 }
 
 /// Bytes for the program's output (through its routine, after what the
-/// script printed), or for stderr, a few at a time.
+/// script printed), or for stderr, a few at a time. The buffer's bytes
+/// past `buffer_length` are not written yet: a message that prints
+/// nothing (one a handler takes) costs no time to clear them.
 struct OutputWriter {
-    buffer_bytes: [u8; 512],
+    buffer_bytes: [core::mem::MaybeUninit<u8>; OUTPUT_BUFFER_SIZE],
     buffer_length: usize,
     is_error_stream: bool,
 }
 
+/// The size of [`OutputWriter`]'s buffer.
+const OUTPUT_BUFFER_SIZE: usize = 512;
+
 impl OutputWriter {
     fn create_output() -> OutputWriter {
         OutputWriter {
-            buffer_bytes: [0; 512],
+            buffer_bytes: [core::mem::MaybeUninit::uninit(); OUTPUT_BUFFER_SIZE],
             buffer_length: 0,
             is_error_stream: false,
         }
@@ -1158,8 +1164,13 @@ impl OutputWriter {
             }
             // At most the room left: the slices stay inside the buffer.
             let taken_length = written_bytes.len().min(self.buffer_bytes.len() - self.buffer_length);
-            self.buffer_bytes[self.buffer_length..self.buffer_length + taken_length]
-                .copy_from_slice(&written_bytes[..taken_length]);
+            for (buffer_byte, &written_byte) in self.buffer_bytes
+                [self.buffer_length..self.buffer_length + taken_length]
+                .iter_mut()
+                .zip(&written_bytes[..taken_length])
+            {
+                buffer_byte.write(written_byte);
+            }
             self.buffer_length += taken_length;
             written_bytes = &written_bytes[taken_length..];
         }
@@ -1168,7 +1179,10 @@ impl OutputWriter {
     #[inline(never)]
     fn flush_bytes(&mut self) {
         // The length is never more than the buffer's (`write_bytes`).
-        let written_bytes = &self.buffer_bytes[..self.buffer_length];
+        // Safety: write_bytes wrote the bytes before `buffer_length`.
+        let written_bytes = unsafe {
+            core::slice::from_raw_parts(self.buffer_bytes.as_ptr().cast::<u8>(), self.buffer_length)
+        };
         if self.is_error_stream {
             crate::php_messages::write_error_stream(written_bytes);
         } else {

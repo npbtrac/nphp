@@ -360,17 +360,36 @@ pub fn keep_message(
     error_level: i64,
     write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
 ) {
-    let mut fixed_bytes = [0u8; 256];
+    // Written by the writer before it is read: not cleared first.
+    let mut fixed_bytes = [core::mem::MaybeUninit::<u8>::uninit(); 256];
     let mut message_writer =
-        MessageWriter::create_writer(fixed_bytes.as_mut_ptr(), fixed_bytes.len());
+        MessageWriter::create_writer(fixed_bytes.as_mut_ptr().cast::<u8>(), fixed_bytes.len());
     let _ = write_text(&mut message_writer);
-    let message_length = message_writer.find_length();
+    // Safety: the writer wrote these bytes, which stay until it is let go of.
+    let message_bytes =
+        unsafe { core::slice::from_raw_parts(message_writer.find_start(), message_writer.find_length()) };
+    keep_message_bytes(error_level, message_bytes);
+    message_writer.release_block();
+}
+
+/// [`keep_message`] of a message already written (the script's string of
+/// `trigger_error`): copied once, into the block.
+pub fn keep_message_bytes(error_level: i64, message_bytes: &[u8]) {
+    let message_length = message_bytes.len();
     // Safety: the block at PENDING_ADDRESS, when there is one, holds its
     // used length and its size in its first 16 bytes, and the entries
     // after them; an entry is written only once the block has room for it.
     unsafe {
         let mut pending_block = *(PENDING_ADDRESS as *const *mut TextBlock);
-        let mut block_size = if pending_block.is_null() {
+        if pending_block.is_null() {
+            // The block kept from the messages before, empty.
+            pending_block = crate::error_handlers::take_spare_pending();
+            if !pending_block.is_null() {
+                *(text_heap::find_text_bytes(pending_block) as *mut u64) = 0;
+                *(PENDING_ADDRESS as *mut *mut TextBlock) = pending_block;
+            }
+        }
+        let block_size = if pending_block.is_null() {
             0
         } else {
             *(text_heap::find_text_bytes(pending_block).add(8) as *const u64) as usize
@@ -386,7 +405,6 @@ pub fn keep_message(
             let new_size = (used_length + entry_length).max(block_size * 2).max(PENDING_SIZE as usize);
             let new_block = allocate_uncounted(new_size as u64);
             if new_block.is_null() {
-                message_writer.release_block();
                 return;
             }
             let new_bytes = text_heap::find_text_bytes(new_block);
@@ -402,24 +420,19 @@ pub fn keep_message(
             }
             *(new_bytes.add(8) as *mut u64) = new_size as u64;
             pending_block = new_block;
-            block_size = new_size;
             *(PENDING_ADDRESS as *mut *mut TextBlock) = pending_block;
         }
-        let _ = block_size;
         let pending_bytes = text_heap::find_text_bytes(pending_block);
         *(pending_bytes.add(used_length) as *mut i64) = error_level;
         *(pending_bytes.add(used_length + 8) as *mut u64) = message_length as u64;
         core::ptr::copy_nonoverlapping(
-            message_writer.find_start(),
+            message_bytes.as_ptr(),
             pending_bytes.add(used_length + 16),
             message_length,
         );
         *(pending_bytes as *mut u64) = (used_length - 16 + entry_length) as u64;
     }
-    message_writer.release_block();
 }
-
-
 
 /// The kind byte of a failure PHP may throw.
 pub fn find_stop_kind(thrown_class: Option<ThrownClass>) -> u8 {

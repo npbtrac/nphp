@@ -579,6 +579,7 @@ fn create_interpreter<'run>(
         next_found_index: 0,
         shown_call_place: None,
         handler_path_value: None,
+        handler_message_text: None,
         #[cfg(not(nphp_runtime))]
         interpreter_key: INTERPRETER_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         #[cfg(nphp_runtime)]
@@ -674,6 +675,36 @@ pub(crate) struct SharedWorld {
 pub(crate) struct SettingStore {
     own_values: [Option<Vec<u8>>; crate::php_settings::OWN_SETTING_COUNT],
     show_rule: ShowRule,
+    /// For each of nphp's own settings, the last strings `ini_get` and
+    /// `ini_set` gave or took for it, most recent first: one whose bytes
+    /// are the value now is given again, shared, with no copy.
+    own_text_items:
+        [[Option<TextValue>; KEPT_SETTING_TEXTS]; crate::php_settings::OWN_SETTING_COUNT],
+    /// The last names `ini_get`, `ini_set` and `ini_restore` took as
+    /// strings, and what each names: one of nphp's own settings, or the
+    /// value of one of PHP's (which never changes) or `false`.
+    found_setting_items: Vec<(TextValue, FoundSetting)>,
+}
+
+/// How many strings [`SettingStore`] keeps for each of nphp's own
+/// settings.
+#[cfg(not(nphp_runtime))]
+const KEPT_SETTING_TEXTS: usize = 2;
+
+/// How many names [`SettingStore`] keeps.
+#[cfg(not(nphp_runtime))]
+const KEPT_SETTING_NAMES: usize = 8;
+
+/// What the name of a setting names, kept by [`SettingStore`].
+#[cfg(not(nphp_runtime))]
+#[derive(Debug, Clone)]
+enum FoundSetting {
+    /// One of nphp's own settings, whose value changes.
+    OwnValue(OwnSetting),
+    /// What `ini_get` gives for a setting of PHP's nphp doesn't have
+    /// (its built-in value, which a script can't change), or for no
+    /// setting (`false`).
+    FixedValue(ScriptValue),
 }
 
 #[cfg(not(nphp_runtime))]
@@ -684,6 +715,8 @@ impl SettingStore {
         SettingStore {
             own_values: start_settings.own_values.clone(),
             show_rule: find_show_rule(&start_settings.own_values),
+            own_text_items: Default::default(),
+            found_setting_items: Vec::new(),
         }
     }
 }
@@ -1061,15 +1094,100 @@ impl SettingPlace for SharedWorld {
     }
 
     fn write_own_value(&mut self, own_setting: OwnSetting, value_bytes: &[u8]) -> bool {
-        self.setting_store.own_values[own_setting as usize] = Some(value_bytes.to_vec());
+        copy_setting_value(
+            &mut self.setting_store.own_values[own_setting as usize],
+            Some(value_bytes),
+        );
         self.apply_setting(own_setting);
         true
     }
 
     fn restore_own_value(&mut self, own_setting: OwnSetting) {
-        self.setting_store.own_values[own_setting as usize] =
-            crate::setting_files::find_start_settings().own_values[own_setting as usize].clone();
+        copy_setting_value(
+            &mut self.setting_store.own_values[own_setting as usize],
+            crate::setting_files::find_start_settings().own_values[own_setting as usize].as_deref(),
+        );
         self.apply_setting(own_setting);
+    }
+}
+
+/// Gives a setting a value, in the memory it has when there is enough
+/// (a script that sets a setting in each turn of a loop makes nothing).
+#[cfg(not(nphp_runtime))]
+fn copy_setting_value(own_value: &mut Option<Vec<u8>>, value_bytes: Option<&[u8]>) {
+    match (own_value.as_mut(), value_bytes) {
+        (Some(kept_bytes), Some(value_bytes)) => {
+            kept_bytes.clear();
+            kept_bytes.extend_from_slice(value_bytes);
+        }
+        (_, value_bytes) => *own_value = value_bytes.map(<[u8]>::to_vec),
+    }
+}
+
+#[cfg(not(nphp_runtime))]
+impl SharedWorld {
+    /// What a setting's name names, from the names kept, or found and
+    /// kept; `None` when there is no memory for the value of one of
+    /// PHP's settings.
+    fn find_named_setting(&mut self, name_text: &TextValue) -> Option<FoundSetting> {
+        let name_bytes = name_text.find_bytes();
+        let found_items = &mut self.setting_store.found_setting_items;
+        if let Some((_, found_setting)) = found_items
+            .iter()
+            .find(|(kept_name, _)| kept_name.find_bytes() == name_bytes)
+        {
+            return Some(found_setting.clone());
+        }
+        let found_setting = match OwnSetting::find_own_setting(name_bytes) {
+            Some(own_setting) => FoundSetting::OwnValue(own_setting),
+            None => {
+                FoundSetting::FixedValue(match crate::php_settings::find_php_setting(name_bytes) {
+                    Some(php_setting) => ScriptValue::TextString(TextValue::create_joined(
+                        php_setting.built_in_value.unwrap_or_default(),
+                        b"",
+                    )?),
+                    None => ScriptValue::BooleanValue(false),
+                })
+            }
+        };
+        if found_items.len() == KEPT_SETTING_NAMES {
+            found_items.remove(0);
+        }
+        found_items.push((name_text.clone(), found_setting.clone()));
+        Some(found_setting)
+    }
+
+    /// The value of one of nphp's own settings as a string (`""` for
+    /// `null`): one kept when its bytes are the value, else a new one,
+    /// kept. `None` when there is no memory for it.
+    fn read_own_text(&mut self, own_setting: OwnSetting) -> Option<TextValue> {
+        let value_bytes = self.setting_store.own_values[own_setting as usize]
+            .as_deref()
+            .unwrap_or_default();
+        let kept_texts = &mut self.setting_store.own_text_items[own_setting as usize];
+        let text_index = match kept_texts.iter().position(|kept_text| {
+            kept_text
+                .as_ref()
+                .is_some_and(|kept_text| kept_text.find_bytes() == value_bytes)
+        }) {
+            Some(text_index) => text_index,
+            None => {
+                kept_texts[KEPT_SETTING_TEXTS - 1] =
+                    Some(TextValue::create_joined(value_bytes, b"")?);
+                KEPT_SETTING_TEXTS - 1
+            }
+        };
+        kept_texts[..=text_index].rotate_right(1);
+        kept_texts[0].clone()
+    }
+
+    /// `ini_set` of one of nphp's own settings to a string, which is
+    /// kept to be given again.
+    fn write_own_text(&mut self, own_setting: OwnSetting, value_text: &TextValue) {
+        self.write_own_value(own_setting, value_text.find_bytes());
+        let kept_texts = &mut self.setting_store.own_text_items[own_setting as usize];
+        kept_texts.rotate_right(1);
+        kept_texts[0] = Some(value_text.clone());
     }
 }
 
@@ -3351,6 +3469,10 @@ struct ScriptInterpreter<'run> {
     shown_call_place: Option<(usize, usize)>,
     /// The last file's path an error handler was given, and its value.
     handler_path_value: Option<(Box<str>, ScriptValue)>,
+    /// The last message of PHP's own an error handler was given, as a
+    /// string: the same message again (a warning in a loop) is this
+    /// string, shared, with no copy made.
+    handler_message_text: Option<TextValue>,
     /// This interpreter's number ([`INTERPRETER_COUNT`]), which an error
     /// handler it set keeps.
     interpreter_key: usize,
@@ -7518,7 +7640,16 @@ impl<'run> ScriptInterpreter<'run> {
                 | GET_HANDLER_FUNCTION
                 | RESTORE_HANDLER_FUNCTION
                 | TRIGGER_ERROR_FUNCTION
-                | USER_ERROR_FUNCTION,
+                | USER_ERROR_FUNCTION
+                | INI_GET_FUNCTION
+                | INI_SET_FUNCTION
+                | INI_ALTER_FUNCTION
+                | INI_RESTORE_FUNCTION
+                | TIME_LIMIT_FUNCTION
+                | ERROR_REPORTING_FUNCTION
+                | PARSE_QUANTITY_FUNCTION
+                | MEMORY_USAGE_FUNCTION
+                | PEAK_USAGE_FUNCTION,
             ) => self.run_handler_call(call_slots),
             _ => false,
         };
@@ -7615,10 +7746,33 @@ impl<'run> ScriptInterpreter<'run> {
                 };
                 view_handler(old_handler)
             }
-            _ => return false,
+            // The functions for settings.
+            _ => {
+                return self.run_setting_call((
+                    target_slot,
+                    callee_slot,
+                    argument_slot,
+                    argument_count,
+                ));
+            }
         };
         self.write_slot(target_slot, handler_value);
         true
+    }
+
+    /// A message of PHP's own for an error handler, as a string: the one
+    /// kept when it is the same message, else a new one, kept.
+    fn find_message_value(&mut self, error_message: &str) -> ScriptValue {
+        if let Some(kept_text) = &self.handler_message_text
+            && kept_text.find_bytes() == error_message.as_bytes()
+        {
+            return ScriptValue::TextString(kept_text.clone());
+        }
+        let message_value = create_text_value(error_message.as_bytes());
+        if let ScriptValue::TextString(message_text) = &message_value {
+            self.handler_message_text = Some(message_text.clone());
+        }
+        message_value
     }
 
     /// Calls the function whose number is in `callee_slot` with the
@@ -8013,6 +8167,132 @@ impl<'run> ScriptInterpreter<'run> {
             }
             _ => unreachable!("nphp's own functions are these"),
         }
+    }
+
+    /// A call of a function for settings with the values it usually
+    /// takes: `ini_get`, `ini_set`, `ini_alter` and `ini_restore` of a
+    /// string (but `ini_set` of `memory_limit` and of PHP's settings),
+    /// `set_time_limit` and `error_reporting` of a whole number,
+    /// `ini_parse_quantity` of a string well written, and
+    /// `memory_get_usage()` and `memory_get_peak_usage()`: done in a few
+    /// steps, a setting's value given as a string kept for it. Any other
+    /// call is left for the long way, which gives PHP's warnings.
+    #[cfg(not(nphp_runtime))]
+    #[inline(never)]
+    fn run_setting_call(
+        &mut self,
+        (target_slot, callee_slot, argument_slot, argument_count): (u32, u32, u32, u32),
+    ) -> bool {
+        let ScriptValue::IntegerNumber(function_number) = self.slot_cells[callee_slot as usize]
+        else {
+            return false;
+        };
+        let first_cell = self.slot_cells.get(argument_slot as usize);
+        let setting_value = match (function_number, argument_count, first_cell) {
+            (MEMORY_USAGE_FUNCTION | PEAK_USAGE_FUNCTION, 0, _) => ScriptValue::IntegerNumber(
+                find_usage_value(function_number, None, &self.notice_list),
+            ),
+            (INI_GET_FUNCTION, 1, Some(ScriptValue::TextString(name_text))) => {
+                let name_text = name_text.clone();
+                let mut shared_world = self.shared_world.borrow_mut();
+                match shared_world.find_named_setting(&name_text) {
+                    Some(FoundSetting::FixedValue(fixed_value)) => fixed_value,
+                    Some(FoundSetting::OwnValue(own_setting)) => {
+                        match shared_world.read_own_text(own_setting) {
+                            Some(own_text) => ScriptValue::TextString(own_text),
+                            None => return false,
+                        }
+                    }
+                    None => return false,
+                }
+            }
+            (
+                INI_SET_FUNCTION | INI_ALTER_FUNCTION,
+                2,
+                Some(ScriptValue::TextString(name_text)),
+            ) => {
+                let ScriptValue::TextString(value_text) =
+                    &self.slot_cells[argument_slot as usize + 1]
+                else {
+                    return false;
+                };
+                let (name_text, value_text) = (name_text.clone(), value_text.clone());
+                let mut shared_world = self.shared_world.borrow_mut();
+                // `memory_limit` may be refused, with warnings; PHP's
+                // settings stop nphp when they change.
+                let Some(FoundSetting::OwnValue(own_setting)) =
+                    shared_world.find_named_setting(&name_text)
+                else {
+                    return false;
+                };
+                if own_setting == OwnSetting::MemoryLimit {
+                    return false;
+                }
+                let Some(old_text) = shared_world.read_own_text(own_setting) else {
+                    return false;
+                };
+                shared_world.write_own_text(own_setting, &value_text);
+                ScriptValue::TextString(old_text)
+            }
+            (INI_RESTORE_FUNCTION, 1, Some(ScriptValue::TextString(name_text))) => {
+                let name_text = name_text.clone();
+                let mut shared_world = self.shared_world.borrow_mut();
+                match shared_world.find_named_setting(&name_text) {
+                    Some(FoundSetting::OwnValue(own_setting)) => {
+                        shared_world.restore_own_value(own_setting);
+                    }
+                    Some(FoundSetting::FixedValue(_)) => {}
+                    None => return false,
+                }
+                ScriptValue::NullValue
+            }
+            (TIME_LIMIT_FUNCTION, 1, Some(&ScriptValue::IntegerNumber(limit_seconds))) => {
+                // The setting takes the number, and the count starts again.
+                let mut integer_buffer = [0; 20];
+                let seconds_text = format_integer(limit_seconds, &mut integer_buffer);
+                self.shared_world
+                    .borrow_mut()
+                    .write_own_value(OwnSetting::MaxExecutionTime, seconds_text);
+                ScriptValue::BooleanValue(true)
+            }
+            (ERROR_REPORTING_FUNCTION, 0 | 1, first_cell) => {
+                let new_level = match first_cell {
+                    _ if argument_count == 0 => None,
+                    // PHP keeps the level in a C `int`: its low 32 bits.
+                    Some(&ScriptValue::IntegerNumber(new_level)) => {
+                        Some(i64::from(new_level as i32))
+                    }
+                    _ => return false,
+                };
+                let mut shared_world = self.shared_world.borrow_mut();
+                let old_level = shared_world.read_error_level();
+                if let Some(new_level) = new_level
+                    && new_level != old_level
+                {
+                    // The setting `error_reporting` takes the number.
+                    let mut integer_buffer = [0; 20];
+                    let level_text = format_integer(new_level, &mut integer_buffer);
+                    shared_world.write_own_value(OwnSetting::ErrorReporting, level_text);
+                }
+                ScriptValue::IntegerNumber(old_level)
+            }
+            (PARSE_QUANTITY_FUNCTION, 1, Some(ScriptValue::TextString(quantity_text))) => {
+                match read_quantity(quantity_text.find_bytes(), true) {
+                    (quantity_number, None) => ScriptValue::IntegerNumber(quantity_number as i64),
+                    (_, Some(_)) => return false,
+                }
+            }
+            _ => return false,
+        };
+        self.write_slot(target_slot, setting_value);
+        true
+    }
+
+    /// In a compiled program, code from `eval` calls the functions for
+    /// settings the long way.
+    #[cfg(nphp_runtime)]
+    fn run_setting_call(&mut self, _call_slots: (u32, u32, u32, u32)) -> bool {
+        false
     }
 
     /// The functions of the settings (epic 16, story 4): `ini_get`,
@@ -8889,10 +9169,10 @@ impl<'run> ScriptInterpreter<'run> {
         };
         let mut argument_values = [
             ScriptValue::IntegerNumber(message_level),
-            message_text.map_or_else(
-                || create_text_value(error_message.as_bytes()),
-                ScriptValue::TextString,
-            ),
+            match message_text {
+                Some(message_text) => ScriptValue::TextString(message_text),
+                None => self.find_message_value(error_message),
+            },
             path_value,
             ScriptValue::IntegerNumber(i64::from(line_number)),
         ];
