@@ -81,6 +81,9 @@ pub struct CodeAssembler {
     /// ends, in `code_bytes`: the processor runs it and the conditional
     /// jump after it as one.
     joined_range: (usize, usize),
+    /// The last `jmp` written in the code and in the cold code, if
+    /// nothing came after it there: where it ends, and its label.
+    last_jump_items: [Option<(usize, CodeLabel)>; 2],
 }
 
 /// The processor keeps the code it has decoded by lines of this many
@@ -113,6 +116,19 @@ impl CodeAssembler {
     }
 
     pub fn place_label(&mut self, code_label: CodeLabel) {
+        // A jump to the next instruction does nothing: it goes. A label
+        // placed where it starts lands where it went.
+        let stream_index = usize::from(self.is_cold);
+        if self.last_jump_items[stream_index] == Some((self.code_bytes.len(), code_label))
+            && let Some(fixup_index) = self
+                .jump_fixups
+                .iter()
+                .rposition(|&fixup_item| fixup_item == (self.find_position() - 4, code_label))
+        {
+            self.jump_fixups.remove(fixup_index);
+            self.code_bytes.truncate(self.code_bytes.len() - 5);
+        }
+        self.last_jump_items[stream_index] = None;
         self.label_offsets[code_label.0] = Some(self.find_position());
         // A jump to here skips the instruction before: it can't move.
         self.joined_range = (0, 0);
@@ -311,6 +327,20 @@ impl CodeAssembler {
         self.joined_range = (start_position, self.code_bytes.len());
     }
 
+    /// `add reg, simm32`, or `sub reg, simm32` when `is_subtracting`.
+    pub fn emit_add_constant(
+        &mut self,
+        register_code: RegisterCode,
+        constant_value: i32,
+        is_subtracting: bool,
+    ) {
+        let start_position = self.code_bytes.len();
+        let operation_code = if is_subtracting { 0xE8 } else { 0xC0 };
+        self.emit_bytes(&[0x48, 0x81, operation_code | register_code]);
+        self.emit_bytes(&constant_value.to_le_bytes());
+        self.joined_range = (start_position, self.code_bytes.len());
+    }
+
     /// `add reg, imm8` (sign-extended).
     pub fn emit_add_small(&mut self, register_code: RegisterCode, small_value: i8) {
         self.emit_bytes(&[0x48, 0x83, 0xC0 | register_code, small_value as u8]);
@@ -398,6 +428,7 @@ impl CodeAssembler {
     pub fn emit_jump(&mut self, code_label: CodeLabel) {
         self.emit_bytes(&[JUMP_OPCODE]);
         self.emit_label_offset(code_label);
+        self.last_jump_items[usize::from(self.is_cold)] = Some((self.code_bytes.len(), code_label));
     }
 
     pub fn emit_jump_if(&mut self, condition_code: u8, code_label: CodeLabel) {
@@ -797,23 +828,50 @@ mod x86_assembler_tests {
         let end_label = code_assembler.create_label();
         code_assembler.emit_jump_if(LESS_CONDITION, first_label);
         code_assembler.emit_jump(first_label);
+        code_assembler.emit_return();
         code_assembler.place_label(first_label);
         code_assembler.emit_jump(second_label);
+        code_assembler.emit_return();
         code_assembler.place_label(second_label);
         code_assembler.emit_jump(end_label);
         code_assembler.emit_return();
         code_assembler.place_label(end_label);
         code_assembler.emit_return();
         let code_bytes = code_assembler.finish_code(0, 0);
-        // Every jump goes to the second ret, at 22.
+        // Every jump goes to the last ret, at 24.
         assert_eq!(
             code_bytes,
             [
-                0x0F, 0x8C, 16, 0, 0, 0, //
-                0xE9, 11, 0, 0, 0, //
-                0xE9, 6, 0, 0, 0, //
-                0xE9, 1, 0, 0, 0, //
-                0xC3, 0xC3,
+                0x0F, 0x8C, 18, 0, 0, 0, //
+                0xE9, 13, 0, 0, 0, 0xC3, //
+                0xE9, 7, 0, 0, 0, 0xC3, //
+                0xE9, 1, 0, 0, 0, 0xC3, //
+                0xC3,
+            ]
+        );
+    }
+
+    /// A jump to the label just after it is not written; one in the cold
+    /// code stays where it is, and a jump to the label from elsewhere goes
+    /// on to it.
+    #[test]
+    fn drops_jumps_to_next_label() {
+        let mut code_assembler = CodeAssembler::default();
+        let next_label = code_assembler.create_label();
+        code_assembler.emit_jump_if(LESS_CONDITION, next_label);
+        code_assembler.begin_cold_code();
+        code_assembler.emit_jump(next_label);
+        code_assembler.end_cold_code();
+        code_assembler.emit_jump(next_label);
+        code_assembler.place_label(next_label);
+        code_assembler.emit_return();
+        let code_bytes = code_assembler.finish_code(0, 0);
+        assert_eq!(
+            code_bytes,
+            [
+                0x0F, 0x8C, 0, 0, 0, 0,    //
+                0xC3, //
+                0xE9, 0xFA, 0xFF, 0xFF, 0xFF,
             ]
         );
     }

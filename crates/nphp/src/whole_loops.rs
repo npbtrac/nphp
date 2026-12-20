@@ -176,6 +176,18 @@ fn find_slot_effect(
     })
 }
 
+/// The slots `code_instruction` writes in the frame it runs in; `None`
+/// when it may write any of them.
+pub fn list_written_slots(
+    bytecode_program: &BytecodeProgram,
+    code_instruction: CodeInstruction,
+) -> Option<Vec<u32>> {
+    match find_slot_effect(bytecode_program, code_instruction, 0) {
+        SlotEffect::WrittenSlots(written_slots) => Some(written_slots),
+        SlotEffect::AnySlot => None,
+    }
+}
+
 /// Whether the second copy has a faster form for an instruction when the
 /// slots of `whole_slots` hold whole numbers; what it writes is a whole
 /// number then.
