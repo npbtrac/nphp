@@ -9319,6 +9319,10 @@ impl<'run> ScriptInterpreter<'run> {
 
     /// The warnings an operation gave, kept with the others.
     fn take_notices(&mut self) {
+        // Most often none: the list is not copied out.
+        if !self.notice_list.has_notices() {
+            return;
+        }
         for value_notice in self.notice_list.take_notices() {
             let mut error_message = String::new();
             let _ = value_notice.write_message(&mut error_message);

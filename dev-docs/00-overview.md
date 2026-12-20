@@ -873,6 +873,13 @@ What makes error handlers cheaper since improvement 16.2:
 - in compiled programs, a handler keeps the script's string of its name,
   shared, and `get_error_handler` and `set_error_handler` give it with
   no copy;
+- in compiled programs, `get_error_handler()`,
+  `restore_error_handler()`, `set_error_handler` of a string (and a
+  whole number), `trigger_error` of a string and a level that doesn't
+  end the script, `set_time_limit` of a whole number, `ini_restore` of
+  a string and `ini_parse_quantity` of a quantity with no warning take
+  a short way before the routine for calls by number sets anything up
+  (`resolve_quick_call`); anything else takes the long way;
 - in compiled programs, the block for the messages that wait and the
   string of the last message a handler took are kept in the handler's
   state for the next message (`spare_pending`, `spare_message`), the
@@ -880,7 +887,8 @@ What makes error handlers cheaper since improvement 16.2:
   the buffers a message is written in are not cleared first;
 - in interpreter mode, a message of PHP's own that a handler takes is
   the string of the last one when it is the same message
-  (`handler_message_text`).
+  (`handler_message_text`), and the notices of a step are copied out
+  only when there are some.
 
 What makes the functions for settings cheaper since improvement 16.2:
 

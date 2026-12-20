@@ -29,7 +29,7 @@ use crate::native_layout::{
     NULL_TAG, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{
-    E_ALL, E_DEPRECATED, E_USER_ERROR, E_WARNING, NoticeList, write_log_message,
+    E_ALL, E_DEPRECATED, E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, E_WARNING, NoticeList, write_log_message,
 };
 use crate::php_settings::{
     OwnSetting, SettingChange, SettingPlace, change_setting, find_setting_value, read_quantity,
@@ -186,6 +186,23 @@ pub unsafe extern "C" fn nphp_resolve_call(
 ) -> u64 {
     // Safety: the emitted code passes its call state, three words on its stack, which no one else uses during the call.
     let call_state = unsafe { &mut *call_state };
+    // The usual calls of the handlers' functions and of some functions
+    // for settings first; the others don't pay for a call.
+    if matches!(
+        call_state.function_number,
+        GET_HANDLER_FUNCTION
+            | RESTORE_HANDLER_FUNCTION
+            | SET_HANDLER_FUNCTION
+            | TRIGGER_ERROR_FUNCTION
+            | TIME_LIMIT_FUNCTION
+            | INI_RESTORE_FUNCTION
+            | PARSE_QUANTITY_FUNCTION
+    )
+        // Safety: as this function's contract.
+        && let Some(message_length) = unsafe { resolve_quick_call(call_state, function_table, switch_base) }
+    {
+        return message_length;
+    }
     let notice_list = NoticeList::default();
     loop {
         if let Err(function_failure) =
@@ -1540,4 +1557,145 @@ pub(crate) fn write_function_failure(function_failure: FunctionFailure<'_>) -> u
 fn read_table_number(function_table: *const u8, byte_offset: usize) -> u32 {
     // Safety: the table nphp wrote has a number at that offset.
     unsafe { core::ptr::read_unaligned(function_table.add(byte_offset) as *const u32) }
+}
+
+/// The handlers' functions, and some functions for settings, with the
+/// values they usually take, done before anything else
+/// [`nphp_resolve_call`] sets up: `get_error_handler()`,
+/// `restore_error_handler()`, `set_error_handler(string)` or
+/// `set_error_handler(string, int)`, `trigger_error(string, int)` of a
+/// level that doesn't end the script, `set_time_limit(int)`,
+/// `ini_restore(string)`, and `ini_parse_quantity(string)` of a
+/// quantity with no warning. They give no warning; `None` for any other
+/// call, which takes the long way.
+///
+/// # Safety
+/// As [`nphp_resolve_call`]'s.
+#[inline(never)]
+unsafe fn resolve_quick_call(
+    call_state: &mut CallState,
+    function_table: *const u8,
+    switch_base: *const u8,
+) -> Option<u64> {
+    let argument_cells = call_state.argument_cells as *const ValueCell;
+    let argument_count = call_state.argument_count;
+    match call_state.function_number {
+        GET_HANDLER_FUNCTION if argument_count == 0 => {
+            let current_handler =
+                find_handler_state().map_or(HandlerEntry::create_empty(), |handler_state| {
+                    handler_state.current_handler
+                });
+            Some(give_handler_name(call_state, &current_handler))
+        }
+        RESTORE_HANDLER_FUNCTION if argument_count == 0 => {
+            if let Some(handler_state) = find_handler_state() {
+                handler_state.pop_handler();
+            }
+            give_value(call_state, 0, TRUE_TAG);
+            Some(0)
+        }
+        SET_HANDLER_FUNCTION
+            if (argument_count == 1
+                || argument_count == 2 && read_tag(argument_cells.wrapping_add(1)) == INTEGER_TAG)
+                && read_tag(argument_cells) == TEXT_TAG =>
+        {
+            let notice_list = NoticeList::default();
+            // Safety: a string's cell, and the table and switches are the program's.
+            let found_result = unsafe {
+                find_function(
+                    view_cell(argument_cells),
+                    FindKind::HandlerCheck,
+                    function_table,
+                    switch_base,
+                    &notice_list,
+                )
+            };
+            if notice_list.has_notices() {
+                keep_notices(&notice_list);
+            }
+            let function_number = match found_result {
+                // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
+                Ok(found_number) => found_number?,
+                // A name that finds no function fails, with PHP's error.
+                // Safety: the call state is unchanged, so it still holds the call's cells.
+                Err(message_length) => return Some(unsafe { append_own_frame(message_length, call_state) }),
+            };
+            let level_mask = if argument_count == 2 {
+                // Safety: a whole number's cell; PHP keeps it in a C `int`.
+                i64::from(unsafe { (*argument_cells.add(1)).cell_payload } as i64 as i32)
+            } else {
+                E_ALL
+            };
+            let handler_state = create_handler_state()?;
+            // Safety: a cell tagged as a string holds a live string.
+            let new_handler = unsafe {
+                HandlerEntry::create_shared(
+                    function_number,
+                    level_mask,
+                    (*argument_cells).cell_payload as *mut TextBlock,
+                )
+            };
+            let old_handler = handler_state.current_handler;
+            if !handler_state.push_handler(new_handler) {
+                new_handler.release_entry();
+                return None;
+            }
+            Some(give_handler_name(call_state, &old_handler))
+        }
+        TRIGGER_ERROR_FUNCTION
+            if argument_count == 2
+                && read_tag(argument_cells) == TEXT_TAG
+                && read_tag(argument_cells.wrapping_add(1)) == INTEGER_TAG =>
+        {
+            // Safety: a whole number's cell.
+            let error_level = unsafe { (*argument_cells.add(1)).cell_payload } as i64;
+            if !matches!(error_level, E_USER_WARNING | E_USER_NOTICE | E_USER_DEPRECATED) {
+                return None;
+            }
+            // A message no handler takes and the level doesn't report
+            // shows nothing: none is kept.
+            if error_level & read_error_level() != 0 || find_level_handler(error_level).is_some() {
+                // Safety: a string's cell.
+                if let ValueView::TextBytes(message_bytes) = unsafe { view_cell(argument_cells) } {
+                    keep_message_bytes(error_level, message_bytes);
+                }
+            }
+            give_value(call_state, 0, TRUE_TAG);
+            Some(0)
+        }
+        TIME_LIMIT_FUNCTION if argument_count == 1 && read_tag(argument_cells) == INTEGER_TAG => {
+            // Safety: a whole number's cell.
+            let limit_seconds = unsafe { (*argument_cells).cell_payload } as i64;
+            // The setting takes the number, and the count starts again.
+            let mut integer_buffer = [0; 20];
+            let seconds_text = format_integer(limit_seconds, &mut integer_buffer);
+            if !ProgramPlace.write_own_value(OwnSetting::MaxExecutionTime, seconds_text) {
+                crate::script_clock::start_time_limit(limit_seconds);
+            }
+            give_value(call_state, 0, TRUE_TAG);
+            Some(0)
+        }
+        INI_RESTORE_FUNCTION if argument_count == 1 && read_tag(argument_cells) == TEXT_TAG => {
+            // Safety: a string's cell.
+            let ValueView::TextBytes(setting_name) = (unsafe { view_cell(argument_cells) }) else {
+                return None;
+            };
+            restore_setting(&mut ProgramPlace, setting_name);
+            give_value(call_state, 0, NULL_TAG);
+            Some(0)
+        }
+        PARSE_QUANTITY_FUNCTION if argument_count == 1 && read_tag(argument_cells) == TEXT_TAG => {
+            // Safety: a string's cell.
+            let ValueView::TextBytes(quantity_text) = (unsafe { view_cell(argument_cells) }) else {
+                return None;
+            };
+            // A quantity with a warning takes the long way, which gives it.
+            let (quantity_number, None) = read_quantity(quantity_text, true) else {
+                return None;
+            };
+            give_value(call_state, quantity_number, INTEGER_TAG);
+            Some(0)
+        }
+        _ => None,
+    }
 }
