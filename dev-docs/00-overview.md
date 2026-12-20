@@ -658,8 +658,13 @@ listed here, and in the pull request that changes it:
 | The real paths of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds, PHP's `realpath_cache_ttl` |
 | The real paths of the folders of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds |
 | The value of a constant read by its name | both modes, at each place that reads it | a value for each place | never: a constant can't change |
-| The functions called by a worked-out name (since improvement 15.1) | interpreter mode | the last 8 names, each with the string it was (shared, not copied); a ninth takes the oldest's place | never: a function can't go away, and a name is compared with all its bytes |
+| The functions called by a worked-out name (since improvement 15.1), and those `set_error_handler` was given by a plain name (since improvement 16.2) | interpreter mode | the last 8 names, each with the string it was (shared, not copied) and the kind of lookup; a ninth takes the oldest's place | never: a function can't go away, and a name is compared with all its bytes |
 | The functions found by a worked-out name, a call or a check that finds one (since improvement 15.1) | compiled programs (`runtime/function_names.rs`) | the last 8 names of at most 32 bytes, with the kind of lookup, in 392 bytes before the functions' switches; a ninth takes the oldest's place; a name not found is not kept | never: a function can't go away, a string names the same one each time, and a name is compared with all its bytes |
+| The names `ini_get`, `ini_set` and `ini_restore` took as strings, and what each names (since improvement 16.2) | interpreter mode (`SettingStore`) | the last 8 names, each with the string it was (shared) and one of nphp's settings, or the value of one of PHP's or `false`; a ninth takes the oldest's place | never: the names nphp has don't change, PHP's settings it doesn't have can't change (a script that changes one stops), and a name is compared with all its bytes |
+| The strings of the values of nphp's own settings (since improvement 16.2) | interpreter mode (`SettingStore`) | the last 2 for each of the 5 settings, shared | at each read: given only when its bytes are the value now |
+| The string of the last message of PHP's own a handler took (since improvement 16.2) | interpreter mode | one string | at each message: given only when its bytes are the message |
+| Strings of the values of nphp's own settings, of PHP's settings by name, and of the last levels `error_reporting` set (since improvement 16.2) | compiled programs (`runtime/program_settings.rs`) | for each of the 5 settings, one string beside its value (the value a change replaced, or the start value once read); the last 4 names of PHP's settings with their values; the last 2 levels with their strings | at each read and change: a setting's string is given only when its bytes are the value, a level's only for that level; PHP's settings can't change |
+| A block for the messages that wait, and the string of the last message a handler took (since improvement 16.2) | compiled programs with a handler (`runtime/error_handlers.rs`) | one block of 8 KiB, and one string the handler kept none of | at each message: the block is emptied, the string written again, or a new one made when it is too small or used |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
 | The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | its instructions, for at most 512 KiB in interpreter mode and 1.5 MiB in a compiled program, from at most 64 places, and no text longer than 4,096 bytes; pieces read at one place share what describes the program; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code; its functions are declared, and its messages given, each time it runs |
 
@@ -843,6 +848,69 @@ What makes calls cheaper since improvement 14.2:
 - a loop whose start is known to be below its limit goes straight into
   its first turn, and a loop of at most 4 turns is not handed to the
   loop of turns, whose setup costs more than it saves there.
+
+What makes error handlers cheaper since improvement 16.2:
+
+- in interpreter mode, a call of one of nphp's own functions named in
+  the script is a step of its own (`CallOwnSlots`), and
+  `get_error_handler()` and `restore_error_handler()` are steps that do
+  their work at once (`ReadHandlerInto`, `RestoreHandlerInto`);
+  `set_error_handler` with a name found before and its levels a whole
+  number, and `trigger_error` with a string and a level written as a
+  number, take a few steps (`run_handler_call`); anything else takes the
+  long way, which gives PHP's warnings and errors;
+- a message of `trigger_error` whose level no handler takes and
+  `error_reporting` leaves out is not made at all, in both modes: it
+  would show nothing;
+- the message of `trigger_error` goes to the handler as the script's own
+  string, with no copy (`user_message_text`), and is printed from it
+  when no handler takes it; it is printed, or goes to the handler, as
+  soon as the step ends;
+- the handler is called the way of a direct call, with a frame kept from
+  an earlier call (`start_handler_call`), when its function doesn't keep
+  its call's values: its parameters take the first of the four values,
+  and the others are dropped;
+- in compiled programs, a handler keeps the script's string of its name,
+  shared, and `get_error_handler` and `set_error_handler` give it with
+  no copy;
+- in compiled programs, `get_error_handler()`,
+  `restore_error_handler()`, `set_error_handler` of a string (and a
+  whole number), `trigger_error` of a string and a level that doesn't
+  end the script, `set_time_limit` of a whole number, `ini_restore` of
+  a string and `ini_parse_quantity` of a quantity with no warning take
+  a short way before the routine for calls by number sets anything up
+  (`resolve_quick_call`); anything else takes the long way;
+- in compiled programs, the block for the messages that wait and the
+  string of the last message a handler took are kept in the handler's
+  state for the next message (`spare_pending`, `spare_message`), the
+  message of `trigger_error` is copied once (`keep_message_bytes`), and
+  the buffers a message is written in are not cleared first;
+- in interpreter mode, a message of PHP's own that a handler takes is
+  the string of the last one when it is the same message
+  (`handler_message_text`), and the notices of a step are copied out
+  only when there are some.
+
+What makes the functions for settings cheaper since improvement 16.2:
+
+- in interpreter mode, `ini_get`, `ini_set`, `ini_alter` and
+  `ini_restore` of a string (but `ini_set` of `memory_limit` and of
+  PHP's settings, which take the long way), `set_time_limit` and
+  `error_reporting` of a whole number, `ini_parse_quantity` of a string
+  with no warning, and `memory_get_usage()` and
+  `memory_get_peak_usage()` take a few steps (`run_setting_call`); a
+  setting's name is looked up in the names kept, and its value given as
+  a string kept for it, shared;
+- in both modes, a setting's new value goes in the memory of the one
+  before when it fits, and a quantity of the usual shape (digits, then
+  at most one of `k`, `m` and `g`) is read at once
+  (`read_plain_quantity`), anything else byte by byte as PHP does;
+- in compiled programs, a setting's value is a string of the heap that
+  `ini_get` gives as it is, one use more; `ini_set` keeps the script's
+  string, with no copy; the value a change replaced, and the start value
+  once read, are kept to be given again; so are the values of PHP's
+  settings nphp doesn't have, by name, and the strings of the last two
+  levels `error_reporting` set, which it takes with no number written or
+  read.
 
 What makes finding by name fast (improvement 15.1):
 

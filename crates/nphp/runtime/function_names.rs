@@ -21,25 +21,28 @@
 
 use core::fmt::Write;
 use crate::constant_names::{define_constant, find_constant_value};
-use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
+use crate::error_handlers::{
+    HandlerEntry, create_handler_state, find_handler_state, find_level_handler,
+};
 use crate::native_layout::{
     ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, FALSE_TAG, INTEGER_TAG,
     NULL_TAG, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{
-    E_ALL, E_DEPRECATED, E_USER_ERROR, E_WARNING, NoticeList, write_log_message,
+    E_ALL, E_DEPRECATED, E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, E_WARNING, NoticeList, write_log_message,
 };
 use crate::php_settings::{
     OwnSetting, SettingChange, SettingPlace, change_setting, find_setting_value, read_quantity,
     restore_setting, write_failed_limit, write_limit_warning,
 };
 use crate::program_settings::{
-    ProgramPlace, read_config_entry, read_loaded_file, read_scanned_files,
+    FixedValue, ProgramPlace, find_fixed_value, read_config_entry, read_loaded_file, read_own_block,
+    read_scanned_files, write_level_value, write_own_block,
 };
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_stop_kind,
-    keep_message, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
+    keep_message, keep_message_bytes, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
     write_failure, write_stop,
 };
 use crate::value_rules::{
@@ -183,6 +186,23 @@ pub unsafe extern "C" fn nphp_resolve_call(
 ) -> u64 {
     // Safety: the emitted code passes its call state, three words on its stack, which no one else uses during the call.
     let call_state = unsafe { &mut *call_state };
+    // The usual calls of the handlers' functions and of some functions
+    // for settings first; the others don't pay for a call.
+    if matches!(
+        call_state.function_number,
+        GET_HANDLER_FUNCTION
+            | RESTORE_HANDLER_FUNCTION
+            | SET_HANDLER_FUNCTION
+            | TRIGGER_ERROR_FUNCTION
+            | TIME_LIMIT_FUNCTION
+            | INI_RESTORE_FUNCTION
+            | PARSE_QUANTITY_FUNCTION
+    )
+        // Safety: as this function's contract.
+        && let Some(message_length) = unsafe { resolve_quick_call(call_state, function_table, switch_base) }
+    {
+        return message_length;
+    }
     let notice_list = NoticeList::default();
     loop {
         if let Err(function_failure) =
@@ -358,9 +378,7 @@ unsafe fn resolve_own_call(
                 match convert_error_level(level_view, notice_list) {
                     Ok(Some(new_level)) if new_level != old_level => {
                         // The setting `error_reporting` takes the number.
-                        let mut integer_buffer = [0; 20];
-                        let level_text = format_integer(new_level, &mut integer_buffer);
-                        if !ProgramPlace.write_own_value(OwnSetting::ErrorReporting, level_text) {
+                        if !write_level_value(new_level) {
                             write_error_level(new_level);
                         }
                     }
@@ -471,7 +489,11 @@ unsafe fn resolve_own_call(
                 // Safety: the call state is unchanged, so it still holds the call's cells.
                 return unsafe { append_own_frame(message_length, call_state) };
             }
-            keep_message(error_level, |message_writer| message_writer.write_bytes(message_bytes));
+            // A message no handler takes and the level doesn't report
+            // shows nothing: none is kept.
+            if error_level & read_error_level() != 0 || find_level_handler(error_level).is_some() {
+                keep_message_bytes(error_level, message_bytes);
+            }
             give_value(call_state, 0, TRUE_TAG);
         }
         SET_HANDLER_FUNCTION => {
@@ -522,6 +544,17 @@ unsafe fn resolve_own_call(
                 E_ALL
             };
             let new_handler = match handler_view {
+                // The script's string, shared.
+                ValueView::TextBytes(_) if read_tag(argument_cells) == TEXT_TAG => {
+                    // Safety: a cell tagged as a string holds a live string.
+                    unsafe {
+                        HandlerEntry::create_shared(
+                            function_number,
+                            level_mask,
+                            (*argument_cells).cell_payload as *mut TextBlock,
+                        )
+                    }
+                }
                 ValueView::TextBytes(handler_name) => {
                     match HandlerEntry::create_entry(function_number, level_mask, handler_name) {
                         Some(new_handler) => new_handler,
@@ -690,6 +723,10 @@ unsafe fn resolve_own_call(
 unsafe fn call_setting_function(call_state: &mut CallState, notice_list: &NoticeList) -> u64 {
     let argument_cells = call_state.argument_cells as *const ValueCell;
     let function_number = call_state.function_number;
+    // Safety: the call's cells have values.
+    if unsafe { give_shared_setting(call_state, argument_cells) } {
+        return 0;
+    }
     let mut name_buffer = ValueBuffer::default();
     let first_text: &[u8] = if call_state.argument_count > 0 {
         let first_spot = ArgumentSpot {
@@ -793,6 +830,64 @@ unsafe fn call_setting_function(call_state: &mut CallState, notice_list: &Notice
     }
 }
 
+/// `ini_get` of a string, and `ini_set` and `ini_alter` of a string to
+/// a string (but of `memory_limit`): the value given is a string the
+/// settings keep, one use more, and the value set is the script's
+/// string, with no copy made. False, with nothing done, for any other
+/// call, or when there is no memory: the long way does it.
+///
+/// # Safety
+/// The call's cells have values.
+unsafe fn give_shared_setting(call_state: &mut CallState, argument_cells: *const ValueCell) -> bool {
+    if !matches!(call_state.function_number, INI_GET_FUNCTION | INI_SET_FUNCTION | INI_ALTER_FUNCTION)
+        || call_state.argument_count == 0
+        || read_tag(argument_cells) != TEXT_TAG
+    {
+        return false;
+    }
+    // Safety: a string cell holds a live block.
+    let name_block = unsafe { (*argument_cells).cell_payload } as *mut TextBlock;
+    // Safety: as above.
+    let name_bytes = unsafe {
+        core::slice::from_raw_parts(text_heap::find_text_bytes(name_block), (*name_block).text_length as usize)
+    };
+    let own_setting = OwnSetting::find_own_setting(name_bytes);
+    match (call_state.function_number, own_setting) {
+        (INI_GET_FUNCTION, Some(own_setting)) => {
+            let value_block = read_own_block(own_setting);
+            if value_block.is_null() {
+                return false;
+            }
+            give_value(call_state, value_block as u64, TEXT_TAG);
+        }
+        (INI_GET_FUNCTION, None) => match find_fixed_value(name_block) {
+            FixedValue::GivenText(value_block) => give_value(call_state, value_block as u64, TEXT_TAG),
+            FixedValue::NoSetting => give_value(call_state, 0, FALSE_TAG),
+            FixedValue::NoMemory => return false,
+        },
+        (INI_SET_FUNCTION | INI_ALTER_FUNCTION, Some(own_setting))
+            if own_setting != OwnSetting::MemoryLimit
+                // Safety: check_own_count gives `ini_set` and `ini_alter` exactly 2 values.
+                && read_tag(unsafe { argument_cells.add(1) }) == TEXT_TAG =>
+        {
+            // Safety: as above; a string cell holds a live block.
+            let value_block = unsafe { (*argument_cells.add(1)).cell_payload } as *mut TextBlock;
+            let old_block = read_own_block(own_setting);
+            if old_block.is_null() {
+                return false;
+            }
+            if !write_own_block(own_setting, value_block) {
+                // Safety: the use read_own_block gave, given back.
+                unsafe { text_heap::release_text(find_heap_state(), old_block) };
+                return false;
+            }
+            give_value(call_state, old_block as u64, TEXT_TAG);
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// A new string of these bytes; null when there is no memory for it.
 fn create_text_block(text_bytes: &[u8]) -> *mut TextBlock {
     // Safety: the heap's state is the program's.
@@ -827,29 +922,16 @@ fn give_found_text(call_state: &mut CallState, found_text: Option<&[u8]>) -> u64
 }
 
 /// What `set_error_handler` and `get_error_handler` give: the name of
-/// `error_handler`, a new string, or `null`. Gives 0, or the length of a
-/// message when there is no memory for it.
+/// `error_handler`, the entry's string, or `null`. Gives 0.
 fn give_handler_name(call_state: &mut CallState, error_handler: &HandlerEntry) -> u64 {
     if !error_handler.is_handler() {
         give_value(call_state, 0, NULL_TAG);
         return 0;
     }
-    let name_bytes = error_handler.view_name();
-    let text_block =
-        // Safety: the heap's state is the program's.
-        unsafe { text_heap::allocate_text(find_heap_state(), name_bytes.len() as u64) };
-    if text_block.is_null() {
-        return write_failure(crate::script_memory::find_text_failure());
-    }
-    // Safety: the block was just made with room for the name's bytes.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            name_bytes.as_ptr(),
-            text_heap::find_text_bytes(text_block),
-            name_bytes.len(),
-        );
-    }
-    give_value(call_state, text_block as u64, TEXT_TAG);
+    // The entry's string, one use more: no copy.
+    // Safety: a handler's entry holds a live string.
+    unsafe { text_heap::retain_text(error_handler.name_block) };
+    give_value(call_state, error_handler.name_block as u64, TEXT_TAG);
     0
 }
 
@@ -1475,4 +1557,145 @@ pub(crate) fn write_function_failure(function_failure: FunctionFailure<'_>) -> u
 fn read_table_number(function_table: *const u8, byte_offset: usize) -> u32 {
     // Safety: the table nphp wrote has a number at that offset.
     unsafe { core::ptr::read_unaligned(function_table.add(byte_offset) as *const u32) }
+}
+
+/// The handlers' functions, and some functions for settings, with the
+/// values they usually take, done before anything else
+/// [`nphp_resolve_call`] sets up: `get_error_handler()`,
+/// `restore_error_handler()`, `set_error_handler(string)` or
+/// `set_error_handler(string, int)`, `trigger_error(string, int)` of a
+/// level that doesn't end the script, `set_time_limit(int)`,
+/// `ini_restore(string)`, and `ini_parse_quantity(string)` of a
+/// quantity with no warning. They give no warning; `None` for any other
+/// call, which takes the long way.
+///
+/// # Safety
+/// As [`nphp_resolve_call`]'s.
+#[inline(never)]
+unsafe fn resolve_quick_call(
+    call_state: &mut CallState,
+    function_table: *const u8,
+    switch_base: *const u8,
+) -> Option<u64> {
+    let argument_cells = call_state.argument_cells as *const ValueCell;
+    let argument_count = call_state.argument_count;
+    match call_state.function_number {
+        GET_HANDLER_FUNCTION if argument_count == 0 => {
+            let current_handler =
+                find_handler_state().map_or(HandlerEntry::create_empty(), |handler_state| {
+                    handler_state.current_handler
+                });
+            Some(give_handler_name(call_state, &current_handler))
+        }
+        RESTORE_HANDLER_FUNCTION if argument_count == 0 => {
+            if let Some(handler_state) = find_handler_state() {
+                handler_state.pop_handler();
+            }
+            give_value(call_state, 0, TRUE_TAG);
+            Some(0)
+        }
+        SET_HANDLER_FUNCTION
+            if (argument_count == 1
+                || argument_count == 2 && read_tag(argument_cells.wrapping_add(1)) == INTEGER_TAG)
+                && read_tag(argument_cells) == TEXT_TAG =>
+        {
+            let notice_list = NoticeList::default();
+            // Safety: a string's cell, and the table and switches are the program's.
+            let found_result = unsafe {
+                find_function(
+                    view_cell(argument_cells),
+                    FindKind::HandlerCheck,
+                    function_table,
+                    switch_base,
+                    &notice_list,
+                )
+            };
+            if notice_list.has_notices() {
+                keep_notices(&notice_list);
+            }
+            let function_number = match found_result {
+                // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
+                Ok(found_number) => found_number?,
+                // A name that finds no function fails, with PHP's error.
+                // Safety: the call state is unchanged, so it still holds the call's cells.
+                Err(message_length) => return Some(unsafe { append_own_frame(message_length, call_state) }),
+            };
+            let level_mask = if argument_count == 2 {
+                // Safety: a whole number's cell; PHP keeps it in a C `int`.
+                i64::from(unsafe { (*argument_cells.add(1)).cell_payload } as i64 as i32)
+            } else {
+                E_ALL
+            };
+            let handler_state = create_handler_state()?;
+            // Safety: a cell tagged as a string holds a live string.
+            let new_handler = unsafe {
+                HandlerEntry::create_shared(
+                    function_number,
+                    level_mask,
+                    (*argument_cells).cell_payload as *mut TextBlock,
+                )
+            };
+            let old_handler = handler_state.current_handler;
+            if !handler_state.push_handler(new_handler) {
+                new_handler.release_entry();
+                return None;
+            }
+            Some(give_handler_name(call_state, &old_handler))
+        }
+        TRIGGER_ERROR_FUNCTION
+            if argument_count == 2
+                && read_tag(argument_cells) == TEXT_TAG
+                && read_tag(argument_cells.wrapping_add(1)) == INTEGER_TAG =>
+        {
+            // Safety: a whole number's cell.
+            let error_level = unsafe { (*argument_cells.add(1)).cell_payload } as i64;
+            if !matches!(error_level, E_USER_WARNING | E_USER_NOTICE | E_USER_DEPRECATED) {
+                return None;
+            }
+            // A message no handler takes and the level doesn't report
+            // shows nothing: none is kept.
+            if error_level & read_error_level() != 0 || find_level_handler(error_level).is_some() {
+                // Safety: a string's cell.
+                if let ValueView::TextBytes(message_bytes) = unsafe { view_cell(argument_cells) } {
+                    keep_message_bytes(error_level, message_bytes);
+                }
+            }
+            give_value(call_state, 0, TRUE_TAG);
+            Some(0)
+        }
+        TIME_LIMIT_FUNCTION if argument_count == 1 && read_tag(argument_cells) == INTEGER_TAG => {
+            // Safety: a whole number's cell.
+            let limit_seconds = unsafe { (*argument_cells).cell_payload } as i64;
+            // The setting takes the number, and the count starts again.
+            let mut integer_buffer = [0; 20];
+            let seconds_text = format_integer(limit_seconds, &mut integer_buffer);
+            if !ProgramPlace.write_own_value(OwnSetting::MaxExecutionTime, seconds_text) {
+                crate::script_clock::start_time_limit(limit_seconds);
+            }
+            give_value(call_state, 0, TRUE_TAG);
+            Some(0)
+        }
+        INI_RESTORE_FUNCTION if argument_count == 1 && read_tag(argument_cells) == TEXT_TAG => {
+            // Safety: a string's cell.
+            let ValueView::TextBytes(setting_name) = (unsafe { view_cell(argument_cells) }) else {
+                return None;
+            };
+            restore_setting(&mut ProgramPlace, setting_name);
+            give_value(call_state, 0, NULL_TAG);
+            Some(0)
+        }
+        PARSE_QUANTITY_FUNCTION if argument_count == 1 && read_tag(argument_cells) == TEXT_TAG => {
+            // Safety: a string's cell.
+            let ValueView::TextBytes(quantity_text) = (unsafe { view_cell(argument_cells) }) else {
+                return None;
+            };
+            // A quantity with a warning takes the long way, which gives it.
+            let (quantity_number, None) = read_quantity(quantity_text, true) else {
+                return None;
+            };
+            give_value(call_state, quantity_number, INTEGER_TAG);
+            Some(0)
+        }
+        _ => None,
+    }
 }

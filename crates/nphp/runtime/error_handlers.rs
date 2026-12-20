@@ -4,11 +4,12 @@
 //! builds this file to read and change. The state is a block of the
 //! heap, at the address in `HANDLER_STATE_ADDRESS` (0 until a function
 //! sets one). A handler is kept with the number of its function, found
-//! when it is set, and its name, which `get_error_handler` gives.
+//! when it is set, and its name, which `get_error_handler` gives: the
+//! script's own string, shared, as PHP keeps it.
 
 use crate::native_layout::{
-    FALSE_TAG, HANDLER_CALL_ADDRESS, HANDLER_STATE_ADDRESS, INTEGER_TAG, RETURN_CELL_ADDRESS,
-    TEXT_TAG, UNSET_TAG,
+    FALSE_TAG, HANDLER_CALL_ADDRESS, HANDLER_STATE_ADDRESS, INTEGER_TAG, PENDING_SIZE,
+    RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use crate::text_heap::{self, TextBlock, find_text_bytes};
 use crate::php_messages::{E_USER_ERROR, ThrownClass, UNHANDLED_LEVELS};
@@ -49,7 +50,8 @@ pub type HandlerCallRoutine =
     unsafe extern "C" fn(i64, *const ValueCell, u64, *const u8, u64) -> u64;
 
 /// An error handler: its function, the levels it takes, and its name (a
-/// block of the heap, null for no handler).
+/// string of the heap, which the entry holds one use of; null for no
+/// handler).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HandlerEntry {
@@ -91,6 +93,14 @@ pub struct HandlerState {
     /// How many calls of handlers run inside each other
     /// ([`MAX_HANDLER_DEPTH`]).
     handler_depth: u64,
+    /// A block for the messages that wait (of [`PENDING_SIZE`] bytes,
+    /// uncounted), kept once they were printed or given to the handler,
+    /// for the next message; null for none.
+    spare_pending: *mut TextBlock,
+    /// The string of the last message a handler took, when the handler
+    /// kept none of it (one use, the state's), for the next one; null
+    /// for none.
+    spare_message: *mut TextBlock,
 }
 
 /// A list of entries of one type, in a block of the heap that grows.
@@ -113,7 +123,9 @@ impl HandlerEntry {
 
     /// A handler, with a copy of its name; none when there is no memory.
     pub fn create_entry(function_number: i64, level_mask: i64, name_bytes: &[u8]) -> Option<HandlerEntry> {
-        let name_block = allocate_uncounted(name_bytes.len() as u64);
+        // Safety: the program's only heap state.
+        let name_block =
+            unsafe { text_heap::allocate_text(find_heap_state(), name_bytes.len() as u64) };
         if name_block.is_null() {
             return None;
         }
@@ -130,6 +142,21 @@ impl HandlerEntry {
             level_mask,
             name_block,
         })
+    }
+
+    /// A handler named by the script's string `name_block`, shared: the
+    /// entry takes one use of it, with no copy.
+    ///
+    /// # Safety
+    /// `name_block` is a live string of the program's heap.
+    pub unsafe fn create_shared(function_number: i64, level_mask: i64, name_block: *mut TextBlock) -> HandlerEntry {
+        // Safety: the caller gives a live string.
+        unsafe { text_heap::retain_text(name_block) };
+        HandlerEntry {
+            function_number,
+            level_mask,
+            name_block,
+        }
     }
 
     /// Whether this is a handler.
@@ -156,8 +183,9 @@ impl HandlerEntry {
     pub fn release_entry(self) {
         if !self.name_block.is_null() {
             // Safety: the entry is taken by value, and the state keeps
-            // each entry in one place only, so the name is let go of once.
-            unsafe { release_uncounted(self.name_block) };
+            // each entry in one place only, so its use of the name is let
+            // go of once.
+            unsafe { text_heap::release_text(find_heap_state(), self.name_block) };
         }
     }
 }
@@ -440,10 +468,42 @@ pub fn create_handler_state() -> Option<&'static mut HandlerState> {
         path_part_length: 0,
         path_block: core::ptr::null_mut(),
         handler_depth: 0,
+        spare_pending: core::ptr::null_mut(),
+        spare_message: core::ptr::null_mut(),
     };
     // Safety: a fixed field of the program's memory.
     unsafe { *(HANDLER_STATE_ADDRESS as *mut u64) = handler_state as *mut HandlerState as u64 };
     Some(handler_state)
+}
+
+/// The block kept for the messages that wait, taken (null for none):
+/// [`PENDING_SIZE`] bytes of the heap, uncounted.
+pub fn take_spare_pending() -> *mut TextBlock {
+    match find_handler_state() {
+        Some(handler_state) => core::mem::replace(&mut handler_state.spare_pending, core::ptr::null_mut()),
+        None => core::ptr::null_mut(),
+    }
+}
+
+/// Lets go of a block of the messages that wait, once they were
+/// printed: kept for the next message when it is of [`PENDING_SIZE`]
+/// bytes and none is kept yet.
+///
+/// # Safety
+/// `pending_block` is a live block of allocate_uncounted that nothing
+/// else holds, its size in its bytes 8 to 16, as keep_message writes it.
+pub unsafe fn release_pending(pending_block: *mut TextBlock) {
+    // Safety: as the caller promises.
+    let block_size = unsafe { *(find_text_bytes(pending_block).add(8) as *const u64) };
+    if let Some(handler_state) = find_handler_state()
+        && handler_state.spare_pending.is_null()
+        && block_size == PENDING_SIZE
+    {
+        handler_state.spare_pending = pending_block;
+        return;
+    }
+    // Safety: as the caller promises.
+    unsafe { release_uncounted(pending_block) };
 }
 
 /// The handler set for errors of `error_level`, if any.
@@ -638,9 +698,7 @@ unsafe fn call_level_handler(
             crate::site_places::visit_site_path(place_part, visit_piece);
         }
     };
-    let message_block = create_text_block(message_bytes.len(), |text_bytes| {
-        text_bytes.copy_from_slice(message_bytes);
-    });
+    let message_block = create_message_block(handler_state, message_bytes);
     // Safety: when not null, a path of the program's places, which stay.
     let kept_part = (!handler_state.path_part.is_null()).then(|| unsafe {
         core::slice::from_raw_parts(handler_state.path_part, handler_state.path_part_length as usize)
@@ -731,14 +789,18 @@ unsafe fn call_level_handler(
         change_handler_depth(-1);
         failure_length
     };
-    for text_block in [message_block, path_block] {
-        if !text_block.is_null() {
-            // Safety: this call's own use of each, let go of once.
-            unsafe { text_heap::release_text(find_heap_state(), text_block) };
-        }
+    if !path_block.is_null() {
+        // Safety: this call's own use of it, let go of once.
+        unsafe { text_heap::release_text(find_heap_state(), path_block) };
     }
     if let Some(handler_state) = find_handler_state() {
         handler_state.give_back_handler(taken_handler);
+        // Safety: this call's own use of the message, given to the state
+        // or let go of once.
+        unsafe { keep_message_block(handler_state, message_block) };
+    } else if !message_block.is_null() {
+        // Safety: as above.
+        unsafe { text_heap::release_text(find_heap_state(), message_block) };
     }
     // Safety: the return cell holds what the handler gave, or nothing.
     let is_declined = unsafe { (*return_cell).cell_tag } as u8 == FALSE_TAG;
@@ -754,6 +816,47 @@ unsafe fn call_level_handler(
         HANDLER_DECLINED
     } else {
         HANDLER_TAKEN
+    }
+}
+
+/// A string of a message for a handler, one use the caller's: the one
+/// the state kept, when nothing else uses it and it has room; else a new
+/// one. Null when there is no memory.
+fn create_message_block(handler_state: &mut HandlerState, message_bytes: &[u8]) -> *mut TextBlock {
+    let spare_block = core::mem::replace(&mut handler_state.spare_message, core::ptr::null_mut());
+    if !spare_block.is_null() {
+        // Safety: the state's use of a live block, which is now the
+        // caller's or let go of.
+        unsafe {
+            let reused_block = text_heap::reuse_text(find_heap_state(), spare_block, message_bytes.len() as u64);
+            if !reused_block.is_null() {
+                core::ptr::copy_nonoverlapping(message_bytes.as_ptr(), find_text_bytes(reused_block), message_bytes.len());
+                return reused_block;
+            }
+            text_heap::release_text(find_heap_state(), spare_block);
+        }
+    }
+    create_text_block(message_bytes.len(), |text_bytes| {
+        text_bytes.copy_from_slice(message_bytes);
+    })
+}
+
+/// The call's use of a message's string, once the handler ran: kept by
+/// the state when the handler kept none of it and none is kept, else let
+/// go of.
+///
+/// # Safety
+/// `message_block` is null or a live block the caller holds a use of.
+unsafe fn keep_message_block(handler_state: &mut HandlerState, message_block: *mut TextBlock) {
+    if message_block.is_null() {
+        return;
+    }
+    // Safety: as the caller promises.
+    if handler_state.spare_message.is_null() && unsafe { (*message_block).reference_count } == 1 {
+        handler_state.spare_message = message_block;
+    } else {
+        // Safety: as the caller promises.
+        unsafe { text_heap::release_text(find_heap_state(), message_block) };
     }
 }
 

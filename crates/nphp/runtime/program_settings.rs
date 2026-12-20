@@ -5,7 +5,8 @@
 //! The program carries the settings it was compiled with
 //! ([`SETTINGS_BLOCK_ADDRESS`] points at them; 0 for PHP's built-in
 //! ones): it reads no ini file when it runs. A setting the script
-//! changes is kept in a block of the heap ([`SettingsState`]); what the
+//! changes is kept in a string of the heap ([`SettingsState`]), which
+//! `ini_get` gives as it is, one use more; what the
 //! code reads to show a message, `display_errors` and `log_errors`, is
 //! in [`SHOW_RULE_ADDRESS`], and `error_reporting`'s level in
 //! [`ERROR_LEVEL_ADDRESS`].
@@ -18,16 +19,48 @@ use crate::php_settings::{
     CLI_CONFIG_ITEMS, OWN_SETTING_COUNT, OwnSetting, SettingPlace, SettingsBlock,
     check_setting_on, find_display_mode, find_error_level,
 };
-use crate::text_heap::{TextBlock, find_text_bytes};
-use crate::value_cells::{allocate_uncounted, release_uncounted};
+use crate::text_heap::{self, TextBlock, find_text_bytes};
+use crate::value_cells::{allocate_uncounted, find_heap_state};
 
-/// The settings the script changed: for each of nphp's own, its value
-/// (a block of the heap; null for an empty one) when its bit of
-/// `changed_bits` is set.
+/// The settings the script changed, and strings kept to be given again.
 #[repr(C)]
 struct SettingsState {
+    /// For each of nphp's own settings, its value when its bit of
+    /// `changed_bits` is set: a string of the heap, one use the state's.
     value_blocks: [*mut TextBlock; OWN_SETTING_COUNT],
     changed_bits: u64,
+    /// For each of nphp's own settings, a string the state keeps (one
+    /// use its own; null for none): the value a change replaced, or
+    /// the value it started with, once `ini_get` read it. A value that
+    /// comes back is this string again, with nothing made.
+    spare_blocks: [*mut TextBlock; OWN_SETTING_COUNT],
+    /// The last names of PHP's settings nphp doesn't have that `ini_get`
+    /// read as strings, each with the string of its built-in value (a
+    /// script can't change it), or null for no such setting (`false`);
+    /// a use of each is the state's.
+    fixed_items: [(*mut TextBlock, *mut TextBlock); KEPT_FIXED_NAMES],
+    /// The last levels `error_reporting(level)` set, each with the string
+    /// of the setting it gave (a use of each is the state's; null for
+    /// none), most recent first: a level set again takes its string, with
+    /// no number written or read.
+    level_items: [(i64, *mut TextBlock); KEPT_LEVELS],
+}
+
+/// How many levels [`SettingsState`] keeps.
+const KEPT_LEVELS: usize = 2;
+
+/// How many names of PHP's settings [`SettingsState`] keeps.
+const KEPT_FIXED_NAMES: usize = 4;
+
+/// What [`find_fixed_value`] found for the name of one of PHP's
+/// settings.
+pub enum FixedValue {
+    /// Its built-in value: a string, one use the caller's.
+    GivenText(*mut TextBlock),
+    /// No such setting.
+    NoSetting,
+    /// No memory for the string.
+    NoMemory,
 }
 
 /// The program's memory, as the place of nphp's own settings.
@@ -79,17 +112,103 @@ pub fn read_own_value(own_setting: OwnSetting) -> Option<&'static [u8]> {
     {
         // OwnSetting has OWN_SETTING_COUNT values, so no index here is out
         // of bounds.
-        let value_block = settings_state.value_blocks[own_setting as usize];
-        if value_block.is_null() {
-            return Some(b"");
-        }
         // Safety: a live block the state keeps until the setting changes
         // again; the callers copy the value before they change it.
-        return Some(unsafe {
-            core::slice::from_raw_parts(find_text_bytes(value_block), (*value_block).text_length as usize)
-        });
+        return Some(unsafe { view_block(settings_state.value_blocks[own_setting as usize]) });
     }
     read_start_value(own_setting)
+}
+
+/// The value of one of nphp's own settings as a string (`""` for
+/// `null`), one use more for the caller: the setting's string, or the
+/// one kept of its start value; null when there is no memory for it.
+pub fn read_own_block(own_setting: OwnSetting) -> *mut TextBlock {
+    let Some(settings_state) = create_settings_state() else {
+        return core::ptr::null_mut();
+    };
+    let own_index = own_setting as usize;
+    let given_block = if settings_state.changed_bits & (1 << own_index) != 0 {
+        settings_state.value_blocks[own_index]
+    } else {
+        let start_bytes = read_start_value(own_setting).unwrap_or_default();
+        let spare_block = settings_state.spare_blocks[own_index];
+        // Safety: a spare block is live while the state holds it.
+        if spare_block.is_null() || unsafe { view_block(spare_block) } != start_bytes {
+            let start_block = create_block(start_bytes);
+            if start_block.is_null() {
+                return start_block;
+            }
+            replace_spare(settings_state, own_index, start_block);
+        }
+        settings_state.spare_blocks[own_index]
+    };
+    // Safety: a live block the state holds.
+    unsafe { text_heap::retain_text(given_block) };
+    given_block
+}
+
+/// `ini_set` of one of nphp's own settings to the string `value_block`
+/// (live), which the setting keeps, one use more, and what it changes;
+/// the value it replaces stays as the setting's spare string.
+pub fn write_own_block(own_setting: OwnSetting, value_block: *mut TextBlock) -> bool {
+    let Some(settings_state) = create_settings_state() else {
+        return false;
+    };
+    // Safety: the caller gives a live block.
+    unsafe { text_heap::retain_text(value_block) };
+    set_value_block(settings_state, own_setting, value_block);
+    true
+}
+
+/// What `ini_get` gives for the name of one of PHP's settings nphp
+/// doesn't have, the string `name_block` (live): from the names kept,
+/// or found and kept.
+pub fn find_fixed_value(name_block: *mut TextBlock) -> FixedValue {
+    let Some(settings_state) = create_settings_state() else {
+        return FixedValue::NoMemory;
+    };
+    // Safety: the caller gives a live block; kept names are live while
+    // the state holds them.
+    let name_bytes = unsafe { view_block(name_block) };
+    let kept_index = settings_state.fixed_items.iter().position(|&(kept_name, _)| {
+        // Safety: as above.
+        !kept_name.is_null() && unsafe { view_block(kept_name) } == name_bytes
+    });
+    let kept_index = match kept_index {
+        Some(kept_index) => kept_index,
+        None => {
+            let value_block = match crate::php_settings::find_php_setting(name_bytes) {
+                Some(php_setting) => {
+                    let value_block = create_block(php_setting.built_in_value.unwrap_or_default());
+                    if value_block.is_null() {
+                        return FixedValue::NoMemory;
+                    }
+                    value_block
+                }
+                None => core::ptr::null_mut(),
+            };
+            let fixed_items = &mut settings_state.fixed_items;
+            let (old_name, old_value) = fixed_items[KEPT_FIXED_NAMES - 1];
+            for old_block in [old_name, old_value] {
+                if !old_block.is_null() {
+                    // Safety: a use the state held, given up once.
+                    unsafe { text_heap::release_text(find_heap_state(), old_block) };
+                }
+            }
+            fixed_items.copy_within(..KEPT_FIXED_NAMES - 1, 1);
+            // Safety: the caller gives a live block.
+            unsafe { text_heap::retain_text(name_block) };
+            fixed_items[0] = (name_block, value_block);
+            0
+        }
+    };
+    let value_block = settings_state.fixed_items[kept_index].1;
+    if value_block.is_null() {
+        return FixedValue::NoSetting;
+    }
+    // Safety: a live block the state holds.
+    unsafe { text_heap::retain_text(value_block) };
+    FixedValue::GivenText(value_block)
 }
 
 /// Gives one of nphp's settings a new value, and does what it changes;
@@ -98,27 +217,73 @@ pub fn write_own_value(own_setting: OwnSetting, value_bytes: &[u8]) -> bool {
     let Some(settings_state) = create_settings_state() else {
         return false;
     };
-    let value_block = if value_bytes.is_empty() {
-        core::ptr::null_mut()
+    let own_index = own_setting as usize;
+    let value_block = settings_state.value_blocks[own_index];
+    // Safety: the state's blocks are live while it holds them.
+    if settings_state.changed_bits & (1 << own_index) != 0
+        && unsafe { view_block(value_block) } == value_bytes
+    {
+        // The same value (`set_time_limit` again): the count starts again.
+        apply_value(own_setting, Some(value_bytes));
+        return true;
+    }
+    let spare_block = settings_state.spare_blocks[own_index];
+    // Safety: as above.
+    let new_block = if !spare_block.is_null() && unsafe { view_block(spare_block) } == value_bytes {
+        // The value a change replaced comes back: its string, one use more.
+        // Safety: as above.
+        unsafe { text_heap::retain_text(spare_block) };
+        spare_block
     } else {
-        let value_block = allocate_uncounted(value_bytes.len() as u64);
-        if value_block.is_null() {
+        let new_block = create_block(value_bytes);
+        if new_block.is_null() {
             return false;
         }
-        // Safety: the new block holds `value_bytes.len()` bytes.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                value_bytes.as_ptr(),
-                find_text_bytes(value_block),
-                value_bytes.len(),
-            );
-        }
-        value_block
+        new_block
     };
-    release_value_block(settings_state, own_setting);
-    settings_state.value_blocks[own_setting as usize] = value_block;
-    settings_state.changed_bits |= 1 << own_setting as u32;
-    apply_value(own_setting, Some(value_bytes));
+    set_value_block(settings_state, own_setting, new_block);
+    true
+}
+
+/// `error_reporting(level)`: the setting `error_reporting` takes the
+/// level's number, and errors are reported by it; false when there is
+/// no memory for it.
+pub fn write_level_value(error_level: i64) -> bool {
+    let Some(settings_state) = create_settings_state() else {
+        return false;
+    };
+    let level_items = &mut settings_state.level_items;
+    let level_index = match level_items
+        .iter()
+        .position(|&(kept_level, kept_block)| !kept_block.is_null() && kept_level == error_level)
+    {
+        Some(level_index) => level_index,
+        None => {
+            let mut integer_buffer = [0; 20];
+            let level_block = create_block(crate::value_rules::format_integer(error_level, &mut integer_buffer));
+            if level_block.is_null() {
+                return false;
+            }
+            let old_block = level_items[KEPT_LEVELS - 1].1;
+            if !old_block.is_null() {
+                release_block(old_block);
+            }
+            level_items[KEPT_LEVELS - 1] = (error_level, level_block);
+            KEPT_LEVELS - 1
+        }
+    };
+    level_items[..=level_index].rotate_right(1);
+    let level_block = level_items[0].1;
+    // Safety: a live block the state holds; the setting's use of it.
+    unsafe { text_heap::retain_text(level_block) };
+    let own_index = OwnSetting::ErrorReporting as usize;
+    if settings_state.changed_bits & (1 << own_index) != 0 {
+        replace_spare(settings_state, own_index, settings_state.value_blocks[own_index]);
+    }
+    settings_state.value_blocks[own_index] = level_block;
+    settings_state.changed_bits |= 1 << own_index;
+    // Safety: a fixed field of the program's memory.
+    unsafe { *(ERROR_LEVEL_ADDRESS as *mut i64) = error_level ^ E_ALL };
     true
 }
 
@@ -126,8 +291,12 @@ pub fn write_own_value(own_setting: OwnSetting, value_bytes: &[u8]) -> bool {
 /// (`ini_restore`).
 pub fn restore_own_value(own_setting: OwnSetting) {
     if let Some(settings_state) = find_settings_state() {
-        release_value_block(settings_state, own_setting);
-        settings_state.changed_bits &= !(1 << own_setting as u32);
+        let own_index = own_setting as usize;
+        if settings_state.changed_bits & (1 << own_index) != 0 {
+            settings_state.changed_bits &= !(1 << own_index);
+            release_block(settings_state.value_blocks[own_index]);
+            settings_state.value_blocks[own_index] = core::ptr::null_mut();
+        }
     }
     apply_value(own_setting, read_start_value(own_setting));
 }
@@ -191,14 +360,56 @@ fn apply_value(own_setting: OwnSetting, value_bytes: Option<&[u8]>) {
     unsafe { *(SHOW_RULE_ADDRESS as *mut u64) = show_rule.create_field_value() };
 }
 
-fn release_value_block(settings_state: &mut SettingsState, own_setting: OwnSetting) {
-    let value_block = settings_state.value_blocks[own_setting as usize];
-    if !value_block.is_null() {
-        // Safety: a block of allocate_uncounted the state held, set to
-        // null right after, so it is let go of once.
-        unsafe { release_uncounted(value_block) };
-        settings_state.value_blocks[own_setting as usize] = core::ptr::null_mut();
+/// The setting's value becomes `new_block`, whose use the state takes;
+/// the value it had stays as its spare string. Then what it changes.
+fn set_value_block(settings_state: &mut SettingsState, own_setting: OwnSetting, new_block: *mut TextBlock) {
+    let own_index = own_setting as usize;
+    if settings_state.changed_bits & (1 << own_index) != 0 {
+        replace_spare(settings_state, own_index, settings_state.value_blocks[own_index]);
     }
+    settings_state.value_blocks[own_index] = new_block;
+    settings_state.changed_bits |= 1 << own_index;
+    // Safety: the block is live while the state holds it.
+    apply_value(own_setting, Some(unsafe { view_block(new_block) }));
+}
+
+/// The setting's spare string becomes `spare_block`, whose use the state
+/// takes; the one before is let go of.
+fn replace_spare(settings_state: &mut SettingsState, own_index: usize, spare_block: *mut TextBlock) {
+    // The same string again gave the state two uses of it: one goes.
+    let old_block = core::mem::replace(&mut settings_state.spare_blocks[own_index], spare_block);
+    if !old_block.is_null() {
+        release_block(old_block);
+    }
+}
+
+/// The state lets go of one use of a string.
+fn release_block(text_block: *mut TextBlock) {
+    // Safety: the callers give a block the state held a use of, once.
+    unsafe { text_heap::release_text(find_heap_state(), text_block) };
+}
+
+/// A new string of the heap (counted, as the script's are) of these
+/// bytes, one use; null when there is no memory for it.
+fn create_block(text_bytes: &[u8]) -> *mut TextBlock {
+    // Safety: the heap's state is the program's.
+    let text_block = unsafe { text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64) };
+    if !text_block.is_null() {
+        // Safety: the new block holds `text_bytes.len()` bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(text_bytes.as_ptr(), find_text_bytes(text_block), text_bytes.len());
+        }
+    }
+    text_block
+}
+
+/// The bytes of a live string.
+///
+/// # Safety
+/// `text_block` is a live block, which outlives the bytes' use.
+unsafe fn view_block(text_block: *mut TextBlock) -> &'static [u8] {
+    // Safety: as the caller promises.
+    unsafe { core::slice::from_raw_parts(find_text_bytes(text_block), (*text_block).text_length as usize) }
 }
 
 fn find_settings_state() -> Option<&'static mut SettingsState> {
@@ -224,6 +435,9 @@ fn create_settings_state() -> Option<&'static mut SettingsState> {
     *settings_state = SettingsState {
         value_blocks: [core::ptr::null_mut(); OWN_SETTING_COUNT],
         changed_bits: 0,
+        spare_blocks: [core::ptr::null_mut(); OWN_SETTING_COUNT],
+        fixed_items: [(core::ptr::null_mut(), core::ptr::null_mut()); KEPT_FIXED_NAMES],
+        level_items: [(0, core::ptr::null_mut()); KEPT_LEVELS],
     };
     // Safety: a fixed field of the program's memory.
     unsafe { *(SETTINGS_STATE_ADDRESS as *mut u64) = settings_state as *mut SettingsState as u64 };

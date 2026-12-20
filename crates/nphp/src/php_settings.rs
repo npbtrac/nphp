@@ -548,6 +548,14 @@ fn check_quantity_space(value_byte: u8) -> bool {
 /// `is_signed`; else `-1` alone is the largest number), and a warning
 /// when it is not well written.
 pub fn read_quantity(value_bytes: &[u8], is_signed: bool) -> (u64, Option<QuantityWarning<'_>>) {
+    match read_plain_quantity(value_bytes, is_signed) {
+        Some(plain_number) => (plain_number, None),
+        None => read_long_quantity(value_bytes, is_signed),
+    }
+}
+
+/// [`read_quantity`] for any quantity, byte by byte, as PHP reads it.
+fn read_long_quantity(value_bytes: &[u8], is_signed: bool) -> (u64, Option<QuantityWarning<'_>>) {
     let mut start_offset = 0;
     let mut end_offset = value_bytes.len();
     while start_offset < end_offset && check_quantity_space(value_bytes[start_offset]) {
@@ -682,6 +690,33 @@ pub fn read_quantity(value_bytes: &[u8], is_signed: bool) -> (u64, Option<Quanti
         return (read_number, Some(QuantityWarning::OutOfRange));
     }
     (read_number, None)
+}
+
+/// The usual quantity, read at once: up to 18 decimal digits, the first
+/// not 0, and at most one multiplier (`k`, `m` or `g`, in either case)
+/// after them, with a number that stays in range. `None` for any other
+/// (spaces, a sign, a prefix, a warning): [`read_quantity`] reads it the
+/// long way, which gives the same number for these.
+fn read_plain_quantity(value_bytes: &[u8], is_signed: bool) -> Option<u64> {
+    let (multiplier_shift, digit_bytes) = match value_bytes.split_last()? {
+        (b'k' | b'K', digit_bytes) => (10, digit_bytes),
+        (b'm' | b'M', digit_bytes) => (20, digit_bytes),
+        (b'g' | b'G', digit_bytes) => (30, digit_bytes),
+        _ => (0, value_bytes),
+    };
+    if !(1..=18).contains(&digit_bytes.len()) || digit_bytes[0] == b'0' {
+        return None;
+    }
+    let mut read_number: u64 = 0;
+    for &digit_byte in digit_bytes {
+        if !digit_byte.is_ascii_digit() {
+            return None;
+        }
+        // At most 18 digits: below 10^18, which can't overflow.
+        read_number = read_number * 10 + u64::from(digit_byte - b'0');
+    }
+    let largest_number = if is_signed { i64::MAX as u64 } else { u64::MAX };
+    (read_number <= largest_number >> multiplier_shift).then_some(read_number << multiplier_shift)
 }
 
 /// C's `strtoull(bytes, &end, base)` on `value_bytes[start..end]` (base
@@ -820,7 +855,9 @@ pub fn write_settings_record(record_value: Option<&[u8]>, mut add_bytes: impl Fn
 
 #[cfg(test)]
 mod php_settings_tests {
-    use super::{PHP_SETTING_ITEMS, find_php_setting, find_setting_line};
+    use super::{
+        PHP_SETTING_ITEMS, find_php_setting, find_setting_line, read_long_quantity, read_quantity,
+    };
 
     /// The search halves the list, so the list must be sorted by name,
     /// byte by byte, with one line for each name.
@@ -873,5 +910,53 @@ mod php_settings_tests {
         }
         let html_setting = find_php_setting(b"html_errors").expect("html_errors");
         assert_eq!(html_setting.built_in_value, Some(&b"0"[..]));
+    }
+
+    /// The short way gives what the long way gives, for quantities of
+    /// every shape around the ones it takes.
+    #[test]
+    fn reads_plain_quantities_as_long_way() {
+        let mut quantity_items: Vec<String> = Vec::new();
+        for number_text in [
+            "1",
+            "9",
+            "10",
+            "512",
+            "1024",
+            "0",
+            "00",
+            "01",
+            "8589934591",
+            "8589934592",
+            "8796093022207",
+            "8796093022208",
+            "9007199254740991",
+            "999999999999999999",
+            "1000000000000000000",
+            "9223372036854775807",
+            "18446744073709551615",
+            "18446744073709551616",
+            "",
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "0x10",
+            "1.5",
+            "12a",
+        ] {
+            for multiplier_text in ["", "k", "K", "m", "M", "g", "G", "kk", "b", " k"] {
+                quantity_items.push(format!("{number_text}{multiplier_text}"));
+            }
+        }
+        for quantity_text in &quantity_items {
+            for is_signed in [true, false] {
+                assert_eq!(
+                    read_quantity(quantity_text.as_bytes(), is_signed),
+                    read_long_quantity(quantity_text.as_bytes(), is_signed),
+                    "{quantity_text:?}, signed {is_signed}"
+                );
+            }
+        }
     }
 }

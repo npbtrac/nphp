@@ -547,6 +547,7 @@ fn create_interpreter<'run>(
         script_program: &prepared_program.script_program,
         notice_list: NoticeList::default(),
         pending_message_items: Vec::new(),
+        user_message_text: None,
         running_block: 0,
         include_record_items: Vec::new(),
         trace_base: (0, 0),
@@ -578,6 +579,7 @@ fn create_interpreter<'run>(
         next_found_index: 0,
         shown_call_place: None,
         handler_path_value: None,
+        handler_message_text: None,
         #[cfg(not(nphp_runtime))]
         interpreter_key: INTERPRETER_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         #[cfg(nphp_runtime)]
@@ -673,6 +675,36 @@ pub(crate) struct SharedWorld {
 pub(crate) struct SettingStore {
     own_values: [Option<Vec<u8>>; crate::php_settings::OWN_SETTING_COUNT],
     show_rule: ShowRule,
+    /// For each of nphp's own settings, the last strings `ini_get` and
+    /// `ini_set` gave or took for it, most recent first: one whose bytes
+    /// are the value now is given again, shared, with no copy.
+    own_text_items:
+        [[Option<TextValue>; KEPT_SETTING_TEXTS]; crate::php_settings::OWN_SETTING_COUNT],
+    /// The last names `ini_get`, `ini_set` and `ini_restore` took as
+    /// strings, and what each names: one of nphp's own settings, or the
+    /// value of one of PHP's (which never changes) or `false`.
+    found_setting_items: Vec<(TextValue, FoundSetting)>,
+}
+
+/// How many strings [`SettingStore`] keeps for each of nphp's own
+/// settings.
+#[cfg(not(nphp_runtime))]
+const KEPT_SETTING_TEXTS: usize = 2;
+
+/// How many names [`SettingStore`] keeps.
+#[cfg(not(nphp_runtime))]
+const KEPT_SETTING_NAMES: usize = 8;
+
+/// What the name of a setting names, kept by [`SettingStore`].
+#[cfg(not(nphp_runtime))]
+#[derive(Debug, Clone)]
+enum FoundSetting {
+    /// One of nphp's own settings, whose value changes.
+    OwnValue(OwnSetting),
+    /// What `ini_get` gives for a setting of PHP's nphp doesn't have
+    /// (its built-in value, which a script can't change), or for no
+    /// setting (`false`).
+    FixedValue(ScriptValue),
 }
 
 #[cfg(not(nphp_runtime))]
@@ -683,6 +715,8 @@ impl SettingStore {
         SettingStore {
             own_values: start_settings.own_values.clone(),
             show_rule: find_show_rule(&start_settings.own_values),
+            own_text_items: Default::default(),
+            found_setting_items: Vec::new(),
         }
     }
 }
@@ -838,6 +872,15 @@ impl SharedWorld {
         )
     }
 
+    /// The name of the handler of the moment, as the script gave it.
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn read_handler_name(&self) -> Option<TextValue> {
+        self.handler_store
+            .current_handler
+            .as_ref()
+            .map(|(handler_name, ..)| handler_name.clone())
+    }
+
     /// The levels the handler of the moment takes; none for no handler.
     #[cfg(not(nphp_runtime))]
     pub(crate) fn read_handler_levels(&self) -> Option<i64> {
@@ -968,6 +1011,11 @@ impl SharedWorld {
     }
 
     #[cfg(nphp_runtime)]
+    pub(crate) fn read_handler_name(&self) -> Option<TextValue> {
+        crate::eval_glue::read_error_handler().map(|error_handler| error_handler.handler_name)
+    }
+
+    #[cfg(nphp_runtime)]
     pub(crate) fn read_handler_levels(&self) -> Option<i64> {
         crate::eval_glue::read_error_handler().map(|error_handler| error_handler.level_mask)
     }
@@ -1046,15 +1094,100 @@ impl SettingPlace for SharedWorld {
     }
 
     fn write_own_value(&mut self, own_setting: OwnSetting, value_bytes: &[u8]) -> bool {
-        self.setting_store.own_values[own_setting as usize] = Some(value_bytes.to_vec());
+        copy_setting_value(
+            &mut self.setting_store.own_values[own_setting as usize],
+            Some(value_bytes),
+        );
         self.apply_setting(own_setting);
         true
     }
 
     fn restore_own_value(&mut self, own_setting: OwnSetting) {
-        self.setting_store.own_values[own_setting as usize] =
-            crate::setting_files::find_start_settings().own_values[own_setting as usize].clone();
+        copy_setting_value(
+            &mut self.setting_store.own_values[own_setting as usize],
+            crate::setting_files::find_start_settings().own_values[own_setting as usize].as_deref(),
+        );
         self.apply_setting(own_setting);
+    }
+}
+
+/// Gives a setting a value, in the memory it has when there is enough
+/// (a script that sets a setting in each turn of a loop makes nothing).
+#[cfg(not(nphp_runtime))]
+fn copy_setting_value(own_value: &mut Option<Vec<u8>>, value_bytes: Option<&[u8]>) {
+    match (own_value.as_mut(), value_bytes) {
+        (Some(kept_bytes), Some(value_bytes)) => {
+            kept_bytes.clear();
+            kept_bytes.extend_from_slice(value_bytes);
+        }
+        (_, value_bytes) => *own_value = value_bytes.map(<[u8]>::to_vec),
+    }
+}
+
+#[cfg(not(nphp_runtime))]
+impl SharedWorld {
+    /// What a setting's name names, from the names kept, or found and
+    /// kept; `None` when there is no memory for the value of one of
+    /// PHP's settings.
+    fn find_named_setting(&mut self, name_text: &TextValue) -> Option<FoundSetting> {
+        let name_bytes = name_text.find_bytes();
+        let found_items = &mut self.setting_store.found_setting_items;
+        if let Some((_, found_setting)) = found_items
+            .iter()
+            .find(|(kept_name, _)| kept_name.find_bytes() == name_bytes)
+        {
+            return Some(found_setting.clone());
+        }
+        let found_setting = match OwnSetting::find_own_setting(name_bytes) {
+            Some(own_setting) => FoundSetting::OwnValue(own_setting),
+            None => {
+                FoundSetting::FixedValue(match crate::php_settings::find_php_setting(name_bytes) {
+                    Some(php_setting) => ScriptValue::TextString(TextValue::create_joined(
+                        php_setting.built_in_value.unwrap_or_default(),
+                        b"",
+                    )?),
+                    None => ScriptValue::BooleanValue(false),
+                })
+            }
+        };
+        if found_items.len() == KEPT_SETTING_NAMES {
+            found_items.remove(0);
+        }
+        found_items.push((name_text.clone(), found_setting.clone()));
+        Some(found_setting)
+    }
+
+    /// The value of one of nphp's own settings as a string (`""` for
+    /// `null`): one kept when its bytes are the value, else a new one,
+    /// kept. `None` when there is no memory for it.
+    fn read_own_text(&mut self, own_setting: OwnSetting) -> Option<TextValue> {
+        let value_bytes = self.setting_store.own_values[own_setting as usize]
+            .as_deref()
+            .unwrap_or_default();
+        let kept_texts = &mut self.setting_store.own_text_items[own_setting as usize];
+        let text_index = match kept_texts.iter().position(|kept_text| {
+            kept_text
+                .as_ref()
+                .is_some_and(|kept_text| kept_text.find_bytes() == value_bytes)
+        }) {
+            Some(text_index) => text_index,
+            None => {
+                kept_texts[KEPT_SETTING_TEXTS - 1] =
+                    Some(TextValue::create_joined(value_bytes, b"")?);
+                KEPT_SETTING_TEXTS - 1
+            }
+        };
+        kept_texts[..=text_index].rotate_right(1);
+        kept_texts[0].clone()
+    }
+
+    /// `ini_set` of one of nphp's own settings to a string, which is
+    /// kept to be given again.
+    fn write_own_text(&mut self, own_setting: OwnSetting, value_text: &TextValue) {
+        self.write_own_value(own_setting, value_text.find_bytes());
+        let kept_texts = &mut self.setting_store.own_text_items[own_setting as usize];
+        kept_texts.rotate_right(1);
+        kept_texts[0] = Some(value_text.clone());
     }
 }
 
@@ -2279,6 +2412,22 @@ enum RunInstruction {
         argument_slot: u32,
         argument_count: u32,
     },
+    /// [`CodeInstruction::CallFound`] of one of nphp's own functions
+    /// named in the script (but `call_user_func`), whose number a step
+    /// before wrote in `callee_slot`: with no step through
+    /// [`CodeInstruction`]s'.
+    CallOwnSlots {
+        target_slot: u32,
+        callee_slot: u32,
+        argument_slot: u32,
+        argument_count: u32,
+    },
+    /// `get_error_handler()` (a [`RunInstruction::CallOwnSlots`] with no
+    /// value): the handler's name, or `null`, at once.
+    ReadHandlerInto { target_slot: u32 },
+    /// `restore_error_handler()` (a [`RunInstruction::CallOwnSlots`]
+    /// with no value): the handler set aside last comes back, at once.
+    RestoreHandlerInto { target_slot: u32 },
     /// `target = $left <operator> <whole number>`, a comparison: `true` or
     /// `false`.
     CompareNumberInto {
@@ -3225,6 +3374,10 @@ struct ScriptInterpreter<'run> {
     /// Other warnings waiting to be printed with the instruction's
     /// place: their level, and their message.
     pending_message_items: Vec<(i64, String)>,
+    /// The message of `trigger_error` among those waiting (by its
+    /// index), kept as the script's string: its handler takes it with no
+    /// copy, and the message waiting is empty.
+    user_message_text: Option<(usize, TextValue)>,
     /// The block whose instructions run.
     running_block: usize,
     /// The includes that run, the last started last.
@@ -3316,6 +3469,10 @@ struct ScriptInterpreter<'run> {
     shown_call_place: Option<(usize, usize)>,
     /// The last file's path an error handler was given, and its value.
     handler_path_value: Option<(Box<str>, ScriptValue)>,
+    /// The last message of PHP's own an error handler was given, as a
+    /// string: the same message again (a warning in a loop) is this
+    /// string, shared, with no copy made.
+    handler_message_text: Option<TextValue>,
     /// This interpreter's number ([`INTERPRETER_COUNT`]), which an error
     /// handler it set keeps.
     interpreter_key: usize,
@@ -3835,6 +3992,65 @@ impl<'run> ScriptInterpreter<'run> {
             return_items,
         });
         Ok(())
+    }
+
+    /// The call of an error handler, a function of the script, with the
+    /// values of a message, made ready in a few steps
+    /// ([`Self::start_found_call`]'s): its parameters take the first
+    /// values, and those past them are dropped, as the function doesn't
+    /// keep its call's values. `false`, with nothing changed, leaves the
+    /// call to the long way, which explains the others. The value goes
+    /// in the slot added last to the caller's frame.
+    fn start_handler_call(
+        &mut self,
+        function_number: i64,
+        argument_values: &mut [ScriptValue; 4],
+    ) -> bool {
+        if !(0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
+            return false;
+        }
+        let function_index = function_number as usize;
+        let Some(Some(direct_call)) = self.direct_call_items.get(function_index).copied() else {
+            return false;
+        };
+        let parameter_count = direct_call.parameter_count as usize;
+        if direct_call.kept_count_slot.is_some()
+            || parameter_count > argument_values.len()
+            || !self.function_switch_items[function_index]
+        {
+            return false;
+        }
+        let frame_size = direct_call.frame_size as usize;
+        let frame_slot_count = self.frame_slot_count + frame_size;
+        if self.call_depth >= MAX_CALL_DEPTH
+            || frame_slot_count as u64 * SLOT_SIZE > FRAME_MEMORY_SIZE - 1024 * 1024
+            || self.reserve_frame_memory(frame_size).is_err()
+        {
+            return false;
+        }
+        let mut callee_cells = self.take_spare_frame(frame_size);
+        for (callee_cell, argument_value) in callee_cells[..parameter_count]
+            .iter_mut()
+            .zip(argument_values)
+        {
+            core::mem::swap(callee_cell, argument_value);
+        }
+        let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
+        self.call_depth += 1;
+        self.frame_slot_count = frame_slot_count;
+        self.call_record_items.push(CallRecord {
+            callee_block: direct_call.function_block,
+            shown_place: self
+                .shown_call_place
+                .take()
+                .map(|(shown_block, shown_index)| (shown_block as u32, shown_index as u32)),
+            target_slot: caller_cells.len() as u32 - 1,
+            caller_cells,
+            return_block: 0,
+            return_index: 0,
+            return_items: &[],
+        });
+        true
     }
 
     /// A [`RunInstruction::CallFoundSlots`] the way of a direct call, when
@@ -5558,6 +5774,22 @@ impl<'run> ScriptInterpreter<'run> {
                         go_next!()
                     }
                 }
+                RunInstruction::ReadHandlerInto { target_slot } => {
+                    let handler_name = self.shared_world.borrow().read_handler_name();
+                    self.write_slot(
+                        target_slot,
+                        handler_name.map_or(ScriptValue::NullValue, ScriptValue::TextString),
+                    );
+                    go_next!()
+                }
+                RunInstruction::RestoreHandlerInto { target_slot } => {
+                    self.shared_world.borrow_mut().restore_error_handler();
+                    self.write_slot(target_slot, ScriptValue::BooleanValue(true));
+                    go_next!()
+                }
+                RunInstruction::CallOwnSlots { .. } => {
+                    go_to_found!(self.run_own_step(run_instruction, find_next_index!()))
+                }
                 RunInstruction::GeneralStep(code_instruction) => {
                     go_to_found!(self.run_general_step(code_instruction, find_next_index!()))
                 }
@@ -7224,6 +7456,17 @@ impl<'run> ScriptInterpreter<'run> {
             }
             Ok(()) => unreachable!("a call that is ready enters its function"),
         };
+        self.run_entered_call(function_block, keeps_trace)
+    }
+
+    /// Runs the function whose call [`Self::call_function_now`] made
+    /// ready (its record on top, its value going in the slot added last
+    /// to the caller's frame) until it ends, and gives what it gives.
+    fn run_entered_call(
+        &mut self,
+        function_block: usize,
+        keeps_trace: bool,
+    ) -> Result<ScriptValue, InstructionFailure> {
         let call_base = self.call_record_items.len() - 1;
         // The calls and includes below are the place of another
         // interpreter's frames, in a stack trace.
@@ -7355,6 +7598,181 @@ impl<'run> ScriptInterpreter<'run> {
         };
         self.write_slot(target_slot, known_value);
         true
+    }
+
+    /// [`RunInstruction::CallOwnSlots`], out of the loop of steps, which
+    /// keeps its registers: the index the run goes on at.
+    #[inline(never)]
+    fn run_own_step(
+        &mut self,
+        run_instruction: &RunInstruction,
+        next_index: usize,
+    ) -> Result<usize, InstructionFailure> {
+        match *run_instruction {
+            RunInstruction::CallOwnSlots {
+                target_slot,
+                callee_slot,
+                argument_slot,
+                argument_count,
+            } => self.run_own_call(
+                (target_slot, callee_slot, argument_slot, argument_count),
+                next_index,
+            ),
+            _ => unreachable!("a call of one of nphp's own functions"),
+        }
+    }
+
+    /// A [`RunInstruction::CallOwnSlots`]: `defined`, `constant` and the
+    /// handlers' functions in a few steps when they can be; else the call
+    /// of [`Self::call_found`]. Gives the index the run goes on at.
+    fn run_own_call(
+        &mut self,
+        call_slots: (u32, u32, u32, u32),
+        next_index: usize,
+    ) -> Result<usize, InstructionFailure> {
+        let (target_slot, callee_slot, argument_slot, argument_count) = call_slots;
+        let is_done = match self.slot_cells[callee_slot as usize] {
+            ScriptValue::IntegerNumber(DEFINED_FUNCTION | CONSTANT_FUNCTION) => {
+                self.read_known_constant(call_slots)
+            }
+            ScriptValue::IntegerNumber(
+                SET_HANDLER_FUNCTION
+                | GET_HANDLER_FUNCTION
+                | RESTORE_HANDLER_FUNCTION
+                | TRIGGER_ERROR_FUNCTION
+                | USER_ERROR_FUNCTION
+                | INI_GET_FUNCTION
+                | INI_SET_FUNCTION
+                | INI_ALTER_FUNCTION
+                | INI_RESTORE_FUNCTION
+                | TIME_LIMIT_FUNCTION
+                | ERROR_REPORTING_FUNCTION
+                | PARSE_QUANTITY_FUNCTION
+                | MEMORY_USAGE_FUNCTION
+                | PEAK_USAGE_FUNCTION,
+            ) => self.run_handler_call(call_slots),
+            _ => false,
+        };
+        let call_result = if is_done {
+            self.check_messages()
+        } else {
+            self.call_found(target_slot, callee_slot, argument_slot, argument_count)
+        };
+        match call_result {
+            Ok(()) => {}
+            // The messages it gave (`trigger_error`'s) are printed, or go
+            // to the handler, at once.
+            Err(InstructionFailure::Noticed(_)) => self
+                .report_notices(self.running_block, next_index - 1)
+                .map_err(InstructionFailure::RunStopped)?,
+            Err(instruction_failure) => return Err(instruction_failure),
+        }
+        Ok(next_index)
+    }
+
+    /// `get_error_handler()`, `restore_error_handler()`,
+    /// `set_error_handler(name)` or `set_error_handler(name, levels)` of
+    /// a name found before, its levels a whole number, and
+    /// `trigger_error(text)` or `trigger_error(text, level)` of a level
+    /// that doesn't end the script: done in a few steps (the message
+    /// waits to be printed), and `true` given. Any other call is left for
+    /// the long way, which gives PHP's warnings and errors.
+    #[inline(never)]
+    fn run_handler_call(
+        &mut self,
+        (target_slot, callee_slot, argument_slot, argument_count): (u32, u32, u32, u32),
+    ) -> bool {
+        let ScriptValue::IntegerNumber(function_number) = self.slot_cells[callee_slot as usize]
+        else {
+            return false;
+        };
+        let handler_value = match (function_number, argument_count) {
+            (GET_HANDLER_FUNCTION, 0) => {
+                view_handler(self.shared_world.borrow().read_error_handler())
+            }
+            (RESTORE_HANDLER_FUNCTION, 0) => {
+                self.shared_world.borrow_mut().restore_error_handler();
+                ScriptValue::BooleanValue(true)
+            }
+            (TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION, 1 | 2) => {
+                use crate::php_messages::{E_USER_DEPRECATED, E_USER_NOTICE, E_USER_WARNING};
+                let error_level = match self.slot_cells.get(argument_slot as usize + 1) {
+                    _ if argument_count == 1 => E_USER_NOTICE,
+                    Some(&ScriptValue::IntegerNumber(
+                        error_level @ (E_USER_WARNING | E_USER_NOTICE | E_USER_DEPRECATED),
+                    )) => error_level,
+                    _ => return false,
+                };
+                let ScriptValue::TextString(message_text) =
+                    &self.slot_cells[argument_slot as usize]
+                else {
+                    return false;
+                };
+                if self.is_message_wanted(error_level) {
+                    let message_text = message_text.clone();
+                    self.add_user_message(error_level, message_text);
+                }
+                ScriptValue::BooleanValue(true)
+            }
+            (SET_HANDLER_FUNCTION, 1 | 2) => {
+                let level_mask = match self.slot_cells.get(argument_slot as usize + 1) {
+                    _ if argument_count == 1 => crate::php_messages::E_ALL,
+                    Some(ScriptValue::IntegerNumber(level_mask)) => *level_mask,
+                    _ => return false,
+                };
+                let ScriptValue::TextString(handler_name) =
+                    &self.slot_cells[argument_slot as usize]
+                else {
+                    return false;
+                };
+                let Some(function_number) =
+                    self.find_kept_function(handler_name.find_bytes(), FindKind::HandlerCheck)
+                else {
+                    return false;
+                };
+                let error_handler = ErrorHandler {
+                    handler_name: handler_name.clone(),
+                    // PHP keeps it in a C `int`.
+                    level_mask: i64::from(level_mask as i32),
+                    function_number,
+                    program_key: self.find_program_key(),
+                };
+                let Some(old_handler) = self
+                    .shared_world
+                    .borrow_mut()
+                    .push_error_handler(Some(error_handler))
+                else {
+                    return false;
+                };
+                view_handler(old_handler)
+            }
+            // The functions for settings.
+            _ => {
+                return self.run_setting_call((
+                    target_slot,
+                    callee_slot,
+                    argument_slot,
+                    argument_count,
+                ));
+            }
+        };
+        self.write_slot(target_slot, handler_value);
+        true
+    }
+
+    /// A message of PHP's own for an error handler, as a string: the one
+    /// kept when it is the same message, else a new one, kept.
+    fn find_message_value(&mut self, error_message: &str) -> ScriptValue {
+        if let Some(kept_text) = &self.handler_message_text
+            && kept_text.find_bytes() == error_message.as_bytes()
+        {
+            return ScriptValue::TextString(kept_text.clone());
+        }
+        let message_value = create_text_value(error_message.as_bytes());
+        if let ScriptValue::TextString(message_text) = &message_value {
+            self.handler_message_text = Some(message_text.clone());
+        }
+        message_value
     }
 
     /// Calls the function whose number is in `callee_slot` with the
@@ -7544,13 +7962,12 @@ impl<'run> ScriptInterpreter<'run> {
                     parameter_name: "message",
                 };
                 let mut value_buffer = ValueBuffer::default();
-                let message_bytes = convert_to_text_argument(
+                let message_view = convert_to_text_argument(
                     message_spot,
                     view_argument(&argument_values[0]),
                     &mut value_buffer,
                     &self.notice_list,
-                )
-                .to_vec();
+                );
                 // The frame shows the message as the function took it:
                 // made only for an error, which needs a frame.
                 let find_shown_values = || {
@@ -7564,10 +7981,24 @@ impl<'run> ScriptInterpreter<'run> {
                     .map_err(|function_failure| {
                         fail_function_call(function_failure, own_name, &find_shown_values())
                     })?;
+                // A message no handler takes and the level doesn't report
+                // shows nothing: none is made.
+                if error_level != E_USER_ERROR && !self.is_message_wanted(error_level) {
+                    return Ok(ScriptValue::BooleanValue(true));
+                }
+                if error_level != E_USER_ERROR
+                    && let Some(message_text) = match &argument_values[0] {
+                        ScriptValue::TextString(message_text) => Some(message_text.clone()),
+                        _ => TextValue::create_joined(message_view, b""),
+                    }
+                {
+                    self.add_user_message(error_level, message_text);
+                    return Ok(ScriptValue::BooleanValue(true));
+                }
                 // The bytes become the message with no second copy, when
                 // they are UTF-8.
                 let error_message =
-                    String::from_utf8(message_bytes).unwrap_or_else(|utf8_failure| {
+                    String::from_utf8(message_view.to_vec()).unwrap_or_else(|utf8_failure| {
                         String::from_utf8_lossy(utf8_failure.as_bytes()).into_owned()
                     });
                 if error_level == E_USER_ERROR {
@@ -7600,6 +8031,22 @@ impl<'run> ScriptInterpreter<'run> {
                             add_call_frame(instruction_failure, own_name, argument_values)
                         })?,
                 };
+                // A function of the script, by a plain name: found at once
+                // the next time ([`Self::run_handler_call`]).
+                if let (Some(found_number), ScriptValue::TextString(handler_name)) =
+                    (function_number, &argument_values[0])
+                    && (0..OUTSIDE_FUNCTION_BASE).contains(&found_number)
+                    && !handler_name.find_bytes().contains(&b':')
+                    && self
+                        .find_kept_function(handler_name.find_bytes(), FindKind::HandlerCheck)
+                        .is_none()
+                {
+                    self.keep_found_function(
+                        argument_values[0].clone(),
+                        FindKind::HandlerCheck,
+                        found_number,
+                    );
+                }
                 // PHP reads the levels even for no handler, which keeps them.
                 let level_mask = match argument_view(1) {
                     Some(mask_view) => convert_to_integer_argument(
@@ -7720,6 +8167,132 @@ impl<'run> ScriptInterpreter<'run> {
             }
             _ => unreachable!("nphp's own functions are these"),
         }
+    }
+
+    /// A call of a function for settings with the values it usually
+    /// takes: `ini_get`, `ini_set`, `ini_alter` and `ini_restore` of a
+    /// string (but `ini_set` of `memory_limit` and of PHP's settings),
+    /// `set_time_limit` and `error_reporting` of a whole number,
+    /// `ini_parse_quantity` of a string well written, and
+    /// `memory_get_usage()` and `memory_get_peak_usage()`: done in a few
+    /// steps, a setting's value given as a string kept for it. Any other
+    /// call is left for the long way, which gives PHP's warnings.
+    #[cfg(not(nphp_runtime))]
+    #[inline(never)]
+    fn run_setting_call(
+        &mut self,
+        (target_slot, callee_slot, argument_slot, argument_count): (u32, u32, u32, u32),
+    ) -> bool {
+        let ScriptValue::IntegerNumber(function_number) = self.slot_cells[callee_slot as usize]
+        else {
+            return false;
+        };
+        let first_cell = self.slot_cells.get(argument_slot as usize);
+        let setting_value = match (function_number, argument_count, first_cell) {
+            (MEMORY_USAGE_FUNCTION | PEAK_USAGE_FUNCTION, 0, _) => ScriptValue::IntegerNumber(
+                find_usage_value(function_number, None, &self.notice_list),
+            ),
+            (INI_GET_FUNCTION, 1, Some(ScriptValue::TextString(name_text))) => {
+                let name_text = name_text.clone();
+                let mut shared_world = self.shared_world.borrow_mut();
+                match shared_world.find_named_setting(&name_text) {
+                    Some(FoundSetting::FixedValue(fixed_value)) => fixed_value,
+                    Some(FoundSetting::OwnValue(own_setting)) => {
+                        match shared_world.read_own_text(own_setting) {
+                            Some(own_text) => ScriptValue::TextString(own_text),
+                            None => return false,
+                        }
+                    }
+                    None => return false,
+                }
+            }
+            (
+                INI_SET_FUNCTION | INI_ALTER_FUNCTION,
+                2,
+                Some(ScriptValue::TextString(name_text)),
+            ) => {
+                let ScriptValue::TextString(value_text) =
+                    &self.slot_cells[argument_slot as usize + 1]
+                else {
+                    return false;
+                };
+                let (name_text, value_text) = (name_text.clone(), value_text.clone());
+                let mut shared_world = self.shared_world.borrow_mut();
+                // `memory_limit` may be refused, with warnings; PHP's
+                // settings stop nphp when they change.
+                let Some(FoundSetting::OwnValue(own_setting)) =
+                    shared_world.find_named_setting(&name_text)
+                else {
+                    return false;
+                };
+                if own_setting == OwnSetting::MemoryLimit {
+                    return false;
+                }
+                let Some(old_text) = shared_world.read_own_text(own_setting) else {
+                    return false;
+                };
+                shared_world.write_own_text(own_setting, &value_text);
+                ScriptValue::TextString(old_text)
+            }
+            (INI_RESTORE_FUNCTION, 1, Some(ScriptValue::TextString(name_text))) => {
+                let name_text = name_text.clone();
+                let mut shared_world = self.shared_world.borrow_mut();
+                match shared_world.find_named_setting(&name_text) {
+                    Some(FoundSetting::OwnValue(own_setting)) => {
+                        shared_world.restore_own_value(own_setting);
+                    }
+                    Some(FoundSetting::FixedValue(_)) => {}
+                    None => return false,
+                }
+                ScriptValue::NullValue
+            }
+            (TIME_LIMIT_FUNCTION, 1, Some(&ScriptValue::IntegerNumber(limit_seconds))) => {
+                // The setting takes the number, and the count starts again.
+                let mut integer_buffer = [0; 20];
+                let seconds_text = format_integer(limit_seconds, &mut integer_buffer);
+                self.shared_world
+                    .borrow_mut()
+                    .write_own_value(OwnSetting::MaxExecutionTime, seconds_text);
+                ScriptValue::BooleanValue(true)
+            }
+            (ERROR_REPORTING_FUNCTION, 0 | 1, first_cell) => {
+                let new_level = match first_cell {
+                    _ if argument_count == 0 => None,
+                    // PHP keeps the level in a C `int`: its low 32 bits.
+                    Some(&ScriptValue::IntegerNumber(new_level)) => {
+                        Some(i64::from(new_level as i32))
+                    }
+                    _ => return false,
+                };
+                let mut shared_world = self.shared_world.borrow_mut();
+                let old_level = shared_world.read_error_level();
+                if let Some(new_level) = new_level
+                    && new_level != old_level
+                {
+                    // The setting `error_reporting` takes the number.
+                    let mut integer_buffer = [0; 20];
+                    let level_text = format_integer(new_level, &mut integer_buffer);
+                    shared_world.write_own_value(OwnSetting::ErrorReporting, level_text);
+                }
+                ScriptValue::IntegerNumber(old_level)
+            }
+            (PARSE_QUANTITY_FUNCTION, 1, Some(ScriptValue::TextString(quantity_text))) => {
+                match read_quantity(quantity_text.find_bytes(), true) {
+                    (quantity_number, None) => ScriptValue::IntegerNumber(quantity_number as i64),
+                    (_, Some(_)) => return false,
+                }
+            }
+            _ => return false,
+        };
+        self.write_slot(target_slot, setting_value);
+        true
+    }
+
+    /// In a compiled program, code from `eval` calls the functions for
+    /// settings the long way.
+    #[cfg(nphp_runtime)]
+    fn run_setting_call(&mut self, _call_slots: (u32, u32, u32, u32)) -> bool {
+        false
     }
 
     /// The functions of the settings (epic 16, story 4): `ini_get`,
@@ -8366,7 +8939,7 @@ impl<'run> ScriptInterpreter<'run> {
                         self.find_instruction_place(block_index, failed_index);
                     let is_handled = self
                         .call_error_handler(
-                            (E_USER_ERROR, &thrown_error.error_message),
+                            (E_USER_ERROR, &thrown_error.error_message, None),
                             (&file_path, line_number),
                             (block_index, failed_index),
                         )
@@ -8512,6 +9085,30 @@ impl<'run> ScriptInterpreter<'run> {
         )
     }
 
+    /// Whether a message of `message_level` would do anything: a handler
+    /// takes it, or the level of `error_reporting` reports it.
+    fn is_message_wanted(&self, message_level: i64) -> bool {
+        let shared_world = self.shared_world.borrow();
+        message_level & shared_world.read_error_level() != 0
+            || shared_world
+                .read_handler_levels()
+                .is_some_and(|level_mask| level_mask & message_level & !UNHANDLED_LEVELS != 0)
+    }
+
+    /// Keeps the message of `trigger_error`, the script's string, to
+    /// print with the instruction's place, after those an operation gave
+    /// ([`ScriptInterpreter::user_message_text`]).
+    fn add_user_message(&mut self, error_level: i64, message_text: TextValue) {
+        self.take_notices();
+        if let Some((message_index, kept_text)) = self.user_message_text.take() {
+            self.pending_message_items[message_index].1 =
+                String::from_utf8_lossy(kept_text.find_bytes()).into_owned();
+        }
+        self.user_message_text = Some((self.pending_message_items.len(), message_text));
+        self.pending_message_items
+            .push((error_level, String::new()));
+    }
+
     /// Keeps a warning to print with the instruction's place, after
     /// those an operation gave.
     #[cold]
@@ -8534,7 +9131,7 @@ impl<'run> ScriptInterpreter<'run> {
     #[cold]
     fn call_error_handler(
         &mut self,
-        (message_level, error_message): (i64, &str),
+        (message_level, error_message, message_text): (i64, &str, Option<TextValue>),
         (file_path, line_number): (&str, u32),
         instruction_item: (usize, usize),
     ) -> Result<bool, RunStop> {
@@ -8570,9 +9167,12 @@ impl<'run> ScriptInterpreter<'run> {
                 path_value
             }
         };
-        let argument_values = vec![
+        let mut argument_values = [
             ScriptValue::IntegerNumber(message_level),
-            create_text_value(error_message.as_bytes()),
+            match message_text {
+                Some(message_text) => ScriptValue::TextString(message_text),
+                None => self.find_message_value(error_message),
+            },
             path_value,
             ScriptValue::IntegerNumber(i64::from(line_number)),
         ];
@@ -8590,7 +9190,19 @@ impl<'run> ScriptInterpreter<'run> {
         let call_result = found_number.and_then(|function_number| {
             self.shown_call_place = Some(instruction_item);
             self.shared_world.borrow_mut().handler_depth += 1;
-            let call_result = self.call_found_function(function_number, argument_values);
+            // The value goes in a slot added to the frame that runs, for
+            // the time of the call.
+            self.slot_cells.push(ScriptValue::NoValue);
+            let call_result = if self.start_handler_call(function_number, &mut argument_values) {
+                let function_block = self
+                    .call_record_items
+                    .last()
+                    .map_or(0, |call_record| call_record.callee_block as usize);
+                self.run_entered_call(function_block, true)
+            } else {
+                self.slot_cells.pop();
+                self.call_found_function(function_number, argument_values.into())
+            };
             self.shared_world.borrow_mut().handler_depth -= 1;
             self.shown_call_place = None;
             call_result
@@ -8707,6 +9319,10 @@ impl<'run> ScriptInterpreter<'run> {
 
     /// The warnings an operation gave, kept with the others.
     fn take_notices(&mut self) {
+        // Most often none: the list is not copied out.
+        if !self.notice_list.has_notices() {
+            return;
+        }
         for value_notice in self.notice_list.take_notices() {
             let mut error_message = String::new();
             let _ = value_notice.write_message(&mut error_message);
@@ -8730,13 +9346,28 @@ impl<'run> ScriptInterpreter<'run> {
         // Taken while a handler runs, which may warn too; its memory is
         // given back for the next warnings.
         let mut message_items = core::mem::take(&mut self.pending_message_items);
-        for (message_level, error_message) in message_items.drain(..) {
+        let mut user_message_text = self.user_message_text.take();
+        for (message_index, (message_level, mut error_message)) in
+            message_items.drain(..).enumerate()
+        {
+            let message_text = match user_message_text.take() {
+                Some((text_index, message_text)) if text_index == message_index => {
+                    Some(message_text)
+                }
+                kept_text => {
+                    user_message_text = kept_text;
+                    None
+                }
+            };
             if self.call_error_handler(
-                (message_level, &error_message),
+                (message_level, &error_message, message_text.clone()),
                 (file_path, line_number),
                 instruction_item,
             )? {
                 continue;
+            }
+            if let Some(message_text) = message_text {
+                error_message = String::from_utf8_lossy(message_text.find_bytes()).into_owned();
             }
             if message_level & self.shared_world.borrow().read_error_level() == 0 {
                 continue;
@@ -10423,6 +11054,47 @@ fn create_run_block(
             },
         )
         .collect();
+    // A call of one of nphp's own functions named in the script: the
+    // step that writes its number is the last to write its slot, which
+    // the call alone reads.
+    for (call_index, &code_instruction) in instruction_items.iter().enumerate() {
+        if let CodeInstruction::CallFound {
+            target_slot,
+            callee_slot,
+            argument_slot,
+            argument_count,
+        } = code_instruction
+            && let Some(written_index) =
+                instruction_items[..call_index]
+                    .iter()
+                    .rposition(|&earlier_instruction| {
+                        matches!(
+                            earlier_instruction,
+                            CodeInstruction::CopyValue { target_slot, .. }
+                                | CodeInstruction::FindFunction { target_slot, .. }
+                                if target_slot == callee_slot
+                        ) || crate::script_bytecode::find_written_slot(earlier_instruction)
+                            == Some(callee_slot)
+                    })
+            && let CodeInstruction::CopyValue {
+                source_operand: ValueOperand::ConstantValue(own_number),
+                ..
+            } = instruction_items[written_index]
+            && own_number < 0
+            && own_number != USER_CALL_FUNCTION
+        {
+            run_instruction_items[call_index] = match (own_number, argument_count) {
+                (GET_HANDLER_FUNCTION, 0) => RunInstruction::ReadHandlerInto { target_slot },
+                (RESTORE_HANDLER_FUNCTION, 0) => RunInstruction::RestoreHandlerInto { target_slot },
+                _ => RunInstruction::CallOwnSlots {
+                    target_slot,
+                    callee_slot,
+                    argument_slot,
+                    argument_count,
+                },
+            };
+        }
+    }
     // A call whose values are slots: the whole call in one step. When
     // they are passed one after the other, at its StartCall, and the
     // PassArgument and FinishCall stay, to explain a failure; nothing
