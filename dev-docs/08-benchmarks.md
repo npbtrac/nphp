@@ -91,18 +91,20 @@ and 9 miss at least one; no part misses a memory goal but `eval`. The
 whole scripts were measured after improvement 14.3's second commit, the
 parts after improvement 13.4 (compiled strings, strings that are
 numbers and comparisons), with nphp run from a copy outside `target/`
-(see below). A part no improvement touched moves by up to 7% from one
-build to the next, as the code is laid out anew: on Dec 20,
-`string-joins` took 471 to 484 ms in both builds, which is 49.4% to
-50.8% of PHP's time; on Dec 21, improvement 13.4 left the interpreter's
-code as it was, and its build runs as many instructions as main's in
-`while-loops` (18.83 against 18.91 million for 20,000 turns) and
-`recursive-calls` (45.53 against 45.49 million), yet takes 82 against
-77 ms and 170 against 157 ms: its loop of steps
-(`run_instructions`, 42,380 bytes in both) starts on a 64-byte line,
-and main's 16 bytes after one. LLVM's `-x86-branches-within-32B-boundaries`,
-which keeps jumps from crossing a 32-byte line, made both builds slower
-(main's `while-loops` 87 ms).
+(see below). A part no improvement touched used to move by up to 7%
+from one build to the next, as the code was laid out anew: on Dec 21,
+improvement 13.4 left the interpreter's code as it was, and its build
+ran as many instructions as main's in `while-loops` (18.83 against
+18.91 million for 20,000 turns) and `recursive-calls` (45.53 against
+45.49 million), yet took 82 against 77 ms and 170 against 157 ms: its
+loop of steps (`run_instructions`, 42,380 bytes in both) started on a
+64-byte line, and main's 16 bytes after one. Since then a release build
+puts the 25 functions interpreter mode spends its time in first in its
+code, each where `crates/nphp/hot_functions.txt` says (main's places),
+so a change elsewhere no longer moves them; `hot_functions_test` checks
+it. LLVM's `-x86-branches-within-32B-boundaries`, which keeps jumps
+from crossing a 32-byte line, made both builds slower (main's
+`while-loops` 87 ms).
 
 ### Epic 12: numbers, loops, `echo` (`comparison/parts-epic-12/`)
 
