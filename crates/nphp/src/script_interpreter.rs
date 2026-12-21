@@ -5038,23 +5038,11 @@ impl<'run> ScriptInterpreter<'run> {
                         // Two whole numbers, `true`, `false`, `null` and
                         // strings that are numbers, as the first step takes
                         // them with no message: its number, then a float.
-                        None => match (
-                            view_value(&self.slot_cells[left_slot as usize]),
-                            view_value(&self.slot_cells[right_slot as usize]),
-                        ) {
-                            (Some(left_view), Some(right_view)) => {
-                                match compute_plain_numbers(first_operator, left_view, right_view) {
-                                    Some(NumberValue::IntegerNumber(middle_number)) => {
-                                        Some(middle_number as f64)
-                                    }
-                                    Some(NumberValue::FloatNumber(middle_float)) => {
-                                        Some(middle_float)
-                                    }
-                                    None => None,
-                                }
-                            }
-                            _ => None,
-                        },
+                        None => compute_plain_middle(
+                            first_operator,
+                            &self.slot_cells[left_slot as usize],
+                            &self.slot_cells[right_slot as usize],
+                        ),
                     };
                     if let Some(middle_float) = middle_float
                         && let Some(float_result) = compute_float_step(
@@ -11404,6 +11392,26 @@ fn compute_floats(
         _ => return None,
     };
     Some(NumberValue::FloatNumber(float_result))
+}
+
+/// `left <operator> right` as a float, for values `+`, `-` and `*` take
+/// as numbers with no message (whole numbers, `true`, `false`, `null`,
+/// strings that are numbers); `None` for any other. Kept out of the
+/// interpreter's loop, which floats and whole numbers keep small.
+#[inline(never)]
+fn compute_plain_middle(
+    arithmetic_operator: ArithmeticOperator,
+    left_value: &ScriptValue,
+    right_value: &ScriptValue,
+) -> Option<f64> {
+    match compute_plain_numbers(
+        arithmetic_operator,
+        view_value(left_value)?,
+        view_value(right_value)?,
+    )? {
+        NumberValue::IntegerNumber(middle_number) => Some(middle_number as f64),
+        NumberValue::FloatNumber(middle_float) => Some(middle_float),
+    }
 }
 
 /// `value <operator> constant`, or `constant <operator> value` when it
