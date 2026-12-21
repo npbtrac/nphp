@@ -385,6 +385,19 @@ pub(crate) unsafe fn find_stored_cell(
     unsafe { find_hashed_cell(store_cell, name_bytes, hash_name(name_bytes)) }
 }
 
+/// [`find_stored_cell`], written into its caller, for the hottest one.
+///
+/// # Safety
+/// As [`find_stored_cell`]'s.
+#[inline(always)]
+pub(crate) unsafe fn find_stored_inline(
+    store_cell: *mut ValueCell,
+    name_bytes: &[u8],
+) -> Option<*mut ValueCell> {
+    // Safety: as the caller promises.
+    unsafe { find_hashed_cell(store_cell, name_bytes, hash_name(name_bytes)) }
+}
+
 /// [`find_stored_cell`], with the name's hash.
 ///
 /// # Safety

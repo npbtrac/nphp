@@ -43,8 +43,9 @@ use crate::script_bytecode::{
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FunctionFailure, GIVEN_VALUE, NumberValue,
-    RAND_FUNCTION, StepDirection, ValueBuffer, format_value, read_plain_number,
+    ArithmeticOperator, CONSTANT_FUNCTION, CastKind, ComparisonOperator, DEFINED_FUNCTION,
+    FunctionFailure, GIVEN_VALUE, NumberValue, RAND_FUNCTION, StepDirection, ValueBuffer,
+    format_value, read_plain_number,
 };
 use crate::whole_loops::{
     SlotSet, WholeLoop, find_whole_loops, has_whole_form, list_written_slots,
@@ -72,20 +73,21 @@ mod native_runtime_symbols {
     include!(concat!(env!("OUT_DIR"), "/native_runtime_symbols.rs"));
 }
 use native_runtime_symbols::{
-    NPHP_CAST_VALUE_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS, NPHP_COMPARE_PARTS_ADDRESS,
-    NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
-    NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
-    NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS,
-    NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
-    NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS,
-    NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
-    NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
-    NPHP_READ_OFFSET_ADDRESS, NPHP_REFUSE_OFFSET_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
-    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
-    NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
-    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
-    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_UNSET_OFFSET_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_CAST_VALUE_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS,
+    NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
+    NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
+    NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS,
+    NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
+    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS,
+    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
+    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
+    NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
+    NPHP_REFUSE_OFFSET_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
+    NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
+    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
+    NPHP_UNSET_OFFSET_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
     NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
     NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
@@ -149,6 +151,143 @@ fn find_joined_read(
         join_slot,
         right_slot,
         frame_index,
+        left_bytes: left_bytes.to_vec(),
+    })
+}
+
+/// `defined(<name>)` or `constant(<name>)`, whose function and name only
+/// the call reads ([`find_named_constant_read`]).
+struct NamedConstantRead {
+    target_slot: u32,
+    right_slot: u32,
+    is_reading: bool,
+    left_bytes: Vec<u8>,
+}
+
+/// The [`NamedConstantRead`] at `first_index`: the copy of the number of
+/// `defined` or `constant` into a slot, then the copy of a slot or the join
+/// of a string written in the code and a slot into another, then the call
+/// of the first with the second; both slots are temporary ones that only
+/// the call reads (the first instruction after it that has either writes
+/// it, or none has them).
+fn find_named_constant_read(
+    bytecode_program: &BytecodeProgram,
+    instruction_items: &[CodeInstruction],
+    temporary_start: u32,
+    first_index: usize,
+) -> Option<NamedConstantRead> {
+    let CodeInstruction::CopyValue {
+        target_slot: callee_slot,
+        source_operand:
+            ValueOperand::ConstantValue(function_number @ (DEFINED_FUNCTION | CONSTANT_FUNCTION)),
+    } = *instruction_items.get(first_index)?
+    else {
+        return None;
+    };
+    let (name_slot, right_slot, left_bytes) = match *instruction_items.get(first_index + 1)? {
+        CodeInstruction::CopyValue {
+            target_slot,
+            source_operand: ValueOperand::SlotValue(source_slot),
+        } => (target_slot, source_slot, Vec::new()),
+        CodeInstruction::JoinValues {
+            target_slot,
+            left_operand: ValueOperand::ConstantItem(constant_index),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } => {
+            let crate::value_rules::ValueView::TextBytes(left_bytes) =
+                view_constant(&bytecode_program.constant_items[constant_index as usize])
+            else {
+                return None;
+            };
+            (target_slot, right_slot, left_bytes.to_vec())
+        }
+        _ => return None,
+    };
+    let CodeInstruction::CallFound {
+        target_slot,
+        callee_slot: called_slot,
+        argument_slot,
+        argument_count: 1,
+    } = *instruction_items.get(first_index + 2)?
+    else {
+        return None;
+    };
+    let is_single = callee_slot >= temporary_start
+        && name_slot >= temporary_start
+        && [callee_slot, name_slot].iter().all(|&call_slot| {
+            for &code_instruction in &instruction_items[first_index + 3..] {
+                if list_operands(code_instruction)
+                    .contains(&Some(ValueOperand::SlotValue(call_slot)))
+                {
+                    return false;
+                }
+                if find_written_slot(code_instruction) == Some(call_slot) {
+                    break;
+                }
+            }
+            true
+        });
+    (is_single
+        && called_slot == callee_slot
+        && argument_slot == name_slot
+        && callee_slot != name_slot
+        && right_slot != name_slot
+        && right_slot != callee_slot)
+        .then_some(NamedConstantRead {
+            target_slot,
+            right_slot,
+            is_reading: function_number == CONSTANT_FUNCTION,
+            left_bytes,
+        })
+}
+
+/// `function_exists('<text>' . $right)` or `is_callable(...)`, whose joined
+/// name nothing else reads ([`find_joined_check`]).
+struct JoinedCheck {
+    target_slot: u32,
+    right_slot: u32,
+    find_kind: u8,
+    left_bytes: Vec<u8>,
+}
+
+/// The [`JoinedCheck`] at `join_index`: a join of a string written in the
+/// code and a slot, into a temporary slot that [`find_compared_joins`]
+/// found read only by the [`CodeInstruction::CheckFunction`] right after.
+fn find_joined_check(
+    bytecode_program: &BytecodeProgram,
+    instruction_items: &[CodeInstruction],
+    join_index: usize,
+) -> Option<JoinedCheck> {
+    let (
+        CodeInstruction::JoinValues {
+            target_slot: join_slot,
+            left_operand: ValueOperand::ConstantItem(constant_index),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        },
+        CodeInstruction::CheckFunction {
+            target_slot,
+            checked_operand: ValueOperand::SlotValue(checked_slot),
+            find_kind,
+        },
+    ) = (
+        *instruction_items.get(join_index)?,
+        *instruction_items.get(join_index + 1)?,
+    )
+    else {
+        return None;
+    };
+    if checked_slot != join_slot || right_slot == join_slot {
+        return None;
+    }
+    let crate::value_rules::ValueView::TextBytes(left_bytes) =
+        view_constant(&bytecode_program.constant_items[constant_index as usize])
+    else {
+        return None;
+    };
+    Some(JoinedCheck {
+        target_slot,
+        right_slot,
+        find_kind: find_kind as u8,
         left_bytes: left_bytes.to_vec(),
     })
 }
@@ -1850,6 +1989,31 @@ impl NativeCompiler<'_> {
                     ),
                 );
             }
+            if compared_join_items[instruction_index]
+                && self.unjumped_items[instruction_index + 1]
+                && let Some(joined_check) =
+                    find_joined_check(bytecode_program, instruction_items, instruction_index)
+            {
+                self.emit_joined_check(
+                    bytecode_program,
+                    joined_check,
+                    instruction_labels[instruction_index + 2],
+                );
+            }
+            if let Some(constant_read) = find_named_constant_read(
+                bytecode_program,
+                instruction_items,
+                self.frame_variable_count,
+                instruction_index,
+            ) && self.unjumped_items[instruction_index + 1]
+                && self.unjumped_items[instruction_index + 2]
+            {
+                self.emit_named_constant_read(
+                    block_index,
+                    constant_read,
+                    instruction_labels[instruction_index + 3],
+                );
+            }
             if let Some(joined_read) =
                 find_joined_read(bytecode_program, instruction_items, instruction_index)
                 && joined_read.join_slot >= self.frame_variable_count
@@ -2023,6 +2187,31 @@ impl NativeCompiler<'_> {
                             copy_labels[joined_compare.target_index as usize],
                             copy_labels[instruction_index + 2],
                         ),
+                    );
+                }
+                if compared_join_items[instruction_index]
+                    && self.unjumped_items[instruction_index + 1]
+                    && let Some(joined_check) =
+                        find_joined_check(bytecode_program, instruction_items, instruction_index)
+                {
+                    self.emit_joined_check(
+                        bytecode_program,
+                        joined_check,
+                        copy_labels[instruction_index + 2],
+                    );
+                }
+                if let Some(constant_read) = find_named_constant_read(
+                    bytecode_program,
+                    instruction_items,
+                    self.frame_variable_count,
+                    instruction_index,
+                ) && self.unjumped_items[instruction_index + 1]
+                    && self.unjumped_items[instruction_index + 2]
+                {
+                    self.emit_named_constant_read(
+                        block_index,
+                        constant_read,
+                        copy_labels[instruction_index + 3],
                     );
                 }
                 self.emit_instruction(
@@ -3827,6 +4016,74 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(EQUAL_CONDITION, after_label);
+    }
+
+    /// `defined(<name>)` or `constant(<name>)` of a constant `define` made,
+    /// read with no call ([`NamedConstantRead`]): on to `after_label` past
+    /// the call with the value written; on to the code written for the
+    /// call, which runs as written, when the runtime finds none.
+    fn emit_named_constant_read(
+        &mut self,
+        block_index: usize,
+        constant_read: NamedConstantRead,
+        after_label: CodeLabel,
+    ) {
+        let left_offset = self.add_constant(&constant_read.left_bytes);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_effective(
+            RDI_REGISTER,
+            find_cell_field(self.slot_base, constant_read.target_slot),
+        );
+        // The cell itself, with no check: one with no value is refused,
+        // and the code written after gives PHP's warning.
+        assembler.emit_load_effective(
+            RSI_REGISTER,
+            find_cell_field(self.slot_base, constant_read.right_slot),
+        );
+        assembler.emit_load_effective(RDX_REGISTER, self.constant_field);
+        assembler.emit_load_address(RCX_REGISTER, left_offset);
+        assembler.emit_load_extended_constant(0, constant_read.left_bytes.len() as u32);
+        assembler.emit_load_extended_constant(1, u32::from(constant_read.is_reading));
+        self.uses_names_runtime = true;
+        self.emit_value_routine(NPHP_READ_CONSTANT_NAMED_ADDRESS, block_index);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, after_label);
+    }
+
+    /// A joined name that only a `function_exists` or `is_callable` right
+    /// after reads, checked with no joined string ([`JoinedCheck`]): on to
+    /// `after_label` past both with the answer written; on to the join and
+    /// the check, which run as written, when the runtime can't tell.
+    fn emit_joined_check(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        joined_check: JoinedCheck,
+        after_label: CodeLabel,
+    ) {
+        let table_offset = self.find_function_table(bytecode_program);
+        let left_offset = self.add_constant(&joined_check.left_bytes);
+        let assembler = &mut self.code_assembler;
+        let written_label = assembler.create_label();
+        // The cell itself, with no check: one with no value is refused,
+        // and the join written after gives PHP's warning.
+        assembler.emit_load_effective(
+            RDI_REGISTER,
+            find_cell_field(self.slot_base, joined_check.right_slot),
+        );
+        assembler.emit_load_address(RSI_REGISTER, left_offset);
+        assembler.emit_load_effective(RDX_REGISTER, self.switch_field);
+        assembler.emit_load_address(RCX_REGISTER, table_offset);
+        assembler.emit_load_extended_constant(0, joined_check.left_bytes.len() as u32);
+        assembler.emit_load_extended_constant(1, u32::from(joined_check.find_kind));
+        self.emit_names_routine(NPHP_CHECK_JOINED_NAME_ADDRESS);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_compare_constant(RAX_REGISTER, 2);
+        assembler.emit_jump_if(EQUAL_CONDITION, written_label);
+        self.emit_store_boolean(joined_check.target_slot);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_jump(after_label);
+        assembler.place_label(written_label);
     }
 
     /// A join that only a comparison right after reads, compared with no
