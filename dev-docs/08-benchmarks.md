@@ -80,11 +80,11 @@ but measures neither time nor memory.
 
 In each table a share in **bold** misses its goal; "at the edge" is a
 time within 3 points of its goal, which one run on this machine can
-cross. Of 33 parts, 13 meet every goal, 5 more meet them at the edge,
-and 15 miss at least one; no part misses a memory goal but `eval`. The
+cross. Of 33 parts, 13 meet every goal, 7 more meet them at the edge,
+and 13 miss at least one; no part misses a memory goal but `eval`. The
 whole scripts were measured after improvement 14.3's second commit, the
-parts after its third, with nphp run from a copy outside `target/` (see
-below). A part
+parts after improvement 13.2 (comparisons, `if` and `while`), with nphp
+run from a copy outside `target/` (see below). A part
 no improvement touched moves by about
 2% from one build to the next, as the code is laid out anew: on Dec
 20, `string-joins` took 471 to 484 ms in both builds, which is 49.4% to
@@ -94,59 +94,59 @@ no improvement touched moves by about
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| `rand()` and `=` (`random-numbers.php`) | 156 ms, 16,660 KiB | 21.4 ms (13.8%), 2,800 KiB (16.8%) | 8.1 ms (5.2%), 172 KiB (1.0%) | met |
-| `+` in every case (`plus-sums.php`) | 528 ms, 16,692 KiB | 95.5 ms (18.1%), 2,784 KiB (16.7%) | 29.1 ms (5.5%), 196 KiB (1.2%) | met |
-| `++` (`plus-steps.php`) | 49.8 ms, 16,746 KiB | 20.7 ms (41.6%), 2,796 KiB (16.7%) | 4.1 ms (8.2%), 176 KiB (1.1%) | met |
-| `for` and `<` (`for-loops.php`) | 456 ms, 16,708 KiB | 217 ms (47.6%), 2,854 KiB (17.1%) | 71.6 ms (15.7%), 186 KiB (1.1%) | interpreted time at the edge |
-| `echo`, and text outside the tags (`echo-text.php`) | 879 ms, 16,712 KiB | 87.1 ms (9.9%), 2,866 KiB (17.1%) | 32.6 ms (3.7%), 240 KiB (1.4%) | met |
+| `rand()` and `=` (`random-numbers.php`) | 162 ms, 16,758 KiB | 23.1 ms (14.2%), 2,862 KiB (17.1%) | 8.5 ms (5.2%), 172 KiB (1.0%) | met |
+| `+` in every case (`plus-sums.php`) | 570 ms, 16,750 KiB | 101 ms (17.7%), 2,866 KiB (17.1%) | 30.3 ms (5.3%), 196 KiB (1.2%) | met |
+| `++` (`plus-steps.php`) | 53.2 ms, 16,776 KiB | 20.0 ms (37.6%), 2,916 KiB (17.4%) | 4.3 ms (8.1%), 176 KiB (1.0%) | met |
+| `for` and `<` (`for-loops.php`) | 487 ms, 16,760 KiB | 232 ms (47.7%), 2,866 KiB (17.1%) | 73.0 ms (15.0%), 188 KiB (1.1%) | interpreted time at the edge |
+| `echo`, and text outside the tags (`echo-text.php`) | 936 ms, 16,722 KiB | 96.7 ms (10.3%), 2,862 KiB (17.1%) | 33.3 ms (3.6%), 244 KiB (1.5%) | met |
 
 ### Epic 13: floats, strings, comparisons, `if`, `while` (`comparison/parts-epic-13/`)
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| `-`, `*`, `/`, `%`, `--` on whole numbers (`whole-operators.php`) | 141 ms, 16,794 KiB | 70.9 ms (**50.3%**), 2,812 KiB (16.7%) | 28.7 ms (20.4%), 192 KiB (1.1%) | interpreted time missed |
-| floats (`float-numbers.php`) | 201 ms, 16,844 KiB | 143 ms (**71.3%**), 2,852 KiB (16.9%) | 67.9 ms (**33.8%**), 188 KiB (1.1%) | interpreted time missed, compiled time missed |
-| strings and `.` (`string-joins.php`) | 957 ms, 16,874 KiB | 472 ms (49.3%), 2,858 KiB (16.9%) | 321 ms (**33.6%**), 188 KiB (1.1%) | interpreted time at the edge, compiled time missed |
-| strings that are numbers (`numeric-strings.php`) | 210 ms, 16,762 KiB | 92.6 ms (44.0%), 2,826 KiB (16.9%) | 59.6 ms (**28.3%**), 184 KiB (1.1%) | compiled time missed |
-| comparisons, `!`, `&&`, `\|\|` (`value-comparisons.php`) | 364 ms, 16,804 KiB | 229 ms (**62.8%**), 2,882 KiB (17.2%) | 139 ms (**38.2%**), 196 KiB (1.2%) | interpreted time missed, compiled time missed |
-| `if`, `elseif`, `else` (`if-branches.php`) | 135 ms, 16,842 KiB | 75.5 ms (**55.8%**), 2,864 KiB (17.0%) | 29.0 ms (21.4%), 192 KiB (1.1%) | interpreted time missed |
-| `while` (`while-loops.php`) | 164 ms, 16,840 KiB | 90.7 ms (**55.5%**), 2,834 KiB (16.8%) | 31.5 ms (19.3%), 184 KiB (1.1%) | interpreted time missed |
-| `echo` with four values (`echo-values.php`) | 2,121 ms, 16,804 KiB | 289 ms (13.6%), 2,854 KiB (17.0%) | 175 ms (8.2%), 252 KiB (1.5%) | met |
+| `-`, `*`, `/`, `%`, `--` on whole numbers (`whole-operators.php`) | 146 ms, 16,788 KiB | 71.9 ms (49.2%), 2,856 KiB (17.0%) | 29.7 ms (20.3%), 192 KiB (1.1%) | interpreted time at the edge |
+| floats (`float-numbers.php`) | 207 ms, 16,880 KiB | 150 ms (**72.2%**), 2,932 KiB (17.4%) | 73.4 ms (**35.4%**), 188 KiB (1.1%) | interpreted time missed, compiled time missed |
+| strings and `.` (`string-joins.php`) | 992 ms, 16,716 KiB | 493 ms (49.6%), 2,852 KiB (17.1%) | 333 ms (**33.6%**), 188 KiB (1.1%) | interpreted time at the edge, compiled time missed |
+| strings that are numbers (`numeric-strings.php`) | 220 ms, 16,776 KiB | 96.4 ms (43.8%), 2,808 KiB (16.7%) | 60.4 ms (**27.4%**), 184 KiB (1.1%) | compiled time missed |
+| comparisons, `!`, `&&`, `\|\|` (`value-comparisons.php`) | 382 ms, 16,904 KiB | 181 ms (47.4%), 2,928 KiB (17.3%) | 92.0 ms (24.1%), 196 KiB (1.2%) | interpreted time at the edge, compiled time at the edge |
+| `if`, `elseif`, `else` (`if-branches.php`) | 142 ms, 16,870 KiB | 73.0 ms (**51.3%**), 2,866 KiB (17.0%) | 32.0 ms (22.5%), 192 KiB (1.1%) | interpreted time missed, compiled time at the edge |
+| `while` (`while-loops.php`) | 174 ms, 16,826 KiB | 83.2 ms (47.9%), 2,884 KiB (17.1%) | 32.2 ms (18.5%), 184 KiB (1.1%) | interpreted time at the edge |
+| `echo` with four values (`echo-values.php`) | 2,149 ms, 16,770 KiB | 296 ms (13.8%), 2,948 KiB (17.6%) | 181 ms (8.4%), 252 KiB (1.5%) | met |
 
 ### Epic 14: functions (`comparison/parts-epic-14/`)
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| calls with up to three values, a call in a call (`whole-calls.php`) | 162 ms, 16,756 KiB | 64.8 ms (39.9%), 2,916 KiB (17.4%) | 9.7 ms (6.0%), 200 KiB (1.2%) | met |
-| `return` of every type (`typed-returns.php`) | 284 ms, 16,844 KiB | 135 ms (47.5%), 2,964 KiB (17.6%) | 60.6 ms (21.3%), 200 KiB (1.2%) | interpreted time at the edge |
-| names in another case, extra values (`call-names.php`) | 241 ms, 16,768 KiB | 88.5 ms (36.8%), 2,928 KiB (17.5%) | 27.3 ms (11.3%), 200 KiB (1.2%) | met |
-| parameters are copies (`copied-parameters.php`) | 69.7 ms, 16,728 KiB | 29.0 ms (41.6%), 2,886 KiB (17.3%) | 4.2 ms (6.0%), 192 KiB (1.1%) | met |
-| functions that call themselves and each other (`recursive-calls.php`) | 339 ms, 16,800 KiB | 159 ms (46.7%), 2,914 KiB (17.3%) | 79.5 ms (23.4%), 200 KiB (1.2%) | compiled time at the edge |
-| `return` inside `if`, `while`, `for` (`inner-returns.php`) | 177 ms, 16,766 KiB | 121 ms (**68.2%**), 2,924 KiB (17.4%) | 27.3 ms (15.4%), 196 KiB (1.2%) | interpreted time missed |
-| `echo` with a call (`echo-call.php`) | 1,112 ms, 16,780 KiB | 165 ms (14.9%), 2,964 KiB (17.7%) | 93.2 ms (8.4%), 260 KiB (1.5%) | met |
+| calls with up to three values, a call in a call (`whole-calls.php`) | 168 ms, 16,856 KiB | 65.2 ms (38.9%), 2,960 KiB (17.6%) | 10.3 ms (6.1%), 200 KiB (1.2%) | met |
+| `return` of every type (`typed-returns.php`) | 295 ms, 16,852 KiB | 147 ms (**50.0%**), 2,980 KiB (17.7%) | 63.3 ms (21.5%), 200 KiB (1.2%) | interpreted time missed |
+| names in another case, extra values (`call-names.php`) | 248 ms, 16,812 KiB | 92.1 ms (37.1%), 2,916 KiB (17.3%) | 28.8 ms (11.6%), 200 KiB (1.2%) | met |
+| parameters are copies (`copied-parameters.php`) | 74.6 ms, 16,808 KiB | 28.8 ms (38.6%), 2,934 KiB (17.5%) | 4.4 ms (5.9%), 192 KiB (1.1%) | met |
+| functions that call themselves and each other (`recursive-calls.php`) | 349 ms, 16,818 KiB | 173 ms (49.4%), 2,896 KiB (17.2%) | 83.0 ms (23.8%), 200 KiB (1.2%) | interpreted time at the edge, compiled time at the edge |
+| `return` inside `if`, `while`, `for` (`inner-returns.php`) | 189 ms, 16,806 KiB | 126 ms (**66.3%**), 2,936 KiB (17.5%) | 27.0 ms (14.3%), 196 KiB (1.2%) | interpreted time missed |
+| `echo` with a call (`echo-call.php`) | 1,196 ms, 16,808 KiB | 179 ms (15.0%), 3,020 KiB (18.0%) | 97.7 ms (8.2%), 260 KiB (1.5%) | met |
 
 ### Epic 15: names, constants, `eval`, places (`comparison/parts-epic-15/`)
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| `function_exists`, `is_callable` (`function-checks.php`) | 224 ms, 16,772 KiB | 178 ms (**79.4%**), 2,848 KiB (17.0%) | 73.1 ms (**32.6%**), 384 KiB (2.3%) | interpreted time missed, compiled time missed |
-| `define`, `defined`, `constant` (`defined-constants.php`) | 297 ms, 16,814 KiB | 228 ms (**77.0%**), 2,852 KiB (17.0%) | 128 ms (**43.0%**), 388 KiB (2.3%) | interpreted time missed, compiled time missed |
-| `$$name`, `${...}` (`variables-by-name.php`) | 169 ms, 16,738 KiB | 132 ms (**78.1%**), 2,858 KiB (17.1%) | 73.1 ms (**43.2%**), 384 KiB (2.3%) | interpreted time missed, compiled time missed |
-| `$name()`, `call_user_func`, `func_get_arg` (`calls-by-name.php`) | 328 ms, 16,844 KiB | 287 ms (**87.4%**), 2,870 KiB (17.0%) | 134 ms (**40.8%**), 388 KiB (2.3%) | interpreted time missed, compiled time missed |
-| `eval` of new code, and its `return` (`eval-code.php`) | 2,102 ms, 16,772 KiB | 1,464 ms (**69.7%**), 3,586 KiB (**21.4%**) | 800 ms (**38.1%**), 2,856 KiB (**17.0%**) | interpreted time missed, interpreted memory missed, compiled time missed, compiled memory missed |
-| `__FILE__`, `__DIR__`, `__LINE__` (`place-constants.php`) | 21.3 ms, 16,778 KiB | 16.6 ms (**77.9%**), 2,822 KiB (16.8%) | 7.6 ms (**35.7%**), 388 KiB (2.3%) | interpreted time missed, compiled time missed |
-| `echo` with four values (`echo-values.php`) | 1,744 ms, 16,790 KiB | 171 ms (9.8%), 2,950 KiB (17.6%) | 82.0 ms (4.7%), 448 KiB (2.7%) | met |
+| `function_exists`, `is_callable` (`function-checks.php`) | 236 ms, 16,716 KiB | 190 ms (**80.4%**), 2,840 KiB (17.0%) | 80.9 ms (**34.3%**), 384 KiB (2.3%) | interpreted time missed, compiled time missed |
+| `define`, `defined`, `constant` (`defined-constants.php`) | 312 ms, 16,844 KiB | 231 ms (**73.8%**), 2,952 KiB (17.5%) | 136 ms (**43.7%**), 388 KiB (2.3%) | interpreted time missed, compiled time missed |
+| `$$name`, `${...}` (`variables-by-name.php`) | 194 ms, 16,764 KiB | 147 ms (**75.8%**), 2,900 KiB (17.3%) | 78.7 ms (**40.5%**), 384 KiB (2.3%) | interpreted time missed, compiled time missed |
+| `$name()`, `call_user_func`, `func_get_arg` (`calls-by-name.php`) | 344 ms, 16,858 KiB | 292 ms (**85.0%**), 2,838 KiB (16.8%) | 143 ms (**41.7%**), 388 KiB (2.3%) | interpreted time missed, compiled time missed |
+| `eval` of new code, and its `return` (`eval-code.php`) | 2,248 ms, 16,778 KiB | 1,556 ms (**69.2%**), 3,608 KiB (**21.5%**) | 857 ms (**38.1%**), 2,856 KiB (**17.0%**) | interpreted time missed, interpreted memory missed, compiled time missed, compiled memory missed |
+| `__FILE__`, `__DIR__`, `__LINE__` (`place-constants.php`) | 22.9 ms, 16,816 KiB | 17.3 ms (**75.5%**), 2,836 KiB (16.9%) | 8.2 ms (**35.8%**), 386 KiB (2.3%) | interpreted time missed, compiled time missed |
+| `echo` with four values (`echo-values.php`) | 1,831 ms, 16,812 KiB | 176 ms (9.6%), 2,990 KiB (17.8%) | 88.1 ms (4.8%), 448 KiB (2.7%) | met |
 
 ### Epic 16: messages, handlers, settings, limits (`comparison/parts-epic-16/`)
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| PHP's own warning, read with `@` and without (`own-warnings.php`) | 732 ms, 16,838 KiB | 320 ms (43.8%), 2,916 KiB (17.3%) | 107 ms (14.6%), 460 KiB (2.7%) | met |
-| `trigger_error`, `user_error`, `display_errors` (`script-messages.php`) | 1,320 ms, 16,770 KiB | 472 ms (35.8%), 2,928 KiB (17.5%) | 251 ms (19.1%), 464 KiB (2.8%) | met |
-| `error_reporting`, and a notice it leaves out (`error-reporting.php`) | 735 ms, 16,766 KiB | 311 ms (42.4%), 2,948 KiB (17.6%) | 173 ms (23.6%), 464 KiB (2.8%) | compiled time at the edge |
-| a handler set and given back around one call (`handler-swaps.php`) | 534 ms, 16,796 KiB | 254 ms (47.6%), 2,970 KiB (17.7%) | 172 ms (**32.2%**), 468 KiB (2.8%) | interpreted time at the edge, compiled time missed |
-| `ini_*`, `set_time_limit`, memory in use (`setting-calls.php`) | 1,104 ms, 16,762 KiB | 478 ms (43.3%), 2,874 KiB (17.1%) | 252 ms (22.8%), 396 KiB (2.4%) | compiled time at the edge |
-| `echo` with three values (`echo-values.php`) | 1,230 ms, 16,732 KiB | 103 ms (8.4%), 2,954 KiB (17.7%) | 44.3 ms (3.6%), 452 KiB (2.7%) | met |
+| PHP's own warning, read with `@` and without (`own-warnings.php`) | 776 ms, 16,874 KiB | 335 ms (43.2%), 2,986 KiB (17.7%) | 108 ms (13.9%), 464 KiB (2.7%) | met |
+| `trigger_error`, `user_error`, `display_errors` (`script-messages.php`) | 1,429 ms, 16,766 KiB | 513 ms (35.9%), 2,994 KiB (17.9%) | 264 ms (18.4%), 464 KiB (2.8%) | met |
+| `error_reporting`, and a notice it leaves out (`error-reporting.php`) | 782 ms, 16,746 KiB | 326 ms (41.7%), 2,946 KiB (17.6%) | 183 ms (23.4%), 468 KiB (2.8%) | compiled time at the edge |
+| a handler set and given back around one call (`handler-swaps.php`) | 565 ms, 16,778 KiB | 280 ms (49.6%), 2,942 KiB (17.5%) | 195 ms (**34.5%**), 468 KiB (2.8%) | interpreted time at the edge, compiled time missed |
+| `ini_*`, `set_time_limit`, memory in use (`setting-calls.php`) | 1,147 ms, 16,810 KiB | 500 ms (43.6%), 2,918 KiB (17.4%) | 259 ms (22.6%), 396 KiB (2.4%) | compiled time at the edge |
+| `echo` with three values (`echo-values.php`) | 1,279 ms, 16,772 KiB | 105 ms (8.2%), 2,936 KiB (17.5%) | 45.4 ms (3.6%), 456 KiB (2.7%) | met |
 
 The cost of nphp before a script does anything:
 
