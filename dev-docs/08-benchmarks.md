@@ -60,19 +60,23 @@ against PHP 8.5.14 run as `php -n` (no OPcache, no JIT). Output goes to
 
 | Script | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 1,016 ms, 16,743 KiB | 344 ms (33.9%), 2,924 KiB (17.5%) | 104 ms (10.2%), 221 KiB (1.3%) |
-| `script-epic-12.php` | 2,423 ms, 16,777 KiB | 435 ms (18.0%), 2,987 KiB (17.8%) | 124 ms (5.1%), 289 KiB (1.7%) |
-| `script-epic-12-include.php` (100 files, each included once) | 11.2 ms, 16,984 KiB | 3.72 ms (33.3%), 3,667 KiB (21.6%) | 2.30 ms (20.6%), 2,277 KiB (13.4%) |
-| `script-epic-13.php` | 5,472 ms, 16,961 KiB | 1,488 ms (27.2%), 3,057 KiB (18.0%) | 902 ms (16.5%), 345 KiB (2.0%) |
-| `script-epic-14.php` | 3,089 ms, 16,897 KiB | 1,239 ms (40.1%), 3,113 KiB (18.4%) | 342 ms (11.1%), 325 KiB (1.9%) |
-| `script-epic-15.php` | 6,873 ms, 16,909 KiB | 2,886 ms (42.0%), 3,729 KiB (22.1%) | 1,610 ms (23.4%), 2,959 KiB (17.5%) |
-| `script-epic-16.php` | 9,091 ms, 16,940 KiB | 2,028 ms (22.3%), 3,019 KiB (17.8%) | 1,102 ms (12.1%), 491 KiB (2.9%) |
-| `script-overall.php` | 4,035 ms, 17,011 KiB | 1,458 ms (36.1%), 3,059 KiB (18.0%) | 628 ms (15.6%), 495 KiB (2.9%) |
+| `script-epic-12.php`, only numbers and loops | 1,011 ms, 16,764 KiB | 314 ms (31.0%), 2,863 KiB (17.1%) | 101 ms (10.0%), 167 KiB (1.0%) |
+| `script-epic-12.php` | 2,380 ms, 16,779 KiB | 392 ms (16.4%), 2,921 KiB (17.4%) | 122 ms (5.1%), 229 KiB (1.4%) |
+| `script-epic-12-include.php` (100 files, each included once) | 10.7 ms, 17,041 KiB | 3.97 ms (37.3%), 3,676 KiB (21.6%) | 2.08 ms (19.5%), 2,305 KiB (13.5%) |
+| `script-epic-13.php` | 5,579 ms, 16,961 KiB | 1,253 ms (22.5%), 2,993 KiB (17.6%) | 708 ms (12.7%), 351 KiB (2.1%) |
+| `script-epic-14.php` | 3,134 ms, 16,892 KiB | 769 ms (24.5%), 2,985 KiB (17.7%) | 287 ms (9.1%), 325 KiB (1.9%) |
+| `script-epic-15.php` | 6,899 ms, 16,904 KiB | 2,882 ms (41.8%), 3,664 KiB (21.7%) | 1,556 ms (22.6%), 2,989 KiB (17.7%) |
+| `script-epic-16.php` | 9,188 ms, 16,916 KiB | 1,950 ms (21.2%), 3,019 KiB (17.8%) | 1,056 ms (11.5%), 501 KiB (3.0%) |
+| `script-overall.php` | 4,002 ms, 16,997 KiB | 1,165 ms (29.1%), 2,989 KiB (17.6%) | 571 ms (14.3%), 501 KiB (2.9%) |
 
-Every script meets its limits. Before improvement 16.1,
-`script-epic-16.php` took 5,341 ms in interpreter mode against PHP's
-6,354 ms (84.0%), over its limit, and 2,918 ms compiled (45.9%); its
-lines in `script-overall.php` took it from 2,017 to 2,894 ms in PHP.
+Every script meets its limits, `script-overall.php` its stricter ones
+since Dec 21, 2026 (at most 50% of PHP's time and 20% of its memory in
+interpreter mode, 25% and 10% compiled). Measured by
+`php_comparison_test` (3 rounds) after improvement 13.4. Before
+improvement 16.1, `script-epic-16.php` took 5,341 ms in interpreter
+mode against PHP's 6,354 ms (84.0%), over its limit, and 2,918 ms
+compiled (45.9%); its lines in `script-overall.php` took it from 2,017
+to 2,894 ms in PHP.
 
 `script-web.php` is not timed: `web_server_comparison_test` checks that
 every answer nphp gives behind nginx and Apache is PHP's, byte for byte,

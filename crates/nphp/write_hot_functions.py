@@ -1,7 +1,8 @@
 """Writes hot_functions.txt again for a release build of nphp.
 
 The file lists the functions interpreter mode spends its time in, each
-with where it starts in a 64-byte line of code; build.rs gives the list
+with where it starts in a 64-byte line of code (below 64), or in a page
+of 4096 bytes counted from the start of the list (from 64 up); build.rs gives the list
 to the linker for release builds, which puts them first in `.text`, in
 this order. A line `pad <symbol>` is a small function of Rust's standard
 library put between two of them, so that the next one starts where its
@@ -20,6 +21,7 @@ import subprocess
 import sys
 
 LINE_SIZE = 64
+PAGE_SIZE = 4096
 FUNCTION_ALIGNMENT = 16
 LIST_PATH = pathlib.Path(__file__).with_name("hot_functions.txt")
 
@@ -79,7 +81,9 @@ def write_hot_functions(binary_path):
     for wanted_offset, symbol_name in hot_items:
         if symbol_name not in symbol_items:
             sys.exit(f"{symbol_name} is not in {binary_path}: put in its caller?")
-        gap_size = (wanted_offset - code_offset) % LINE_SIZE
+        # An offset below 64 is in a line of code; one from 64 up is in
+        # a page of 4096 bytes, counted from the start of the list.
+        gap_size = (wanted_offset - code_offset) % (LINE_SIZE if wanted_offset < LINE_SIZE else PAGE_SIZE)
         while gap_size:
             pad_size = min(gap_size, 48)
             output_lines.append(f"pad {pad_items[pad_size].pop()}")

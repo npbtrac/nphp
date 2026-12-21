@@ -33,22 +33,36 @@ fn keep_hot_functions_in_place() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("hot_functions.txt"),
     )
     .expect("hot_functions.txt");
+    let list_items: Vec<(&str, &str)> = list_text
+        .lines()
+        .filter(|list_line| !list_line.starts_with('#') && !list_line.trim().is_empty())
+        .map(|list_line| list_line.split_once(' ').expect("an offset and a name"))
+        .collect();
+    // The list starts `.text`: its first symbol is where it starts.
+    let text_start = list_items
+        .first()
+        .and_then(|(_, symbol_name)| symbol_addresses.get(*symbol_name))
+        .copied()
+        .unwrap_or(0);
     let mut failure_items = Vec::new();
-    for list_line in list_text.lines() {
-        if list_line.starts_with('#') || list_line.trim().is_empty() {
-            continue;
-        }
-        let (line_offset, symbol_name) = list_line.split_once(' ').expect("an offset and a name");
+    for &(line_offset, symbol_name) in &list_items {
         match symbol_addresses.get(symbol_name) {
             None => failure_items.push(format!("not in the build: {symbol_name}")),
             Some(&symbol_address) => {
-                if let Ok(wanted_offset) = line_offset.parse::<u64>()
-                    && symbol_address % 64 != wanted_offset
-                {
-                    failure_items.push(format!(
-                        "{symbol_name} starts {} bytes into its line, not {wanted_offset}",
-                        symbol_address % 64
-                    ));
+                // Below 64, an offset in a line of code; from 64 up, in a
+                // page of 4096 bytes from the list's start, `.text`'s.
+                if let Ok(wanted_offset) = line_offset.parse::<u64>() {
+                    let (unit_size, unit_start) = if wanted_offset < 64 {
+                        (64, 0)
+                    } else {
+                        (4096, text_start)
+                    };
+                    let found_offset = (symbol_address - unit_start) % unit_size;
+                    if found_offset != wanted_offset {
+                        failure_items.push(format!(
+                            "{symbol_name} starts {found_offset} bytes into its {unit_size} bytes, not {wanted_offset}"
+                        ));
+                    }
                 }
             }
         }
