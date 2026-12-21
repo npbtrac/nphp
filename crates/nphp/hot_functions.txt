@@ -1,0 +1,34 @@
+# The functions interpreter mode spends its time in, first in a release
+# build's code, in this order (build.rs gives this list to the linker).
+# Each line is where the function starts in a 64-byte line of code, then
+# its symbol; `pad <symbol>` is a small function of Rust's standard
+# library put before the next one, so that it starts where its line says.
+#
+# Without this list a function starts wherever the code before it ends,
+# and a change anywhere else moves it: after improvement 13.4 grew the
+# compiler and the runtime, `run_instructions` started on a 64-byte line
+# instead of 16 bytes after one, and `while-loops` took 6% longer,
+# `recursive-calls` 7%, with as many instructions as before. The offsets
+# below are those that measured fastest on Dec 21, 2026 (an Intel
+# i5-10400): main's, but `run_number_steps` 48 bytes after a line.
+#
+# When a listed function changes size, write the pads again:
+#   cargo build --release
+#   python3 crates/nphp/write_hot_functions.py target/release/nphp
+# hot_functions_test checks a release build against this file.
+pad _RNvYNtNvXsf_NtNtCsgFX3jaOk65H_5alloc5boxed7convertINtBc_3BoxDNtNtCskADBYZwJmSU_4core5error5ErrorNtNtB11_6marker4SendNtB1y_4SyncEL_EINtNtB11_7convert4FromNtNtBe_6string6StringE4from11StringErrorBX_7type_idCs8ZKwes1zzDd_3std
+16 _RNvMsq_NtCs1xtN663XygZ_4nphp18script_interpreterNtB5_17ScriptInterpreter16run_instructions
+pad _RNvXsn_NtNtCskADBYZwJmSU_4core2io5errorNtB5_9ErrorKindNtNtB9_3fmt5Debug3fmt
+16 _RNvMsq_NtCs1xtN663XygZ_4nphp18script_interpreterNtB5_17ScriptInterpreter13run_text_step
+48 _RNvNtNtCs1xtN663XygZ_4nphp18script_interpreter12number_steps16run_number_steps
+pad _RNvYNtNvXsf_NtNtCsgFX3jaOk65H_5alloc5boxed7convertINtBc_3BoxDNtNtCskADBYZwJmSU_4core5error5ErrorNtNtB11_6marker4SendNtB1y_4SyncEL_EINtNtB11_7convert4FromNtNtBe_6string6StringE4from11StringErrorBX_11descriptionCs8ZKwes1zzDd_3std
+0 _RNvMsq_NtCs1xtN663XygZ_4nphp18script_interpreterNtB5_17ScriptInterpreter15compute_general
+pad _RNvXsf_NtCskADBYZwJmSU_4core3fmtbNtB5_5Debug3fmt
+32 _RNvMsq_NtCs1xtN663XygZ_4nphp18script_interpreterNtB5_17ScriptInterpreter14run_light_call
+0 _RNvNtCs1xtN663XygZ_4nphp18script_interpreter15run_light_frame
+16 _RNvNtCs1xtN663XygZ_4nphp11value_rules18parse_numeric_text
+16 _RNvNtCs1xtN663XygZ_4nphp11value_rules14format_integer
+32 _RNvNtCs1xtN663XygZ_4nphp11value_rules21compute_plain_numbers
+pad _RNvXs9_NtNtCskADBYZwJmSU_4core3fmt8buildersINtB5_6FromFnNCNCNvXs2_NtNtB9_2io5errorNtNtB12_4repr4ReprNtB7_5Debug3fmt00ENtB7_7Display3fmtB9_
+0 _RNvNtCs1xtN663XygZ_4nphp18script_interpreter20compute_plain_middle
+0 _RNvNtCs1xtN663XygZ_4nphp18script_interpreter13divide_number
