@@ -170,6 +170,7 @@ struct JoinedCompare {
 /// found read only by the instruction after it.
 fn find_joined_compare(
     instruction_items: &[CodeInstruction],
+    constant_items: &[ScriptConstant],
     join_index: usize,
 ) -> Option<JoinedCompare> {
     let (join_slot, part_items) = match *instruction_items.get(join_index)? {
@@ -209,6 +210,35 @@ fn find_joined_compare(
         (false, true) => left_operand,
         _ => return None,
     };
+    // A value written in the script that `nphp_compare_parts` would never
+    // compare: not a string, or one that `==` and `!=` may compare as a
+    // number. The code joins and compares as written, with no call.
+    let is_loose = matches!(
+        comparison_operator,
+        ComparisonOperator::IsEqual | ComparisonOperator::NotEqual
+    );
+    match other_operand {
+        ValueOperand::ConstantValue(_) => return None,
+        ValueOperand::ConstantItem(constant_index) => {
+            match constant_items.get(constant_index as usize)? {
+                ScriptConstant::TextBytes(text_bytes) => {
+                    if is_loose
+                        && text_bytes.first().is_some_and(|&first_byte| {
+                            first_byte.is_ascii_digit()
+                                || matches!(
+                                    first_byte,
+                                    b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C | b'+' | b'-' | b'.'
+                                )
+                        })
+                    {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        ValueOperand::SlotValue(_) => {}
+    }
     // A part that is the slot itself reads the value it had before.
     if part_items.contains(&PartOperand::create_part(join_operand)?) {
         return None;
@@ -1804,8 +1834,11 @@ impl NativeCompiler<'_> {
             }
             if compared_join_items[instruction_index]
                 && self.unjumped_items[instruction_index + 1]
-                && let Some(joined_compare) =
-                    find_joined_compare(instruction_items, instruction_index)
+                && let Some(joined_compare) = find_joined_compare(
+                    instruction_items,
+                    &bytecode_program.constant_items,
+                    instruction_index,
+                )
             {
                 self.emit_joined_compare(
                     bytecode_program,
@@ -1976,8 +2009,11 @@ impl NativeCompiler<'_> {
                 }
                 if compared_join_items[instruction_index]
                     && self.unjumped_items[instruction_index + 1]
-                    && let Some(joined_compare) =
-                        find_joined_compare(instruction_items, instruction_index)
+                    && let Some(joined_compare) = find_joined_compare(
+                        instruction_items,
+                        &bytecode_program.constant_items,
+                        instruction_index,
+                    )
                 {
                     self.emit_joined_compare(
                         bytecode_program,
