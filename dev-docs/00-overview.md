@@ -1015,6 +1015,21 @@ What makes finding by name fast (improvement 15.1):
 - `defined()` and `constant()` of a constant the script made, its name
   a text as written, are answered from the constants in a few steps, in
   both modes; any other name goes the long way, with PHP's messages;
+- `defined(<name>)` and `constant(<name>)`, where the name is a variable
+  or `'<text>' . $value` that only the call reads, take one step with
+  no call and no string joined, in both modes (`ReadConstantNamed`,
+  `nphp_read_constant_named`); a constant `define` didn't make, a name
+  starting with `\` or longer than 64 bytes runs the code as written;
+- `function_exists()` and `is_callable()` of a name of up to 40 bytes,
+  or of `'<text>' . $value` that only the check reads, take one step in
+  both modes (`CheckJoinedName`, `nphp_check_joined_name`): the name is
+  put in lower case on the stack and looked for in the script's
+  functions, then nphp's, then PHP's with one hash for both filters; a
+  name with `\` or `::`, a script that uses `eval`, or one of PHP's
+  functions nphp doesn't have, goes the long way with its messages;
+- arithmetic of a whole number written in the code, on the left, and a
+  slot on the right is one step (`TurnedArithmetic`) in interpreter
+  mode, with no check of the left side's type;
 - in interpreter mode (and `eval`, and files included while running),
   `__FILE__` and `__DIR__` are texts written in the code, so
   `__DIR__ . '/a.php' === __FILE__` is worked out when reading, as PHP
