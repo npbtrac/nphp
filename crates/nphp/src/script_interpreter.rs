@@ -42,8 +42,8 @@ use crate::script_bytecode::{
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
 use crate::script_reader::{
-    is_php_constant, is_php_function, is_php_lower_function, name_include_file, read_eval_code,
-    read_file_bytes, read_included_code, resolve_include_path,
+    is_php_bit_function, is_php_constant, is_php_function, is_php_lower_function,
+    name_include_file, read_eval_code, read_file_bytes, read_included_code, resolve_include_path,
 };
 use crate::script_value::{ScriptValue, TextValue};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
@@ -1778,6 +1778,32 @@ fn find_lower_function(
         .iter()
         .find(|(function_name, _)| function_name.as_bytes() == lower_name)
         .map(|(_, function_number)| *function_number)
+}
+
+/// Copies `part_bytes` into `name_buffer` from `part_start`, where they
+/// fit, in pieces of a fixed size: a copy of any length would be a call.
+#[inline(always)]
+fn copy_short_part(name_buffer: &mut [u8; JOINED_NAME_SIZE], part_start: usize, part_bytes: &[u8]) {
+    let part_length = part_bytes.len();
+    let target_part = &mut name_buffer[part_start..part_start + part_length];
+    if part_length >= 8 {
+        // Pieces of 8 bytes, the last one ending with the part (it may
+        // cover bytes the one before copied).
+        let mut piece_start = 0;
+        while piece_start + 8 < part_length {
+            target_part[piece_start..piece_start + 8]
+                .copy_from_slice(&part_bytes[piece_start..piece_start + 8]);
+            piece_start += 8;
+        }
+        target_part[part_length - 8..].copy_from_slice(&part_bytes[part_length - 8..]);
+    } else if part_length >= 4 {
+        target_part[..4].copy_from_slice(&part_bytes[..4]);
+        target_part[part_length - 4..].copy_from_slice(&part_bytes[part_length - 4..]);
+    } else {
+        for (target_byte, &part_byte) in target_part.iter_mut().zip(part_bytes) {
+            *target_byte = part_byte;
+        }
+    }
 }
 
 /// A name in lower case: itself when it is already, as most are; in
@@ -7853,8 +7879,8 @@ impl<'run> ScriptInterpreter<'run> {
                         if left_bytes.len() + right_bytes.len() <= JOINED_NAME_SIZE =>
                     {
                         let name_length = left_bytes.len() + right_bytes.len();
-                        name_buffer[..left_bytes.len()].copy_from_slice(left_bytes);
-                        name_buffer[left_bytes.len()..name_length].copy_from_slice(right_bytes);
+                        copy_short_part(name_buffer, 0, left_bytes);
+                        copy_short_part(name_buffer, left_bytes.len(), right_bytes);
                         Some(name_length)
                     }
                     _ => None,
@@ -8463,11 +8489,21 @@ impl<'run> ScriptInterpreter<'run> {
         let function_name_map = self
             .function_name_map
             .get_or_insert_with(|| Box::new(create_function_name_map(self.script_program)));
-        if find_lower_function(function_name_map, &self.function_switch_items, name_bytes).is_some()
+        if let Some(&function_number) = function_name_map.get(name_bytes)
+            && self.function_switch_items[function_number as usize]
         {
             return Some(true);
         }
-        (!is_php_lower_function(name_bytes)).then_some(false)
+        // As [`find_lower_function`], with one hash for both filters.
+        let name_bit = crate::value_rules::NameFilter::find_name_bit(name_bytes);
+        if OWN_NAME_FILTER.has_bit(name_bit)
+            && OWN_FUNCTION_ITEMS
+                .iter()
+                .any(|(function_name, _)| function_name.as_bytes() == name_bytes)
+        {
+            return Some(true);
+        }
+        (!is_php_bit_function(name_bytes, name_bit)).then_some(false)
     }
 
     /// `defined(name)` or `constant(name)` of a constant the script made,
