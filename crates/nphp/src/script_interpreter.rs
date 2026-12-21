@@ -60,13 +60,14 @@ use crate::value_rules::{
     SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, STACK_LIMIT_MESSAGE, StepDirection, StepOutcome,
     TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
     ValueBuffer, ValueView, cast_value, check_argument_position, check_own_count,
-    check_special_name, check_unset_offset, combine_text_bytes, compare_loosely, compare_values,
-    compute_arithmetic, compute_number_pair, compute_plain_numbers, convert_error_level,
-    convert_exit_argument, convert_time_limit, convert_to_integer_argument,
-    convert_to_text_argument, find_container_failure, find_log_target, find_named_constant,
-    find_named_function, find_own_name, find_text_offset, find_usage_value, find_user_level,
-    format_float, format_integer, format_value, increment_text, is_text_operation,
-    measure_text_operation, read_plain_number, step_value, test_condition, warn_other_container,
+    check_special_name, check_unset_offset, combine_text_bytes, compare_float_pair,
+    compare_loosely, compare_number_text, compare_values, compute_arithmetic, compute_number_pair,
+    compute_plain_numbers, convert_error_level, convert_exit_argument, convert_time_limit,
+    convert_to_integer_argument, convert_to_text_argument, find_container_failure, find_log_target,
+    find_named_constant, find_named_function, find_own_name, find_text_offset, find_usage_value,
+    find_user_level, format_float, format_integer, format_value, increment_text, is_text_operation,
+    measure_text_operation, read_digit_text, read_plain_number, step_value, test_condition,
+    warn_other_container,
 };
 
 #[path = "number_steps.rs"]
@@ -2159,6 +2160,15 @@ enum RunInstruction {
         constant_index: u32,
         next_index: u32,
     },
+    /// Two steps in a row that each add a whole number to a variable
+    /// (`$a++; $b--;`, `$a += 2; $b++;`): both at once on numbers. The
+    /// second stays after it, for other values.
+    AddTwice {
+        first_slot: u32,
+        first_number: i32,
+        second_slot: u32,
+        second_number: i32,
+    },
     /// A [`RunInstruction::CopySlot`], then the
     /// [`RunInstruction::JumpAlways`] after it.
     CopySlotJump {
@@ -2220,6 +2230,17 @@ enum RunInstruction {
         /// Where the comparison's own jump goes.
         else_index: u32,
         loop_end_index: u32,
+    },
+    /// A [`RunInstruction::JumpAlways`] to the test at the end of a loop
+    /// whose body starts just after it (the start of a `while`): that
+    /// test, here. On whole numbers, into the body when the test's jump
+    /// is taken, past the test when not; other values go to the test
+    /// itself, at `test_index`.
+    EnterLoop {
+        compare_test: CompareTest,
+        left_slot: u32,
+        right_value: ComparedValue,
+        test_index: u32,
     },
     /// Two comparisons of whole numbers joined by `&&` or `||`, and their
     /// jump. `is_either` (`||`): the first one jumps into the `if`, not
@@ -2736,6 +2757,26 @@ fn compare_present_cells(
         (ScriptValue::FloatNumber(left_float), ScriptValue::IntegerNumber(right_integer)) => {
             (*left_float, *right_integer as f64, false)
         }
+        // A whole number and a string of digits, as `5 == '5'`: two whole
+        // numbers, never the same type.
+        (ScriptValue::IntegerNumber(left_integer), ScriptValue::TextString(right_text))
+            if let Some(right_integer) = read_digit_text(right_text.find_bytes()) =>
+        {
+            return Some(compare_number_text(
+                comparison_operator,
+                *left_integer,
+                right_integer,
+            ));
+        }
+        (ScriptValue::TextString(left_text), ScriptValue::IntegerNumber(right_integer))
+            if let Some(left_integer) = read_digit_text(left_text.find_bytes()) =>
+        {
+            return Some(compare_number_text(
+                comparison_operator,
+                left_integer,
+                *right_integer,
+            ));
+        }
         _ => {
             return Some(compare_values(
                 comparison_operator,
@@ -2744,16 +2785,12 @@ fn compare_present_cells(
             ));
         }
     };
-    Some(match comparison_operator {
-        ComparisonOperator::IsEqual => left_float == right_float,
-        ComparisonOperator::NotEqual => left_float != right_float,
-        ComparisonOperator::IsIdentical => is_same_type && left_float == right_float,
-        ComparisonOperator::NotIdentical => !(is_same_type && left_float == right_float),
-        ComparisonOperator::IsLess => left_float < right_float,
-        ComparisonOperator::IsLessOrEqual => left_float <= right_float,
-        ComparisonOperator::IsGreater => left_float > right_float,
-        ComparisonOperator::IsGreaterOrEqual => left_float >= right_float,
-    })
+    Some(compare_float_pair(
+        comparison_operator,
+        left_float,
+        right_float,
+        is_same_type,
+    ))
 }
 
 /// What an `if` or its `else` does, inside a step that joins it with the
@@ -5408,6 +5445,35 @@ impl<'run> ScriptInterpreter<'run> {
                     self.write_slot(target_slot, copied_value);
                     go_to!(next_index)
                 }
+                RunInstruction::AddTwice {
+                    first_slot,
+                    first_number,
+                    second_slot,
+                    second_number,
+                } => {
+                    if add_to_slot(&mut self.slot_cells, first_slot, first_number) {
+                        if add_to_slot(&mut self.slot_cells, second_slot, second_number) {
+                            skip_steps!(1);
+                        }
+                        // The second step as it is.
+                        go_next!()
+                    }
+                    go_to_found!(self.run_first_step(block_index, find_next_index!()))
+                }
+                RunInstruction::EnterLoop {
+                    compare_test,
+                    left_slot,
+                    right_value,
+                    test_index,
+                } => match right_value.test_numbers(
+                    &self.slot_cells,
+                    left_slot,
+                    compare_test.jump_mask,
+                ) {
+                    Some(true) => go_next!(),
+                    Some(false) => go_to!(test_index + 1),
+                    None => go_to!(test_index),
+                },
                 RunInstruction::CopySlotJump {
                     target_slot,
                     source_slot,
@@ -11219,10 +11285,20 @@ fn compare_texts_generally(
     left_text: &TextValue,
     right_text: &TextValue,
 ) -> bool {
+    let (left_bytes, right_bytes) = (left_text.find_bytes(), right_text.find_bytes());
+    // Two strings of digits, as `'03' == '3'`: two whole numbers.
+    if !matches!(
+        comparison_operator,
+        ComparisonOperator::IsIdentical | ComparisonOperator::NotIdentical
+    ) && let (Some(left_integer), Some(right_integer)) =
+        (read_digit_text(left_bytes), read_digit_text(right_bytes))
+    {
+        return compare_number_text(comparison_operator, left_integer, right_integer);
+    }
     compare_values(
         comparison_operator,
-        ValueView::TextBytes(left_text.find_bytes()),
-        ValueView::TextBytes(right_text.find_bytes()),
+        ValueView::TextBytes(left_bytes),
+        ValueView::TextBytes(right_bytes),
     )
 }
 
@@ -12625,8 +12701,10 @@ fn create_run_block(
         }
     }
     // A jump to the end of a loop: the end itself, which saves a step
-    // (the end of an `if` inside a `while`).
-    for instruction_index in joined_range.clone() {
+    // (the end of an `if` inside a `while`). From the last step back, so
+    // a jump to such a jump (an `if` that ends where another does) gets
+    // the end too.
+    for instruction_index in joined_range.clone().rev() {
         if let RunInstruction::JumpAlways { target_index } =
             run_instruction_items[instruction_index]
             && let Some(
@@ -12809,9 +12887,77 @@ fn create_run_block(
     join_arithmetic_pairs(&mut run_instruction_items, &joined_range, is_read_again);
     join_named_reads(&mut run_instruction_items, &joined_range, is_read_again);
     join_additions(&mut run_instruction_items, &joined_range, is_read_again);
+    join_addition_pairs(&mut run_instruction_items, &joined_range);
+    add_loop_entries(&mut run_instruction_items, &joined_range);
     mark_number_loops(&mut run_instruction_items, &joined_range);
     enter_loops_at_once(&mut run_instruction_items);
     run_instruction_items.into()
+}
+
+/// Two additions of a whole number in a row ([`RunInstruction::AddTwice`]).
+/// A pair takes the first two of three in a row; the third may start the
+/// next pair.
+fn join_addition_pairs(run_instruction_items: &mut [RunInstruction], joined_range: &Range<usize>) {
+    let mut first_index = joined_range.start;
+    while first_index + 1 < joined_range.end {
+        if let (Some((first_slot, first_number)), Some((second_slot, second_number))) = (
+            find_added_number(&run_instruction_items[first_index]),
+            find_added_number(&run_instruction_items[first_index + 1]),
+        ) {
+            run_instruction_items[first_index] = RunInstruction::AddTwice {
+                first_slot,
+                first_number,
+                second_slot,
+                second_number,
+            };
+            first_index += 2;
+        } else {
+            first_index += 1;
+        }
+    }
+}
+
+/// A jump to the test at the end of a loop whose body starts just after
+/// the jump, which is how a `while` starts: the test in its place
+/// ([`RunInstruction::EnterLoop`]), so going in takes one step, not two.
+fn add_loop_entries(run_instruction_items: &mut [RunInstruction], joined_range: &Range<usize>) {
+    for jump_index in joined_range.clone() {
+        let RunInstruction::JumpAlways { target_index } = run_instruction_items[jump_index] else {
+            continue;
+        };
+        let body_index = jump_index as u32 + 1;
+        // The test, and whether its jump goes into the body.
+        let loop_test = match run_instruction_items.get(target_index as usize) {
+            Some(&RunInstruction::JumpLoopEnd {
+                compare_test,
+                left_slot,
+                right_value,
+                then_step: SmallStep::OtherSteps,
+                else_index,
+                ..
+            }) if else_index == body_index => Some((compare_test, left_slot, right_value)),
+            test_step => CompareParts::find_compare(test_step)
+                .filter(|compare_parts| compare_parts.target_index == body_index)
+                .map(|compare_parts| {
+                    (
+                        compare_parts.compare_test,
+                        compare_parts.left_slot,
+                        compare_parts.right_value,
+                    )
+                }),
+        };
+        if let Some((compare_test, left_slot, right_value)) = loop_test
+            && !matches!(right_value, ComparedValue::ConstantText(_))
+            && target_index > body_index
+        {
+            run_instruction_items[jump_index] = RunInstruction::EnterLoop {
+                compare_test,
+                left_slot,
+                right_value,
+                test_index: target_index,
+            };
+        }
+    }
 }
 
 /// `$name = <number>;` and then the jump to the test of its loop,
@@ -15044,6 +15190,62 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
             bytecode_program.frame_items[0].variable_count,
             &[],
         )
+    }
+
+    /// The start of a `while` takes its test in one step, two additions in
+    /// a row are one step, and a jump to a jump to a loop's end is that
+    /// end; all of them with PHP's answers when other values come.
+    #[test]
+    fn joins_loop_entries_and_addition_pairs() {
+        let while_steps = create_script_steps(
+            b"<?php $t = 0; for ($i = 0; $i < 9; $i++) { $d = $i; while ($d > 0) { $t++; $d--; } } echo $t;",
+        );
+        assert!(while_steps.iter().any(|run_instruction| matches!(
+            run_instruction,
+            RunInstruction::EnterLoop {
+                right_value: ComparedValue::WholeNumber(0),
+                ..
+            }
+        )));
+        assert!(while_steps.iter().any(|run_instruction| matches!(
+            run_instruction,
+            RunInstruction::AddTwice {
+                first_number: 1,
+                second_number: -1,
+                ..
+            }
+        )));
+        // The `if` that ends where another does: no step jumps to a jump.
+        let if_steps = create_script_steps(
+            b"<?php $t = 0; for ($i = 0; $i < 9; $i++) { if ($i % 2) { $t++; } if ('') { $t = 9; } } echo $t;",
+        );
+        for run_instruction in &if_steps {
+            if let RunInstruction::JumpAlways { target_index } = run_instruction {
+                assert!(!matches!(
+                    if_steps[*target_index as usize],
+                    RunInstruction::JumpAlways { .. }
+                ));
+            }
+        }
+        for (script_source, php_output) in [
+            // A float, then a string, in the test of a `while`.
+            (
+                "<?php $n = 0; for ($i = 0; $i < 3; $i++) { $d = $i == 1 ? 2.5 : ($i == 2 ? '3' : 2); while ($d > 0) { $n++; $d--; } echo $d, ' '; } echo $n;",
+                "0 -0.5 0 8",
+            ),
+            // Two additions on a float, a string of digits, `null`, and
+            // past the largest whole number.
+            (
+                "<?php $a = 1; $b = 1; for ($i = 0; $i < 4; $i++) { if ($i == 1) { $a = 1.5; $b = '9'; } if ($i == 2) { $a = null; } if ($i == 3) { $b = PHP_INT_MAX; } $a++; $b++; echo $a, ' ', $b, ' '; }",
+                "2 2 2.5 10 1 11 2 9.2233720368548E+18 ",
+            ),
+        ] {
+            assert_eq!(
+                run_source_text(script_source).as_deref(),
+                Ok(php_output),
+                "{script_source}"
+            );
+        }
     }
 
     /// The last `if` of a loop, with what it and its `else` do, joins the

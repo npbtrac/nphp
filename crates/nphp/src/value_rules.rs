@@ -179,6 +179,51 @@ pub fn compare_values(
     }
 }
 
+/// `left <operator> right` on two whole numbers that strings of digits
+/// held, one or both (`5 == '5'`, `'03' < '10'`): equal or not as
+/// numbers, and never identical (a string is never identical to a whole
+/// number, and two strings are only with the same bytes, which is asked
+/// before this).
+#[inline(always)]
+pub fn compare_number_text(
+    comparison_operator: ComparisonOperator,
+    left_integer: i64,
+    right_integer: i64,
+) -> bool {
+    match comparison_operator {
+        ComparisonOperator::IsEqual => left_integer == right_integer,
+        ComparisonOperator::NotEqual => left_integer != right_integer,
+        ComparisonOperator::IsIdentical => false,
+        ComparisonOperator::NotIdentical => true,
+        ComparisonOperator::IsLess => left_integer < right_integer,
+        ComparisonOperator::IsLessOrEqual => left_integer <= right_integer,
+        ComparisonOperator::IsGreater => left_integer > right_integer,
+        ComparisonOperator::IsGreaterOrEqual => left_integer >= right_integer,
+    }
+}
+
+/// `left <operator> right` on two floats, or a whole number and a float
+/// (`is_same_type` false), as PHP compares them: as floats, and NAN equal
+/// to nothing.
+#[inline(always)]
+pub fn compare_float_pair(
+    comparison_operator: ComparisonOperator,
+    left_float: f64,
+    right_float: f64,
+    is_same_type: bool,
+) -> bool {
+    match comparison_operator {
+        ComparisonOperator::IsEqual => left_float == right_float,
+        ComparisonOperator::NotEqual => left_float != right_float,
+        ComparisonOperator::IsIdentical => is_same_type && left_float == right_float,
+        ComparisonOperator::NotIdentical => !(is_same_type && left_float == right_float),
+        ComparisonOperator::IsLess => left_float < right_float,
+        ComparisonOperator::IsLessOrEqual => left_float <= right_float,
+        ComparisonOperator::IsGreater => left_float > right_float,
+        ComparisonOperator::IsGreaterOrEqual => left_float >= right_float,
+    }
+}
+
 /// `left <operator> right` on two strings when it asks whether they are
 /// equal; `None` for `<` and the others.
 #[inline(always)]
@@ -1014,7 +1059,7 @@ pub fn parse_numeric_text(text_bytes: &[u8]) -> TextNumber {
 /// The whole number of a string of digits only, too few to pass 64 bits:
 /// most of the numbers in strings.
 #[inline(always)]
-fn read_digit_text(text_bytes: &[u8]) -> Option<i64> {
+pub fn read_digit_text(text_bytes: &[u8]) -> Option<i64> {
     if text_bytes.is_empty() || text_bytes.len() > 18 {
         return None;
     }
@@ -1521,6 +1566,18 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
         }
         (FloatNumber(left_float), FloatNumber(right_float)) => {
             compare_floats(left_float, right_float)
+        }
+        // A whole number against a string of digits, as `5 == '5'`: two
+        // whole numbers, with no step through the general rules below.
+        (IntegerNumber(left_integer), TextBytes(right_bytes))
+            if let Some(right_integer) = read_digit_text(right_bytes) =>
+        {
+            compare_ordered(left_integer, right_integer)
+        }
+        (TextBytes(left_bytes), IntegerNumber(right_integer))
+            if let Some(left_integer) = read_digit_text(left_bytes) =>
+        {
+            compare_ordered(left_integer, right_integer)
         }
         (NullValue, NullValue) => 0,
         // `null` against a string: equal to `''`, below any other.
@@ -4263,6 +4320,129 @@ mod value_rules_tests {
                     compare_values(ComparisonOperator::NotIdentical, left_view, right_view),
                     !compare_values(ComparisonOperator::IsIdentical, left_view, right_view)
                 );
+            }
+        }
+    }
+
+    /// The shorter ways (improvement 13.2) give what the rules give: a
+    /// whole number against a string of digits, two such strings, and a
+    /// float against a whole number.
+    #[test]
+    fn compares_digit_strings_as_the_rules_do() {
+        let operator_items = [
+            ComparisonOperator::IsEqual,
+            ComparisonOperator::NotEqual,
+            ComparisonOperator::IsIdentical,
+            ComparisonOperator::NotIdentical,
+            ComparisonOperator::IsLess,
+            ComparisonOperator::IsLessOrEqual,
+            ComparisonOperator::IsGreater,
+            ComparisonOperator::IsGreaterOrEqual,
+        ];
+        let number_items = [
+            0,
+            1,
+            5,
+            7,
+            -5,
+            10,
+            999_999_999_999_999_999,
+            i64::MAX,
+            i64::MIN,
+        ];
+        let text_items: [&[u8]; 9] = [
+            b"0",
+            b"00",
+            b"5",
+            b"05",
+            b"007",
+            b"10",
+            b"999999999999999999",
+            b"9999999999999999999",
+            b"9223372036854775807",
+        ];
+        for number_value in number_items {
+            for text_bytes in text_items {
+                let TextNumber::WholeText(text_number) = parse_numeric_text(text_bytes) else {
+                    panic!("{text_bytes:?} is a number");
+                };
+                let (number_view, parsed_view) = (
+                    ValueView::IntegerNumber(number_value),
+                    view_number(text_number),
+                );
+                assert_eq!(
+                    compare_loosely(number_view, ValueView::TextBytes(text_bytes)),
+                    compare_loosely(number_view, parsed_view),
+                    "{number_value} against {text_bytes:?}"
+                );
+                assert_eq!(
+                    compare_loosely(ValueView::TextBytes(text_bytes), number_view),
+                    compare_loosely(parsed_view, number_view),
+                    "{text_bytes:?} against {number_value}"
+                );
+                let Some(text_integer) = read_digit_text(text_bytes) else {
+                    continue;
+                };
+                for comparison_operator in operator_items {
+                    // A string is never identical to a whole number.
+                    let rules_answer = match comparison_operator {
+                        ComparisonOperator::IsIdentical => false,
+                        ComparisonOperator::NotIdentical => true,
+                        _ => compare_values(comparison_operator, number_view, parsed_view),
+                    };
+                    assert_eq!(
+                        compare_number_text(comparison_operator, number_value, text_integer),
+                        rules_answer,
+                        "{number_value} {comparison_operator:?} {text_bytes:?}"
+                    );
+                    assert_eq!(
+                        compare_values(
+                            comparison_operator,
+                            number_view,
+                            ValueView::TextBytes(text_bytes)
+                        ),
+                        rules_answer,
+                        "{number_value} {comparison_operator:?} {text_bytes:?}"
+                    );
+                }
+            }
+        }
+        for float_value in [
+            0.0,
+            -0.0,
+            0.5,
+            5.0,
+            f64::NAN,
+            f64::INFINITY,
+            -f64::INFINITY,
+            9.3e18,
+        ] {
+            for number_value in [0, 5, -5, i64::MAX] {
+                for comparison_operator in operator_items {
+                    assert_eq!(
+                        compare_float_pair(
+                            comparison_operator,
+                            number_value as f64,
+                            float_value,
+                            false
+                        ),
+                        compare_values(
+                            comparison_operator,
+                            ValueView::IntegerNumber(number_value),
+                            ValueView::FloatNumber(float_value)
+                        ),
+                        "{number_value} {comparison_operator:?} {float_value}"
+                    );
+                    assert_eq!(
+                        compare_float_pair(comparison_operator, float_value, float_value, true),
+                        compare_values(
+                            comparison_operator,
+                            ValueView::FloatNumber(float_value),
+                            ValueView::FloatNumber(float_value)
+                        ),
+                        "{float_value} {comparison_operator:?} itself"
+                    );
+                }
             }
         }
     }

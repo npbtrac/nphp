@@ -868,9 +868,10 @@ fn keep_small_program() {
         // the pages it runs.
         // Epic 16, story 2 adds PHP's reports of errors, with their
         // stack traces. Epic 17 adds a string's characters and parts, and
-        // faster comparisons (14 KB); this script runs none of them, so its
-        // memory stays at about 160 KB.
-        program_bytes.len() < 144 * 1024,
+        // faster comparisons (14 KB); improvement 13.2 shorter ways for a
+        // whole number against a string of digits or a float (1 KB). This
+        // script runs none of them, so its memory stays at about 160 KB.
+        program_bytes.len() < 148 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );

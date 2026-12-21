@@ -9,6 +9,21 @@ use super::{
 };
 use crate::value_rules::NumberValue;
 
+/// Adds a whole number to a slot's; `false`, with nothing done, for any
+/// other value or a sum past them.
+#[inline(always)]
+fn add_whole_number(slot_cells: &mut [ScriptValue], target_slot: u32, added_number: i32) -> bool {
+    match &mut slot_cells[target_slot as usize] {
+        ScriptValue::IntegerNumber(target_number)
+            if let Some(sum_number) = target_number.checked_add(i64::from(added_number)) =>
+        {
+            *target_number = sum_number;
+            true
+        }
+        _ => false,
+    }
+}
+
 /// A slot's whole number, if it has one.
 #[inline(always)]
 fn read_integer(slot_cells: &[ScriptValue], slot_index: u32) -> Option<i64> {
@@ -114,9 +129,12 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
                 | RunInstruction::CopySlot { .. }
                 | RunInstruction::JumpIfBelow { .. }
                 | RunInstruction::JumpCompareNumber { .. }
+                | RunInstruction::EnterLoop { .. }
                 | RunInstruction::JumpCompareSlots { .. },
             ) => step_index + 1,
-            Some(RunInstruction::RandomAdd { .. }) => step_index + 2,
+            Some(RunInstruction::RandomAdd { .. } | RunInstruction::AddTwice { .. }) => {
+                step_index + 2
+            }
             Some(&RunInstruction::AddChain { slot_count, .. }) => {
                 step_index + slot_count as usize - 1
             }
@@ -292,6 +310,22 @@ pub(super) fn run_number_steps<'run>(
                 };
                 write_number(slot_cells, target_slot, number_value);
             }
+            RunInstruction::AddTwice {
+                first_slot,
+                first_number,
+                second_slot,
+                second_number,
+            } => {
+                if !add_whole_number(slot_cells, first_slot, first_number) {
+                    break;
+                }
+                if !add_whole_number(slot_cells, second_slot, second_number) {
+                    // The second step, as it is, in the interpreter's loop.
+                    left_steps = next_steps;
+                    break;
+                }
+                skip_next!();
+            }
             RunInstruction::StepAlone {
                 step_direction,
                 variable_slot,
@@ -363,6 +397,16 @@ pub(super) fn run_number_steps<'run>(
                     target_index
                 );
             }
+            RunInstruction::EnterLoop {
+                compare_test,
+                left_slot,
+                right_value,
+                test_index,
+            } => match right_value.test_numbers(slot_cells, left_slot, compare_test.jump_mask) {
+                Some(true) => {}
+                Some(false) => go_to!(test_index + 1),
+                None => break,
+            },
             RunInstruction::JumpCompareSlots {
                 jump_mask,
                 left_slot,
