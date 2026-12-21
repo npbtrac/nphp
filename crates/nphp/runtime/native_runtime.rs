@@ -1046,6 +1046,18 @@ pub unsafe extern "C" fn nphp_join_parts(
 /// Both are cells with values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_compare_values(left_cell: *const ValueCell, right_cell: *const ValueCell) -> i64 {
+    // Two floats, or a whole number and a float: as PHP's
+    // `ZEND_THREEWAY_COMPARE`, 1 when either is NAN.
+    // Safety: the code checked that both cells have values.
+    if let Some((left_float, right_float, _)) = unsafe { read_float_pair(left_cell, right_cell) } {
+        return if left_float == right_float {
+            0
+        } else if left_float < right_float {
+            -1
+        } else {
+            1
+        };
+    }
     // Safety: the code checked that both cells have values.
     i64::from(unsafe { value_rules::compare_loosely(view_cell(left_cell), view_cell(right_cell)) })
 }
@@ -1077,6 +1089,17 @@ pub unsafe extern "C" fn nphp_compare_with(
             // `==`, `===` and their opposites have routines of their own.
             _ => {}
         }
+    // Safety: as above.
+    } else if let Some((left_number, right_number)) = unsafe { read_number_text(left_cell, right_cell) } {
+        return u64::from(value_rules::compare_number_text(comparison_operator, left_number, right_number));
+    // Safety: as above.
+    } else if let Some((left_float, right_float, is_same_type)) = unsafe { read_float_pair(left_cell, right_cell) } {
+        return u64::from(value_rules::compare_float_pair(
+            comparison_operator,
+            left_float,
+            right_float,
+            is_same_type,
+        ));
     }
     // Safety: as above.
     u64::from(unsafe {
@@ -1101,9 +1124,56 @@ pub unsafe extern "C" fn nphp_is_equal(left_cell: *const ValueCell, right_cell: 
         if value_rules::is_word_text(left_bytes) || value_rules::is_word_text(right_bytes) {
             return 0;
         }
+    // Safety: as above.
+    } else if let Some((left_number, right_number)) = unsafe { read_number_text(left_cell, right_cell) } {
+        return u64::from(left_number == right_number);
+    // Safety: as above.
+    } else if let Some((left_float, right_float, _)) = unsafe { read_float_pair(left_cell, right_cell) } {
+        return u64::from(left_float == right_float);
     }
     // Safety: as above.
     unsafe { check_equal_generally(left_cell, right_cell) }
+}
+
+/// A whole number and a string of digits, as in `5 == '5'`, as two whole
+/// numbers in their order: `None` for any other pair. They compare as
+/// these numbers do, with no step through the general rules.
+///
+/// # Safety
+/// Both are cells with values.
+#[inline(always)]
+unsafe fn read_number_text(left_cell: *const ValueCell, right_cell: *const ValueCell) -> Option<(i64, i64)> {
+    let read_digits = |text_cell: *const ValueCell| {
+        // Safety: the cell is tagged as a string.
+        match unsafe { view_cell(text_cell) } {
+            value_rules::ValueView::TextBytes(text_bytes) => value_rules::read_digit_text(text_bytes),
+            _ => None,
+        }
+    };
+    // Safety: the caller's promise.
+    let read_number = |number_cell: *const ValueCell| unsafe { (*number_cell).cell_payload as i64 };
+    match (value_cells::read_tag(left_cell), value_cells::read_tag(right_cell)) {
+        (INTEGER_TAG, TEXT_TAG) => Some((read_number(left_cell), read_digits(right_cell)?)),
+        (TEXT_TAG, INTEGER_TAG) => Some((read_digits(left_cell)?, read_number(right_cell))),
+        _ => None,
+    }
+}
+
+/// Two floats (`true`: the same type), or a whole number and a float
+/// (`false`), as two floats in their order: `None` for any other pair.
+///
+/// # Safety
+/// Both are cells.
+#[inline(always)]
+unsafe fn read_float_pair(left_cell: *const ValueCell, right_cell: *const ValueCell) -> Option<(f64, f64, bool)> {
+    // Safety: the caller's promise.
+    let (left_payload, right_payload) = unsafe { ((*left_cell).cell_payload, (*right_cell).cell_payload) };
+    match (value_cells::read_tag(left_cell), value_cells::read_tag(right_cell)) {
+        (FLOAT_TAG, FLOAT_TAG) => Some((f64::from_bits(left_payload), f64::from_bits(right_payload), true)),
+        (INTEGER_TAG, FLOAT_TAG) => Some((left_payload as i64 as f64, f64::from_bits(right_payload), false)),
+        (FLOAT_TAG, INTEGER_TAG) => Some((f64::from_bits(left_payload), right_payload as i64 as f64, false)),
+        _ => None,
+    }
 }
 
 /// `left == right` by the rules.
