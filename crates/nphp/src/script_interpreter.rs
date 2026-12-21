@@ -378,6 +378,9 @@ struct PreparedProgram {
     run_block_items: Vec<Box<[RunInstruction]>>,
     /// What a direct call needs of each function, by its index.
     direct_call_items: Vec<Option<DirectCall>>,
+    /// The steps of the light functions ([`find_light_program`]), when it
+    /// has any: most code from `eval` has none, and takes no room for them.
+    light_program: Option<Box<LightProgram>>,
     /// The values written in the program, by constant index, then the
     /// texts of its place paths.
     constant_values: Vec<ScriptValue>,
@@ -411,7 +414,10 @@ impl PreparedProgram {
             .run_block_items
             .iter()
             .map(|run_block| size_of::<Box<[RunInstruction]>>() + size_of_val(&**run_block))
-            .sum();
+            .sum::<usize>()
+            + self.light_program.as_ref().map_or(0, |light_program| {
+                size_of::<LightProgram>() + light_program.count_bytes()
+            });
         let program_bytes = match shares_program {
             true => 0,
             false => {
@@ -477,7 +483,7 @@ fn prepare_bytecode(
         }))
         // The last is what a value that isn't there counts as.
         .chain([ScriptValue::NullValue])
-        .collect();
+        .collect::<Vec<_>>();
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
     let run_block_items = bytecode_program
         .block_items
@@ -510,7 +516,14 @@ fn prepare_bytecode(
             }
             run_instruction_items
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // The script's own code is never light: code with no function, as
+    // most code from `eval` is, has nothing to look for.
+    let (light_program, run_block_items) = if run_block_items.len() < 2 {
+        (None, run_block_items)
+    } else {
+        add_light_program(&bytecode_program, run_block_items, &constant_values)
+    };
     // `constant_values` has them.
     bytecode_program.constant_items = Vec::new();
     PreparedProgram {
@@ -518,8 +531,34 @@ fn prepare_bytecode(
         bytecode_program,
         run_block_items,
         direct_call_items,
+        light_program,
         constant_values,
     }
+}
+
+/// The light functions of a program with functions ([`find_light_program`]),
+/// and its blocks with their calls to them marked. Kept out of
+/// [`prepare_bytecode`]: inlined there, it made the code every new `eval`
+/// runs three times larger.
+#[cold]
+#[inline(never)]
+fn add_light_program(
+    bytecode_program: &BytecodeProgram,
+    run_block_items: Vec<Box<[RunInstruction]>>,
+    constant_values: &[ScriptValue],
+) -> (Option<Box<LightProgram>>, Vec<Box<[RunInstruction]>>) {
+    let light_program = find_light_program(bytecode_program, &run_block_items, constant_values);
+    if light_program.light_steps.is_empty() {
+        return (None, run_block_items);
+    }
+    let run_block_items = run_block_items
+        .into_iter()
+        .map(|mut run_instruction_items| {
+            mark_light_calls(&mut run_instruction_items, &light_program, bytecode_program);
+            run_instruction_items
+        })
+        .collect();
+    (Some(Box::new(light_program)), run_block_items)
 }
 
 /// The cells of the first file's own code. A temporary value is always
@@ -556,6 +595,8 @@ fn create_interpreter<'run>(
         bytecode_program,
         run_block_items: &prepared_program.run_block_items,
         direct_call_items: &prepared_program.direct_call_items,
+        light_program: prepared_program.light_program.as_deref(),
+        handed_place: (0, 0),
         slot_cells,
         constant_values,
         random_source,
@@ -1765,17 +1806,74 @@ fn describe_name_failure(name_failure: NameFailure<'_>) -> InstructionFailure {
 }
 
 /// A call that runs: where its caller goes on, and the caller's frame.
+///
+/// Every field is a whole word, two numbers in one where they are small:
+/// a record of 4-byte parts is built on the stack in parts and then
+/// copied into the list in 16-byte pieces, and the processor makes each
+/// piece wait about 15 cycles for parts that are not yet in memory.
 struct CallRecord<'run> {
-    /// The block of the function called, for a stack trace.
-    callee_block: u32,
-    /// The instruction a stack trace shows as the place of a call made
-    /// for this interpreter (an error handler's: where the warning is).
-    shown_place: Option<(u32, u32)>,
     caller_cells: Vec<ScriptValue>,
-    target_slot: u32,
-    return_block: u32,
-    return_index: u32,
     return_items: &'run [RunInstruction],
+    /// The block the caller goes on in (high half) and the index there.
+    return_place: u64,
+    /// The block of the function called, for a stack trace (high half),
+    /// and the caller's slot that gets the value the function gives.
+    callee_target: u64,
+    /// The instruction a stack trace shows as the place of a call made
+    /// for this interpreter (an error handler's: where the warning is),
+    /// its block plus 1 in the high half; 0 when there is none.
+    shown_place: u64,
+}
+
+impl<'run> CallRecord<'run> {
+    #[inline(always)]
+    fn create_record(
+        (callee_block, target_slot): (u32, u32),
+        shown_place: Option<(u32, u32)>,
+        caller_cells: Vec<ScriptValue>,
+        (return_block, return_index, return_items): (u32, u32, &'run [RunInstruction]),
+    ) -> CallRecord<'run> {
+        CallRecord {
+            caller_cells,
+            return_items,
+            return_place: join_halves(return_block, return_index),
+            callee_target: join_halves(callee_block, target_slot),
+            shown_place: shown_place.map_or(0, |(shown_block, shown_index)| {
+                join_halves(shown_block + 1, shown_index)
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn read_callee_block(&self) -> u32 {
+        (self.callee_target >> 32) as u32
+    }
+
+    #[inline(always)]
+    fn read_target_slot(&self) -> u32 {
+        self.callee_target as u32
+    }
+
+    #[inline(always)]
+    fn read_return_block(&self) -> usize {
+        (self.return_place >> 32) as usize
+    }
+
+    #[inline(always)]
+    fn read_return_index(&self) -> usize {
+        self.return_place as u32 as usize
+    }
+
+    fn read_shown_place(&self) -> Option<(u32, u32)> {
+        (self.shown_place != 0)
+            .then(|| ((self.shown_place >> 32) as u32 - 1, self.shown_place as u32))
+    }
+}
+
+/// Two 32-bit numbers in one word, the first in the high half.
+#[inline(always)]
+fn join_halves(high_half: u32, low_half: u32) -> u64 {
+    (u64::from(high_half) << 32) | u64::from(low_half)
 }
 
 /// A call started and not yet run: the function, and its frame, which
@@ -2356,6 +2454,21 @@ enum RunInstruction {
         kept_count_slot: u32,
         target_slot: u32,
         finish_index: u32,
+    },
+    /// A [`RunInstruction::CallDirect`] of a light function, with a value
+    /// for each parameter and no more ([`find_light_program`]): it runs in
+    /// [`ScriptInterpreter::run_light_call`], with the light functions it
+    /// calls.
+    CallLight {
+        function_block: u32,
+        frame_size: u32,
+        argument_slots: [u32; MAX_DIRECT_ARGUMENTS],
+        argument_kinds: u8,
+        argument_count: u8,
+        target_slot: u32,
+        finish_index: u32,
+        /// Where its steps start in [`LightProgram::light_steps`].
+        function_start: u32,
     },
     /// A constant read by its plain name ([`CodeInstruction::ReadConstant`]):
     /// from its cache, without leaving the loop, once it was read there.
@@ -3405,6 +3518,11 @@ struct ScriptInterpreter<'run> {
     /// What a direct call needs of each function, by its index: a call
     /// by name takes it too ([`RunInstruction::CallFoundSlots`]).
     direct_call_items: &'run [Option<DirectCall>],
+    /// The steps of the light functions, when there are any.
+    light_program: Option<&'run LightProgram>,
+    /// Where the usual loop goes on after light calls were handed back
+    /// to it ([`LightExit::HandedBack`]): a block, and an index there.
+    handed_place: (usize, usize),
     /// The value of each variable and temporary value, by slot.
     slot_cells: Vec<ScriptValue>,
     /// The values written in the script, by constant index.
@@ -3807,8 +3925,7 @@ impl<'run> ScriptInterpreter<'run> {
             .call_record_items
             .last_mut()
             .expect("a call that is entered has its record");
-        call_record.return_block = return_block as u32;
-        call_record.return_index = return_index as u32;
+        call_record.return_place = join_halves(return_block as u32, return_index as u32);
         call_record.return_items = return_items;
     }
 
@@ -3860,28 +3977,35 @@ impl<'run> ScriptInterpreter<'run> {
         if callee_cells.len() != frame_size {
             fit_spare_frame(&mut callee_cells, frame_size);
         }
+        // Each kind written where it is made: one value made for every
+        // kind is built on the stack in parts and then copied whole, and
+        // the processor makes the copy wait for the parts.
         for (argument_index, (callee_cell, &argument_number)) in
             callee_cells.iter_mut().zip(passed_slots).enumerate()
         {
-            *callee_cell = match (argument_kinds >> (2 * argument_index)) & 3 {
-                SLOT_KIND => self.slot_cells[argument_number as usize].clone(),
-                NUMBER_KIND => ScriptValue::IntegerNumber(i64::from(argument_number as i32)),
-                _ => copy_constant_value(self.constant_values, argument_number),
-            };
+            match (argument_kinds >> (2 * argument_index)) & 3 {
+                SLOT_KIND => match self.slot_cells[argument_number as usize] {
+                    ScriptValue::IntegerNumber(integer_value) => {
+                        *callee_cell = ScriptValue::IntegerNumber(integer_value);
+                    }
+                    ref other_value => *callee_cell = other_value.clone(),
+                },
+                NUMBER_KIND => {
+                    *callee_cell = ScriptValue::IntegerNumber(i64::from(argument_number as i32));
+                }
+                _ => *callee_cell = copy_constant_value(self.constant_values, argument_number),
+            }
         }
         self.frame_memory_bytes = frame_memory_bytes;
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
-        self.call_record_items.push(CallRecord {
-            callee_block: function_block,
-            shown_place: None,
+        self.call_record_items.push(CallRecord::create_record(
+            (function_block, target_slot),
+            None,
             caller_cells,
-            target_slot,
-            return_block: return_block as u32,
-            return_index: return_index as u32,
-            return_items,
-        });
+            (return_block as u32, return_index as u32, return_items),
+        ));
         true
     }
 
@@ -3982,15 +4106,12 @@ impl<'run> ScriptInterpreter<'run> {
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
-        self.call_record_items.push(CallRecord {
-            callee_block: function_block,
-            shown_place: None,
+        self.call_record_items.push(CallRecord::create_record(
+            (function_block, target_slot),
+            None,
             caller_cells,
-            target_slot,
-            return_block: return_block as u32,
-            return_index: return_index as u32,
-            return_items,
-        });
+            (return_block as u32, return_index as u32, return_items),
+        ));
         Ok(())
     }
 
@@ -4038,18 +4159,16 @@ impl<'run> ScriptInterpreter<'run> {
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
-        self.call_record_items.push(CallRecord {
-            callee_block: direct_call.function_block,
-            shown_place: self
-                .shown_call_place
-                .take()
-                .map(|(shown_block, shown_index)| (shown_block as u32, shown_index as u32)),
-            target_slot: caller_cells.len() as u32 - 1,
+        let shown_place = self
+            .shown_call_place
+            .take()
+            .map(|(shown_block, shown_index)| (shown_block as u32, shown_index as u32));
+        self.call_record_items.push(CallRecord::create_record(
+            (direct_call.function_block, caller_cells.len() as u32 - 1),
+            shown_place,
             caller_cells,
-            return_block: 0,
-            return_index: 0,
-            return_items: &[],
-        });
+            (0, 0, &[]),
+        ));
         true
     }
 
@@ -4122,15 +4241,12 @@ impl<'run> ScriptInterpreter<'run> {
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
-        self.call_record_items.push(CallRecord {
-            callee_block: direct_call.function_block,
-            shown_place: None,
+        self.call_record_items.push(CallRecord::create_record(
+            (direct_call.function_block, target_slot),
+            None,
             caller_cells,
-            target_slot,
-            return_block: return_block as u32,
-            return_index: return_index as u32,
-            return_items,
-        });
+            (return_block as u32, return_index as u32, return_items),
+        ));
         Some(direct_call.function_block as usize)
     }
 
@@ -4263,6 +4379,11 @@ impl<'run> ScriptInterpreter<'run> {
             .call_record_items
             .pop()
             .expect("a function that ends has its record");
+        let (target_slot, return_block, return_index) = (
+            call_record.read_target_slot(),
+            call_record.read_return_block(),
+            call_record.read_return_index(),
+        );
         let callee_cells = core::mem::replace(&mut self.slot_cells, call_record.caller_cells);
         if let Some(named_scope) = self.named_scope_items.last()
             && named_scope.call_depth >= self.call_depth
@@ -4273,12 +4394,197 @@ impl<'run> ScriptInterpreter<'run> {
         self.frame_slot_count -= callee_cells.len();
         self.release_frame_memory(callee_cells.len());
         self.keep_spare_frame(callee_cells);
-        self.write_slot(call_record.target_slot, return_value);
-        (
-            call_record.return_block as usize,
-            call_record.return_items,
-            call_record.return_index as usize,
-        )
+        self.write_slot(target_slot, return_value);
+        (return_block, call_record.return_items, return_index)
+    }
+
+    /// A call of a light function ([`find_light_program`]) and the light
+    /// calls it makes, each a call of [`run_light_frame`] with its frame
+    /// on the stack, every value one that holds no memory. The counts of
+    /// calls and of frames' memory stay what they were: the calls go on
+    /// the usual way before a limit, or before the memory counted ahead
+    /// for frames is used (one room of bytes, less than each). Anything
+    /// a light step does not do (a value that is not a whole number, a
+    /// variable with no value, the time limit) goes back to the usual
+    /// loop before that step runs, with the usual frames and records
+    /// ([`Self::hand_back_light`]).
+    #[inline(never)]
+    fn run_light_call(
+        &mut self,
+        call_instruction: &RunInstruction,
+        caller_block: usize,
+        caller_items: &'run [RunInstruction],
+        return_index: usize,
+    ) -> LightExit {
+        const SLOT_KIND: u8 = ArgumentKind::FromSlot as u8;
+        const NUMBER_KIND: u8 = ArgumentKind::WrittenNumber as u8;
+        const FRAME_SLOT_LIMIT: u64 = (FRAME_MEMORY_SIZE - 1024 * 1024) / SLOT_SIZE;
+        let &RunInstruction::CallLight {
+            frame_size,
+            argument_slots,
+            argument_kinds,
+            argument_count,
+            target_slot: entry_target,
+            function_start,
+            ..
+        } = call_instruction
+        else {
+            return LightExit::NotStarted;
+        };
+        // A call is marked light only when the program has light steps.
+        let Some(light_program) = self.light_program else {
+            return LightExit::NotStarted;
+        };
+        let frame_bytes = find_frame_bytes(frame_size as usize);
+        // Each frame takes at least CALL_FRAME_SIZE bytes, and SLOT_SIZE
+        // for each slot: one room is less than every limit.
+        let call_room = MAX_CALL_DEPTH
+            .saturating_sub(self.call_depth)
+            .min(MAX_LIGHT_DEPTH);
+        let byte_room = (self.frame_reserved_bytes - self.frame_memory_bytes)
+            .min(FRAME_SLOT_LIMIT.saturating_sub(self.frame_slot_count as u64) * SLOT_SIZE)
+            .min(u64::from(call_room) * crate::script_memory::CALL_FRAME_SIZE);
+        let function_start = function_start as usize;
+        if byte_room < frame_bytes
+            || frame_size as usize > LIGHT_SLOT_COUNT
+            || crate::script_clock::is_time_pending()
+        {
+            return LightExit::NotStarted;
+        }
+        let mut light_cells = [LightCell::NO_VALUE; LIGHT_SLOT_COUNT];
+        for argument_index in 0..usize::from(argument_count) {
+            let argument_number = argument_slots[argument_index];
+            let argument_cell = match (argument_kinds >> (2 * argument_index)) & 3 {
+                SLOT_KIND => LightCell::find_cell(&self.slot_cells[argument_number as usize]),
+                NUMBER_KIND => Some(LightCell::create_whole(i64::from(argument_number as i32))),
+                _ => self
+                    .constant_values
+                    .get(argument_number as usize)
+                    .and_then(LightCell::find_cell),
+            };
+            let Some(argument_cell) = argument_cell else {
+                return LightExit::NotStarted;
+            };
+            light_cells[argument_index & (LIGHT_SLOT_COUNT - 1)] = argument_cell;
+        }
+        let mut light_context = LightContext {
+            handed_items: Vec::new(),
+        };
+        let return_cell = run_light_frame(
+            &mut light_context,
+            &light_program.light_steps,
+            function_start,
+            &mut light_cells,
+            byte_room - frame_bytes,
+        );
+        if return_cell.cell_kind != LightCell::STOP_KIND {
+            self.write_slot(entry_target, return_cell.create_value());
+            return LightExit::CallReturned;
+        }
+        self.handed_place = self.hand_back_light(
+            &light_context.handed_items,
+            entry_target,
+            (caller_block, caller_items, return_index),
+        );
+        LightExit::HandedBack
+    }
+
+    /// A [`RunInstruction::CallLight`] that did not start: the usual
+    /// [`Self::start_direct_call`], which gives the function's block.
+    #[cold]
+    #[inline(never)]
+    fn start_unlit_call(
+        &mut self,
+        call_instruction: &RunInstruction,
+        caller_block: usize,
+        caller_items: &'run [RunInstruction],
+        return_index: usize,
+    ) -> Result<usize, (InstructionFailure, usize)> {
+        let &RunInstruction::CallLight {
+            function_block,
+            frame_size,
+            argument_slots,
+            argument_kinds,
+            argument_count,
+            target_slot,
+            ..
+        } = call_instruction
+        else {
+            unreachable!("only a light call")
+        };
+        self.start_direct_call(
+            (
+                function_block,
+                frame_size,
+                argument_slots,
+                argument_kinds,
+                (argument_count, argument_count, u32::MAX),
+                target_slot,
+            ),
+            (caller_block, caller_items, return_index),
+        )?;
+        Ok(function_block as usize)
+    }
+
+    /// The light calls that stopped become usual ones: a frame and a
+    /// [`CallRecord`] each, as [`Self::start_slot_call`] would have made
+    /// them, counted as it counts them, the innermost's frame the one
+    /// that runs. Gives the place the usual loop goes on at.
+    #[cold]
+    #[inline(never)]
+    fn hand_back_light(
+        &mut self,
+        handed_items: &[HandedFrame],
+        entry_target: u32,
+        (caller_block, caller_items, return_index): (usize, &'run [RunInstruction], usize),
+    ) -> (usize, usize) {
+        let mut caller_cells = core::mem::take(&mut self.slot_cells);
+        let mut record_place = (caller_block as u32, return_index as u32, caller_items);
+        let mut target_slot = entry_target;
+        let mut run_place = (caller_block, return_index);
+        // From the outermost call in.
+        for (handed_index, handed_frame) in handed_items.iter().enumerate().rev() {
+            let (block_index, step_index) = self
+                .light_program
+                .expect("light frames were handed back")
+                .find_place(handed_frame.step_index as usize);
+            let frame_size = self.bytecode_program.frame_items
+                [self.bytecode_program.block_items[block_index].frame_index]
+                .slot_count as usize;
+            self.call_depth += 1;
+            self.frame_slot_count += frame_size;
+            self.frame_memory_bytes += find_frame_bytes(frame_size);
+            self.call_record_items.push(CallRecord::create_record(
+                (block_index as u32, target_slot),
+                None,
+                caller_cells,
+                record_place,
+            ));
+            let mut frame_cells = self.spare_frame_items.pop().unwrap_or_default();
+            frame_cells.clear();
+            frame_cells.extend(
+                handed_frame.light_cells[..frame_size.min(LIGHT_SLOT_COUNT)]
+                    .iter()
+                    .map(|light_cell| light_cell.create_value()),
+            );
+            frame_cells.resize(frame_size, ScriptValue::NoValue);
+            let run_items: &'run [RunInstruction] = &self.run_block_items[block_index];
+            if handed_index == 0 {
+                caller_cells = Vec::new();
+                self.slot_cells = frame_cells;
+                self.running_block = block_index;
+                run_place = (block_index, step_index);
+                break;
+            }
+            caller_cells = frame_cells;
+            record_place = (block_index as u32, step_index as u32, run_items);
+            target_slot = handed_frame.target_slot;
+        }
+        if handed_items.is_empty() {
+            // Never: a light call that stops hands back its frame.
+            self.slot_cells = caller_cells;
+        }
+        run_place
     }
 
     /// Runs a block's instructions from `instruction_index` to its end,
@@ -4425,6 +4731,21 @@ impl<'run> ScriptInterpreter<'run> {
                         self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
                         go_next!()
                     }
+                    // A comparison's `true` or `false` counts as 1 or 0, with
+                    // no message.
+                    (
+                        ScriptValue::IntegerNumber(whole_number),
+                        ScriptValue::BooleanValue(truth_value),
+                    )
+                    | (
+                        ScriptValue::BooleanValue(truth_value),
+                        ScriptValue::IntegerNumber(whole_number),
+                    ) if let Some(sum_number) =
+                        whole_number.checked_add(i64::from(*truth_value)) =>
+                    {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                        go_next!()
+                    }
                     (left_value, right_value)
                         if let Some(number_value) = compute_floats(
                             ArithmeticOperator::AddOperator,
@@ -4474,6 +4795,22 @@ impl<'run> ScriptInterpreter<'run> {
                         &self.slot_cells[left_slot as usize],
                         &self.slot_cells[right_slot as usize],
                     ) =>
+                    {
+                        self.write_number(target_slot, number_value);
+                        go_next!()
+                    }
+                    // `true` and `false` with a whole number: 1 and 0.
+                    _ if matches!(
+                        arithmetic_operator,
+                        ArithmeticOperator::AddOperator
+                            | ArithmeticOperator::SubtractOperator
+                            | ArithmeticOperator::MultiplyOperator
+                    ) && let Some(left_number) =
+                        read_whole_value(&self.slot_cells[left_slot as usize])
+                        && let Some(right_number) =
+                            read_whole_value(&self.slot_cells[right_slot as usize])
+                        && let Some(number_value) =
+                            compute_integers(arithmetic_operator, left_number, right_number) =>
                     {
                         self.write_number(target_slot, number_value);
                         go_next!()
@@ -4935,6 +5272,37 @@ impl<'run> ScriptInterpreter<'run> {
                         ),
                     ) {
                         Ok(()) => go_into_block!(function_block as usize),
+                        Err((instruction_failure, failure_index)) => {
+                            left_items = run_instruction_items[failure_index + 1..].iter();
+                            Err(instruction_failure)
+                        }
+                    }
+                }
+                RunInstruction::CallLight { finish_index, .. } => {
+                    let return_index = finish_index as usize + 1;
+                    match self.run_light_call(
+                        run_instruction,
+                        block_index,
+                        run_instruction_items,
+                        return_index,
+                    ) {
+                        LightExit::CallReturned => go_to!(return_index),
+                        LightExit::HandedBack => {
+                            let run_index;
+                            (block_index, run_index) = self.handed_place;
+                            run_instruction_items = &self.run_block_items[block_index];
+                            left_items = run_instruction_items[run_index..].iter();
+                            continue 'step_loop;
+                        }
+                        LightExit::NotStarted => {}
+                    }
+                    match self.start_unlit_call(
+                        run_instruction,
+                        block_index,
+                        run_instruction_items,
+                        return_index,
+                    ) {
+                        Ok(function_block) => go_into_block!(function_block),
                         Err((instruction_failure, failure_index)) => {
                             left_items = run_instruction_items[failure_index + 1..].iter();
                             Err(instruction_failure)
@@ -8679,18 +9047,16 @@ impl<'run> ScriptInterpreter<'run> {
             .expect("a call that started has a function");
         let caller_cells = core::mem::replace(&mut self.slot_cells, pending_call.slot_cells);
         self.call_depth += 1;
-        self.call_record_items.push(CallRecord {
-            callee_block: block_index as u32,
-            shown_place: self
-                .shown_call_place
-                .take()
-                .map(|(shown_block, shown_index)| (shown_block as u32, shown_index as u32)),
+        let shown_place = self
+            .shown_call_place
+            .take()
+            .map(|(shown_block, shown_index)| (shown_block as u32, shown_index as u32));
+        self.call_record_items.push(CallRecord::create_record(
+            (block_index as u32, target_slot),
+            shown_place,
             caller_cells,
-            target_slot,
-            return_block: 0,
-            return_index: 0,
-            return_items: &[],
-        });
+            (0, 0, &[]),
+        ));
         Err(InstructionFailure::EnterFunction(block_index))
     }
 
@@ -9197,7 +9563,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let function_block = self
                     .call_record_items
                     .last()
-                    .map_or(0, |call_record| call_record.callee_block as usize);
+                    .map_or(0, |call_record| call_record.read_callee_block() as usize);
                 self.run_entered_call(function_block, true)
             } else {
                 self.slot_cells.pop();
@@ -9654,7 +10020,7 @@ impl<'run> ScriptInterpreter<'run> {
                 None => &self.slot_cells,
             };
             let frame_index =
-                bytecode_program.block_items[call_record.callee_block as usize].frame_index;
+                bytecode_program.block_items[call_record.read_callee_block() as usize].frame_index;
             let function_index = bytecode_program.frame_items[frame_index]
                 .function_index
                 .expect("a call runs a function");
@@ -9688,13 +10054,15 @@ impl<'run> ScriptInterpreter<'run> {
             // shows.
             let call_place = if !call_record.return_items.is_empty() {
                 Some(self.find_instruction_place(
-                    call_record.return_block as usize,
-                    call_record.return_index as usize - 1,
+                    call_record.read_return_block(),
+                    call_record.read_return_index() - 1,
                 ))
             } else {
-                call_record.shown_place.map(|(shown_block, shown_index)| {
-                    self.find_instruction_place(shown_block as usize, shown_index as usize)
-                })
+                call_record
+                    .read_shown_place()
+                    .map(|(shown_block, shown_index)| {
+                        self.find_instruction_place(shown_block as usize, shown_index as usize)
+                    })
             };
             fatal_report.frame_items.push(TraceFrame {
                 call_place,
@@ -9859,13 +10227,13 @@ pub(crate) fn run_eval_in(
                 if let Some(kept_program) = kept_program {
                     break 'find_program (kept_program, ScriptValue::NullValue);
                 }
-                let code_name = name_eval_code(eval_place.file_name, eval_place.line_number);
-                let code_path = name_eval_code(eval_place.file_path, eval_place.line_number);
+                let (code_names, name_length) = name_eval_code(eval_place);
+                let (code_name, code_path) = code_names.split_at(name_length);
                 let direct_program = read_direct_program(
                     code_bytes,
                     true,
-                    &code_name,
-                    (&code_path, &code_path),
+                    code_name,
+                    (code_path, code_path),
                     scope_names,
                 );
                 let mut prepared_program = match direct_program {
@@ -9873,8 +10241,8 @@ pub(crate) fn run_eval_in(
                         prepare_bytecode(eval_program, bytecode_program)
                     }
                     None => prepare_program(
-                        read_eval_code(code_bytes, &code_name, &code_path, scope_names).map_err(
-                            |script_error| stop_at_reading(script_error, code_path.clone()),
+                        read_eval_code(code_bytes, code_name, code_path, scope_names).map_err(
+                            |script_error| stop_at_reading(script_error, code_path.into()),
                         )?,
                     ),
                 };
@@ -10176,18 +10544,25 @@ pub(crate) fn run_eval_in(
     })
 }
 
-/// The name of code from `eval` at `line_number` of `file_name`.
-fn name_eval_code(file_name: &str, line_number: u32) -> String {
+/// The name of code from `eval` at `eval_place` (its file's name, the
+/// line and PHP's ending), then its path (the same with the file's path),
+/// in one text, with the length of the name: one text, and the line
+/// written once, for each `eval` of new code.
+fn name_eval_code(eval_place: &EvalPlace<'_>) -> (String, usize) {
     const CODE_ENDING: &str = ") : eval()'d code";
     let mut integer_buffer = [0; 20];
-    let line_digits = format_integer(i64::from(line_number), &mut integer_buffer);
-    let mut code_name =
-        String::with_capacity(file_name.len() + 1 + line_digits.len() + CODE_ENDING.len());
-    code_name.push_str(file_name);
-    code_name.push('(');
-    code_name.extend(line_digits.iter().map(|&digit_byte| char::from(digit_byte)));
-    code_name.push_str(CODE_ENDING);
-    code_name
+    let line_digits = format_integer(i64::from(eval_place.line_number), &mut integer_buffer);
+    let ending_length = 1 + line_digits.len() + CODE_ENDING.len();
+    let mut code_names = String::with_capacity(
+        eval_place.file_name.len() + eval_place.file_path.len() + 2 * ending_length,
+    );
+    for file_text in [eval_place.file_name, eval_place.file_path] {
+        code_names.push_str(file_text);
+        code_names.push('(');
+        code_names.extend(line_digits.iter().map(|&digit_byte| char::from(digit_byte)));
+        code_names.push_str(CODE_ENDING);
+    }
+    (code_names, eval_place.file_name.len() + ending_length)
 }
 
 /// The frame of an `eval` in a stack trace, or of an include: its word
@@ -10851,6 +11226,17 @@ fn compare_texts_generally(
     )
 }
 
+/// A value `+`, `-` and `*` take as a whole number, with no message: a
+/// whole number, `false` (0) or `true` (1).
+#[inline(always)]
+fn read_whole_value(script_value: &ScriptValue) -> Option<i64> {
+    match script_value {
+        ScriptValue::IntegerNumber(integer_value) => Some(*integer_value),
+        ScriptValue::BooleanValue(is_true) => Some(i64::from(*is_true)),
+        _ => None,
+    }
+}
+
 /// Two values a comparison takes as whole numbers: two whole numbers, or
 /// two of `true` and `false` (1 and 0, which compare as PHP compares
 /// them).
@@ -11009,6 +11395,1038 @@ fn find_loop_range(instruction_items: &[CodeInstruction]) -> Range<usize> {
 /// at the same index. Slots from `variable_count` on are temporary values.
 /// Those in `joined_range` are joined with the next ones where a step does
 /// the work of several.
+/// The most slots a light function's frame has: its frame is an array
+/// on the stack ([`run_light_frame`]), and a slot's number, below it,
+/// needs no check.
+const LIGHT_SLOT_COUNT: usize = 4;
+
+/// How deep light calls go in one [`ScriptInterpreter::run_light_call`],
+/// each a call of [`run_light_frame`] on the thread's stack, of about
+/// 256 bytes: deeper ones go on the usual way. 128 KiB in all leaves
+/// room in the 1 MiB a compiled program keeps for the runtime
+/// (`STACK_MARGIN_SIZE`), where code from `eval` runs.
+const MAX_LIGHT_DEPTH: u32 = 500;
+
+/// [`LightStep::CallLight`]'s `return_way`: the caller goes on at the
+/// step after the call.
+const GO_ON_WAY: u8 = 0;
+/// The step after the call returns its value: the caller gives it at
+/// once.
+const GIVE_WAY: u8 = 1;
+/// The steps after the call add a slot to its value and return the sum:
+/// the caller gives it at once.
+const GIVE_SUM_WAY: u8 = 2;
+
+/// The steps of the light functions ([`find_light_program`]), each
+/// block's one after another: an index of a step, a jump's or a call's,
+/// is one in [`Self::light_steps`].
+#[derive(Debug, Default)]
+struct LightProgram {
+    light_steps: Box<[LightStep]>,
+    /// Where each block's steps start, by the block's index; `u32::MAX`
+    /// for a block that is not light.
+    block_start_items: Box<[u32]>,
+}
+
+impl LightProgram {
+    /// Where the steps of a light block start.
+    fn find_start(&self, block_index: usize) -> Option<usize> {
+        self.block_start_items
+            .get(block_index)
+            .filter(|&&block_start| block_start != u32::MAX)
+            .map(|&block_start| block_start as usize)
+    }
+
+    /// The block a step is in, and the step's index in it.
+    fn find_place(&self, step_index: usize) -> (usize, usize) {
+        let (block_index, block_start) = self
+            .block_start_items
+            .iter()
+            .enumerate()
+            .filter(|&(_, &block_start)| {
+                block_start != u32::MAX && block_start as usize <= step_index
+            })
+            .max_by_key(|&(_, &block_start)| block_start)
+            .map_or((0, 0), |(block_index, &block_start)| {
+                (block_index, block_start as usize)
+            });
+        (block_index, step_index - block_start)
+    }
+
+    fn count_bytes(&self) -> usize {
+        size_of_val(&*self.light_steps) + size_of_val(&*self.block_start_items)
+    }
+}
+
+/// A step of a light function, as [`run_light_frame`] runs it: in a
+/// block's steps, at the same index as the [`RunInstruction`] it stands
+/// for, so the usual loop goes on at that index when something else
+/// comes. Its slots are below [`LIGHT_SLOT_COUNT`]; the indexes of steps
+/// it holds are in [`LightProgram::light_steps`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LightStep {
+    /// [`RunInstruction::JumpCompareNumber`], whose jump goes forward.
+    JumpCompare {
+        jump_mask: u8,
+        variable_slot: u8,
+        target_index: u32,
+        right_number: i64,
+    },
+    /// A [`LightStep::JumpCompare`] that jumps when the number is from
+    /// `low_number` to `low_number + span_size`: one comparison
+    /// ([`find_jump_range`]).
+    JumpInside {
+        variable_slot: u8,
+        target_index: u32,
+        low_number: i64,
+        span_size: u64,
+    },
+    /// A [`LightStep::JumpCompare`] that jumps when the number is not in
+    /// that range (`!=`).
+    JumpOutside {
+        variable_slot: u8,
+        target_index: u32,
+        low_number: i64,
+        span_size: u64,
+    },
+    /// A [`LightStep::JumpInside`] whose next step gives a plain value:
+    /// it gives that value when it does not jump, in one step.
+    JumpInsideElseGive {
+        variable_slot: u8,
+        target_index: u32,
+        low_number: i64,
+        span_size: u64,
+        plain_value: LightCell,
+    },
+    /// A [`LightStep::JumpOutside`] whose next step gives a plain value.
+    JumpOutsideElseGive {
+        variable_slot: u8,
+        target_index: u32,
+        low_number: i64,
+        span_size: u64,
+        plain_value: LightCell,
+    },
+    /// `target = $left + <whole number>`; a `-` adds the opposite number.
+    AddNumber {
+        target_slot: u8,
+        left_slot: u8,
+        right_number: i64,
+    },
+    /// An [`LightStep::AddNumber`] into `sum_slot` whose sum is the only
+    /// value the [`LightStep::CallLight`] just after it passes: the call,
+    /// with that call's fields, follows at once.
+    AddThenCall {
+        sum_slot: u8,
+        left_slot: u8,
+        return_way: u8,
+        target_slot: u8,
+        give_slot: u8,
+        frame_cost: u32,
+        function_start: u32,
+        return_index: u32,
+        right_number: i64,
+    },
+    /// `target = $left + $right`.
+    AddSlots {
+        target_slot: u8,
+        left_slot: u8,
+        right_slot: u8,
+    },
+    /// A call of a light function with a value for each parameter, each
+    /// a slot or a whole number written in the script; the caller goes on
+    /// at `return_index`, or gives the value at once ([`GIVE_WAY`],
+    /// [`GIVE_SUM_WAY`] with `give_slot`).
+    CallLight {
+        return_way: u8,
+        target_slot: u8,
+        give_slot: u8,
+        argument_count: u8,
+        argument_kinds: u8,
+        /// The bytes the memory limit counts for its frame.
+        frame_cost: u32,
+        function_start: u32,
+        return_index: u32,
+        argument_slots: [u32; MAX_DIRECT_ARGUMENTS],
+    },
+    /// `return $slot;`.
+    ReturnSlot { return_slot: u8 },
+    /// `return <value written in the script>;` of a value that is not a
+    /// string.
+    ReturnPlain { plain_value: LightCell },
+    /// A step that does nothing, or the rest of a call, which never runs.
+    SkipStep,
+}
+
+/// A slot of a light function's frame: a value that holds no memory of
+/// its own, in two words, so a frame is copied and dropped as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LightCell {
+    cell_kind: u64,
+    /// A whole number's bits, a float's, or 1 for `true`.
+    cell_bits: u64,
+}
+
+impl LightCell {
+    const NO_VALUE: LightCell = LightCell {
+        cell_kind: LightCell::NO_KIND,
+        cell_bits: 0,
+    };
+    /// What [`run_light_frame`] gives when it stopped.
+    const STOP_MARK: LightCell = LightCell {
+        cell_kind: LightCell::STOP_KIND,
+        cell_bits: 0,
+    };
+    const NO_KIND: u64 = 0;
+    const WHOLE_KIND: u64 = 1;
+    const FLOAT_KIND: u64 = 2;
+    const TRUTH_KIND: u64 = 3;
+    const NULL_KIND: u64 = 4;
+    const STOP_KIND: u64 = 5;
+
+    #[inline(always)]
+    fn create_whole(whole_number: i64) -> LightCell {
+        LightCell {
+            cell_kind: LightCell::WHOLE_KIND,
+            cell_bits: whole_number as u64,
+        }
+    }
+
+    #[inline(always)]
+    fn find_cell(script_value: &ScriptValue) -> Option<LightCell> {
+        let (cell_kind, cell_bits) = match *script_value {
+            ScriptValue::IntegerNumber(whole_number) => {
+                (LightCell::WHOLE_KIND, whole_number as u64)
+            }
+            ScriptValue::FloatNumber(float_number) => {
+                (LightCell::FLOAT_KIND, float_number.to_bits())
+            }
+            ScriptValue::BooleanValue(truth_value) => {
+                (LightCell::TRUTH_KIND, u64::from(truth_value))
+            }
+            ScriptValue::NullValue => (LightCell::NULL_KIND, 0),
+            ScriptValue::NoValue | ScriptValue::TextString(_) => return None,
+        };
+        Some(LightCell {
+            cell_kind,
+            cell_bits,
+        })
+    }
+
+    #[inline(always)]
+    fn create_value(self) -> ScriptValue {
+        match self.cell_kind {
+            LightCell::WHOLE_KIND => ScriptValue::IntegerNumber(self.cell_bits as i64),
+            LightCell::FLOAT_KIND => ScriptValue::FloatNumber(f64::from_bits(self.cell_bits)),
+            LightCell::TRUTH_KIND => ScriptValue::BooleanValue(self.cell_bits != 0),
+            LightCell::NULL_KIND => ScriptValue::NullValue,
+            _ => ScriptValue::NoValue,
+        }
+    }
+}
+
+/// What the light calls of one [`ScriptInterpreter::run_light_call`]
+/// share: the frames handed back to the usual loop.
+struct LightContext {
+    /// The frames of the light calls that stopped, the innermost first.
+    handed_items: Vec<HandedFrame>,
+}
+
+/// A light call's frame given to the usual loop, and where it goes on:
+/// the step that stopped it for the innermost, the step after its call
+/// for the others, whose `target_slot` gets the call's value.
+struct HandedFrame {
+    light_cells: [LightCell; LIGHT_SLOT_COUNT],
+    step_index: u32,
+    target_slot: u32,
+}
+
+/// How a light call ([`ScriptInterpreter::run_light_call`]) ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LightExit {
+    /// It gave its value, which the caller's slot has.
+    CallReturned,
+    /// It did not start: the call goes the usual way.
+    NotStarted,
+    /// A step came that only the usual loop runs: the light calls have
+    /// the usual frames and records now, and the run goes on at
+    /// [`ScriptInterpreter::handed_place`].
+    HandedBack,
+}
+
+/// Runs a light function's steps in `light_cells`, its frame, from
+/// `start_index`, and the light calls it makes, each a call of this
+/// function: the value it gives, or [`LightCell::STOP_MARK`] when a step
+/// came that a light step does not do, with its frame and those of its
+/// callers pushed to the handed frames, for the usual loop to go on with
+/// ([`ScriptInterpreter::hand_back_light`]). `byte_room` is what the
+/// frames of its calls may take: of the memory counted ahead for
+/// frames, and less than every limit ([`ScriptInterpreter::run_light_call`]).
+fn run_light_frame(
+    light_context: &mut LightContext,
+    light_steps: &[LightStep],
+    start_index: usize,
+    light_cells: &mut [LightCell; LIGHT_SLOT_COUNT],
+    byte_room: u64,
+) -> LightCell {
+    const NUMBER_KIND: u8 = ArgumentKind::WrittenNumber as u8;
+    const SLOT_MASK: usize = LIGHT_SLOT_COUNT - 1;
+    let mut step_index = start_index;
+    /// Back to the usual loop, before the step at `step_index`.
+    macro_rules! hand_back {
+        () => {{
+            return keep_handed_frame(light_context, light_cells, step_index as u32, 0);
+        }};
+    }
+    /// A slot's whole number, or back to the usual loop.
+    macro_rules! read_whole {
+        ($slot_index:expr) => {{
+            let light_cell = light_cells[usize::from($slot_index) & SLOT_MASK];
+            if light_cell.cell_kind != LightCell::WHOLE_KIND {
+                hand_back!()
+            }
+            light_cell.cell_bits as i64
+        }};
+    }
+    /// What a caller does with the value of its call: hands its frame
+    /// back when the call stopped, gives the value at once, or writes it
+    /// and goes on at `return_index`.
+    macro_rules! finish_call {
+        ($return_cell:expr, $return_way:expr, $target_slot:expr, $give_slot:expr, $return_index:expr) => {{
+            let return_cell = $return_cell;
+            if return_cell.cell_kind == LightCell::STOP_KIND {
+                return keep_handed_frame(
+                    light_context,
+                    light_cells,
+                    $return_index,
+                    u32::from($target_slot),
+                );
+            }
+            if $return_way == GIVE_WAY {
+                return return_cell;
+            }
+            if $return_way == GIVE_SUM_WAY {
+                let give_cell = light_cells[usize::from($give_slot) & SLOT_MASK];
+                if return_cell.cell_kind == LightCell::WHOLE_KIND
+                    && give_cell.cell_kind == LightCell::WHOLE_KIND
+                    && let Some(sum_number) =
+                        (return_cell.cell_bits as i64).checked_add(give_cell.cell_bits as i64)
+                {
+                    return LightCell::create_whole(sum_number);
+                }
+            }
+            light_cells[usize::from($target_slot) & SLOT_MASK] = return_cell;
+            step_index = $return_index as usize;
+        }};
+    }
+    loop {
+        let Some(light_step) = light_steps.get(step_index) else {
+            hand_back!()
+        };
+        let call_step = match light_step {
+            &LightStep::JumpCompare {
+                jump_mask,
+                variable_slot,
+                target_index,
+                right_number,
+            } => {
+                let left_number = read_whole!(variable_slot);
+                // A branch, never a conditional move: with one, the next
+                // step could not start before this value is compared.
+                if is_jump_taken(jump_mask, left_number, right_number) {
+                    step_index = target_index as usize;
+                    continue;
+                }
+                // Not rare, but a hint on one side is what makes it a branch.
+                core::hint::cold_path();
+                step_index += 1;
+                continue;
+            }
+            &LightStep::JumpInside {
+                variable_slot,
+                target_index,
+                low_number,
+                span_size,
+            } => {
+                let left_number = read_whole!(variable_slot);
+                if (left_number.wrapping_sub(low_number) as u64) <= span_size {
+                    step_index = target_index as usize;
+                    continue;
+                }
+                core::hint::cold_path();
+                step_index += 1;
+                continue;
+            }
+            &LightStep::JumpOutside {
+                variable_slot,
+                target_index,
+                low_number,
+                span_size,
+            } => {
+                let left_number = read_whole!(variable_slot);
+                if (left_number.wrapping_sub(low_number) as u64) > span_size {
+                    step_index = target_index as usize;
+                    continue;
+                }
+                core::hint::cold_path();
+                step_index += 1;
+                continue;
+            }
+            &LightStep::JumpInsideElseGive {
+                variable_slot,
+                target_index,
+                low_number,
+                span_size,
+                plain_value,
+            } => {
+                let left_number = read_whole!(variable_slot);
+                if (left_number.wrapping_sub(low_number) as u64) <= span_size {
+                    step_index = target_index as usize;
+                    continue;
+                }
+                core::hint::cold_path();
+                return plain_value;
+            }
+            &LightStep::JumpOutsideElseGive {
+                variable_slot,
+                target_index,
+                low_number,
+                span_size,
+                plain_value,
+            } => {
+                let left_number = read_whole!(variable_slot);
+                if (left_number.wrapping_sub(low_number) as u64) > span_size {
+                    step_index = target_index as usize;
+                    continue;
+                }
+                core::hint::cold_path();
+                return plain_value;
+            }
+            &LightStep::AddNumber {
+                target_slot,
+                left_slot,
+                right_number,
+            } => {
+                let Some(sum_number) = read_whole!(left_slot).checked_add(right_number) else {
+                    hand_back!()
+                };
+                light_cells[usize::from(target_slot) & SLOT_MASK] =
+                    LightCell::create_whole(sum_number);
+                step_index += 1;
+                continue;
+            }
+            &LightStep::AddSlots {
+                target_slot,
+                left_slot,
+                right_slot,
+            } => {
+                let left_number = read_whole!(left_slot);
+                let Some(sum_number) = left_number.checked_add(read_whole!(right_slot)) else {
+                    hand_back!()
+                };
+                light_cells[usize::from(target_slot) & SLOT_MASK] =
+                    LightCell::create_whole(sum_number);
+                step_index += 1;
+                continue;
+            }
+            &LightStep::AddThenCall {
+                sum_slot,
+                left_slot,
+                return_way,
+                target_slot,
+                give_slot,
+                frame_cost,
+                function_start,
+                return_index,
+                right_number,
+            } => {
+                let Some(sum_number) = read_whole!(left_slot).checked_add(right_number) else {
+                    hand_back!()
+                };
+                let sum_cell = LightCell::create_whole(sum_number);
+                let frame_cost = u64::from(frame_cost);
+                if byte_room < frame_cost || crate::script_clock::is_time_pending() {
+                    // The sum, then the call's own step. Nothing reads it
+                    // after the call: it is written only here.
+                    light_cells[usize::from(sum_slot) & SLOT_MASK] = sum_cell;
+                    step_index += 1;
+                    hand_back!()
+                }
+                let mut callee_cells = [LightCell::NO_VALUE; LIGHT_SLOT_COUNT];
+                callee_cells[0] = sum_cell;
+                let return_cell = run_light_frame(
+                    light_context,
+                    light_steps,
+                    function_start as usize,
+                    &mut callee_cells,
+                    byte_room - frame_cost,
+                );
+                finish_call!(
+                    return_cell,
+                    return_way,
+                    target_slot,
+                    give_slot,
+                    return_index
+                );
+                continue;
+            }
+            call_step @ LightStep::CallLight { .. } => call_step,
+            &LightStep::ReturnSlot { return_slot } => {
+                let return_cell = light_cells[usize::from(return_slot) & SLOT_MASK];
+                if return_cell.cell_kind == LightCell::NO_KIND {
+                    hand_back!()
+                }
+                return return_cell;
+            }
+            &LightStep::ReturnPlain { plain_value } => return plain_value,
+            LightStep::SkipStep => {
+                step_index += 1;
+                continue;
+            }
+        };
+        let &LightStep::CallLight {
+            return_way,
+            target_slot,
+            give_slot,
+            argument_count,
+            argument_kinds,
+            frame_cost,
+            function_start,
+            return_index,
+            argument_slots,
+        } = call_step
+        else {
+            hand_back!()
+        };
+        let frame_cost = u64::from(frame_cost);
+        if byte_room < frame_cost || crate::script_clock::is_time_pending() {
+            hand_back!()
+        }
+        let mut callee_cells = [LightCell::NO_VALUE; LIGHT_SLOT_COUNT];
+        for argument_index in 0..usize::from(argument_count) {
+            let argument_number = argument_slots[argument_index & 3];
+            callee_cells[argument_index & SLOT_MASK] =
+                if (argument_kinds >> (2 * argument_index)) & 3 == NUMBER_KIND {
+                    LightCell::create_whole(i64::from(argument_number as i32))
+                } else {
+                    let argument_cell = light_cells[argument_number as usize & SLOT_MASK];
+                    if argument_cell.cell_kind == LightCell::NO_KIND {
+                        hand_back!()
+                    }
+                    argument_cell
+                };
+        }
+        let return_cell = run_light_frame(
+            light_context,
+            light_steps,
+            function_start as usize,
+            &mut callee_cells,
+            byte_room - frame_cost,
+        );
+        finish_call!(
+            return_cell,
+            return_way,
+            target_slot,
+            give_slot,
+            return_index
+        );
+    }
+}
+
+/// Keeps a light call's frame for the usual loop
+/// ([`run_light_frame`]'s handed frames), and gives
+/// [`LightCell::STOP_MARK`].
+#[cold]
+#[inline(never)]
+fn keep_handed_frame(
+    light_context: &mut LightContext,
+    light_cells: &[LightCell; LIGHT_SLOT_COUNT],
+    step_index: u32,
+    target_slot: u32,
+) -> LightCell {
+    light_context.handed_items.push(HandedFrame {
+        light_cells: *light_cells,
+        step_index,
+        target_slot,
+    });
+    LightCell::STOP_MARK
+}
+
+/// The range of numbers a [`RunInstruction::JumpCompareNumber`] jumps
+/// for, from the low number on for the span after it, and whether it
+/// jumps outside it instead; `None` when it never jumps or always does.
+fn find_jump_range(jump_mask: u8, right_number: i64) -> Option<(i64, u64, bool)> {
+    // Below, equal and above: bits 0, 1 and 2.
+    let (low_number, high_number, is_outside) = match jump_mask {
+        0b001 => (i64::MIN, right_number.checked_sub(1)?, false),
+        0b010 | 0b101 => (right_number, right_number, jump_mask == 0b101),
+        0b011 => (i64::MIN, right_number, false),
+        0b100 => (right_number.checked_add(1)?, i64::MAX, false),
+        0b110 => (right_number, i64::MAX, false),
+        _ => return None,
+    };
+    Some((
+        low_number,
+        high_number.wrapping_sub(low_number) as u64,
+        is_outside,
+    ))
+}
+
+/// The steps of the light functions: those whose every step is a
+/// whole-number step that warns of nothing when its values are whole
+/// numbers ([`LightStep`]), whose jumps go forward, whose last step is a
+/// `return`, whose frame has at most [`LIGHT_SLOT_COUNT`] slots, and
+/// whose calls are of light functions. Their calls run in a few steps
+/// ([`ScriptInterpreter::run_light_call`]) and go back to the usual loop
+/// at once when something else comes: a value that is not a whole
+/// number, a warning, a limit.
+fn find_light_program(
+    bytecode_program: &BytecodeProgram,
+    run_block_items: &[Box<[RunInstruction]>],
+    constant_values: &[ScriptValue],
+) -> LightProgram {
+    let find_slot_count = |block_index: usize| {
+        bytecode_program.frame_items[bytecode_program.block_items[block_index].frame_index]
+            .slot_count
+    };
+    // With each call's block in `function_start`, and indexes in the block.
+    let mut light_block_items: Vec<Option<Vec<LightStep>>> = run_block_items
+        .iter()
+        .enumerate()
+        .map(|(block_index, run_instruction_items)| {
+            // The script's own code runs once.
+            if block_index == 0 {
+                return None;
+            }
+            create_light_steps(
+                run_instruction_items,
+                find_slot_count(block_index),
+                constant_values,
+            )
+        })
+        .collect();
+    // A block that calls one that is not light is not light either.
+    loop {
+        let mut has_change = false;
+        for block_index in 0..light_block_items.len() {
+            let calls_other =
+                light_block_items[block_index]
+                    .as_deref()
+                    .is_some_and(|light_steps| {
+                        light_steps.iter().any(|light_step| match *light_step {
+                            LightStep::CallLight {
+                                function_start,
+                                frame_cost,
+                                ..
+                            } => {
+                                let callee_block = function_start as usize;
+                                light_block_items
+                                    .get(callee_block)
+                                    .is_none_or(Option::is_none)
+                                    || find_frame_bytes(find_slot_count(callee_block) as usize)
+                                        != u64::from(frame_cost)
+                            }
+                            _ => false,
+                        })
+                    });
+            if calls_other {
+                light_block_items[block_index] = None;
+                has_change = true;
+            }
+        }
+        if !has_change {
+            break;
+        }
+    }
+    let mut block_start_items = vec![u32::MAX; light_block_items.len()];
+    let mut step_count = 0;
+    for (block_index, light_block) in light_block_items.iter().enumerate() {
+        if let Some(light_steps) = light_block {
+            block_start_items[block_index] = step_count as u32;
+            step_count += light_steps.len();
+        }
+    }
+    let mut light_steps = Vec::with_capacity(step_count);
+    for (block_index, light_block) in light_block_items.into_iter().enumerate() {
+        let Some(block_steps) = light_block else {
+            continue;
+        };
+        let block_start = block_start_items[block_index];
+        light_steps.extend(block_steps.into_iter().map(|mut light_step| {
+            match &mut light_step {
+                LightStep::JumpCompare { target_index, .. }
+                | LightStep::JumpInside { target_index, .. }
+                | LightStep::JumpOutside { target_index, .. }
+                | LightStep::JumpInsideElseGive { target_index, .. }
+                | LightStep::JumpOutsideElseGive { target_index, .. } => {
+                    *target_index += block_start
+                }
+                LightStep::CallLight {
+                    function_start,
+                    return_index,
+                    ..
+                }
+                | LightStep::AddThenCall {
+                    function_start,
+                    return_index,
+                    ..
+                } => {
+                    *function_start = block_start_items[*function_start as usize];
+                    *return_index += block_start;
+                }
+                _ => {}
+            }
+            light_step
+        }));
+    }
+    LightProgram {
+        light_steps: light_steps.into_boxed_slice(),
+        block_start_items: block_start_items.into_boxed_slice(),
+    }
+}
+
+/// The [`LightStep`]s of a block whose frame has `slot_count` slots, or
+/// `None` when one of its steps has none ([`find_light_program`]), with
+/// the indexes of the block and, in each call's `function_start`, the
+/// block it calls. The callees are looked at after.
+fn create_light_steps(
+    run_instruction_items: &[RunInstruction],
+    slot_count: u32,
+    constant_values: &[ScriptValue],
+) -> Option<Vec<LightStep>> {
+    if slot_count as usize > LIGHT_SLOT_COUNT {
+        return None;
+    }
+    let step_count = run_instruction_items.len();
+    let mut light_steps = vec![LightStep::SkipStep; step_count];
+    let is_slot = |slot_index: u32| slot_index < slot_count;
+    // Below LIGHT_SLOT_COUNT, as every slot.
+    let find_slot = |slot_index: u32| slot_index as u8;
+    let mut covered_end = 0;
+    for (step_index, run_instruction) in run_instruction_items.iter().enumerate() {
+        // The rest of a call: it never runs.
+        if step_index < covered_end {
+            continue;
+        }
+        light_steps[step_index] = match *run_instruction {
+            RunInstruction::JumpCompareNumber {
+                jump_mask,
+                variable_slot,
+                right_number,
+                target_index,
+                ..
+            } if is_slot(variable_slot)
+                && (target_index as usize) > step_index
+                && (target_index as usize) < step_count =>
+            {
+                LightStep::JumpCompare {
+                    jump_mask,
+                    variable_slot: find_slot(variable_slot),
+                    target_index,
+                    right_number,
+                }
+            }
+            RunInstruction::ArithmeticConstant {
+                arithmetic_operator:
+                    arithmetic_operator @ (ArithmeticOperator::AddOperator
+                    | ArithmeticOperator::SubtractOperator),
+                target_slot,
+                left_slot,
+                right_number,
+            } if is_slot(target_slot) && is_slot(left_slot) => LightStep::AddNumber {
+                target_slot: find_slot(target_slot),
+                left_slot: find_slot(left_slot),
+                right_number: match arithmetic_operator {
+                    ArithmeticOperator::AddOperator => right_number,
+                    _ => right_number.checked_neg()?,
+                },
+            },
+            RunInstruction::AddConstant {
+                target_slot,
+                left_slot,
+                right_number,
+                ..
+            } if is_slot(target_slot) && is_slot(left_slot) => LightStep::AddNumber {
+                target_slot: find_slot(target_slot),
+                left_slot: find_slot(left_slot),
+                right_number,
+            },
+            RunInstruction::AddSlots {
+                target_slot,
+                left_slot,
+                right_slot,
+            } if is_slot(target_slot) && is_slot(left_slot) && is_slot(right_slot) => {
+                LightStep::AddSlots {
+                    target_slot: find_slot(target_slot),
+                    left_slot: find_slot(left_slot),
+                    right_slot: find_slot(right_slot),
+                }
+            }
+            RunInstruction::CallDirect {
+                function_block,
+                frame_size,
+                argument_slots,
+                argument_kinds,
+                argument_count,
+                parameter_count,
+                kept_count_slot,
+                target_slot,
+                finish_index,
+            } if argument_count == parameter_count
+                && kept_count_slot == u32::MAX
+                && u32::from(argument_count) <= frame_size
+                && frame_size as usize <= LIGHT_SLOT_COUNT
+                && is_slot(target_slot)
+                && (finish_index as usize) >= step_index
+                && (finish_index as usize) + 1 < step_count
+                && (0..usize::from(argument_count)).all(|argument_index| {
+                    match (argument_kinds >> (2 * argument_index)) & 3 {
+                        kind_number if kind_number == ArgumentKind::FromSlot as u8 => {
+                            is_slot(argument_slots[argument_index])
+                        }
+                        kind_number => kind_number == ArgumentKind::WrittenNumber as u8,
+                    }
+                }) =>
+            {
+                covered_end = finish_index as usize + 1;
+                LightStep::CallLight {
+                    return_way: GO_ON_WAY,
+                    target_slot: find_slot(target_slot),
+                    give_slot: 0,
+                    argument_count,
+                    argument_kinds,
+                    frame_cost: find_frame_bytes(frame_size as usize) as u32,
+                    function_start: function_block,
+                    return_index: finish_index + 1,
+                    argument_slots,
+                }
+            }
+            RunInstruction::ReturnSlot { return_slot } if is_slot(return_slot) => {
+                LightStep::ReturnSlot {
+                    return_slot: find_slot(return_slot),
+                }
+            }
+            RunInstruction::ReturnConstant {
+                return_operand: ValueOperand::ConstantValue(whole_number),
+            } => LightStep::ReturnPlain {
+                plain_value: LightCell::create_whole(whole_number),
+            },
+            RunInstruction::ReturnConstant {
+                return_operand: ValueOperand::ConstantItem(constant_index),
+            } => LightStep::ReturnPlain {
+                plain_value: LightCell::find_cell(constant_values.get(constant_index as usize)?)?,
+            },
+            RunInstruction::SkipStep => LightStep::SkipStep,
+            _ => return None,
+        };
+    }
+    // The end is never passed: a function's end gives `null` the usual way.
+    if !matches!(
+        light_steps.last(),
+        Some(LightStep::ReturnSlot { .. } | LightStep::ReturnPlain { .. })
+    ) {
+        return None;
+    }
+    join_light_steps(&mut light_steps);
+    Some(light_steps)
+}
+
+/// Joins light steps that run one after another into one: a jump goes
+/// past the steps that do nothing; an addition whose sum is what the
+/// call after it passes leads into it ([`LightStep::AddThenCall`]); a
+/// call whose value is returned, or added to a slot and returned, gives
+/// it at once ([`GIVE_WAY`], [`GIVE_SUM_WAY`]). The steps stay where they
+/// are, for a jump to them and for the usual loop.
+fn join_light_steps(light_steps: &mut [LightStep]) {
+    let step_count = light_steps.len();
+    for step_index in 0..step_count {
+        match light_steps[step_index] {
+            LightStep::JumpCompare { target_index, .. } => {
+                let mut landing_index = target_index as usize;
+                while light_steps[landing_index] == LightStep::SkipStep
+                    && landing_index + 1 < step_count
+                {
+                    landing_index += 1;
+                }
+                if let LightStep::JumpCompare {
+                    jump_mask,
+                    variable_slot,
+                    right_number,
+                    ..
+                } = light_steps[step_index]
+                {
+                    let target_index = landing_index as u32;
+                    let given_value = match light_steps.get(step_index + 1) {
+                        Some(&LightStep::ReturnPlain { plain_value })
+                            if landing_index != step_index + 1 =>
+                        {
+                            Some(plain_value)
+                        }
+                        _ => None,
+                    };
+                    light_steps[step_index] = match find_jump_range(jump_mask, right_number) {
+                        Some((low_number, span_size, false))
+                            if let Some(plain_value) = given_value =>
+                        {
+                            LightStep::JumpInsideElseGive {
+                                variable_slot,
+                                target_index,
+                                low_number,
+                                span_size,
+                                plain_value,
+                            }
+                        }
+                        Some((low_number, span_size, true))
+                            if let Some(plain_value) = given_value =>
+                        {
+                            LightStep::JumpOutsideElseGive {
+                                variable_slot,
+                                target_index,
+                                low_number,
+                                span_size,
+                                plain_value,
+                            }
+                        }
+                        Some((low_number, span_size, false)) => LightStep::JumpInside {
+                            variable_slot,
+                            target_index,
+                            low_number,
+                            span_size,
+                        },
+                        Some((low_number, span_size, true)) => LightStep::JumpOutside {
+                            variable_slot,
+                            target_index,
+                            low_number,
+                            span_size,
+                        },
+                        None => LightStep::JumpCompare {
+                            jump_mask,
+                            variable_slot,
+                            target_index,
+                            right_number,
+                        },
+                    };
+                }
+            }
+            LightStep::CallLight {
+                target_slot,
+                return_index,
+                ..
+            } => {
+                let return_index = return_index as usize;
+                let (return_way, give_slot) = match light_steps[return_index] {
+                    LightStep::ReturnSlot { return_slot } if return_slot == target_slot => {
+                        (GIVE_WAY, 0)
+                    }
+                    LightStep::AddSlots {
+                        target_slot: sum_slot,
+                        left_slot,
+                        right_slot,
+                    } if (left_slot == target_slot) != (right_slot == target_slot)
+                        && light_steps.get(return_index + 1)
+                            == Some(&LightStep::ReturnSlot {
+                                return_slot: sum_slot,
+                            }) =>
+                    {
+                        let give_slot = if left_slot == target_slot {
+                            right_slot
+                        } else {
+                            left_slot
+                        };
+                        (GIVE_SUM_WAY, give_slot)
+                    }
+                    _ => (GO_ON_WAY, 0),
+                };
+                if let LightStep::CallLight {
+                    return_way: kept_way,
+                    give_slot: kept_slot,
+                    ..
+                } = &mut light_steps[step_index]
+                {
+                    *kept_way = return_way;
+                    *kept_slot = give_slot;
+                }
+            }
+            _ => {}
+        }
+    }
+    // Once each call's way is known.
+    for step_index in 0..step_count.saturating_sub(1) {
+        if let LightStep::AddNumber {
+            target_slot: sum_slot,
+            left_slot,
+            right_number,
+        } = light_steps[step_index]
+            && let LightStep::CallLight {
+                return_way,
+                target_slot,
+                give_slot,
+                argument_count: 1,
+                argument_kinds: 0,
+                frame_cost,
+                function_start,
+                return_index,
+                argument_slots,
+            } = light_steps[step_index + 1]
+            && argument_slots[0] == u32::from(sum_slot)
+        {
+            light_steps[step_index] = LightStep::AddThenCall {
+                sum_slot,
+                left_slot,
+                return_way,
+                target_slot,
+                give_slot,
+                frame_cost,
+                function_start,
+                return_index,
+                right_number,
+            };
+        }
+    }
+}
+
+/// Each [`RunInstruction::CallDirect`] of a light function with a value
+/// for each parameter becomes a [`RunInstruction::CallLight`].
+fn mark_light_calls(
+    run_instruction_items: &mut [RunInstruction],
+    light_program: &LightProgram,
+    bytecode_program: &BytecodeProgram,
+) {
+    for run_instruction in run_instruction_items {
+        if let RunInstruction::CallDirect {
+            function_block,
+            frame_size,
+            argument_slots,
+            argument_kinds,
+            argument_count,
+            parameter_count,
+            kept_count_slot,
+            target_slot,
+            finish_index,
+        } = *run_instruction
+            && argument_count == parameter_count
+            && kept_count_slot == u32::MAX
+            && light_program.find_start(function_block as usize).is_some()
+            && bytecode_program.frame_items
+                [bytecode_program.block_items[function_block as usize].frame_index]
+                .slot_count
+                == frame_size
+        {
+            *run_instruction = RunInstruction::CallLight {
+                function_block,
+                frame_size,
+                argument_slots,
+                argument_kinds,
+                argument_count,
+                target_slot,
+                finish_index,
+                function_start: light_program
+                    .find_start(function_block as usize)
+                    .unwrap_or_default() as u32,
+            };
+        }
+    }
+}
+
 fn create_run_block(
     instruction_items: &[CodeInstruction],
     variable_count: u32,
