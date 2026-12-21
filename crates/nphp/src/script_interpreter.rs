@@ -42,8 +42,8 @@ use crate::script_bytecode::{
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
 use crate::script_reader::{
-    is_php_constant, is_php_function, name_include_file, read_eval_code, read_file_bytes,
-    read_included_code, resolve_include_path,
+    is_php_constant, is_php_function, is_php_lower_function, name_include_file, read_eval_code,
+    read_file_bytes, read_included_code, resolve_include_path,
 };
 use crate::script_value::{ScriptValue, TextValue};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
@@ -1759,15 +1759,24 @@ fn find_switched_function(
 ) -> Option<i64> {
     let mut lower_store = [0; SHORT_NAME_LENGTH];
     let lower_name = create_lower_name(bare_name, &mut lower_store);
-    if let Some(&function_number) = function_name_map.get(&lower_name) {
+    find_lower_function(function_name_map, function_switch_items, &lower_name)
+}
+
+/// [`find_switched_function`] of a name already in lower case.
+fn find_lower_function(
+    function_name_map: &FunctionNames,
+    function_switch_items: &[bool],
+    lower_name: &[u8],
+) -> Option<i64> {
+    if let Some(&function_number) = function_name_map.get(lower_name) {
         return function_switch_items[function_number as usize].then_some(function_number);
     }
-    if !OWN_NAME_FILTER.may_have(&lower_name) {
+    if !OWN_NAME_FILTER.may_have(lower_name) {
         return None;
     }
     OWN_FUNCTION_ITEMS
         .iter()
-        .find(|(function_name, _)| function_name.as_bytes() == &*lower_name)
+        .find(|(function_name, _)| function_name.as_bytes() == lower_name)
         .map(|(_, function_number)| *function_number)
 }
 
@@ -1796,9 +1805,9 @@ fn create_lower_name<'name>(
 /// names, and none of them is a name the script or code from `eval`
 /// can declare.
 fn find_missing_function(bare_name: &[u8]) -> Option<i64> {
-    core::str::from_utf8(bare_name)
-        .is_ok_and(is_php_function)
-        .then_some(MISSING_FUNCTION)
+    let mut lower_store = [0; SHORT_NAME_LENGTH];
+    let lower_name = create_lower_name(bare_name, &mut lower_store);
+    is_php_lower_function(&lower_name).then_some(MISSING_FUNCTION)
 }
 
 /// A failure of a variable found by its name, with its message.
@@ -1964,6 +1973,14 @@ enum RunInstruction {
         left_slot: u32,
         right_number: i64,
     },
+    /// `target = <whole number> <operator> $right`: at once when `$right`
+    /// is a whole number, `true` or `false` (`2 * ($n < 4)`).
+    TurnedArithmetic {
+        arithmetic_operator: ArithmeticOperator,
+        target_slot: u32,
+        left_number: i64,
+        right_slot: u32,
+    },
     /// `target = $left <operator> <constant>`, or, when it `is_turned`,
     /// `<constant> <operator> $left`, with a constant that is not a whole
     /// number: at once for numbers when one of them is a float.
@@ -2077,6 +2094,30 @@ enum RunInstruction {
         constant_index: u32,
         right_slot: u32,
         frame_index: u32,
+    },
+    /// `defined(<name>)` or `constant(<name>)`, the name a variable or
+    /// `<constant> . $right`: the constant read here, with no string made
+    /// for a joined name, and the two steps after this one, which give the
+    /// call its function and its name, and the call, skipped. When the
+    /// script made no constant of that name, this step writes the
+    /// function's number in `callee_slot`, as the step it replaced did,
+    /// and those steps run: the long way, with PHP's messages.
+    ReadConstantNamed {
+        target_slot: u32,
+        callee_slot: u32,
+        function_number: i64,
+        constant_name: ConstantName,
+    },
+    /// `function_exists(<constant> . $right)` or `is_callable(...)`: the
+    /// name is put together on the stack, with no string made, and the
+    /// [`RunInstruction::CheckFunctionNamed`] after it is skipped. When the
+    /// name doesn't fit or needs the long way, the join is done as written
+    /// and the check runs.
+    CheckJoinedName {
+        target_slot: u32,
+        join_slot: u32,
+        constant_index: u32,
+        right_slot: u32,
     },
     /// `target = <constant> . $right`: built at once when the constant is
     /// a string and `$right` a whole number or a string.
@@ -2852,6 +2893,18 @@ fn compare_present_cells(
         right_float,
         is_same_type,
     ))
+}
+
+/// The name [`RunInstruction::ReadConstantNamed`] reads a constant by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConstantName {
+    /// A variable's value.
+    SlotName(u32),
+    /// `<constant> . $right`.
+    JoinedName {
+        constant_index: u32,
+        right_slot: u32,
+    },
 }
 
 /// What an `if` or its `else` does, inside a step that joins it with the
@@ -5157,6 +5210,32 @@ impl<'run> ScriptInterpreter<'run> {
                         ValueOperand::ConstantValue(right_number),
                     ),
                 },
+                RunInstruction::TurnedArithmetic {
+                    arithmetic_operator,
+                    target_slot,
+                    left_number,
+                    right_slot,
+                } => {
+                    let right_number = match self.slot_cells[right_slot as usize] {
+                        ScriptValue::IntegerNumber(right_number) => Some(right_number),
+                        ScriptValue::BooleanValue(is_true) => Some(i64::from(is_true)),
+                        _ => None,
+                    };
+                    match right_number.and_then(|right_number| {
+                        compute_integers(arithmetic_operator, left_number, right_number)
+                    }) {
+                        Some(number_value) => {
+                            self.write_number(target_slot, number_value);
+                            go_next!()
+                        }
+                        None => self.compute_general(
+                            arithmetic_operator,
+                            target_slot,
+                            ValueOperand::ConstantValue(left_number),
+                            ValueOperand::SlotValue(right_slot),
+                        ),
+                    }
+                }
                 RunInstruction::IncrementJumpIfBelow {
                     variable_slot,
                     limit_value,
@@ -6374,6 +6453,32 @@ impl<'run> ScriptInterpreter<'run> {
                             right_slot,
                             frame_index
                         ],
+                        next_index,
+                    ))
+                }
+                RunInstruction::ReadConstantNamed {
+                    target_slot,
+                    callee_slot,
+                    function_number,
+                    constant_name,
+                } => {
+                    let next_index = find_next_index!();
+                    if self.read_constant_by_name(target_slot, function_number, constant_name) {
+                        go_to_found!(self.check_messages().map(|()| next_index + 2))
+                    } else {
+                        self.write_slot(callee_slot, ScriptValue::IntegerNumber(function_number));
+                        go_next!()
+                    }
+                }
+                RunInstruction::CheckJoinedName {
+                    target_slot,
+                    join_slot,
+                    constant_index,
+                    right_slot,
+                } => {
+                    let next_index = find_next_index!();
+                    go_to_found!(self.check_joined_name(
+                        [target_slot, join_slot, constant_index, right_slot],
                         next_index,
                     ))
                 }
@@ -7700,8 +7805,37 @@ impl<'run> ScriptInterpreter<'run> {
             frame_index,
         ] = step_slots;
         let mut name_buffer = [0u8; JOINED_NAME_SIZE];
+        let name_length = self.join_short_name(constant_index, right_slot, &mut name_buffer);
+        if let Some(name_length) = name_length
+            && let Ok(Some(found_value)) =
+                self.find_named_value(&name_buffer[..name_length], frame_index)
+        {
+            self.write_slot(target_slot, found_value);
+            self.check_messages()?;
+            return Ok(next_index + 1);
+        }
+        // As written: the join, then the read, which gives PHP's messages.
+        self.run_text_step(
+            &RunInstruction::JoinTextSlot {
+                target_slot: join_slot,
+                constant_index,
+                right_slot,
+            },
+            next_index,
+        )
+    }
+
+    /// `<constant> . $right` put together in `name_buffer`, when the
+    /// constant is a string, `$right` a whole number or a string, and both
+    /// fit: the name's length.
+    fn join_short_name(
+        &self,
+        constant_index: u32,
+        right_slot: u32,
+        name_buffer: &mut [u8; JOINED_NAME_SIZE],
+    ) -> Option<usize> {
         let mut integer_buffer = [0; 20];
-        let name_length = match (
+        match (
             &self.constant_values[constant_index as usize],
             &self.slot_cells[right_slot as usize],
         ) {
@@ -7727,16 +7861,68 @@ impl<'run> ScriptInterpreter<'run> {
                 }
             }
             _ => None,
+        }
+    }
+
+    /// [`RunInstruction::ReadConstantNamed`]'s constant, written as
+    /// [`ScriptInterpreter::read_known_constant`] does: `false`, with
+    /// nothing written, for a name that needs the long way.
+    #[inline(never)]
+    fn read_constant_by_name(
+        &mut self,
+        target_slot: u32,
+        function_number: i64,
+        constant_name: ConstantName,
+    ) -> bool {
+        let mut name_buffer = [0u8; JOINED_NAME_SIZE];
+        let name_bytes = match constant_name {
+            ConstantName::SlotName(name_slot) => match &self.slot_cells[name_slot as usize] {
+                ScriptValue::TextString(name_text) => name_text.find_bytes(),
+                _ => return false,
+            },
+            ConstantName::JoinedName {
+                constant_index,
+                right_slot,
+            } => match self.join_short_name(constant_index, right_slot, &mut name_buffer) {
+                Some(name_length) => &name_buffer[..name_length],
+                None => return false,
+            },
         };
-        if let Some(name_length) = name_length
-            && let Ok(Some(found_value)) =
-                self.find_named_value(&name_buffer[..name_length], frame_index)
+        if name_bytes.first() == Some(&b'\\') {
+            return false;
+        }
+        let Some(found_value) = self
+            .shared_world
+            .borrow()
+            .constant_store
+            .find_value(name_bytes)
+        else {
+            return false;
+        };
+        let known_value = if function_number == DEFINED_FUNCTION {
+            ScriptValue::BooleanValue(true)
+        } else {
+            found_value
+        };
+        self.write_slot(target_slot, known_value);
+        true
+    }
+
+    /// [`RunInstruction::CheckJoinedName`]: the index after the check when
+    /// it is done here, else the join's, as written.
+    fn check_joined_name(
+        &mut self,
+        [target_slot, join_slot, constant_index, right_slot]: [u32; 4],
+        next_index: usize,
+    ) -> Result<usize, InstructionFailure> {
+        let mut name_buffer = [0u8; JOINED_NAME_SIZE];
+        if let Some(name_length) =
+            self.join_short_name(constant_index, right_slot, &mut name_buffer)
+            && let Some(is_found) = self.check_short_bytes(&mut name_buffer[..name_length])
         {
-            self.write_slot(target_slot, found_value);
-            self.check_messages()?;
+            self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
             return Ok(next_index + 1);
         }
-        // As written: the join, then the read, which gives PHP's messages.
         self.run_text_step(
             &RunInstruction::JoinTextSlot {
                 target_slot: join_slot,
@@ -8222,10 +8408,66 @@ impl<'run> ScriptInterpreter<'run> {
         checked_operand: ValueOperand,
         find_kind: FindKind,
     ) -> Result<(), InstructionFailure> {
+        if let Some(is_found) = self.check_short_name(checked_operand) {
+            self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
+            return Ok(());
+        }
         let checked_value = self.read_operand_value(checked_operand)?;
         let is_found = self.check_function(view_argument(&checked_value), find_kind)?;
         self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
         Ok(())
+    }
+
+    /// [`ScriptInterpreter::check_named_function`] of a string of at most
+    /// [`SHORT_NAME_LENGTH`] bytes with no `\\` first and no `:`, while
+    /// no function can come from outside the program: the name put in
+    /// lower case once, on the stack, and looked for in the program's
+    /// functions, then nphp's own. `None` for any other value, and for a
+    /// function of PHP's that nphp doesn't have, which go the long way
+    /// with its messages.
+    #[inline]
+    fn check_short_name(&mut self, checked_operand: ValueOperand) -> Option<bool> {
+        let checked_value = match checked_operand {
+            ValueOperand::SlotValue(slot_index) => &self.slot_cells[slot_index as usize],
+            ValueOperand::ConstantItem(constant_index) => {
+                &self.constant_values[constant_index as usize]
+            }
+            ValueOperand::ConstantValue(_) => return None,
+        };
+        let ScriptValue::TextString(name_text) = checked_value else {
+            return None;
+        };
+        let name_bytes = name_text.find_bytes();
+        let mut lower_store = [0; SHORT_NAME_LENGTH];
+        let lower_name = lower_store.get_mut(..name_bytes.len())?;
+        lower_name.copy_from_slice(name_bytes);
+        self.check_short_bytes(lower_name)
+    }
+
+    /// [`ScriptInterpreter::check_short_name`] of a name in a buffer of
+    /// its own, which is put in lower case there.
+    fn check_short_bytes(&mut self, name_bytes: &mut [u8]) -> Option<bool> {
+        if name_bytes.len() > SHORT_NAME_LENGTH
+            || name_bytes.first() == Some(&b'\\')
+            || crate::value_rules::has_matching_byte(
+                name_bytes,
+                crate::value_rules::match_colon_bytes,
+            )
+            || !self.outside_function_map.is_empty()
+            || self.eval_host.is_some()
+            || self.shared_world.borrow().has_any_eval_function()
+        {
+            return None;
+        }
+        name_bytes.make_ascii_lowercase();
+        let function_name_map = self
+            .function_name_map
+            .get_or_insert_with(|| Box::new(create_function_name_map(self.script_program)));
+        if find_lower_function(function_name_map, &self.function_switch_items, name_bytes).is_some()
+        {
+            return Some(true);
+        }
+        (!is_php_lower_function(name_bytes)).then_some(false)
     }
 
     /// `defined(name)` or `constant(name)` of a constant the script made,
@@ -13351,6 +13593,8 @@ fn create_run_block(
     add_empty_loops(&mut run_instruction_items, &joined_range);
     join_arithmetic_pairs(&mut run_instruction_items, &joined_range, is_read_again);
     join_named_reads(&mut run_instruction_items, &joined_range, is_read_again);
+    join_named_checks(&mut run_instruction_items, &joined_range, is_read_again);
+    join_constant_reads(&mut run_instruction_items, &joined_range, is_read_again);
     join_additions(&mut run_instruction_items, &joined_range, is_read_again);
     join_text_compares(&mut run_instruction_items, &joined_range, is_read_again);
     join_addition_pairs(&mut run_instruction_items, &joined_range);
@@ -13839,6 +14083,111 @@ fn join_additions(
                 first_target,
                 slot_items,
                 slot_count: slot_count as u8,
+            };
+        }
+    }
+}
+
+/// `defined(<name>)` and `constant(<name>)`: the step that gives the call
+/// its function, the one that gives it its name (a copy of a variable, or
+/// `<constant> . $right`) and the call, when nothing else reads what the
+/// first two write: a [`RunInstruction::ReadConstantNamed`] at the first.
+/// All three stay as they were otherwise, and the two after it stay for
+/// the long way.
+fn join_constant_reads(
+    run_instruction_items: &mut [RunInstruction],
+    joined_range: &Range<usize>,
+    is_read_again: impl Fn(u32) -> bool,
+) {
+    for first_index in joined_range.start..joined_range.end.saturating_sub(2) {
+        let RunInstruction::CopyNumber {
+            target_slot: callee_slot,
+            copied_number: function_number @ (DEFINED_FUNCTION | CONSTANT_FUNCTION),
+            next_index,
+        } = run_instruction_items[first_index]
+        else {
+            continue;
+        };
+        let (name_slot, constant_name) = match run_instruction_items[first_index + 1] {
+            RunInstruction::CopySlot {
+                target_slot,
+                source_slot,
+            } => (target_slot, ConstantName::SlotName(source_slot)),
+            RunInstruction::JoinTextSlot {
+                target_slot,
+                constant_index,
+                right_slot,
+            } => (
+                target_slot,
+                ConstantName::JoinedName {
+                    constant_index,
+                    right_slot,
+                },
+            ),
+            _ => continue,
+        };
+        let read_slot = match constant_name {
+            ConstantName::SlotName(source_slot) => source_slot,
+            ConstantName::JoinedName { right_slot, .. } => right_slot,
+        };
+        if let RunInstruction::CallOwnSlots {
+            target_slot,
+            callee_slot: called_slot,
+            argument_slot,
+            argument_count: 1,
+        } = run_instruction_items[first_index + 2]
+            && next_index as usize == first_index + 1
+            && called_slot == callee_slot
+            && argument_slot == name_slot
+            && callee_slot != name_slot
+            && read_slot != name_slot
+            && read_slot != callee_slot
+            && !is_read_again(callee_slot)
+            && !is_read_again(name_slot)
+        {
+            run_instruction_items[first_index] = RunInstruction::ReadConstantNamed {
+                target_slot,
+                callee_slot,
+                function_number,
+                constant_name,
+            };
+        }
+    }
+}
+
+/// `function_exists(<constant> . $right)` or `is_callable(...)`, whose
+/// joined name nothing else reads: a [`RunInstruction::CheckJoinedName`]
+/// at the join. Both stay as they were otherwise, and the check stays for
+/// a jump to it.
+fn join_named_checks(
+    run_instruction_items: &mut [RunInstruction],
+    joined_range: &Range<usize>,
+    is_read_again: impl Fn(u32) -> bool,
+) {
+    for join_index in joined_range.start..joined_range.end.saturating_sub(1) {
+        if let (
+            RunInstruction::JoinTextSlot {
+                target_slot: join_slot,
+                constant_index,
+                right_slot,
+            },
+            RunInstruction::CheckFunctionNamed {
+                target_slot,
+                checked_operand: ValueOperand::SlotValue(name_slot),
+                ..
+            },
+        ) = (
+            run_instruction_items[join_index],
+            run_instruction_items[join_index + 1],
+        ) && name_slot == join_slot
+            && join_slot != right_slot
+            && !is_read_again(join_slot)
+        {
+            run_instruction_items[join_index] = RunInstruction::CheckJoinedName {
+                target_slot,
+                join_slot,
+                constant_index,
+                right_slot,
             };
         }
     }
@@ -14780,6 +15129,17 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
                 left_slot,
                 right_number,
             },
+        },
+        CodeInstruction::ArithmeticValue {
+            arithmetic_operator,
+            target_slot,
+            left_operand: ValueOperand::ConstantValue(left_number),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } => RunInstruction::TurnedArithmetic {
+            arithmetic_operator,
+            target_slot,
+            left_number,
+            right_slot,
         },
         CodeInstruction::RandomInto {
             target_slot,
