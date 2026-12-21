@@ -5031,9 +5031,32 @@ impl<'run> ScriptInterpreter<'run> {
                         ) => Some((*left_number as f64, *right_float)),
                         _ => None,
                     };
-                    if let Some((left_float, right_float)) = float_pair
-                        && let Some(middle_float) =
+                    let middle_float = match float_pair {
+                        Some((left_float, right_float)) => {
                             compute_float_step(first_operator, false, left_float, right_float)
+                        }
+                        // Two whole numbers, `true`, `false`, `null` and
+                        // strings that are numbers, as the first step takes
+                        // them with no message: its number, then a float.
+                        None => match (
+                            view_value(&self.slot_cells[left_slot as usize]),
+                            view_value(&self.slot_cells[right_slot as usize]),
+                        ) {
+                            (Some(left_view), Some(right_view)) => {
+                                match compute_plain_numbers(first_operator, left_view, right_view) {
+                                    Some(NumberValue::IntegerNumber(middle_number)) => {
+                                        Some(middle_number as f64)
+                                    }
+                                    Some(NumberValue::FloatNumber(middle_float)) => {
+                                        Some(middle_float)
+                                    }
+                                    None => None,
+                                }
+                            }
+                            _ => None,
+                        },
+                    };
+                    if let Some(middle_float) = middle_float
                         && let Some(float_result) = compute_float_step(
                             second_operator,
                             is_second_turned,
@@ -15741,6 +15764,10 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
             (
                 "<?php $t = ''; for ($k = 0; $k < 5; $k++) { $v = $k == 0 ? 7 : ($k == 1 ? 2.5 : ($k == 2 ? '3' : ($k == 3 ? null : 9007199254740993))); $w = $k == 4 ? 3 : 0.5; $t .= ($v + 1.5 - 1) . ' ' . ($v - $w - 0.25) . ' ' . ($v + 0.5 + rand(0, 0)) . '|'; } echo $t;",
                 "7.5 6.25 7.5|3 1.75 3|3.5 2.25 3.5|0.5 -0.75 0.5|9.007199254741E+15 9.007199254741E+15 9.007199254741E+15|",
+            ),
+            (
+                "<?php $t = ''; $a = 1.5; for ($i = 0; $i < 5; $i++) { $s = $i == 0 ? '2' : ($i == 1 ? true : ($i == 2 ? null : ($i == 3 ? ' 2.5' : 9223372036854775807))); $t .= ($a + $s - 0.25) . ' ' . ($s - $i * 1 + 0.5) . '|'; } echo $t;",
+                "3.25 2.5|2.25 0.5|1.25 -1.5|3.75 0|9.2233720368548E+18 9.2233720368548E+18|",
             ),
         ] {
             assert_eq!(
