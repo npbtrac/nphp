@@ -1979,6 +1979,19 @@ enum RunInstruction {
         constant_bits: u64,
         is_float_constant: bool,
     },
+    /// An [`RunInstruction::ArithmeticItem`] with `+`, `-`, `*` or `/` and
+    /// a float written in the script, read once
+    /// ([`add_number_constants`]): with a whole number or a float, a float
+    /// at once; any other value, or a division by zero, takes the step it
+    /// was made from.
+    FloatConstant {
+        arithmetic_operator: ArithmeticOperator,
+        is_turned: bool,
+        target_slot: u32,
+        left_slot: u32,
+        /// The float's bits.
+        float_bits: u64,
+    },
     /// `target = rand(low, high)` with constant bounds: the range is
     /// measured once ([`measure_range`]).
     RandomFrom {
@@ -2212,6 +2225,19 @@ enum RunInstruction {
         jump_when: bool,
         left_slot: u32,
         constant_index: u32,
+        target_index: u32,
+    },
+    /// A [`RunInstruction::JoinTextSlot`] whose string only the
+    /// [`RunInstruction::JumpCompareText`] after it reads
+    /// (`'0' . $number == '02'`): when the constant is a short string and
+    /// `$right` a whole number, the string is built on the stack and
+    /// compared, and the jump after it is done too ([`join_text_compares`]).
+    JumpJoinedText {
+        comparison_operator: ComparisonOperator,
+        jump_when: bool,
+        prefix_index: u32,
+        right_slot: u32,
+        compared_index: u32,
         target_index: u32,
     },
     /// A comparison that is the last `if` of a loop, with the end of that
@@ -4909,6 +4935,41 @@ impl<'run> ScriptInterpreter<'run> {
                         right_operand,
                     )
                 }
+                RunInstruction::FloatConstant {
+                    arithmetic_operator,
+                    is_turned,
+                    target_slot,
+                    left_slot,
+                    float_bits,
+                } => {
+                    let slot_float = match self.slot_cells[left_slot as usize] {
+                        ScriptValue::FloatNumber(float_value) => Some(float_value),
+                        ScriptValue::IntegerNumber(integer_value) => Some(integer_value as f64),
+                        _ => None,
+                    };
+                    if let Some(slot_float) = slot_float {
+                        let constant_float = f64::from_bits(float_bits);
+                        let (left_float, right_float) = if is_turned {
+                            (constant_float, slot_float)
+                        } else {
+                            (slot_float, constant_float)
+                        };
+                        let float_result = match arithmetic_operator {
+                            ArithmeticOperator::AddOperator => Some(left_float + right_float),
+                            ArithmeticOperator::SubtractOperator => Some(left_float - right_float),
+                            ArithmeticOperator::MultiplyOperator => Some(left_float * right_float),
+                            ArithmeticOperator::DivideOperator if right_float != 0.0 => {
+                                Some(left_float / right_float)
+                            }
+                            _ => None,
+                        };
+                        if let Some(float_result) = float_result {
+                            self.write_slot(target_slot, ScriptValue::FloatNumber(float_result));
+                            go_next!()
+                        }
+                    }
+                    go_to_found!(self.run_first_step(block_index, find_next_index!()))
+                }
                 RunInstruction::ArithmeticItem {
                     arithmetic_operator,
                     is_turned,
@@ -5682,6 +5743,42 @@ impl<'run> ScriptInterpreter<'run> {
                             .and_then(|_| self.check_notices())
                     }
                 },
+                RunInstruction::JumpJoinedText {
+                    comparison_operator,
+                    jump_when,
+                    prefix_index,
+                    right_slot,
+                    compared_index,
+                    target_index,
+                } => {
+                    if let (
+                        ScriptValue::TextString(prefix_text),
+                        ScriptValue::IntegerNumber(right_number),
+                        ScriptValue::TextString(compared_text),
+                    ) = (
+                        &self.constant_values[prefix_index as usize],
+                        &self.slot_cells[right_slot as usize],
+                        &self.constant_values[compared_index as usize],
+                    ) && let prefix_bytes = prefix_text.find_bytes()
+                        && prefix_bytes.len() <= MAX_JOINED_PREFIX
+                    {
+                        let mut integer_buffer = [0; 20];
+                        let number_bytes = format_integer(*right_number, &mut integer_buffer);
+                        let mut joined_buffer = [0; MAX_JOINED_PREFIX + 20];
+                        let joined_length = prefix_bytes.len() + number_bytes.len();
+                        joined_buffer[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+                        joined_buffer[prefix_bytes.len()..joined_length]
+                            .copy_from_slice(number_bytes);
+                        let is_true = compare_text_bytes(
+                            comparison_operator,
+                            &joined_buffer[..joined_length],
+                            compared_text.find_bytes(),
+                        );
+                        go_to_if!(is_true == jump_when, target_index, 1)
+                    }
+                    // The join as it is, then the comparison after it.
+                    go_to_found!(self.run_first_step(block_index, find_next_index!()))
+                }
                 RunInstruction::JumpCompareText {
                     comparison_operator,
                     jump_when,
@@ -6003,6 +6100,13 @@ impl<'run> ScriptInterpreter<'run> {
                         if let Some(sum_number) = left_number.checked_add(right_number) =>
                     {
                         self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                        go_next!()
+                    }
+                    // A sum past 64 bits: a float, as PHP's
+                    // `fast_long_add_function` gives it.
+                    &ScriptValue::IntegerNumber(left_number) => {
+                        let float_sum = left_number as f64 + right_number as f64;
+                        self.write_slot(target_slot, ScriptValue::FloatNumber(float_sum));
                         go_next!()
                     }
                     left_value
@@ -11278,6 +11382,36 @@ fn compare_text_values(
     compare_texts_generally(comparison_operator, left_text, right_text)
 }
 
+/// The longest constant string a [`RunInstruction::JumpJoinedText`]
+/// builds on the stack: with the 20 bytes of a whole number, 64 in all.
+const MAX_JOINED_PREFIX: usize = 44;
+
+/// `left <operator> right` on the bytes of two strings, by the rules: the
+/// same bytes are equal, two strings of digits compare as whole numbers.
+fn compare_text_bytes(
+    comparison_operator: ComparisonOperator,
+    left_bytes: &[u8],
+    right_bytes: &[u8],
+) -> bool {
+    match comparison_operator {
+        ComparisonOperator::IsIdentical => left_bytes == right_bytes,
+        ComparisonOperator::NotIdentical => left_bytes != right_bytes,
+        ComparisonOperator::IsEqual | ComparisonOperator::NotEqual if left_bytes == right_bytes => {
+            comparison_operator == ComparisonOperator::IsEqual
+        }
+        _ if let (Some(left_integer), Some(right_integer)) =
+            (read_digit_text(left_bytes), read_digit_text(right_bytes)) =>
+        {
+            compare_number_text(comparison_operator, left_integer, right_integer)
+        }
+        _ => compare_values(
+            comparison_operator,
+            ValueView::TextBytes(left_bytes),
+            ValueView::TextBytes(right_bytes),
+        ),
+    }
+}
+
 /// `left <operator> right` on two strings, by the rules.
 #[inline(never)]
 fn compare_texts_generally(
@@ -11333,7 +11467,8 @@ fn read_number_pair(left_value: &ScriptValue, right_value: &ScriptValue) -> Opti
 /// The jump stays where it is, for a read that takes the general step.
 /// Turns each [`RunInstruction::ArithmeticItem`] whose constant PHP
 /// takes as a number with no message, and isn't a float, into a
-/// [`RunInstruction::ArithmeticKnown`] with that number.
+/// [`RunInstruction::ArithmeticKnown`] with that number; one with a float
+/// and `+`, `-`, `*` or `/` into a [`RunInstruction::FloatConstant`].
 fn add_number_constants(
     run_instruction_items: &mut [RunInstruction],
     constant_items: &[ScriptConstant],
@@ -11347,23 +11482,42 @@ fn add_number_constants(
             constant_index,
         } = *run_instruction
             && let Some(script_constant) = constant_items.get(constant_index as usize)
-            && !matches!(script_constant, ScriptConstant::FloatNumber(_))
-            && let Some(constant_number) =
-                read_plain_number(crate::script_bytecode::view_constant(script_constant))
         {
-            let (constant_bits, is_float_constant) = match constant_number {
-                NumberValue::IntegerNumber(integer_value) => (integer_value as u64, false),
-                NumberValue::FloatNumber(float_value) => (float_value.to_bits(), true),
-            };
-            *run_instruction = RunInstruction::ArithmeticKnown {
-                arithmetic_operator,
-                is_turned,
-                target_slot,
-                left_slot,
-                constant_index,
-                constant_bits,
-                is_float_constant,
-            };
+            if let ScriptConstant::FloatNumber(constant_float) = *script_constant {
+                if matches!(
+                    arithmetic_operator,
+                    ArithmeticOperator::AddOperator
+                        | ArithmeticOperator::SubtractOperator
+                        | ArithmeticOperator::MultiplyOperator
+                        | ArithmeticOperator::DivideOperator
+                ) {
+                    *run_instruction = RunInstruction::FloatConstant {
+                        arithmetic_operator,
+                        is_turned,
+                        target_slot,
+                        left_slot,
+                        float_bits: constant_float.to_bits(),
+                    };
+                }
+                continue;
+            }
+            if let Some(constant_number) =
+                read_plain_number(crate::script_bytecode::view_constant(script_constant))
+            {
+                let (constant_bits, is_float_constant) = match constant_number {
+                    NumberValue::IntegerNumber(integer_value) => (integer_value as u64, false),
+                    NumberValue::FloatNumber(float_value) => (float_value.to_bits(), true),
+                };
+                *run_instruction = RunInstruction::ArithmeticKnown {
+                    arithmetic_operator,
+                    is_turned,
+                    target_slot,
+                    left_slot,
+                    constant_index,
+                    constant_bits,
+                    is_float_constant,
+                };
+            }
         }
     }
 }
@@ -12887,11 +13041,53 @@ fn create_run_block(
     join_arithmetic_pairs(&mut run_instruction_items, &joined_range, is_read_again);
     join_named_reads(&mut run_instruction_items, &joined_range, is_read_again);
     join_additions(&mut run_instruction_items, &joined_range, is_read_again);
+    join_text_compares(&mut run_instruction_items, &joined_range, is_read_again);
     join_addition_pairs(&mut run_instruction_items, &joined_range);
     add_loop_entries(&mut run_instruction_items, &joined_range);
     mark_number_loops(&mut run_instruction_items, &joined_range);
     enter_loops_at_once(&mut run_instruction_items);
     run_instruction_items.into()
+}
+
+/// A string joined and then only compared with a constant string
+/// ([`RunInstruction::JumpJoinedText`]): both in one step. The comparison
+/// stays after it, for a join of other values.
+fn join_text_compares(
+    run_instruction_items: &mut [RunInstruction],
+    joined_range: &Range<usize>,
+    is_read_again: impl Fn(u32) -> bool,
+) {
+    for join_index in joined_range.start..joined_range.end.saturating_sub(1) {
+        if let (
+            RunInstruction::JoinTextSlot {
+                target_slot,
+                constant_index,
+                right_slot,
+            },
+            RunInstruction::JumpCompareText {
+                comparison_operator,
+                jump_when,
+                left_slot,
+                constant_index: compared_index,
+                target_index,
+            },
+        ) = (
+            run_instruction_items[join_index],
+            run_instruction_items[join_index + 1],
+        ) && left_slot == target_slot
+            && target_slot != right_slot
+            && !is_read_again(target_slot)
+        {
+            run_instruction_items[join_index] = RunInstruction::JumpJoinedText {
+                comparison_operator,
+                jump_when,
+                prefix_index: constant_index,
+                right_slot,
+                compared_index,
+                target_index,
+            };
+        }
+    }
 }
 
 /// Two additions of a whole number in a row ([`RunInstruction::AddTwice`]).
@@ -15190,6 +15386,60 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
             bytecode_program.frame_items[0].variable_count,
             &[],
         )
+    }
+
+    /// A float written in the script is read once for `+`, `-`, `*` and
+    /// `/`, and a string joined only to be compared is built on the stack
+    /// (improvement 13.3); both give PHP's answers for every other value,
+    /// and so does a sum past the whole numbers.
+    #[test]
+    fn joins_float_constants_and_text_compares() {
+        let mut script_program = read_script_source(
+            b"<?php $a = 1; for ($i = 0; $i < 9; $i++) { $b = 1.5 - $a; $a = $b * 0.5; } echo $a;",
+            "t.php",
+        )
+        .expect("valid");
+        let bytecode_program = compile_bytecode(&mut script_program);
+        let mut float_steps = create_joined_block(
+            &bytecode_program.block_items[0].instruction_items,
+            bytecode_program.frame_items[0].variable_count,
+            &[],
+        );
+        super::add_number_constants(&mut float_steps, &bytecode_program.constant_items);
+        assert!(float_steps.iter().any(|run_instruction| matches!(
+            run_instruction,
+            RunInstruction::FloatConstant {
+                arithmetic_operator: crate::value_rules::ArithmeticOperator::SubtractOperator,
+                is_turned: true,
+                ..
+            }
+        )));
+        let text_steps = create_script_steps(
+            b"<?php $n = 0; for ($i = 0; $i < 9; $i++) { if ('0' . $i == '02') { $n++; } if ($i == 5) { $n += 2; } } echo $n;",
+        );
+        assert!(text_steps.iter().any(|run_instruction| matches!(
+            run_instruction,
+            RunInstruction::JumpJoinedText {
+                comparison_operator: ComparisonOperator::IsEqual,
+                ..
+            }
+        )));
+        for (script_source, php_output) in [
+            (
+                "<?php $n = 0; for ($i = -3; $i < 4; $i++) { $x = $i == 3 ? '2' : ($i == 2 ? 2.0 : $i); if ('0' . $x == '02') { $n++; } if ('0' . $x === '0-2') { $n += 10; } if ('1' . $x < '10') { $n += 100; } if ('' . $x != '-1') { $n += 1000; } } echo $n;",
+                "6312",
+            ),
+            (
+                "<?php $t = ''; for ($k = 0; $k < 6; $k++) { $v = $k == 0 ? 7 : ($k == 1 ? 2.5 : ($k == 2 ? '3' : ($k == 3 ? null : ($k == 4 ? true : PHP_INT_MAX)))); $t .= ($v * 2.5) . ' ' . (1.5 - $v) . ' ' . ($v / 0.5) . ' ' . ($v + 0.25) . '|'; } echo $t; $m = PHP_INT_MAX; for ($i = 1; $i < 3; $i++) { echo ' ', $m + $i, ' ', $i + 9223372036854775807; }",
+                "17.5 -5.5 14 7.25|6.25 -1 5 2.75|7.5 -1.5 6 3.25|0 1.5 0 0.25|2.5 0.5 2 1.25|2.3058430092137E+19 -9.2233720368548E+18 1.844674407371E+19 9.2233720368548E+18| 9.2233720368548E+18 9.2233720368548E+18 9.2233720368548E+18 9.2233720368548E+18",
+            ),
+        ] {
+            assert_eq!(
+                run_source_text(script_source).as_deref(),
+                Ok(php_output),
+                "{script_source}"
+            );
+        }
     }
 
     /// The start of a `while` takes its test in one step, two additions in
