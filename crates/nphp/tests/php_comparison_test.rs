@@ -13,6 +13,9 @@
 //! rounds. Each round runs PHP once, then each mode. Only the averages
 //! decide: over the 3 rounds nphp takes at most 80% (interpreter mode) or
 //! 50% (compiler mode) of PHP's time, and at most 25% of its memory.
+//! `script-overall.php` has the stricter limits the owner set on Dec 21,
+//! 2026 ([`OVERALL_LIMITS`]): at most 50% of PHP's time and 20% of its
+//! memory in interpreter mode, 25% and 10% in compiler mode.
 //!
 //! An `include` takes far longer than a loop of numbers, and so does
 //! output: they could hide a slow loop. So `include` has a script of its
@@ -50,7 +53,20 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const ROUND_COUNT: usize = 3;
-const MAX_MEMORY_PERCENT: f64 = 25.0;
+/// The limits of every script but `script-overall.php`.
+const SCRIPT_LIMITS: ScriptLimits = ScriptLimits {
+    interpreter_time_percent: 80.0,
+    interpreter_memory_percent: 25.0,
+    compiler_time_percent: 50.0,
+    compiler_memory_percent: 25.0,
+};
+/// The limits of `script-overall.php`, some of what each epic built.
+const OVERALL_LIMITS: ScriptLimits = ScriptLimits {
+    interpreter_time_percent: 50.0,
+    interpreter_memory_percent: 20.0,
+    compiler_time_percent: 25.0,
+    compiler_memory_percent: 10.0,
+};
 
 unsafe extern "C" {
     fn ptrace(trace_request: i32, ...) -> i64;
@@ -285,12 +301,22 @@ fn describe_limit(is_met: bool) -> &'static str {
 }
 
 /// A mode of nphp's in the comparison: how it runs the script, and the
-/// most of PHP's time it may take.
+/// most of PHP's time and memory it may take.
 struct ComparedMode<'run> {
     mode_name: &'static str,
     run_program: &'run Path,
     run_arguments: &'run [&'run str],
     max_time_percent: f64,
+    max_memory_percent: f64,
+}
+
+/// The most of PHP's time and memory a script may take in each mode, as
+/// a share of PHP's.
+struct ScriptLimits {
+    interpreter_time_percent: f64,
+    interpreter_memory_percent: f64,
+    compiler_time_percent: f64,
+    compiler_memory_percent: f64,
 }
 
 /// The average time in milliseconds, and memory in KiB.
@@ -368,7 +394,13 @@ fn compare_script(
                 "ms",
                 compared_mode.max_time_percent,
             ),
-            ("memory", nphp_memory, php_memory, "KiB", MAX_MEMORY_PERCENT),
+            (
+                "memory",
+                nphp_memory,
+                php_memory,
+                "KiB",
+                compared_mode.max_memory_percent,
+            ),
         ] {
             let used_percent = 100.0 * nphp_value / php_value;
             let is_met = used_percent <= max_percent;
@@ -510,6 +542,11 @@ fn compare_scripts_with_php() {
             "{}",
             String::from_utf8_lossy(&compile_output.stderr)
         );
+        let script_limits = if source_name == "script-overall.php" {
+            &OVERALL_LIMITS
+        } else {
+            &SCRIPT_LIMITS
+        };
         failure_items.extend(compare_script(
             &format!("{source_name}{part_label}"),
             script_name,
@@ -520,13 +557,15 @@ fn compare_scripts_with_php() {
                     mode_name: "interpreter mode",
                     run_program: nphp_binary,
                     run_arguments: &["-n", script_name],
-                    max_time_percent: 80.0,
+                    max_time_percent: script_limits.interpreter_time_percent,
+                    max_memory_percent: script_limits.interpreter_memory_percent,
                 },
                 ComparedMode {
                     mode_name: "compiler mode",
                     run_program: &program_path,
                     run_arguments: &["--root", folder_text],
-                    max_time_percent: 50.0,
+                    max_time_percent: script_limits.compiler_time_percent,
+                    max_memory_percent: script_limits.compiler_memory_percent,
                 },
             ],
         ));

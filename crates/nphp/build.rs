@@ -23,6 +23,7 @@ mod native_layout;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_runtime)");
+    order_hot_functions();
     for watched_path in [
         "runtime",
         "src/native_layout.rs",
@@ -212,4 +213,33 @@ fn run_tool(tool_command: &mut Command) {
         .status()
         .unwrap_or_else(|run_error| panic!("cannot run {tool_command:?}: {run_error}"));
     assert!(tool_status.success(), "{tool_command:?} failed");
+}
+
+/// Gives the linker `hot_functions.txt` for a release build of the nphp
+/// program: the functions interpreter mode spends its time in go first in
+/// its code, in that order, each where the list says in a 64-byte line,
+/// so that a change elsewhere doesn't move them. The list's symbols are
+/// those of a release build; a debug build has others, and no list.
+fn order_hot_functions() {
+    println!("cargo::rerun-if-changed=hot_functions.txt");
+    let is_release = std::env::var("PROFILE").is_ok_and(|profile_name| profile_name == "release");
+    let is_linux_x86 = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os_name| os_name == "linux")
+        && std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch_name| arch_name == "x86_64");
+    if !is_release || !is_linux_x86 {
+        return;
+    }
+    let list_text = std::fs::read_to_string("hot_functions.txt").expect("hot_functions.txt");
+    let symbol_text: String = list_text
+        .lines()
+        .filter(|list_line| !list_line.starts_with('#') && !list_line.trim().is_empty())
+        .filter_map(|list_line| list_line.split_whitespace().nth(1))
+        .map(|symbol_name| format!("{symbol_name}\n"))
+        .collect();
+    let order_path = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"))
+        .join("hot_function_order.txt");
+    std::fs::write(&order_path, symbol_text).expect("the linker's list");
+    println!(
+        "cargo::rustc-link-arg-bins=-Wl,--symbol-ordering-file={}",
+        order_path.display()
+    );
 }

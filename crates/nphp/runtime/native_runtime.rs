@@ -114,6 +114,40 @@ pub unsafe extern "C" fn nphp_copy_value(target_cell: *mut ValueCell, source_cel
     unsafe { copy_cell(target_cell, source_cell) }
 }
 
+/// The numbers of two cells that each hold a whole number, a float or a
+/// string of digits only ([`value_rules::read_digit_text`]); `None` for
+/// any other value.
+///
+/// # Safety
+/// Both are cells with values; a string's tag says it holds a live block.
+#[inline(always)]
+unsafe fn read_digit_pair(
+    left_cell: *const ValueCell,
+    right_cell: *const ValueCell,
+) -> Option<(NumberValue, NumberValue)> {
+    let read_digit_cell = |value_cell: *const ValueCell| {
+        // Safety: as the caller says.
+        unsafe {
+            match value_cells::read_tag(value_cell) {
+                INTEGER_TAG => Some(NumberValue::IntegerNumber((*value_cell).cell_payload as i64)),
+                FLOAT_TAG => Some(NumberValue::FloatNumber(f64::from_bits(
+                    (*value_cell).cell_payload,
+                ))),
+                TEXT_TAG => {
+                    let text_block = (*value_cell).cell_payload as *mut text_heap::TextBlock;
+                    value_rules::read_digit_text(core::slice::from_raw_parts(
+                        text_heap::find_text_bytes(text_block),
+                        (*text_block).text_length as usize,
+                    ))
+                    .map(NumberValue::IntegerNumber)
+                }
+                _ => None,
+            }
+        }
+    };
+    Some((read_digit_cell(left_cell)?, read_digit_cell(right_cell)?))
+}
+
 /// `target = left <operator> right` (the operator's number, as
 /// [`ArithmeticOperator`]): 0 (PHP's warnings for it are kept,
 /// [`value_cells::keep_notices`]), or the length of the message of why it fails.
@@ -130,6 +164,17 @@ pub unsafe extern "C" fn nphp_compute_arithmetic(
     let Some(arithmetic_operator) = ArithmeticOperator::find_operator(operator_number as u8) else {
         return write_failure(crate::script_memory::find_text_failure());
     };
+    // A whole number or a string of digits on each side (`'123' + 1`):
+    // the digits read here, with no other look at the values.
+    // Safety: the code checked that both cells have values.
+    if let Some((left_number, right_number)) = unsafe { read_digit_pair(left_cell, right_cell) }
+        && let Some(number_value) =
+            value_rules::compute_number_pair(arithmetic_operator, left_number, right_number)
+    {
+        // Safety: as below.
+        unsafe { write_number(target_cell, number_value) };
+        return 0;
+    }
     // Safety: the code checked that both cells have values.
     let (left_view, right_view) = unsafe { (view_cell(left_cell), view_cell(right_cell)) };
     if let Some(number_value) =
@@ -1010,9 +1055,22 @@ pub unsafe extern "C" fn nphp_join_parts(
                 continue;
             }
             is_target_read |= core::ptr::eq(value_cell, target_cell);
-            // Safety: the cell has a value.
+            // Safety: the cell has a value; a string's tag says it holds a
+            // live block. Strings and numbers at once, any other value with
+            // what PHP says about it.
             *text_item = match unsafe { view_cell(value_cell) } {
                 value_rules::ValueView::TextBytes(text_bytes) => text_bytes,
+                value_rules::ValueView::IntegerNumber(integer_value) => {
+                    let integer_buffer = (number_buffer.write([0; 32])
+                        as *mut value_rules::ValueBuffer)
+                        .cast::<value_rules::IntegerBuffer>();
+                    // Safety: the first 20 of the 32 bytes just written.
+                    value_rules::format_integer(integer_value, unsafe { &mut *integer_buffer })
+                }
+                value_rules::ValueView::FloatNumber(float_value) if !float_value.is_nan() => {
+                    value_rules::format_float(float_value, number_buffer.write([0; 32]))
+                        .unwrap_or(b"")
+                }
                 value_view => {
                     let notice_list = NoticeList::default();
                     let text_bytes = value_rules::format_value(
@@ -1037,6 +1095,138 @@ pub unsafe extern "C" fn nphp_join_parts(
             is_target_read,
         )
     }
+}
+
+/// What [`nphp_compare_parts`] gives when it can't tell with no join:
+/// the code joins and compares as written.
+const NOT_COMPARED: u64 = 2;
+
+/// `<other> <operator> <all parts>` for `==`, `!=`, `===` and `!==`
+/// (the operator's number, as [`value_rules::ComparisonOperator`]),
+/// without the joined string: 1 when true, 0 when not. `part_record` is
+/// [`nphp_join_parts`]'s. [`NOT_COMPARED`] when `other_cell` is not a
+/// string, when `==` or `!=` might compare it as a number (it may start
+/// a number), or when a part is not a string, a whole number, a float
+/// that is not NAN, `true`, `false` or `null`: those join and compare as
+/// written, with PHP's warnings.
+///
+/// # Safety
+/// `other_cell` is a cell, `first_slot` the frame's first, and the record
+/// is as [`nphp_join_parts`] reads it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_compare_parts(
+    other_cell: *const ValueCell,
+    first_slot: *const ValueCell,
+    part_record: *const u8,
+    operator_number: u64,
+) -> u64 {
+    let is_negated = match value_rules::ComparisonOperator::find_operator(operator_number as u8) {
+        Some(
+            value_rules::ComparisonOperator::IsEqual | value_rules::ComparisonOperator::IsIdentical,
+        ) => false,
+        Some(
+            value_rules::ComparisonOperator::NotEqual
+            | value_rules::ComparisonOperator::NotIdentical,
+        ) => true,
+        _ => return NOT_COMPARED,
+    };
+    if value_cells::read_tag(other_cell) != TEXT_TAG {
+        return NOT_COMPARED;
+    }
+    // Safety: the tag says the cell holds a live block.
+    let other_bytes = unsafe {
+        let text_block = (*other_cell).cell_payload as *mut text_heap::TextBlock;
+        core::slice::from_raw_parts(
+            text_heap::find_text_bytes(text_block),
+            (*text_block).text_length as usize,
+        )
+    };
+    // Two strings that are numbers compare as numbers with `==`; one that
+    // can't start a number compares byte by byte with any string.
+    let is_loose = operator_number as u8 == value_rules::ComparisonOperator::IsEqual as u8
+        || operator_number as u8 == value_rules::ComparisonOperator::NotEqual as u8;
+    if is_loose
+        && other_bytes.first().is_some_and(|&first_byte| {
+            first_byte.is_ascii_digit()
+                || matches!(first_byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C | b'+' | b'-' | b'.')
+        })
+    {
+        return NOT_COMPARED;
+    }
+    // Safety: the record is as the caller says.
+    let joined_parts = unsafe {
+        core::slice::from_raw_parts(
+            part_record.add(8) as *const JoinedPart,
+            (*(part_record as *const u64) as usize).min(JOINED_PART_COUNT),
+        )
+    };
+    let mut number_buffer = value_rules::ValueBuffer::default();
+    let mut compared_length = 0;
+    let mut is_same = true;
+    for joined_part in joined_parts {
+        let part_bytes: &[u8] = if joined_part.is_slot == 0 {
+            // Safety: the address of so many bytes in the constant data.
+            unsafe {
+                core::slice::from_raw_parts(
+                    joined_part.part_place as *const u8,
+                    joined_part.text_length as usize,
+                )
+            }
+        } else {
+            // Safety: the place of a slot of this frame; a string's tag
+            // says it holds a live block.
+            unsafe {
+                let value_cell =
+                    first_slot.byte_add((joined_part.part_place & 0xFFFF_FFFF) as usize);
+                match value_cells::read_tag(value_cell) {
+                    TEXT_TAG => {
+                        let text_block = (*value_cell).cell_payload as *mut text_heap::TextBlock;
+                        core::slice::from_raw_parts(
+                            text_heap::find_text_bytes(text_block),
+                            (*text_block).text_length as usize,
+                        )
+                    }
+                    INTEGER_TAG => {
+                        let integer_buffer = (&mut number_buffer as *mut value_rules::ValueBuffer)
+                            .cast::<value_rules::IntegerBuffer>();
+                        value_rules::format_integer(
+                            (*value_cell).cell_payload as i64,
+                            &mut *integer_buffer,
+                        )
+                    }
+                    FLOAT_TAG => match value_rules::format_float(
+                        f64::from_bits((*value_cell).cell_payload),
+                        &mut number_buffer,
+                    ) {
+                        Ok(float_text) => float_text,
+                        Err(()) => return NOT_COMPARED,
+                    },
+                    TRUE_TAG => b"1",
+                    FALSE_TAG | NULL_TAG => b"",
+                    _ => return NOT_COMPARED,
+                }
+            }
+        };
+        // After a difference, the parts are only looked at for what PHP
+        // would say about them.
+        if is_same {
+            let end_length = compared_length + part_bytes.len();
+            is_same = other_bytes
+                .get(compared_length..end_length)
+                .is_some_and(|other_part| {
+                    // Safety: both have `part_bytes.len()` bytes.
+                    unsafe {
+                        runtime_support::is_same_text(
+                            other_part.as_ptr(),
+                            part_bytes.as_ptr(),
+                            part_bytes.len(),
+                        )
+                    }
+                });
+            compared_length = end_length;
+        }
+    }
+    u64::from((is_same && compared_length == other_bytes.len()) != is_negated)
 }
 
 /// PHP's comparison of two values: below 0 when left < right, 0 when

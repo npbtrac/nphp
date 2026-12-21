@@ -1895,6 +1895,17 @@ pub fn format_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Result<
     if float_value.is_nan() {
         return Err(());
     }
+    if let Some(start_offset) = write_short_float(float_value, float_buffer) {
+        return Ok(&float_buffer[start_offset..]);
+    }
+    Ok(write_long_float(float_value, float_buffer))
+}
+
+/// A float that is not NAN as [`format_float`] prints it, by working out
+/// its 14 digits. Kept apart, so that the short way doesn't pay for what
+/// this one keeps.
+#[inline(never)]
+fn write_long_float(float_value: f64, float_buffer: &mut FloatBuffer) -> &[u8] {
     let mut written_length = 0;
     // The text is at most 21 bytes (`-1.7976931348623E+308`): it fits.
     let mut push_bytes = |pushed_bytes: &[u8]| {
@@ -1907,11 +1918,11 @@ pub fn format_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Result<
     }
     if float_value.is_infinite() {
         push_bytes(b"INF");
-        return Ok(&float_buffer[..written_length]);
+        return &float_buffer[..written_length];
     }
     if float_value == 0.0 {
         push_bytes(b"0");
-        return Ok(&float_buffer[..written_length]);
+        return &float_buffer[..written_length];
     }
     // 14 significant digits, correctly rounded, as PHP rounds them.
     let mut digit_bytes = [b'0'; 14];
@@ -1963,7 +1974,210 @@ pub fn format_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Result<
             push_bytes(&digit_text[whole_length..]);
         }
     }
-    Ok(&float_buffer[..written_length])
+    &float_buffer[..written_length]
+}
+
+/// The powers of ten [`write_short_float`] tries, for 0 to 4 digits
+/// after the point.
+const SHORT_SCALE_ITEMS: [f64; 5] = [1.0, 10.0, 100.0, 1000.0, 10000.0];
+
+/// A float from 10^-4 up to below 10^14 that is a whole number, or has at
+/// most four digits after the point (`3`, `-123.375`, `0.1`), and a whole
+/// number from 10^14 up to below 2^64, as [`format_float`] prints them,
+/// without working out 14 digits: the text is written backwards and ends
+/// at the end of `float_buffer`, and this is where it starts. `None` for
+/// any other, which takes the long way. When `float_value * 10^k` is a
+/// whole number `m` below 10^14, the float is within one part in 2^53 of
+/// `m / 10^k`, a number of at most 14 digits, so rounding to 14 digits
+/// gives it: half a step of the 14th digit is 5 parts in 10^15.
+fn write_short_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Option<usize> {
+    let size_value = float_value.abs();
+    if (1e14..18446744073709551616.0).contains(&size_value) {
+        return write_large_whole_float(float_value, float_buffer);
+    }
+    if !(1e-4..1e14).contains(&size_value) {
+        return None;
+    }
+    let find_scaled = |point_count: usize| {
+        let scaled_value = size_value * SHORT_SCALE_ITEMS[point_count];
+        // Below 10^14: it fits 63 bits.
+        let whole_number = scaled_value as i64;
+        (scaled_value < 1e14 && whole_number as f64 == scaled_value)
+            .then_some((whole_number as u64, point_count))
+    };
+    // Four digits after the point first: most such floats (`3`, `0.5`,
+    // `-123.375`) are whole numbers then, and the zeros go below. Those
+    // that are not exactly so (`0.1`), or too large for it, try fewer.
+    let (mut scaled_number, point_count) = match find_scaled(SHORT_SCALE_ITEMS.len() - 1) {
+        Some(scaled_pair) => scaled_pair,
+        None => (0..SHORT_SCALE_ITEMS.len() - 1).find_map(find_scaled)?,
+    };
+    // No zeros at the end after the point.
+    // Each power written out, so that each division is a multiplication.
+    let whole_number = match point_count {
+        0 => scaled_number,
+        1 => scaled_number / 10,
+        2 => scaled_number / 100,
+        3 => scaled_number / 1_000,
+        _ => scaled_number / 10_000,
+    };
+    let (fraction_number, fraction_count) = strip_end_zeros(
+        scaled_number - whole_number * TEN_POWERS[point_count] as u64,
+        point_count,
+    );
+    scaled_number = whole_number;
+    let mut start_offset = float_buffer.len();
+    if fraction_count > 0 {
+        start_offset =
+            write_fixed_digits(fraction_number, fraction_count, float_buffer, start_offset);
+        start_offset -= 1;
+        float_buffer[start_offset] = b'.';
+    }
+    start_offset = write_digits_backward(scaled_number, float_buffer, start_offset);
+    if float_value < 0.0 {
+        start_offset -= 1;
+        float_buffer[start_offset] = b'-';
+    }
+    Some(start_offset)
+}
+
+/// `digit_number`, of `digit_count` digits counted with the zeros in
+/// front, without the zeros at its end: what is left, and how many
+/// digits that is (none for 0).
+#[inline(always)]
+fn strip_end_zeros(digit_number: u64, digit_count: usize) -> (u64, usize) {
+    if digit_number == 0 {
+        return (0, 0);
+    }
+    let (mut left_number, mut left_count) = (digit_number, digit_count);
+    for (ten_power, power_count) in [(10_000, 4), (100, 2), (10, 1)] {
+        while left_number % ten_power == 0 {
+            left_number /= ten_power;
+            left_count -= power_count;
+        }
+    }
+    (left_number, left_count)
+}
+
+/// `digit_number` as exactly `digit_count` digits, with zeros in front,
+/// written backwards to end at `end_offset`: where they start.
+#[inline(always)]
+fn write_fixed_digits(
+    digit_number: u64,
+    digit_count: usize,
+    digit_buffer: &mut [u8],
+    end_offset: usize,
+) -> usize {
+    let start_offset = end_offset - digit_count;
+    let mut write_offset = end_offset;
+    let mut left_number = digit_number;
+    // More than 8 digits: the last 8 apart, with numbers of 32 bits, so
+    // that the two halves are not one long chain of steps.
+    if digit_count > 8 {
+        let mut low_number = (digit_number % 100_000_000) as u32;
+        left_number = digit_number / 100_000_000;
+        for _ in 0..4 {
+            let pair_index = (low_number % 100) as usize * 2;
+            low_number /= 100;
+            write_offset -= 2;
+            digit_buffer[write_offset] = DIGIT_PAIRS[pair_index];
+            digit_buffer[write_offset + 1] = DIGIT_PAIRS[pair_index + 1];
+        }
+    }
+    while write_offset >= start_offset + 2 {
+        let pair_index = (left_number % 100) as usize * 2;
+        left_number /= 100;
+        write_offset -= 2;
+        digit_buffer[write_offset] = DIGIT_PAIRS[pair_index];
+        digit_buffer[write_offset + 1] = DIGIT_PAIRS[pair_index + 1];
+    }
+    if write_offset > start_offset {
+        digit_buffer[start_offset] = b'0' + (left_number % 10) as u8;
+    }
+    start_offset
+}
+
+/// A whole number's digits, at least one, written backwards to end at
+/// `end_offset`: where they start.
+#[inline(always)]
+fn write_digits_backward(digit_number: u64, digit_buffer: &mut [u8], end_offset: usize) -> usize {
+    let mut left_number = digit_number;
+    let mut start_offset = end_offset;
+    while left_number >= 10 {
+        let pair_index = (left_number % 100) as usize * 2;
+        left_number /= 100;
+        start_offset -= 2;
+        digit_buffer[start_offset] = DIGIT_PAIRS[pair_index];
+        digit_buffer[start_offset + 1] = DIGIT_PAIRS[pair_index + 1];
+    }
+    if left_number > 0 || start_offset == end_offset {
+        start_offset -= 1;
+        digit_buffer[start_offset] = b'0' + left_number as u8;
+    }
+    start_offset
+}
+
+/// A float from 10^14 up to below 2^64 that is a whole number, in the
+/// form with `E` as [`format_float`] prints it, written backwards to end
+/// at the end of `float_buffer`: its 14 first digits rounded with whole
+/// numbers of 64 bits (a half to the even digit, and the zeros kept for
+/// 15 digits that end in a 5 rounded down, as [`find_float_digits`]
+/// does). `None` for a float with a fraction.
+fn write_large_whole_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Option<usize> {
+    let whole_number = float_value.abs() as u64;
+    if whole_number as f64 != float_value.abs() {
+        return None;
+    }
+    let mut decimal_exponent = 14;
+    while decimal_exponent < 19 && whole_number >= TEN_POWERS[decimal_exponent + 1] as u64 {
+        decimal_exponent += 1;
+    }
+    let divisor_number = TEN_POWERS[decimal_exponent - 13] as u64;
+    // Each divisor written out, so that each division is a multiplication.
+    let mut digit_number = match decimal_exponent {
+        14 => whole_number / 10,
+        15 => whole_number / 100,
+        16 => whole_number / 1_000,
+        17 => whole_number / 10_000,
+        18 => whole_number / 100_000,
+        _ => whole_number / 1_000_000,
+    };
+    let left_number = whole_number - digit_number * divisor_number;
+    let mut keeps_zeros = false;
+    match (left_number * 2).cmp(&divisor_number) {
+        core::cmp::Ordering::Greater => digit_number += 1,
+        core::cmp::Ordering::Equal if digit_number & 1 == 1 => digit_number += 1,
+        core::cmp::Ordering::Equal => keeps_zeros = decimal_exponent == 14,
+        core::cmp::Ordering::Less => {}
+    }
+    if digit_number == 100_000_000_000_000 {
+        digit_number = 10_000_000_000_000;
+        decimal_exponent += 1;
+    }
+    let mut start_offset = float_buffer.len() - 2;
+    let pair_index = decimal_exponent * 2;
+    float_buffer[start_offset..].copy_from_slice(&DIGIT_PAIRS[pair_index..pair_index + 2]);
+    start_offset -= 2;
+    float_buffer[start_offset..start_offset + 2].copy_from_slice(b"E+");
+    // The 13 digits after the first, with no zeros at the end.
+    let mut after_number = digit_number % 10_000_000_000_000;
+    let mut after_count = 13;
+    if !keeps_zeros {
+        (after_number, after_count) = strip_end_zeros(after_number, after_count);
+    }
+    if after_count == 0 {
+        start_offset -= 1;
+        float_buffer[start_offset] = b'0';
+    }
+    start_offset = write_fixed_digits(after_number, after_count, float_buffer, start_offset);
+    start_offset -= 2;
+    float_buffer[start_offset] = b'0' + (digit_number / 10_000_000_000_000) as u8;
+    float_buffer[start_offset + 1] = b'.';
+    if float_value < 0.0 {
+        start_offset -= 1;
+        float_buffer[start_offset] = b'-';
+    }
+    Some(start_offset)
 }
 
 /// The powers of ten that fit 128 bits, from 10^0 to 10^38.
@@ -3984,6 +4198,83 @@ mod value_rules_tests {
             Ok(float_text) => String::from_utf8(float_text.to_vec()).expect("ASCII"),
             Err(_) => "(NAN)".to_string(),
         }
+    }
+
+    /// The short way gives the long way's text for every float it takes:
+    /// whole numbers up to 10^14, numbers with up to four digits after
+    /// the point near every power of ten, sums like `0.1 + 0.2`, and the
+    /// floats next to each of them.
+    #[test]
+    fn prints_short_floats_as_the_long_way() {
+        let mut picked_seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut pick_number = || {
+            picked_seed ^= picked_seed << 13;
+            picked_seed ^= picked_seed >> 7;
+            picked_seed ^= picked_seed << 17;
+            picked_seed
+        };
+        let mut checked_values = Vec::new();
+        for ten_exponent in 0..15u32 {
+            let ten_power = 10u64.pow(ten_exponent);
+            for _ in 0..2000 {
+                let whole_number = pick_number() % (ten_power * 10).max(1);
+                for point_count in 0..6 {
+                    checked_values.push(whole_number as f64 / 10f64.powi(point_count));
+                }
+                checked_values.push(whole_number as f64 / 8.0);
+                checked_values.push(whole_number as f64 * 0.1 + 0.2);
+            }
+            checked_values.push((ten_power as f64) - 0.5);
+            checked_values.push(ten_power as f64 * 9.99995);
+        }
+        for ten_exponent in 14..20u32 {
+            for _ in 0..20000 {
+                let large_number = pick_number() % 10u64.pow(ten_exponent).saturating_mul(10);
+                checked_values.push(large_number as f64);
+                // Ends in a 5 after 14 digits: the halves.
+                let half_number = large_number / 10u64.pow(ten_exponent - 13)
+                    * 10u64.pow(ten_exponent - 13)
+                    + 5 * 10u64.pow(ten_exponent - 14);
+                checked_values.push(half_number as f64);
+            }
+        }
+        checked_values.extend([
+            420926995945585.06,
+            1e14,
+            99999999999999.0,
+            99999999999999.5,
+            999999999999995.0,
+            120000000000005.0,
+            120000000000015.0,
+            9223372036854775807.0,
+            18446744073709549568.0,
+            1e-4,
+            0.00009999,
+        ]);
+        let mut short_count = 0;
+        for checked_value in checked_values {
+            for float_value in [
+                checked_value,
+                -checked_value,
+                f64::from_bits(checked_value.to_bits() + 1),
+                f64::from_bits(checked_value.to_bits().saturating_sub(1)),
+            ] {
+                if float_value.is_nan() || float_value == 0.0 {
+                    continue;
+                }
+                let mut short_buffer = FloatBuffer::default();
+                let mut long_buffer = FloatBuffer::default();
+                if let Some(start_offset) = write_short_float(float_value, &mut short_buffer) {
+                    short_count += 1;
+                    assert_eq!(
+                        &short_buffer[start_offset..],
+                        write_long_float(float_value, &mut long_buffer),
+                        "{float_value:e}"
+                    );
+                }
+            }
+        }
+        assert!(short_count > 100_000, "{short_count}");
     }
 
     /// Each answer is what `php -n` 8.5.13 prints.

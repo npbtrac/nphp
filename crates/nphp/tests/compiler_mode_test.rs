@@ -869,9 +869,12 @@ fn keep_small_program() {
         // Epic 16, story 2 adds PHP's reports of errors, with their
         // stack traces. Epic 17 adds a string's characters and parts, and
         // faster comparisons (14 KB); improvement 13.2 shorter ways for a
-        // whole number against a string of digits or a float (1 KB). This
-        // script runs none of them, so its memory stays at about 160 KB.
-        program_bytes.len() < 148 * 1024,
+        // whole number against a string of digits or a float (1 KB);
+        // improvement 13.4 a short way to print floats, joined strings
+        // compared part by part and numbers in strings added at once
+        // (4.5 KB). This script runs none of them, so its memory stays
+        // at about 160 KB.
+        program_bytes.len() < 152 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -899,8 +902,8 @@ fn keep_small_program() {
         // (`src/float_power.rs`: its code and its 5 KiB of tables, whose
         // pages are read only when `**` works on a float) and the rules
         // of `&`, `|`, `^`, `<<` and `>>`: 10 KiB. Stories 4 and 5 add
-        // the code named above.
-        memory_total < 288 * 1024,
+        // the code named above, and improvement 13.4 its 4.5 KB.
+        memory_total < 292 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

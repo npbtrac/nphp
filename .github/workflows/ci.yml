@@ -14,10 +14,13 @@
 #   functions and classes (epic 15, story 1;
 #   crates/nphp/tests/blocker_marks_test.rs), and PHP's own tests of the
 #   list of passing tests (epic 17, story 1;
-#   crates/nphp/tests/php_tests_test.rs).
+#   crates/nphp/tests/php_tests_test.rs), and the functions interpreter
+#   mode spends its time in where crates/nphp/hot_functions.txt puts
+#   them (crates/nphp/tests/hot_functions_test.rs).
 #   The timed scripts (epic 13, story 7) are judged on their
 #   averages over 3 rounds only, which leaves room for a shared runner's
-#   noise;
+#   noise; script-overall.php at most 50% of PHP's time and 20% of its
+#   memory in interpreter mode, 25% and 10% compiled (Dec 21, 2026);
 # - web-servers: script-web.php behind nginx and Apache, over FastCGI and
 #   plain HTTP, in both modes, answers as PHP-FPM 8.5.13 does behind the
 #   same web server, in the same image (epic 13, #97;
@@ -120,6 +123,12 @@ jobs:
         run: >
           docker run --rm -v "$PWD:/work" nphp-comparison
           cargo test --release --test php_tests_test -- --ignored --nocapture --skip run_all_tests
+      # The functions interpreter mode spends its time in stay where
+      # crates/nphp/hot_functions.txt puts them, before they are timed.
+      - name: Hot functions in place (hot_functions_test)
+        run: >
+          docker run --rm -v "$PWD:/work" nphp-comparison
+          cargo test --release --test hot_functions_test -- --ignored --nocapture
       # ptrace lets the test read each program's peak memory as it exits.
       - name: Compare (php_comparison_test)
         run: >

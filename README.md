@@ -11,7 +11,10 @@ modes:
   most 80% of PHP 8.5.13's time (with no OPcache);
 - **compiler mode** turns a script into a machine code program, which must
   run in at most 50% of PHP's time;
-- and both use at most 25% of PHP's memory.
+- and both use at most 25% of PHP's memory;
+- `comparison/script-overall.php`, some of everything nphp runs, takes
+  at most 50% of PHP's time and 20% of its memory in interpreter mode,
+  25% and 10% in compiler mode.
 
 Choose interpreter mode to run PHP as flexibly as `php` does: a changed
 file or setting shows at once. Choose compiler mode for the most speed and

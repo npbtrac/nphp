@@ -253,9 +253,65 @@ unsafe fn read_both_ends<const N: usize>(part_bytes: *const u8, byte_count: usiz
 }
 
 /// # Safety
-/// As C's `bcmp`.
+/// As C's `bcmp`: 0 when the bytes are the same, and another number
+/// when not.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn bcmp(left_bytes: *const u8, right_bytes: *const u8, byte_count: usize) -> i32 {
-    // Safety: the caller's promise is memcmp's.
-    unsafe { memcmp(left_bytes, right_bytes, byte_count) }
+    // Safety: the caller's promise.
+    i32::from(!unsafe { is_same_text(left_bytes, right_bytes, byte_count) })
+}
+
+/// Whether two runs of `byte_count` bytes are the same, with no call:
+/// for code that compares many short strings. Only whether they differ,
+/// not which is first: the first bytes and the last, which may overlap.
+///
+/// # Safety
+/// Each has `byte_count` bytes.
+#[inline(always)]
+pub unsafe fn is_same_text(left_bytes: *const u8, right_bytes: *const u8, byte_count: usize) -> bool {
+    // Safety: every piece read is inside the `byte_count` bytes.
+    unsafe {
+        match byte_count {
+            0 => true,
+            1 => *left_bytes == *right_bytes,
+            2..=3 => is_same_ends::<u16>(left_bytes, right_bytes, byte_count),
+            4..=7 => is_same_ends::<u32>(left_bytes, right_bytes, byte_count),
+            8..=16 => is_same_ends::<u64>(left_bytes, right_bytes, byte_count),
+            _ => {
+                let last_offset = byte_count - 8;
+                let mut byte_offset = 0;
+                loop {
+                    if left_bytes.add(byte_offset).cast::<u64>().read_unaligned()
+                        != right_bytes.add(byte_offset).cast::<u64>().read_unaligned()
+                    {
+                        return false;
+                    }
+                    if byte_offset == last_offset {
+                        return true;
+                    }
+                    byte_offset = (byte_offset + 8).min(last_offset);
+                }
+            }
+        }
+    }
+}
+
+/// Whether the first and the last `Piece` of two runs of `byte_count`
+/// bytes are the same.
+///
+/// # Safety
+/// Each has `byte_count` bytes, at least one `Piece`.
+#[inline(always)]
+unsafe fn is_same_ends<Piece: Copy + PartialEq>(
+    left_bytes: *const u8,
+    right_bytes: *const u8,
+    byte_count: usize,
+) -> bool {
+    let last_offset = byte_count - core::mem::size_of::<Piece>();
+    // Safety: both pieces are inside the caller's bytes.
+    unsafe {
+        (left_bytes.cast::<Piece>().read_unaligned() == right_bytes.cast::<Piece>().read_unaligned())
+            & (left_bytes.add(last_offset).cast::<Piece>().read_unaligned()
+                == right_bytes.add(last_offset).cast::<Piece>().read_unaligned())
+    }
 }
