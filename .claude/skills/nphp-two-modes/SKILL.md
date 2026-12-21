@@ -105,7 +105,8 @@ Both modes must be faster than PHP 8.5.13 and hold less memory, for
 everything nphp learns. The limits CI checks are in
 [dev-docs/00-overview.md](../../../dev-docs/00-overview.md#the-targets):
 time not more than 80% of PHP's in interpreter mode and 50% in compiler
-mode, memory not more than 25% in both. Each part of an epic has
+mode, memory not more than 25% in both; `script-overall.php` not more
+than 50% and 20% interpreted, 25% and 10% compiled. Each part of an epic has
 stricter goals (below 50% and 20% interpreted, 25% and 10% compiled):
 see [the benchmarks skill](../nphp-benchmarks/SKILL.md).
 

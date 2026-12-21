@@ -620,13 +620,16 @@ ticket for speed ("Improvement 12.1" is epic 12's). Until improvement 12.1
 (#196) there were three others (Scripts 1, 3 and 4); the last of them is
 kept as a check of the output, `comparison/same_output/every_feature.php`.
 
-The limits are the same for every script and part, on the average of 3
-rounds; only the averages decide:
+The limits are on the average of 3 rounds; only the averages decide.
+`script-overall.php`, some of what each epic built, has stricter ones
+(the owner, 2026-12-21):
 
 | Every script | Average time | Average memory |
 |---|---|---|
 | interpreter mode, `nphp <script>` | not more than 80% of PHP's | not more than 25% of PHP's |
 | compiler mode, the compiled program | not more than 50% of PHP's | not more than 25% of PHP's |
+| `script-overall.php`, interpreter mode | not more than 50% of PHP's | not more than 20% of PHP's |
+| `script-overall.php`, compiler mode | not more than 25% of PHP's | not more than 10% of PHP's |
 
 Each part of an epic, measured alone, has stricter goals (the owner,
 2026-12-19: "we need to be greedy"): below 50% of PHP's time and 20% of

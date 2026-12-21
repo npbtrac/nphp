@@ -4,7 +4,9 @@ Everything nphp is measured on against PHP, with time and memory for
 PHP and for both of nphp's modes, to come back to when improving speed
 and memory (epic 33, #147). The limits of the whole scripts are in
 [00-overview.md](00-overview.md): at most 80% of PHP's time in
-interpreter mode, 50% compiled, and 25% of PHP's memory in both. Each
+interpreter mode, 50% compiled, and 25% of PHP's memory in both; since
+Dec 21, 2026, `script-overall.php` at most 50% of PHP's time and 20%
+of its memory in interpreter mode, 25% and 10% compiled. Each
 part, alone, has stricter goals (the owner, Dec 19, 2026: "we need to be
 greedy"); the rules are in
 [the benchmarks skill](../.claude/skills/nphp-benchmarks/SKILL.md):

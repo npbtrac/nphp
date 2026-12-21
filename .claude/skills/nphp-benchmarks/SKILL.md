@@ -10,7 +10,9 @@ epic built is measured alone against PHP 8.5.13 (`php -n`), in both
 modes, and must reach the goals below. The whole scripts keep the
 limits CI checks (80% and 50% of PHP's time, 25% of its memory, in
 [dev-docs/00-overview.md](../../../dev-docs/00-overview.md#the-targets));
-the parts' goals are stricter.
+`script-overall.php` has the parts' goals as its CI limits (the owner,
+2026-12-21: 50% and 25% of PHP's time, 20% and 10% of its memory), and
+the parts' goals are as strict.
 
 ## The goals of each part
 
