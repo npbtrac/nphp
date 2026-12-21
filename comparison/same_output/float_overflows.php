@@ -68,3 +68,25 @@ for ($turn_index = 0; $turn_index < 4; $turn_index++) {
     echo $changed_value, "\n";
     $changing_value = $turn_index % 2 == 0 ? '4' : 2.25;
 }
+
+// Two steps of floats in a row (`$x + 1.5 - 1`, `$a - $b - 0.25`), and
+// `rand()` added to a float, with every kind of value on the left.
+for ($pick_index = 0; $pick_index <= 12; $pick_index++) {
+    $side_value = pick_side_value($pick_index);
+    $other_value = pick_side_value(12 - $pick_index);
+    $twice_value = $side_value + 1.5 - 1;
+    $turned_twice = 2.5 - $side_value * 0.5;
+    $divided_twice = $side_value * 2.0 / 4;
+    $slots_value = $side_value - $other_value - 0.25;
+    $slots_product = $side_value * $other_value + 0.5;
+    $slots_sum = $side_value + $other_value * 1.0;
+    $random_sum = $side_value + 0.5 + rand(0, 0);
+    echo $pick_index, ': ', $twice_value, ' ', $turned_twice, ' ', $divided_twice, ' ',
+        $slots_value, ' ', $slots_product, ' ', $slots_sum, ' ', $random_sum, "\n";
+}
+$whole_left = 9007199254740993;
+$whole_right = 3;
+for ($turn_index = 0; $turn_index < 2; $turn_index++) {
+    echo $whole_left - $whole_right - 0.25, ' ', $whole_left * $whole_right + 0.5, "\n";
+    $whole_right = 3.0;
+}

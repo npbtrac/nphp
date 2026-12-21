@@ -500,14 +500,22 @@ fn prepare_bytecode(
                 _ => 0..instruction_items.len(),
             };
             let has_joined_steps = !joined_range.is_empty();
+            let variable_count =
+                bytecode_program.frame_items[code_block.frame_index].variable_count;
             let mut run_instruction_items = create_run_block(
                 instruction_items,
-                bytecode_program.frame_items[code_block.frame_index].variable_count,
+                variable_count,
                 &direct_call_items,
-                joined_range,
+                joined_range.clone(),
             );
             add_number_constants(&mut run_instruction_items, &bytecode_program.constant_items);
             if has_joined_steps {
+                join_float_pairs(
+                    &mut run_instruction_items,
+                    instruction_items,
+                    variable_count,
+                    &joined_range,
+                );
                 add_character_jumps(
                     &mut run_instruction_items,
                     instruction_items,
@@ -1990,6 +1998,33 @@ enum RunInstruction {
         target_slot: u32,
         left_slot: u32,
         /// The float's bits.
+        float_bits: u64,
+    },
+    /// A [`RunInstruction::FloatConstant`] whose float only the step after
+    /// it reads, a `+`, `-`, `*` or `/` with a number written in the
+    /// script (`$x + 1.5 - 1`): both in one step ([`join_float_pairs`]).
+    /// Any other value, or a division by zero, takes the first step.
+    FloatConstantTwice {
+        first_operator: ArithmeticOperator,
+        is_first_turned: bool,
+        second_operator: ArithmeticOperator,
+        is_second_turned: bool,
+        left_slot: u32,
+        target_slot: u32,
+        first_bits: u64,
+        second_bits: u64,
+    },
+    /// `+`, `-` or `*` of two variables, one of them a float, whose result
+    /// only a [`RunInstruction::FloatConstant`] after it reads
+    /// (`$a - $b - 0.25`): both in one step ([`join_float_pairs`]). Two
+    /// whole numbers, or any other value, take the first step.
+    FloatSlotsThen {
+        first_operator: ArithmeticOperator,
+        second_operator: ArithmeticOperator,
+        is_second_turned: bool,
+        left_slot: u32,
+        right_slot: u32,
+        target_slot: u32,
         float_bits: u64,
     },
     /// `target = rand(low, high)` with constant bounds: the range is
@@ -4935,6 +4970,82 @@ impl<'run> ScriptInterpreter<'run> {
                         right_operand,
                     )
                 }
+                RunInstruction::FloatConstantTwice {
+                    first_operator,
+                    is_first_turned,
+                    second_operator,
+                    is_second_turned,
+                    left_slot,
+                    target_slot,
+                    first_bits,
+                    second_bits,
+                } => {
+                    let slot_float = match self.slot_cells[left_slot as usize] {
+                        ScriptValue::FloatNumber(float_value) => Some(float_value),
+                        ScriptValue::IntegerNumber(integer_value) => Some(integer_value as f64),
+                        _ => None,
+                    };
+                    if let Some(slot_float) = slot_float
+                        && let Some(middle_float) = compute_float_step(
+                            first_operator,
+                            is_first_turned,
+                            slot_float,
+                            f64::from_bits(first_bits),
+                        )
+                        && let Some(float_result) = compute_float_step(
+                            second_operator,
+                            is_second_turned,
+                            middle_float,
+                            f64::from_bits(second_bits),
+                        )
+                    {
+                        self.write_slot(target_slot, ScriptValue::FloatNumber(float_result));
+                        skip_steps!(1);
+                    }
+                    go_to_found!(self.run_first_step(block_index, find_next_index!()))
+                }
+                RunInstruction::FloatSlotsThen {
+                    first_operator,
+                    second_operator,
+                    is_second_turned,
+                    left_slot,
+                    right_slot,
+                    target_slot,
+                    float_bits,
+                } => {
+                    let float_pair = match (
+                        &self.slot_cells[left_slot as usize],
+                        &self.slot_cells[right_slot as usize],
+                    ) {
+                        (
+                            ScriptValue::FloatNumber(left_float),
+                            ScriptValue::FloatNumber(right_float),
+                        ) => Some((*left_float, *right_float)),
+                        (
+                            ScriptValue::FloatNumber(left_float),
+                            ScriptValue::IntegerNumber(right_number),
+                        ) => Some((*left_float, *right_number as f64)),
+                        (
+                            ScriptValue::IntegerNumber(left_number),
+                            ScriptValue::FloatNumber(right_float),
+                        ) => Some((*left_number as f64, *right_float)),
+                        _ => None,
+                    };
+                    if let Some((left_float, right_float)) = float_pair
+                        && let Some(middle_float) =
+                            compute_float_step(first_operator, false, left_float, right_float)
+                        && let Some(float_result) = compute_float_step(
+                            second_operator,
+                            is_second_turned,
+                            middle_float,
+                            f64::from_bits(float_bits),
+                        )
+                    {
+                        self.write_slot(target_slot, ScriptValue::FloatNumber(float_result));
+                        skip_steps!(1);
+                    }
+                    go_to_found!(self.run_first_step(block_index, find_next_index!()))
+                }
                 RunInstruction::FloatConstant {
                     arithmetic_operator,
                     is_turned,
@@ -5981,13 +6092,21 @@ impl<'run> ScriptInterpreter<'run> {
                     self.write_slot(random_slot, ScriptValue::IntegerNumber(picked_number));
                     // The number is picked once: another value, or a sum
                     // past the whole numbers, goes on at the addition.
-                    if let Some(left_number) = self.read_integer(left_slot)
-                        && let Some(sum_number) = left_number.checked_add(picked_number)
-                    {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
-                        left_items.next();
+                    match self.slot_cells[left_slot as usize] {
+                        ScriptValue::IntegerNumber(left_number)
+                            if let Some(sum_number) = left_number.checked_add(picked_number) =>
+                        {
+                            self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                            skip_steps!(1);
+                        }
+                        // A float and the whole number: a float, as PHP adds them.
+                        ScriptValue::FloatNumber(left_float) => {
+                            let float_sum = left_float + picked_number as f64;
+                            self.write_slot(target_slot, ScriptValue::FloatNumber(float_sum));
+                            skip_steps!(1);
+                        }
+                        _ => go_next!(),
                     }
-                    go_next!()
                 }
                 RunInstruction::CopyTwoSlots {
                     first_target,
@@ -11264,6 +11383,29 @@ fn compute_floats(
     Some(NumberValue::FloatNumber(float_result))
 }
 
+/// `value <operator> constant`, or `constant <operator> value` when it
+/// `is_turned`, on two floats: `+`, `-`, `*`, and `/` by anything but 0.
+#[inline(always)]
+fn compute_float_step(
+    arithmetic_operator: ArithmeticOperator,
+    is_turned: bool,
+    value_float: f64,
+    constant_float: f64,
+) -> Option<f64> {
+    let (left_float, right_float) = if is_turned {
+        (constant_float, value_float)
+    } else {
+        (value_float, constant_float)
+    };
+    match arithmetic_operator {
+        ArithmeticOperator::AddOperator => Some(left_float + right_float),
+        ArithmeticOperator::SubtractOperator => Some(left_float - right_float),
+        ArithmeticOperator::MultiplyOperator => Some(left_float * right_float),
+        ArithmeticOperator::DivideOperator if right_float != 0.0 => Some(left_float / right_float),
+        _ => None,
+    }
+}
+
 /// A copy of a slot's value, when it has one.
 #[inline(always)]
 fn view_set_value(slot_value: &ScriptValue) -> Option<ScriptValue> {
@@ -11518,6 +11660,144 @@ fn add_number_constants(
                     is_float_constant,
                 };
             }
+        }
+    }
+}
+
+/// Two steps of floats in a row whose middle value nothing else reads
+/// ([`RunInstruction::FloatConstantTwice`],
+/// [`RunInstruction::FloatSlotsThen`]): both in one step. The second
+/// stays after it, for values that are not numbers.
+fn join_float_pairs(
+    run_instruction_items: &mut [RunInstruction],
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    // A temporary value read by one instruction alone: the reads of each
+    // counted once, in the whole block.
+    let mut read_counts: Vec<u8> = Vec::new();
+    for &code_instruction in instruction_items {
+        for value_operand in list_operands(code_instruction) {
+            if let Some(ValueOperand::SlotValue(slot_index)) = value_operand
+                && slot_index >= variable_count
+            {
+                let count_index = (slot_index - variable_count) as usize;
+                if count_index >= read_counts.len() {
+                    read_counts.resize(count_index + 1, 0);
+                }
+                read_counts[count_index] = read_counts[count_index].saturating_add(1);
+            }
+        }
+    }
+    let is_read_once = |middle_slot: u32| {
+        middle_slot >= variable_count
+            && read_counts.get((middle_slot - variable_count) as usize) == Some(&1)
+    };
+    let mut first_index = joined_range.start;
+    while first_index + 1 < joined_range.end {
+        let second_constant = match run_instruction_items[first_index + 1] {
+            RunInstruction::FloatConstant {
+                arithmetic_operator,
+                is_turned,
+                left_slot,
+                target_slot,
+                float_bits,
+            } => Some((
+                arithmetic_operator,
+                is_turned,
+                left_slot,
+                target_slot,
+                float_bits,
+            )),
+            RunInstruction::ArithmeticConstant {
+                arithmetic_operator:
+                    arithmetic_operator @ (ArithmeticOperator::AddOperator
+                    | ArithmeticOperator::SubtractOperator
+                    | ArithmeticOperator::MultiplyOperator
+                    | ArithmeticOperator::DivideOperator),
+                target_slot,
+                left_slot,
+                right_number,
+            } => Some((
+                arithmetic_operator,
+                false,
+                left_slot,
+                target_slot,
+                (right_number as f64).to_bits(),
+            )),
+            _ => None,
+        };
+        let joined_step = match (run_instruction_items[first_index], second_constant) {
+            (
+                RunInstruction::FloatConstant {
+                    arithmetic_operator: first_operator,
+                    is_turned: is_first_turned,
+                    target_slot: middle_slot,
+                    left_slot,
+                    float_bits: first_bits,
+                },
+                Some((second_operator, is_second_turned, second_left, target_slot, second_bits)),
+            ) if second_left == middle_slot && is_read_once(middle_slot) => {
+                Some(RunInstruction::FloatConstantTwice {
+                    first_operator,
+                    is_first_turned,
+                    second_operator,
+                    is_second_turned,
+                    left_slot,
+                    target_slot,
+                    first_bits,
+                    second_bits,
+                })
+            }
+            (
+                RunInstruction::AddSlots {
+                    target_slot: middle_slot,
+                    left_slot,
+                    right_slot,
+                }
+                | RunInstruction::ArithmeticSlots {
+                    arithmetic_operator:
+                        ArithmeticOperator::AddOperator
+                        | ArithmeticOperator::SubtractOperator
+                        | ArithmeticOperator::MultiplyOperator,
+                    target_slot: middle_slot,
+                    left_slot,
+                    right_slot,
+                },
+                Some((second_operator, is_second_turned, second_left, target_slot, float_bits)),
+            ) if second_left == middle_slot
+                && matches!(
+                    run_instruction_items[first_index + 1],
+                    RunInstruction::FloatConstant { .. }
+                )
+                && is_read_once(middle_slot) =>
+            {
+                let first_operator = match run_instruction_items[first_index] {
+                    RunInstruction::ArithmeticSlots {
+                        arithmetic_operator,
+                        ..
+                    } => arithmetic_operator,
+                    _ => ArithmeticOperator::AddOperator,
+                };
+                Some(RunInstruction::FloatSlotsThen {
+                    first_operator,
+                    second_operator,
+                    is_second_turned,
+                    left_slot,
+                    right_slot,
+                    target_slot,
+                    float_bits,
+                })
+            }
+            _ => None,
+        };
+        match joined_step {
+            Some(joined_step) => {
+                run_instruction_items[first_index] = joined_step;
+                first_index += 2;
+            }
+            None => first_index += 1,
         }
     }
 }
@@ -15406,6 +15686,31 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
             &[],
         );
         super::add_number_constants(&mut float_steps, &bytecode_program.constant_items);
+        // `$a + 1.5 - 1` and `$a - $b - 0.25`: each pair in one step.
+        let mut pair_program = read_script_source(
+            b"<?php $a = 1.5; $b = 2; for ($i = 0; $i < 9; $i++) { $c = $a + 1.5 - 1; $d = $a - $b - 0.25; } echo $c, $d;",
+            "t.php",
+        )
+        .expect("valid");
+        let pair_bytecode = compile_bytecode(&mut pair_program);
+        let pair_instructions = &pair_bytecode.block_items[0].instruction_items;
+        let pair_count = pair_bytecode.frame_items[0].variable_count;
+        let mut pair_steps = create_joined_block(pair_instructions, pair_count, &[]);
+        super::add_number_constants(&mut pair_steps, &pair_bytecode.constant_items);
+        super::join_float_pairs(
+            &mut pair_steps,
+            pair_instructions,
+            pair_count,
+            &(0..pair_instructions.len()),
+        );
+        assert!(pair_steps.iter().any(|run_instruction| matches!(
+            run_instruction,
+            RunInstruction::FloatConstantTwice { .. }
+        )));
+        assert!(pair_steps.iter().any(|run_instruction| matches!(
+            run_instruction,
+            RunInstruction::FloatSlotsThen { .. }
+        )));
         assert!(float_steps.iter().any(|run_instruction| matches!(
             run_instruction,
             RunInstruction::FloatConstant {
@@ -15432,6 +15737,10 @@ $t = 'text'; $u = $t; $t = 5; echo $u, $t, "\n";
             (
                 "<?php $t = ''; for ($k = 0; $k < 6; $k++) { $v = $k == 0 ? 7 : ($k == 1 ? 2.5 : ($k == 2 ? '3' : ($k == 3 ? null : ($k == 4 ? true : PHP_INT_MAX)))); $t .= ($v * 2.5) . ' ' . (1.5 - $v) . ' ' . ($v / 0.5) . ' ' . ($v + 0.25) . '|'; } echo $t; $m = PHP_INT_MAX; for ($i = 1; $i < 3; $i++) { echo ' ', $m + $i, ' ', $i + 9223372036854775807; }",
                 "17.5 -5.5 14 7.25|6.25 -1 5 2.75|7.5 -1.5 6 3.25|0 1.5 0 0.25|2.5 0.5 2 1.25|2.3058430092137E+19 -9.2233720368548E+18 1.844674407371E+19 9.2233720368548E+18| 9.2233720368548E+18 9.2233720368548E+18 9.2233720368548E+18 9.2233720368548E+18",
+            ),
+            (
+                "<?php $t = ''; for ($k = 0; $k < 5; $k++) { $v = $k == 0 ? 7 : ($k == 1 ? 2.5 : ($k == 2 ? '3' : ($k == 3 ? null : 9007199254740993))); $w = $k == 4 ? 3 : 0.5; $t .= ($v + 1.5 - 1) . ' ' . ($v - $w - 0.25) . ' ' . ($v + 0.5 + rand(0, 0)) . '|'; } echo $t;",
+                "7.5 6.25 7.5|3 1.75 3|3.5 2.25 3.5|0.5 -0.75 0.5|9.007199254741E+15 9.007199254741E+15 9.007199254741E+15|",
             ),
         ] {
             assert_eq!(
