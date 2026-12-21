@@ -4568,10 +4568,19 @@ impl NativeCompiler<'_> {
                 } else {
                     done_label
                 };
+                // A sum, difference or product past 64 bits is a float, as
+                // PHP's `fast_long_add_function` and its kin give it: the
+                // float code below turns both whole numbers into floats.
+                let overflow_label = match arithmetic_operator {
+                    ArithmeticOperator::AddOperator
+                    | ArithmeticOperator::SubtractOperator
+                    | ArithmeticOperator::MultiplyOperator => float_label,
+                    _ => general_label,
+                };
                 self.emit_integer_arithmetic(
                     arithmetic_operator,
                     (target_slot, fast_left, fast_right),
-                    (general_label, integer_done_label),
+                    (overflow_label, integer_done_label),
                 );
                 if holds_result {
                     self.code_assembler.place_label(integer_done_label);
