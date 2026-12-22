@@ -7,12 +7,9 @@ description: How nphp is benchmarked against PHP, and the goals each part must m
 
 The owner's rules (2026-12-19): **be greedy**. Each part of what an
 epic built is measured alone against PHP 8.5.13 (`php -n`), in both
-modes, and must reach the goals below. The whole scripts keep the
-limits CI checks (80% and 50% of PHP's time, 25% of its memory, in
-[dev-docs/00-overview.md](../../../dev-docs/00-overview.md#the-targets));
-`script-overall.php` has the parts' goals as its CI limits (the owner,
-2026-12-21: 50% and 25% of PHP's time, 20% and 10% of its memory), and
-the parts' goals are as strict.
+modes, and must reach the goals below. Since 2026-12-22 the whole
+scripts have the same goals as the limits CI checks (in
+[dev-docs/00-overview.md](../../../dev-docs/00-overview.md#the-targets)).
 
 ## The goals of each part
 
@@ -20,6 +17,8 @@ the parts' goals are as strict.
 |---|---|---|
 | Interpreter mode | below **50%** of PHP's | below **20%** of PHP's |
 | Compiler mode | below **25%** of PHP's | below **10%** of PHP's |
+| `eval` and `include`, interpreter mode | below **70%** of PHP's | below **20%** of PHP's |
+| `eval` and `include`, compiler mode | below **30%** of PHP's | below **10%** of PHP's |
 
 - A part that misses a goal is listed as missing it, with its numbers,
   in [dev-docs/08-benchmarks.md](../../../dev-docs/08-benchmarks.md) and

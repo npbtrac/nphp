@@ -11,16 +11,18 @@
 //! settings, and the limits on memory and time) and
 //! `comparison/script-overall.php` (some of what each epic built), run by `php -n` and by nphp in both of its modes, in 3
 //! rounds. Each round runs PHP once, then each mode. Only the averages
-//! decide: over the 3 rounds nphp takes at most 80% (interpreter mode) or
-//! 50% (compiler mode) of PHP's time, and at most 25% of its memory.
-//! `script-overall.php` has the stricter limits the owner set on Dec 21,
-//! 2026 ([`OVERALL_LIMITS`]): at most 50% of PHP's time and 20% of its
-//! memory in interpreter mode, 25% and 10% in compiler mode.
+//! decide: over the 3 rounds nphp takes at most 50% of PHP's time and 20%
+//! of its memory in interpreter mode, 25% and 10% in compiler mode: the
+//! standard of each part (`dev-docs/08-benchmarks.md`), for every script
+//! since Dec 22, 2026. The script of `include` may take 70% of the time in
+//! interpreter mode and 30% in compiler mode ([`INCLUDE_LIMITS`]), as the
+//! owner set for `eval` and `include`, with the same memory; `eval` is in
+//! `script-epic-15.php`, among other parts, which has the others' limits.
 //!
 //! An `include` takes far longer than a loop of numbers, and so does
 //! output: they could hide a slow loop. So `include` has a script of its
 //! own, and an epic's script is measured again without its output
-//! ([`ScriptPart`]). The same limits hold.
+//! ([`ScriptPart`]), with the same limits.
 //!
 //! The scripts use random numbers, so what they print differs from run to
 //! run. Each counts its totals in two ways, which must agree, prints as
@@ -53,19 +55,18 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const ROUND_COUNT: usize = 3;
-/// The limits of every script but `script-overall.php`.
+/// The limits of every script but the one of `include`.
 const SCRIPT_LIMITS: ScriptLimits = ScriptLimits {
-    interpreter_time_percent: 80.0,
-    interpreter_memory_percent: 25.0,
-    compiler_time_percent: 50.0,
-    compiler_memory_percent: 25.0,
-};
-/// The limits of `script-overall.php`, some of what each epic built.
-const OVERALL_LIMITS: ScriptLimits = ScriptLimits {
     interpreter_time_percent: 50.0,
     interpreter_memory_percent: 20.0,
     compiler_time_percent: 25.0,
     compiler_memory_percent: 10.0,
+};
+/// The limits of `script-epic-12-include.php`: more time, as much memory.
+const INCLUDE_LIMITS: ScriptLimits = ScriptLimits {
+    interpreter_time_percent: 70.0,
+    compiler_time_percent: 30.0,
+    ..SCRIPT_LIMITS
 };
 
 unsafe extern "C" {
@@ -542,8 +543,8 @@ fn compare_scripts_with_php() {
             "{}",
             String::from_utf8_lossy(&compile_output.stderr)
         );
-        let script_limits = if source_name == "script-overall.php" {
-            &OVERALL_LIMITS
+        let script_limits = if source_name == "script-epic-12-include.php" {
+            &INCLUDE_LIMITS
         } else {
             &SCRIPT_LIMITS
         };

@@ -621,19 +621,21 @@ ticket for speed ("Improvement 12.1" is epic 12's). Until improvement 12.1
 kept as a check of the output, `comparison/same_output/every_feature.php`.
 
 The limits are on the average of 3 rounds; only the averages decide.
-`script-overall.php`, some of what each epic built, has stricter ones
-(the owner, 2026-12-21):
+Since 2026-12-22 they are the goals of each part (the owner; until then
+80% and 50% of PHP's time and 25% of its memory, and these for
+`script-overall.php` only):
 
 | Every script | Average time | Average memory |
 |---|---|---|
-| interpreter mode, `nphp <script>` | not more than 80% of PHP's | not more than 25% of PHP's |
-| compiler mode, the compiled program | not more than 50% of PHP's | not more than 25% of PHP's |
-| `script-overall.php`, interpreter mode | not more than 50% of PHP's | not more than 20% of PHP's |
-| `script-overall.php`, compiler mode | not more than 25% of PHP's | not more than 10% of PHP's |
+| interpreter mode, `nphp <script>` | not more than 50% of PHP's | not more than 20% of PHP's |
+| compiler mode, the compiled program | not more than 25% of PHP's | not more than 10% of PHP's |
+| `script-epic-12-include.php`, interpreter mode | not more than 70% of PHP's | not more than 20% of PHP's |
+| `script-epic-12-include.php`, compiler mode | not more than 30% of PHP's | not more than 10% of PHP's |
 
-Each part of an epic, measured alone, has stricter goals (the owner,
+Each part of an epic, measured alone, has the same goals (the owner,
 2026-12-19: "we need to be greedy"): below 50% of PHP's time and 20% of
-its memory in interpreter mode, below 25% and 10% in compiler mode.
+its memory in interpreter mode, below 25% and 10% in compiler mode; for
+`eval` 70% and 30% of the time (2026-12-22).
 [08-benchmarks.md](08-benchmarks.md) has every part's numbers, and the
 parts that miss a goal, and
 [the benchmarks skill](../.claude/skills/nphp-benchmarks/SKILL.md) the
@@ -674,7 +676,7 @@ listed here, and in the pull request that changes it:
 | Strings of the values of nphp's own settings, of PHP's settings by name, and of the last levels `error_reporting` set (since improvement 16.2) | compiled programs (`runtime/program_settings.rs`) | for each of the 5 settings, one string beside its value (the value a change replaced, or the start value once read); the last 4 names of PHP's settings with their values; the last 2 levels with their strings | at each read and change: a setting's string is given only when its bytes are the value, a level's only for that level; PHP's settings can't change |
 | A block for the messages that wait, and the string of the last message a handler took (since improvement 16.2) | compiled programs with a handler (`runtime/error_handlers.rs`) | one block of 8 KiB, and one string the handler kept none of | at each message: the block is emptied, the string written again, or a new one made when it is too small or used |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
-| The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | its instructions, for at most 512 KiB in interpreter mode and 1.5 MiB in a compiled program, from at most 64 places, and no text longer than 4,096 bytes; pieces read at one place share what describes the program; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code; its functions are declared, and its messages given, each time it runs |
+| The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | at most 512 KiB (1.5 MiB in a compiled program until improvement 15.2's fifth round), from at most 64 places, and no text longer than 4,096 bytes; texts of one place that differ only in whole numbers share one set of instructions and keep their text and their numbers, which are written into it before it runs, so the 2,002 texts of `script-epic-15.php` take about 250 KiB as the store counts them; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code (an `eval` inside itself with other numbers is read again); its functions are declared, and its messages given, each time it runs |
 
 Code from `eval` is kept only as the table says: code that doesn't fit is
 read each time it runs, and its memory is freed when it ends. (Until
