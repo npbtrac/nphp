@@ -33,6 +33,10 @@ pub const HANDLER_TAKEN: u64 = 2;
 pub const HANDLER_FAILED: u64 = 3;
 pub const HANDLER_ANSWER_MASK: u64 = 3;
 
+/// In the level of a message that waits: the handler had it and gave
+/// `false`, so it is only printed.
+pub const DECLINED_LEVEL_FLAG: i64 = 1 << 40;
+
 /// The routine that calls the handler (`error_level`, the bytes and the
 /// length of the entry the runtime kept, the record of the error's
 /// place, the frame there), in the piece of the runtime that made the
@@ -582,7 +586,12 @@ unsafe extern "C" fn call_error_handler(
     };
     let handler_answer = if find_level_handler(error_level).is_some() {
         // Safety: the caller's promises, and a handler is set.
-        unsafe { call_level_handler(error_level, message_bytes, place_record, frame_pointer) }
+        unsafe {
+            let message_block = find_handler_state().map_or(core::ptr::null_mut(), |handler_state| {
+                create_message_block(handler_state, message_bytes)
+            });
+            call_level_handler(error_level, message_block, place_record, frame_pointer)
+        }
     } else {
         HANDLER_NONE
     };
@@ -654,11 +663,14 @@ unsafe extern "C" fn run_next_shutdown(is_start: u64) -> u64 {
 /// reference to it may live across the handler's call, as a parameter's
 /// would; it is found again after the call.
 ///
+/// The message is a string this call has a use of, which it lets go of
+/// or keeps for the next message; null when there was no memory for it.
+///
 /// # Safety
-/// As [`call_error_handler`].
-unsafe fn call_level_handler(
+/// As [`call_error_handler`]; the message is null or a live string.
+pub unsafe fn call_level_handler(
     error_level: i64,
-    message_bytes: &[u8],
+    message_block: *mut TextBlock,
     place_record: *const u8,
     frame_pointer: u64,
 ) -> u64 {
@@ -698,7 +710,6 @@ unsafe fn call_level_handler(
             crate::site_places::visit_site_path(place_part, visit_piece);
         }
     };
-    let message_block = create_message_block(handler_state, message_bytes);
     // Safety: when not null, a path of the program's places, which stay.
     let kept_part = (!handler_state.path_part.is_null()).then(|| unsafe {
         core::slice::from_raw_parts(handler_state.path_part, handler_state.path_part_length as usize)

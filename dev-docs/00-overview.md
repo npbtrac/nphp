@@ -1129,6 +1129,20 @@ parameter. A whole number is written four digits for each division, and
 where its first digit is comes from comparisons, not branches: how many
 digits a number has is hard for the processor to guess.
 
+What improvement 16.3 made cheaper in compiler mode: a call of one of
+nphp's own functions the script names. The function's number is known when
+compiling, so the program calls its entry in the runtime directly
+(`nphp_call_get_handler`, `nphp_call_set_handler`, `nphp_call_get_setting`
+and the others in `runtime/function_names.rs`; `nphp_call_known`, with the
+number, for those with no entry of their own) and finds the value and its
+type in two registers. A new function only needs its case in
+`resolve_own_call`; an entry of its own is for one that scripts call often.
+A name worked out while running goes through `nphp_resolve_call`, as
+before. `trigger_error` and `user_error` call the handler themselves, with
+the script's own string; a message the handler declined waits with a mark
+(`DECLINED_LEVEL_FLAG`), so that it is printed and not given to the handler
+again.
+
 Three caches before improvement 15.2: the functions the last 8 calls by
 name found, in interpreter mode with their names' values and in compiled
 programs with their names' bytes (at most 32); a call compares its name

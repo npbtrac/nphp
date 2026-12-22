@@ -22,10 +22,12 @@
 use core::fmt::Write;
 use crate::constant_names::{define_constant, find_constant_value};
 use crate::error_handlers::{
-    HandlerEntry, create_handler_state, find_handler_state, find_level_handler,
+    DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_TAKEN, HandlerEntry,
+    call_level_handler, create_handler_state, find_handler_state, find_level_handler,
 };
 use crate::native_layout::{
-    ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, FALSE_TAG, INTEGER_TAG,
+    ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
+    PENDING_ADDRESS,
     NULL_TAG, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{
@@ -199,10 +201,40 @@ pub unsafe extern "C" fn nphp_resolve_call(
             | PARSE_QUANTITY_FUNCTION
     )
         // Safety: as this function's contract.
-        && let Some(message_length) = unsafe { resolve_quick_call(call_state, function_table, switch_base) }
+        && let Some(message_length) = unsafe { resolve_named_call(call_state, function_table, switch_base) }
     {
         return message_length;
     }
+    // Safety: as this function's contract.
+    unsafe { resolve_long_call(call_state, function_table, switch_base, constant_cell) }
+}
+
+/// [`resolve_quick_call`] of a function known only when it runs.
+///
+/// # Safety
+/// As [`nphp_resolve_call`]'s.
+#[inline(never)]
+unsafe fn resolve_named_call(
+    call_state: &mut CallState,
+    function_table: *const u8,
+    switch_base: *const u8,
+) -> Option<u64> {
+    // Safety: as this function's contract.
+    unsafe { resolve_quick_call(call_state, function_table, switch_base) }
+}
+
+/// The long way of [`nphp_resolve_call`], for every function and every
+/// value.
+///
+/// # Safety
+/// As [`nphp_resolve_call`]'s.
+#[inline(never)]
+unsafe fn resolve_long_call(
+    call_state: &mut CallState,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> u64 {
     let notice_list = NoticeList::default();
     loop {
         if let Err(function_failure) =
@@ -241,6 +273,373 @@ pub unsafe extern "C" fn nphp_resolve_call(
     // PHP's warnings come before the error that may follow.
     keep_notices(&notice_list);
     message_length
+}
+
+/// The call of one of nphp's own functions, named in the script: the
+/// compiled code calls the function's own entry (`nphp_call_...`), so
+/// nothing is looked for when it runs. Each entry is this function with
+/// its number, a constant, so only that function's quick way is in it.
+/// Gives the value's payload and its tag (a string counted once more),
+/// or the length of a message and [`FAILED_CALL_TAG`].
+///
+/// # Safety
+/// As [`nphp_resolve_call`]'s: `argument_count` cells with values, and
+/// the program's table, switches and cell for constants.
+#[inline(always)]
+unsafe fn call_known_function(
+    function_number: i64,
+    (argument_cells, argument_count): (*const ValueCell, u64),
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> NumberPair {
+    let mut call_state = CallState {
+        function_number,
+        argument_cells: argument_cells as u64,
+        argument_count,
+    };
+    // Safety: as this function's contract.
+    let message_length = unsafe {
+        match resolve_quick_call(&mut call_state, function_table, switch_base) {
+            Some(message_length) => message_length,
+            None => resolve_long_call(&mut call_state, function_table, switch_base, constant_cell),
+        }
+    };
+    if message_length != 0 {
+        return NumberPair {
+            first_number: message_length,
+            second_number: u64::from(FAILED_CALL_TAG),
+        };
+    }
+    NumberPair {
+        first_number: call_state.argument_cells,
+        second_number: call_state.argument_count,
+    }
+}
+
+/// The direct call of a function with no entry of its own: its number
+/// comes last.
+///
+/// # Safety
+/// As [`call_known_function`]'s; the function gives its value itself
+/// (none of `rand`, `call_user_func` and the script's functions).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_known(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+    function_number: i64,
+) -> NumberPair {
+    let mut call_state = CallState {
+        function_number,
+        argument_cells: argument_cells as u64,
+        argument_count,
+    };
+    // Safety: as this function's contract.
+    let message_length =
+        unsafe { resolve_long_call(&mut call_state, function_table, switch_base, constant_cell) };
+    if message_length != 0 {
+        return NumberPair {
+            first_number: message_length,
+            second_number: u64::from(FAILED_CALL_TAG),
+        };
+    }
+    NumberPair {
+        first_number: call_state.argument_cells,
+        second_number: call_state.argument_count,
+    }
+}
+
+/// `get_error_handler(...)`, called directly.
+///
+/// # Safety
+/// As [`call_known_function`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_get_handler(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> NumberPair {
+    // Safety: as this function's contract.
+    unsafe {
+        call_known_function(
+            GET_HANDLER_FUNCTION,
+            (argument_cells, argument_count),
+            function_table,
+            switch_base,
+            constant_cell,
+        )
+    }
+}
+
+/// `restore_error_handler(...)`, called directly.
+///
+/// # Safety
+/// As [`call_known_function`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_restore_handler(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> NumberPair {
+    // Safety: as this function's contract.
+    unsafe {
+        call_known_function(
+            RESTORE_HANDLER_FUNCTION,
+            (argument_cells, argument_count),
+            function_table,
+            switch_base,
+            constant_cell,
+        )
+    }
+}
+
+/// `set_error_handler(...)`, called directly.
+///
+/// # Safety
+/// As [`call_known_function`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_set_handler(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> NumberPair {
+    // Safety: as this function's contract.
+    unsafe {
+        call_known_function(
+            SET_HANDLER_FUNCTION,
+            (argument_cells, argument_count),
+            function_table,
+            switch_base,
+            constant_cell,
+        )
+    }
+}
+
+/// `error_reporting(...)`, called directly.
+///
+/// # Safety
+/// As [`call_known_function`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_error_reporting(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> NumberPair {
+    // Safety: as this function's contract.
+    unsafe {
+        call_known_function(
+            ERROR_REPORTING_FUNCTION,
+            (argument_cells, argument_count),
+            function_table,
+            switch_base,
+            constant_cell,
+        )
+    }
+}
+
+/// `ini_get(...)`, called directly.
+///
+/// # Safety
+/// As [`call_known_function`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_get_setting(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> NumberPair {
+    // Safety: as this function's contract.
+    unsafe {
+        call_known_function(
+            INI_GET_FUNCTION,
+            (argument_cells, argument_count),
+            function_table,
+            switch_base,
+            constant_cell,
+        )
+    }
+}
+
+/// `ini_set(...)`, called directly.
+///
+/// # Safety
+/// As [`call_known_function`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_set_setting(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> NumberPair {
+    // Safety: as this function's contract.
+    unsafe {
+        call_known_function(
+            INI_SET_FUNCTION,
+            (argument_cells, argument_count),
+            function_table,
+            switch_base,
+            constant_cell,
+        )
+    }
+}
+
+/// `ini_restore(...)`, called directly.
+///
+/// # Safety
+/// As [`call_known_function`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_restore_setting(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> NumberPair {
+    // Safety: as this function's contract.
+    unsafe {
+        call_known_function(
+            INI_RESTORE_FUNCTION,
+            (argument_cells, argument_count),
+            function_table,
+            switch_base,
+            constant_cell,
+        )
+    }
+}
+
+/// `ini_parse_quantity(...)`, called directly.
+///
+/// # Safety
+/// As [`call_known_function`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_parse_quantity(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> NumberPair {
+    // Safety: as this function's contract.
+    unsafe {
+        call_known_function(
+            PARSE_QUANTITY_FUNCTION,
+            (argument_cells, argument_count),
+            function_table,
+            switch_base,
+            constant_cell,
+        )
+    }
+}
+
+/// `set_time_limit(...)`, called directly.
+///
+/// # Safety
+/// As [`call_known_function`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_limit_time(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+) -> NumberPair {
+    // Safety: as this function's contract.
+    unsafe {
+        call_known_function(
+            TIME_LIMIT_FUNCTION,
+            (argument_cells, argument_count),
+            function_table,
+            switch_base,
+            constant_cell,
+        )
+    }
+}
+
+/// `trigger_error(...)` and `user_error(...)` (`function_number`),
+/// called directly at `place_record`, in the frame `frame_pointer`. A
+/// message a handler takes goes to it at once, as the script's own
+/// string: it waits in no block, and is not copied. When the handler
+/// gives `false`, the message waits, marked as one the handler had
+/// ([`DECLINED_LEVEL_FLAG`]), for the code to print it.
+///
+/// # Safety
+/// `argument_count` cells with values; the record and the frame are the
+/// program's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_trigger_error(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    place_record: *const u8,
+    frame_pointer: u64,
+    function_number: i64,
+) -> NumberPair {
+    if argument_count == 2
+        && read_tag(argument_cells) == TEXT_TAG
+        && read_tag(argument_cells.wrapping_add(1)) == INTEGER_TAG
+        // Safety: a fixed field of the program's memory. A message that
+        // waits comes first.
+        && unsafe { *(PENDING_ADDRESS as *const u64) } == 0
+    {
+        // Safety: a whole number's cell.
+        let error_level = unsafe { (*argument_cells.add(1)).cell_payload } as i64;
+        if matches!(error_level, E_USER_WARNING | E_USER_NOTICE | E_USER_DEPRECATED)
+            && find_level_handler(error_level).is_some()
+        {
+            // Safety: a string's cell holds a live block; the call has a
+            // use of its own, and the cell keeps its own until the code
+            // writes it again. The record and the frame are the caller's.
+            let handler_answer = unsafe {
+                let message_block = (*argument_cells).cell_payload as *mut TextBlock;
+                text_heap::retain_text(message_block);
+                call_level_handler(error_level, message_block, place_record, frame_pointer)
+            };
+            match handler_answer & HANDLER_ANSWER_MASK {
+                HANDLER_TAKEN => {}
+                HANDLER_FAILED => {
+                    return NumberPair {
+                        first_number: handler_answer >> 2,
+                        second_number: u64::from(FAILED_CALL_TAG),
+                    };
+                }
+                _ => {
+                    if error_level & read_error_level() != 0
+                        // Safety: a string's cell.
+                        && let ValueView::TextBytes(message_bytes) = unsafe { view_cell(argument_cells) }
+                    {
+                        keep_message_bytes(error_level | DECLINED_LEVEL_FLAG, message_bytes);
+                    }
+                }
+            }
+            return NumberPair {
+                first_number: 0,
+                second_number: u64::from(TRUE_TAG),
+            };
+        }
+    }
+    // Safety: the cells are the caller's; neither function looks for a
+    // function or a constant.
+    unsafe {
+        call_known_function(
+            function_number,
+            (argument_cells, argument_count),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null_mut(),
+        )
+    }
 }
 
 /// Does the call of one of nphp's own functions, or of a function code
@@ -1797,7 +2196,7 @@ fn read_table_number(function_table: *const u8, byte_offset: usize) -> u32 {
 ///
 /// # Safety
 /// As [`nphp_resolve_call`]'s.
-#[inline(never)]
+#[inline(always)]
 unsafe fn resolve_quick_call(
     call_state: &mut CallState,
     function_table: *const u8,
@@ -1921,6 +2320,18 @@ unsafe fn resolve_quick_call(
             };
             give_value(call_state, quantity_number, INTEGER_TAG);
             Some(0)
+        }
+        ERROR_REPORTING_FUNCTION if argument_count == 0 => {
+            give_value(call_state, read_error_level() as u64, INTEGER_TAG);
+            Some(0)
+        }
+        INI_GET_FUNCTION if argument_count == 1 => {
+            // Safety: the call's cells have values.
+            unsafe { give_shared_setting(call_state, argument_cells) }.then_some(0)
+        }
+        INI_SET_FUNCTION | INI_ALTER_FUNCTION if argument_count == 2 => {
+            // Safety: the call's cells have values.
+            unsafe { give_shared_setting(call_state, argument_cells) }.then_some(0)
         }
         _ => None,
     }

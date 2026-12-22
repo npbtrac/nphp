@@ -908,8 +908,10 @@ fn keep_small_program() {
         // Improvement 15.2 adds the join of a text and a digit written
         // over the string it replaces (448 bytes) and the count that tells
         // when what places found by name is stale (64 bytes), and the
-        // padding named above.
-        memory_total < 296 * 1024,
+        // padding named above. Improvement 14.4 writes a whole number with
+        // no branch on its length (384 bytes), and improvement 16.3 prints
+        // a message its handler declined without asking it again (64).
+        memory_total < 297 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }
