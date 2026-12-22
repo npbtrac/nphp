@@ -1074,6 +1074,24 @@ pub fn read_digit_text(text_bytes: &[u8]) -> Option<i64> {
     Some(integer_value)
 }
 
+/// The whole number a string starts with, when it starts with 1 to 18
+/// digits and nothing that would make it a float.
+#[inline(always)]
+pub fn read_first_digits(text_bytes: &[u8]) -> Option<i64> {
+    let mut whole_number = 0;
+    for (byte_index, &text_byte) in text_bytes.iter().enumerate() {
+        if !text_byte.is_ascii_digit() {
+            return (byte_index > 0 && !matches!(text_byte, b'.' | b'e' | b'E'))
+                .then_some(whole_number);
+        }
+        if byte_index == 18 {
+            return None;
+        }
+        whole_number = whole_number * 10 + i64::from(text_byte - b'0');
+    }
+    (!text_bytes.is_empty()).then_some(whole_number)
+}
+
 /// Whether PHP works `left <operator> right` out byte by byte, giving a
 /// string: `&`, `|` and `^` on two strings, `~` on a string (epic 17,
 /// story 2). [`combine_text_bytes`] does it.
@@ -2440,6 +2458,18 @@ pub fn format_integer(integer_value: i64, integer_buffer: &mut IntegerBuffer) ->
     integer_buffer[start_offset - 1] = b'-';
     start_offset -= usize::from(integer_value < 0);
     &integer_buffer[start_offset..]
+}
+
+/// A number below 10,000 in decimal, then bytes of 0, and how many digits
+/// it has: with no branch, as numbers of any length come one after the
+/// other.
+#[inline(always)]
+pub fn pack_short_number(short_number: u32) -> ([u8; 4], usize) {
+    let mut digit_bytes = [0; 4];
+    write_four_digits(short_number, &mut digit_bytes, 4);
+    let zero_count = find_group_start(short_number, 4);
+    let packed_digits = u32::from_le_bytes(digit_bytes) >> ((8 * zero_count as u32) & 31);
+    (packed_digits.to_le_bytes(), 4 - zero_count)
 }
 
 /// Where the first digit of a number below 10,000 is, when its four
@@ -4362,6 +4392,49 @@ mod value_rules_tests {
             }
         }
         assert!(short_count > 100_000, "{short_count}");
+    }
+
+    /// Every number the quick way takes, and nothing after its digits.
+    #[test]
+    fn packs_short_numbers() {
+        for short_number in 0..10_000 {
+            let (digit_bytes, digit_count) = pack_short_number(short_number);
+            assert_eq!(
+                &digit_bytes[..digit_count],
+                short_number.to_string().as_bytes()
+            );
+            assert!(digit_bytes[digit_count..].iter().all(|&byte| byte == 0));
+        }
+    }
+
+    /// The digits a string starts with, as `(int)` reads them; `None` for
+    /// what the long way must read: a sign, a space, a float, 19 digits.
+    #[test]
+    fn reads_first_digits_alone() {
+        for (read_text, expected_number) in [
+            ("12 pieces", Some(12)),
+            ("0", Some(0)),
+            ("007", Some(7)),
+            ("12_3", Some(12)),
+            ("0x1A", Some(0)),
+            ("999999999999999999", Some(999_999_999_999_999_999)),
+            ("999999999999999999x", Some(999_999_999_999_999_999)),
+            ("1000000000000000000", None),
+            ("99999999999999999999", None),
+            ("1.5", None),
+            ("1e3", None),
+            ("1E3", None),
+            ("-5", None),
+            (" 7", None),
+            ("abc", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                read_first_digits(read_text.as_bytes()),
+                expected_number,
+                "{read_text}"
+            );
+        }
     }
 
     /// Checked against the standard library's, at the edges of each number

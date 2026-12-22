@@ -38,7 +38,7 @@ expect_line "$(dpkg-query -W -f '${Version}' apache2 nginx)" "2.4.71-1~deb13u11.
 # line "totals", the numbers of a line are the same, and the last line is
 # the number of turns, or of files included. What a script prints after
 # its totals (a function for the end) is not a total.
-for script_name in script-epic-12.php script-epic-12-include.php script-epic-13.php script-epic-14.php script-epic-15.php script-epic-16.php script-overall.php; do
+for script_name in script-epic-12.php script-epic-12-include.php script-epic-13.php script-epic-14.php script-epic-15.php script-epic-16.php script-epic-17.php script-overall.php; do
     case "$script_name" in
         *-include.php) expected_count=100 ;;
         *) expected_count=1000000 ;;
