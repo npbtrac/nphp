@@ -183,13 +183,27 @@ pub fn is_php_constant(constant_name: &[u8]) -> bool {
 }
 
 pub fn is_php_function(function_name: &str) -> bool {
-    static NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_FUNCTION_NAMES);
-    NAME_FILTER.may_have(function_name.as_bytes())
+    PHP_FUNCTION_FILTER.may_have(function_name.as_bytes())
         && find_sorted_line(
             PHP_FUNCTION_NAMES,
             function_name.to_ascii_lowercase().as_bytes(),
         )
 }
+
+/// [`is_php_function`] of a name already in lower case: no memory taken.
+pub fn is_php_lower_function(lower_name: &[u8]) -> bool {
+    PHP_FUNCTION_FILTER.may_have(lower_name) && find_sorted_line(PHP_FUNCTION_NAMES, lower_name)
+}
+
+/// [`is_php_lower_function`], with the bit
+/// [`NameFilter::find_name_bit`] gave for the name: a name looked for in
+/// several filters is hashed once.
+pub fn is_php_bit_function(lower_name: &[u8], name_bit: usize) -> bool {
+    PHP_FUNCTION_FILTER.has_bit(name_bit) && find_sorted_line(PHP_FUNCTION_NAMES, lower_name)
+}
+
+/// Says at once, for most names, that PHP has no function of that name.
+static PHP_FUNCTION_FILTER: NameFilter = NameFilter::create_filter(PHP_FUNCTION_NAMES);
 
 /// The variables of one scope: the script's own, or a function's.
 #[derive(Default)]

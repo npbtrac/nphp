@@ -16,11 +16,13 @@
 #   list of passing tests (epic 17, story 1;
 #   crates/nphp/tests/php_tests_test.rs), and the functions interpreter
 #   mode spends its time in where crates/nphp/hot_functions.txt puts
-#   them (crates/nphp/tests/hot_functions_test.rs).
+#   them, and those scripts use beside each other
+#   (crates/nphp/tests/hot_functions_test.rs).
 #   The timed scripts (epic 13, story 7) are judged on their
 #   averages over 3 rounds only, which leaves room for a shared runner's
-#   noise; script-overall.php at most 50% of PHP's time and 20% of its
-#   memory in interpreter mode, 25% and 10% compiled (Dec 21, 2026);
+#   noise: at most 50% of PHP's time and 20% of its memory in interpreter
+#   mode, 25% and 10% compiled; 70% and 30% of the time for the script of
+#   include (Dec 22, 2026);
 # - web-servers: script-web.php behind nginx and Apache, over FastCGI and
 #   plain HTTP, in both modes, answers as PHP-FPM 8.5.13 does behind the
 #   same web server, in the same image (epic 13, #97;

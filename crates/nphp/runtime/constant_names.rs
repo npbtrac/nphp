@@ -13,10 +13,10 @@
 //! `value_rules.rs`.
 
 use crate::function_names::write_function_failure;
-use crate::native_layout::{FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS};
+use crate::native_layout::{FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG};
 use crate::php_messages::{E_WARNING, NoticeList};
 use crate::text_heap::{self, TextBlock};
-use crate::value_cells::{ValueCell, copy_cell, keep_message, view_cell, write_failure};
+use crate::value_cells::{ValueCell, copy_cell, keep_message, read_tag, view_cell, write_failure};
 use crate::value_rules::{
     ConstantKind, FunctionFailure, MAX_CONSTANTS, NamedConstant, OperationFailure, ValueBuffer,
     NameFilter, ValueView, find_named_constant, find_sorted_line,
@@ -117,6 +117,98 @@ pub(crate) unsafe fn define_constant(
         }
         Err(StoreFailure::NoMemory) => write_failure(crate::script_memory::find_text_failure()),
     }
+}
+
+/// The longest name [`nphp_read_constant_named`] puts together on the
+/// stack.
+const JOINED_NAME_SIZE: usize = 64;
+/// What `defined` gives for a constant it finds.
+static TRUE_CELL: ValueCell = ValueCell {
+    cell_payload: 0,
+    cell_tag: FALSE_TAG as u64 + 1,
+};
+
+/// `defined(<name>)` (`is_reading` 0) or `constant(<name>)`, where the
+/// name is the string or whole number in `right_cell` after the
+/// `left_length` bytes at `left_bytes` (none for a variable alone), and
+/// the call's own slots are read nowhere else: a constant `define` made
+/// goes into `target_cell` (`true` for `defined`), with no call made and
+/// no string joined. 0 when it was found; 1, with nothing done, when it
+/// wasn't, the right side is of another type, the name starts with `\`
+/// or doesn't fit: the code written for the call then runs, with PHP's
+/// messages.
+///
+/// # Safety
+/// `target_cell` and `right_cell` are cells, the right one with a value;
+/// `left_bytes` is `left_length` bytes of constant data; `store_cell` is
+/// the program's cell for its constants.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_read_constant_named(
+    target_cell: *mut ValueCell,
+    right_cell: *const ValueCell,
+    store_cell: *mut ValueCell,
+    left_bytes: *const u8,
+    left_length: u64,
+    is_reading: u64,
+) -> u64 {
+    let mut integer_buffer = [0u8; 20];
+    // Safety: the right cell has a value of its type.
+    let right_bytes = match unsafe { view_cell(right_cell) } {
+        ValueView::TextBytes(text_bytes) => text_bytes,
+        ValueView::IntegerNumber(integer_number) => {
+            crate::value_rules::format_integer(integer_number, &mut integer_buffer)
+        }
+        _ => return 1,
+    };
+    let left_length = left_length as usize;
+    let name_length = left_length + right_bytes.len();
+    // Not cleared first: only the bytes written are read.
+    let mut name_buffer = core::mem::MaybeUninit::<[u8; JOINED_NAME_SIZE]>::uninit();
+    let name_bytes = if left_length == 0 {
+        right_bytes
+    } else {
+        if name_length > JOINED_NAME_SIZE {
+            return 1;
+        }
+        let buffer_start = name_buffer.as_mut_ptr() as *mut u8;
+        // Safety: the caller gives `left_length` bytes of constant data,
+        // both parts fit in the buffer, and the name is the bytes written.
+        unsafe {
+            crate::runtime_support::copy_text_part(buffer_start, left_bytes, left_length);
+            crate::runtime_support::copy_text_part(
+                buffer_start.add(left_length),
+                right_bytes.as_ptr(),
+                right_bytes.len(),
+            );
+            core::slice::from_raw_parts(buffer_start, name_length)
+        }
+    };
+    if name_bytes.first() == Some(&b'\\') {
+        return 1;
+    }
+    // Safety: `store_cell` is the program's cell for its constants.
+    let Some(stored_cell) = (unsafe { crate::variable_names::find_stored_inline(store_cell, name_bytes) })
+    else {
+        return 1;
+    };
+    let source_cell = if is_reading != 0 {
+        stored_cell as *const ValueCell
+    } else {
+        &raw const TRUE_CELL
+    };
+    // Safety: the target is a cell; a stored cell has a value.
+    unsafe {
+        if read_tag(source_cell) == TEXT_TAG || read_tag(target_cell) == TEXT_TAG {
+            copy_cell(target_cell, source_cell);
+        } else {
+            // Neither holds a string: nothing to count or let go of.
+            *target_cell = ValueCell {
+                cell_payload: (*source_cell).cell_payload,
+                cell_tag: (*source_cell).cell_tag,
+            };
+        }
+    }
+    0
 }
 
 /// `defined(name)` (`is_reading` false) or `constant(name)`: the value,

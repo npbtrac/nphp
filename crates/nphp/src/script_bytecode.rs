@@ -455,6 +455,58 @@ pub enum CodeInstruction {
 }
 
 impl CodeInstruction {
+    /// Gives `visit_number` each whole number of the script the step
+    /// holds, in order ([`crate::eval_code_store::KeptCode`]).
+    pub(crate) fn visit_numbers(&mut self, visit_number: &mut dyn FnMut(&mut i64)) {
+        let operand_items = match self {
+            CodeInstruction::EchoValue { echo_operand } => [Some(echo_operand), None],
+            CodeInstruction::CopyValue { source_operand, .. }
+            | CodeInstruction::NotValue { source_operand, .. }
+            | CodeInstruction::CastValue { source_operand, .. } => [Some(source_operand), None],
+            CodeInstruction::PassArgument {
+                argument_operand, ..
+            } => [Some(argument_operand), None],
+            CodeInstruction::ReturnValue { return_operand }
+            | CodeInstruction::ReturnFromFile { return_operand } => [Some(return_operand), None],
+            CodeInstruction::ReadOffset {
+                container_operand,
+                key_operand,
+                ..
+            } => [Some(container_operand), Some(key_operand)],
+            CodeInstruction::ArithmeticValue {
+                left_operand,
+                right_operand,
+                ..
+            }
+            | CodeInstruction::JoinValues {
+                left_operand,
+                right_operand,
+                ..
+            }
+            | CodeInstruction::CompareValues {
+                left_operand,
+                right_operand,
+                ..
+            }
+            | CodeInstruction::JumpIfCompare {
+                left_operand,
+                right_operand,
+                ..
+            }
+            | CodeInstruction::JumpIfLess {
+                left_operand,
+                right_operand,
+                ..
+            } => [Some(left_operand), Some(right_operand)],
+            _ => [None, None],
+        };
+        for value_operand in operand_items.into_iter().flatten() {
+            if let ValueOperand::ConstantValue(step_number) = value_operand {
+                visit_number(step_number);
+            }
+        }
+    }
+
     /// Where an instruction that gives a value puts it.
     fn set_target(&mut self, wanted_slot: u32) {
         match self {
@@ -645,6 +697,28 @@ pub struct BytecodeProgram {
 }
 
 impl BytecodeProgram {
+    /// Whether it is `other_program` but for the steps of its blocks.
+    pub(crate) fn is_same_beside_steps(&self, other_program: &BytecodeProgram) -> bool {
+        self.block_items.len() == other_program.block_items.len()
+            && self.block_items.iter().zip(&other_program.block_items).all(
+                |(left_block, right_block)| {
+                    left_block.place_items == right_block.place_items
+                        && left_block.file_index == right_block.file_index
+                        && left_block.frame_index == right_block.frame_index
+                        && left_block.body_function == right_block.body_function
+                },
+            )
+            && self.frame_items == other_program.frame_items
+            && self.function_block_items == other_program.function_block_items
+            && self.function_start_items == other_program.function_start_items
+            && self.text_items == other_program.text_items
+            && self.constant_items == other_program.constant_items
+            && self.constant_site_count == other_program.constant_site_count
+            && self.place_path_items == other_program.place_path_items
+            && self.inline_site_items == other_program.inline_site_items
+            && self.may_limit_time == other_program.may_limit_time
+    }
+
     /// The names of a frame's variables, by slot.
     pub fn find_variable_names<'program>(
         &self,

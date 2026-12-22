@@ -309,6 +309,13 @@ impl TextValue {
         Some(TextValue(Rc::new(text_block)))
     }
 
+    /// Whether [`Self::replace_short`] may write over this string: a short
+    /// one that nothing else uses.
+    #[inline(always)]
+    pub fn is_replaceable(&self) -> bool {
+        Rc::strong_count(&self.0) == 1 && matches!(*self.0, TextBlock::ShortText { .. })
+    }
+
     /// Makes a short string, which nothing else uses, the string of all
     /// `text_items`, `new_length` bytes: `false`, with nothing done, for any
     /// other string, for a long one and past a memory limit.
@@ -434,6 +441,13 @@ impl TextValue {
             }
             _ => false,
         }
+    }
+
+    /// Whether both are the same string in memory, so that copying one
+    /// over the other changes nothing.
+    #[inline(always)]
+    pub fn is_same_block(&self, other_text: &TextValue) -> bool {
+        Rc::ptr_eq(&self.0, &other_text.0)
     }
 
     /// Whether both hold the same bytes. Two short strings are compared

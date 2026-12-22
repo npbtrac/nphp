@@ -5,6 +5,11 @@
 //! a new name or one put in its caller makes this fail; then write the
 //! list again (`crates/nphp/write_hot_functions.py`, as the list says).
 //!
+//! It checks too that most functions of `used_functions.txt` and
+//! `used_runtime_functions.txt`, which stand together so that a script
+//! holds less of the program's file in memory, are in the build: each one
+//! that got another name is out of its place, and costs memory.
+//!
 //! A debug build has other symbols, so it runs only when asked, on a
 //! release build (CI does this on every pull request):
 //!
@@ -72,6 +77,59 @@ fn keep_hot_functions_in_place() {
         "write hot_functions.txt again (crates/nphp/write_hot_functions.py):\n{}",
         failure_items.join("\n")
     );
+}
+
+/// The fewest functions of a list of used ones a build may have, of 100:
+/// a few come and go with each change.
+const FEWEST_LISTED_PERCENT: usize = 90;
+
+#[test]
+#[ignore = "checks a release build: run with --release --ignored"]
+fn keep_used_functions_together() {
+    if cfg!(debug_assertions) {
+        panic!("run with --release: the lists have a release build's symbols");
+    }
+    let output_folder = std::path::Path::new(env!("OUT_DIR"));
+    let piece_paths = ["native_runtime", "names_runtime", "eval_runtime"]
+        .map(|piece_name| output_folder.join(format!("{piece_name}.elf")));
+    for (list_name, own_mark, program_paths) in [
+        (
+            "used_functions.txt",
+            "4nphp",
+            &[std::path::PathBuf::from(env!("CARGO_BIN_EXE_nphp"))][..],
+        ),
+        ("used_runtime_functions.txt", "_runtime", &piece_paths[..]),
+    ] {
+        let mut symbol_addresses = HashMap::new();
+        for program_path in program_paths {
+            let program_bytes = std::fs::read(program_path).expect("the program");
+            symbol_addresses.extend(read_symbol_addresses(&program_bytes));
+        }
+        let list_text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(list_name),
+        )
+        .expect("the list");
+        // Another machine's C library has other functions.
+        let own_names: Vec<&str> = list_text
+            .lines()
+            .filter(|list_line| !list_line.starts_with('#') && list_line.contains(own_mark))
+            .collect();
+        let found_count = own_names
+            .iter()
+            .filter(|symbol_name| symbol_addresses.contains_key(**symbol_name))
+            .count();
+        println!(
+            "{list_name}: {found_count} of {} in the build",
+            own_names.len()
+        );
+        assert!(own_names.len() > 100, "{list_name} is a list");
+        assert!(
+            found_count * 100 >= own_names.len() * FEWEST_LISTED_PERCENT,
+            "{list_name}: only {found_count} of {} are in the build; write it again \
+             (crates/nphp/write_used_functions.py)",
+            own_names.len()
+        );
+    }
 }
 
 /// Each symbol's address in the `.symtab` of a 64-bit little-endian ELF.

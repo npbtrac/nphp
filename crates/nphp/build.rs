@@ -23,6 +23,7 @@ mod native_layout;
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_runtime)");
+    println!("cargo::rerun-if-changed=used_runtime_functions.txt");
     order_hot_functions();
     for watched_path in [
         "runtime",
@@ -120,10 +121,12 @@ fn build_runtime_piece(
         .chain(module_names.iter().copied())
         .flat_map(|source_name| list_exported_names(&format!("runtime/{source_name}.rs")))
         .collect();
+    let used_text =
+        std::fs::read_to_string("used_runtime_functions.txt").expect("used_runtime_functions.txt");
     let script_path = output_folder.join(format!("{piece_name}.ld"));
     std::fs::write(
         &script_path,
-        create_linker_script(&exported_names[0], piece_address),
+        create_linker_script(&exported_names[0], piece_address, &used_text),
     )
     .expect("OUT_DIR is writable");
     let linked_path = output_folder.join(format!("{piece_name}.elf"));
@@ -154,17 +157,35 @@ fn build_runtime_piece(
     add_symbol_lines(&linked_path, &exported_names, symbol_text);
 }
 
-/// Everything at `piece_address`, in one piece read and run: the code,
-/// then the constant data. The runtime has no data it writes (its state
-/// is in the program's memory): a section that would need some stops
-/// the link.
-fn create_linker_script(entry_name: &str, piece_address: u64) -> String {
+/// Everything at `piece_address`, in one piece read and run: the
+/// constant data, then the code. The runtime has no data it writes (its
+/// state is in the program's memory): a section that would need some
+/// stops the link.
+///
+/// The functions of `used_text` (`used_runtime_functions.txt`) come first
+/// in the code, right after the constant data, so that a program touches
+/// as few pages of the piece as it can. Each function is in a section of
+/// its own, and one the piece doesn't have is passed by.
+///
+/// They start on a page of 4096 bytes, each on a 64-byte line, the
+/// processor's unit of code: otherwise where each starts, and with it its
+/// time, changes with the constants and the functions before it (compiled
+/// `string-joins` took 1% more).
+fn create_linker_script(entry_name: &str, piece_address: u64, used_text: &str) -> String {
+    let used_sections: String = list_used_functions(used_text)
+        // One marked cold is in a section of another name.
+        .map(|symbol_name| format!("*(.text.{symbol_name} .text.unlikely.{symbol_name}) "))
+        .collect();
+    let used_values: String = list_used_functions(used_text)
+        .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
+        .collect();
     format!(
         "ENTRY({entry_name})
 SECTIONS {{
   . = {piece_address:#x};
+  .rodata : {{ {used_values}*(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
+  .used_text ALIGN(4096) : SUBALIGN(64) {{ {used_sections}}}
   .text : {{ *(.text .text.*) }}
-  .rodata : {{ *(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
 "
@@ -218,10 +239,13 @@ fn run_tool(tool_command: &mut Command) {
 /// Gives the linker `hot_functions.txt` for a release build of the nphp
 /// program: the functions interpreter mode spends its time in go first in
 /// its code, in that order, each where the list says in a 64-byte line,
-/// so that a change elsewhere doesn't move them. The list's symbols are
-/// those of a release build; a debug build has others, and no list.
+/// so that a change elsewhere doesn't move them. The functions of
+/// `used_functions.txt` come next, so that a script's run touches as few
+/// pages of the code as it can. The lists' symbols are those of a release
+/// build; a debug build has others, and no list.
 fn order_hot_functions() {
     println!("cargo::rerun-if-changed=hot_functions.txt");
+    println!("cargo::rerun-if-changed=used_functions.txt");
     let is_release = std::env::var("PROFILE").is_ok_and(|profile_name| profile_name == "release");
     let is_linux_x86 = std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os_name| os_name == "linux")
         && std::env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch_name| arch_name == "x86_64");
@@ -229,10 +253,16 @@ fn order_hot_functions() {
         return;
     }
     let list_text = std::fs::read_to_string("hot_functions.txt").expect("hot_functions.txt");
-    let symbol_text: String = list_text
+    let hot_names = list_text
         .lines()
         .filter(|list_line| !list_line.starts_with('#') && !list_line.trim().is_empty())
-        .filter_map(|list_line| list_line.split_whitespace().nth(1))
+        .filter_map(|list_line| list_line.split_whitespace().nth(1));
+    let used_text = std::fs::read_to_string("used_functions.txt").expect("used_functions.txt");
+    // A name in both lists keeps its place in the first.
+    let mut listed_names = std::collections::HashSet::new();
+    let symbol_text: String = hot_names
+        .chain(list_used_functions(&used_text))
+        .filter(|symbol_name| listed_names.insert(*symbol_name))
         .map(|symbol_name| format!("{symbol_name}\n"))
         .collect();
     let order_path = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"))
@@ -242,4 +272,17 @@ fn order_hot_functions() {
         "cargo::rustc-link-arg-bins=-Wl,--symbol-ordering-file={}",
         order_path.display()
     );
+    // The code starts on a page of 4096 bytes, so that each function's
+    // place in its page is the list's, whatever comes before the code: a
+    // loop with a page's end in it takes longer (`for-loops` 3%).
+    println!("cargo::rustc-link-arg-bins=-Wl,-z,separate-code");
+    // Another C library has other functions: those it lacks are passed by.
+    println!("cargo::rustc-link-arg-bins=-Wl,--no-warn-symbol-ordering");
+}
+
+/// The functions a list of used functions names, in its order.
+fn list_used_functions(list_text: &str) -> impl Iterator<Item = &str> {
+    list_text
+        .lines()
+        .filter(|list_line| !list_line.starts_with('#') && !list_line.trim().is_empty())
 }

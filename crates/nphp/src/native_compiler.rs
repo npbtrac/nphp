@@ -29,7 +29,8 @@ use crate::native_layout::{
     INCLUDE_TOP_FIELD, INTEGER_TAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS,
     NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE,
     RUNTIME_ADDRESS, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT,
-    TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
+    STORE_TAG, TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG,
+    UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
@@ -43,8 +44,9 @@ use crate::script_bytecode::{
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FunctionFailure, GIVEN_VALUE, NumberValue,
-    RAND_FUNCTION, StepDirection, ValueBuffer, format_value, read_plain_number,
+    ArithmeticOperator, CONSTANT_FUNCTION, CastKind, ComparisonOperator, DEFINED_FUNCTION,
+    FunctionFailure, GIVEN_VALUE, NumberValue, RAND_FUNCTION, StepDirection, ValueBuffer,
+    format_value, read_plain_number,
 };
 use crate::whole_loops::{
     SlotSet, WholeLoop, find_whole_loops, has_whole_form, list_written_slots,
@@ -72,23 +74,99 @@ mod native_runtime_symbols {
     include!(concat!(env!("OUT_DIR"), "/native_runtime_symbols.rs"));
 }
 use native_runtime_symbols::{
-    NPHP_CAST_VALUE_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS, NPHP_COMPARE_PARTS_ADDRESS,
-    NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
-    NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
-    NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS,
+    NPHP_CAST_VALUE_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS,
+    NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
+    NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
+    NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS,
+    NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS,
     NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
     NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS,
     NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
     NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
-    NPHP_READ_OFFSET_ADDRESS, NPHP_REFUSE_OFFSET_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
-    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
-    NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
-    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
-    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_UNSET_OFFSET_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
-    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS, NPHP_REFUSE_OFFSET_ADDRESS,
+    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
+    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
+    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
+    NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_UNSET_OFFSET_ADDRESS,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
+
+/// The most values past a function's parameters its frame keeps.
+const MAX_EXTRA_ROOM: u32 = 64;
+/// The room a function that keeps its call's values has at least, for
+/// calls by name.
+const LEAST_EXTRA_ROOM: u32 = 2;
+
+/// Gives each function that keeps its call's values room in its frame,
+/// after the count's slot and the list's, for the values past its
+/// parameters that the calls written in the code give it (since
+/// improvement 15.2): as many as the most any of them gives, at least
+/// [`LEAST_EXTRA_ROOM`], or none past [`MAX_EXTRA_ROOM`]. A call with no
+/// more values than that copies them there; one with more (by name)
+/// keeps them all in the list, as before. Gives the room of each
+/// function.
+fn add_extra_rooms(
+    bytecode_program: &mut BytecodeProgram,
+    script_program: &ScriptProgram,
+) -> Vec<u32> {
+    let mut extra_room_items = vec![0u32; script_program.function_items.len()];
+    for code_block in &bytecode_program.block_items {
+        for &code_instruction in &code_block.instruction_items {
+            if let CodeInstruction::FinishCall {
+                function_index,
+                argument_count,
+                ..
+            } = code_instruction
+            {
+                let parameter_count =
+                    bytecode_program.find_parameter_count(script_program, function_index);
+                if let Some(extra_room) = extra_room_items.get_mut(function_index as usize) {
+                    *extra_room = (*extra_room).max(argument_count.saturating_sub(parameter_count));
+                }
+            }
+        }
+    }
+    for (function_index, extra_room) in extra_room_items.iter_mut().enumerate() {
+        let frame_index = bytecode_program.function_block_items[function_index]
+            .map(|function_block| bytecode_program.block_items[function_block].frame_index);
+        let Some(frame_layout) =
+            frame_index.and_then(|frame_index| bytecode_program.frame_items.get_mut(frame_index))
+        else {
+            *extra_room = 0;
+            continue;
+        };
+        *extra_room = match frame_layout.argument_list_slot {
+            Some(count_slot) if *extra_room <= MAX_EXTRA_ROOM => {
+                debug_assert_eq!(count_slot + 2, frame_layout.slot_count);
+                (*extra_room).max(LEAST_EXTRA_ROOM)
+            }
+            _ => 0,
+        };
+        frame_layout.slot_count += *extra_room;
+    }
+    extra_room_items
+}
+
+/// How many instructions read or write a variable by name, or find a
+/// function by name: each may keep what it found.
+fn count_name_sites(bytecode_program: &BytecodeProgram) -> u32 {
+    let site_count = bytecode_program
+        .block_items
+        .iter()
+        .flat_map(|code_block| &code_block.instruction_items)
+        .filter(|code_instruction| {
+            matches!(
+                code_instruction,
+                CodeInstruction::ReadByName { .. }
+                    | CodeInstruction::WriteByName { .. }
+                    | CodeInstruction::FindFunction { .. }
+            )
+        })
+        .count();
+    u32::try_from(site_count).unwrap_or(u32::MAX - 1)
+}
 
 /// `${'<text>' . $right}` read, whose joined name nothing else reads
 /// ([`find_joined_read`]).
@@ -149,6 +227,249 @@ fn find_joined_read(
         join_slot,
         right_slot,
         frame_index,
+        left_bytes: left_bytes.to_vec(),
+    })
+}
+
+/// `defined(<name>)` or `constant(<name>)`, whose function and name only
+/// the call reads ([`find_named_constant_read`]).
+struct NamedConstantRead {
+    target_slot: u32,
+    right_slot: u32,
+    is_reading: bool,
+    left_bytes: Vec<u8>,
+}
+
+/// The [`NamedConstantRead`] at `first_index`: the copy of the number of
+/// `defined` or `constant` into a slot, then the copy of a slot or the join
+/// of a string written in the code and a slot into another, then the call
+/// of the first with the second; both slots are temporary ones that only
+/// the call reads (the first instruction after it that has either writes
+/// it, or none has them).
+fn find_named_constant_read(
+    bytecode_program: &BytecodeProgram,
+    instruction_items: &[CodeInstruction],
+    temporary_start: u32,
+    first_index: usize,
+) -> Option<NamedConstantRead> {
+    let CodeInstruction::CopyValue {
+        target_slot: callee_slot,
+        source_operand:
+            ValueOperand::ConstantValue(function_number @ (DEFINED_FUNCTION | CONSTANT_FUNCTION)),
+    } = *instruction_items.get(first_index)?
+    else {
+        return None;
+    };
+    let (name_slot, right_slot, left_bytes) = match *instruction_items.get(first_index + 1)? {
+        CodeInstruction::CopyValue {
+            target_slot,
+            source_operand: ValueOperand::SlotValue(source_slot),
+        } => (target_slot, source_slot, Vec::new()),
+        CodeInstruction::JoinValues {
+            target_slot,
+            left_operand: ValueOperand::ConstantItem(constant_index),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } => {
+            let crate::value_rules::ValueView::TextBytes(left_bytes) =
+                view_constant(&bytecode_program.constant_items[constant_index as usize])
+            else {
+                return None;
+            };
+            (target_slot, right_slot, left_bytes.to_vec())
+        }
+        _ => return None,
+    };
+    let CodeInstruction::CallFound {
+        target_slot,
+        callee_slot: called_slot,
+        argument_slot,
+        argument_count: 1,
+    } = *instruction_items.get(first_index + 2)?
+    else {
+        return None;
+    };
+    let is_single = callee_slot >= temporary_start
+        && name_slot >= temporary_start
+        && [callee_slot, name_slot]
+            .iter()
+            .all(|&call_slot| is_unread_after(instruction_items, first_index + 3, call_slot));
+    (is_single
+        && called_slot == callee_slot
+        && argument_slot == name_slot
+        && callee_slot != name_slot
+        && right_slot != name_slot
+        && right_slot != callee_slot)
+        .then_some(NamedConstantRead {
+            target_slot,
+            right_slot,
+            is_reading: function_number == CONSTANT_FUNCTION,
+            left_bytes,
+        })
+}
+
+/// Whether no instruction from `start_index` on reads `slot_index` before
+/// one writes it.
+fn is_unread_after(
+    instruction_items: &[CodeInstruction],
+    start_index: usize,
+    slot_index: u32,
+) -> bool {
+    for &code_instruction in instruction_items.get(start_index..).unwrap_or_default() {
+        if list_operands(code_instruction).contains(&Some(ValueOperand::SlotValue(slot_index))) {
+            return false;
+        }
+        if find_written_slot(code_instruction) == Some(slot_index) {
+            break;
+        }
+    }
+    true
+}
+
+/// `$name === __FILE__` or `!==`, with `__DIR__` too, as a jump: the path
+/// that a temporary slot holds only for the comparison right after
+/// ([`find_place_compare`]).
+struct PlaceCompare {
+    other_slot: u32,
+    place_index: u32,
+    jumps_on_identical: bool,
+    target_index: u32,
+}
+
+/// The [`PlaceCompare`] at `load_index`: a path loaded into a temporary
+/// slot that the `===` or `!==` jump right after compares with a slot,
+/// and that nothing after it reads.
+fn find_place_compare(
+    instruction_items: &[CodeInstruction],
+    temporary_start: u32,
+    load_index: usize,
+) -> Option<PlaceCompare> {
+    let (
+        CodeInstruction::LoadPlacePath {
+            target_slot: place_slot,
+            place_index,
+        },
+        CodeInstruction::JumpIfCompare {
+            comparison_operator:
+                comparison_operator @ (ComparisonOperator::IsIdentical
+                | ComparisonOperator::NotIdentical),
+            jump_when,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::SlotValue(right_slot),
+            target_index,
+        },
+    ) = (
+        *instruction_items.get(load_index)?,
+        *instruction_items.get(load_index + 1)?,
+    )
+    else {
+        return None;
+    };
+    let other_slot = match (left_slot == place_slot, right_slot == place_slot) {
+        (true, false) => right_slot,
+        (false, true) => left_slot,
+        _ => return None,
+    };
+    (place_slot >= temporary_start
+        && is_unread_after(instruction_items, load_index + 2, place_slot))
+    .then_some(PlaceCompare {
+        other_slot,
+        place_index,
+        jumps_on_identical: jump_when == (comparison_operator == ComparisonOperator::IsIdentical),
+        target_index,
+    })
+}
+
+/// `function_exists('<text>' . $right)` or `is_callable(...)`, whose joined
+/// name nothing else reads ([`find_joined_check`]).
+struct JoinedCheck {
+    target_slot: u32,
+    right_slot: u32,
+    find_kind: u8,
+    left_bytes: Vec<u8>,
+}
+
+/// The [`JoinedCheck`] at `join_index`: a join of a string written in the
+/// code and a slot, into a temporary slot that [`find_compared_joins`]
+/// found read only by the [`CodeInstruction::CheckFunction`] right after.
+fn find_joined_check(
+    bytecode_program: &BytecodeProgram,
+    instruction_items: &[CodeInstruction],
+    join_index: usize,
+) -> Option<JoinedCheck> {
+    let (
+        CodeInstruction::JoinValues {
+            target_slot: join_slot,
+            left_operand: ValueOperand::ConstantItem(constant_index),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        },
+        CodeInstruction::CheckFunction {
+            target_slot,
+            checked_operand: ValueOperand::SlotValue(checked_slot),
+            find_kind,
+        },
+    ) = (
+        *instruction_items.get(join_index)?,
+        *instruction_items.get(join_index + 1)?,
+    )
+    else {
+        return None;
+    };
+    if checked_slot != join_slot || right_slot == join_slot {
+        return None;
+    }
+    let crate::value_rules::ValueView::TextBytes(left_bytes) =
+        view_constant(&bytecode_program.constant_items[constant_index as usize])
+    else {
+        return None;
+    };
+    Some(JoinedCheck {
+        target_slot,
+        right_slot,
+        find_kind: find_kind as u8,
+        left_bytes: left_bytes.to_vec(),
+    })
+}
+
+/// The [`JoinedCheck`] of `$name = '<text>' . $right; $name(...)` or
+/// `call_user_func('<text>' . $right, ...)` at `join_index`: a join of a
+/// string written in the code and a slot, into a temporary slot that
+/// [`find_compared_joins`] found read only by the find of a function
+/// right after (`find_kind` is then a call's).
+fn find_joined_find(
+    bytecode_program: &BytecodeProgram,
+    instruction_items: &[CodeInstruction],
+    join_index: usize,
+) -> Option<JoinedCheck> {
+    let (
+        CodeInstruction::JoinValues {
+            target_slot: join_slot,
+            left_operand: ValueOperand::ConstantItem(constant_index),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        },
+        CodeInstruction::FindFunction {
+            target_slot,
+            name_operand: ValueOperand::SlotValue(name_slot),
+            find_kind,
+        },
+    ) = (
+        *instruction_items.get(join_index)?,
+        *instruction_items.get(join_index + 1)?,
+    )
+    else {
+        return None;
+    };
+    if name_slot != join_slot || right_slot == join_slot || target_slot == right_slot {
+        return None;
+    }
+    let crate::value_rules::ValueView::TextBytes(left_bytes) =
+        view_constant(&bytecode_program.constant_items[constant_index as usize])
+    else {
+        return None;
+    };
+    Some(JoinedCheck {
+        target_slot,
+        right_slot,
+        find_kind: find_kind as u8,
         left_bytes: left_bytes.to_vec(),
     })
 }
@@ -373,7 +694,8 @@ pub fn compile_native_program(
     site_root: &str,
     start_settings: &crate::setting_files::StartSettings,
 ) -> Result<Vec<u8>, ScriptError> {
-    let bytecode_program = compile_bytecode(script_program);
+    let mut bytecode_program = compile_bytecode(script_program);
+    let extra_room_items = add_extra_rooms(&mut bytecode_program, script_program);
     let script_program = &*script_program;
     // After the script's slots, the functions calls by name found
     // (`FOUND_NAMES_SIZE`), then a byte for each function, 1 when it is on.
@@ -413,6 +735,17 @@ pub fn compile_native_program(
     let place_field = data_size.next_multiple_of(u64::from(CELL_SIZE));
     let data_size =
         place_field + u64::from(CELL_SIZE) * bytecode_program.place_path_items.len() as u64;
+    // Then what each place that reads or writes a variable by name, or
+    // finds a function by name, keeps (`runtime/variable_names.rs`,
+    // `runtime/function_names.rs`), and one more that places past them
+    // share; none in a program with no such place.
+    let name_site_field = data_size.next_multiple_of(8);
+    let name_site_count = match count_name_sites(&bytecode_program) {
+        0 => 0,
+        site_count => site_count + 1,
+    };
+    let data_size = name_site_field
+        + u64::from(crate::native_layout::NAME_SITE_SIZE) * u64::from(name_site_count);
     // A function's frame is on the stack: far smaller than it.
     let is_frame_too_large = bytecode_program.frame_items.iter().any(|frame_layout| {
         u64::from(CELL_SIZE) * u64::from(frame_layout.slot_count) > SCRIPT_STACK_SIZE / 16
@@ -445,6 +778,7 @@ pub fn compile_native_program(
         inline_site: 0,
         current_line: 0,
         inline_site_items: bytecode_program.inline_site_items.clone(),
+        extra_room_items,
         constant_item_copies: bytecode_program.constant_items.clone(),
         place_record_map: HashMap::new(),
         trace_entry_items: Vec::new(),
@@ -474,6 +808,9 @@ pub fn compile_native_program(
             .map(|script_file| find_site_part(&script_file.canonical_path, site_root))
             .collect(),
         place_field: place_field as u32,
+        name_site_field: name_site_field as u32,
+        name_site_count,
+        name_site_map: HashMap::new(),
         place_table: create_place_table(&bytecode_program.place_path_items, site_root),
         start_settings: create_start_fields(start_settings),
         checks_time: bytecode_program.may_limit_time
@@ -858,6 +1195,15 @@ struct NativeCompiler<'program> {
     site_part_items: Vec<String>,
     /// Where the cells of the texts of `__FILE__` and `__DIR__` are.
     place_field: u32,
+    /// Where what places that read or write a variable by name keep
+    /// starts, how many there are room for, and each one's place (its
+    /// block and instruction).
+    name_site_field: u32,
+    name_site_count: u32,
+    name_site_map: HashMap<(usize, usize), u32>,
+    /// For each function, how many values past its parameters its frame
+    /// has room for ([`add_extra_rooms`]).
+    extra_room_items: Vec<u32>,
     /// Their parts below the site's root ([`create_place_table`]).
     place_table: Vec<u8>,
     /// What the program sets when it starts for the settings it was
@@ -1850,6 +2196,55 @@ impl NativeCompiler<'_> {
                     ),
                 );
             }
+            if compared_join_items[instruction_index]
+                && self.unjumped_items[instruction_index + 1]
+                && let Some(joined_check) =
+                    find_joined_check(bytecode_program, instruction_items, instruction_index)
+            {
+                self.emit_joined_check(
+                    bytecode_program,
+                    joined_check,
+                    instruction_labels[instruction_index + 2],
+                );
+            }
+            if compared_join_items[instruction_index]
+                && self.unjumped_items[instruction_index + 1]
+                && let Some(joined_find) =
+                    find_joined_find(bytecode_program, instruction_items, instruction_index)
+            {
+                self.emit_joined_find(
+                    bytecode_program,
+                    (block_index, instruction_index + 1),
+                    joined_find,
+                    instruction_labels[instruction_index + 2],
+                );
+            }
+            if let Some(place_compare) = find_place_compare(
+                instruction_items,
+                self.frame_variable_count,
+                instruction_index,
+            ) && self.unjumped_items[instruction_index + 1]
+            {
+                let target_label = instruction_labels[place_compare.target_index as usize];
+                self.emit_place_compare(
+                    place_compare,
+                    (target_label, instruction_labels[instruction_index + 2]),
+                );
+            }
+            if let Some(constant_read) = find_named_constant_read(
+                bytecode_program,
+                instruction_items,
+                self.frame_variable_count,
+                instruction_index,
+            ) && self.unjumped_items[instruction_index + 1]
+                && self.unjumped_items[instruction_index + 2]
+            {
+                self.emit_named_constant_read(
+                    block_index,
+                    constant_read,
+                    instruction_labels[instruction_index + 3],
+                );
+            }
             if let Some(joined_read) =
                 find_joined_read(bytecode_program, instruction_items, instruction_index)
                 && joined_read.join_slot >= self.frame_variable_count
@@ -2023,6 +2418,43 @@ impl NativeCompiler<'_> {
                             copy_labels[joined_compare.target_index as usize],
                             copy_labels[instruction_index + 2],
                         ),
+                    );
+                }
+                if compared_join_items[instruction_index]
+                    && self.unjumped_items[instruction_index + 1]
+                    && let Some(joined_check) =
+                        find_joined_check(bytecode_program, instruction_items, instruction_index)
+                {
+                    self.emit_joined_check(
+                        bytecode_program,
+                        joined_check,
+                        copy_labels[instruction_index + 2],
+                    );
+                }
+                if let Some(place_compare) = find_place_compare(
+                    instruction_items,
+                    self.frame_variable_count,
+                    instruction_index,
+                ) && self.unjumped_items[instruction_index + 1]
+                {
+                    let target_label = copy_labels[place_compare.target_index as usize];
+                    self.emit_place_compare(
+                        place_compare,
+                        (target_label, copy_labels[instruction_index + 2]),
+                    );
+                }
+                if let Some(constant_read) = find_named_constant_read(
+                    bytecode_program,
+                    instruction_items,
+                    self.frame_variable_count,
+                    instruction_index,
+                ) && self.unjumped_items[instruction_index + 1]
+                    && self.unjumped_items[instruction_index + 2]
+                {
+                    self.emit_named_constant_read(
+                        block_index,
+                        constant_read,
+                        copy_labels[instruction_index + 3],
                     );
                 }
                 self.emit_instruction(
@@ -2534,14 +2966,26 @@ impl NativeCompiler<'_> {
                 target_slot,
                 place_index,
             } => {
+                let place_cell = self.place_field + CELL_SIZE * place_index;
+                let target_cell = find_cell_field(self.slot_base, target_slot);
                 let assembler = &mut self.code_assembler;
-                assembler.emit_load_effective(
-                    RDI_REGISTER,
-                    find_cell_field(self.slot_base, target_slot),
-                );
-                assembler
-                    .emit_load_effective(RSI_REGISTER, self.place_field + CELL_SIZE * place_index);
+                let copy_label = assembler.create_label();
+                let done_label = assembler.create_label();
+                // A slot that holds that very string already, as a loop
+                // that copies it on each turn leaves it, stays: the same
+                // string and the same type, with its count of users the
+                // same after a copy.
+                assembler.emit_load_memory(RAX_REGISTER, place_cell);
+                assembler.emit_compare_memory(RAX_REGISTER, target_cell);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, copy_label);
+                assembler.emit_load_memory(RAX_REGISTER, place_cell + CELL_TAG_OFFSET);
+                assembler.emit_compare_memory(RAX_REGISTER, target_cell + CELL_TAG_OFFSET);
+                assembler.emit_jump_if(EQUAL_CONDITION, done_label);
+                assembler.place_label(copy_label);
+                assembler.emit_load_effective(RDI_REGISTER, target_cell);
+                assembler.emit_load_effective(RSI_REGISTER, place_cell);
                 assembler.emit_call_address(NPHP_COPY_VALUE_ADDRESS);
+                assembler.place_label(done_label);
             }
             CodeInstruction::CopyValue {
                 target_slot,
@@ -2834,6 +3278,20 @@ impl NativeCompiler<'_> {
                 left_operand,
                 right_operand,
             } => {
+                let joined_label = self.code_assembler.create_label();
+                if let (
+                    ValueOperand::ConstantItem(constant_index),
+                    ValueOperand::SlotValue(right_slot),
+                ) = (left_operand, right_operand)
+                    && right_slot != target_slot
+                    && let Some(left_constant) =
+                        bytecode_program.constant_items.get(constant_index as usize)
+                    && let crate::value_rules::ValueView::TextBytes(left_bytes) =
+                        view_constant(left_constant)
+                {
+                    let left_bytes = left_bytes.to_vec();
+                    self.emit_number_join(target_slot, right_slot, &left_bytes, joined_label);
+                }
                 self.emit_operand_address(
                     bytecode_program,
                     RSI_REGISTER,
@@ -2858,6 +3316,7 @@ impl NativeCompiler<'_> {
                 let assembler = &mut self.code_assembler;
                 assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
                 assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
+                assembler.place_label(joined_label);
             }
             CodeInstruction::JoinParts {
                 target_slot,
@@ -3164,6 +3623,18 @@ impl NativeCompiler<'_> {
                     self.emit_context_failure(block_index, "func_get_arg", instruction_line);
                     return;
                 };
+                let parameter_count = bytecode_program
+                    .find_parameter_count(self.script_program, function_index as u32);
+                let done_label = self.code_assembler.create_label();
+                if let ValueOperand::ConstantValue(argument_position) = position_operand
+                    && (0..i64::from(parameter_count)).contains(&argument_position)
+                {
+                    self.emit_parameter_read(
+                        target_slot,
+                        (count_slot, argument_position as u32),
+                        done_label,
+                    );
+                }
                 self.emit_operand_address(
                     bytecode_program,
                     RSI_REGISTER,
@@ -3171,8 +3642,6 @@ impl NativeCompiler<'_> {
                     block_index,
                     operand_lines[0],
                 );
-                let parameter_count = bytecode_program
-                    .find_parameter_count(self.script_program, function_index as u32);
                 let assembler = &mut self.code_assembler;
                 assembler.emit_load_effective(
                     RDI_REGISTER,
@@ -3183,6 +3652,7 @@ impl NativeCompiler<'_> {
                 assembler.emit_load_extended_constant(0, count_slot);
                 self.emit_names_routine(NPHP_READ_ARGUMENT_AT_ADDRESS);
                 self.emit_names_check(block_index, instruction_line);
+                self.code_assembler.place_label(done_label);
             }
             CodeInstruction::JumpIfLess {
                 left_operand,
@@ -3488,6 +3958,7 @@ impl NativeCompiler<'_> {
         let count_slot = bytecode_program
             .find_argument_list_slot(function_index)
             .unwrap_or(u32::MAX);
+        let extra_room = self.extra_room_items[function_index as usize];
         let function_block = bytecode_program.function_block_items[function_index as usize]
             .expect("a function with a frame has a block");
         let function_name =
@@ -3531,6 +4002,7 @@ impl NativeCompiler<'_> {
         assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
         assembler.emit_load_constant(RCX_REGISTER, i64::from(parameter_count));
         assembler.emit_load_extended_constant(0, count_slot);
+        assembler.emit_load_extended_constant(1, extra_room);
         assembler.emit_call_address(NPHP_PASS_ARGUMENTS_ADDRESS);
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, unwind_label);
@@ -3784,6 +4256,17 @@ impl NativeCompiler<'_> {
         let table_offset = self.find_name_table(bytecode_program, frame_index);
         let stub_label = self.add_runtime_stub(block_index, line_number);
         let frame_field = find_cell_field(self.slot_base, 0);
+        // What the place keeps, for the routines that read or write a
+        // variable by name; `eval` and `include` pass their kind there.
+        let keeps_place = matches!(
+            routine_address,
+            NPHP_READ_BY_NAME_ADDRESS | NPHP_WRITE_BY_NAME_ADDRESS
+        );
+        if keeps_place {
+            let site_address = self.find_name_site(block_index, self.instruction_index);
+            self.code_assembler
+                .emit_load_extended_constant(1, site_address);
+        }
         let assembler = &mut self.code_assembler;
         assembler.emit_load_effective(RDX_REGISTER, frame_field);
         assembler.emit_load_address(RCX_REGISTER, table_offset);
@@ -3792,6 +4275,26 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
+    }
+
+    /// The address of what the place that reads or writes a variable by
+    /// name at `instruction_index` of `block_index` keeps: places past the
+    /// room, and one with no instruction, share the last.
+    fn find_name_site(&mut self, block_index: usize, instruction_index: Option<usize>) -> u32 {
+        let last_site = self.name_site_count.saturating_sub(1);
+        let site_index = match instruction_index {
+            Some(instruction_index) => {
+                let next_site = (self.name_site_map.len() as u32).min(last_site);
+                *self
+                    .name_site_map
+                    .entry((block_index, instruction_index))
+                    .or_insert(next_site)
+            }
+            None => last_site,
+        };
+        let site_offset = u64::from(self.name_site_field)
+            + u64::from(crate::native_layout::NAME_SITE_SIZE) * u64::from(site_index);
+        (crate::native_layout::DATA_ADDRESS + site_offset) as u32
     }
 
     /// `${'<text>' . $right}` read, its name put together on the stack:
@@ -3805,7 +4308,14 @@ impl NativeCompiler<'_> {
         after_label: CodeLabel,
     ) {
         let table_offset = self.find_name_table(bytecode_program, joined_read.frame_index);
-        let left_offset = self.add_constant(&joined_read.left_bytes);
+        // The left part's length, then its bytes.
+        self.align_constants();
+        let left_offset = self.add_constant(&(joined_read.left_bytes.len() as u64).to_le_bytes());
+        self.add_constant(&joined_read.left_bytes);
+        let site_address = self.find_name_site(
+            block_index,
+            self.instruction_index.map(|join_index| join_index + 1),
+        );
         let frame_field = find_cell_field(self.slot_base, 0);
         let assembler = &mut self.code_assembler;
         assembler.emit_load_effective(
@@ -3821,12 +4331,228 @@ impl NativeCompiler<'_> {
         assembler.emit_load_effective(RDX_REGISTER, frame_field);
         assembler.emit_load_address(RCX_REGISTER, table_offset);
         assembler.emit_load_extended_address(0, left_offset);
-        assembler.emit_load_extended_constant(1, joined_read.left_bytes.len() as u32);
+        assembler.emit_load_extended_constant(1, site_address);
         self.uses_names_runtime = true;
         self.emit_value_routine(NPHP_READ_BY_JOINED_NAME_ADDRESS, block_index);
         let assembler = &mut self.code_assembler;
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(EQUAL_CONDITION, after_label);
+    }
+
+    /// `defined(<name>)` or `constant(<name>)` of a constant `define` made,
+    /// read with no call ([`NamedConstantRead`]): on to `after_label` past
+    /// the call with the value written; on to the code written for the
+    /// call, which runs as written, when the runtime finds none.
+    fn emit_named_constant_read(
+        &mut self,
+        block_index: usize,
+        constant_read: NamedConstantRead,
+        after_label: CodeLabel,
+    ) {
+        let left_offset = self.add_constant(&constant_read.left_bytes);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_effective(
+            RDI_REGISTER,
+            find_cell_field(self.slot_base, constant_read.target_slot),
+        );
+        // The cell itself, with no check: one with no value is refused,
+        // and the code written after gives PHP's warning.
+        assembler.emit_load_effective(
+            RSI_REGISTER,
+            find_cell_field(self.slot_base, constant_read.right_slot),
+        );
+        assembler.emit_load_effective(RDX_REGISTER, self.constant_field);
+        assembler.emit_load_address(RCX_REGISTER, left_offset);
+        assembler.emit_load_extended_constant(0, constant_read.left_bytes.len() as u32);
+        assembler.emit_load_extended_constant(1, u32::from(constant_read.is_reading));
+        self.uses_names_runtime = true;
+        self.emit_value_routine(NPHP_READ_CONSTANT_NAMED_ADDRESS, block_index);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, after_label);
+    }
+
+    /// A path compared with a slot right after it is loaded, compared
+    /// where it is, with no copy ([`PlaceCompare`]): on to `target_label`
+    /// when the jump is taken, to `after_label` past both when not; on to
+    /// the load and the comparison, which run as written, for a slot with
+    /// no value, which they warn of.
+    fn emit_place_compare(
+        &mut self,
+        place_compare: PlaceCompare,
+        (target_label, after_label): (CodeLabel, CodeLabel),
+    ) {
+        let assembler = &mut self.code_assembler;
+        let written_label = assembler.create_label();
+        const _: () = assert!(UNSET_TAG == 0);
+        assembler.emit_compare_byte_zero(find_tag_field(self.slot_base, place_compare.other_slot));
+        assembler.emit_jump_if(EQUAL_CONDITION, written_label);
+        assembler.emit_load_effective(
+            RDI_REGISTER,
+            find_cell_field(self.slot_base, place_compare.other_slot),
+        );
+        assembler.emit_load_effective(
+            RSI_REGISTER,
+            self.place_field + CELL_SIZE * place_compare.place_index,
+        );
+        // A comparison never warns.
+        assembler.emit_call_address(NPHP_IS_IDENTICAL_ADDRESS);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(
+            if place_compare.jumps_on_identical {
+                NOT_EQUAL_CONDITION
+            } else {
+                EQUAL_CONDITION
+            },
+            target_label,
+        );
+        assembler.emit_jump(after_label);
+        assembler.place_label(written_label);
+    }
+
+    /// A joined name that only a `function_exists` or `is_callable` right
+    /// after reads, checked with no joined string ([`JoinedCheck`]): on to
+    /// `after_label` past both with the answer written; on to the join and
+    /// the check, which run as written, when the runtime can't tell.
+    fn emit_joined_check(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        joined_check: JoinedCheck,
+        after_label: CodeLabel,
+    ) {
+        let table_offset = self.find_function_table(bytecode_program);
+        let left_offset = self.add_constant(&joined_check.left_bytes);
+        let assembler = &mut self.code_assembler;
+        let written_label = assembler.create_label();
+        // The cell itself, with no check: one with no value is refused,
+        // and the join written after gives PHP's warning.
+        assembler.emit_load_effective(
+            RDI_REGISTER,
+            find_cell_field(self.slot_base, joined_check.right_slot),
+        );
+        assembler.emit_load_address(RSI_REGISTER, left_offset);
+        assembler.emit_load_effective(RDX_REGISTER, self.switch_field);
+        assembler.emit_load_address(RCX_REGISTER, table_offset);
+        assembler.emit_load_extended_constant(0, joined_check.left_bytes.len() as u32);
+        assembler.emit_load_extended_constant(1, u32::from(joined_check.find_kind));
+        self.emit_names_routine(NPHP_CHECK_JOINED_NAME_ADDRESS);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_compare_constant(RAX_REGISTER, 2);
+        assembler.emit_jump_if(EQUAL_CONDITION, written_label);
+        self.emit_store_boolean(joined_check.target_slot);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_jump(after_label);
+        assembler.place_label(written_label);
+    }
+
+    /// `target = '<text>' . $right` when the right side is a whole number:
+    /// the runtime writes over the target's string if it can (a digit
+    /// over a string of the same length only it holds), then on to
+    /// `joined_label`; on to the join as written otherwise.
+    fn emit_number_join(
+        &mut self,
+        target_slot: u32,
+        right_slot: u32,
+        left_bytes: &[u8],
+        joined_label: CodeLabel,
+    ) {
+        // The left part's length, then its bytes.
+        self.align_constants();
+        let left_offset = self.add_constant(&(left_bytes.len() as u64).to_le_bytes());
+        self.add_constant(left_bytes);
+        let general_label = self.code_assembler.create_label();
+        let assembler = &mut self.code_assembler;
+        assembler.emit_compare_byte(find_tag_field(self.slot_base, right_slot), INTEGER_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_compare_byte(find_tag_field(self.slot_base, target_slot), TEXT_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, target_slot));
+        assembler.emit_load_address(RSI_REGISTER, left_offset);
+        assembler.emit_load_memory(RDX_REGISTER, find_cell_field(self.slot_base, right_slot));
+        assembler.emit_call_address(NPHP_JOIN_NUMBER_ADDRESS);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, joined_label);
+        assembler.place_label(general_label);
+    }
+
+    /// `target = func_get_arg(<position>)` of a parameter that holds no
+    /// string, when the call gave more values than `position` (counted
+    /// in `count_slot`): its 16 bytes, then on to `done_label`. On to the
+    /// runtime's read otherwise: a string, a parameter the function took
+    /// the value of away, or a position the call gave no value for.
+    fn emit_parameter_read(
+        &mut self,
+        target_slot: u32,
+        (count_slot, argument_position): (u32, u32),
+        done_label: CodeLabel,
+    ) {
+        let general_label = self.code_assembler.create_label();
+        let assembler = &mut self.code_assembler;
+        assembler.emit_compare_memory_constant(
+            find_cell_field(self.slot_base, count_slot),
+            argument_position as i32,
+        );
+        assembler.emit_jump_if(BELOW_EQUAL_CONDITION, general_label);
+        let position_tag = find_tag_field(self.slot_base, argument_position);
+        assembler.emit_compare_byte(position_tag, TEXT_TAG);
+        assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+        assembler.emit_compare_byte(position_tag, UNSET_TAG);
+        assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+        if target_slot != argument_position {
+            self.emit_release_check(target_slot, RAX_REGISTER);
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_memory(
+                RAX_REGISTER,
+                find_cell_field(self.slot_base, argument_position),
+            );
+            assembler.emit_load_memory(RCX_REGISTER, position_tag);
+            assembler.emit_store_memory(find_cell_field(self.slot_base, target_slot), RAX_REGISTER);
+            assembler.emit_store_memory(find_tag_field(self.slot_base, target_slot), RCX_REGISTER);
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_jump(done_label);
+        assembler.place_label(general_label);
+    }
+
+    /// `find('<text>' . $right)` of a function to call, found with no
+    /// joined string by the place's cache ([`find_joined_find`]): on to
+    /// `after_label` past both with the function's number written; on to
+    /// the join and the find, which run as written, when the runtime
+    /// can't tell.
+    fn emit_joined_find(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        (block_index, find_index): (usize, usize),
+        joined_find: JoinedCheck,
+        after_label: CodeLabel,
+    ) {
+        let table_offset = self.find_function_table(bytecode_program);
+        // The left part's length, then its bytes.
+        self.align_constants();
+        let left_offset = self.add_constant(&(joined_find.left_bytes.len() as u64).to_le_bytes());
+        self.add_constant(&joined_find.left_bytes);
+        let site_address = self.find_name_site(block_index, Some(find_index));
+        let assembler = &mut self.code_assembler;
+        let written_label = assembler.create_label();
+        // The cell itself, with no check: one with no value is refused,
+        // and the join written after gives PHP's warning.
+        assembler.emit_load_effective(
+            RDI_REGISTER,
+            find_cell_field(self.slot_base, joined_find.right_slot),
+        );
+        assembler.emit_load_address(RSI_REGISTER, left_offset);
+        assembler.emit_load_address(RDX_REGISTER, table_offset);
+        assembler.emit_load_effective(RCX_REGISTER, self.switch_field);
+        assembler.emit_load_extended_constant(0, u32::from(joined_find.find_kind));
+        assembler.emit_load_extended_constant(1, site_address);
+        self.emit_names_routine(NPHP_FIND_JOINED_FUNCTION_ADDRESS);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, written_label);
+        self.emit_store_slot(joined_find.target_slot, RDX_REGISTER);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_jump(after_label);
+        assembler.place_label(written_label);
     }
 
     /// A join that only a comparison right after reads, compared with no
@@ -3986,9 +4712,21 @@ impl NativeCompiler<'_> {
         if let ValueOperand::SlotValue(slot_index) = argument_operand {
             self.emit_value_check(slot_index, block_index, read_line);
         }
-        if argument_index
-            >= bytecode_program.find_parameter_count(self.script_program, function_index)
-        {
+        let parameter_count =
+            bytecode_program.find_parameter_count(self.script_program, function_index);
+        let extra_room = self.extra_room_items[function_index as usize];
+        let cell_offset = match bytecode_program.find_argument_list_slot(function_index) {
+            // A value past the parameters, in the frame's room: as a
+            // parameter, after the count's and the list's slots.
+            Some(count_slot)
+                if argument_index >= parameter_count
+                    && argument_index - parameter_count < extra_room =>
+            {
+                CELL_SIZE * (count_slot + 2 + argument_index - parameter_count)
+            }
+            _ => CELL_SIZE * argument_index,
+        };
+        if argument_index >= parameter_count && cell_offset == CELL_SIZE * argument_index {
             // Kept for func_get_arg(), when the function asks for it.
             if let Some(count_slot) = bytecode_program.find_argument_list_slot(function_index) {
                 self.emit_operand_address(
@@ -4008,7 +4746,6 @@ impl NativeCompiler<'_> {
             }
             return;
         }
-        let cell_offset = CELL_SIZE * argument_index;
         let general_label = self.code_assembler.create_label();
         let done_label = self.code_assembler.create_label();
         match argument_operand {
@@ -4238,11 +4975,19 @@ impl NativeCompiler<'_> {
     /// holds, and of the variables it made by name.
     fn emit_function_end(&mut self, frame_layout: &FrameLayout) {
         if let Some(count_slot) = frame_layout.argument_list_slot {
-            self.code_assembler.emit_load_effective(
+            // Only a list made for the values past the parameters: those
+            // in the frame's room are let go of as its other slots are.
+            let kept_label = self.code_assembler.create_label();
+            let assembler = &mut self.code_assembler;
+            assembler
+                .emit_compare_byte(find_tag_field(FRAME_OFFSET_FLAG, count_slot + 1), STORE_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, kept_label);
+            assembler.emit_load_effective(
                 RDI_REGISTER,
                 find_cell_field(FRAME_OFFSET_FLAG, count_slot + 1),
             );
             self.emit_names_routine(NPHP_RELEASE_ARGUMENTS_ADDRESS);
+            self.code_assembler.place_label(kept_label);
         }
         let assembler = &mut self.code_assembler;
         if let Some(store_slot) = frame_layout.name_store_slot {

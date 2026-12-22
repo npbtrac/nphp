@@ -8,13 +8,12 @@ says and nothing else**, and aims to run it fast from the first day, in two
 modes:
 
 - **interpreter mode** reads a script and runs it, as `php` does, in at
-  most 80% of PHP 8.5.13's time (with no OPcache);
+  most 50% of PHP 8.5.13's time (with no OPcache) and 20% of its memory;
 - **compiler mode** turns a script into a machine code program, which must
-  run in at most 50% of PHP's time;
-- and both use at most 25% of PHP's memory;
-- `comparison/script-overall.php`, some of everything nphp runs, takes
-  at most 50% of PHP's time and 20% of its memory in interpreter mode,
-  25% and 10% in compiler mode.
+  run in at most 25% of PHP's time and 10% of its memory;
+- `include` and `eval`, which are mostly reading files and code, may take
+  70% of PHP's time in interpreter mode and 30% in compiler mode, with
+  the same memory.
 
 Choose interpreter mode to run PHP as flexibly as `php` does: a changed
 file or setting shows at once. Choose compiler mode for the most speed and

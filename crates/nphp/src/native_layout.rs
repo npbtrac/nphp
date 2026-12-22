@@ -84,7 +84,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = 576;
+pub const HEAP_STATE_SIZE: u32 = 640;
 /// The heap state's address, which the runtime uses directly.
 pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
 /// The address of the block of the settings the script changed
@@ -163,6 +163,16 @@ pub const TIMER_START_ADDRESS: u64 = DATA_ADDRESS + TIMER_START_FIELD as u64;
 /// signal.
 pub const TIME_PASSED_FIELD: u32 = MEMORY_LIMIT_FIELD + 88;
 pub const TIME_PASSED_ADDRESS: u64 = DATA_ADDRESS + TIME_PASSED_FIELD as u64;
+/// The shape of the tables of variables made by name: a count each
+/// grow or release of one adds 1 to, so that the cells places that read
+/// or write a variable by name kept are not used again
+/// (`runtime/variable_names.rs`, since improvement 15.2).
+pub const NAME_SHAPE_FIELD: u32 = MEMORY_LIMIT_FIELD + 96;
+pub const NAME_SHAPE_ADDRESS: u64 = DATA_ADDRESS + NAME_SHAPE_FIELD as u64;
+/// The bytes of what one place that reads or writes a variable by name
+/// keeps: the cells its last 4 names found.
+pub const NAME_SITE_SIZE: u32 = 208;
+const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 pub const EXIT_STATUS_ADDRESS: u64 = DATA_ADDRESS + EXIT_STATUS_FIELD as u64;
 pub const POWER_PATH_ADDRESS: u64 = DATA_ADDRESS + POWER_PATH_FIELD as u64;

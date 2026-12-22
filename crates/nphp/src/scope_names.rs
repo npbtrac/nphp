@@ -81,11 +81,15 @@ impl ScopeNames {
 
     /// [`ScopeNames::find_slot_by_bytes`], with the name's
     /// [`find_name_key`] worked out already.
-    #[inline]
+    /// Each scope's filter is read where this is called, with no call
+    /// for a name it rules out, as a name made by `$$name` always is.
+    #[inline(always)]
     pub fn find_slot_by_key(&self, name_bytes: &[u8], name_key: u32) -> Option<u32> {
         let mut scope_names = self;
         loop {
-            if let Some(variable_slot) = scope_names.find_own_slot(name_bytes, name_key) {
+            if !scope_names.is_ruled_out(name_key)
+                && let Some(variable_slot) = scope_names.find_own_slot(name_bytes, name_key)
+            {
                 return Some(variable_slot as u32);
             }
             scope_names = scope_names.shared_names.as_deref()?;
@@ -136,7 +140,17 @@ impl ScopeNames {
             .map(|variable_slot| variable_slot as usize)
     }
 
-    #[inline]
+    /// Whether the name whose key is `name_key` is surely none of this
+    /// scope's own: a filter bit not set, with no map of names to read.
+    #[inline(always)]
+    fn is_ruled_out(&self, name_key: u32) -> bool {
+        self.slot_map.is_empty()
+            && find_filter_bits(name_key)
+                .iter()
+                .any(|&filter_bit| self.key_filter[filter_bit >> 6] & (1 << (filter_bit & 63)) == 0)
+    }
+
+    #[inline(never)]
     fn find_own_slot(&self, name_bytes: &[u8], name_key: u32) -> Option<usize> {
         if !self.slot_map.is_empty() {
             // The map's names are text: one that isn't is in none.
@@ -226,7 +240,9 @@ impl<Value> NamedItems<Value> {
 
     /// [`NamedItems::get`], with the name's [`find_name_key`] worked out
     /// already.
-    #[inline]
+    /// The short list is read where this is called; only a map is read
+    /// by a call.
+    #[inline(always)]
     pub fn get_by_key(&self, name_bytes: &[u8], name_key: u32) -> Option<&Value> {
         match self {
             NamedItems::FewItems {
@@ -235,11 +251,13 @@ impl<Value> NamedItems<Value> {
                 value_items,
             } => find_item_index(key_items, name_items, name_bytes, name_key)
                 .map(|item_index| &value_items[item_index]),
-            NamedItems::ManyItems(value_map) => value_map.get(name_bytes),
+            NamedItems::ManyItems(value_map) => find_mapped_value(value_map, name_bytes),
         }
     }
 
-    #[inline]
+    /// The short list is read where this is called; only a map is read
+    /// by a call.
+    #[inline(always)]
     pub fn get_mut_by_key(&mut self, name_bytes: &[u8], name_key: u32) -> Option<&mut Value> {
         match self {
             NamedItems::FewItems {
@@ -248,7 +266,39 @@ impl<Value> NamedItems<Value> {
                 value_items,
             } => find_item_index(key_items, name_items, name_bytes, name_key)
                 .map(|item_index| &mut value_items[item_index]),
-            NamedItems::ManyItems(value_map) => value_map.get_mut(name_bytes),
+            NamedItems::ManyItems(value_map) => find_mapped_value_mut(value_map, name_bytes),
+        }
+    }
+
+    /// Where a name is in the short list; `None` when it isn't, or the
+    /// values are a map, whose values have no index.
+    #[inline(always)]
+    pub fn find_index_by_key(&self, name_bytes: &[u8], name_key: u32) -> Option<usize> {
+        match self {
+            NamedItems::FewItems {
+                key_items,
+                name_items,
+                ..
+            } => find_item_index(key_items, name_items, name_bytes, name_key),
+            NamedItems::ManyItems(_) => None,
+        }
+    }
+
+    /// The value at an index of the short list.
+    #[inline(always)]
+    pub fn get_at(&self, item_index: usize) -> Option<&Value> {
+        match self {
+            NamedItems::FewItems { value_items, .. } => value_items.get(item_index),
+            NamedItems::ManyItems(_) => None,
+        }
+    }
+
+    /// [`NamedItems::get_at`], to change.
+    #[inline(always)]
+    pub fn get_at_mut(&mut self, item_index: usize) -> Option<&mut Value> {
+        match self {
+            NamedItems::FewItems { value_items, .. } => value_items.get_mut(item_index),
+            NamedItems::ManyItems(_) => None,
         }
     }
 
@@ -360,20 +410,45 @@ impl<Value> IntoIterator for NamedItems<Value> {
     }
 }
 
-/// Where `name_bytes` is in a short list of names and their keys.
-#[inline]
+/// A map's value, by a call: kept out of the code that reads a short
+/// list.
+#[inline(never)]
+fn find_mapped_value<'map, Value>(
+    value_map: &'map NameMap<Box<[u8]>, Value>,
+    name_bytes: &[u8],
+) -> Option<&'map Value> {
+    value_map.get(name_bytes)
+}
+
+/// [`find_mapped_value`], to change.
+#[inline(never)]
+fn find_mapped_value_mut<'map, Value>(
+    value_map: &'map mut NameMap<Box<[u8]>, Value>,
+    name_bytes: &[u8],
+) -> Option<&'map mut Value> {
+    value_map.get_mut(name_bytes)
+}
+
+/// Where `name_bytes` is in a short list of names and their keys: its
+/// key compared first, and its
+/// bytes only when the key is the same. A plain loop, which stays where
+/// it is called.
+#[inline(always)]
 fn find_item_index(
     key_items: &[u32],
     name_items: &[Box<[u8]>],
     name_bytes: &[u8],
     name_key: u32,
 ) -> Option<usize> {
-    key_items
-        .iter()
-        .zip(name_items)
-        .position(|(&item_key, item_name)| {
-            item_key == name_key && is_same_bytes(item_name, name_bytes)
-        })
+    for (item_index, &item_key) in key_items.iter().enumerate() {
+        if item_key == name_key
+            && let Some(item_name) = name_items.get(item_index)
+            && is_same_bytes(item_name, name_bytes)
+        {
+            return Some(item_index);
+        }
+    }
+    None
 }
 
 /// The key a name is found by in [`ScopeNames`] and [`NamedItems`]: the

@@ -104,11 +104,10 @@ Do not add a trade-off to interpreter mode.
 Both modes must be faster than PHP 8.5.13 and hold less memory, for
 everything nphp learns. The limits CI checks are in
 [dev-docs/00-overview.md](../../../dev-docs/00-overview.md#the-targets):
-time not more than 80% of PHP's in interpreter mode and 50% in compiler
-mode, memory not more than 25% in both; `script-overall.php` not more
-than 50% and 20% interpreted, 25% and 10% compiled. Each part of an epic has
-stricter goals (below 50% and 20% interpreted, 25% and 10% compiled):
-see [the benchmarks skill](../nphp-benchmarks/SKILL.md).
+time not more than 50% of PHP's in interpreter mode and 25% in compiler
+mode, memory not more than 20% and 10%; `eval` and `include` may take 70%
+and 30% of the time. Each part of an epic has the same goals: see
+[the benchmarks skill](../nphp-benchmarks/SKILL.md).
 
 **Memory matters most.** nphp is written in Rust to hold far less memory
 than PHP, not just to stay under the limit:

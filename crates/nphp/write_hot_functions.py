@@ -50,8 +50,12 @@ def find_pad_items(symbol_items, listed_names):
         is_rust_library = symbol_name.startswith("_R") and any(
             crate_mark in symbol_name for crate_mark in ("4core", "5alloc", "3std")
         )
+        # A local symbol's number (`drop.3128`) changes from one build to
+        # the next: such a pad would be missing from the next build.
+        has_build_number = "." in symbol_name
         if (
             is_rust_library
+            and not has_build_number
             and "4nphp" not in symbol_name
             and 8 <= symbol_size <= 48
             and symbol_address % FUNCTION_ALIGNMENT == 0
@@ -85,7 +89,18 @@ def write_hot_functions(binary_path):
         # a page of 4096 bytes, counted from the start of the list.
         gap_size = (wanted_offset - code_offset) % (LINE_SIZE if wanted_offset < LINE_SIZE else PAGE_SIZE)
         while gap_size:
-            pad_size = min(gap_size, 48)
+            # The largest pad that fits and that the build still has: a
+            # build with few pads of 48 bytes fills the room with smaller ones.
+            pad_size = next(
+                (
+                    room_size
+                    for room_size in (48, 32, 16)
+                    if room_size <= gap_size and pad_items[room_size]
+                ),
+                None,
+            )
+            if pad_size is None:
+                sys.exit(f"no pad of {gap_size} bytes or fewer left in {binary_path}")
             output_lines.append(f"pad {pad_items[pad_size].pop()}")
             code_offset += pad_size
             gap_size -= pad_size

@@ -2730,6 +2730,20 @@ impl NameFilter {
     /// Whether the list may have `wanted_name`; `false` is sure.
     #[inline]
     pub fn may_have(&self, wanted_name: &[u8]) -> bool {
+        self.has_bit(NameFilter::find_name_bit(wanted_name))
+    }
+
+    /// Whether the list may have the name whose bit
+    /// [`NameFilter::find_name_bit`] gave: one name's bit serves every
+    /// filter, so a name looked for in several is hashed once.
+    #[inline]
+    pub fn has_bit(&self, bit_index: usize) -> bool {
+        self.hash_bits[bit_index / 64] >> (bit_index % 64) & 1 == 1
+    }
+
+    /// The bit a name sets in any filter.
+    #[inline]
+    pub fn find_name_bit(wanted_name: &[u8]) -> usize {
         // As [`NameFilter::hash_name`], eight bytes in one load.
         let mut name_hash = NameFilter::START_HASH ^ wanted_name.len() as u64;
         let (name_pieces, last_bytes) = wanted_name.as_chunks::<8>();
@@ -2745,8 +2759,7 @@ impl NameFilter {
             }
             name_hash = NameFilter::add_piece(name_hash, piece_number);
         }
-        let bit_index = NameFilter::find_bit(NameFilter::finish_hash(name_hash));
-        self.hash_bits[bit_index / 64] >> (bit_index % 64) & 1 == 1
+        NameFilter::find_bit(NameFilter::finish_hash(name_hash))
     }
 
     /// A name's hash, eight bytes at a time, each byte with `0x20` set.
