@@ -636,11 +636,12 @@ impl DirectLexer<'_> {
             .get(digits_start + digit_count)
             .and_then(|&digit_byte| char::from(digit_byte).to_digit(radix_number))
         {
-            digits_value = digits_value * i64::from(radix_number) + i64::from(digit_value);
-            digit_count += 1;
-            if digit_count > most_digits {
+            // Before the digit is taken: one more may be past 64 bits.
+            if digit_count == most_digits {
                 return None;
             }
+            digits_value = digits_value * i64::from(radix_number) + i64::from(digit_value);
+            digit_count += 1;
         }
         let byte_count = digits_start + digit_count;
         if digit_count == 0
