@@ -5377,6 +5377,22 @@ impl NativeCompiler<'_> {
         let stub_label = self.add_runtime_stub(block_index, line_number);
         let assembler = &mut self.code_assembler;
         let tested_label = assembler.create_label();
+        let other_label = assembler.create_label();
+        // `true` and `false`, whose tags follow each other, and a whole
+        // number, here: a routine that tells every type apart would take
+        // a jump for each, which is hard to guess when the value is.
+        const _: () = assert!(TRUE_TAG == FALSE_TAG + 1 && INTEGER_TAG == TRUE_TAG + 1);
+        assembler.emit_bytes(&[0x0F, 0xB6, 0x47, CELL_TAG_OFFSET as u8]); // movzx eax, byte [rdi+8]
+        assembler.emit_bytes(&[0x83, 0xE8, FALSE_TAG]); // sub eax, imm8
+        assembler.emit_bytes(&[0x83, 0xF8, 1]); // cmp eax, 1
+        assembler.emit_jump_if(BELOW_EQUAL_CONDITION, tested_label);
+        assembler.emit_bytes(&[0x83, 0xF8, INTEGER_TAG - FALSE_TAG]); // cmp eax, imm8
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+        assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
+        assembler.emit_bytes(&[0x48, 0x83, 0x3F, 0x00]); // cmp qword [rdi], 0
+        assembler.emit_bytes(&[0x0F, 0x95, 0xC0]); // setne al
+        assembler.emit_jump(tested_label);
+        assembler.place_label(other_label);
         self.emit_value_routine(NPHP_TEST_VALUE_ADDRESS, block_index);
         let assembler = &mut self.code_assembler;
         assembler.emit_compare_constant(RAX_REGISTER, 2);

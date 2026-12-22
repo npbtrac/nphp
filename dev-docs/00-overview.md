@@ -1143,6 +1143,18 @@ the script's own string; a message the handler declined waits with a mark
 (`DECLINED_LEVEL_FLAG`), so that it is printed and not given to the handler
 again.
 
+What improvement 15.3 made cheaper: in compiler mode a join of three to
+eight parts of up to 256 bytes together (`gather_parts` in
+`runtime/native_runtime.rs`) is made in one pass on the stack, then copied
+into its string, or compared; one with a part PHP says something about, or
+a longer one, goes the way it did (`join_long_parts`,
+`compare_long_parts`). A condition tests `true`, `false` and whole numbers
+where it is, and calls `nphp_test_value` for the rest. In both modes a
+number is written with no jump on how many digits it has or on its sign
+(`format_integer`, `write_scaled_float`). In interpreter mode a string
+written in the script and copied into a variable, whose comparison after
+it is known, is a step of the loop of numbers (`KeepConstant`).
+
 Three caches before improvement 15.2: the functions the last 8 calls by
 name found, in interpreter mode with their names' values and in compiled
 programs with their names' bytes (at most 32); a call compares its name

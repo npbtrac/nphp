@@ -1060,6 +1060,84 @@ pub struct JoinedPart {
 /// How many parts [`nphp_join_parts`] joins at most (as the compiler's).
 const JOINED_PART_COUNT: usize = 8;
 
+/// The longest joined text [`gather_parts`] makes.
+const GATHERED_TEXT_SIZE: usize = 256;
+
+/// Where [`gather_parts`] makes it: each part has room for 32 bytes more
+/// than the text, as [`runtime_support::copy_next_part`] writes them.
+type GatheredText = core::mem::MaybeUninit<[u8; GATHERED_TEXT_SIZE + 32]>;
+
+/// All parts one after the other in `gathered_text`, in one pass: their
+/// length together. `None` when a part has something PHP says about it
+/// (a variable not set, NAN, an array), or when they are longer than
+/// [`GATHERED_TEXT_SIZE`]: nothing but `gathered_text` was changed, and
+/// the caller goes its long way.
+///
+/// # Safety
+/// `first_slot` is the frame's first, and the parts are a record's, as
+/// [`nphp_join_parts`] reads it.
+unsafe fn gather_parts(
+    first_slot: *const ValueCell,
+    joined_parts: &[JoinedPart],
+    gathered_text: &mut GatheredText,
+) -> Option<usize> {
+    let gathered_bytes = gathered_text.as_mut_ptr().cast::<u8>();
+    let mut number_buffer = value_rules::ValueBuffer::default();
+    let mut gathered_length = 0;
+    for joined_part in joined_parts {
+        // Safety: a part is so many bytes in the constant data, or the
+        // place of a slot of this frame, where a string's tag says it
+        // holds a live block. The text and the part fit, checked before
+        // each copy, with 32 bytes after them.
+        unsafe {
+            let (part_bytes, part_length) = if joined_part.is_slot == 0 {
+                (joined_part.part_place as *const u8, joined_part.text_length as usize)
+            } else {
+                let value_cell =
+                    first_slot.byte_add((joined_part.part_place & 0xFFFF_FFFF) as usize);
+                let cell_payload = (*value_cell).cell_payload;
+                match value_cells::read_tag(value_cell) {
+                    TEXT_TAG => {
+                        let text_block = cell_payload as *mut TextBlock;
+                        (
+                            text_heap::find_text_bytes(text_block).cast_const(),
+                            (*text_block).text_length as usize,
+                        )
+                    }
+                    INTEGER_TAG => {
+                        let integer_buffer = (&mut number_buffer as *mut value_rules::ValueBuffer)
+                            .cast::<value_rules::IntegerBuffer>();
+                        let number_bytes =
+                            value_rules::format_integer(cell_payload as i64, &mut *integer_buffer);
+                        (number_bytes.as_ptr(), number_bytes.len())
+                    }
+                    FLOAT_TAG => {
+                        let number_bytes = value_rules::format_float(
+                            f64::from_bits(cell_payload),
+                            &mut number_buffer,
+                        )
+                        .ok()?;
+                        (number_bytes.as_ptr(), number_bytes.len())
+                    }
+                    TRUE_TAG => (b"1".as_ptr(), 1),
+                    FALSE_TAG | NULL_TAG => continue,
+                    _ => return None,
+                }
+            };
+            if part_length > GATHERED_TEXT_SIZE - gathered_length {
+                return None;
+            }
+            runtime_support::copy_next_part(
+                gathered_bytes.add(gathered_length),
+                part_bytes,
+                part_length,
+            );
+            gathered_length += part_length;
+        }
+    }
+    Some(gathered_length)
+}
+
 /// `target = <all parts>`: 0 (PHP's warnings for it are kept, each part's
 /// in its turn), or the length of the message of why it fails.
 /// `part_record`: the number of parts, as 8 bytes, the [`JoinedPart`]s,
@@ -1081,6 +1159,33 @@ pub unsafe extern "C" fn nphp_join_parts(
             (*(part_record as *const u64) as usize).min(JOINED_PART_COUNT),
         )
     };
+    let mut gathered_text = GatheredText::uninit();
+    // Safety: the caller's frame and record; so many bytes were written.
+    // The text is apart from the target, whatever parts it was made of.
+    unsafe {
+        if let Some(gathered_length) = gather_parts(first_slot, joined_parts, &mut gathered_text) {
+            let gathered_bytes = core::slice::from_raw_parts(
+                gathered_text.as_ptr().cast::<u8>(),
+                gathered_length,
+            );
+            return write_joined_text(target_cell, &[gathered_bytes], gathered_length, false);
+        }
+        join_long_parts(target_cell, first_slot, part_record, joined_parts)
+    }
+}
+
+/// [`nphp_join_parts`] for a text [`gather_parts`] doesn't make.
+///
+/// # Safety
+/// As [`nphp_join_parts`]; `joined_parts` are the record's.
+#[cold]
+#[inline(never)]
+unsafe fn join_long_parts(
+    target_cell: *mut ValueCell,
+    first_slot: *const ValueCell,
+    part_record: *const u8,
+    joined_parts: &[JoinedPart],
+) -> u64 {
     let mut number_buffers =
         [const { core::mem::MaybeUninit::<value_rules::ValueBuffer>::uninit() }; JOINED_PART_COUNT];
     let mut text_items: [&[u8]; JOINED_PART_COUNT] = [b""; JOINED_PART_COUNT];
@@ -1219,6 +1324,34 @@ pub unsafe extern "C" fn nphp_compare_parts(
             (*(part_record as *const u64) as usize).min(JOINED_PART_COUNT),
         )
     };
+    let mut gathered_text = GatheredText::uninit();
+    // Safety: the caller's frame and record; so many bytes were written.
+    unsafe {
+        if let Some(gathered_length) = gather_parts(first_slot, joined_parts, &mut gathered_text) {
+            let is_same = gathered_length == other_bytes.len()
+                && runtime_support::is_same_text(
+                    other_bytes.as_ptr(),
+                    gathered_text.as_ptr().cast(),
+                    gathered_length,
+                );
+            return u64::from(is_same != is_negated);
+        }
+        compare_long_parts(other_bytes, first_slot, joined_parts, is_negated)
+    }
+}
+
+/// [`nphp_compare_parts`] for a text [`gather_parts`] doesn't make.
+///
+/// # Safety
+/// As [`nphp_compare_parts`]; `joined_parts` are the record's.
+#[cold]
+#[inline(never)]
+unsafe fn compare_long_parts(
+    other_bytes: &[u8],
+    first_slot: *const ValueCell,
+    joined_parts: &[JoinedPart],
+    is_negated: bool,
+) -> u64 {
     let mut number_buffer = value_rules::ValueBuffer::default();
     let mut compared_length = 0;
     let mut is_same = true;

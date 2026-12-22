@@ -228,15 +228,23 @@ pub unsafe fn reuse_text(
             return core::ptr::null_mut();
         }
         let old_length = (*text_block).text_length;
-        if text_length > old_length {
-            return grow_text(heap_state, text_block, text_length);
+        if text_length == old_length {
+            return text_block;
         }
-        if text_length < old_length {
-            (*text_block).text_length = text_length;
-            heap_state.live_bytes -= old_length - text_length;
-            #[cfg(nphp_runtime)]
-            crate::script_memory::update_stack_limit();
+        // Longer or shorter than the string it replaces: hard for the
+        // processor to guess in a loop, so both are one way.
+        let added_length = text_length.saturating_sub(old_length);
+        if added_length > MAX_TEXT_TOTAL - heap_state.live_bytes {
+            return core::ptr::null_mut();
         }
+        #[cfg(nphp_runtime)]
+        if !crate::script_memory::check_memory(added_length) && added_length > 0 {
+            return core::ptr::null_mut();
+        }
+        (*text_block).text_length = text_length;
+        heap_state.live_bytes = heap_state.live_bytes - old_length + text_length;
+        #[cfg(nphp_runtime)]
+        crate::script_memory::update_stack_limit();
         text_block
     }
 }

@@ -162,6 +162,13 @@ enum NumberStep {
         source_slot: u16,
         next_index: u32,
     },
+    /// [`RunInstruction::CopyConstantTo`]: at once when the variable has
+    /// that very string already, as in every turn but the first.
+    KeepConstant {
+        target_slot: u16,
+        constant_index: u32,
+        next_index: u32,
+    },
     CopyTwoSlots {
         first_target: u16,
         first_source: u16,
@@ -409,6 +416,7 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
     matches!(
         run_instruction,
         RunInstruction::CopyConstant { .. }
+            | RunInstruction::CopyConstantTo { .. }
             | RunInstruction::JoinTextSlot { .. }
             | RunInstruction::NotSlot { .. }
             | RunInstruction::JumpCompareText { .. }
@@ -431,6 +439,18 @@ fn find_number_step(
     let find_index = |target_index: u32| target_index.wrapping_sub(first_index);
     let next_index = find_index(step_index as u32 + 1);
     Some(match *step_items.get(step_index)? {
+        RunInstruction::CopyConstantTo {
+            target_slot,
+            constant_index,
+            next_index,
+        } => {
+            let [target_slot] = find_slots([target_slot])?;
+            NumberStep::KeepConstant {
+                target_slot,
+                constant_index,
+                next_index: find_index(next_index),
+            }
+        }
         RunInstruction::RandomFrom {
             target_slot,
             low_value,
@@ -1196,6 +1216,7 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
             NumberStep::AddTwice { next_index, .. }
             | NumberStep::CopyNumber { next_index, .. }
             | NumberStep::CopySlot { next_index, .. }
+            | NumberStep::KeepConstant { next_index, .. }
             | NumberStep::GoTo { next_index } => next_index as usize,
             // On at what the `if` does, or past it.
             NumberStep::JumpEqualRemainder {
@@ -1303,6 +1324,14 @@ fn run_aside_step(
         } => {
             copy_constant_into(slot_cells, constant_values, target_slot, constant_index);
             return Some(step_index + 1);
+        }
+        RunInstruction::CopyConstantTo {
+            target_slot,
+            constant_index,
+            next_index,
+        } => {
+            copy_constant_into(slot_cells, constant_values, target_slot, constant_index);
+            return (next_index as usize).checked_sub(aside_source.first_index);
         }
         RunInstruction::JoinTextSlot {
             target_slot,
@@ -2022,6 +2051,22 @@ fn turn_number_steps(
                 }
                 step_index = next_index as usize;
                 continue;
+            }
+            NumberStep::KeepConstant {
+                target_slot,
+                constant_index,
+                next_index,
+            } => {
+                if let Some(ScriptValue::TextString(held_text)) =
+                    slot_cells.get(usize::from(target_slot))
+                    && let Some(ScriptValue::TextString(copied_text)) =
+                        aside_source.constant_values.get(constant_index as usize)
+                    && held_text.is_same_block(copied_text)
+                {
+                    step_index = next_index as usize;
+                    continue;
+                }
+                run_aside!()
             }
             NumberStep::CopyTwoSlots {
                 first_target,
