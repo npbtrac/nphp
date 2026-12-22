@@ -996,9 +996,15 @@ unsafe fn write_frames(
                 u32::MAX => (parameter_count, 0),
                 _ => {
                     let count_cell = (frame_pointer + 16 * u64::from(count_slot)) as *const u64;
-                    match *count_cell.add(2) {
-                        0 => ((*count_cell as usize).min(parameter_count), 0),
-                        argument_list => (*count_cell as usize, argument_list),
+                    // The list's cell holds a list (as a string's block,
+                    // [`crate::native_layout::STORE_TAG`]), or the values
+                    // past the parameters follow it in the frame (since
+                    // improvement 15.2): the list's 32 bytes of head are
+                    // then counted back from them.
+                    if *count_cell.add(3) as u8 == crate::native_layout::STORE_TAG {
+                        (*count_cell as usize, *count_cell.add(2))
+                    } else {
+                        (*count_cell as usize, count_cell as u64)
                     }
                 }
             };

@@ -901,6 +901,40 @@ pub unsafe extern "C" fn nphp_join_values(
     unsafe { write_joined_text(target_cell, &[left_text, right_text], joined_length, is_target_read) }
 }
 
+/// `target = '<text>' . <digit>`, written over the string the target
+/// holds when nothing else uses it and it is as long as the joined one
+/// (since improvement 15.2): 0. 1, with nothing done, otherwise: the join
+/// runs as written, and reuses the string when it can.
+///
+/// # Safety
+/// `target_cell` is a cell; `left_part` is the left text's length (8
+/// bytes) then its bytes, in constant data, never the target's string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_join_number(
+    target_cell: *mut ValueCell,
+    left_part: *const u64,
+    right_number: i64,
+) -> u64 {
+    if value_cells::read_tag(target_cell) != TEXT_TAG || !(0..10).contains(&right_number) {
+        return 1;
+    }
+    // Safety: the tag says the payload is a live block, of `text_length`
+    // bytes; the left part is constant data, never in it.
+    unsafe {
+        let text_block = (*target_cell).cell_payload as *mut TextBlock;
+        let left_length = *left_part as usize;
+        if (*text_block).reference_count != 1
+            || (*text_block).text_length != left_length as u64 + 1
+        {
+            return 1;
+        }
+        let joined_bytes = text_heap::find_text_bytes(text_block);
+        runtime_support::copy_text_part(joined_bytes, left_part.add(1) as *const u8, left_length);
+        *joined_bytes.add(left_length) = b'0' + right_number as u8;
+    }
+    0
+}
+
 /// A part of a join as text: a string's bytes and a whole number's digits
 /// at once, any other value as [`value_rules::format_value`] gives it.
 ///

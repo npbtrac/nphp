@@ -903,7 +903,10 @@ fn keep_small_program() {
         // pages are read only when `**` works on a float) and the rules
         // of `&`, `|`, `^`, `<<` and `>>`: 10 KiB. Stories 4 and 5 add
         // the code named above, and improvement 13.4 its 4.5 KB.
-        memory_total < 292 * 1024,
+        // Improvement 15.2 adds the join of a text and a digit written
+        // over the string it replaces (448 bytes) and the count that tells
+        // when what places found by name is stale (64 bytes).
+        memory_total < 293 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

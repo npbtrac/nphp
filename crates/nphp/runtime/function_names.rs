@@ -1015,8 +1015,9 @@ unsafe fn view_own_call(
 /// Gives a function's new frame the values of a call by name: copies
 /// in its parameters, and when it asks for its call's values
 /// (`count_slot` is not `u32::MAX`), how many there are and those past
-/// the parameters. Gives 0, or the length of a message when there is no
-/// memory for them.
+/// the parameters: in the frame's room for `extra_room` of them, after
+/// the list's slot, when they fit, or all in the list. Gives 0, or the
+/// length of a message when there is no memory for them.
 ///
 /// # Safety
 /// The frame's cells are unset; the call has `argument_count` cells
@@ -1028,6 +1029,7 @@ pub unsafe extern "C" fn nphp_pass_arguments(
     argument_count: u64,
     parameter_count: u64,
     count_slot: u64,
+    extra_room: u64,
 ) -> u64 {
     for argument_index in 0..argument_count.min(parameter_count) as usize {
         // Safety: the index stays below both the frame's parameters and the call's values.
@@ -1042,6 +1044,19 @@ pub unsafe extern "C" fn nphp_pass_arguments(
             cell_payload: argument_count,
             cell_tag: u64::from(INTEGER_TAG),
         };
+    }
+    if argument_count.saturating_sub(parameter_count) <= extra_room {
+        for argument_index in parameter_count..argument_count {
+            // Safety: the frame has room for `extra_room` values after the
+            // list's cell, unset; the index stays below `argument_count`.
+            unsafe {
+                copy_cell(
+                    frame_cells.add((count_slot + 2 + argument_index - parameter_count) as usize),
+                    argument_cells.add(argument_index as usize),
+                );
+            }
+        }
+        return 0;
     }
     for argument_index in parameter_count..argument_count {
         // Safety: the list cell follows the count slot in the frame; the index stays below `argument_count`.
@@ -1164,11 +1179,18 @@ pub unsafe extern "C" fn nphp_read_argument_at(
         // Safety: check_argument_position gives a position below the call's count, and here below the parameters, so a cell of the frame.
         unsafe { frame_cells.add(argument_position as usize) }
     } else {
-        // Safety: a position past the parameters and below the count means the call kept its extra values in the list, `count - parameters` of them.
+        // Safety: a position past the parameters and below the count means
+        // the call kept its extra values in the list, `count - parameters`
+        // of them, or in the frame's room after the list's cell when it
+        // made no list.
         unsafe {
             let list_cell = frame_cells.add(count_slot as usize + 1);
-            let argument_list = (*list_cell).cell_payload as *mut ArgumentList;
-            find_list_cell(argument_list, argument_position - parameter_count)
+            if read_tag(list_cell) == STORE_TAG {
+                let argument_list = (*list_cell).cell_payload as *mut ArgumentList;
+                find_list_cell(argument_list, argument_position - parameter_count)
+            } else {
+                list_cell.add(1 + (argument_position - parameter_count) as usize)
+            }
         }
     };
     if source_cell as *const ValueCell != target_cell as *const ValueCell {
@@ -1334,6 +1356,109 @@ pub unsafe extern "C" fn nphp_check_joined_name(
             }
             1
         }
+    }
+}
+
+/// How many right sides a [`FunctionSiteCache`] keeps.
+const FUNCTION_SITE_COUNT: usize = 4;
+
+/// The functions one place that finds a function by `'<text>' . $number`
+/// found for its last [`FUNCTION_SITE_COUNT`] numbers (since improvement
+/// 15.2), in the program's memory, all zeros at the start (none): a
+/// function can't go away, and the place's text with a number names the
+/// same one each time, with no messages.
+#[repr(C)]
+pub struct FunctionSiteCache {
+    number_key_items: [i64; FUNCTION_SITE_COUNT],
+    function_number_items: [i64; FUNCTION_SITE_COUNT],
+    used_mask: u64,
+    next_index: u64,
+}
+
+const _: () = assert!(
+    core::mem::size_of::<FunctionSiteCache>() <= crate::native_layout::NAME_SITE_SIZE as usize
+);
+
+/// `<target> = find('<text>' . $right)`, when the joined name is read
+/// nowhere else: the function, found with no string made. Gives 0 and
+/// the function's number when the right side is a whole number and the
+/// function is found; 1, with nothing done, otherwise: the join and the
+/// find then run as written, with PHP's messages.
+///
+/// # Safety
+/// `right_cell` is a cell; `left_part` is the left text's length (8
+/// bytes) then its bytes, in constant data; the table and switches are
+/// the program's; `find_kind` is the number of a call's [`FindKind`];
+/// `site_cache` is the place's cache.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_find_joined_function(
+    right_cell: *const ValueCell,
+    left_part: *const u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    find_kind: u64,
+    site_cache: *mut FunctionSiteCache,
+) -> NumberPair {
+    const FALL_BACK: NumberPair = NumberPair {
+        first_number: 1,
+        second_number: 0,
+    };
+    if read_tag(right_cell) != INTEGER_TAG {
+        return FALL_BACK;
+    }
+    // Safety: a whole number's payload; the place's cache.
+    let (right_number, site_cache) = unsafe { ((*right_cell).cell_payload as i64, &mut *site_cache) };
+    for entry_index in 0..FUNCTION_SITE_COUNT {
+        if site_cache.used_mask & (1 << entry_index) != 0
+            && site_cache.number_key_items[entry_index] == right_number
+        {
+            return NumberPair {
+                first_number: 0,
+                second_number: site_cache.function_number_items[entry_index] as u64,
+            };
+        }
+    }
+    // Can't fail: the emitted code passes the number of a `FindKind`, a constant.
+    let find_kind = FindKind::find_kind_of(find_kind as u8).expect("nphp passes a kind");
+    let mut integer_buffer = [0u8; 20];
+    let right_bytes = format_integer(right_number, &mut integer_buffer);
+    // Safety: the left part is its length then its bytes, as the caller promises.
+    let left_bytes = unsafe {
+        core::slice::from_raw_parts(left_part.add(1) as *const u8, *left_part as usize)
+    };
+    let name_length = left_bytes.len() + right_bytes.len();
+    if name_length > JOINED_NAME_SIZE {
+        return FALL_BACK;
+    }
+    let mut name_buffer = [0u8; JOINED_NAME_SIZE];
+    name_buffer[..left_bytes.len()].copy_from_slice(left_bytes);
+    name_buffer[left_bytes.len()..name_length].copy_from_slice(right_bytes);
+    let notice_list = NoticeList::default();
+    // Safety: the table and switches are the program's, as the caller promises.
+    let found_result = unsafe {
+        find_function(
+            ValueView::TextBytes(&name_buffer[..name_length]),
+            find_kind,
+            function_table,
+            switch_base,
+            &notice_list,
+        )
+    };
+    // A name with no message finds a function or fails; only a found one
+    // is kept, and a failure runs as written for its message.
+    match found_result {
+        Ok(Some(function_number)) if !notice_list.has_notices() => {
+            let entry_index = site_cache.next_index as usize % FUNCTION_SITE_COUNT;
+            site_cache.number_key_items[entry_index] = right_number;
+            site_cache.function_number_items[entry_index] = function_number;
+            site_cache.used_mask |= 1 << entry_index;
+            site_cache.next_index = ((entry_index + 1) % FUNCTION_SITE_COUNT) as u64;
+            NumberPair {
+                first_number: 0,
+                second_number: function_number as u64,
+            }
+        }
+        _ => FALL_BACK,
     }
 }
 

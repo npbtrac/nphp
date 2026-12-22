@@ -59,6 +59,170 @@ struct StoredVariable {
 const _: () = assert!(core::mem::size_of::<NameStore>() == 32);
 const _: () = assert!(core::mem::size_of::<StoredVariable>() == 32);
 
+/// How many names a [`NameSiteCache`] keeps.
+const SITE_ENTRY_COUNT: usize = 4;
+/// The length a [`SiteKey`] has for the whole number on the right of a
+/// joined name.
+const NUMBER_KEY_LENGTH: u64 = u64::MAX;
+
+/// A name of 1 to 16 bytes, in two words (the last 8 bytes, which may
+/// overlap the first 8, or 0), or the whole number of a joined name.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SiteKey {
+    name_head: u64,
+    name_tail: u64,
+    name_length: u64,
+}
+
+/// A cell a place found for a name, in the frame at `frame_base`, while
+/// the tables of variables made by name had the shape `store_shape`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SiteEntry {
+    site_key: SiteKey,
+    frame_base: u64,
+    store_shape: u64,
+    found_cell: u64,
+}
+
+/// What one place that reads or writes a variable by name found for its
+/// last [`SITE_ENTRY_COUNT`] names (since improvement 15.2), in the
+/// program's memory ([`crate::native_layout::NAME_SITE_SIZE`] bytes, all
+/// zeros at the start: no names); a fifth takes the oldest's place. A
+/// cell is used only for the same name, the same frame and the same
+/// [`crate::native_layout::NAME_SHAPE_ADDRESS`]: a frame's own slots
+/// never move, and the cells of a table of variables made by name move
+/// only when it grows or is let go of, which changes the shape.
+#[repr(C)]
+pub struct NameSiteCache {
+    entry_items: [SiteEntry; SITE_ENTRY_COUNT],
+    next_index: u64,
+    cache_padding: u64,
+}
+
+const _: () = assert!(
+    core::mem::size_of::<NameSiteCache>() == crate::native_layout::NAME_SITE_SIZE as usize
+);
+
+/// The shape of the tables of variables made by name now.
+fn read_store_shape() -> u64 {
+    // Safety: the field is in the program's memory, always mapped.
+    unsafe { *(crate::native_layout::NAME_SHAPE_ADDRESS as *const u64) }
+}
+
+/// A new shape: a table grew or was let go of, and the cells places kept
+/// in it are not used again.
+fn change_store_shape() {
+    // Safety: as in [`read_store_shape`].
+    unsafe {
+        let shape_field = crate::native_layout::NAME_SHAPE_ADDRESS as *mut u64;
+        *shape_field = (*shape_field).wrapping_add(1);
+    }
+}
+
+/// The key of a name's bytes; `None` for an empty one or one past 16
+/// bytes, which no place keeps.
+fn create_site_key(name_bytes: &[u8]) -> Option<SiteKey> {
+    let name_length = name_bytes.len();
+    let (name_head, name_tail) = match name_length {
+        1..=8 => {
+            let mut head_bytes = [0u8; 8];
+            for (head_byte, &name_byte) in head_bytes.iter_mut().zip(name_bytes) {
+                *head_byte = name_byte;
+            }
+            (u64::from_le_bytes(head_bytes), 0)
+        }
+        9..=16 => (
+            u64::from_le_bytes(name_bytes[..8].try_into().ok()?),
+            u64::from_le_bytes(name_bytes[name_length - 8..].try_into().ok()?),
+        ),
+        _ => return None,
+    };
+    Some(SiteKey {
+        name_head,
+        name_tail,
+        name_length: name_length as u64,
+    })
+}
+
+/// The key of the string in `name_cell`; `None` for any other value.
+///
+/// # Safety
+/// `name_cell` is a cell with a value.
+unsafe fn read_cell_key(name_cell: *const ValueCell) -> Option<SiteKey> {
+    if read_tag(name_cell) != TEXT_TAG {
+        return None;
+    }
+    // Safety: a string's payload is its block, and its bytes follow the
+    // header.
+    let name_bytes = unsafe {
+        let text_block = (*name_cell).cell_payload as *mut TextBlock;
+        core::slice::from_raw_parts(
+            text_heap::find_text_bytes(text_block),
+            (*text_block).text_length as usize,
+        )
+    };
+    create_site_key(name_bytes)
+}
+
+/// The key of the whole number on the right of a joined name.
+fn create_number_key(right_cell: *const ValueCell) -> Option<SiteKey> {
+    // Safety: the caller passes a cell; only a whole number's payload is
+    // read.
+    (read_tag(right_cell) == INTEGER_TAG).then(|| SiteKey {
+        name_head: unsafe { (*right_cell).cell_payload },
+        name_tail: 0,
+        name_length: NUMBER_KEY_LENGTH,
+    })
+}
+
+/// The cell `site_cache` kept for `site_key` in the frame at
+/// `frame_base`, if the shape is the same.
+///
+/// # Safety
+/// `site_cache` is a place's cache in the program's memory.
+#[inline(always)]
+unsafe fn find_site_cell(
+    site_cache: *const NameSiteCache,
+    site_key: SiteKey,
+    frame_base: *mut ValueCell,
+) -> Option<*mut ValueCell> {
+    let store_shape = read_store_shape();
+    // Safety: as the caller promises.
+    let entry_items = unsafe { &(*site_cache).entry_items };
+    entry_items
+        .iter()
+        .find(|site_entry| {
+            site_entry.site_key == site_key
+                && site_entry.frame_base == frame_base as u64
+                && site_entry.store_shape == store_shape
+        })
+        .map(|site_entry| site_entry.found_cell as *mut ValueCell)
+}
+
+/// Keeps the cell found for `site_key`, in place of the oldest.
+///
+/// # Safety
+/// `site_cache` is a place's cache in the program's memory.
+unsafe fn keep_site_cell(
+    site_cache: *mut NameSiteCache,
+    site_key: SiteKey,
+    frame_base: *mut ValueCell,
+    found_cell: *mut ValueCell,
+) {
+    // Safety: as the caller promises.
+    let site_cache = unsafe { &mut *site_cache };
+    let entry_index = site_cache.next_index as usize % SITE_ENTRY_COUNT;
+    site_cache.entry_items[entry_index] = SiteEntry {
+        site_key,
+        frame_base: frame_base as u64,
+        store_shape: read_store_shape(),
+        found_cell: found_cell as u64,
+    };
+    site_cache.next_index = (entry_index as u64 + 1) % SITE_ENTRY_COUNT as u64;
+}
+
 /// `target = $$name`: the variable of the frame at `frame_base`, whose
 /// names are in `name_table`, named by the text of `name_cell`. 0 (one
 /// with no value is `null`, and its warning is kept unless `is_quiet`
@@ -74,6 +238,39 @@ pub unsafe extern "C" fn nphp_read_by_name(
     frame_base: *mut ValueCell,
     name_table: *const u8,
     is_quiet: u64,
+    site_cache: *mut NameSiteCache,
+) -> u64 {
+    // Safety: the compiled code passes the name's cell and its place's
+    // cache; a kept cell is one of the frame or of its table now.
+    unsafe {
+        if let Some(site_key) = read_cell_key(name_cell)
+            && let Some(found_cell) = find_site_cell(site_cache, site_key, frame_base)
+            && read_tag(found_cell) != UNSET_TAG
+        {
+            copy_cell(target_cell, found_cell);
+            return 0;
+        }
+        read_by_name_slowly(
+            target_cell,
+            name_cell,
+            (frame_base, name_table),
+            is_quiet,
+            site_cache,
+        )
+    }
+}
+
+/// [`nphp_read_by_name`] with a search; keeps the cell it found.
+///
+/// # Safety
+/// As [`nphp_read_by_name`].
+#[inline(never)]
+unsafe fn read_by_name_slowly(
+    target_cell: *mut ValueCell,
+    name_cell: *const ValueCell,
+    (frame_base, name_table): (*mut ValueCell, *const u8),
+    is_quiet: u64,
+    site_cache: *mut NameSiteCache,
 ) -> u64 {
     let mut value_buffer = ValueBuffer::default();
     let notice_list = NoticeList::default();
@@ -117,6 +314,11 @@ pub unsafe extern "C" fn nphp_read_by_name(
         }
         return 0;
     }
+    if let Some(site_key) = create_site_key(name_bytes) {
+        // Safety: the place's cache; the cell found is the frame's or its
+        // table's.
+        unsafe { keep_site_cell(site_cache, site_key, frame_base, found_cell) };
+    }
     // Safety: both are cells with values; `copy_cell` counts the string
     // once more before letting go of the target's, so they may be the same.
     unsafe { copy_cell(target_cell, found_cell) };
@@ -144,8 +346,42 @@ pub unsafe extern "C" fn nphp_read_by_joined_name(
     right_cell: *const ValueCell,
     frame_base: *mut ValueCell,
     name_table: *const u8,
-    left_bytes: *const u8,
-    left_length: u64,
+    left_part: *const u64,
+    site_cache: *mut NameSiteCache,
+) -> u64 {
+    // Safety: the compiled code passes the right side's cell and its
+    // place's cache; a kept cell is one of the frame or of its table now.
+    unsafe {
+        if let Some(site_key) = create_number_key(right_cell)
+            && let Some(found_cell) = find_site_cell(site_cache, site_key, frame_base)
+            && read_tag(found_cell) != UNSET_TAG
+        {
+            copy_cell(target_cell, found_cell);
+            return 0;
+        }
+        // The left part's length, then its bytes, in constant data.
+        read_joined_slowly(
+            target_cell,
+            right_cell,
+            (frame_base, name_table),
+            (left_part.add(1) as *const u8, *left_part),
+            site_cache,
+        )
+    }
+}
+
+/// [`nphp_read_by_joined_name`] with a search; keeps the cell it found.
+///
+/// # Safety
+/// As [`nphp_read_by_joined_name`]; `left_bytes` is `left_length` bytes
+/// of constant data.
+#[inline(never)]
+unsafe fn read_joined_slowly(
+    target_cell: *mut ValueCell,
+    right_cell: *const ValueCell,
+    (frame_base, name_table): (*mut ValueCell, *const u8),
+    (left_bytes, left_length): (*const u8, u64),
+    site_cache: *mut NameSiteCache,
 ) -> u64 {
     let mut value_buffer = ValueBuffer::default();
     let right_bytes = match read_tag(right_cell) {
@@ -191,6 +427,10 @@ pub unsafe extern "C" fn nphp_read_by_joined_name(
     if found_cell.is_null() || read_tag(found_cell) == UNSET_TAG {
         return 1;
     }
+    if let Some(site_key) = create_number_key(right_cell) {
+        // Safety: as in [`read_by_name_slowly`].
+        unsafe { keep_site_cell(site_cache, site_key, frame_base, found_cell) };
+    }
     // Safety: both are cells with values.
     unsafe { copy_cell(target_cell, found_cell) };
     0
@@ -210,6 +450,32 @@ pub unsafe extern "C" fn nphp_write_by_name(
     name_cell: *const ValueCell,
     frame_base: *mut ValueCell,
     name_table: *const u8,
+    _unused_value: u64,
+    site_cache: *mut NameSiteCache,
+) -> u64 {
+    // Safety: as in [`nphp_read_by_name`]; a variable with no value (after
+    // `unset`) is written the same way the search would write it.
+    unsafe {
+        if let Some(site_key) = read_cell_key(name_cell)
+            && let Some(found_cell) = find_site_cell(site_cache, site_key, frame_base)
+        {
+            copy_cell(found_cell, source_cell);
+            return 0;
+        }
+        write_by_name_slowly(source_cell, name_cell, (frame_base, name_table), site_cache)
+    }
+}
+
+/// [`nphp_write_by_name`] with a search; keeps the cell it found or made.
+///
+/// # Safety
+/// As [`nphp_write_by_name`].
+#[inline(never)]
+unsafe fn write_by_name_slowly(
+    source_cell: *const ValueCell,
+    name_cell: *const ValueCell,
+    (frame_base, name_table): (*mut ValueCell, *const u8),
+    site_cache: *mut NameSiteCache,
 ) -> u64 {
     let mut value_buffer = ValueBuffer::default();
     let notice_list = NoticeList::default();
@@ -220,19 +486,32 @@ pub unsafe extern "C" fn nphp_write_by_name(
         return write_name_failure(name_failure);
     }
     let name_hash = hash_name(name_bytes);
+    let site_key = create_site_key(name_bytes);
     if let Some(variable_slot) = find_hashed_slot(name_bytes, name_hash, name_table) {
         // Safety: the slot is a cell of the frame; the name's bytes are
         // not used after the copy, which may let go of the name's string.
-        unsafe { copy_cell(frame_base.add(variable_slot as usize), source_cell) };
+        unsafe {
+            let variable_cell = frame_base.add(variable_slot as usize);
+            if let Some(site_key) = site_key {
+                keep_site_cell(site_cache, site_key, frame_base, variable_cell);
+            }
+            copy_cell(variable_cell, source_cell);
+        }
         return 0;
     }
     // Safety: the hidden cell's slot is a cell of the frame.
     let store_cell = unsafe { frame_base.add(read_table_number(name_table, 4) as usize) };
     // Safety: the hidden cell is unset or points at the frame's table.
     match unsafe { make_hashed_cell(store_cell, name_bytes, name_hash, MAX_NAMED_VARIABLES) } {
-        // Safety: the stored cell was just made or found; the source is a
-        // cell of the frame, never one of the table that may have moved.
-        Ok(stored_cell) => unsafe { copy_cell(stored_cell, source_cell) },
+        // Safety: the stored cell was just made or found (after the table
+        // grew, if it did, with the shape that change made); the source is
+        // a cell of the frame, never one of the table that may have moved.
+        Ok(stored_cell) => unsafe {
+            if let Some(site_key) = site_key {
+                keep_site_cell(site_cache, site_key, frame_base, stored_cell);
+            }
+            copy_cell(stored_cell, source_cell)
+        },
         Err(StoreFailure::TooManyNames) => return write_name_failure(NameFailure::TooManyNames),
         Err(StoreFailure::NoMemory) => return write_failure(crate::script_memory::find_text_failure()),
     }
@@ -309,6 +588,7 @@ pub unsafe extern "C" fn nphp_release_store(store_cell: *mut ValueCell) {
         release_uncounted((*name_store).store_block as *mut TextBlock);
         (*store_cell).cell_tag = u64::from(UNSET_TAG);
     }
+    change_store_shape();
 }
 
 /// Each variable a name table has: its name, and its slot.
@@ -680,6 +960,7 @@ unsafe fn grow_store(name_store: *mut NameStore) -> *mut NameStore {
         }
         (*grown_store).used_count = (*name_store).used_count;
         release_uncounted((*name_store).store_block as *mut TextBlock);
+        change_store_shape();
         grown_store
     }
 }
