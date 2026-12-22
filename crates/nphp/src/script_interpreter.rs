@@ -72,7 +72,7 @@ use crate::value_rules::{
 
 #[path = "number_steps.rs"]
 mod number_steps;
-use number_steps::{mark_number_loops, run_number_steps};
+use number_steps::{NumberProgramList, mark_number_loops, run_number_steps};
 
 /// Why a run stopped early.
 #[derive(Debug)]
@@ -377,6 +377,9 @@ struct PreparedProgram {
     bytecode_program: BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
     run_block_items: Vec<Box<[RunInstruction]>>,
+    /// The steps of its loops of whole numbers, made from those when they
+    /// first turn.
+    number_program_list: NumberProgramList,
     /// What a direct call needs of each function, by its index.
     direct_call_items: Vec<Option<DirectCall>>,
     /// The steps of the light functions ([`find_light_program`]), when it
@@ -416,6 +419,7 @@ impl PreparedProgram {
                 *run_block = Box::default();
             }
         }
+        self.number_program_list.clear_programs();
         self.free_spare_room();
     }
 
@@ -436,7 +440,11 @@ impl PreparedProgram {
         let run_bytes: usize = self
             .run_block_items
             .iter()
-            .map(|run_block| size_of::<Box<[RunInstruction]>>() + size_of_val(&**run_block))
+            .map(|run_block| {
+                size_of::<Box<[RunInstruction]>>()
+                    + size_of_val(&**run_block)
+                    + NumberProgramList::measure_program(run_block)
+            })
             .sum::<usize>()
             + self.light_program.as_ref().map_or(0, |light_program| {
                 size_of::<LightProgram>() + light_program.count_bytes()
@@ -537,6 +545,7 @@ impl KeptCode for PreparedProgram {
     }
 
     fn put_step_numbers(&mut self, step_numbers: &[i64]) {
+        self.number_program_list.clear_programs();
         let mut number_items = step_numbers.iter();
         let mut put_number = |step_number: &mut i64| {
             if let Some(&next_number) = number_items.next() {
@@ -660,6 +669,11 @@ fn prepare_bytecode(
                 joined_range.clone(),
             );
             add_number_constants(&mut run_instruction_items, &bytecode_program.constant_items);
+            add_text_echoes(
+                &mut run_instruction_items,
+                &bytecode_program.constant_items,
+                bytecode_program.text_items.len() as u32,
+            );
             if has_joined_steps {
                 join_float_pairs(
                     &mut run_instruction_items,
@@ -673,6 +687,8 @@ fn prepare_bytecode(
                     &bytecode_program.constant_items,
                 );
                 add_known_compares(&mut run_instruction_items, &bytecode_program.constant_items);
+                // Once each step is what it stays.
+                mark_number_loops(&mut run_instruction_items, &joined_range);
             }
             run_instruction_items
         })
@@ -695,6 +711,7 @@ fn prepare_bytecode(
     PreparedProgram {
         script_program: Rc::new(script_program),
         bytecode_program,
+        number_program_list: NumberProgramList::create_list(run_block_items.len()),
         run_block_items,
         direct_call_items,
         light_program,
@@ -826,6 +843,7 @@ fn create_interpreter<'run>(
         null_operand,
         bytecode_program,
         run_block_items: &prepared_program.run_block_items,
+        number_program_list: &prepared_program.number_program_list,
         direct_call_items: &prepared_program.direct_call_items,
         light_program: prepared_program.light_program.as_deref(),
         handed_place: (0, 0),
@@ -2442,7 +2460,9 @@ enum RunInstruction {
     GeneralStep(CodeInstruction),
     /// `echo $variable`.
     EchoSlot { slot_index: u32 },
-    /// Text outside the tags.
+    /// Text outside the tags, or `echo` of a string written in the script:
+    /// from the number of the first ones on, a constant's index
+    /// ([`add_text_echoes`]).
     PrintText { text_index: u32 },
     /// `$$name`, read: with no step through [`CodeInstruction`]s'.
     ReadByName {
@@ -4220,6 +4240,7 @@ struct ScriptInterpreter<'run> {
     bytecode_program: &'run BytecodeProgram,
     /// The [`RunInstruction`]s of each block, by the block's index.
     run_block_items: &'run [Box<[RunInstruction]>],
+    number_program_list: &'run NumberProgramList,
     /// What a direct call needs of each function, by its index: a call
     /// by name takes it too ([`RunInstruction::CallFoundSlots`]).
     direct_call_items: &'run [Option<DirectCall>],
@@ -4586,19 +4607,15 @@ impl<'run> ScriptInterpreter<'run> {
         Ok(())
     }
 
-    /// A constant into a slot. A slot that holds that very string already,
-    /// as the same text a loop copies on each turn leaves it, stays.
+    /// [`copy_constant_into`], for this frame.
     #[inline(always)]
     fn copy_constant(&mut self, target_slot: u32, constant_index: u32) {
-        let copied_value = &self.constant_values[constant_index as usize];
-        let target_cell = &mut self.slot_cells[target_slot as usize];
-        if let (ScriptValue::TextString(held_text), ScriptValue::TextString(copied_text)) =
-            (&*target_cell, copied_value)
-            && held_text.is_same_block(copied_text)
-        {
-            return;
-        }
-        *target_cell = copied_value.clone();
+        copy_constant_into(
+            &mut self.slot_cells,
+            self.constant_values,
+            target_slot,
+            constant_index,
+        );
     }
 
     /// A slot's whole number; `None` when it holds another type or no
@@ -5461,6 +5478,24 @@ impl<'run> ScriptInterpreter<'run> {
         run_place
     }
 
+    /// [`run_number_steps`], from a loop's end: out of the interpreter's
+    /// loop, whose code has one call for each kind of end.
+    #[inline(never)]
+    fn run_number_turns(
+        &mut self,
+        block_index: usize,
+        step_items: &'run [RunInstruction],
+        start_index: u32,
+    ) -> &'run [RunInstruction] {
+        run_number_steps(
+            &mut self.slot_cells,
+            self.random_source,
+            (self.number_program_list, block_index),
+            (step_items, self.constant_values),
+            start_index,
+        )
+    }
+
     /// Runs a block's instructions from `instruction_index` to its end,
     /// or until a call is entered or a `return` ends the function: then
     /// [`Self::run_block`] goes on in the right block. Kept apart, with
@@ -5553,17 +5588,11 @@ impl<'run> ScriptInterpreter<'run> {
             /// the turn starts with many of them.
             macro_rules! turn_loop {
                 ($start_index:expr, $turns_numbers:expr) => {{
-                    let turn_steps = &run_instruction_items[$start_index as usize..];
                     left_items = if $turns_numbers {
-                        run_number_steps(
-                            &mut self.slot_cells,
-                            self.random_source,
-                            run_instruction_items,
-                            turn_steps,
-                        )
-                        .iter()
+                        self.run_number_turns(block_index, run_instruction_items, $start_index)
+                            .iter()
                     } else {
-                        turn_steps.iter()
+                        run_instruction_items[$start_index as usize..].iter()
                     };
                     continue 'step_loop;
                 }};
@@ -6673,29 +6702,12 @@ impl<'run> ScriptInterpreter<'run> {
                     compared_index,
                     target_index,
                 } => {
-                    if let (
-                        ScriptValue::TextString(prefix_text),
-                        ScriptValue::IntegerNumber(right_number),
-                        ScriptValue::TextString(compared_text),
-                    ) = (
+                    if let Some(is_true) = compare_joined_text(
+                        comparison_operator,
                         &self.constant_values[prefix_index as usize],
                         &self.slot_cells[right_slot as usize],
                         &self.constant_values[compared_index as usize],
-                    ) && let prefix_bytes = prefix_text.find_bytes()
-                        && prefix_bytes.len() <= MAX_JOINED_PREFIX
-                    {
-                        let mut integer_buffer = [0; 20];
-                        let number_bytes = format_integer(*right_number, &mut integer_buffer);
-                        let mut joined_buffer = [0; MAX_JOINED_PREFIX + 20];
-                        let joined_length = prefix_bytes.len() + number_bytes.len();
-                        joined_buffer[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
-                        joined_buffer[prefix_bytes.len()..joined_length]
-                            .copy_from_slice(number_bytes);
-                        let is_true = compare_text_bytes(
-                            comparison_operator,
-                            &joined_buffer[..joined_length],
-                            compared_text.find_bytes(),
-                        );
+                    ) {
                         go_to_if!(is_true == jump_when, target_index, 1)
                     }
                     // The join as it is, then the comparison after it.
@@ -8878,10 +8890,8 @@ impl<'run> ScriptInterpreter<'run> {
         )
     }
 
-    /// `target = <constant> . $number` the quick way: the target's short
-    /// string, which nothing else holds, written over where it is (a loop
-    /// that makes a name on each turn leaves it so). `false`, with
-    /// nothing done, for any other target, for the long way.
+    /// [`join_number_into`], for this frame. A function of its own
+    /// with little to pass: the loop of steps keeps its state in registers.
     #[inline(never)]
     fn join_number_quickly(
         &mut self,
@@ -8889,28 +8899,11 @@ impl<'run> ScriptInterpreter<'run> {
         constant_index: u32,
         right_number: i64,
     ) -> bool {
-        let (ScriptValue::TextString(left_text), ScriptValue::TextString(target_text)) = (
-            &self.constant_values[constant_index as usize],
-            &mut self.slot_cells[target_slot as usize],
-        ) else {
-            return false;
-        };
-        // Asked first: the long way formats the number again.
-        if !target_text.is_replaceable() {
-            return false;
-        }
-        let left_bytes = left_text.find_bytes();
-        // One digit, as names made in a loop often end with, needs no
-        // formatting.
-        if let Ok(digit_number @ 0..=9) = u8::try_from(right_number) {
-            return target_text
-                .replace_short(&[left_bytes, &[b'0' + digit_number]], left_bytes.len() + 1);
-        }
-        let mut integer_buffer = [0; 20];
-        let right_bytes = format_integer(right_number, &mut integer_buffer);
-        target_text.replace_short(
-            &[left_bytes, right_bytes],
-            left_bytes.len() + right_bytes.len(),
+        join_number_into(
+            &mut self.slot_cells,
+            self.constant_values,
+            (target_slot, constant_index),
+            right_number,
         )
     }
 
@@ -11924,11 +11917,19 @@ impl<'run> ScriptInterpreter<'run> {
             .map_err(InstructionFailure::RunStopped)
     }
 
-    /// Text outside the tags.
+    /// [`RunInstruction::PrintText`].
     #[inline(never)]
     fn print_text(&mut self, text_index: u32) -> Result<(), InstructionFailure> {
-        let bytecode_program = self.bytecode_program;
-        self.write_output(&bytecode_program.text_items[text_index as usize])
+        let text_items = &self.bytecode_program.text_items;
+        let text_bytes = match (text_index as usize).checked_sub(text_items.len()) {
+            None => &text_items[text_index as usize],
+            Some(constant_index) => match &self.constant_values[constant_index] {
+                ScriptValue::TextString(constant_text) => constant_text.find_bytes(),
+                // Never: only strings are given to it.
+                _ => b"",
+            },
+        };
+        self.write_output(text_bytes)
             .map_err(InstructionFailure::RunStopped)
     }
 
@@ -12723,6 +12724,96 @@ fn create_view_value(value_view: ValueView<'_>) -> ScriptValue {
     }
 }
 
+/// `target = <constant> . $number` the quick way: the target's short
+/// string, which nothing else holds, written over where it is (a loop
+/// that makes a name on each turn leaves it so). `false`, with
+/// nothing done, for any other target, for the long way.
+#[inline(always)]
+fn join_number_into(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    (target_slot, constant_index): (u32, u32),
+    right_number: i64,
+) -> bool {
+    let (ScriptValue::TextString(left_text), ScriptValue::TextString(target_text)) = (
+        &constant_values[constant_index as usize],
+        &mut slot_cells[target_slot as usize],
+    ) else {
+        return false;
+    };
+    // Asked first: the long way formats the number again.
+    if !target_text.is_replaceable() {
+        return false;
+    }
+    let left_bytes = left_text.find_bytes();
+    // One digit, as names made in a loop often end with, needs no
+    // formatting.
+    if let Ok(digit_number @ 0..=9) = u8::try_from(right_number) {
+        return target_text
+            .replace_short(&[left_bytes, &[b'0' + digit_number]], left_bytes.len() + 1);
+    }
+    let mut integer_buffer = [0; 20];
+    let right_bytes = format_integer(right_number, &mut integer_buffer);
+    target_text.replace_short(
+        &[left_bytes, right_bytes],
+        left_bytes.len() + right_bytes.len(),
+    )
+}
+
+/// A constant into a slot. A slot that holds that very string already,
+/// as the same text a loop copies on each turn leaves it, stays.
+#[inline(always)]
+fn copy_constant_into(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    target_slot: u32,
+    constant_index: u32,
+) {
+    let copied_value = &constant_values[constant_index as usize];
+    let target_cell = &mut slot_cells[target_slot as usize];
+    if let (ScriptValue::TextString(held_text), ScriptValue::TextString(copied_text)) =
+        (&*target_cell, copied_value)
+        && held_text.is_same_block(copied_text)
+    {
+        return;
+    }
+    *target_cell = copied_value.clone();
+}
+
+/// `'<text>' . $number <operator> '<text>'`, with no string made; `None`
+/// for a right side that is no whole number and a prefix too long.
+#[inline(always)]
+fn compare_joined_text(
+    comparison_operator: ComparisonOperator,
+    prefix_value: &ScriptValue,
+    right_value: &ScriptValue,
+    compared_value: &ScriptValue,
+) -> Option<bool> {
+    let (
+        ScriptValue::TextString(prefix_text),
+        ScriptValue::IntegerNumber(right_number),
+        ScriptValue::TextString(compared_text),
+    ) = (prefix_value, right_value, compared_value)
+    else {
+        return None;
+    };
+    let prefix_bytes = prefix_text.find_bytes();
+    if prefix_bytes.len() > MAX_JOINED_PREFIX {
+        return None;
+    }
+    let mut integer_buffer = [0; 20];
+    let number_bytes = format_integer(*right_number, &mut integer_buffer);
+    let mut joined_buffer = [0; MAX_JOINED_PREFIX + 20];
+    let joined_length = prefix_bytes.len() + number_bytes.len();
+    joined_buffer[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+    joined_buffer[prefix_bytes.len()..joined_length].copy_from_slice(number_bytes);
+    Some(compare_text_bytes(
+        comparison_operator,
+        &joined_buffer[..joined_length],
+        compared_text.find_bytes(),
+    ))
+}
+
 /// Makes `target_value` the string of all `text_items`, `joined_length`
 /// bytes: in the memory of the string it is, when nothing else uses it.
 /// `false`, with nothing done, past a memory limit.
@@ -13163,8 +13254,26 @@ fn read_number_pair(left_value: &ScriptValue, right_value: &ScriptValue) -> Opti
     }
 }
 
-/// A character read and compared by the jump after it: both in one step.
-/// The jump stays where it is, for a read that takes the general step.
+/// Turns each `echo` of a string written in the script (`echo ' ';`) into
+/// a [`RunInstruction::PrintText`]: its bytes are known, with nothing to
+/// look at.
+fn add_text_echoes(
+    run_instruction_items: &mut [RunInstruction],
+    constant_items: &[ScriptConstant],
+    text_count: u32,
+) {
+    for run_instruction in run_instruction_items {
+        if let RunInstruction::GeneralStep(CodeInstruction::EchoValue {
+            echo_operand: ValueOperand::ConstantItem(constant_index),
+        }) = *run_instruction
+            && let Some(ScriptConstant::TextBytes(_)) = constant_items.get(constant_index as usize)
+            && let Some(text_index) = text_count.checked_add(constant_index)
+        {
+            *run_instruction = RunInstruction::PrintText { text_index };
+        }
+    }
+}
+
 /// Turns each [`RunInstruction::ArithmeticItem`] whose constant PHP
 /// takes as a number with no message, and isn't a float, into a
 /// [`RunInstruction::ArithmeticKnown`] with that number; one with a float
@@ -13411,6 +13520,8 @@ fn add_known_compares(
     }
 }
 
+/// A character read and compared by the jump after it: both in one step.
+/// The jump stays where it is, for a read that takes the general step.
 fn add_character_jumps(
     run_instruction_items: &mut [RunInstruction],
     instruction_items: &[CodeInstruction],
@@ -14606,6 +14717,7 @@ fn mark_light_calls(
     }
 }
 
+#[inline(never)]
 fn create_run_block(
     instruction_items: &[CodeInstruction],
     variable_count: u32,
@@ -14997,7 +15109,6 @@ fn create_run_block(
     join_addition_pairs(&mut run_instruction_items, &joined_range);
     join_found_calls(&mut run_instruction_items, &joined_range);
     add_loop_entries(&mut run_instruction_items, &joined_range);
-    mark_number_loops(&mut run_instruction_items, &joined_range);
     enter_loops_at_once(&mut run_instruction_items);
     run_instruction_items.into()
 }
@@ -16815,12 +16926,15 @@ mod script_interpreter_tests {
         variable_count: u32,
         direct_call_items: &[Option<super::DirectCall>],
     ) -> Box<[RunInstruction]> {
-        create_run_block(
+        let joined_range = 0..instruction_items.len();
+        let mut run_block = create_run_block(
             instruction_items,
             variable_count,
             direct_call_items,
-            0..instruction_items.len(),
-        )
+            joined_range.clone(),
+        );
+        super::mark_number_loops(&mut run_block, &joined_range);
+        run_block
     }
 
     /// A jump mask jumps when the comparison it stands for is

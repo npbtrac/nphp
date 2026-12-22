@@ -2366,28 +2366,51 @@ pub const DIGIT_PAIRS: [u8; 200] = {
 
 /// A whole number in decimal, at the end of `integer_buffer`.
 pub fn format_integer(integer_value: i64, integer_buffer: &mut IntegerBuffer) -> &[u8] {
+    // One digit and two, the most common, at places known beforehand.
+    if let Ok(short_number @ 0..=99) = u8::try_from(integer_value) {
+        let pair_offset = usize::from(short_number) * 2;
+        integer_buffer[18..].copy_from_slice(&DIGIT_PAIRS[pair_offset..pair_offset + 2]);
+        return &integer_buffer[19 - usize::from(short_number >= 10)..];
+    }
     let mut remaining_value = integer_value.unsigned_abs();
-    let mut start_offset = integer_buffer.len();
-    // Two digits at a time: half the divisions.
-    while remaining_value >= 10 {
-        let pair_offset = (remaining_value % 100) as usize * 2;
-        remaining_value /= 100;
-        start_offset -= 2;
-        integer_buffer[start_offset..start_offset + 2]
-            .copy_from_slice(&DIGIT_PAIRS[pair_offset..pair_offset + 2]);
-        if remaining_value == 0 {
-            break;
-        }
+    let mut end_offset = integer_buffer.len();
+    // Four digits at a time: each division of the whole number waits for
+    // the one before it, so the fewer the better.
+    while remaining_value >= 10_000 {
+        write_four_digits(
+            (remaining_value % 10_000) as u32,
+            integer_buffer,
+            end_offset,
+        );
+        remaining_value /= 10_000;
+        end_offset -= 4;
     }
-    if remaining_value != 0 || start_offset == integer_buffer.len() {
-        start_offset -= 1;
-        integer_buffer[start_offset] = b'0' + remaining_value as u8;
-    }
+    // The first group whole, zeros included, and where its digits start
+    // worked out with no branch: how many a number has is hard for the
+    // processor to guess.
+    let first_group = remaining_value as u32;
+    write_four_digits(first_group, integer_buffer, end_offset);
+    let mut start_offset = end_offset
+        - 1
+        - usize::from(first_group >= 10)
+        - usize::from(first_group >= 100)
+        - usize::from(first_group >= 1000);
     if integer_value < 0 {
         start_offset -= 1;
         integer_buffer[start_offset] = b'-';
     }
     &integer_buffer[start_offset..]
+}
+
+/// A number below 10,000 as four digits, in the bytes before
+/// `end_offset`.
+#[inline(always)]
+fn write_four_digits(group_number: u32, integer_buffer: &mut IntegerBuffer, end_offset: usize) {
+    let high_offset = (group_number / 100) as usize * 2;
+    let low_offset = (group_number % 100) as usize * 2;
+    let group_bytes = &mut integer_buffer[end_offset - 4..end_offset];
+    group_bytes[..2].copy_from_slice(&DIGIT_PAIRS[high_offset..high_offset + 2]);
+    group_bytes[2..].copy_from_slice(&DIGIT_PAIRS[low_offset..low_offset + 2]);
 }
 
 /// Writes into a byte buffer; what doesn't fit is dropped.

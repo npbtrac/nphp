@@ -4446,8 +4446,8 @@ impl NativeCompiler<'_> {
     }
 
     /// `target = '<text>' . $right` when the right side is a whole number:
-    /// the runtime writes over the target's string if it can (a digit
-    /// over a string of the same length only it holds), then on to
+    /// the runtime writes over the target's string if it can (one only it
+    /// holds, in a block of the size the new one takes), then on to
     /// `joined_label`; on to the join as written otherwise.
     fn emit_number_join(
         &mut self,

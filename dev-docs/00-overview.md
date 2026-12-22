@@ -675,6 +675,7 @@ listed here, and in the pull request that changes it:
 | The string of the last message of PHP's own a handler took (since improvement 16.2) | interpreter mode | one string | at each message: given only when its bytes are the message |
 | Strings of the values of nphp's own settings, of PHP's settings by name, and of the last levels `error_reporting` set (since improvement 16.2) | compiled programs (`runtime/program_settings.rs`) | for each of the 5 settings, one string beside its value (the value a change replaced, or the start value once read); the last 4 names of PHP's settings with their values; the last 2 levels with their strings | at each read and change: a setting's string is given only when its bytes are the value, a level's only for that level; PHP's settings can't change |
 | A block for the messages that wait, and the string of the last message a handler took (since improvement 16.2) | compiled programs with a handler (`runtime/error_handlers.rs`) | one block of 8 KiB, and one string the handler kept none of | at each message: the block is emptied, the string written again, or a new one made when it is too small or used |
+| The steps of loops of numbers in the form their own loop runs (since improvement 14.4) | interpreter mode (`NumberProgramList`) | 24 bytes a step of the block, from its first such loop to its last, made when one first turns; counted with the code of an `include` or `eval` that is kept | never: they are the block's own steps, and go when the block's steps go or a number is written into them (`eval`) |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
 | The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | at most 512 KiB (1.5 MiB in a compiled program until improvement 15.2's fifth round), from at most 64 places, and no text longer than 4,096 bytes; texts of one place that differ only in whole numbers share one set of instructions and keep their text and their numbers, which are written into it before it runs, so the 2,002 texts of `script-epic-15.php` take about 250 KiB as the store counts them; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code (an `eval` inside itself with other numbers is read again); its functions are declared, and its messages given, each time it runs |
 
@@ -769,6 +770,21 @@ or whose values are not numbers, to the interpreter's loop, with nothing of
 it done. Getting there takes a few nanoseconds, so only a loop whose turn
 starts with 8 such steps, or is made of nothing else, goes there
 (`mark_number_loops`).
+
+Since improvement 14.4 that loop has steps of its own (`NumberStep`):
+half the size of the interpreter's (24 bytes against 48), made from them
+when a loop of numbers first turns, with every choice known by then made
+already (which operator, which way a comparison jumps, which side is the
+written number). It also knows floats, comparisons used as numbers, and
+two pairs as one step (`$n % 2 == 0` then the jump; a copy then `==`), so
+a `return` from inside an `if` put in its caller stays in it. The state of
+`rand()` is in registers while it runs. A step it has no code for, but
+which needs nothing but the variables and the script's constants (a string
+joined with a number, strings compared, two comparisons in one `if`,
+`null`), is run by one function outside it (`run_aside_step`), and the
+loop goes on: before, it left for the rest of the turn. Such steps don't
+count among the 8 a turn has to start with, so a loop of strings stays in
+the interpreter's own.
 
 What makes the first `include` of a file fast (improvement 12.1):
 
@@ -1099,9 +1115,19 @@ What makes finding by name fast (improvement 15.1):
   parameters are, with no list made and none let go of; a call by name
   with more keeps them all in the list, as before. `func_get_arg()` of a
   parameter that holds no string is read with no call;
-- in compiled programs, `'<text>' . $number` of one digit, written over a
-  string of the same length only the target holds, writes its bytes
-  only (`nphp_join_number`).
+- in compiled programs, `'<text>' . $number`, written over a string only
+  the target holds, writes its bytes there when the string's block is of
+  the size the new one takes (`nphp_join_number`; one digit alone until
+  improvement 14.4, so any other number paid for the try and then for the
+  whole join).
+
+What improvement 14.4 made cheaper in both modes: a variable passed past a
+function's parameters is no longer copied when the call's function is put
+in its caller, the variable surely has a value, and nothing worked out
+after it can change it: a stack trace reads it where it is, as it did a
+parameter. A whole number is written four digits for each division, and
+where its first digit is comes from comparisons, not branches: how many
+digits a number has is hard for the processor to guess.
 
 Three caches before improvement 15.2: the functions the last 8 calls by
 name found, in interpreter mode with their names' values and in compiled
@@ -1449,7 +1475,7 @@ crates/nphp/               the nphp program
                            instructions
   src/script_interpreter.rs  interpreter mode: runs the instructions
   src/number_steps.rs      interpreter mode: runs the steps of loops of
-                           whole numbers
+                           numbers, in a form of their own
   src/script_value.rs      interpreter mode: a value of any type
   src/value_rules.rs       both modes: PHP's rules for values
                            (arithmetic, comparing, printing floats)

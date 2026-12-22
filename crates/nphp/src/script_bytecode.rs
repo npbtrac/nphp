@@ -1743,11 +1743,24 @@ impl BlockCompiler {
         for (argument_index, argument_value) in argument_items.iter().enumerate() {
             let temporary_start = self.slot_count;
             let compiled_value = self.compile_value(argument_value);
+            // A variable is copied, as a call passes it: one with no value
+            // warns once, and the parameter is `null`. One that surely has
+            // a value, and that no later value changes, is read where it
+            // is, as before warnings came (epic 16).
+            let is_steady = match compiled_value.value_operand {
+                ValueOperand::SlotValue(slot_index) => {
+                    slot_index >= temporary_start
+                        || (compiled_value.read_line == 0 && slot_index >= slot_offset)
+                        || (compiled_value.read_line > 0
+                            && !later_write_items[argument_index]
+                            && self.surely_set_slots.contains(&slot_index))
+                }
+                _ => true,
+            };
             if argument_index >= parameter_count {
-                // A variable is copied, as a call passes it (one with no
-                // value warns), into a slot of its own, kept for a trace.
+                // Kept for a trace: a copy has a slot of its own.
                 let extra_operand = match compiled_value.value_operand {
-                    ValueOperand::SlotValue(slot_index) if slot_index < temporary_start => {
+                    ValueOperand::SlotValue(_) if !is_steady => {
                         let copy_slot = self.slot_count;
                         self.slot_count += 1;
                         self.emit_instruction(
@@ -1765,20 +1778,6 @@ impl BlockCompiler {
                 continue;
             }
             let parameter_slot = slot_offset + argument_index as u32;
-            // A variable is copied, as a call passes it: one with no value
-            // warns once, and the parameter is `null`. One that surely has
-            // a value, and that no later value changes, is read where it
-            // is, as before warnings came (epic 16).
-            let is_steady = match compiled_value.value_operand {
-                ValueOperand::SlotValue(slot_index) => {
-                    slot_index >= temporary_start
-                        || (compiled_value.read_line == 0 && slot_index >= slot_offset)
-                        || (compiled_value.read_line > 0
-                            && !later_write_items[argument_index]
-                            && self.surely_set_slots.contains(&slot_index))
-                }
-                _ => true,
-            };
             if is_steady && !inline_body.written_parameter_items[argument_index] {
                 parameter_operands.push(compiled_value.value_operand);
                 continue;
@@ -5749,7 +5748,7 @@ mod script_bytecode_tests {
     #[test]
     fn inline_calls_with_extra_values() {
         let mut script_program = read_script_source(
-            b"<?php\nfunction keep_first($first_value) { return $first_value; }\n$a = 1;\necho keep_first(2, $a, rand(1, 3));\n",
+            b"<?php\nfunction keep_first($first_value) { return $first_value; }\n$a = 1;\necho keep_first(2, rand(1, 3), $a);\necho keep_first(2, $b);\n",
             "extra.php",
         )
         .expect("valid");
@@ -5762,12 +5761,24 @@ mod script_bytecode_tests {
             )),
             "{instruction_items:?}"
         );
+        // `$a` has a value: it is read where it is. `$b` has none: it is
+        // copied, with PHP's warning.
         assert!(
             instruction_items.iter().any(|code_instruction| matches!(
                 code_instruction,
                 CodeInstruction::CopyValue {
                     target_slot: 1..,
+                    source_operand: ValueOperand::SlotValue(1),
+                }
+            )),
+            "{instruction_items:?}"
+        );
+        assert!(
+            !instruction_items.iter().any(|code_instruction| matches!(
+                code_instruction,
+                CodeInstruction::CopyValue {
                     source_operand: ValueOperand::SlotValue(0),
+                    ..
                 }
             )),
             "{instruction_items:?}"

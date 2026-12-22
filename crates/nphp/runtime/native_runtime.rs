@@ -901,10 +901,10 @@ pub unsafe extern "C" fn nphp_join_values(
     unsafe { write_joined_text(target_cell, &[left_text, right_text], joined_length, is_target_read) }
 }
 
-/// `target = '<text>' . <digit>`, written over the string the target
-/// holds when nothing else uses it and it is as long as the joined one
-/// (since improvement 15.2): 0. 1, with nothing done, otherwise: the join
-/// runs as written, and reuses the string when it can.
+/// `target = '<text>' . <number>`, written over the string the target
+/// holds when nothing else uses it and its block is the size a new one
+/// would be (since improvement 14.4; one digit alone in 15.2): 0. 1, with
+/// nothing done, otherwise: the join runs as written.
 ///
 /// # Safety
 /// `target_cell` is a cell; `left_part` is the left text's length (8
@@ -915,22 +915,47 @@ pub unsafe extern "C" fn nphp_join_number(
     left_part: *const u64,
     right_number: i64,
 ) -> u64 {
-    if value_cells::read_tag(target_cell) != TEXT_TAG || !(0..10).contains(&right_number) {
+    if value_cells::read_tag(target_cell) != TEXT_TAG {
         return 1;
     }
-    // Safety: the tag says the payload is a live block, of `text_length`
-    // bytes; the left part is constant data, never in it.
+    // Safety: the tag says the payload is a live block; the left part is
+    // constant data, never in it.
     unsafe {
         let text_block = (*target_cell).cell_payload as *mut TextBlock;
-        let left_length = *left_part as usize;
-        if (*text_block).reference_count != 1
-            || (*text_block).text_length != left_length as u64 + 1
-        {
+        if (*text_block).reference_count != 1 {
+            return 1;
+        }
+        // One digit in place of another, as names made in a loop often
+        // end with: nothing but the bytes changes.
+        let left_length = *left_part;
+        if right_number as u64 <= 9 && (*text_block).text_length == left_length + 1 {
+            let joined_bytes = text_heap::find_text_bytes(text_block);
+            runtime_support::copy_text_part(
+                joined_bytes,
+                left_part.add(1) as *const u8,
+                left_length as usize,
+            );
+            *joined_bytes.add(left_length as usize) = b'0' + right_number as u8;
+            return 0;
+        }
+        let mut integer_buffer = [0; 20];
+        let number_bytes = value_rules::format_integer(right_number, &mut integer_buffer);
+        let left_length = left_length as usize;
+        let text_block = text_heap::reuse_text(
+            find_heap_state(),
+            text_block,
+            (left_length + number_bytes.len()) as u64,
+        );
+        if text_block.is_null() {
             return 1;
         }
         let joined_bytes = text_heap::find_text_bytes(text_block);
         runtime_support::copy_text_part(joined_bytes, left_part.add(1) as *const u8, left_length);
-        *joined_bytes.add(left_length) = b'0' + right_number as u8;
+        runtime_support::copy_text_part(
+            joined_bytes.add(left_length),
+            number_bytes.as_ptr(),
+            number_bytes.len(),
+        );
     }
     0
 }
