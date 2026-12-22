@@ -662,6 +662,11 @@ listed here, and in the pull request that changes it:
 | The real paths of the folders of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds |
 | The value of a constant read by its name | both modes, at each place that reads it | a value for each place | never: a constant can't change |
 | The functions called by a worked-out name (since improvement 15.1), and those `set_error_handler` was given by a plain name (since improvement 16.2) | interpreter mode | the last 8 names, each with the string it was (shared, not copied) and the kind of lookup; a ninth takes the oldest's place | never: a function can't go away, and a name is compared with all its bytes |
+| Where a variable read or written by a worked-out name (`$$name`, `${'v_' . $number}`) was found, for each step that does it (since improvement 15.2) | interpreter mode (`NamedPlaceList`) | the last 4 names of 1 to 16 bytes (or the number on the right of a joined name) with their places, about 200 bytes a step; a fifth takes the oldest's place | at each read and write: a place is used only when the name has all the same bytes and the variables made by name and the depth of calls are as they were when it was found (a number changes each time a scope starts or ends, or a variable made by name is added, taken or replaced) |
+| The function each step that calls one by a worked-out name (`$name()`, `call_user_func`) found (since improvement 15.2) | interpreter mode (`FoundPlaceList`) | the last 4 names of 1 to 16 bytes with their functions, about 160 bytes a step; a fifth takes the oldest's place; a name not found is not kept | never: a function can't go away, and a name is compared with all its bytes |
+| What each step that reads a constant by a worked-out name (`defined($name)`, `constant('LIMIT_' . $number)`) found (since improvement 15.2) | interpreter mode (`ConstantPlaceList`) | 16 places, one for each name by its hash, each with a name of 1 to 16 bytes (or the number on the right of a joined name) and `true` or the value, about 800 bytes a step; a name with `::` and a name no constant has are not kept | never: a constant, once made, can't change or go away, and a name is compared with all its bytes |
+| Where a variable read or written by a worked-out name was found, for each place in the code that does it (since improvement 15.2) | compiled programs (`NameSiteCache`, `runtime/variable_names.rs`) | the last 4 names of 1 to 16 bytes (or the number on the right of a joined name) with the frame and the cell, 208 bytes a place, in the program's memory; a fifth takes the oldest's place | at each read and write: a cell is used only for the same name in the same frame, while the tables of variables made by name have the same shape (a count each table that grows or is let go of adds 1 to) |
+| The function each place in the code that finds one by `'<text>' . $number` found (`$name()`, `call_user_func`; since improvement 15.2) | compiled programs (`FunctionSiteCache`, `runtime/function_names.rs`) | the last 4 numbers with their functions, 208 bytes a place, in the program's memory; a fifth takes the oldest's place; a name not found is not kept | never: a function can't go away, and the place's text with a number names the same one each time |
 | The functions found by a worked-out name, a call or a check that finds one (since improvement 15.1) | compiled programs (`runtime/function_names.rs`) | the last 8 names of at most 32 bytes, with the kind of lookup, in 392 bytes before the functions' switches; a ninth takes the oldest's place; a name not found is not kept | never: a function can't go away, a string names the same one each time, and a name is compared with all its bytes |
 | The names `ini_get`, `ini_set` and `ini_restore` took as strings, and what each names (since improvement 16.2) | interpreter mode (`SettingStore`) | the last 8 names, each with the string it was (shared) and one of nphp's settings, or the value of one of PHP's or `false`; a ninth takes the oldest's place | never: the names nphp has don't change, PHP's settings it doesn't have can't change (a script that changes one stops), and a name is compared with all its bytes |
 | The strings of the values of nphp's own settings (since improvement 16.2) | interpreter mode (`SettingStore`) | the last 2 for each of the 5 settings, shared | at each read: given only when its bytes are the value now |
@@ -1049,12 +1054,57 @@ What makes finding by name fast (improvement 15.1):
 - the code `eval` read is kept by its text, place and scope
   (`eval_code_store.rs`), within a limit of memory, and pieces read at
   one place share what describes the program.
+- in interpreter mode, since improvement 15.2, each step that reads or
+  writes a variable by a worked-out name keeps where it found its last 4
+  names (`NamedPlaceList`), each `$name()` and `call_user_func` keeps
+  the functions its last 4 names found (`FoundPlaceList`), and each
+  `defined()` or `constant()` of a worked-out name keeps what it found,
+  in 16 places by the name's hash (`ConstantPlaceList`); see "What nphp
+  keeps";
+- a function found by a worked-out name runs in a light frame, with no
+  frame of slots and no record, when it is light, takes as many values
+  as it has parameters, each a whole number, a float, `true`, `false` or
+  `null`, and has at most 4 slots (`run_light_found_call`); the copy of
+  its one value is the same step (`CopyThenCallFound`), and an unset
+  variable warns as the copy does;
+- a function that reads its own values with `func_num_args()` or
+  `func_get_arg()` of a parameter can be light too: its count of values
+  is a slot of the light frame, and the values past its parameters are
+  worked out and dropped, as nothing in it reads them; such a frame has
+  up to 8 slots when the loop calls it, the frames light functions call
+  keep 4 (clearing 8 at each call made `recursive-calls` slower);
+- `'<text>' . $number` written over a string only that variable holds,
+  in place, with one digit and no formatting (`join_number_quickly`);
+  a string written in the code copied into a variable that holds that
+  same string is not copied again (`copy_constant`); `$a = $b + 1 - 2`
+  is one step (`AddTwiceTo`);
+- in compiled programs, `__FILE__` and `__DIR__` are not copied into a
+  variable that holds them already, and `===` or `!==` of one with a
+  variable is one call (`emit_place_compare`);
+- in compiled programs, each place that reads or writes a variable by a
+  worked-out name keeps the cells its last 4 names found
+  (`NameSiteCache`), and each place that finds a function by
+  `'<text>' . $number` keeps the functions its last 4 numbers found, with
+  no string joined (`FunctionSiteCache`, `nphp_find_joined_function`);
+  see "What nphp keeps";
+- in compiled programs, a function that reads its own values has room in
+  its frame for as many values past its parameters as the calls written
+  in the code give it (at least 2, at most 64): they are copied there as
+  parameters are, with no list made and none let go of; a call by name
+  with more keeps them all in the list, as before. `func_get_arg()` of a
+  parameter that holds no string is read with no call;
+- in compiled programs, `'<text>' . $number` of one digit, written over a
+  string of the same length only the target holds, writes its bytes
+  only (`nphp_join_number`).
 
-Three caches: the functions the last 8 calls by name found, in
-interpreter mode with their names' values and in compiled programs
-with their names' bytes (at most 32); a call compares its name with all
-its bytes, and a name not kept is looked up again. And in both modes, the
-code `eval` read (see "What nphp keeps"). Each turn of
+Three caches before improvement 15.2: the functions the last 8 calls by
+name found, in interpreter mode with their names' values and in compiled
+programs with their names' bytes (at most 32); a call compares its name
+with all its bytes, and a name not kept is looked up again. And in both
+modes, the code `eval` read (see "What nphp keeps"). Improvement 15.2
+adds what each place that works out a name keeps: three lists in
+interpreter mode and two in compiled programs, listed above and in
+"What nphp keeps". Each turn of
 `script-epic-15.php` builds its names and code with `rand()`, so most
 turns look names up again; its `eval` texts repeat (2,002 in all), and
 their code is mostly found kept: within the 512 KiB of interpreter mode
