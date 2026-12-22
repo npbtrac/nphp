@@ -1,7 +1,7 @@
 <?php
 // One part of script-epic-17.php alone, in its loop of 1,000,000 turns:
-// giving a value in every way. The numbers are in dev-
-// docs/08-benchmarks.md; comparison/compare_parts.py measures them.
+// giving a value in every way. The numbers are in
+// dev-docs/08-benchmarks.md; comparison/compare_parts.py measures them.
 $number_total = 0;
 $number_check = 0;
 $given_total = 0;

@@ -1,7 +1,7 @@
 <?php
 // One part of script-epic-17.php alone, in its loop of 1,000,000 turns:
-// if, while, for and switch with a colon. The numbers are in dev-
-// docs/08-benchmarks.md; comparison/compare_parts.py measures them.
+// if, while, for and switch with a colon. The numbers are in
+// dev-docs/08-benchmarks.md; comparison/compare_parts.py measures them.
 $number_total = 0;
 $number_check = 0;
 $given_total = 0;

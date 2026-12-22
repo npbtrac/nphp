@@ -1,7 +1,7 @@
 <?php
 // One part of script-epic-17.php alone, in its loop of 1,000,000 turns:
-// print, <?= and a constant of the file. The numbers are in dev-
-// docs/08-benchmarks.md; comparison/compare_parts.py measures them.
+// print, <?= and a constant of the file. The numbers are in
+// dev-docs/08-benchmarks.md; comparison/compare_parts.py measures them.
 const PRINT_STEP = 2;
 $number_total = 0;
 $number_check = 0;
