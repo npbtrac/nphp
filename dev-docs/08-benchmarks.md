@@ -118,12 +118,13 @@ lists (now one box, made only for code with a step that needs it), and
 the functions that read and prepare new code had moved, their code
 unchanged (now on the list too).
 In turn with main, 31 runs each, `eval-code` (200,000 turns) takes 290
-ms where main takes 297, and 165 where it takes 164 compiled. Two parts
-are still slower than main interpreted, in turn: `float-numbers` by 4%
-(94.6 against 90.8 ms) and `while-loops` by 3% (82.2 against 79.6 ms).
+ms where main takes 297, and 165 where it takes 164 compiled. Three parts
+are still slower than main interpreted, in turn: `call-names` by 5%
+(96.5 against 91.6 ms), `float-numbers` by 4% (94.6 against 90.8 ms)
+and `while-loops` by 3% (82.2 against 79.6 ms).
 Their steps are the same; the compiler lays the loop of steps out anew
 when a step is added to it, and no arrangement tried was even with main
-on both. A new step in
+on all of them. A new step in
 the loop of steps can cost loops that have none of it as much:
 `FindFunctionJoined` with an arm of its own there made `while-loops` 5%
 slower, so it shares the arm of `func_get_arg`'s steps. LLVM's `-x86-branches-within-32B-boundaries`, which keeps jumps
