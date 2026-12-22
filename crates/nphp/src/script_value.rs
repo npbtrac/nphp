@@ -436,6 +436,13 @@ impl TextValue {
         }
     }
 
+    /// Whether both are the same string in memory, so that copying one
+    /// over the other changes nothing.
+    #[inline(always)]
+    pub fn is_same_block(&self, other_text: &TextValue) -> bool {
+        Rc::ptr_eq(&self.0, &other_text.0)
+    }
+
     /// Whether both hold the same bytes. Two short strings are compared
     /// whole, with their count, at once: the bytes a short one doesn't
     /// use are 0.
