@@ -6,6 +6,7 @@
 use super::{
     ArithmeticOperator, RandomSource, RunInstruction, ScriptValue, SmallStep, add_to_slot,
     compute_floats, compute_integers, create_number_value, is_jump_taken, read_number_pair,
+    read_whole_value,
 };
 use crate::value_rules::NumberValue;
 
@@ -42,6 +43,39 @@ fn write_integer(slot_cells: &mut [ScriptValue], slot_index: u32, new_number: i6
     }
 }
 
+/// Gives a slot `true` or `false`: what a comparison is kept in has one
+/// already.
+#[inline(always)]
+fn write_truth(slot_cells: &mut [ScriptValue], slot_index: u32, new_truth: bool) {
+    match &mut slot_cells[slot_index as usize] {
+        ScriptValue::BooleanValue(slot_truth) => *slot_truth = new_truth,
+        slot_cell => replace_value(slot_cell, ScriptValue::BooleanValue(new_truth)),
+    }
+}
+
+/// `+`, `-` or `*` of a whole number and `true` or `false`, which count as
+/// 1 and 0 with no message; `None` for anything else.
+#[inline(always)]
+fn compute_truths(
+    arithmetic_operator: ArithmeticOperator,
+    left_value: &ScriptValue,
+    right_value: &ScriptValue,
+) -> Option<NumberValue> {
+    if !matches!(
+        arithmetic_operator,
+        ArithmeticOperator::AddOperator
+            | ArithmeticOperator::SubtractOperator
+            | ArithmeticOperator::MultiplyOperator
+    ) {
+        return None;
+    }
+    compute_integers(
+        arithmetic_operator,
+        read_whole_value(left_value)?,
+        read_whole_value(right_value)?,
+    )
+}
+
 /// Out of the loop: the old value may be a string to free.
 #[cold]
 #[inline(never)]
@@ -58,6 +92,53 @@ fn write_number(slot_cells: &mut [ScriptValue], slot_index: u32, number_value: N
         NumberValue::FloatNumber(_) => {
             slot_cells[slot_index as usize] = create_number_value(number_value);
         }
+    }
+}
+
+/// The quotient, rounded toward zero, and the remainder, which has the
+/// left number's sign; `None` for a division by zero and for the one
+/// quotient past 64 bits. Numbers that fit 32 bits without their signs
+/// are divided as such: a 64-bit division takes several times as long on
+/// many processors, and numbers of either sign take the same way.
+#[inline(always)]
+fn divide_integers(left_number: i64, right_number: i64) -> Option<(i64, i64)> {
+    let (left_size, right_size) = (left_number.unsigned_abs(), right_number.unsigned_abs());
+    if let (Ok(left_size), Ok(right_size)) = (u32::try_from(left_size), u32::try_from(right_size)) {
+        let quotient_size = i64::from(left_size.checked_div(right_size)?);
+        let remainder_size = i64::from(left_size % right_size);
+        // All ones for a number below zero, else 0: `(n ^ -1) + 1` is `-n`.
+        let (left_sign, right_sign) = (left_number >> 63, right_number >> 63);
+        let quotient_sign = left_sign ^ right_sign;
+        return Some((
+            (quotient_size ^ quotient_sign) - quotient_sign,
+            (remainder_size ^ left_sign) - left_sign,
+        ));
+    }
+    Some((
+        left_number.checked_div(right_number)?,
+        left_number.checked_rem(right_number)?,
+    ))
+}
+
+/// [`compute_integers`], with `/` and `%` by [`divide_integers`].
+#[inline(always)]
+fn compute_numbers(
+    arithmetic_operator: ArithmeticOperator,
+    left_number: i64,
+    right_number: i64,
+) -> Option<NumberValue> {
+    match arithmetic_operator {
+        ArithmeticOperator::DivideOperator => {
+            let (quotient_number, remainder_number) = divide_integers(left_number, right_number)?;
+            Some(if remainder_number == 0 {
+                NumberValue::IntegerNumber(quotient_number)
+            } else {
+                NumberValue::FloatNumber(left_number as f64 / right_number as f64)
+            })
+        }
+        ArithmeticOperator::ModuloOperator => divide_integers(left_number, right_number)
+            .map(|(_, remainder_number)| NumberValue::IntegerNumber(remainder_number)),
+        _ => compute_integers(arithmetic_operator, left_number, right_number),
     }
 }
 
@@ -124,6 +205,7 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
                 | RunInstruction::AddSlots { .. }
                 | RunInstruction::AddConstant { .. }
                 | RunInstruction::ArithmeticSlots { .. }
+                | RunInstruction::CompareSlotsInto { .. }
                 | RunInstruction::ArithmeticConstant { .. }
                 | RunInstruction::StepAlone { .. }
                 | RunInstruction::CopySlot { .. }
@@ -281,18 +363,38 @@ pub(super) fn run_number_steps<'run>(
                 let number_value = if let Some(left_number) = read_integer(slot_cells, left_slot)
                     && let Some(right_number) = read_integer(slot_cells, right_slot)
                 {
-                    compute_integers(arithmetic_operator, left_number, right_number)
+                    compute_numbers(arithmetic_operator, left_number, right_number)
                 } else {
-                    compute_floats(
-                        arithmetic_operator,
+                    let (left_value, right_value) = (
                         &slot_cells[left_slot as usize],
                         &slot_cells[right_slot as usize],
-                    )
+                    );
+                    compute_floats(arithmetic_operator, left_value, right_value)
+                        .or_else(|| compute_truths(arithmetic_operator, left_value, right_value))
                 };
                 let Some(number_value) = number_value else {
                     break;
                 };
                 write_number(slot_cells, target_slot, number_value);
+            }
+            RunInstruction::CompareSlotsInto {
+                true_mask,
+                target_slot,
+                left_slot,
+                right_slot,
+                ..
+            } => {
+                let Some((left_number, right_number)) = read_number_pair(
+                    &slot_cells[left_slot as usize],
+                    &slot_cells[right_slot as usize],
+                ) else {
+                    break;
+                };
+                write_truth(
+                    slot_cells,
+                    target_slot,
+                    is_jump_taken(true_mask, left_number, right_number),
+                );
             }
             RunInstruction::ArithmeticConstant {
                 arithmetic_operator,
@@ -304,7 +406,7 @@ pub(super) fn run_number_steps<'run>(
                     break;
                 };
                 let Some(number_value) =
-                    compute_integers(arithmetic_operator, left_number, right_number)
+                    compute_numbers(arithmetic_operator, left_number, right_number)
                 else {
                     break;
                 };

@@ -1,0 +1,212 @@
+"""Writes used_functions.txt and used_runtime_functions.txt again for a
+release build of nphp.
+
+The first lists the functions of nphp that running scripts takes, those
+most scripts take first; the second, those of the runtime's pieces that
+compiled programs take. build.rs gives them to the linker (the first
+after hot_functions.txt), so they stand together in the code: Linux maps a
+program's file 64 KiB at a time around each page that is used, so
+functions spread over the whole code (among the compiler and the web
+server) held more than 1 MiB of it for each script. Used code that is
+not in a list, or a listed function that is gone, costs only memory.
+
+    cargo build --release
+    python3 crates/nphp/write_used_functions.py target/release/nphp
+
+runs scripts of comparison/ (the loops of the measured ones cut to a few
+turns) in both modes with a breakpoint at the start of every function,
+and notes those that are reached. Linux on x86-64 only.
+"""
+
+import collections
+import ctypes
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+LIST_PATH = pathlib.Path(__file__).with_name("used_functions.txt")
+RUNTIME_LIST_PATH = pathlib.Path(__file__).with_name("used_runtime_functions.txt")
+PIECE_NAMES = ("native_runtime", "names_runtime", "eval_runtime")
+COMPARISON_FOLDER = pathlib.Path(__file__).resolve().parents[2] / "comparison"
+TURN_COUNT = 60
+
+PTRACE_TRACEME = 0
+PTRACE_CONT = 7
+PTRACE_GETREGS = 12
+PTRACE_SETREGS = 13
+PTRACE_SETOPTIONS = 0x4200
+PTRACE_O_TRACECLONE = 0x8
+PTRACE_O_EXITKILL = 0x100000
+WAIT_ALL_THREADS = 0x40000000
+TRAP_SIGNAL = 5
+STOP_SIGNAL = 19
+BREAKPOINT_BYTE = b"\xcc"
+# In the registers PTRACE_GETREGS gives, 27 numbers of 64 bits.
+REGISTER_COUNT = 27
+INSTRUCTION_REGISTER = 16
+
+system_library = ctypes.CDLL(None, use_errno=True)
+system_library.ptrace.restype = ctypes.c_long
+system_library.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+
+
+def trace_process(trace_request, thread_id, trace_address=None, trace_value=None):
+    if system_library.ptrace(trace_request, thread_id, trace_address, trace_value) < 0:
+        raise OSError(ctypes.get_errno(), f"ptrace({trace_request:#x})")
+
+
+def read_function_items(binary_path):
+    """The name of each function, by its address in the program's file."""
+    nm_output = subprocess.run(
+        ["nm", "-S", binary_path], capture_output=True, text=True, check=True
+    ).stdout
+    function_items = {}
+    for nm_line in nm_output.splitlines():
+        line_parts = nm_line.split()
+        if len(line_parts) == 4 and line_parts[2] in "tTwW":
+            function_items[int(line_parts[0], 16)] = line_parts[3]
+    return function_items
+
+
+def find_load_address(process_id, binary_path):
+    """Where the program's file starts in the process."""
+    binary_name = str(pathlib.Path(binary_path).resolve())
+    for map_line in pathlib.Path(f"/proc/{process_id}/maps").read_text().splitlines():
+        if map_line.endswith(binary_name):
+            return int(map_line.split("-")[0], 16)
+    raise RuntimeError(f"{binary_name} is not in the process")
+
+
+def find_reached_items(run_arguments, function_items, working_folder, is_compiled=False):
+    """The addresses, in the program's file, of the functions a run reaches."""
+    process_id = os.fork()
+    if process_id == 0:
+        os.chdir(working_folder)
+        null_output = os.open("/dev/null", os.O_WRONLY)
+        os.dup2(null_output, 1)
+        os.dup2(null_output, 2)
+        trace_process(PTRACE_TRACEME, 0)
+        os.execv(run_arguments[0], run_arguments)
+    os.waitpid(process_id, 0)
+    trace_process(PTRACE_SETOPTIONS, process_id, None, PTRACE_O_TRACECLONE | PTRACE_O_EXITKILL)
+    # A compiled program is always loaded at the same addresses, which its
+    # pieces are linked at.
+    load_address = 0 if is_compiled else find_load_address(process_id, run_arguments[0])
+    reached_items = set()
+    with open(f"/proc/{process_id}/mem", "r+b", buffering=0) as process_memory:
+        first_bytes = {}
+        for file_address in function_items:
+            process_memory.seek(load_address + file_address)
+            try:
+                first_bytes[file_address] = process_memory.read(1)
+            except OSError:
+                # A piece this program doesn't carry.
+                continue
+            process_memory.seek(load_address + file_address)
+            process_memory.write(BREAKPOINT_BYTE)
+        trace_process(PTRACE_CONT, process_id)
+        while True:
+            thread_id, wait_status = os.waitpid(-1, WAIT_ALL_THREADS)
+            if not os.WIFSTOPPED(wait_status):
+                if thread_id == process_id:
+                    return reached_items
+                continue
+            passed_signal = os.WSTOPSIG(wait_status)
+            if passed_signal == TRAP_SIGNAL and wait_status >> 16 == 0:
+                register_items = (ctypes.c_ulonglong * REGISTER_COUNT)()
+                trace_process(PTRACE_GETREGS, thread_id, None, register_items)
+                file_address = register_items[INSTRUCTION_REGISTER] - 1 - load_address
+                if file_address in first_bytes:
+                    # The function goes on as it is, and stops no more.
+                    process_memory.seek(load_address + file_address)
+                    process_memory.write(first_bytes[file_address])
+                    register_items[INSTRUCTION_REGISTER] -= 1
+                    trace_process(PTRACE_SETREGS, thread_id, None, register_items)
+                    reached_items.add(file_address)
+            if passed_signal in (TRAP_SIGNAL, STOP_SIGNAL):
+                passed_signal = None
+            trace_process(PTRACE_CONT, thread_id, None, passed_signal)
+
+
+def copy_scripts(script_folder):
+    """The scripts to run, in a folder of their own: the measured ones,
+    with few turns, then those whose output must be PHP's."""
+    os.symlink(COMPARISON_FOLDER / "parts-epic-12-include", script_folder / "parts-epic-12-include")
+    measured_items = []
+    for source_path in sorted(COMPARISON_FOLDER.glob("script-*.php")):
+        if source_path.name == "script-web.php":
+            continue
+        script_text = source_path.read_text()
+        copy_path = script_folder / source_path.name
+        copy_path.write_text(re.sub(r"< 1000000;", f"< {TURN_COUNT};", script_text))
+        measured_items.append(copy_path)
+    return measured_items, sorted((COMPARISON_FOLDER / "same_output").glob("*.php"))
+
+
+def find_piece_functions(binary_path):
+    """The functions of the runtime's pieces this build of nphp carries."""
+    build_folder = pathlib.Path(binary_path).parent / "build"
+    output_folder = max(
+        (piece_path.parent for piece_path in build_folder.glob("nphp-*/out/eval_runtime.elf")),
+        key=lambda folder_path: (folder_path / "eval_runtime.elf").stat().st_mtime,
+    )
+    piece_functions = {}
+    for piece_name in PIECE_NAMES:
+        piece_functions.update(read_function_items(output_folder / f"{piece_name}.elf"))
+    return piece_functions
+
+
+def write_list(list_path, function_items, use_counts):
+    """Writes the names of the functions used: what every measured script
+    takes first, what only another takes last."""
+    header_lines = [
+        list_line for list_line in list_path.read_text().splitlines() if list_line.startswith("#")
+    ]
+    measured_counts, other_counts = use_counts
+    used_items = sorted(
+        set(measured_counts) | set(other_counts),
+        key=lambda file_address: (
+            -measured_counts[file_address],
+            -other_counts[file_address],
+            function_items[file_address],
+        ),
+    )
+    list_lines = header_lines + [function_items[file_address] for file_address in used_items]
+    list_path.write_text("\n".join(list_lines) + "\n")
+    print(f"{list_path.name}: {len(used_items)} functions of {len(function_items)}")
+
+
+def write_used_functions(binary_path):
+    binary_path = str(pathlib.Path(binary_path).resolve())
+    function_items = read_function_items(binary_path)
+    piece_functions = find_piece_functions(binary_path)
+    use_counts = [collections.Counter(), collections.Counter()]
+    piece_counts = [collections.Counter(), collections.Counter()]
+    with tempfile.TemporaryDirectory() as folder_name:
+        script_groups = copy_scripts(pathlib.Path(folder_name))
+        program_path = pathlib.Path(folder_name) / "compiled_program"
+        for use_count, piece_count, script_items in zip(use_counts, piece_counts, script_groups):
+            for script_path in script_items:
+                run_arguments = [binary_path, "-n", str(script_path)]
+                use_count.update(
+                    find_reached_items(run_arguments, function_items, script_path.parent)
+                )
+                compile_result = subprocess.run(
+                    [binary_path, "compile", "-n", str(script_path), "-o", str(program_path)],
+                    capture_output=True,
+                )
+                if compile_result.returncode != 0:
+                    continue
+                run_arguments = [str(program_path), "--root", str(script_path.parent)]
+                piece_count.update(
+                    find_reached_items(run_arguments, piece_functions, script_path.parent, True)
+                )
+    write_list(LIST_PATH, function_items, use_counts)
+    write_list(RUNTIME_LIST_PATH, piece_functions, piece_counts)
+
+
+if __name__ == "__main__":
+    write_used_functions(sys.argv[1])

@@ -5,32 +5,46 @@
 //! that runs it, so the same text elsewhere is read again. Nothing it does
 //! when it runs is kept: its functions are declared, and its messages
 //! given, each time it runs.
+//!
+//! Texts put together at one place often differ only in a whole number
+//! (`return 12;`, `return 34;`). Such texts share one program, their
+//! shape, and each keeps only its numbers, which are written into the
+//! program before it runs.
 
 use crate::scope_names::ScopeNames;
-use crate::script_program::NameMap;
 use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// How many bytes the kept code holds in all, at most, with its texts: a
-/// compiled program holds far less memory than the interpreter, so it
-/// keeps more.
-#[cfg(nphp_runtime)]
-const MAX_KEPT_BYTES: usize = 1536 * 1024;
-#[cfg(not(nphp_runtime))]
+/// How many bytes the kept code holds in all, at most, with its texts.
 const MAX_KEPT_BYTES: usize = 512 * 1024;
 /// The longest text kept: longer code is read each time.
 const MAX_PIECE_BYTES: usize = 4096;
 /// How many places with `eval` keep code; code from more is read each time.
 const MAX_KEPT_PLACES: usize = 64;
+/// How many of a place's shapes, the last kept, new code is compared with.
+const MAX_COMPARED_SHAPES: usize = 4;
 /// Where there is no room, one in so many newcomers takes a place: a loop
 /// over more texts than fit still finds most of them, and texts no longer
 /// given go in the end.
 const PASSED_PER_KEPT: u32 = 16;
-/// What a text and its piece take besides the text and the code: the
-/// map's room for them, and the list of the text's pieces.
-const PIECE_ROOM_BYTES: usize = 64;
+/// What a text takes besides its bytes, its numbers and its shape: the
+/// table's room for it.
+const PIECE_ROOM_BYTES: usize = 80;
+
+/// Code this store can keep.
+pub(crate) trait KeptCode {
+    /// Whether it is `other_code` but for the whole numbers in its steps.
+    fn is_same_shape(&self, other_code: &Self) -> bool;
+    /// The whole numbers in its steps, in order.
+    fn list_step_numbers(&self) -> Box<[i64]>;
+    /// Writes them into its steps: those of code of the same shape.
+    fn put_step_numbers(&mut self, step_numbers: &[i64]);
+    /// Frees the room it has for more, and shares what it can with
+    /// `last_code`, read at the same place; gives how many bytes it holds.
+    fn shrink_to_keep(&mut self, last_code: Option<&Self>) -> usize;
+}
 
 /// Where an `eval` runs: what makes its code the same, besides its text.
 #[derive(Clone, Copy)]
@@ -47,21 +61,163 @@ struct KeptPlace<CodeKind> {
     file_path: String,
     line_number: u32,
     scope_names: Rc<ScopeNames>,
-    /// The last code kept for it, whose parts the next may share.
-    last_code: Option<Rc<CodeKind>>,
+    /// The code of each text.
+    piece_table: PieceTable,
+    /// The programs of the texts, by [`KeptPiece::shape_index`]; `None`
+    /// for one no text has any more.
+    shape_items: Vec<Option<KeptShape<CodeKind>>>,
 }
 
-struct KeptPiece<CodeKind> {
-    /// Its place, by index in `place_items`.
-    place_index: u32,
-    /// What it takes, with its text.
-    byte_count: u32,
-    kept_code: Rc<CodeKind>,
+/// A text and its code: its place's shape with these numbers in it.
+struct KeptPiece {
+    code_bytes: Box<[u8]>,
+    step_numbers: Box<[i64]>,
+    shape_index: u32,
+    text_key: u32,
+}
+
+impl KeptPiece {
+    /// What a piece takes, about.
+    fn count_bytes(&self) -> usize {
+        self.code_bytes.len().next_multiple_of(16)
+            + size_of_val(&*self.step_numbers)
+            + PIECE_ROOM_BYTES
+    }
+}
+
+/// The pieces of a place, found by their texts: a list of them, and a
+/// table of where each is in it, by its text's key. (A compiled program
+/// has no hash map, and its ordered map takes many steps to find one of a
+/// thousand texts that start the same.)
+#[derive(Default)]
+struct PieceTable {
+    piece_items: Vec<KeptPiece>,
+    /// Each piece's index plus 1, at its key or in the next free places
+    /// after it; 0 in a free place. A power of two long, and at least
+    /// half of it free.
+    index_items: Vec<u32>,
+}
+
+impl PieceTable {
+    fn find_piece(&self, code_bytes: &[u8]) -> Option<&KeptPiece> {
+        if self.index_items.is_empty() {
+            return None;
+        }
+        let text_key = find_whole_key(code_bytes);
+        let place_mask = self.index_items.len() - 1;
+        let mut table_place = text_key as usize & place_mask;
+        loop {
+            let piece_number = self.index_items[table_place];
+            // 0, a free place, is no piece's number: the text isn't here.
+            let kept_piece = self
+                .piece_items
+                .get((piece_number as usize).wrapping_sub(1))?;
+            if kept_piece.text_key == text_key && *kept_piece.code_bytes == *code_bytes {
+                return Some(kept_piece);
+            }
+            table_place = (table_place + 1) & place_mask;
+        }
+    }
+
+    /// Adds the piece of a text that isn't here.
+    fn add_piece(&mut self, kept_piece: KeptPiece) {
+        let text_key = kept_piece.text_key;
+        self.piece_items.push(kept_piece);
+        if self.piece_items.len() * 2 > self.index_items.len() {
+            self.index_items = Vec::new();
+            self.index_items
+                .resize((self.piece_items.len() * 2).next_power_of_two().max(8), 0);
+            for piece_index in 0..self.piece_items.len() {
+                self.note_index(self.piece_items[piece_index].text_key, piece_index);
+            }
+        } else {
+            self.note_index(text_key, self.piece_items.len() - 1);
+        }
+    }
+
+    /// Writes a piece's index in the first free place from its key's on.
+    fn note_index(&mut self, text_key: u32, piece_index: usize) {
+        let place_mask = self.index_items.len() - 1;
+        let mut table_place = text_key as usize & place_mask;
+        while self.index_items[table_place] != 0 {
+            table_place = (table_place + 1) & place_mask;
+        }
+        self.index_items[table_place] = piece_index as u32 + 1;
+    }
+
+    /// Takes the piece at `piece_index` out; the last piece gets its index.
+    fn take_piece(&mut self, piece_index: usize) -> KeptPiece {
+        let place_mask = self.index_items.len() - 1;
+        let last_index = self.piece_items.len() - 1;
+        let last_place = self.find_place_of(last_index);
+        let mut free_place = self.find_place_of(piece_index);
+        self.index_items[last_place] = piece_index as u32 + 1;
+        // Those after it move up, so that no search ends at its place too
+        // soon.
+        let mut next_place = free_place;
+        loop {
+            self.index_items[free_place] = 0;
+            loop {
+                next_place = (next_place + 1) & place_mask;
+                let piece_number = self.index_items[next_place];
+                if piece_number == 0 {
+                    return self.piece_items.swap_remove(piece_index);
+                }
+                // The last piece has its new index already.
+                let read_index = match piece_number as usize - 1 {
+                    next_index if next_index == piece_index => last_index,
+                    next_index => next_index,
+                };
+                let key_place = self.piece_items[read_index].text_key as usize & place_mask;
+                let key_distance = next_place.wrapping_sub(key_place) & place_mask;
+                let free_distance = next_place.wrapping_sub(free_place) & place_mask;
+                if key_distance >= free_distance {
+                    self.index_items[free_place] = piece_number;
+                    free_place = next_place;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Where the index of the piece at `piece_index` is in the table.
+    fn find_place_of(&self, piece_index: usize) -> usize {
+        let place_mask = self.index_items.len() - 1;
+        let mut table_place = self.piece_items[piece_index].text_key as usize & place_mask;
+        while self.index_items[table_place] != piece_index as u32 + 1 {
+            table_place = (table_place + 1) & place_mask;
+        }
+        table_place
+    }
+}
+
+/// A key of all the bytes of a text: texts put together at one place
+/// often start and end the same.
+fn find_whole_key(code_bytes: &[u8]) -> u32 {
+    let add_number = |text_key: u64, next_number: u64| {
+        (text_key.rotate_left(23) ^ next_number).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    };
+    let (word_items, last_bytes) = code_bytes.as_chunks::<8>();
+    let text_key = word_items
+        .iter()
+        .fold(code_bytes.len() as u64, |text_key, word_bytes| {
+            add_number(text_key, u64::from_le_bytes(*word_bytes))
+        });
+    let last_number = last_bytes.iter().fold(0, |last_number, &last_byte| {
+        last_number << 8 | u64::from(last_byte)
+    });
+    (add_number(text_key, last_number) >> 32) as u32
+}
+
+struct KeptShape<CodeKind> {
+    /// The program, with the numbers of the text that ran last.
+    shape_code: Rc<CodeKind>,
+    /// How many texts have it.
+    piece_count: usize,
+    byte_count: usize,
 }
 
 pub(crate) struct EvalCodeStore<CodeKind> {
-    /// The code of each text.
-    piece_map: NameMap<Box<[u8]>, Vec<KeptPiece<CodeKind>>>,
     place_items: Vec<KeptPlace<CodeKind>>,
     piece_count: usize,
     byte_count: usize,
@@ -71,7 +227,6 @@ pub(crate) struct EvalCodeStore<CodeKind> {
 impl<CodeKind> Default for EvalCodeStore<CodeKind> {
     fn default() -> EvalCodeStore<CodeKind> {
         EvalCodeStore {
-            piece_map: NameMap::default(),
             place_items: Vec::new(),
             piece_count: 0,
             byte_count: 0,
@@ -80,31 +235,29 @@ impl<CodeKind> Default for EvalCodeStore<CodeKind> {
     }
 }
 
-impl<CodeKind> EvalCodeStore<CodeKind> {
-    /// The code kept for `code_bytes` at `eval_spot`.
+impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
+    /// The code kept for `code_bytes` at `eval_spot`, to run now. `None`
+    /// too when its program runs already with other numbers (an `eval`
+    /// inside itself): the text is read again then.
     pub(crate) fn find_code(
-        &self,
+        &mut self,
         code_bytes: &[u8],
         eval_spot: EvalSpot<'_>,
     ) -> Option<Rc<CodeKind>> {
-        let code_pieces = self.piece_map.get(code_bytes)?;
-        let kept_piece = code_pieces.iter().find(|kept_piece| {
-            Self::is_same_place(
-                &self.place_items[kept_piece.place_index as usize],
-                eval_spot,
-            )
-        })?;
-        Some(Rc::clone(&kept_piece.kept_code))
-    }
-
-    /// The last code kept at `eval_spot`: code read there again may share
-    /// its parts.
-    pub(crate) fn find_last_code(&self, eval_spot: EvalSpot<'_>) -> Option<&CodeKind> {
-        self.place_items
-            .iter()
-            .find(|kept_place| Self::is_same_place(kept_place, eval_spot))?
-            .last_code
-            .as_deref()
+        let place_index = self.find_place(eval_spot)?;
+        let kept_place = &mut self.place_items[place_index];
+        let kept_piece = kept_place.piece_table.find_piece(code_bytes)?;
+        let shape_code = &mut kept_place.shape_items[kept_piece.shape_index as usize]
+            .as_mut()?
+            .shape_code;
+        if !kept_piece.step_numbers.is_empty() {
+            if let Some(idle_code) = Rc::get_mut(shape_code) {
+                idle_code.put_step_numbers(&kept_piece.step_numbers);
+            } else if shape_code.list_step_numbers() != kept_piece.step_numbers {
+                return None;
+            }
+        }
+        Some(Rc::clone(shape_code))
     }
 
     /// Whether code read from a text of `code_length` bytes, not found
@@ -121,23 +274,15 @@ impl<CodeKind> EvalCodeStore<CodeKind> {
         self.passed_count == 0
     }
 
-    /// Keeps the code read from `code_bytes` at `eval_spot`, which takes
-    /// `code_byte_count` bytes, when there is room for it.
+    /// Keeps `read_code`, read from `code_bytes` at `eval_spot`, when
+    /// there is room for it, and gives it back to run.
     pub(crate) fn keep_code(
         &mut self,
         code_bytes: &[u8],
         eval_spot: EvalSpot<'_>,
-        (kept_code, code_byte_count): (&Rc<CodeKind>, usize),
-    ) {
-        let byte_count = code_bytes.len() + code_byte_count + PIECE_ROOM_BYTES;
-        if code_bytes.len() > MAX_PIECE_BYTES || byte_count > MAX_KEPT_BYTES / 64 {
-            return;
-        }
-        let place_index = match self
-            .place_items
-            .iter()
-            .position(|kept_place| Self::is_same_place(kept_place, eval_spot))
-        {
+        mut read_code: CodeKind,
+    ) -> Rc<CodeKind> {
+        let place_index = match self.find_place(eval_spot) {
             Some(place_index) => place_index,
             None if self.place_items.len() < MAX_KEPT_PLACES => {
                 self.place_items.push(KeptPlace {
@@ -145,64 +290,158 @@ impl<CodeKind> EvalCodeStore<CodeKind> {
                     file_path: eval_spot.file_path.into(),
                     line_number: eval_spot.line_number,
                     scope_names: Rc::clone(eval_spot.scope_names),
-                    last_code: None,
+                    piece_table: PieceTable::default(),
+                    shape_items: Vec::new(),
                 });
                 self.place_items.len() - 1
             }
-            None => return,
+            None => return Rc::new(read_code),
         };
-        while self.piece_count > 0 && self.byte_count + byte_count > MAX_KEPT_BYTES {
+        let kept_place = &mut self.place_items[place_index];
+        // It is there when its program runs with other numbers.
+        if code_bytes.len() > MAX_PIECE_BYTES
+            || kept_place.piece_table.find_piece(code_bytes).is_some()
+        {
+            return Rc::new(read_code);
+        }
+        let mut last_shapes = kept_place
+            .shape_items
+            .iter_mut()
+            .enumerate()
+            .rev()
+            .filter_map(|(shape_index, kept_shape)| Some((shape_index, kept_shape.as_mut()?)))
+            .take(MAX_COMPARED_SHAPES);
+        let step_numbers = read_code.list_step_numbers();
+        let same_shape = last_shapes
+            .find(|(_, kept_shape)| read_code.is_same_shape(&kept_shape.shape_code))
+            .map(|(shape_index, kept_shape)| {
+                kept_shape.piece_count += 1;
+                shape_index
+            });
+        let (shape_index, shape_bytes, read_code) = match same_shape {
+            Some(shape_index) => (shape_index, 0, Rc::new(read_code)),
+            None => {
+                let last_shape = kept_place.shape_items.iter().rev().flatten().next();
+                let shape_bytes =
+                    read_code.shrink_to_keep(last_shape.map(|kept_shape| &*kept_shape.shape_code));
+                if shape_bytes > MAX_KEPT_BYTES / 64 {
+                    return Rc::new(read_code);
+                }
+                let read_code = Rc::new(read_code);
+                let kept_shape = Some(KeptShape {
+                    shape_code: Rc::clone(&read_code),
+                    piece_count: 1,
+                    byte_count: shape_bytes,
+                });
+                let shape_items = &mut kept_place.shape_items;
+                let shape_index = match shape_items.iter().position(Option::is_none) {
+                    Some(free_index) => {
+                        shape_items[free_index] = kept_shape;
+                        free_index
+                    }
+                    None => {
+                        shape_items.push(kept_shape);
+                        shape_items.len() - 1
+                    }
+                };
+                (shape_index, shape_bytes, read_code)
+            }
+        };
+        let kept_piece = KeptPiece {
+            code_bytes: code_bytes.into(),
+            step_numbers,
+            shape_index: shape_index as u32,
+            text_key: find_whole_key(code_bytes),
+        };
+        let added_bytes = shape_bytes + kept_piece.count_bytes();
+        while self.piece_count > 0 && self.byte_count + added_bytes > MAX_KEPT_BYTES {
             self.drop_some_text(code_bytes.len());
         }
-        self.place_items[place_index].last_code = Some(Rc::clone(kept_code));
         self.piece_count += 1;
-        self.byte_count += byte_count;
-        let kept_piece = KeptPiece {
-            place_index: place_index as u32,
-            byte_count: byte_count as u32,
-            kept_code: Rc::clone(kept_code),
-        };
-        match self.piece_map.get_mut(code_bytes) {
-            Some(code_pieces) => code_pieces.push(kept_piece),
-            None => {
-                self.piece_map
-                    .insert(code_bytes.into(), Vec::from([kept_piece]));
-            }
-        }
+        self.byte_count += added_bytes;
+        self.place_items[place_index]
+            .piece_table
+            .add_piece(kept_piece);
+        read_code
     }
 
-    fn is_same_place(kept_place: &KeptPlace<CodeKind>, eval_spot: EvalSpot<'_>) -> bool {
-        kept_place.line_number == eval_spot.line_number
-            && (Rc::ptr_eq(&kept_place.scope_names, eval_spot.scope_names)
-                || kept_place.scope_names == *eval_spot.scope_names)
-            && kept_place.file_path == eval_spot.file_path
-            && kept_place.file_name == eval_spot.file_name
+    fn find_place(&self, eval_spot: EvalSpot<'_>) -> Option<usize> {
+        self.place_items.iter().position(|kept_place| {
+            kept_place.line_number == eval_spot.line_number
+                && (Rc::ptr_eq(&kept_place.scope_names, eval_spot.scope_names)
+                    || kept_place.scope_names == *eval_spot.scope_names)
+                && kept_place.file_path == eval_spot.file_path
+                && kept_place.file_name == eval_spot.file_name
+        })
     }
 
-    /// Frees the pieces of one text, picked by how many there are: no
-    /// order is kept, so a piece costs no more than its text and its code.
+    /// Frees the code of one text, picked by how many there are (no order
+    /// is kept, so a piece costs no more than its text and its numbers),
+    /// and its shape when no other text has it.
     fn drop_some_text(&mut self, seed_number: usize) {
-        let text_count = self.piece_map.len().max(1);
-        let Some(dropped_text) = self
-            .piece_map
-            .keys()
-            .nth((self.piece_count ^ seed_number) % text_count)
-            .cloned()
-        else {
-            return;
-        };
-        for kept_piece in self.piece_map.remove(&dropped_text).into_iter().flatten() {
+        let mut piece_index = (self.piece_count ^ seed_number) % self.piece_count.max(1);
+        for kept_place in &mut self.place_items {
+            let place_count = kept_place.piece_table.piece_items.len();
+            if piece_index >= place_count {
+                piece_index -= place_count;
+                continue;
+            }
+            let kept_piece = kept_place.piece_table.take_piece(piece_index);
             self.piece_count -= 1;
-            self.byte_count -= kept_piece.byte_count as usize;
+            self.byte_count -= kept_piece.count_bytes();
+            let shape_place = &mut kept_place.shape_items[kept_piece.shape_index as usize];
+            if let Some(kept_shape) = shape_place {
+                kept_shape.piece_count -= 1;
+                if kept_shape.piece_count == 0 {
+                    self.byte_count -= kept_shape.byte_count;
+                    *shape_place = None;
+                }
+            }
+            return;
         }
     }
 }
 
 #[cfg(test)]
 mod eval_code_store_tests {
-    use super::{EvalCodeStore, EvalSpot, MAX_KEPT_BYTES, MAX_KEPT_PLACES, MAX_PIECE_BYTES};
+    use super::{EvalCodeStore, EvalSpot, KeptCode, KeptPiece, PieceTable, find_whole_key};
+    use super::{MAX_KEPT_BYTES, MAX_KEPT_PLACES, MAX_PIECE_BYTES, PIECE_ROOM_BYTES};
     use crate::scope_names::ScopeNames;
     use std::rc::Rc;
+
+    /// Code with one number in its steps, that holds `byte_count` bytes.
+    #[derive(Debug, PartialEq)]
+    struct SmallCode {
+        shape_name: String,
+        step_number: i64,
+        byte_count: usize,
+    }
+
+    impl KeptCode for SmallCode {
+        fn is_same_shape(&self, other_code: &SmallCode) -> bool {
+            self.shape_name == other_code.shape_name
+        }
+
+        fn list_step_numbers(&self) -> Box<[i64]> {
+            Box::new([self.step_number])
+        }
+
+        fn put_step_numbers(&mut self, step_numbers: &[i64]) {
+            self.step_number = step_numbers[0];
+        }
+
+        fn shrink_to_keep(&mut self, _last_code: Option<&SmallCode>) -> usize {
+            self.byte_count
+        }
+    }
+
+    fn make_code(shape_name: &str, step_number: i64) -> SmallCode {
+        SmallCode {
+            shape_name: shape_name.into(),
+            step_number,
+            byte_count: 900,
+        }
+    }
 
     fn make_spot(scope_names: &Rc<ScopeNames>, line_number: u32) -> EvalSpot<'_> {
         EvalSpot {
@@ -213,6 +452,20 @@ mod eval_code_store_tests {
         }
     }
 
+    /// What the store says it holds, counted again.
+    fn count_all_bytes(code_store: &EvalCodeStore<SmallCode>) -> usize {
+        let mut byte_count = 0;
+        for kept_place in &code_store.place_items {
+            for kept_piece in &kept_place.piece_table.piece_items {
+                byte_count += kept_piece.count_bytes();
+            }
+            for kept_shape in kept_place.shape_items.iter().flatten() {
+                byte_count += kept_shape.byte_count;
+            }
+        }
+        byte_count
+    }
+
     #[test]
     fn finds_code_only_at_its_place() {
         let scope_names = Rc::new(ScopeNames::default());
@@ -220,72 +473,163 @@ mod eval_code_store_tests {
         other_names.add_name("other_name");
         let other_names = Rc::new(other_names);
         let mut code_store = EvalCodeStore::default();
-        code_store.keep_code(b"return 1;", make_spot(&scope_names, 3), (&Rc::new(7), 100));
-        assert_eq!(
-            code_store.find_code(b"return 1;", make_spot(&scope_names, 3)),
-            Some(Rc::new(7))
+        code_store.keep_code(
+            b"return 1;",
+            make_spot(&scope_names, 3),
+            make_code("return", 1),
         );
         assert_eq!(
-            code_store.find_last_code(make_spot(&scope_names, 3)),
-            Some(&7)
+            code_store
+                .find_code(b"return 1;", make_spot(&scope_names, 3))
+                .as_deref(),
+            Some(&make_code("return", 1))
         );
-        assert_eq!(
-            code_store.find_code(b"return 1;", make_spot(&scope_names, 4)),
-            None
-        );
-        assert_eq!(code_store.find_last_code(make_spot(&scope_names, 4)), None);
-        assert_eq!(
-            code_store.find_code(b"return 1;", make_spot(&other_names, 3)),
-            None
-        );
-        assert_eq!(
-            code_store.find_code(b"return 2;", make_spot(&scope_names, 3)),
-            None
-        );
+        for (code_text, eval_spot) in [
+            (b"return 1;", make_spot(&scope_names, 4)),
+            (b"return 1;", make_spot(&other_names, 3)),
+            (b"return 2;", make_spot(&scope_names, 3)),
+        ] {
+            assert_eq!(code_store.find_code(code_text, eval_spot), None);
+        }
+    }
+
+    #[test]
+    fn shares_programs_that_differ_in_numbers() {
+        let scope_names = Rc::new(ScopeNames::default());
+        let eval_spot = make_spot(&scope_names, 1);
+        let mut code_store = EvalCodeStore::default();
+        for (code_text, shape_name, step_number) in [
+            ("return 1;", "return", 1),
+            ("echo 1;", "echo", 1),
+            ("return 2;", "return", 2),
+            ("echo 2;", "echo", 2),
+        ] {
+            let read_code = make_code(shape_name, step_number);
+            let run_code = code_store.keep_code(code_text.as_bytes(), eval_spot, read_code);
+            assert_eq!(*run_code, make_code(shape_name, step_number));
+        }
+        assert_eq!(code_store.place_items[0].shape_items.len(), 2);
+        assert_eq!(count_all_bytes(&code_store), code_store.byte_count);
+        for (code_text, shape_name, step_number) in [
+            ("return 1;", "return", 1),
+            ("return 2;", "return", 2),
+            ("echo 1;", "echo", 1),
+            ("return 1;", "return", 1),
+        ] {
+            assert_eq!(
+                code_store
+                    .find_code(code_text.as_bytes(), eval_spot)
+                    .as_deref(),
+                Some(&make_code(shape_name, step_number))
+            );
+        }
+        // While a program runs, only the text it runs for is found.
+        let running_code = code_store.find_code(b"return 1;", eval_spot);
+        assert!(code_store.find_code(b"return 1;", eval_spot).is_some());
+        assert_eq!(code_store.find_code(b"return 2;", eval_spot), None);
+        // Read again then, it is kept once.
+        code_store.keep_code(b"return 2;", eval_spot, make_code("return", 2));
+        assert_eq!(code_store.piece_count, 4);
+        assert_eq!(running_code.as_deref(), Some(&make_code("return", 1)));
+        drop(running_code);
+        assert!(code_store.find_code(b"return 2;", eval_spot).is_some());
+    }
+
+    /// Every text left is found, and no other, whatever goes in between,
+    /// with keys that are often the same.
+    #[test]
+    fn finds_pieces_after_others_go() {
+        let mut piece_table = PieceTable::default();
+        let mut left_numbers: Vec<u32> = Vec::new();
+        let mut random_state = 7_u32;
+        for turn_number in 0..4000_u32 {
+            random_state = random_state
+                .wrapping_mul(1_103_515_245)
+                .wrapping_add(12_345);
+            let random_number = (random_state >> 8) as usize;
+            // It fills, then empties.
+            if left_numbers.is_empty()
+                || random_number % 10 < if turn_number < 2000 { 7 } else { 3 }
+            {
+                let code_text = turn_number.to_string();
+                piece_table.add_piece(KeptPiece {
+                    code_bytes: code_text.as_bytes().into(),
+                    step_numbers: Box::new([]),
+                    shape_index: turn_number,
+                    text_key: find_whole_key(code_text.as_bytes()),
+                });
+                left_numbers.push(turn_number);
+            } else {
+                let piece_index = random_number % left_numbers.len();
+                let taken_piece = piece_table.take_piece(piece_index);
+                assert_eq!(
+                    taken_piece.shape_index,
+                    left_numbers.swap_remove(piece_index)
+                );
+                let taken_text = taken_piece.shape_index.to_string();
+                assert!(piece_table.find_piece(taken_text.as_bytes()).is_none());
+            }
+            if turn_number % 50 == 0 {
+                for piece_number in &left_numbers {
+                    let code_text = piece_number.to_string();
+                    let found_piece = piece_table.find_piece(code_text.as_bytes());
+                    assert_eq!(
+                        found_piece.map(|kept_piece| kept_piece.shape_index),
+                        Some(*piece_number)
+                    );
+                }
+            }
+            let used_count = piece_table
+                .index_items
+                .iter()
+                .filter(|&&piece_number| piece_number != 0)
+                .count();
+            assert_eq!(used_count, left_numbers.len());
+        }
     }
 
     #[test]
     fn keeps_code_within_limits() {
         let scope_names = Rc::new(ScopeNames::default());
-        let mut code_store = EvalCodeStore::default();
         let long_code = vec![b' '; MAX_PIECE_BYTES + 1];
-        code_store.keep_code(&long_code, make_spot(&scope_names, 1), (&Rc::new(0), 100));
-        assert_eq!(code_store.piece_count, 0);
-        let piece_limit = MAX_KEPT_BYTES / 1000;
-        for code_number in 0..piece_limit * 3 {
-            let code_text = format!("return {code_number};");
-            code_store.keep_code(
-                code_text.as_bytes(),
-                make_spot(&scope_names, 1),
-                (&Rc::new(code_number), 900),
-            );
-            assert!(code_store.byte_count <= MAX_KEPT_BYTES);
-        }
-        // Some newcomers found room once it was full.
-        let late_count = (piece_limit * 2..piece_limit * 3)
-            .filter(|code_number| {
+        // With a shape for each text, and with one for all of them.
+        for (has_own_shapes, piece_limit) in [
+            (true, MAX_KEPT_BYTES / 1000),
+            (false, MAX_KEPT_BYTES / PIECE_ROOM_BYTES),
+        ] {
+            let mut code_store = EvalCodeStore::default();
+            code_store.keep_code(&long_code, make_spot(&scope_names, 1), make_code("long", 0));
+            assert_eq!(code_store.piece_count, 0);
+            for code_number in 0..piece_limit * 3 {
                 let code_text = format!("return {code_number};");
-                code_store
-                    .find_code(code_text.as_bytes(), make_spot(&scope_names, 1))
-                    .is_some()
-            })
-            .count();
-        assert!(late_count > 0);
-        let byte_count: usize = code_store
-            .piece_map
-            .values()
-            .flatten()
-            .map(|kept_piece| kept_piece.byte_count as usize)
-            .sum();
-        assert_eq!(byte_count, code_store.byte_count);
-        // Code from too many places is read each time.
-        for line_number in 2..MAX_KEPT_PLACES as u32 + 10 {
-            code_store.keep_code(
-                b"return 0;",
-                make_spot(&scope_names, line_number),
-                (&Rc::new(0), 100),
-            );
+                let shape_name = if has_own_shapes { &code_text } else { "return" };
+                code_store.keep_code(
+                    code_text.as_bytes(),
+                    make_spot(&scope_names, 1),
+                    make_code(shape_name, code_number as i64),
+                );
+                assert!(code_store.byte_count <= MAX_KEPT_BYTES);
+            }
+            // Some newcomers found room once it was full.
+            let late_count = (piece_limit * 2..piece_limit * 3)
+                .filter(|code_number| {
+                    let code_text = format!("return {code_number};");
+                    code_store
+                        .find_code(code_text.as_bytes(), make_spot(&scope_names, 1))
+                        .is_some_and(|found_code| found_code.step_number == *code_number as i64)
+                })
+                .count();
+            assert!(late_count > 0);
+            assert_eq!(count_all_bytes(&code_store), code_store.byte_count);
+            // Code from too many places is read each time.
+            for line_number in 2..MAX_KEPT_PLACES as u32 + 10 {
+                code_store.keep_code(
+                    b"return 0;",
+                    make_spot(&scope_names, line_number),
+                    make_code("return", 0),
+                );
+            }
+            assert_eq!(code_store.place_items.len(), MAX_KEPT_PLACES);
         }
-        assert_eq!(code_store.place_items.len(), MAX_KEPT_PLACES);
     }
 }

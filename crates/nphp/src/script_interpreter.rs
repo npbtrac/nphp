@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::Range;
 
-use crate::eval_code_store::{EvalCodeStore, EvalSpot};
+use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode};
 use crate::included_code::{IncludedCode, IncludedPlace};
 use crate::path_store::PathStore;
 use crate::php_messages::{
@@ -400,6 +400,25 @@ impl PreparedProgram {
         self.constant_values.shrink_to_fit();
     }
 
+    /// Frees the steps of its files' own code, which ran and won't again:
+    /// what is left is what its functions need. A file a function includes
+    /// is that function's.
+    fn free_file_steps(&mut self) {
+        for (file_index, script_file) in self.script_program.file_items.iter().enumerate() {
+            if script_file.frame_function.is_some() {
+                continue;
+            }
+            if let Some(code_block) = self.bytecode_program.block_items.get_mut(file_index)
+                && let Some(run_block) = self.run_block_items.get_mut(file_index)
+            {
+                code_block.instruction_items = Vec::new();
+                code_block.place_items = Vec::new();
+                *run_block = Box::default();
+            }
+        }
+        self.free_spare_room();
+    }
+
     /// About how many bytes it holds, kept: without what describes the
     /// program when `shares_program` (another holds it).
     fn count_kept_bytes(&self, shares_program: bool) -> usize {
@@ -454,6 +473,135 @@ impl PreparedProgram {
             + self.direct_call_items.len() * size_of::<Option<DirectCall>>()
             + self.constant_values.capacity() * size_of::<ScriptValue>()
             + program_bytes
+    }
+
+    /// Its steps, when it is only code outside functions, as most code
+    /// from `eval` is; none otherwise.
+    fn find_only_steps(&self) -> (&[RunInstruction], &[CodeInstruction]) {
+        match (
+            &self.run_block_items[..],
+            &self.bytecode_program.block_items[..],
+        ) {
+            ([run_block], [code_block]) => (run_block, &code_block.instruction_items),
+            _ => (&[], &[]),
+        }
+    }
+}
+
+impl KeptCode for PreparedProgram {
+    fn is_same_shape(&self, other_code: &PreparedProgram) -> bool {
+        let (run_steps, code_steps) = self.find_only_steps();
+        let (other_run_steps, other_code_steps) = other_code.find_only_steps();
+        if run_steps.is_empty()
+            || run_steps.len() != other_run_steps.len()
+            || code_steps.len() != other_code_steps.len()
+        {
+            return false;
+        }
+        // `direct_call_items` and `light_program` come from what is
+        // compared here.
+        let mut other_run_items = other_run_steps.iter();
+        let mut other_code_items = other_code_steps.iter();
+        run_steps.iter().all(|run_step| {
+            other_run_items.next().is_some_and(|other_step| {
+                is_same_but_numbers(*run_step, *other_step, RunInstruction::visit_numbers)
+            })
+        }) && code_steps.iter().all(|code_step| {
+            other_code_items.next().is_some_and(|other_step| {
+                is_same_but_numbers(*code_step, *other_step, CodeInstruction::visit_numbers)
+            })
+        }) && self.place_counts == other_code.place_counts
+            && self.constant_values.len() == other_code.constant_values.len()
+            && self
+                .constant_values
+                .iter()
+                .zip(&other_code.constant_values)
+                .all(|(left_value, right_value)| is_same_constant(left_value, right_value))
+            && self
+                .bytecode_program
+                .is_same_beside_steps(&other_code.bytecode_program)
+            && self.script_program == other_code.script_program
+    }
+
+    fn list_step_numbers(&self) -> Box<[i64]> {
+        let (run_steps, code_steps) = self.find_only_steps();
+        let mut step_numbers = Vec::new();
+        let mut add_number = |step_number: &mut i64| step_numbers.push(*step_number);
+        for mut run_step in run_steps.iter().copied() {
+            run_step.visit_numbers(&mut add_number);
+        }
+        for mut code_step in code_steps.iter().copied() {
+            code_step.visit_numbers(&mut add_number);
+        }
+        step_numbers.into_boxed_slice()
+    }
+
+    fn put_step_numbers(&mut self, step_numbers: &[i64]) {
+        let mut number_items = step_numbers.iter();
+        let mut put_number = |step_number: &mut i64| {
+            if let Some(&next_number) = number_items.next() {
+                *step_number = next_number;
+            }
+        };
+        for run_step in self.run_block_items.iter_mut().flatten() {
+            run_step.visit_numbers(&mut put_number);
+        }
+        for code_block in &mut self.bytecode_program.block_items {
+            for code_step in &mut code_block.instruction_items {
+                code_step.visit_numbers(&mut put_number);
+            }
+        }
+    }
+
+    fn shrink_to_keep(&mut self, last_code: Option<&PreparedProgram>) -> usize {
+        self.free_spare_room();
+        // Code read at the same place again often has the same variables:
+        // it shares what describes it.
+        let shares_program = match last_code {
+            Some(last_program) if last_program.script_program == self.script_program => {
+                self.script_program = Rc::clone(&last_program.script_program);
+                true
+            }
+            _ => false,
+        };
+        self.count_kept_bytes(shares_program)
+    }
+}
+
+/// Whether two steps are the same but for the whole numbers
+/// `visit_numbers` finds in them.
+#[inline(always)]
+fn is_same_but_numbers<StepKind: Copy + PartialEq>(
+    mut left_step: StepKind,
+    mut right_step: StepKind,
+    visit_numbers: impl Fn(&mut StepKind, &mut dyn FnMut(&mut i64)),
+) -> bool {
+    left_step == right_step || {
+        visit_numbers(&mut left_step, &mut |step_number| *step_number = 0);
+        visit_numbers(&mut right_step, &mut |step_number| *step_number = 0);
+        left_step == right_step
+    }
+}
+
+/// Whether two values written in a script are the same, to the last bit
+/// (`0.0` and `-0.0` are not).
+fn is_same_constant(left_value: &ScriptValue, right_value: &ScriptValue) -> bool {
+    match (left_value, right_value) {
+        (ScriptValue::NoValue, ScriptValue::NoValue)
+        | (ScriptValue::NullValue, ScriptValue::NullValue) => true,
+        (ScriptValue::BooleanValue(left_boolean), ScriptValue::BooleanValue(right_boolean)) => {
+            left_boolean == right_boolean
+        }
+        (ScriptValue::IntegerNumber(left_number), ScriptValue::IntegerNumber(right_number)) => {
+            left_number == right_number
+        }
+        (ScriptValue::FloatNumber(left_float), ScriptValue::FloatNumber(right_float)) => {
+            left_float.to_bits() == right_float.to_bits()
+        }
+        (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) => {
+            left_text.find_bytes() == right_text.find_bytes()
+        }
+        _ => false,
     }
 }
 
@@ -2242,6 +2390,27 @@ struct PendingCall {
 enum CharacterKey {
     NumberKey(i64),
     SlotKey(u32),
+}
+
+impl RunInstruction {
+    /// Gives `visit_number` each whole number of the script the step
+    /// holds, in order: those that say nothing about what kind of step it
+    /// is ([`KeptCode`]).
+    fn visit_numbers(&mut self, visit_number: &mut dyn FnMut(&mut i64)) {
+        match self {
+            RunInstruction::GeneralStep(code_instruction) => {
+                code_instruction.visit_numbers(visit_number);
+            }
+            RunInstruction::ArithmeticConstant { right_number, .. }
+            | RunInstruction::AddConstant { right_number, .. }
+            | RunInstruction::JumpCompareNumber { right_number, .. } => visit_number(right_number),
+            RunInstruction::TurnedArithmetic { left_number, .. } => visit_number(left_number),
+            RunInstruction::CopyNumber { copied_number, .. } => visit_number(copied_number),
+            RunInstruction::JumpIfBelow { limit_value, .. } => visit_number(limit_value),
+            RunInstruction::ReadCharacterAt { offset_value, .. } => visit_number(offset_value),
+            _ => {}
+        }
+    }
 }
 
 impl CharacterKey {
@@ -11858,7 +12027,7 @@ pub(crate) fn run_eval_in(
                 };
                 // The same text at the same place was read before.
                 let kept_program = shared_world
-                    .borrow()
+                    .borrow_mut()
                     .eval_code
                     .find_code(code_bytes, eval_spot);
                 if let Some(kept_program) = kept_program {
@@ -11873,7 +12042,7 @@ pub(crate) fn run_eval_in(
                     (code_path, code_path),
                     scope_names,
                 );
-                let mut prepared_program = match direct_program {
+                let prepared_program = match direct_program {
                     Some((eval_program, bytecode_program)) => {
                         prepare_bytecode(eval_program, bytecode_program)
                     }
@@ -11890,28 +12059,10 @@ pub(crate) fn run_eval_in(
                 {
                     break 'find_program (Rc::new(prepared_program), ScriptValue::NullValue);
                 }
-                prepared_program.free_spare_room();
-                // Code read at the same place again often differs only in
-                // its values: it shares what describes it.
-                let shares_program = {
-                    let shared_world = shared_world.borrow();
-                    match shared_world.eval_code.find_last_code(eval_spot) {
-                        Some(last_program)
-                            if last_program.script_program == prepared_program.script_program =>
-                        {
-                            prepared_program.script_program =
-                                Rc::clone(&last_program.script_program);
-                            true
-                        }
-                        _ => false,
-                    }
-                };
-                let code_byte_count = prepared_program.count_kept_bytes(shares_program);
-                let prepared_program = Rc::new(prepared_program);
-                shared_world.borrow_mut().eval_code.keep_code(
+                let prepared_program = shared_world.borrow_mut().eval_code.keep_code(
                     code_bytes,
                     eval_spot,
-                    (&prepared_program, code_byte_count),
+                    prepared_program,
                 );
                 (prepared_program, ScriptValue::NullValue)
             }
@@ -12173,6 +12324,12 @@ pub(crate) fn run_eval_in(
             made_values.push((variable_name.as_bytes().into(), left_value));
         }
     }
+    if !prepared_program.script_program.file_items[0]
+        .declared_function_items
+        .is_empty()
+    {
+        free_declared_steps(shared_world, prepared_program);
+    }
     Ok(EvalOutcome {
         eval_value,
         made_values,
@@ -12335,6 +12492,39 @@ fn declare_eval_functions(
         );
     }
     Ok(())
+}
+
+/// Frees what the functions a program declared don't need, once it ran:
+/// they keep it until the script ends. Nothing is freed when more than
+/// they keep it (its text or its file may run again).
+#[cold]
+#[inline(never)]
+fn free_declared_steps(
+    shared_world: &RefCell<SharedWorld>,
+    mut prepared_program: Rc<PreparedProgram>,
+) {
+    let function_map = &mut shared_world.borrow_mut().eval_function_map;
+    let script_program = Rc::clone(&prepared_program.script_program);
+    let declared_items: Vec<(Box<[u8]>, u32)> = script_program.file_items[0]
+        .declared_function_items
+        .iter()
+        .filter_map(|&(function_index, _)| {
+            let lower_name = script_program.function_items[function_index]
+                .function_name
+                .to_ascii_lowercase()
+                .into_bytes()
+                .into_boxed_slice();
+            // They let go of it, so that it can be changed.
+            let (_, function_index) = function_map.remove(&lower_name)?;
+            Some((lower_name, function_index))
+        })
+        .collect();
+    if let Some(prepared_program) = Rc::get_mut(&mut prepared_program) {
+        prepared_program.free_file_steps();
+    }
+    for (lower_name, function_index) in declared_items {
+        function_map.insert(lower_name, (Rc::clone(&prepared_program), function_index));
+    }
 }
 
 impl EvalHost for ScriptInterpreter<'_> {

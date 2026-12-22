@@ -873,8 +873,10 @@ fn keep_small_program() {
         // improvement 13.4 a short way to print floats, joined strings
         // compared part by part and numbers in strings added at once
         // (4.5 KB). This script runs none of them, so its memory stays
-        // at about 160 KB.
-        program_bytes.len() < 152 * 1024,
+        // at about 160 KB. Improvement 15.2 starts each function that
+        // programs use on a 64-byte line, and the first on a page: 5 KB
+        // of padding.
+        program_bytes.len() < 153 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -905,8 +907,9 @@ fn keep_small_program() {
         // the code named above, and improvement 13.4 its 4.5 KB.
         // Improvement 15.2 adds the join of a text and a digit written
         // over the string it replaces (448 bytes) and the count that tells
-        // when what places found by name is stale (64 bytes).
-        memory_total < 293 * 1024,
+        // when what places found by name is stale (64 bytes), and the
+        // padding named above.
+        memory_total < 296 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }
