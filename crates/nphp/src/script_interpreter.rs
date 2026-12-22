@@ -575,7 +575,8 @@ fn number_named_places(
                 *place_index = named_place_count as u32;
                 named_place_count += 1;
             }
-            RunInstruction::FindFunctionNamed { place_index, .. } => {
+            RunInstruction::FindFunctionNamed { place_index, .. }
+            | RunInstruction::FindFunctionJoined { place_index, .. } => {
                 *place_index = found_place_count as u32;
                 found_place_count += 1;
             }
@@ -2977,6 +2978,19 @@ enum RunInstruction {
     FindFunctionNamed {
         target_slot: u32,
         name_operand: ValueOperand,
+        find_kind: FindKind,
+        /// The step's own [`FoundPlaceList`] ([`number_named_places`]).
+        place_index: u32,
+    },
+    /// `<constant> . $right`, then the [`RunInstruction::FindFunctionNamed`]
+    /// after it, whose joined name nothing else reads
+    /// ([`join_named_finds`]): a whole number on the right finds the
+    /// function it found before with no name put together.
+    FindFunctionJoined {
+        target_slot: u32,
+        join_slot: u32,
+        constant_index: u32,
+        right_slot: u32,
         find_kind: FindKind,
         /// The step's own [`FoundPlaceList`] ([`number_named_places`]).
         place_index: u32,
@@ -7025,7 +7039,9 @@ impl<'run> ScriptInterpreter<'run> {
                         find_next_index!(),
                     ))
                 }
-                RunInstruction::CountArgumentsIn { .. } | RunInstruction::ReadArgumentAt { .. } => {
+                RunInstruction::CountArgumentsIn { .. }
+                | RunInstruction::ReadArgumentAt { .. }
+                | RunInstruction::FindFunctionJoined { .. } => {
                     go_to_found!(self.run_argument_step(run_instruction, find_next_index!()))
                 }
                 RunInstruction::ReadByJoinedName {
@@ -7253,7 +7269,10 @@ impl<'run> ScriptInterpreter<'run> {
     /// `func_num_args()` and `func_get_arg(<number>)` in a function that
     /// keeps its call's values, without the long way's steps: the index
     /// the run goes on at. Anything else (no function, a position past
-    /// the values) goes the long way, which gives PHP's messages.
+    /// the values) goes the long way, which gives PHP's messages. And a
+    /// [`RunInstruction::FindFunctionJoined`], which is here because a
+    /// step of its own in the loop laid the loop's code out anew:
+    /// `while-loops`, which has none, took 5% longer.
     #[inline(never)]
     fn run_argument_step(
         &mut self,
@@ -7319,6 +7338,24 @@ impl<'run> ScriptInterpreter<'run> {
                     instruction_index,
                 )
             }
+            RunInstruction::FindFunctionJoined {
+                target_slot,
+                join_slot,
+                constant_index,
+                right_slot,
+                find_kind,
+                place_index,
+            } => self.find_joined_function(
+                [
+                    target_slot,
+                    join_slot,
+                    constant_index,
+                    right_slot,
+                    place_index,
+                ],
+                find_kind,
+                instruction_index,
+            ),
             _ => unreachable!("an argument step"),
         }
     }
@@ -9055,6 +9092,58 @@ impl<'run> ScriptInterpreter<'run> {
                 .keep_function(place_key, function_number);
         }
         Ok(function_number)
+    }
+
+    /// [`RunInstruction::FindFunctionJoined`]: the index after the find
+    /// when the function was found, or `next_index` when the join was done
+    /// as written for the find to run, which gives PHP's errors with its
+    /// own place. `step_slots` are the target, the join's target, the
+    /// constant, the right side and the step's list.
+    #[inline(never)]
+    fn find_joined_function(
+        &mut self,
+        step_slots: [u32; 5],
+        find_kind: FindKind,
+        next_index: usize,
+    ) -> Result<usize, InstructionFailure> {
+        let [
+            target_slot,
+            join_slot,
+            constant_index,
+            right_slot,
+            place_index,
+        ] = step_slots;
+        let number_key = match self.slot_cells[right_slot as usize] {
+            ScriptValue::IntegerNumber(right_number) => {
+                Some(PlaceKey::create_number_key(right_number))
+            }
+            _ => None,
+        };
+        if let Some(number_key) = number_key
+            && let Some(kept_places) = &self.kept_places
+            && let Some(function_number) =
+                kept_places.found_place_items[place_index as usize].find_function(number_key)
+        {
+            self.write_slot(target_slot, ScriptValue::IntegerNumber(function_number));
+            return Ok(next_index + 1);
+        }
+        let next_index = self.run_text_step(
+            &RunInstruction::JoinTextSlot {
+                target_slot: join_slot,
+                constant_index,
+                right_slot,
+            },
+            next_index,
+        )?;
+        if let Some(number_key) = number_key
+            && let Ok(function_number) =
+                self.find_function(ValueOperand::SlotValue(join_slot), find_kind)
+            && let Some(kept_places) = &mut self.kept_places
+        {
+            kept_places.found_place_items[place_index as usize]
+                .keep_function(number_key, function_number);
+        }
+        Ok(next_index)
     }
 
     /// The number of the function a call by name found by these bytes
@@ -14685,6 +14774,7 @@ fn create_run_block(
     add_empty_loops(&mut run_instruction_items, &joined_range);
     join_arithmetic_pairs(&mut run_instruction_items, &joined_range, is_read_again);
     join_named_reads(&mut run_instruction_items, &joined_range, is_read_again);
+    join_named_finds(&mut run_instruction_items, &joined_range, is_read_again);
     join_named_checks(&mut run_instruction_items, &joined_range, is_read_again);
     join_constant_reads(&mut run_instruction_items, &joined_range, is_read_again);
     join_additions(&mut run_instruction_items, &joined_range, is_read_again);
@@ -15352,6 +15442,46 @@ fn join_named_reads(
                 constant_index,
                 right_slot,
                 frame_index,
+                place_index: 0,
+            };
+        }
+    }
+}
+
+/// A function found by `<constant> . $right`, whose joined name nothing
+/// else reads: a [`RunInstruction::FindFunctionJoined`] at the join. Both
+/// stay as they were otherwise, and the find stays for a jump to it.
+fn join_named_finds(
+    run_instruction_items: &mut [RunInstruction],
+    joined_range: &Range<usize>,
+    is_read_again: impl Fn(u32) -> bool,
+) {
+    for join_index in joined_range.start..joined_range.end.saturating_sub(1) {
+        if let (
+            RunInstruction::JoinTextSlot {
+                target_slot: join_slot,
+                constant_index,
+                right_slot,
+            },
+            RunInstruction::FindFunctionNamed {
+                target_slot,
+                name_operand: ValueOperand::SlotValue(name_slot),
+                find_kind,
+                ..
+            },
+        ) = (
+            run_instruction_items[join_index],
+            run_instruction_items[join_index + 1],
+        ) && name_slot == join_slot
+            && join_slot != right_slot
+            && !is_read_again(join_slot)
+        {
+            run_instruction_items[join_index] = RunInstruction::FindFunctionJoined {
+                target_slot,
+                join_slot,
+                constant_index,
+                right_slot,
+                find_kind,
                 place_index: 0,
             };
         }
