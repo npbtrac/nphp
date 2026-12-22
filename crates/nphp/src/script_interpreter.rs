@@ -385,12 +385,9 @@ struct PreparedProgram {
     /// The values written in the program, by constant index, then the
     /// texts of its place paths.
     constant_values: Vec<ScriptValue>,
-    /// How many steps find a variable by name ([`number_named_places`]).
-    named_place_count: usize,
-    /// How many steps find a function by name ([`number_named_places`]).
-    found_place_count: usize,
-    /// How many steps read a constant by name ([`number_named_places`]).
-    constant_place_count: usize,
+    /// How many steps find a variable, find a function and read a
+    /// constant by name ([`number_named_places`]).
+    place_counts: [usize; 3],
 }
 
 impl PreparedProgram {
@@ -544,8 +541,7 @@ fn prepare_bytecode(
             &constant_values,
         )
     };
-    let (run_block_items, [named_place_count, found_place_count, constant_place_count]) =
-        number_named_places(run_block_items);
+    let (run_block_items, place_counts) = number_named_places(run_block_items);
     // `constant_values` has them.
     bytecode_program.constant_items = Vec::new();
     PreparedProgram {
@@ -555,9 +551,7 @@ fn prepare_bytecode(
         direct_call_items,
         light_program,
         constant_values,
-        named_place_count,
-        found_place_count,
-        constant_place_count,
+        place_counts,
     }
 }
 
@@ -704,17 +698,10 @@ fn create_interpreter<'run>(
         file_return_value: None,
         function_switch_items: bytecode_program.function_start_items.clone(),
         named_scope_items: Vec::new(),
-        // Made one by one: `vec![list; 0]` would still make a list and
-        // drop it, which code from `eval` would pay for each time.
-        named_place_items: (0..prepared_program.named_place_count)
-            .map(|_| NamedPlaceList::default())
-            .collect(),
-        found_place_items: (0..prepared_program.found_place_count)
-            .map(|_| FoundPlaceList::default())
-            .collect(),
-        constant_place_items: (0..prepared_program.constant_place_count)
-            .map(|_| ConstantPlaceList::default())
-            .collect(),
+        kept_places: match prepared_program.place_counts {
+            [0, 0, 0] => None,
+            place_counts => Some(create_kept_places(place_counts)),
+        },
         named_shape: 0,
         function_name_map: None,
         found_name_items: Vec::new(),
@@ -1798,6 +1785,31 @@ struct NamedPlace {
     named_shape: u64,
     call_depth: u32,
     variable_place: VariablePlace,
+}
+
+/// What the steps that work out a name found for their last names, each
+/// by its `place_index` (since improvement 15.2).
+struct KeptPlaces {
+    /// Of each step that finds a variable by name.
+    named_place_items: Vec<NamedPlaceList>,
+    /// Of each step that finds a function by name.
+    found_place_items: Vec<FoundPlaceList>,
+    /// Of each step that reads a constant by name.
+    constant_place_items: Vec<ConstantPlaceList>,
+}
+
+/// Empty lists for as many steps as [`PreparedProgram::place_counts`]
+/// says.
+#[cold]
+#[inline(never)]
+fn create_kept_places(
+    [named_place_count, found_place_count, constant_place_count]: [usize; 3],
+) -> Box<KeptPlaces> {
+    Box::new(KeptPlaces {
+        named_place_items: vec![NamedPlaceList::default(); named_place_count],
+        found_place_items: vec![FoundPlaceList::default(); found_place_count],
+        constant_place_items: vec![ConstantPlaceList::default(); constant_place_count],
+    })
 }
 
 /// How many places a step keeps.
@@ -4080,15 +4092,10 @@ struct ScriptInterpreter<'run> {
     /// The variables made by name of the scopes that run, the innermost
     /// last; a scope that made none has none here.
     named_scope_items: Vec<NamedScope>,
-    /// What each step that finds a variable by name found for its last
-    /// names, by the step's `place_index` (since improvement 15.2).
-    named_place_items: Vec<NamedPlaceList>,
-    /// What each step that finds a function by name found for its last
-    /// names, by the step's `place_index` (since improvement 15.2).
-    found_place_items: Vec<FoundPlaceList>,
-    /// What each step that reads a constant by name found for its last
-    /// names, by the step's `place_index` (since improvement 15.2).
-    constant_place_items: Vec<ConstantPlaceList>,
+    /// What the steps that work out a name found, when the code has any.
+    /// Boxed: most code from `eval` has none, and each `eval` makes and
+    /// drops an interpreter.
+    kept_places: Option<Box<KeptPlaces>>,
     /// The shape of [`Self::named_scope_items`]: a new number each time a
     /// scope is added or ends, or its variables are added, taken or
     /// replaced, so that a place kept before is not used.
@@ -8417,7 +8424,7 @@ impl<'run> ScriptInterpreter<'run> {
     /// have not changed since and the call is as deep.
     #[inline(always)]
     fn find_kept_place(&self, place_index: u32, place_key: PlaceKey) -> Option<VariablePlace> {
-        self.named_place_items[place_index as usize].find_place(
+        self.kept_places.as_ref()?.named_place_items[place_index as usize].find_place(
             place_key,
             self.named_shape,
             self.call_depth,
@@ -8428,7 +8435,10 @@ impl<'run> ScriptInterpreter<'run> {
     #[inline(always)]
     fn keep_place(&mut self, place_index: u32, place_key: PlaceKey, variable_place: VariablePlace) {
         let (named_shape, call_depth) = (self.named_shape, self.call_depth);
-        self.named_place_items[place_index as usize].keep_place(
+        let Some(kept_places) = &mut self.kept_places else {
+            return;
+        };
+        kept_places.named_place_items[place_index as usize].keep_place(
             place_key,
             named_shape,
             call_depth,
@@ -8783,8 +8793,9 @@ impl<'run> ScriptInterpreter<'run> {
         };
         if let Some(place_key) = place_key
             && !name_bytes.contains(&b':')
+            && let Some(kept_places) = &mut self.kept_places
         {
-            self.constant_place_items[place_index as usize]
+            kept_places.constant_place_items[place_index as usize]
                 .keep_value(place_key, known_value.clone());
         }
         self.write_slot(target_slot, known_value);
@@ -8817,7 +8828,8 @@ impl<'run> ScriptInterpreter<'run> {
             }
         };
         let Some(known_value) = place_key.and_then(|place_key| {
-            self.constant_place_items[place_index as usize].find_value(place_key)
+            self.kept_places.as_ref()?.constant_place_items[place_index as usize]
+                .find_value(place_key)
         }) else {
             return false;
         };
@@ -9031,12 +9043,17 @@ impl<'run> ScriptInterpreter<'run> {
         let Some(place_key) = place_key else {
             return self.find_function(name_operand, find_kind);
         };
-        let found_list = &mut self.found_place_items[place_index as usize];
-        if let Some(function_number) = found_list.find_function(place_key) {
+        if let Some(kept_places) = &self.kept_places
+            && let Some(function_number) =
+                kept_places.found_place_items[place_index as usize].find_function(place_key)
+        {
             return Ok(function_number);
         }
         let function_number = self.find_function(name_operand, find_kind)?;
-        self.found_place_items[place_index as usize].keep_function(place_key, function_number);
+        if let Some(kept_places) = &mut self.kept_places {
+            kept_places.found_place_items[place_index as usize]
+                .keep_function(place_key, function_number);
+        }
         Ok(function_number)
     }
 
