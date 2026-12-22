@@ -4181,6 +4181,18 @@ impl<'run> ScriptInterpreter<'run> {
         self.write_slot(slot_index, create_number_value(number_value));
     }
 
+    /// A float worked out, over the one there when the slot holds a float
+    /// already, as most do in a loop: only its bits are written. The usual
+    /// way may let go of a string, for which the float waits on the stack.
+    #[inline(always)]
+    fn write_float(&mut self, slot_index: u32, float_value: f64) {
+        if let ScriptValue::FloatNumber(target_float) = &mut self.slot_cells[slot_index as usize] {
+            *target_float = float_value;
+        } else {
+            self.write_slot(slot_index, ScriptValue::FloatNumber(float_value));
+        }
+    }
+
     /// The byte of a slot's string at an offset, from the end when it is
     /// below 0; `None` when there is no such byte or no string.
     #[inline(always)]
@@ -5594,7 +5606,7 @@ impl<'run> ScriptInterpreter<'run> {
                             f64::from_bits(second_bits),
                         )
                     {
-                        self.write_slot(target_slot, ScriptValue::FloatNumber(float_result));
+                        self.write_float(target_slot, float_result);
                         skip_steps!(1);
                     }
                     go_to_found!(self.run_first_step(block_index, find_next_index!()))
@@ -5647,7 +5659,7 @@ impl<'run> ScriptInterpreter<'run> {
                             f64::from_bits(float_bits),
                         )
                     {
-                        self.write_slot(target_slot, ScriptValue::FloatNumber(float_result));
+                        self.write_float(target_slot, float_result);
                         skip_steps!(1);
                     }
                     go_to_found!(self.run_first_step(block_index, find_next_index!()))
@@ -5681,7 +5693,7 @@ impl<'run> ScriptInterpreter<'run> {
                             _ => None,
                         };
                         if let Some(float_result) = float_result {
-                            self.write_slot(target_slot, ScriptValue::FloatNumber(float_result));
+                            self.write_float(target_slot, float_result);
                             go_next!()
                         }
                     }
@@ -6255,7 +6267,7 @@ impl<'run> ScriptInterpreter<'run> {
                 } => {
                     if add_to_slot(&mut self.slot_cells, first_slot, first_number) {
                         if add_to_slot(&mut self.slot_cells, second_slot, second_number) {
-                            skip_steps!(1);
+                            left_items.next();
                         }
                         // The second step as it is.
                         go_next!()
@@ -7752,14 +7764,7 @@ impl<'run> ScriptInterpreter<'run> {
             CodeInstruction::UnsetByName {
                 name_operand,
                 frame_index,
-            } => {
-                let Some(name_view) = self.view_operand(name_operand) else {
-                    return Err(InstructionFailure::UnsetOperand(0));
-                };
-                let copied_name = find_name_bytes(name_view, &self.notice_list);
-                self.unset_named_value(copied_name.view_bytes(), frame_index)?;
-                self.check_notices()
-            }
+            } => self.unset_by_name(name_operand, frame_index),
             CodeInstruction::UnsetOffset {
                 unset_step,
                 container_operand,
@@ -8721,6 +8726,10 @@ impl<'run> ScriptInterpreter<'run> {
         ) else {
             return false;
         };
+        // Asked first: the long way formats the number again.
+        if !target_text.is_replaceable() {
+            return false;
+        }
         let left_bytes = left_text.find_bytes();
         // One digit, as names made in a loop often end with, needs no
         // formatting.
@@ -8958,6 +8967,22 @@ impl<'run> ScriptInterpreter<'run> {
         let mut value_buffer = ValueBuffer::default();
         let name_bytes = format_value(name_view, &mut value_buffer, &self.notice_list);
         self.write_named_value(name_bytes, frame_index, source_value)?;
+        self.check_notices()
+    }
+
+    /// `unset($$name)`. Kept out of the general step, whose every other
+    /// step, `echo` first, would make room for the copied name.
+    #[inline(never)]
+    fn unset_by_name(
+        &mut self,
+        name_operand: ValueOperand,
+        frame_index: u32,
+    ) -> Result<(), InstructionFailure> {
+        let Some(name_view) = self.view_operand(name_operand) else {
+            return Err(InstructionFailure::UnsetOperand(0));
+        };
+        let copied_name = find_name_bytes(name_view, &self.notice_list);
+        self.unset_named_value(copied_name.view_bytes(), frame_index)?;
         self.check_notices()
     }
 

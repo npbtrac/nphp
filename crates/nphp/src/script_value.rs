@@ -309,6 +309,13 @@ impl TextValue {
         Some(TextValue(Rc::new(text_block)))
     }
 
+    /// Whether [`Self::replace_short`] may write over this string: a short
+    /// one that nothing else uses.
+    #[inline(always)]
+    pub fn is_replaceable(&self) -> bool {
+        Rc::strong_count(&self.0) == 1 && matches!(*self.0, TextBlock::ShortText { .. })
+    }
+
     /// Makes a short string, which nothing else uses, the string of all
     /// `text_items`, `new_length` bytes: `false`, with nothing done, for any
     /// other string, for a long one and past a memory limit.
