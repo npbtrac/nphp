@@ -4031,7 +4031,7 @@ impl NativeCompiler<'_> {
                 let Some(count_slot) =
                     bytecode_program.frame_items[frame_index as usize].argument_list_slot
                 else {
-                    self.emit_context_failure(block_index, "func_num_args", instruction_line);
+                    self.emit_context_failure(block_index, ("func_num_args", ""), instruction_line);
                     return;
                 };
                 self.code_assembler
@@ -4047,7 +4047,16 @@ impl NativeCompiler<'_> {
                 let (Some(count_slot), Some(function_index)) =
                     (frame_layout.argument_list_slot, frame_layout.function_index)
                 else {
-                    self.emit_context_failure(block_index, "func_get_arg", instruction_line);
+                    // A position worked out is not shown.
+                    let position_text = match position_operand {
+                        ValueOperand::ConstantValue(position_number) => position_number.to_string(),
+                        _ => String::new(),
+                    };
+                    self.emit_context_failure(
+                        block_index,
+                        ("func_get_arg", &position_text),
+                        instruction_line,
+                    );
                     return;
                 };
                 let parameter_count = bytecode_program
@@ -4170,7 +4179,7 @@ impl NativeCompiler<'_> {
     fn emit_context_failure(
         &mut self,
         block_index: usize,
-        function_name: &'static str,
+        (function_name, value_text): (&'static str, &str),
         line_number: u32,
     ) {
         let mut error_message = String::new();
@@ -4179,7 +4188,7 @@ impl NativeCompiler<'_> {
             (block_index, line_number),
             ThrownClass::Error as u8,
             &error_message,
-            &format!("{function_name}()"),
+            &format!("{function_name}({value_text})"),
         );
         self.code_assembler.emit_jump(stub_label);
     }

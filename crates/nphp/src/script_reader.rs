@@ -3719,8 +3719,13 @@ struct ArgumentList {
 impl ArgumentList {
     /// The first names, those that give a parameter of nphp's own function
     /// `lower_name` its value where a value with no name would: they change
-    /// nothing, so they go.
+    /// nothing, so they go. Not those of the functions that PHP runs with
+    /// no call when their values have no names: with one, a stack trace
+    /// shows the call.
     fn drop_own_names(&mut self, lower_name: &str) {
+        if matches!(lower_name, "count" | "sizeof" | "call_user_func") {
+            return;
+        }
         let first_named = self.argument_items.len() - self.name_items.len();
         let own_parameters = find_own_parameters(lower_name);
         let settled_count = self
