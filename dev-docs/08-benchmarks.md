@@ -352,8 +352,9 @@ counts a new array in every turn, and its `call_user_func` with a named
 value is a call that is not copied into its caller.
 
 `script-epic-19.php` has all of these but the last two, which are only
-measured alone until they meet their goals: 363 ms in PHP, 180 ms
-interpreted (49.7%, at the edge), 62.7 ms compiled (17.3%).
+measured alone until they meet their goals. Before its functions had
+types: 363 ms in PHP, 180 ms interpreted (49.7%, at the edge), 62.7 ms
+compiled (17.3%); with them, the table above.
 
 Against the build before epic 19, in turn, 25 rounds each: interpreted,
 `typed-returns` takes 5% longer (107 against 102 ms), with as many
