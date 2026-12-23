@@ -1127,6 +1127,46 @@ pub unsafe extern "C" fn nphp_set_place(
     }
 }
 
+/// Makes the array of `kept_cell` ready to be written over as a new copy
+/// of the array written in the script at `written_block`: its block's
+/// address, when nothing else uses it and it has that array's keys at the
+/// same places and no other, with the values written in the script back
+/// in their places and `null` in those of `filled_places` (a bit each),
+/// which the program writes next. 0, with nothing done, for any other
+/// cell: the program then takes a copy of the array as it is written.
+///
+/// # Safety
+/// `kept_cell` is a cell; the address is that of a live array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_refill_array(
+    kept_cell: *mut ValueCell,
+    written_block: u64,
+    filled_places: u64,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let written_view = ArrayView::from_address(written_block);
+        let place_count = written_view.count_places();
+        if place_count > 64 || (place_count < 64 && filled_places >> place_count != 0) {
+            return 0;
+        }
+        let Some(kept_array) = (*(kept_cell as *mut ItemValue)).find_array_mut() else {
+            return 0;
+        };
+        let Some(kept_items) = kept_array.find_refilled_items(written_view) else {
+            return 0;
+        };
+        for (place_index, kept_item) in kept_items.iter_mut().enumerate() {
+            if filled_places >> place_index & 1 != 0 {
+                kept_item.write_over(ItemValue::NULL_VALUE);
+            } else if let Some(written_item) = written_view.find_place_value(place_index) {
+                kept_item.write_over(written_item.clone());
+            }
+        }
+        (*kept_cell).cell_payload
+    }
+}
+
 /// The address of the element with this key of the array at `block_address`,
 /// or 0.
 ///
@@ -1257,6 +1297,24 @@ pub unsafe extern "C" fn nphp_make_list_room(container_cell: *mut ValueCell) -> 
             .find_array_mut()
             .is_some_and(|array_value| array_value.make_next_room());
         if has_room { (*container_cell).cell_payload } else { 0 }
+    }
+}
+
+/// `$list = []` for the list of a cell, when it is the cell's own and
+/// small: 1, with its values let go of and its room kept
+/// ([`ArrayValue::empty_list`]). 0, with nothing done, for any other cell.
+///
+/// # Safety
+/// `list_cell` is a cell.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_empty_list(list_cell: *mut ValueCell) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        u64::from(
+            (*(list_cell as *mut ItemValue))
+                .find_array_mut()
+                .is_some_and(ArrayValue::empty_list),
+        )
     }
 }
 

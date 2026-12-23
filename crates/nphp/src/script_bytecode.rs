@@ -6205,6 +6205,83 @@ fn create_place(instruction_line: u32, operand_lines: [u32; 2]) -> InstructionPl
     }
 }
 
+/// What follows the copy of an array written in the script when a
+/// variable keeps the array and each value that is worked out comes from
+/// a slot ([`find_array_refill`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrayRefill {
+    /// The variable the array is moved to.
+    pub kept_slot: u32,
+    /// How many [`CodeInstruction::SetPlace`] follow the copy.
+    pub fill_count: usize,
+    /// The places they write, a bit each.
+    pub filled_places: u64,
+}
+
+/// The most places [`ArrayRefill::filled_places`] has a bit for.
+pub const MOST_REFILLED_PLACES: u32 = 64;
+
+/// The [`ArrayRefill`] of the instructions after the copy at `copy_index`:
+/// each a value of a slot in a place of the copy, up to the one that
+/// moves the array to a variable none of them reads. A compiled program
+/// then writes the values over the array the variable holds, when that
+/// is the array an earlier turn made of the same one and nothing else
+/// uses it. `None` for any other instructions.
+pub fn find_array_refill(
+    instruction_items: &[CodeInstruction],
+    copy_index: usize,
+) -> Option<ArrayRefill> {
+    let CodeInstruction::CopyValue {
+        target_slot: written_slot,
+        source_operand: ValueOperand::ConstantItem(_),
+    } = *instruction_items.get(copy_index)?
+    else {
+        return None;
+    };
+    let first_index = copy_index + 1;
+    let mut filled_places = 0u64;
+    let mut move_index = first_index;
+    let kept_slot = loop {
+        match *instruction_items.get(move_index)? {
+            CodeInstruction::SetPlace {
+                target_slot,
+                source_operand: ValueOperand::SlotValue(source_slot),
+                place_index,
+                ..
+            } if target_slot == written_slot
+                && source_slot != written_slot
+                && place_index < MOST_REFILLED_PLACES =>
+            {
+                filled_places |= 1 << place_index;
+            }
+            CodeInstruction::MoveValue {
+                target_slot,
+                source_slot,
+            } if source_slot == written_slot && target_slot != written_slot => break target_slot,
+            _ => return None,
+        }
+        move_index += 1;
+    };
+    // A value of the variable itself would be read from the array that
+    // is being written.
+    let reads_kept = instruction_items[first_index..move_index]
+        .iter()
+        .any(|fill_instruction| {
+            matches!(
+                fill_instruction,
+                CodeInstruction::SetPlace {
+                    source_operand: ValueOperand::SlotValue(source_slot),
+                    ..
+                } if *source_slot == kept_slot
+            )
+        });
+    (move_index > first_index && !reads_kept).then_some(ArrayRefill {
+        kept_slot,
+        fill_count: move_index - first_index,
+        filled_places,
+    })
+}
+
 /// An instruction's operands, in order.
 pub fn list_operands(
     code_instruction: CodeInstruction,

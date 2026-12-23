@@ -13571,6 +13571,14 @@ fn copy_constant_into(
     {
         return;
     }
+    // `$list = []`: a list of its own keeps its room.
+    if let (ScriptValue::ArrayItems(held_array), ScriptValue::ArrayItems(copied_array)) =
+        (&mut *target_cell, copied_value)
+        && copied_array.find_view().count_places() == 0
+        && held_array.empty_list()
+    {
+        return;
+    }
     *target_cell = copied_value.clone();
 }
 

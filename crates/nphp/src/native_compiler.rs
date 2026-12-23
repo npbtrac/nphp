@@ -45,9 +45,9 @@ use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout, InlineSite,
     InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, PlaceItem,
-    SetVariableMap, StoredOperand, ValueOperand, compile_bytecode, find_character_jump,
-    find_jump_target, find_set_variables, find_written_slot, has_turned_sides, list_operands,
-    replace_operand, view_constant,
+    SetVariableMap, StoredOperand, ValueOperand, compile_bytecode, find_array_refill,
+    find_character_jump, find_jump_target, find_set_variables, find_written_slot, has_turned_sides,
+    list_operands, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
@@ -93,22 +93,23 @@ use native_runtime_symbols::{
     NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_TRIGGER_ERROR_ADDRESS, NPHP_CAST_VALUE_ADDRESS,
     NPHP_CHANGE_PATH_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS,
     NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
-    NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
-    NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
-    NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS,
-    NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS,
-    NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
-    NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_OPEN_ITEM_ADDRESS,
-    NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
-    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS,
-    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
-    NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS,
-    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
-    NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS,
-    NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
-    NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_EMPTY_LIST_ADDRESS,
+    NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS,
+    NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS,
+    NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS,
+    NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
+    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
+    NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS,
+    NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
+    NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
+    NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS,
+    NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
+    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS,
+    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
+    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS,
+    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
+    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
     NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
     NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
@@ -5850,6 +5851,26 @@ impl NativeCompiler<'_> {
                         .emit_store_tag(find_tag_field(self.slot_base, target_slot), value_tag);
                     return;
                 }
+                // `$list = []`: a list of the variable's own keeps its
+                // room (`nphp_empty_list`).
+                let done_label = self.code_assembler.create_label();
+                if Self::is_empty_array(bytecode_program, source_operand)
+                    && !self.is_text_free(target_slot)
+                {
+                    let copy_label = self.code_assembler.create_label();
+                    let assembler = &mut self.code_assembler;
+                    assembler
+                        .emit_compare_byte(find_tag_field(self.slot_base, target_slot), ARRAY_TAG);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, copy_label);
+                    assembler.emit_load_effective(
+                        RDI_REGISTER,
+                        find_cell_field(self.slot_base, target_slot),
+                    );
+                    assembler.emit_call_address(NPHP_EMPTY_LIST_ADDRESS);
+                    assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
+                    assembler.place_label(copy_label);
+                }
                 // A string or an array the program never frees.
                 self.emit_operand_address(
                     bytecode_program,
@@ -5867,13 +5888,76 @@ impl NativeCompiler<'_> {
                     CELL_TAG_OFFSET as u8,
                 );
                 self.emit_pair_release(target_slot, (RAX_REGISTER, RCX_REGISTER));
+                self.emit_array_refill(bytecode_program, block_index);
                 let assembler = &mut self.code_assembler;
                 assembler
                     .emit_store_memory(find_cell_field(self.slot_base, target_slot), RAX_REGISTER);
                 assembler
                     .emit_store_memory(find_tag_field(self.slot_base, target_slot), RCX_REGISTER);
+                assembler.place_label(done_label);
             }
         }
+    }
+
+    /// Whether an operand is `[]`, written in the script.
+    fn is_empty_array(bytecode_program: &BytecodeProgram, value_operand: ValueOperand) -> bool {
+        let ValueOperand::ConstantItem(constant_index) = value_operand else {
+            return false;
+        };
+        matches!(
+            bytecode_program.constant_items.get(constant_index as usize),
+            Some(ScriptConstant::ArrayItems(array_value))
+                if array_value.find_view().count_places() == 0
+        )
+    }
+
+    /// Before the copy of an array written in the script (rax its block,
+    /// rcx its type) is stored, when a variable keeps the array and its
+    /// values that are worked out follow ([`find_array_refill`]): takes
+    /// the array the variable holds in the place of the copy when it is
+    /// the one an earlier turn made of the same array and nothing else
+    /// uses it (`nphp_refill_array`). The values are then written where
+    /// they are, and no array is made or freed. The variable has no value
+    /// until the array is moved back to it; nothing reads it before.
+    fn emit_array_refill(&mut self, bytecode_program: &BytecodeProgram, block_index: usize) {
+        let Some(copy_index) = self.instruction_index else {
+            return;
+        };
+        let instruction_items = &bytecode_program.block_items[block_index].instruction_items;
+        let Some(array_refill) = find_array_refill(instruction_items, copy_index) else {
+            return;
+        };
+        // A jump into the steps would find the variable with no value.
+        let move_index = copy_index + 1 + array_refill.fill_count;
+        if !(copy_index + 1..=move_index)
+            .all(|inner_index| self.unjumped_items.get(inner_index) == Some(&true))
+        {
+            return;
+        }
+        let kept_cell = find_cell_field(self.slot_base, array_refill.kept_slot);
+        let kept_tag = find_tag_field(self.slot_base, array_refill.kept_slot);
+        let store_label = self.code_assembler.create_label();
+        let taken_label = self.code_assembler.create_label();
+        let assembler = &mut self.code_assembler;
+        assembler.emit_compare_byte(kept_tag, ARRAY_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, store_label);
+        // The copy's block and type, kept over the call.
+        assembler.emit_bytes(&[0x50, 0x51]); // push rax; push rcx
+        assembler.emit_load_effective(RDI_REGISTER, kept_cell);
+        assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
+        assembler.emit_load_constant(RDX_REGISTER, array_refill.filled_places as i64);
+        assembler.emit_call_address(NPHP_REFILL_ARRAY_ADDRESS);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, taken_label);
+        assembler.emit_bytes(&[0x59, 0x58]); // pop rcx; pop rax
+        assembler.emit_jump(store_label);
+        assembler.place_label(taken_label);
+        // rax is the variable's array: its type with it, and the
+        // variable left with no value.
+        assembler.emit_bytes(&[0x59, 0x59]); // pop rcx; pop rcx
+        assembler.emit_load_memory(RCX_REGISTER, kept_tag);
+        assembler.emit_store_tag(kept_tag, UNSET_TAG);
+        assembler.place_label(store_label);
     }
 
     /// `(int)` and the other casts. `(int)` of a whole number or of a float

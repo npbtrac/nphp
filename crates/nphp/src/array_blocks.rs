@@ -50,6 +50,9 @@ const MOST_ROOM: u64 = 1 << 30;
 const MOST_BYTE_ROOM: u32 = 128;
 /// What an array with no key has as its next one.
 const NO_NEXT_KEY: i64 = i64::MIN;
+/// The most room of a list that [`ArrayValue::empty_list`] keeps: 1,056
+/// bytes with its header.
+const MOST_KEPT_ROOM: u32 = 64;
 
 pub const ARRAY_HEADER_SIZE: usize = 32;
 pub const ARRAY_ITEM_SIZE: usize = 16;
@@ -756,6 +759,39 @@ impl ArrayValue {
     #[inline(always)]
     pub fn is_unshared(&self) -> bool {
         self.find_view().find_header().use_count == 1
+    }
+
+    /// `$list = []` for a list nothing else uses, with room for
+    /// [`MOST_KEPT_ROOM`] values at most: its values are let go of and its
+    /// room stays, for the values the script gives it next. `false`, with
+    /// nothing done, for any other array.
+    #[inline(always)]
+    pub fn empty_list(&mut self) -> bool {
+        // Safety: the header and the used places of an array of the
+        // caller's own; each value is taken once, when the list has no
+        // place any more.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if (*array_header).use_count != 1
+                || (*array_header).block_form != LIST_FORM
+                || (*array_header).room_count > MOST_KEPT_ROOM
+            {
+                return false;
+            }
+            let used_count = (*array_header).used_count as usize;
+            (*array_header).element_count = 0;
+            (*array_header).used_count = 0;
+            (*array_header).pointer_place = 0;
+            (*array_header).next_key = NO_NEXT_KEY;
+            let item_start = self.find_view().find_items();
+            for place_index in 0..used_count {
+                let item_address = item_start.add(place_index);
+                if (*item_address).is_block() {
+                    drop(item_address.read());
+                }
+            }
+        }
+        true
     }
 
     /// Keeps `key_text` for the string key at a place, in the place of
