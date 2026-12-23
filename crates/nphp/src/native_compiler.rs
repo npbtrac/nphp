@@ -4048,6 +4048,7 @@ impl NativeCompiler<'_> {
             CodeInstruction::StartDefault {
                 parameter_slot,
                 cache_index,
+                is_left_out,
                 target_index,
             } => {
                 // A value the call gave, or one kept from the first time.
@@ -4056,12 +4057,19 @@ impl NativeCompiler<'_> {
                 let slot_base = self.slot_base;
                 let assembler = &mut self.code_assembler;
                 let first_label = assembler.create_label();
-                assembler.emit_compare_byte(find_tag_field(slot_base, parameter_slot), UNSET_TAG);
-                assembler.emit_jump_if(NOT_EQUAL_CONDITION, target_label);
+                if !is_left_out {
+                    assembler
+                        .emit_compare_byte(find_tag_field(slot_base, parameter_slot), UNSET_TAG);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, target_label);
+                }
                 assembler.emit_compare_byte(cache_field + CELL_TAG_OFFSET, UNSET_TAG);
                 assembler.emit_jump_if(EQUAL_CONDITION, first_label);
                 assembler.emit_load_memory(RAX_REGISTER, cache_field);
                 assembler.emit_load_memory(RCX_REGISTER, cache_field + CELL_TAG_OFFSET);
+                if is_left_out {
+                    self.emit_pair_release(parameter_slot, (RAX_REGISTER, RCX_REGISTER));
+                }
+                let assembler = &mut self.code_assembler;
                 assembler
                     .emit_store_memory(find_cell_field(slot_base, parameter_slot), RAX_REGISTER);
                 assembler

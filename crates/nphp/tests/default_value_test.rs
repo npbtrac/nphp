@@ -1589,3 +1589,119 @@ fn refuse_what_is_not_there() {
         );
     }
 }
+
+/// A default value or a changed array that fails in a call whose body is
+/// copied: PHP's messages, lines and stack traces, as of any call.
+#[test]
+fn stop_copied_calls() {
+    for (test_name, script_text, output_text) in [
+        (
+            "copied-missing-constant",
+            r#"<?php
+function f1($a, $b = 1 + MISSING_ONE) { return $a + $b; }
+echo f1(1, 2), "\n";
+echo f1('some text', 4);"#,
+            r"3
+
+Fatal error: Uncaught TypeError: Unsupported operand types: string + int in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(4): f1('some text', 4)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+",
+        ),
+        (
+            "copied-own-line",
+            r#"<?php
+function f1($a,
+   $b = 1 + MISSING_ONE,
+   $c = 4) { return $a + $b; }
+echo f1(1, 2), "\n";
+echo
+  f1(
+  7);"#,
+            r#"3
+
+Fatal error: Uncaught Error: Undefined constant "MISSING_ONE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(7): f1(7)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "copied-divided-by-zero",
+            r#"<?php
+const Z = 0;
+function f1($a, $b = 5 % Z) { return $a + $b; }
+function f2($a) { return f1($a) + f1($a, 2); }
+echo f1(1, 2), "\n";
+echo f2([1]);"#,
+            r"3
+
+Fatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f1(Array)
+#1 ROOT/main.php(6): f2(Array)
+#2 {main}
+  thrown in ROOT/main.php on line 3
+",
+        ),
+        (
+            "copied-full-list",
+            r#"<?php
+const W = 'txt';
+function f1($a, $l = W) { $l[] = $a; return $l; }
+function f2($a, $l = W) { $l['x']['y'] = $a; return $l; }
+function f3($l, $v) { $l[] = $v; return count($l); }
+echo f3(false, 1), f3(null, 1), "\n";
+echo f3([PHP_INT_MAX => 1], 5);"#,
+            r"
+Deprecated: Automatic conversion of false to array is deprecated in ROOT/main.php on line 5
+11
+
+Fatal error: Uncaught Error: Cannot add element to the array as the next element is already occupied in ROOT/main.php:5
+Stack trace:
+#0 ROOT/main.php(7): f3(Array, 5)
+#1 {main}
+  thrown in ROOT/main.php on line 5
+",
+        ),
+        (
+            "copied-changed-text",
+            r"<?php
+const W = 'txt';
+function f1($a, $l = W) { $l[] = $a; return $l; }
+echo f1(3);",
+            r"
+Fatal error: Uncaught Error: [] operator not supported for strings in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f1(3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+",
+        ),
+        (
+            "copied-wrong-text",
+            r#"<?php
+function f1($a, $b = 'q' * 3, $c = 2) { $a[$b] = $c; return $a; }
+$k = f1([], 3);
+echo count($k), "\n";
+$k = f1([]);"#,
+            r"1
+
+Fatal error: Uncaught TypeError: Unsupported operand types: string * int in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(5): f1(Array)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+",
+        ),
+    ] {
+        check_answer(
+            test_name,
+            &[("main.php", script_text)],
+            (FAILURE_EXIT_CODE, output_text, ""),
+        );
+    }
+}

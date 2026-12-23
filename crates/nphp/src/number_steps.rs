@@ -1196,6 +1196,11 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
             | RunInstruction::ArithmeticConstant { .. }
             | RunInstruction::JumpJoinedText { .. }
             | RunInstruction::JumpTwice { .. }
+            | RunInstruction::FillKeptSlot {
+                is_left_out: true,
+                ..
+            }
+            | RunInstruction::GeneralStep(CodeInstruction::KeepDefault { .. })
             | RunInstruction::JumpLoopEnd {
                 is_turning: false,
                 ..
@@ -3754,6 +3759,30 @@ fn run_aside_step(
         } => {
             copy_constant_into(slot_cells, constant_values, target_slot, constant_index);
             return (next_index as usize).checked_sub(aside_source.first_index);
+        }
+        // A default value kept from an earlier call, or the steps that
+        // work it out.
+        RunInstruction::FillKeptSlot {
+            parameter_slot,
+            cache_index,
+            is_left_out: true,
+            target_index,
+        } => {
+            let is_kept = take_cached(
+                slot_cells,
+                aside_source.cached_items,
+                u16::try_from(parameter_slot).ok()?,
+                cache_index,
+            );
+            (is_kept, target_index as usize, own_index + 1)
+        }
+        // Nothing for a string or an array, which no call keeps.
+        RunInstruction::GeneralStep(CodeInstruction::KeepDefault { parameter_slot, .. }) => {
+            return matches!(
+                slot_cells[parameter_slot as usize],
+                ScriptValue::TextString(_) | ScriptValue::ArrayItems(_)
+            )
+            .then_some(step_index + 1);
         }
         RunInstruction::JoinTextSlot {
             target_slot,

@@ -3525,6 +3525,7 @@ enum RunInstruction {
     FillKeptSlot {
         parameter_slot: u32,
         cache_index: u32,
+        is_left_out: bool,
         target_index: u32,
     },
     /// [`CodeInstruction::CallFound`] of one of nphp's own functions
@@ -5249,8 +5250,9 @@ impl<'run> ScriptInterpreter<'run> {
             RunInstruction::FillKeptSlot {
                 parameter_slot,
                 cache_index,
+                is_left_out,
                 target_index,
-            } if self.fill_kept_default(parameter_slot, cache_index) => {
+            } if self.fill_kept_default(parameter_slot, cache_index, is_left_out) => {
                 return target_index as usize;
             }
             _ => {}
@@ -5277,11 +5279,18 @@ impl<'run> ScriptInterpreter<'run> {
     /// kept from an earlier call, given here. `false` leaves its default
     /// value to be worked out.
     #[inline]
-    fn fill_kept_default(&mut self, parameter_slot: u32, cache_index: u32) -> bool {
-        if matches!(
-            self.slot_cells[parameter_slot as usize],
-            ScriptValue::NoValue
-        ) {
+    fn fill_kept_default(
+        &mut self,
+        parameter_slot: u32,
+        cache_index: u32,
+        is_left_out: bool,
+    ) -> bool {
+        if is_left_out
+            || matches!(
+                self.slot_cells[parameter_slot as usize],
+                ScriptValue::NoValue
+            )
+        {
             let Some(kept_value) = &self.constant_cache_items[cache_index as usize] else {
                 return false;
             };
@@ -9038,9 +9047,10 @@ impl<'run> ScriptInterpreter<'run> {
             CodeInstruction::StartDefault {
                 parameter_slot,
                 cache_index,
+                is_left_out,
                 target_index,
             } => {
-                if self.fill_kept_default(parameter_slot, cache_index) {
+                if self.fill_kept_default(parameter_slot, cache_index, is_left_out) {
                     *instruction_index = target_index as usize;
                 }
                 Ok(())
@@ -18353,10 +18363,12 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
         CodeInstruction::StartDefault {
             parameter_slot,
             cache_index,
+            is_left_out,
             target_index,
         } => RunInstruction::FillKeptSlot {
             parameter_slot,
             cache_index,
+            is_left_out,
             target_index,
         },
         CodeInstruction::ReturnValue {

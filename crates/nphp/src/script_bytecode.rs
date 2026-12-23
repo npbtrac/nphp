@@ -539,10 +539,13 @@ pub enum CodeInstruction {
     /// The start of a default value that is worked out: goes to
     /// `target_index` when the call gave the parameter `parameter_slot` a
     /// value, and when `cache_index` keeps the default value, which the
-    /// parameter gets. The steps up to there work it out.
+    /// parameter gets. The steps up to there work it out. In a call whose
+    /// body is copied, the call gave no value (`is_left_out`), whatever
+    /// the slot has from the copy's last turn.
     StartDefault {
         parameter_slot: u32,
         cache_index: u32,
+        is_left_out: bool,
         target_index: u32,
     },
     /// The end of a default value that was worked out, in
@@ -982,6 +985,7 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
                     .iter()
                     .map(|function_parameter| function_parameter.default_value.clone())
                     .collect(),
+                cache_items: vec![None; function_body.parameter_items.len()],
                 required_count: function_body.count_required(),
             })
         })
@@ -1021,7 +1025,7 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         block_compiler.unset_scope = function_body.unset_scope.clone();
         block_compiler.current_file_index = function_body.file_index;
         block_compiler.current_frame_index = frame_index as u32;
-        block_compiler.compile_defaults(&function_body.parameter_items);
+        block_compiler.compile_defaults(function_index as u32, &function_body.parameter_items);
         block_compiler.is_compiling_body = true;
         block_compiler.compile_statement_list(&function_body.statement_list);
         block_compiler.is_compiling_body = false;
@@ -1205,6 +1209,10 @@ struct CalledFunction {
     parameter_names: Vec<String>,
     /// The default value of each, if it has one.
     default_values: Vec<Option<ScriptExpression>>,
+    /// Where the default value of each that is worked out is kept, once a
+    /// block works it out: one place, for the function's own block and for
+    /// the calls that are copied.
+    cache_items: Vec<Option<u32>>,
     /// How many of the first ones a call must give a value.
     required_count: usize,
 }
@@ -1241,14 +1249,28 @@ struct InlineBody {
     /// How many of them are variables.
     variable_count: u32,
     parameter_count: u32,
-    /// The default value of each parameter, by index, when it is one
-    /// written in the script: a call that needs another isn't copied.
-    default_items: Vec<Option<ValueOperand>>,
+    /// The default value of each parameter, by index.
+    default_items: Vec<InlineDefault>,
     /// Whether the body changes each parameter, by index.
     written_parameter_items: Vec<bool>,
+    /// The variables that hold an array the body made or changed, when it
+    /// ends: a copy lets go of them there, as the end of a call does.
+    released_slots: Vec<u32>,
     /// Whether the body jumps, or has a `return` before its end: then
     /// each `return` is a copy and a jump to the copy's end.
     has_paths: bool,
+}
+
+/// The default value of a parameter, for a call that is copied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum InlineDefault {
+    /// The parameter has none, or one too long to copy: a call that needs
+    /// it isn't copied.
+    NoValue,
+    /// One written in the script.
+    WrittenValue(ValueOperand),
+    /// One worked out where the call is copied.
+    WorkedOut,
 }
 
 impl CalledFunction {
@@ -1302,24 +1324,31 @@ impl ArgumentPlaces {
 
 impl InlineBody {
     /// Whether the parameters from `argument_count` on all have a default
-    /// value written in the script: a call with that many values can be
-    /// copied.
+    /// value: a call with that many values can be copied.
     fn has_defaults_from(&self, argument_count: usize) -> bool {
         self.default_items
             .get(argument_count..)
-            .is_none_or(|default_items| default_items.iter().all(Option::is_some))
+            .is_none_or(|default_items| !default_items.contains(&InlineDefault::NoValue))
     }
 
-    /// The same, of the parameters a call with names gives no value.
+    /// The same, of the parameters a call with names gives no value. One
+    /// left out before the last value given must have a written one: a
+    /// stack trace shows it.
     fn has_defaults_for(&self, argument_places: &ArgumentPlaces) -> bool {
         self.default_items
             .iter()
             .enumerate()
             .all(|(parameter_index, default_item)| {
-                default_item.is_some()
-                    || argument_places
-                        .position_items
-                        .contains(&(parameter_index as u32))
+                argument_places
+                    .position_items
+                    .contains(&(parameter_index as u32))
+                    || match default_item {
+                        InlineDefault::NoValue => false,
+                        InlineDefault::WrittenValue(_) => true,
+                        InlineDefault::WorkedOut => {
+                            parameter_index >= argument_places.argument_count as usize
+                        }
+                    }
             })
     }
 }
@@ -1396,6 +1425,15 @@ fn find_inline_bodies(
                             CodeInstruction::PrintText { .. }
                                 | CodeInstruction::EchoValue { .. }
                                 | CodeInstruction::PathKey { .. }
+                                | CodeInstruction::CountArguments { .. }
+                                | CodeInstruction::WriteOffset {
+                                    result_slot: NO_RESULT_SLOT,
+                                    ..
+                                }
+                                | CodeInstruction::ChangePath {
+                                    result_slot: NO_RESULT_SLOT,
+                                    ..
+                                }
                         )
                 }
             };
@@ -1431,9 +1469,17 @@ fn find_inline_bodies(
                 },
             );
             let mut written_parameter_items = vec![false; parameter_count];
+            let mut released_slots = Vec::new();
             for &code_instruction in &code_block.instruction_items {
                 let step_slot = match code_instruction {
                     CodeInstruction::StepInto { variable_slot, .. } => Some(variable_slot),
+                    CodeInstruction::WriteOffset { container_slot, .. }
+                    | CodeInstruction::ChangePath { container_slot, .. } => {
+                        if !released_slots.contains(&container_slot) {
+                            released_slots.push(container_slot);
+                        }
+                        Some(container_slot)
+                    }
                     _ => None,
                 };
                 for written_slot in [find_written_slot(code_instruction), step_slot]
@@ -1451,7 +1497,10 @@ fn find_inline_bodies(
                 .parameter_items
                 .iter()
                 .map(|function_parameter| {
-                    block_compiler.find_written_default(function_parameter.default_value.as_ref()?)
+                    let default_value = function_parameter.default_value.as_ref();
+                    default_value.map_or(InlineDefault::NoValue, |default_value| {
+                        block_compiler.find_inline_default(default_value)
+                    })
                 })
                 .collect();
             Some(InlineBody {
@@ -1463,6 +1512,7 @@ fn find_inline_bodies(
                 parameter_count: parameter_count as u32,
                 default_items,
                 written_parameter_items,
+                released_slots,
                 has_paths,
             })
         })
@@ -1519,6 +1569,28 @@ fn list_read_slots(code_instruction: CodeInstruction) -> [Option<u32>; JOINED_PA
         } => (read_slot(container_operand), None),
         CodeInstruction::PathKey { key_operand } => (key_operand.and_then(read_slot), None),
         CodeInstruction::CountItems { source_operand, .. } => (read_slot(source_operand), None),
+        CodeInstruction::ChangePath {
+            container_slot,
+            stored_operand,
+            ..
+        } => (
+            Some(container_slot),
+            read_slot(stored_operand.find_operand()),
+        ),
+        CodeInstruction::WriteOffset {
+            container_slot,
+            key_operand,
+            stored_operand,
+            ..
+        } => {
+            let mut read_slots = [None; JOINED_PART_COUNT];
+            read_slots[..3].copy_from_slice(&[
+                Some(container_slot),
+                read_slot(key_operand),
+                read_slot(stored_operand.find_operand()),
+            ]);
+            return read_slots;
+        }
         CodeInstruction::JumpIfCompare {
             left_operand,
             right_operand,
@@ -1873,15 +1945,63 @@ fn change_target(code_instruction: CodeInstruction, target_slot: u32) -> Option<
     Some(changed_instruction)
 }
 
-/// An instruction of a copied body, with its slots moved: the
-/// function's slot `n` is the caller's `slot_offset + n`, and an operand
-/// is what `move_operand` gives for it (a parameter may read the value
-/// passed where it is).
-fn move_slots(
-    code_instruction: CodeInstruction,
+/// How the instructions of a function's body are copied for one call.
+struct CopiedCall {
+    /// The function's slot `n` is the caller's `slot_offset + n`.
     slot_offset: u32,
-    move_operand: &dyn Fn(ValueOperand) -> ValueOperand,
-) -> CodeInstruction {
+    argument_count: u32,
+    /// Where the value of each parameter is, for an instruction that reads
+    /// it: a value the call passes may be read where it is.
+    parameter_operands: Vec<ValueOperand>,
+    /// The same, with whole numbers as constant items.
+    stored_operands: Vec<ValueOperand>,
+}
+
+impl CopiedCall {
+    fn move_operand(&self, value_operand: ValueOperand) -> ValueOperand {
+        self.move_from(value_operand, &self.parameter_operands)
+    }
+
+    fn move_stored(&self, stored_operand: StoredOperand) -> StoredOperand {
+        match self.move_from(stored_operand.find_operand(), &self.stored_operands) {
+            ValueOperand::SlotValue(slot_index) => StoredOperand::SlotValue(slot_index),
+            ValueOperand::ConstantItem(constant_index) => {
+                StoredOperand::ConstantItem(constant_index)
+            }
+            ValueOperand::ConstantValue(_) => stored_operand,
+        }
+    }
+
+    fn move_part(&self, part_operand: PartOperand) -> PartOperand {
+        part_operand
+            .find_operand()
+            .and_then(|value_operand| {
+                PartOperand::create_part(self.move_from(value_operand, &self.stored_operands))
+            })
+            .unwrap_or(part_operand)
+    }
+
+    fn move_from(
+        &self,
+        value_operand: ValueOperand,
+        parameter_operands: &[ValueOperand],
+    ) -> ValueOperand {
+        match value_operand {
+            ValueOperand::SlotValue(slot_index) => parameter_operands
+                .get(slot_index as usize)
+                .copied()
+                .unwrap_or(ValueOperand::SlotValue(slot_index + self.slot_offset)),
+            other_operand => other_operand,
+        }
+    }
+}
+
+/// An instruction of a copied body, with its slots moved
+/// ([`CopiedCall`]); `func_num_args()` is a number known here.
+fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> CodeInstruction {
+    let slot_offset = copied_call.slot_offset;
+    let move_operand = |value_operand| copied_call.move_operand(value_operand);
+    let move_stored = |stored_operand| copied_call.move_stored(stored_operand);
     match code_instruction {
         CodeInstruction::EchoValue { echo_operand } => CodeInstruction::EchoValue {
             echo_operand: move_operand(echo_operand),
@@ -1934,12 +2054,7 @@ fn move_slots(
             part_items,
         } => CodeInstruction::JoinParts {
             target_slot: target_slot + slot_offset,
-            part_items: part_items.map(|part_operand| {
-                part_operand
-                    .find_operand()
-                    .and_then(|value_operand| PartOperand::create_part(move_operand(value_operand)))
-                    .unwrap_or(part_operand)
-            }),
+            part_items: part_items.map(|part_operand| copied_call.move_part(part_operand)),
         },
         CodeInstruction::ReadOffset {
             target_slot,
@@ -2066,6 +2181,38 @@ fn move_slots(
             condition_operand: move_operand(condition_operand),
             jump_when,
             target_index,
+        },
+        CodeInstruction::CountArguments { target_slot, .. } => CodeInstruction::CopyValue {
+            target_slot: target_slot + slot_offset,
+            source_operand: ValueOperand::ConstantValue(i64::from(copied_call.argument_count)),
+        },
+        CodeInstruction::WriteOffset {
+            result_slot,
+            container_slot,
+            key_operand,
+            stored_operand,
+            is_moved,
+        } => CodeInstruction::WriteOffset {
+            result_slot,
+            container_slot: container_slot + slot_offset,
+            key_operand: move_operand(key_operand),
+            stored_operand: move_stored(stored_operand),
+            is_moved,
+        },
+        CodeInstruction::ChangePath {
+            result_slot,
+            container_slot,
+            stored_operand,
+            path_action,
+            key_count,
+            is_moved,
+        } => CodeInstruction::ChangePath {
+            result_slot,
+            container_slot: container_slot + slot_offset,
+            stored_operand: move_stored(stored_operand),
+            path_action,
+            key_count,
+            is_moved,
         },
         other_instruction => other_instruction,
     }
@@ -2225,20 +2372,34 @@ impl BlockCompiler {
             );
             given_operands[argument_index] = Some(ValueOperand::SlotValue(parameter_slot));
         }
-        // The parameters the call gives no value have their default ones,
-        // which are written in the script.
+        // The parameters the call gives no value have their default ones.
+        let inline_site = self.inline_site_items.len() as u32 + 1;
         let mut parameter_operands: Vec<ValueOperand> = Vec::with_capacity(argument_items.len());
         for (parameter_index, given_operand) in given_operands.into_iter().enumerate() {
-            let default_operand = || {
-                inline_body.default_items[parameter_index]
-                    .expect("a call that needs another default value isn't copied")
-            };
-            let parameter_operand = given_operand.unwrap_or_else(default_operand);
-            if given_operand.is_some() || !inline_body.written_parameter_items[parameter_index] {
-                parameter_operands.push(parameter_operand);
+            if let Some(given_operand) = given_operand {
+                parameter_operands.push(given_operand);
                 continue;
             }
             let parameter_slot = slot_offset + parameter_index as u32;
+            let parameter_operand = match inline_body.default_items[parameter_index] {
+                InlineDefault::WrittenValue(default_operand) => default_operand,
+                InlineDefault::WorkedOut => {
+                    self.copy_default(
+                        (inline_body.function_index, parameter_index),
+                        inline_site,
+                        parameter_slot,
+                    );
+                    parameter_operands.push(ValueOperand::SlotValue(parameter_slot));
+                    continue;
+                }
+                InlineDefault::NoValue => {
+                    unreachable!("a call that needs another default value isn't copied")
+                }
+            };
+            if !inline_body.written_parameter_items[parameter_index] {
+                parameter_operands.push(parameter_operand);
+                continue;
+            }
             self.emit_instruction(
                 CodeInstruction::CopyValue {
                     target_slot: parameter_slot,
@@ -2248,31 +2409,29 @@ impl BlockCompiler {
             );
             parameter_operands.push(ValueOperand::SlotValue(parameter_slot));
         }
-        // The parts of a string have no room for a whole number.
+        // The parts of a string, and what an array's element gets, have no
+        // room for a whole number.
+        let mut stored_operands = parameter_operands.clone();
         if inline_body
             .instruction_items
             .iter()
-            .any(|code_instruction| matches!(code_instruction, CodeInstruction::JoinParts { .. }))
+            .any(|code_instruction| {
+                matches!(
+                    code_instruction,
+                    CodeInstruction::JoinParts { .. }
+                        | CodeInstruction::WriteOffset { .. }
+                        | CodeInstruction::ChangePath { .. }
+                )
+            })
         {
-            for parameter_operand in &mut parameter_operands {
-                if let ValueOperand::ConstantValue(integer_value) = *parameter_operand {
-                    *parameter_operand = ValueOperand::ConstantItem(
+            for stored_operand in &mut stored_operands {
+                if let ValueOperand::ConstantValue(integer_value) = *stored_operand {
+                    *stored_operand = ValueOperand::ConstantItem(
                         self.find_constant_index(ScriptConstant::IntegerNumber(integer_value)),
                     );
                 }
             }
         }
-        let move_operand = |value_operand: ValueOperand| match value_operand {
-            ValueOperand::SlotValue(slot_index)
-                if (slot_index as usize) < parameter_operands.len() =>
-            {
-                parameter_operands[slot_index as usize]
-            }
-            ValueOperand::SlotValue(slot_index) => {
-                ValueOperand::SlotValue(slot_index + slot_offset)
-            }
-            other_operand => other_operand,
-        };
         let mut return_operand = self.add_constant(ScriptConstant::NullValue);
         let mut last_written_index = None;
         // A stack trace shows the values up to the last one given.
@@ -2285,14 +2444,15 @@ impl BlockCompiler {
             slot_offset,
             parameter_operands: site_operands,
         });
-        let inline_site = self.inline_site_items.len() as u32;
+        let copied_call = CopiedCall {
+            slot_offset,
+            argument_count: argument_places.argument_count,
+            parameter_operands,
+            stored_operands,
+        };
         if inline_body.has_paths {
-            self.copy_body_paths(
-                inline_body,
-                (slot_offset, &move_operand),
-                inline_site,
-                target_slot,
-            );
+            self.copy_body_paths(inline_body, &copied_call, inline_site, target_slot);
+            self.release_body_arrays(inline_body, slot_offset);
             return;
         }
         for (&code_instruction, &instruction_place) in inline_body
@@ -2300,7 +2460,7 @@ impl BlockCompiler {
             .iter()
             .zip(&inline_body.place_items)
         {
-            match move_slots(code_instruction, slot_offset, &move_operand) {
+            match move_slots(code_instruction, &copied_call) {
                 CodeInstruction::ReturnValue {
                     return_operand: given_operand,
                 } => return_operand = given_operand,
@@ -2328,6 +2488,7 @@ impl BlockCompiler {
                 change_target(self.instruction_items[last_index], target_slot)
         {
             self.instruction_items[last_index] = retargeted_instruction;
+            self.release_body_arrays(inline_body, slot_offset);
             return;
         }
         self.emit_instruction(
@@ -2337,11 +2498,86 @@ impl BlockCompiler {
             },
             InstructionPlace::default(),
         );
+        self.release_body_arrays(inline_body, slot_offset);
+    }
+
+    /// The end of a copied body: the arrays its variables hold go, as they
+    /// do when a call ends.
+    fn release_body_arrays(&mut self, inline_body: &InlineBody, slot_offset: u32) {
+        for &released_slot in &inline_body.released_slots {
+            self.emit_instruction(
+                CodeInstruction::UnsetSlot {
+                    variable_slot: released_slot + slot_offset,
+                },
+                InstructionPlace::default(),
+            );
+        }
+    }
+
+    /// The default value of a parameter (a function and the parameter, by
+    /// index) in `parameter_slot`, where a call is copied as `inline_site`.
+    fn copy_default(
+        &mut self,
+        (function_index, parameter_index): (u32, usize),
+        inline_site: u32,
+        parameter_slot: u32,
+    ) {
+        let default_value = self.called_function_items[function_index as usize]
+            .as_ref()
+            .and_then(|called_function| called_function.default_values[parameter_index].clone())
+            .expect("the parameter has a default value");
+        let start_index = self.instruction_items.len();
+        self.work_out_default(
+            (function_index, parameter_index),
+            &default_value,
+            (parameter_slot, true),
+        );
+        for instruction_place in &mut self.place_items[start_index..] {
+            instruction_place.inline_site = inline_site;
+        }
+    }
+
+    /// The steps that work a parameter's default value out, once for the
+    /// calls that may keep it. `is_left_out`: the call gave it no value.
+    fn work_out_default(
+        &mut self,
+        (function_index, parameter_index): (u32, usize),
+        default_value: &ScriptExpression,
+        (parameter_slot, is_left_out): (u32, bool),
+    ) {
+        let new_index = self.constant_site_count;
+        let cache_index = *self.called_function_items[function_index as usize]
+            .as_mut()
+            .expect("a function with a parameter has a body")
+            .cache_items[parameter_index]
+            .get_or_insert(new_index);
+        if cache_index == new_index {
+            self.constant_site_count += 1;
+        }
+        let start_index = self.emit_instruction(
+            CodeInstruction::StartDefault {
+                parameter_slot,
+                cache_index,
+                is_left_out,
+                target_index: 0,
+            },
+            InstructionPlace::default(),
+        );
+        self.compile_into(default_value, parameter_slot);
+        self.emit_instruction(
+            CodeInstruction::KeepDefault {
+                parameter_slot,
+                cache_index,
+            },
+            InstructionPlace::default(),
+        );
+        let next_index = self.instruction_items.len() as u32;
+        self.patch_jump(start_index, next_index);
     }
 
     /// The start of a function's block: the default value of each of its
     /// parameters that has one, for the calls that give it none.
-    fn compile_defaults(&mut self, parameter_items: &[FunctionParameter]) {
+    fn compile_defaults(&mut self, function_index: u32, parameter_items: &[FunctionParameter]) {
         for (parameter_index, function_parameter) in parameter_items.iter().enumerate() {
             let Some(default_value) = &function_parameter.default_value else {
                 continue;
@@ -2357,45 +2593,41 @@ impl BlockCompiler {
                 );
                 continue;
             }
-            let cache_index = self.constant_site_count;
-            self.constant_site_count += 1;
-            let start_index = self.emit_instruction(
-                CodeInstruction::StartDefault {
-                    parameter_slot,
-                    cache_index,
-                    target_index: 0,
-                },
-                InstructionPlace::default(),
+            self.work_out_default(
+                (function_index, parameter_index),
+                default_value,
+                (parameter_slot, false),
             );
-            self.compile_into(default_value, parameter_slot);
-            self.emit_instruction(
-                CodeInstruction::KeepDefault {
-                    parameter_slot,
-                    cache_index,
-                },
-                InstructionPlace::default(),
-            );
-            let next_index = self.instruction_items.len() as u32;
-            self.patch_jump(start_index, next_index);
         }
     }
 
     /// The value of a parameter's default value, when it is written in the
     /// script or worked out from what is.
     fn find_written_default(&mut self, default_value: &ScriptExpression) -> Option<ValueOperand> {
-        let instruction_count = self.instruction_items.len();
+        match self.find_inline_default(default_value) {
+            InlineDefault::WrittenValue(default_operand) => Some(default_operand),
+            _ => None,
+        }
+    }
+
+    /// How a call that is copied gets a parameter's default value.
+    fn find_inline_default(&mut self, default_value: &ScriptExpression) -> InlineDefault {
+        let start_count = self.instruction_items.len();
         let (slot_count, site_count) = (self.slot_count, self.constant_site_count);
         let compiled_value = self.compile_value(default_value);
-        if self.instruction_items.len() == instruction_count
-            && !matches!(compiled_value.value_operand, ValueOperand::SlotValue(_))
-        {
-            return Some(compiled_value.value_operand);
+        let step_count = self.instruction_items.len() - start_count;
+        if step_count == 0 && !matches!(compiled_value.value_operand, ValueOperand::SlotValue(_)) {
+            return InlineDefault::WrittenValue(compiled_value.value_operand);
         }
-        self.instruction_items.truncate(instruction_count);
-        self.place_items.truncate(instruction_count);
+        self.instruction_items.truncate(start_count);
+        self.place_items.truncate(start_count);
         self.slot_count = slot_count;
         self.constant_site_count = site_count;
-        None
+        if step_count <= MAX_INLINE_SIZE {
+            InlineDefault::WorkedOut
+        } else {
+            InlineDefault::NoValue
+        }
     }
 
     /// A call of the program's function `function_index`, which a call's
@@ -2701,7 +2933,7 @@ impl BlockCompiler {
     fn copy_body_paths(
         &mut self,
         inline_body: &InlineBody,
-        (slot_offset, move_operand): (u32, &dyn Fn(ValueOperand) -> ValueOperand),
+        copied_call: &CopiedCall,
         inline_site: u32,
         target_slot: u32,
     ) {
@@ -2733,7 +2965,7 @@ impl BlockCompiler {
                 ..instruction_place
             };
             end_place = copy_place;
-            match move_slots(code_instruction, slot_offset, move_operand) {
+            match move_slots(code_instruction, copied_call) {
                 CodeInstruction::ReturnValue { return_operand } => {
                     self.emit_instruction(
                         CodeInstruction::CopyValue {

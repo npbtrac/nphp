@@ -211,7 +211,14 @@ if the `if` held that test; `add_scaled()` puts its sum straight into
 - its body reads no variable before giving it a value, so no failure
   names one of its variables;
 - the call passes one value for each parameter, or leaves out only those
-  whose default value is written in the script.
+  with a default value of at most 16 instructions. One that is worked out
+  (`$size = LIMIT * 2`) is worked out where the call is, and kept in the
+  same place as for the function's own block, so a warning it gives comes
+  once, as in PHP.
+
+Since epic 19 a body may also change arrays (`$list[] = $value`): those its
+variables hold go at the copy's end, as they do when a call ends. And
+`func_num_args()` in a copy is a number.
 
 A parameter the body never changes reads the value passed where it is,
 when nothing can change that value before the body runs (a constant, a
