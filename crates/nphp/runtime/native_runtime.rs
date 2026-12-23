@@ -1848,8 +1848,16 @@ pub unsafe extern "C" fn nphp_join_number(
         // the block's own room, are nobody's.
         if (right_number as u64) < 10_000 {
             let (digit_bytes, digit_count) = value_rules::pack_short_number(right_number as u32);
-            let text_block =
-                take_joined_block(target_cell, held_block, (left_length + digit_count) as u64);
+            let joined_length = (left_length + digit_count) as u64;
+            // As long as the string it holds alone: the bytes change,
+            // and nothing else (most numbers of a loop have as many
+            // digits as the one before).
+            let text_block = if !held_block.is_null() && (*held_block).text_length == joined_length
+            {
+                held_block
+            } else {
+                take_joined_block(target_cell, held_block, joined_length)
+            };
             if text_block.is_null() {
                 return 1;
             }

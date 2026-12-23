@@ -254,6 +254,8 @@ pub const FAILED_CALL_TAG: u8 = 0x7F;
 pub const STATIC_COUNT: u64 = u64::MAX;
 /// How many bytes are before a string's own in its block.
 pub const TEXT_HEADER_SIZE: u64 = 24;
+/// Where a string's block keeps its own size, header included.
+pub const TEXT_SIZE_OFFSET: u64 = 16;
 
 /// The most bytes the strings of one run may hold together: past it, the
 /// script stops with an error instead of running out of memory.

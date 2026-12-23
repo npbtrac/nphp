@@ -443,6 +443,11 @@ impl<'array> ArrayView<'array> {
             let place_index = usize::try_from(key_number as u64).ok()?;
             return self.find_place_value(place_index).map(|_| place_index);
         }
+        // Nothing is found in an array that has nothing: no key is hashed
+        // for it (`isset` and `??` on an array just made, or emptied).
+        if array_header.element_count == 0 {
+            return None;
+        }
         self.find_table_place(array_key)
     }
 

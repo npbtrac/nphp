@@ -15,7 +15,7 @@
 //! is also built into nphp for its tests: it uses only `core`.
 
 pub use crate::native_layout::TEXT_HEADER_SIZE;
-use crate::native_layout::{MAX_TEXT_TOTAL, STATIC_COUNT};
+use crate::native_layout::{MAX_TEXT_TOTAL, STATIC_COUNT, TEXT_SIZE_OFFSET};
 
 /// The header of a string's block; its bytes follow.
 #[repr(C)]
@@ -28,6 +28,7 @@ pub struct TextBlock {
 }
 
 const _: () = assert!(core::mem::size_of::<TextBlock>() as u64 == TEXT_HEADER_SIZE);
+const _: () = assert!(core::mem::offset_of!(TextBlock, block_size) as u64 == TEXT_SIZE_OFFSET);
 /// The smallest block.
 pub const SMALLEST_CLASS_SIZE: u64 = 32;
 /// The largest block with a list of its own: 1 MiB.

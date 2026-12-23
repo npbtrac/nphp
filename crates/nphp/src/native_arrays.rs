@@ -14,7 +14,7 @@ use crate::array_blocks::{
     ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
-use crate::native_layout::{NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD};
+use crate::native_layout::{NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_SIZE_OFFSET};
 use crate::value_rules::{OffsetReadKind, StepDirection, find_text_key};
 
 /// `mov r64, [base + disp8]` and the like, for
@@ -36,6 +36,10 @@ const TAG_OFFSET: u8 = CELL_TAG_OFFSET as u8;
 /// The largest key written in the script whose place in a list is worked
 /// out when compiling.
 const MOST_WRITTEN_PLACE: i64 = 1 << 24;
+/// The largest block of a string that waits in a temporary slot for the
+/// next one made there ([`NativeCompiler::emit_item_store`]): the two
+/// smallest sizes of blocks.
+const SWAPPED_BLOCK_SIZE: u8 = 64;
 
 /// The key of an element.
 #[derive(Debug, Clone, Copy)]
@@ -244,7 +248,7 @@ impl NativeCompiler<'_> {
                     general_label,
                 );
                 self.emit_source_load(bytecode_program, source_operand, is_moved, general_label);
-                self.emit_item_store();
+                self.emit_item_store(checked_slot.filter(|_| is_moved));
             }
             (_, Some(item_key)) => {
                 self.emit_item_search(
@@ -655,8 +659,14 @@ impl NativeCompiler<'_> {
     }
 
     /// The value rax of the type rcx in the place of the element at rdx,
-    /// which is let go of.
-    fn emit_item_store(&mut self) {
+    /// which is let go of. A string moved from `moved_slot`, a temporary
+    /// value, changes places with a string the element held in one of the
+    /// two smallest blocks: the old one waits in the slot, where the next
+    /// string made is written in its block when nothing else uses it, so
+    /// a loop that names an element again on each turn asks for no
+    /// memory. A longer string is let go of at once, as it was.
+    fn emit_item_store(&mut self, moved_slot: Option<u32>) {
+        let slot_base = self.slot_base;
         let assembler = &mut self.code_assembler;
         let release_label = assembler.create_label();
         let store_label = assembler.create_label();
@@ -666,6 +676,26 @@ impl NativeCompiler<'_> {
         emit_value_store(assembler);
         assembler.begin_cold_code();
         assembler.place_label(release_label);
+        if let Some(moved_slot) = moved_slot {
+            let plain_label = assembler.create_label();
+            assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, imm8
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, plain_label);
+            emit_tag_compare(assembler, RDX_REGISTER, TEXT_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, plain_label);
+            assembler.emit_base_operation(LOAD_WORD, RDI_REGISTER, RDX_REGISTER, 0);
+            assembler.emit_base_operation(
+                CONSTANT_WORD,
+                COMPARE_NUMBER,
+                RDI_REGISTER,
+                TEXT_SIZE_OFFSET as u8,
+            );
+            assembler.emit_bytes(&[SWAPPED_BLOCK_SIZE]);
+            assembler.emit_jump_if(ABOVE_CONDITION, plain_label);
+            assembler.emit_store_memory(find_cell_field(slot_base, moved_slot), RDI_REGISTER);
+            assembler.emit_store_tag(find_tag_field(slot_base, moved_slot), TEXT_TAG);
+            assembler.emit_jump(store_label);
+            assembler.place_label(plain_label);
+        }
         // Twice, to keep the stack aligned for the call.
         for register_code in [RAX_REGISTER, RCX_REGISTER, RDX_REGISTER, RDX_REGISTER] {
             assembler.emit_push(register_code);

@@ -731,6 +731,67 @@ cost of reading a step, looking at the kinds of its values and going
 to the next: interpreter mode at 50% needs steps that do more each,
 which is the rework #240 describes, not a round of this size.
 
+#### Improvement 18.2 (#240), fourth round: compiled programs' strings made for an element, and arrays that have nothing
+
+Measured on Dec 23, 2026 on the same machine (the Xeon, PHP 8.5.13 as
+`php -n`, 10 rounds, in turn). "Before" is the third round's table.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-literals.php` | 205 ms, 24,174 KiB | 115 ms (**55.3%**), 2,052 KiB | 115 ms (**55.9%**), 2,064 KiB (8.5%) | 55.9 ms (**26.8%**), 212 KiB | 56.1 ms (**27.3%**), 212 KiB (0.9%) |
+| `list-items.php` | 211 ms, 24,164 KiB | 133 ms (**63.6%**), 1,896 KiB | 135 ms (**63.9%**), 1,900 KiB (7.9%) | 58.5 ms (**27.9%**), 198 KiB | 58.4 ms (**27.7%**), 200 KiB (0.8%) |
+| `table-labels.php` | 162 ms, 24,250 KiB | 101 ms (**62.3%**), 2,048 KiB | 101 ms (**62.4%**), 2,058 KiB (8.5%) | 61.5 ms (**37.8%**), 206 KiB | 57.5 ms (**35.4%**), 208 KiB (0.9%) |
+| `nested-arrays.php` | 182 ms, 24,152 KiB | 171 ms (**93.9%**), 2,060 KiB | 173 ms (**94.8%**), 2,124 KiB (8.8%) | 65.2 ms (**35.9%**), 210 KiB | 66.0 ms (**36.2%**), 224 KiB (0.9%) |
+| `key-checks.php` | 140 ms, 24,254 KiB | 103 ms (**72.7%**), 1,932 KiB | 97.2 ms (**69.2%**), 1,928 KiB (7.9%) | 57.5 ms (**40.4%**), 202 KiB | 51.0 ms (**36.3%**), 200 KiB (0.8%) |
+| `text-offsets.php` | 223 ms, 24,232 KiB | 101 ms (44.8%), 2,040 KiB | 99.6 ms (44.7%), 2,044 KiB (8.4%) | 53.5 ms (**23.8%**), 196 KiB | 49.7 ms (22.3%), 196 KiB (0.8%) |
+| `item-counts.php` | 91.7 ms, 24,210 KiB | 75.3 ms (**82.0%**), 2,112 KiB | 76.3 ms (**83.2%**), 2,122 KiB (8.8%) | 35.2 ms (**38.3%**), 360 KiB | 35.2 ms (**38.3%**), 366 KiB (1.5%) |
+| `script-epic-18.php` | 1,153 ms, 24,320 KiB | 865 ms (**74.8%**), 2,278 KiB | 853 ms (**73.9%**), 2,250 KiB (9.3%) | 470 ms (**40.7%**), 514 KiB | 455 ms (**39.4%**), 514 KiB (2.1%) |
+
+**`text-offsets.php` meets both its time goals**: compiled it runs 7%
+fewer instructions than before the round and takes 22.3% of PHP's time
+against 25%, where the three tables before had 23.3 to 24.1%.
+**Every other part and the whole script still miss their time goals.**
+Every memory goal is met; `nested-arrays.php` shows 64 KiB more in
+interpreter mode and 14 KiB more compiled than in the table before,
+with nothing of what it runs changed: the pieces of the program's file
+Linux maps, as in the round before. `php_comparison_test` still fails
+on `script-epic-18.php`'s two times (on CI's machine, for the commit of
+the third round: 72.2% interpreted, 41.1% compiled). The whole script
+runs 13,880 instructions a turn interpreted and 6,980 compiled (13,900
+and 7,300 before); its goals need about 8,800 and 4,300 on this
+machine.
+
+What the round did:
+
+- **In a compiled program too, a string made for an element changes
+  places with the short string the element held** (the program's own
+  code does it, where it called the runtime to let go of the old one):
+  the old one waits in the temporary place and the next string made
+  there is written in its block. Only when the old string's block is
+  one of the two smallest (64 bytes at most); a longer one is let go
+  of at once, as before.
+- **`'<text>' . $number` of as many digits as the string the target
+  holds alone** writes its bytes there and nothing else (it asked for
+  the block again, which counted its memory once more): 26
+  instructions less for each, 5 times a turn.
+- **A key is not looked for in an array that has nothing**, in both
+  modes: `isset`, `??`, `empty` and the first element written on an
+  array just made or emptied hashed the key and looked through the
+  empty index (53 instructions for a whole number, 78 for a string).
+
+Each statement of the whole script was counted against PHP's for the
+first time in this round (instructions a turn, the script cut after
+each statement; PHP runs 16,950). Compiled programs run more than PHP
+does for five kinds of statements, which is where the next rounds go:
+an element taken out by its key (259 against 115), an element written
+by a new whole-number key (173 against 102), a key that is not there
+read with `??` (201 against 145), an array of a constant read by a key
+(119 against 102), and `$group[$key]['total'] ??= 0` (314 against 187,
+though alone in a loop it runs 92). PHP's `rand()` is 304 instructions
+a call, 8 times a turn, where nphp's is 15 compiled: without it, the
+script's other statements run at about half of PHP's instructions
+compiled, not 41%.
+
 What story 2 of epic 18 changed elsewhere, one build against the other in
 turn (15 runs each): a value may now be an array, so every place that
 lets go of one, reads one or gives one to a function of nphp's asks for
@@ -948,10 +1009,10 @@ bring to every script.
    where each of epic 17's lines costs a step: its loop is left for the
    loop of numbers only where a turn starts.
 1. **Arrays** (improvement 18.1, #231): every part of epic 18 misses its
-   time goals but `text-offsets.php` in interpreter mode, and
-   `script-epic-18.php` its two time limits (74.8% interpreted and
-   40.7% compiled after improvement 18.2's third round, 80.6% and 41.1%
-   after its second,
+   time goals but `text-offsets.php`, and
+   `script-epic-18.php` its two time limits (73.9% interpreted and
+   39.4% compiled after improvement 18.2's fourth round, 74.8% and 40.7%
+   after its third, 80.6% and 41.1% after its second,
    on the Xeon; 85.1% and 46.5% after 18.1's second).
    Its first round took the block made and freed for each
    array written again, and for each list emptied, out of both modes;
