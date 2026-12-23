@@ -73,8 +73,10 @@ other programs running (a browser, an editor), against PHP 8.5.14 run as
 Every script meets its limits but `script-epic-18.php`: arrays give
 PHP's output and hold little memory, but take as long as PHP's in
 interpreter mode and half as long compiled. Its limits are the others',
-so the comparison test fails on it until improvement 18.1 (#231) makes
-arrays faster. The nearest of the others is `include` compiled, at 9.8%
+so the comparison test fails on it: improvement 18.1 (#231) took the
+short ways there were (85.1% and 46.5% on another machine, see its
+rounds below), and improvement 18.2 (#240) changes how both modes run
+the steps of arrays, which the limits need. The nearest of the others is `include` compiled, at 9.8%
 of PHP's memory against 10%; in CI's image PHP holds more (about 24,700
 KiB), so there every limit has more room. Measured by
 `php_comparison_test` (3 rounds) after story 2 of epic 18. Before
@@ -519,6 +521,13 @@ piece is more than a tenth of either:
   in the loop of numbers before any array is touched (4,490), and each
   read or write of an element about 110 more.
 
+Short ways for one kind of line gain a few percent each from here, so
+the rest is improvement 18.2 (#240): array steps inside the loop of
+numbers and paths of keys walked in place in interpreter mode, blocks
+taken and given back at the cost of the free list and kinds known when
+compiling in compiled programs. Until it lands, the comparison test
+stays red on `script-epic-18.php`'s two times (the owner's choice).
+
 What story 2 of epic 18 changed elsewhere, one build against the other in
 turn (15 runs each): a value may now be an array, so every place that
 lets go of one, reads one or gives one to a function of nphp's asks for
@@ -742,7 +751,10 @@ bring to every script.
    array written again, and for each list emptied, out of both modes;
    its second the hash of a whole-number key found again, and the block
    of an empty array (see "Improvement 18.1" above, with the list of
-   what each kind of line still costs). Left: in interpreter mode each read
+   what each kind of line still costs). The script needs about half the
+   instructions it runs, in both modes, and no piece is more than a
+   tenth of them: improvement 18.2 (#240) changes how the steps of
+   arrays run. Left: in interpreter mode each read
    or write of an element is a step outside the loop of numbers, which
    copies or counts the value, and `nested-arrays` pays about 200
    instructions for each path of keys, whatever its keys; in
