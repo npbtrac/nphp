@@ -73,7 +73,12 @@ fn main() {
         (
             "names_runtime",
             native_layout::NAMES_RUNTIME_ADDRESS,
-            &["variable_names", "function_names", "constant_names"][..],
+            &[
+                "variable_names",
+                "scope_uses",
+                "function_names",
+                "constant_names",
+            ][..],
         ),
         (
             "eval_runtime",
@@ -131,7 +136,12 @@ fn build_runtime_piece(
     let script_path = output_folder.join(format!("{piece_name}.ld"));
     std::fs::write(
         &script_path,
-        create_linker_script(&exported_names[0], piece_address, &used_text),
+        create_linker_script(
+            &exported_names[0],
+            piece_address,
+            &used_text,
+            &list_long_texts(&library_path),
+        ),
     )
     .expect("OUT_DIR is writable");
     let linked_path = output_folder.join(format!("{piece_name}.elf"));
@@ -162,6 +172,12 @@ fn build_runtime_piece(
     add_symbol_lines(&linked_path, &exported_names, symbol_text);
 }
 
+/// The line of `used_runtime_functions.txt` after which the functions are
+/// not of the script nearest to its memory limit.
+const OTHER_FUNCTIONS_MARK: &str = "# Functions only other scripts take:";
+/// The size of a text, in bytes, from which it is kept apart.
+const LONG_TEXT_SIZE: u64 = 4096;
+
 /// Everything at `piece_address`, in one piece read and run: the
 /// constant data, then the code. The runtime has no data it writes (its
 /// state is in the program's memory): a section that would need some
@@ -176,25 +192,71 @@ fn build_runtime_piece(
 /// processor's unit of code: otherwise where each starts, and with it its
 /// time, changes with the constants and the functions before it (compiled
 /// `string-joins` took 1% more).
-fn create_linker_script(entry_name: &str, piece_address: u64, used_text: &str) -> String {
+///
+/// What a program seldom reads of the constant data comes before the rest,
+/// which starts on 64 KiB of its own: Linux maps that much around each
+/// page that is read. It is `long_texts` (the names of all of PHP's
+/// functions, constants and settings), the tables for numbers with a
+/// fraction, and the tables of the functions below
+/// [`OTHER_FUNCTIONS_MARK`] in the list.
+fn create_linker_script(
+    entry_name: &str,
+    piece_address: u64,
+    used_text: &str,
+    long_texts: &[String],
+) -> String {
     let used_sections: String = list_used_functions(used_text)
         // One marked cold is in a section of another name.
         .map(|symbol_name| format!("*(.text.{symbol_name} .text.unlikely.{symbol_name}) "))
         .collect();
-    let used_values: String = list_used_functions(used_text)
-        .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
+    let (nearest_text, other_text) = used_text
+        .split_once(OTHER_FUNCTIONS_MARK)
+        .expect("the list's mark");
+    let list_tables = |list_text| -> String {
+        list_used_functions(list_text)
+            .map(|symbol_name| format!("*(.rodata.{symbol_name} .rodata.unlikely.{symbol_name}) "))
+            .collect()
+    };
+    let (used_values, other_values) = (list_tables(nearest_text), list_tables(other_text));
+    let seldom_values: String = long_texts
+        .iter()
+        .map(|section_name| format!("*({section_name}) "))
         .collect();
+    // The piece every program carries has little of it.
+    let rodata_alignment = if long_texts.is_empty() { 16 } else { 65536 };
     format!(
         "ENTRY({entry_name})
 SECTIONS {{
   . = {piece_address:#x};
-  .rodata : {{ {used_values}*(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
+  .seldom_rodata : {{ {seldom_values}*(.rodata.*dec2flt* .rodata.*flt2dec* .rodata.*unicode_data*) {other_values}}}
+  .rodata ALIGN({rodata_alignment}) : {{ {used_values}*(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
   .used_text ALIGN(4096) : SUBALIGN(64) {{ {used_sections}}}
   .text : {{ *(.text .text.*) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
 "
     )
+}
+
+/// The sections of a library that hold a long text with no name of its own,
+/// such as a file `include_str!` put there.
+fn list_long_texts(library_path: &Path) -> Vec<String> {
+    let section_output = Command::new("readelf")
+        .args(["--section-headers", "--wide"])
+        .arg(library_path)
+        .output()
+        .expect("readelf runs");
+    // `[Nr] Name Type Address Off Size ...`, with room inside `[ 1]`.
+    String::from_utf8_lossy(&section_output.stdout)
+        .lines()
+        .filter_map(|section_line| {
+            let mut line_parts = section_line.split_once(']')?.1.split_whitespace();
+            let section_name = line_parts.next()?;
+            let section_size = u64::from_str_radix(line_parts.nth(3)?, 16).ok()?;
+            (section_name.starts_with(".rodata..Lanon.") && section_size >= LONG_TEXT_SIZE)
+                .then(|| section_name.to_string())
+        })
+        .collect()
 }
 
 /// The names of the routines a piece of the runtime exports.

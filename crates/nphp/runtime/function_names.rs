@@ -64,6 +64,7 @@ use crate::value_rules::{
     USER_ERROR_FUNCTION, convert_error_level, convert_to_text_argument, find_log_target,
     find_user_level, ValueView,
     DEFINED_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE,
+    DEFINED_CONSTANTS_FUNCTION, DEFINED_FUNCTIONS_FUNCTION, INCLUDED_FILES_FUNCTION, REQUIRED_FILES_FUNCTION,
     ARRAY_CALL_FUNCTION, NAMED_ARGUMENT_FAILURE, SPREAD_ARRAY_CALL, SPREAD_CALL, refuse_call_values,
     MISSING_FUNCTION, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION,
     ValueBuffer, check_argument_position, check_own_count, is_same_function_name,
@@ -911,6 +912,59 @@ unsafe fn resolve_own_call(
                 give_value(call_state, pointed_cell.cell_payload, pointed_cell.cell_tag as u8);
             }
         }
+        INCLUDED_FILES_FUNCTION | REQUIRED_FILES_FUNCTION => {
+            return give_array(call_state, crate::included_files::list_included_files());
+        }
+        DEFINED_FUNCTIONS_FUNCTION | DEFINED_CONSTANTS_FUNCTION => {
+            // Safety: check_own_count gives them 0 or 1 values.
+            let flag_view =
+                (call_state.argument_count > 0).then(|| unsafe { view_cell(argument_cells) });
+            if call_state.function_number == DEFINED_CONSTANTS_FUNCTION {
+                let is_grouped = crate::scope_rules::read_flag_argument(
+                    "get_defined_constants",
+                    "categorize",
+                    flag_view,
+                    notice_list,
+                );
+                return give_array(
+                    call_state,
+                    crate::scope_rules::list_constants(is_grouped, |own_array| {
+                        // Safety: the program's cell for its constants.
+                        unsafe { crate::constant_names::add_own_constants(own_array, constant_cell) }
+                    }),
+                );
+            }
+            crate::scope_rules::read_flag_argument(
+                "get_defined_functions",
+                "exclude_disabled",
+                flag_view,
+                notice_list,
+            );
+            keep_notices(notice_list);
+            if flag_view.is_some() {
+                keep_message(crate::php_messages::E_DEPRECATED, |message_writer| {
+                    message_writer.write_str(crate::scope_rules::FUNCTION_FLAG_MESSAGE)
+                });
+            }
+            let functions_result = crate::scope_rules::list_functions(|own_list| {
+                let mut add_result = Ok(());
+                // Safety: the table and switches are the program's.
+                unsafe {
+                    visit_table_functions(function_table, switch_base, &mut |lower_name| {
+                        if add_result.is_ok() {
+                            add_result = crate::scope_rules::add_listed_text(own_list, lower_name);
+                        }
+                    });
+                }
+                add_result?;
+                crate::included_files::add_eval_texts(
+                    own_list,
+                    crate::included_files::FUNCTION_LIST_KIND,
+                )
+                .map(|_| ())
+            });
+            return give_array(call_state, functions_result);
+        }
         COUNT_FUNCTION | SIZE_FUNCTION => {
             // Safety: check_own_count gives `count` 1 or 2 values.
             let (counted_view, mode_view) = unsafe {
@@ -1586,6 +1640,19 @@ fn give_handler_name(call_state: &mut CallState, error_handler: &HandlerEntry) -
 }
 
 /// The value one of nphp's own functions gives: its payload and its tag.
+fn give_array(
+    call_state: &mut CallState,
+    array_result: Result<ArrayValue, crate::array_blocks::ArrayFailure>,
+) -> u64 {
+    match array_result {
+        Ok(given_array) => {
+            give_value(call_state, given_array.into_address(), ARRAY_TAG);
+            0
+        }
+        Err(array_failure) => write_failure(array_failure.into()),
+    }
+}
+
 fn give_value(call_state: &mut CallState, cell_payload: u64, cell_tag: u8) {
     call_state.function_number = GIVEN_VALUE;
     call_state.argument_cells = cell_payload;
@@ -2409,6 +2476,36 @@ pub(crate) unsafe fn find_table_function(
         return is_on.then_some(i64::from(function_index));
     }
     None
+}
+
+/// Shows `visit_name` the name, in lower case, of each function of the
+/// script that can be called now, in the order they are declared.
+///
+/// # Safety
+/// The table and switches are the program's.
+pub(crate) unsafe fn visit_table_functions(
+    function_table: *const u8,
+    switch_base: *const u8,
+    visit_name: &mut dyn FnMut(&[u8]),
+) {
+    for entry_index in 0..read_table_number(function_table, 0) as usize {
+        let entry_offset = TABLE_HEADER_SIZE + entry_index * TABLE_ENTRY_SIZE;
+        let name_offset = read_table_number(function_table, entry_offset) as usize;
+        let name_length = read_table_number(function_table, entry_offset + 4) as usize;
+        let function_index = read_table_number(function_table, entry_offset + 8);
+        let function_flags = read_table_number(function_table, entry_offset + 12);
+        // Safety: the table nphp wrote has the name's bytes at that offset,
+        // and the program has a switch for each function of its table.
+        unsafe {
+            if function_flags & ALWAYS_ON_FLAG != 0 || *switch_base.add(function_index as usize) != 0
+            {
+                visit_name(core::slice::from_raw_parts(
+                    function_table.add(name_offset),
+                    name_length,
+                ));
+            }
+        }
+    }
 }
 
 /// Where the function of `function_number` is declared: its file's part

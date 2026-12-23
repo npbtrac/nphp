@@ -26,12 +26,16 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 
-use crate::array_blocks::ArrayValue;
+use crate::array_blocks::{ArrayFailure, ArrayValue};
 use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
-use crate::function_names::{find_table_function, find_table_place};
+use crate::function_names::{find_table_function, find_table_place, visit_table_functions};
+use crate::included_files::{
+    EvalListRoutine, FILE_LIST_KIND, count_included_file, list_carried_files, visit_program_files,
+};
+use crate::scope_rules::add_listed_text;
 use crate::native_layout::{
     DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_STATE_ADDRESS,
-    FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, ARRAY_TAG, TEXT_TAG, UNSET_TAG,
+    EVAL_LIST_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, ARRAY_TAG, TEXT_TAG, UNSET_TAG,
 };
 use crate::php_messages::{ReportHead, ThrownClass, write_fatal_report, write_lossy_path};
 use crate::scope_names::ScopeNames;
@@ -39,7 +43,7 @@ use crate::script_error::ScriptError;
 use crate::script_program::IncludeKind;
 use crate::script_interpreter::{
     CodeSource, ErrorHandler, EvalHost, EvalPlace, FatalReport, InstructionFailure,
-    NamedValues, copy_path_text,
+    NamedPairs, NamedValues, copy_path_text,
     RunStop, ShutdownCall,
     FewArguments, SharedWorld, TraceFrame, call_eval_function,
     describe_function_failure, run_eval_in,
@@ -51,12 +55,12 @@ use crate::value_cells::{
     read_tag, release_value, view_cell, write_exit_call, write_failure, write_message,
 };
 use crate::value_rules::{
-    EVAL_FUNCTION_BASE, FunctionFailure, MAX_CONSTANTS, OWN_FUNCTION_ITEMS, OperationFailure,
+    check_special_name, EVAL_FUNCTION_BASE, FunctionFailure, MAX_CONSTANTS, OWN_FUNCTION_ITEMS, OperationFailure,
     ValueView,
 };
 use crate::variable_names::{
     StoreFailure, find_store_slot, find_stored_cell, find_table_slot, list_table_variables,
-    make_stored_cell, visit_stored_cells,
+    find_global_scope, make_stored_cell, visit_ordered_cells, visit_scope_variables,
 };
 
 /// What the compiled code gives this piece (at [`EVAL_LINKS_ADDRESS`])
@@ -131,6 +135,8 @@ struct CompiledHost {
     /// by the slots the code sees them in; null and none for a call.
     frame_base: *mut ValueCell,
     slot_items: Rc<[u32]>,
+    /// The table of the scope's names; null for a call.
+    name_table: *const u8,
     /// The hidden cell of the variables the scope made by name; null for
     /// a call.
     store_cell: *mut ValueCell,
@@ -141,8 +147,99 @@ impl CompiledHost {
         CompiledHost {
             frame_base: core::ptr::null_mut(),
             slot_items: Rc::from([]),
+            name_table: core::ptr::null(),
             store_cell: core::ptr::null_mut(),
         }
+    }
+
+    /// The program as a scope sees it: the one whose first slot is
+    /// `frame_base` and whose names are in `name_table`.
+    ///
+    /// # Safety
+    /// The frame is one that runs now, and the table is its own.
+    unsafe fn create_scope(
+        frame_base: *mut ValueCell,
+        name_table: *const u8,
+        slot_items: Rc<[u32]>,
+    ) -> CompiledHost {
+        CompiledHost {
+            frame_base,
+            slot_items,
+            name_table,
+            // Safety: the hidden cell's slot is one nphp wrote in the
+            // scope's table, inside the frame at `frame_base`.
+            store_cell: unsafe { frame_base.add(find_store_slot(name_table) as usize) },
+        }
+    }
+
+    /// The scope's variable of this name; null when it has none.
+    fn find_variable(&self, variable_name: &[u8]) -> *mut ValueCell {
+        // Safety: the slot is one of the scope's table, inside its frame;
+        // the hidden cell is unset or points at the scope's hash table.
+        unsafe {
+            match find_table_slot(variable_name, self.name_table) {
+                Some(variable_slot) => self.frame_base.add(variable_slot as usize),
+                None => find_stored_cell(self.store_cell, variable_name)
+                    .unwrap_or(core::ptr::null_mut()),
+            }
+        }
+    }
+
+    /// The scope's variable of this name gets a value, or loses the one it
+    /// has ([`ScriptValue::NoValue`]); it is made when there is none.
+    fn write_variable(
+        &self,
+        variable_name: &[u8],
+        new_value: &ScriptValue,
+    ) -> Result<(), InstructionFailure> {
+        let variable_cell = match find_table_slot(variable_name, self.name_table) {
+            // Safety: the slot is one of the scope's table, inside its
+            // frame.
+            Some(variable_slot) => unsafe { self.frame_base.add(variable_slot as usize) },
+            None => {
+                // Safety: the hidden cell is unset or points at the scope's
+                // hash table.
+                match unsafe {
+                    make_stored_cell(
+                        self.store_cell,
+                        variable_name,
+                        crate::value_rules::MAX_NAMED_VARIABLES,
+                    )
+                } {
+                    Ok(stored_cell) => stored_cell,
+                    Err(StoreFailure::TooManyNames) => {
+                        let mut error_message = String::new();
+                        let _ = crate::value_rules::NameFailure::TooManyNames
+                            .write_message(&mut error_message);
+                        return Err(InstructionFailure::DescribedFailure(error_message));
+                    }
+                    Err(StoreFailure::NoMemory) => {
+                        return Err(InstructionFailure::OperationFailed(
+                            crate::script_memory::find_text_failure(),
+                        ));
+                    }
+                }
+            }
+        };
+        // Safety: a cell of the frame or of its table, found just now:
+        // nothing ran since that could move the table.
+        unsafe { write_left_value(variable_cell, new_value) }
+    }
+
+    /// Those the code left in the variables it found by name, then those
+    /// it made.
+    fn write_left_names(
+        &self,
+        left_values: Option<&NamedValues>,
+        made_values: &[(Box<[u8]>, ScriptValue)],
+    ) -> Result<(), InstructionFailure> {
+        for (variable_name, left_value) in left_values.into_iter().flatten() {
+            self.write_variable(variable_name, left_value)?;
+        }
+        for (variable_name, made_value) in made_values {
+            self.write_variable(variable_name, made_value)?;
+        }
+        Ok(())
     }
 
     /// The cells of the scope's variables in `shared_slots`, or of all of
@@ -180,7 +277,8 @@ impl CompiledHost {
 /// carries, then the others' canonical paths.
 #[derive(Default)]
 pub(crate) struct IncludedStore {
-    other_paths: alloc::collections::BTreeSet<String>,
+    /// Each with the number of the file among those included.
+    other_paths: alloc::collections::BTreeMap<String, u32>,
 }
 
 impl IncludedStore {
@@ -190,14 +288,20 @@ impl IncludedStore {
             Some(include_mark) => {
                 // Safety: the mark is a byte of the program's memory.
                 let was_included = unsafe { *include_mark } != 0;
-                // Safety: as above.
-                unsafe { *include_mark = 1 };
+                if !was_included {
+                    // Safety: as above.
+                    unsafe { *include_mark = u64::from(count_included_file()) };
+                }
                 was_included
             }
             None => {
                 // Most are there already, with no memory to take for them.
-                self.other_paths.contains(canonical_path)
-                    || !self.other_paths.insert(canonical_path.into())
+                let was_included = self.other_paths.contains_key(canonical_path);
+                if !was_included {
+                    self.other_paths
+                        .insert(canonical_path.into(), count_included_file());
+                }
+                was_included
             }
         }
     }
@@ -206,36 +310,33 @@ impl IncludedStore {
         match find_include_mark(canonical_path) {
             // Safety: the mark is a byte of the program's memory.
             Some(include_mark) => (unsafe { *include_mark }) != 0,
-            None => self.other_paths.contains(canonical_path),
+            None => self.other_paths.contains_key(canonical_path),
         }
+    }
+
+    /// The files, in the order they were first included, the script first.
+    pub(crate) fn list_paths(&self) -> Vec<Box<[u8]>> {
+        let mut path_items: Vec<(u32, Box<[u8]>)> = self
+            .other_paths
+            .iter()
+            .map(|(other_path, &path_order)| (path_order, other_path.as_bytes().into()))
+            .collect();
+        visit_program_files(|path_order, path_part| {
+            path_items.push((path_order, create_site_path(path_part).into_bytes().into()));
+        });
+        path_items.sort_unstable_by_key(|(path_order, _)| *path_order);
+        path_items
+            .into_iter()
+            .map(|(_, canonical_path)| canonical_path)
+            .collect()
     }
 }
 
 /// The program's mark for a file it carries; `None` for another file.
-fn find_include_mark(canonical_path: &str) -> Option<*mut u8> {
-    let program_links = find_links();
-    let include_table = program_links.include_table;
-    let read_number =
-        // Safety: nphp wrote the include table in the constant data
-        // (`create_include_table`), and every offset read is inside it.
-        |byte_offset: usize| unsafe { core::ptr::read_unaligned(include_table.add(byte_offset) as *const u32) } as usize;
-    for file_place in 0..read_number(0) {
-        let entry_offset = 8 + 8 * file_place;
-        // Safety: the entry's start and length are those nphp wrote
-        // for the path's bytes, inside the table.
-        let path_bytes = unsafe {
-            core::slice::from_raw_parts(
-                include_table.add(read_number(entry_offset)),
-                read_number(entry_offset + 4),
-            )
-        };
-        if is_site_path(path_bytes, canonical_path) {
-            // Safety: the program keeps one mark byte for each file of
-            // the table, and `file_place` is below the table's count.
-            return Some(unsafe { program_links.include_marks.add(file_place) });
-        }
-    }
-    None
+fn find_include_mark(canonical_path: &str) -> Option<*mut u64> {
+    list_carried_files()
+        .find(|&(path_part, _)| is_site_path(path_part, canonical_path))
+        .map(|(_, include_mark)| include_mark)
 }
 
 /// The constants of a compiled program, in its cell for constants.
@@ -275,6 +376,36 @@ impl ConstantStore {
         // Safety: the stored cell was just found or made in the table.
         unsafe { write_cell_value(stored_cell, &constant_value) }
     }
+
+    /// Shows `visit_constant` each constant, in the order they were made.
+    pub(crate) fn visit_constants(
+        &self,
+        visit_constant: &mut dyn FnMut(&[u8], ScriptValue) -> Result<(), ArrayFailure>,
+    ) -> Result<(), ArrayFailure> {
+        let mut visit_result = Ok(());
+        // Safety: the program's cell for constants is unset or points at a
+        // hash table; every constant has a value.
+        let is_listed = unsafe {
+            visit_ordered_cells(self.constant_cell, |constant_name, constant_cell| {
+                if visit_result.is_ok() {
+                    visit_result = match read_cell_value(constant_cell) {
+                        Ok(constant_value) => visit_constant(constant_name, constant_value),
+                        Err(_) => Err(ArrayFailure::MemoryShortage),
+                    };
+                }
+            })
+        };
+        if is_listed { visit_result } else { Err(ArrayFailure::MemoryShortage) }
+    }
+}
+
+/// The program's host as the scope of the script itself; `None` in a
+/// program that finds none of its variables by name.
+fn find_global_host() -> Option<CompiledHost> {
+    let (frame_base, name_table) = find_global_scope()?;
+    let (_, slot_items) = find_table_names(find_eval_state(), name_table);
+    // Safety: the script's own frame lives as long as the program.
+    Some(unsafe { CompiledHost::create_scope(frame_base, name_table, slot_items) })
 }
 
 impl EvalHost for CompiledHost {
@@ -284,10 +415,12 @@ impl EvalHost for CompiledHost {
         slot_cells: &mut [ScriptValue],
     ) -> Result<(), InstructionFailure> {
         self.visit_scope_cells(shared_slots, |slot_index, variable_cell| {
-            if read_tag(variable_cell) != UNSET_TAG {
+            slot_cells[slot_index] = if read_tag(variable_cell) == UNSET_TAG {
+                ScriptValue::NoValue
+            } else {
                 // Safety: the cell has a value (its tag is not unset).
-                slot_cells[slot_index] = unsafe { take_cell_value(variable_cell)? };
-            }
+                unsafe { take_cell_value(variable_cell)? }
+            };
             Ok(())
         })
     }
@@ -314,7 +447,7 @@ impl EvalHost for CompiledHost {
         // table; reading the values only allocates, which leaves the table
         // where it is, and each visited cell has its tag checked first.
         unsafe {
-            visit_stored_cells(self.store_cell, |variable_name, variable_cell| {
+            let is_listed = visit_ordered_cells(self.store_cell, |variable_name, variable_cell| {
                 if read_tag(variable_cell) == UNSET_TAG || read_result.is_err() {
                     return;
                 }
@@ -322,6 +455,11 @@ impl EvalHost for CompiledHost {
                     named_values.insert(variable_name.into(), variable_value);
                 });
             });
+            if !is_listed {
+                return Err(InstructionFailure::OperationFailed(
+                    crate::script_memory::find_text_failure(),
+                ));
+            }
         }
         read_result.map(|()| named_values)
     }
@@ -351,6 +489,103 @@ impl EvalHost for CompiledHost {
         // itself when writing fails.
         unsafe { (find_links().write_output)(output_bytes.as_ptr(), output_bytes.len() as u64) };
         Ok(())
+    }
+
+    fn is_script_running(&self) -> bool {
+        find_global_scope().is_some_and(|(frame_base, _)| frame_base == self.frame_base)
+    }
+
+    fn give_script_names(
+        &mut self,
+        left_values: Option<NamedValues>,
+        made_values: NamedPairs,
+    ) -> Result<(), InstructionFailure> {
+        self.write_left_names(left_values.as_ref(), &made_values)
+    }
+
+    fn read_global_value(
+        &mut self,
+        variable_name: &[u8],
+        is_taken: bool,
+    ) -> Result<Option<ScriptValue>, InstructionFailure> {
+        let variable_cell = match find_global_host() {
+            Some(global_host) => global_host.find_variable(variable_name),
+            None => return Ok(None),
+        };
+        if variable_cell.is_null() || read_tag(variable_cell) == UNSET_TAG {
+            return Ok(None);
+        }
+        // Safety: a variable's cell, with a value; one whose array is taken
+        // has `[]` left.
+        unsafe {
+            if is_taken && read_tag(variable_cell) == ARRAY_TAG {
+                let taken_value = take_cell_value(variable_cell)?;
+                write_cell_value(
+                    variable_cell,
+                    &ScriptValue::ArrayItems(ArrayValue::create_empty()),
+                )?;
+                return Ok(Some(taken_value));
+            }
+            read_cell_value(variable_cell).map(Some)
+        }
+    }
+
+    fn write_global_value(
+        &mut self,
+        variable_name: &[u8],
+        new_value: ScriptValue,
+    ) -> Result<(), InstructionFailure> {
+        let is_unset = matches!(new_value, ScriptValue::NoValue);
+        check_special_name(variable_name, !is_unset)
+            .map_err(crate::script_interpreter::describe_name_failure)?;
+        match find_global_host() {
+            Some(global_host)
+                if !is_unset || !global_host.find_variable(variable_name).is_null() =>
+            {
+                global_host.write_variable(variable_name, &new_value)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn list_global_values(
+        &mut self,
+    ) -> Result<NamedPairs, InstructionFailure> {
+        let mut global_items = Vec::new();
+        let Some((frame_base, name_table)) = find_global_scope() else {
+            return Ok(global_items);
+        };
+        let mut read_result = Ok(());
+        // Safety: the script's own frame and its table; each cell shown has
+        // a value.
+        let is_listed = unsafe {
+            visit_scope_variables(frame_base, name_table, |variable_name, variable_cell| {
+                if read_result.is_ok() {
+                    read_result = read_cell_value(variable_cell).map(|variable_value| {
+                        global_items.push((variable_name.into(), variable_value));
+                    });
+                }
+            })
+        };
+        read_result?;
+        if !is_listed {
+            return Err(InstructionFailure::OperationFailed(
+                crate::script_memory::find_text_failure(),
+            ));
+        }
+        Ok(global_items)
+    }
+
+    fn list_host_functions(&mut self, add_name: &mut dyn FnMut(&[u8])) {
+        let program_links = find_links();
+        // Safety: the table and the switches are the program's.
+        unsafe {
+            visit_table_functions(
+                program_links.function_table,
+                program_links.switch_base,
+                add_name,
+            );
+        }
     }
 
     fn find_host_function(&mut self, lower_name: &[u8]) -> bool {
@@ -450,19 +685,14 @@ pub unsafe extern "C" fn nphp_run_eval(
     // The scope's variables: by the table's slots (read as the code
     // needs them), then those it made, in the table of a hidden cell.
     let (variable_names, slot_items) = find_table_names(eval_state, name_table);
-    // Safety: the hidden cell's slot is one nphp wrote in the scope's
-    // table, inside the frame at `frame_base`.
-    let store_cell = unsafe { frame_base.add(find_store_slot(name_table) as usize) };
     let eval_place = EvalPlace {
         file_name: &file_name,
         file_path: &file_path,
         line_number,
     };
-    let mut compiled_host = CompiledHost {
-        frame_base,
-        slot_items: Rc::clone(&slot_items),
-        store_cell,
-    };
+    // Safety: the frame runs the `eval`, and the table is its own.
+    let mut compiled_host =
+        unsafe { CompiledHost::create_scope(frame_base, name_table, slot_items) };
     let eval_result = run_eval_in(
         &mut compiled_host,
         &eval_state.shared_world,
@@ -479,46 +709,9 @@ pub unsafe extern "C" fn nphp_run_eval(
         Err(instruction_failure) => return handle_failure(instruction_failure),
     };
     keep_message_items(core::mem::take(&mut eval_outcome.message_items));
-    // The values the code left in the variables it found by name, then in
-    // those it made.
     let write_result = (|| {
-        let made_pairs = eval_outcome
-            .made_values
-            .iter()
-            .map(|(variable_name, made_value)| (variable_name, made_value));
-        for (variable_name, made_value) in eval_outcome.left_values.iter().flatten().chain(made_pairs) {
-            let variable_cell = match find_table_slot(variable_name, name_table) {
-                // Safety: as above.
-                Some(variable_slot) => unsafe { frame_base.add(variable_slot as usize) },
-                None => {
-                    // Safety: the hidden cell is unset or points at the
-                    // scope's hash table.
-                    match unsafe {
-                        make_stored_cell(
-                            store_cell,
-                            variable_name,
-                            crate::value_rules::MAX_NAMED_VARIABLES,
-                        )
-                    } {
-                        Ok(stored_cell) => stored_cell,
-                        Err(StoreFailure::TooManyNames) => {
-                            let mut error_message = String::new();
-                            let _ = crate::value_rules::NameFailure::TooManyNames
-                                .write_message(&mut error_message);
-                            return Err(InstructionFailure::DescribedFailure(error_message));
-                        }
-                        Err(StoreFailure::NoMemory) => {
-                            return Err(InstructionFailure::OperationFailed(
-                                crate::script_memory::find_text_failure(),
-                            ));
-                        }
-                    }
-                }
-            };
-            // Safety: a cell of the frame or of its table, found just now:
-            // nothing ran since that could move the table.
-            unsafe { write_left_value(variable_cell, made_value)? };
-        }
+        compiled_host
+            .write_left_names(eval_outcome.left_values.as_ref(), &eval_outcome.made_values)?;
         // Safety: the compiled code passes the target's cell of the frame.
         unsafe { write_cell_value(target_cell, &eval_outcome.eval_value) }
     })();
@@ -757,6 +950,27 @@ fn find_links() -> &'static ProgramLinks {
     unsafe { &*(EVAL_LINKS_ADDRESS as *const ProgramLinks) }
 }
 
+/// Adds what code that arrived has to a list of strings: the names of the
+/// functions it declared (`list_kind` 0), or the paths of all the files
+/// included ([`FILE_LIST_KIND`]). False when there is no memory for it.
+///
+/// # Safety
+/// `text_list` is a list no one else uses.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_list_eval_texts(text_list: *mut ArrayValue, list_kind: u64) -> bool {
+    let shared_world = find_eval_state().shared_world.borrow();
+    let text_items = if list_kind == FILE_LIST_KIND {
+        shared_world.list_included_files()
+    } else {
+        shared_world.list_eval_functions()
+    };
+    // Safety: the caller's promise.
+    let text_list = unsafe { &mut *text_list };
+    text_items
+        .iter()
+        .all(|text_bytes| add_listed_text(text_list, text_bytes).is_ok())
+}
+
 /// This piece's state, made the first time; the piece for names can
 /// find the functions code from `eval` declares from then on.
 fn find_eval_state() -> &'static EvalState {
@@ -773,6 +987,7 @@ fn find_eval_state() -> &'static EvalState {
                 shared_world: Rc::new(RefCell::new(SharedWorld::create_world(
                     constant_store,
                     IncludedStore::default(),
+                    *(GLOBAL_USE_ADDRESS as *const u64) != 0,
                 ))),
                 found_name_items: RefCell::new(Vec::new()),
                 taken_handler_items: RefCell::new(Vec::new()),
@@ -786,6 +1001,7 @@ fn find_eval_state() -> &'static EvalState {
             *state_field = Box::into_raw(eval_state);
             *(EVAL_FIND_ADDRESS as *mut u64) = nphp_find_eval_function as crate::function_names::EvalFindRoutine as usize as u64;
             *(EVAL_CALL_ADDRESS as *mut u64) = nphp_call_eval_function as crate::function_names::EvalCallRoutine as usize as u64;
+            *(EVAL_LIST_ADDRESS as *mut u64) = nphp_list_eval_texts as EvalListRoutine as usize as u64;
         }
         &**state_field
     }
@@ -802,7 +1018,7 @@ fn find_script_function(lower_name: &[u8]) -> Option<i64> {
 }
 
 /// The names of the variables of `name_table`, and their slots in the
-/// frame, in the table's order; read once.
+/// frame; read once.
 fn find_table_names(eval_state: &EvalState, name_table: *const u8) -> (Rc<ScopeNames>, Rc<[u32]>) {
     let mut table_name_items = eval_state.table_name_items.borrow_mut();
     if let Some((_, variable_names, slot_items)) = table_name_items
@@ -811,13 +1027,17 @@ fn find_table_names(eval_state: &EvalState, name_table: *const u8) -> (Rc<ScopeN
     {
         return (Rc::clone(variable_names), Rc::clone(slot_items));
     }
+    // In the order of the slots, the order the scope's code names them.
+    let mut table_variables: Vec<(&[u8], u32)> = list_table_variables(name_table).collect();
+    table_variables.sort_unstable_by_key(|&(_, variable_slot)| variable_slot);
     let mut variable_names = ScopeNames::default();
-    for (variable_name, _) in list_table_variables(name_table) {
+    for (variable_name, _) in &table_variables {
         variable_names.add_name(&String::from_utf8_lossy(variable_name));
     }
     let variable_names = Rc::new(variable_names);
-    let slot_items: Rc<[u32]> = list_table_variables(name_table)
-        .map(|(_, variable_slot)| variable_slot)
+    let slot_items: Rc<[u32]> = table_variables
+        .iter()
+        .map(|&(_, variable_slot)| variable_slot)
         .collect();
     table_name_items.push((name_table, Rc::clone(&variable_names), Rc::clone(&slot_items)));
     (variable_names, slot_items)

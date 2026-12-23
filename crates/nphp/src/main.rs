@@ -29,6 +29,7 @@ mod php_settings;
 mod random_source;
 mod request_protocol;
 mod scope_names;
+mod scope_rules;
 mod script_bytecode;
 mod script_clock;
 mod script_error;

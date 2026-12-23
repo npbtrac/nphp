@@ -5,9 +5,10 @@
 //! objects, so no string can point back at itself, and counting uses is
 //! enough.
 //!
-//! Blocks of up to [`LARGEST_CLASS_SIZE`] bytes come in sizes that are
-//! powers of two from 32 bytes up, each with a list of the freed blocks
-//! of its size; they are cut from 1 MiB pieces of memory asked from Linux.
+//! Blocks of up to [`LARGEST_CLASS_SIZE`] bytes come in sizes 8 bytes
+//! apart up to [`LARGEST_STEP_SIZE`], then in 4 sizes for each doubling
+//! (160, 192, 224, 256, 320, ...), each with a list of the freed blocks of
+//! its size; they are cut from 1 MiB pieces of memory asked from Linux.
 //! Larger blocks are asked from Linux one by one, and given back when
 //! freed. Together the strings may hold [`MAX_TEXT_TOTAL`] bytes.
 //!
@@ -15,7 +16,7 @@
 //! is also built into nphp for its tests: it uses only `core`.
 
 pub use crate::native_layout::TEXT_HEADER_SIZE;
-use crate::native_layout::{MAX_TEXT_TOTAL, STATIC_COUNT};
+use crate::native_layout::{HEAP_LISTS_SIZE, MAX_TEXT_TOTAL, STATIC_COUNT};
 
 /// The header of a string's block; its bytes follow.
 #[repr(C)]
@@ -28,22 +29,23 @@ pub struct TextBlock {
 }
 
 const _: () = assert!(core::mem::size_of::<TextBlock>() as u64 == TEXT_HEADER_SIZE);
-/// The smallest block.
-pub const SMALLEST_CLASS_SIZE: u64 = 32;
+/// The largest of the sizes that are 8 bytes apart, from 8 up.
+const LARGEST_STEP_SIZE: u64 = 128;
+const STEP_CLASS_COUNT: usize = (LARGEST_STEP_SIZE / 8) as usize;
 /// The largest block with a list of its own: 1 MiB.
 pub const LARGEST_CLASS_SIZE: u64 = 1 << 20;
-const CLASS_COUNT: usize = 16;
+const CLASS_COUNT: usize =
+    STEP_CLASS_COUNT + 4 * (LARGEST_CLASS_SIZE / LARGEST_STEP_SIZE).trailing_zeros() as usize;
 /// The memory asked from Linux at a time for the small blocks.
 const PIECE_SIZE: u64 = 1 << 20;
 
 // The fields of the settings and the error handler follow it
 // (`SETTINGS_STATE_FIELD`, `HANDLER_STATE_FIELD`).
-const _: () = assert!(core::mem::size_of::<HeapState>() <= 152);
+const _: () = assert!(core::mem::size_of::<HeapState>() == HEAP_LISTS_SIZE as usize);
 
 /// What the heap knows. All zeros is an empty heap, so a compiled
 /// program's memory needs no setting up.
 #[repr(C)]
-#[derive(Default)]
 pub struct HeapState {
     /// For each size, the first freed block (the next one's address is in
     /// its first 8 bytes), or 0.
@@ -53,6 +55,17 @@ pub struct HeapState {
     piece_end: u64,
     /// The bytes the live strings hold.
     pub live_bytes: u64,
+}
+
+impl Default for HeapState {
+    fn default() -> Self {
+        HeapState {
+            free_heads: [0; CLASS_COUNT],
+            piece_next: 0,
+            piece_end: 0,
+            live_bytes: 0,
+        }
+    }
 }
 
 /// A block for a string of `text_length` bytes, used once; null when the
@@ -109,7 +122,7 @@ pub fn find_given_size(needed_size: u64) -> u64 {
     if needed_size > LARGEST_CLASS_SIZE {
         needed_size.next_multiple_of(4096)
     } else {
-        SMALLEST_CLASS_SIZE << find_class(needed_size)
+        find_class_size(find_class(needed_size))
     }
 }
 
@@ -127,7 +140,7 @@ pub unsafe fn take_block(heap_state: &mut HeapState, needed_size: u64) -> *mut u
     // At most LARGEST_CLASS_SIZE here, so the index is below CLASS_COUNT
     // and the lists can't be indexed out of bounds.
     let class_index = find_class(needed_size);
-    let block_size = SMALLEST_CLASS_SIZE << class_index;
+    let block_size = find_class_size(class_index);
     let free_head = heap_state.free_heads[class_index];
     if free_head != 0 {
         // Safety: a freed block of this size, whose first 8 bytes
@@ -290,7 +303,7 @@ pub unsafe fn reuse_text(
         if (*text_block).reference_count != 1
             || needed_size > block_size
             || block_size > LARGEST_CLASS_SIZE
-            || (needed_size <= block_size / 2 && block_size > SMALLEST_CLASS_SIZE)
+            || needed_size <= block_size / 2
         {
             return core::ptr::null_mut();
         }
@@ -366,9 +379,27 @@ pub unsafe fn release_text(heap_state: &mut HeapState, text_block: *mut TextBloc
 
 /// The size class of a block of `block_size` bytes (at most
 /// [`LARGEST_CLASS_SIZE`]).
+#[inline(always)]
 fn find_class(block_size: u64) -> usize {
-    let rounded_size = block_size.max(SMALLEST_CLASS_SIZE).next_power_of_two();
-    (rounded_size.trailing_zeros() - SMALLEST_CLASS_SIZE.trailing_zeros()) as usize
+    // 0 bytes are never asked for; they would share the first list.
+    let last_byte = block_size.saturating_sub(1);
+    if last_byte < LARGEST_STEP_SIZE {
+        return (last_byte / 8) as usize;
+    }
+    // The doubling the size is in, then which quarter of it.
+    let doubling_bits = last_byte.ilog2();
+    let quarter_index = (last_byte >> (doubling_bits - 2)) as usize & 3;
+    STEP_CLASS_COUNT + 4 * (doubling_bits - LARGEST_STEP_SIZE.ilog2()) as usize + quarter_index
+}
+
+/// The size of the blocks of a class.
+#[inline(always)]
+fn find_class_size(class_index: usize) -> u64 {
+    if class_index < STEP_CLASS_COUNT {
+        return 8 * (class_index as u64 + 1);
+    }
+    let later_index = class_index - STEP_CLASS_COUNT;
+    (LARGEST_STEP_SIZE / 4 * (later_index as u64 % 4 + 5)) << (later_index / 4)
 }
 
 /// `mmap` of `map_size` bytes to read and write; 0 when it fails.
@@ -597,9 +628,26 @@ mod text_heap_tests {
 
     #[test]
     fn finds_size_classes() {
-        assert_eq!(find_class(1), 0);
-        assert_eq!(find_class(32), 0);
-        assert_eq!(find_class(33), 1);
         assert_eq!(find_class(LARGEST_CLASS_SIZE), CLASS_COUNT - 1);
+        for (needed_size, given_size) in [
+            (1, 8),
+            (24, 24),
+            (25, 32),
+            (128, 128),
+            (129, 160),
+            (161, 192),
+            (256, 256),
+            (257, 320),
+            (513, 640),
+            (LARGEST_CLASS_SIZE - 1, LARGEST_CLASS_SIZE),
+        ] {
+            assert_eq!(find_given_size(needed_size), given_size, "{needed_size}");
+        }
+        // Each size holds what it is for, and the one before doesn't.
+        for needed_size in 1..=LARGEST_CLASS_SIZE {
+            let class_index = find_class(needed_size);
+            assert!(find_class_size(class_index) >= needed_size);
+            assert!(class_index == 0 || find_class_size(class_index - 1) < needed_size);
+        }
     }
 }

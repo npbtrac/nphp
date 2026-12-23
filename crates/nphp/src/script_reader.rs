@@ -25,6 +25,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use crate::array_blocks::ArrayKey;
 use crate::path_store::FolderStore;
 use crate::php_messages::{E_DEPRECATED, E_WARNING};
 use crate::scope_names::ScopeNames;
@@ -42,8 +43,8 @@ use crate::source_lexer::{
 };
 use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, NameFilter, StepDirection,
-    ValueView, find_sorted_line,
+    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GLOBALS_NAME, NameFilter, ScopeUse,
+    StepDirection, ValueView, check_special_name, find_sorted_line, find_text_key,
 };
 
 /// How deep expressions, loops and includes may nest.
@@ -291,6 +292,18 @@ struct ProgramReader {
     /// Whether the code's top scope can reach any of its variables: by
     /// name, or by code that arrives while it runs.
     reaches_any_variable: bool,
+    /// The names `$GLOBALS['name']` has written in the script, in order,
+    /// and the place of each.
+    global_name_items: Vec<String>,
+    global_index_map: NameMap<String, usize>,
+    uses_globals: bool,
+    /// Whether an element of a variable found by name is written, in the
+    /// array that is in the variable.
+    changes_named_items: bool,
+    /// Which of them `unset($GLOBALS['name'])` names, and whether one
+    /// names any variable.
+    unset_global_items: Vec<usize>,
+    unsets_any_global: bool,
 }
 
 impl ProgramReader {
@@ -322,6 +335,23 @@ impl ProgramReader {
             }
         }
         let mut script_scope = self.scope_items.swap_remove(0);
+        // Variables only `$GLOBALS` names come after the script's own.
+        let global_slot_items: Vec<u32> = self
+            .global_name_items
+            .iter()
+            .map(|global_name| {
+                let script_names = &mut script_scope.variable_names;
+                script_names
+                    .find_slot(global_name)
+                    .unwrap_or_else(|| script_names.add_name(global_name)) as u32
+            })
+            .collect();
+        script_scope.unset_scope.outside_slots = self
+            .unset_global_items
+            .iter()
+            .map(|&global_index| global_slot_items[global_index] as usize)
+            .collect();
+        script_scope.unset_scope.reaches_outside = self.unsets_any_global;
         Ok(ScriptProgram {
             file_items: self
                 .file_items
@@ -333,6 +363,10 @@ impl ProgramReader {
             finds_variables_by_name: script_scope.finds_variables_by_name,
             unset_scope: script_scope.unset_scope,
             uses_eval: self.uses_eval || self.is_eval_code,
+            global_slot_items,
+            uses_globals: self.uses_globals,
+            changes_named_items: self.changes_named_items,
+            is_arriving_code: self.is_eval_code,
             shared_slot_items: (self.is_eval_code && !self.reaches_any_variable).then(|| {
                 (0..self.shared_variable_count as u32)
                     .filter(|&slot_index| self.named_shared_items[slot_index as usize])
@@ -436,6 +470,54 @@ impl ProgramReader {
             .last_mut()
             .expect("the script's scope is always there")
             .finds_variables_by_name = true;
+    }
+
+    /// The name of a variable of the script's own, in `$GLOBALS[<name>]`:
+    /// one written in the script is a slot of that scope, known when the
+    /// program is read. Any other is found by its name when the code runs,
+    /// as all are in code that arrives while the script runs.
+    fn create_global_name(&mut self, name_value: ScriptExpression) -> ScriptExpression {
+        self.uses_globals = true;
+        let mut global_index = None;
+        if !self.is_eval_code {
+            if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) =
+                &name_value
+                && let Ok(global_name) = core::str::from_utf8(name_bytes)
+                && global_name != "this"
+                && check_special_name(name_bytes, true).is_ok()
+            {
+                let name_count = self.global_name_items.len();
+                let found_index = *self
+                    .global_index_map
+                    .entry(global_name.to_string())
+                    .or_insert(name_count);
+                if found_index == name_count {
+                    self.global_name_items.push(global_name.to_string());
+                }
+                global_index = Some(found_index);
+            } else {
+                self.scope_items[0].finds_variables_by_name = true;
+            }
+        }
+        ScriptExpression::GlobalName {
+            name_value: Box::new(name_value),
+            global_index,
+        }
+    }
+
+    /// `$GLOBALS` with no key: all the script's own variables, by name.
+    fn create_globals_list(&mut self, line_number: u32) -> ScriptExpression {
+        self.uses_globals = true;
+        self.scope_items[0].finds_variables_by_name = true;
+        ScriptExpression::ListGlobals { line_number }
+    }
+
+    /// `unset($GLOBALS[<name>])` with this name.
+    fn mark_global_unset(&mut self, global_index: Option<usize>) {
+        match global_index {
+            Some(global_index) => self.unset_global_items.push(global_index),
+            None => self.unsets_any_global = true,
+        }
     }
 
     /// Code in the scope being read can take any variable's value away.
@@ -943,7 +1025,12 @@ impl<'reader> FileParser<'reader> {
                         .slot_items
                         .insert(*variable_slot);
                 }
-                AssignTarget::NamedVariable { .. } => self.program_reader.mark_any_unset(),
+                AssignTarget::NamedVariable { name_value, .. } => match **name_value {
+                    ScriptExpression::GlobalName { global_index, .. } => {
+                        self.program_reader.mark_global_unset(global_index);
+                    }
+                    _ => self.program_reader.mark_any_unset(),
+                },
                 // The variable itself stays.
                 AssignTarget::TextOffset { .. } | AssignTarget::ElementList { .. } => {}
             }
@@ -1013,26 +1100,28 @@ impl<'reader> FileParser<'reader> {
         {
             return Err(refuse_target(self, "Cannot unset $this"));
         }
-        create_assign_target(primary_value, key_items).map_err(|(written_value, key_items)| {
-            let is_call = matches!(
-                written_value,
-                ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. }
-            );
-            match (is_call, key_items.is_empty()) {
-                (true, true) => {
-                    refuse_target(self, "Can't use function return value in write context")
+        self.refuse_whole_globals(&primary_value, start_token.line_number)?;
+        self.create_assign_target(primary_value, key_items)
+            .map_err(|(written_value, key_items)| {
+                let is_call = matches!(
+                    written_value,
+                    ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. }
+                );
+                match (is_call, key_items.is_empty()) {
+                    (true, true) => {
+                        refuse_target(self, "Can't use function return value in write context")
+                    }
+                    (true, false) => self.create_error(
+                        ErrorKind::NotSupported,
+                        "unset of an offset of what a call gives".to_string(),
+                        start_token.line_number,
+                    ),
+                    (false, true) => self.create_unexpected_error(start_token, "a variable"),
+                    (false, false) => {
+                        refuse_target(self, "Cannot use temporary expression in write context")
+                    }
                 }
-                (true, false) => self.create_error(
-                    ErrorKind::NotSupported,
-                    "unset of an offset of what a call gives".to_string(),
-                    start_token.line_number,
-                ),
-                (false, true) => self.create_unexpected_error(start_token, "a variable"),
-                (false, false) => {
-                    refuse_target(self, "Cannot use temporary expression in write context")
-                }
-            }
-        })
+            })
     }
 
     /// After `isset`: `(<variable>, <variable>)`.
@@ -1042,8 +1131,11 @@ impl<'reader> FileParser<'reader> {
         let mut checked_items = Vec::new();
         loop {
             let line_number = self.peek_token().line_number;
-            let checked_value = self.parse_expression()?;
-            if !matches!(
+            let mut checked_value = self.parse_expression()?;
+            if matches!(checked_value, ScriptExpression::ListGlobals { .. }) {
+                // It is always there.
+                checked_value = ScriptExpression::ConstantValue(ScriptConstant::BooleanValue(true));
+            } else if !matches!(
                 checked_value,
                 ScriptExpression::VariableRead { .. }
                     | ScriptExpression::VariableByName { .. }
@@ -1618,6 +1710,7 @@ impl<'reader> FileParser<'reader> {
         {
             return Err(refuse_target(self, "Cannot re-assign $this"));
         }
+        self.refuse_whole_globals(&primary_value, start_token.line_number)?;
         if self.is_mark_next(mark!("(")) {
             self.parse_argument_list()?;
             return Err(refuse_target(
@@ -1625,7 +1718,7 @@ impl<'reader> FileParser<'reader> {
                 "Can't use function return value in write context",
             ));
         }
-        match create_assign_target(primary_value, key_items) {
+        match self.create_assign_target(primary_value, key_items) {
             Ok((assign_target, _)) => Ok(assign_target),
             Err((
                 ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. },
@@ -2469,7 +2562,7 @@ impl<'reader> FileParser<'reader> {
         }
         let source_token = &self.token_items[self.token_offset];
         let plain_value = match &source_token.token_kind {
-            TokenKind::VariableName(variable_name) => {
+            TokenKind::VariableName(variable_name) if !is_globals_name(variable_name) => {
                 let line_number = source_token.line_number;
                 let variable_slot = self.program_reader.find_variable_slot(variable_name);
                 ScriptExpression::VariableRead {
@@ -2569,6 +2662,7 @@ impl<'reader> FileParser<'reader> {
     /// `!$found = find_item()` is `!($found = find_item())`, as in PHP.
     fn parse_postfix(&mut self) -> Result<ScriptExpression, ScriptError> {
         // `($name) = 1` is a syntax error in PHP, `($name)[0] = 1` is not.
+        let start_line = self.peek_token().line_number;
         let is_bare_value = !self.is_mark_next(mark!("("));
         let takes_offset = !matches!(
             &self.peek_token().token_kind,
@@ -2588,7 +2682,8 @@ impl<'reader> FileParser<'reader> {
             self.peek_assign_kind().filter(|_| can_change)
         {
             let operator_line = self.peek_token().line_number;
-            match create_assign_target(primary_value, key_items) {
+            self.refuse_whole_globals(&primary_value, start_line)?;
+            match self.create_assign_target(primary_value, key_items) {
                 Ok((assign_target, line_number)) => {
                     return self.parse_assignment(assign_target, assign_kind, line_number);
                 }
@@ -2627,9 +2722,10 @@ impl<'reader> FileParser<'reader> {
             let read_value = self.read_key_list(primary_value, key_items)?;
             return self.parse_value_tail(read_value);
         };
+        self.refuse_whole_globals(&primary_value, start_line)?;
         let step_token = self.take_token();
         let target_parts = if can_change {
-            create_assign_target(primary_value, key_items).ok()
+            self.create_assign_target(primary_value, key_items).ok()
         } else {
             None
         };
@@ -2838,6 +2934,23 @@ impl<'reader> FileParser<'reader> {
                 self.create_variable_read(&variable_name, line_number)
             }
         };
+        self.create_offset_read(variable_value, key_value, line_number)
+    }
+
+    /// `<variable>[<key>]` in a string: of `$GLOBALS`, the script's own
+    /// variable of that name.
+    fn create_offset_read(
+        &mut self,
+        variable_value: ScriptExpression,
+        key_value: ScriptExpression,
+        line_number: u32,
+    ) -> ScriptExpression {
+        if matches!(variable_value, ScriptExpression::ListGlobals { .. }) {
+            return ScriptExpression::VariableByName {
+                name_value: Box::new(self.program_reader.create_global_name(key_value)),
+                line_number,
+            };
+        }
         ScriptExpression::ReadOffset {
             container_value: Box::new(variable_value),
             key_value: Box::new(key_value),
@@ -2867,7 +2980,65 @@ impl<'reader> FileParser<'reader> {
         Ok(part_value)
     }
 
+    /// After `$GLOBALS`: `[<name>]`, one of the script's own variables,
+    /// with what follows it as after any variable; or nothing, for all of
+    /// them.
+    fn parse_globals(&mut self, line_number: u32) -> Result<ScriptExpression, ScriptError> {
+        if !self.is_mark_next(mark!("[")) {
+            return Ok(self.program_reader.create_globals_list(line_number));
+        }
+        let start_line = self.take_line();
+        if self.is_mark_next(mark!("]")) {
+            return Err(self.create_error(
+                ErrorKind::DeclarationMistake,
+                "Cannot append to $GLOBALS".to_string(),
+                line_number,
+            ));
+        }
+        self.enter_nesting(start_line)?;
+        let name_value = self.parse_expression()?;
+        self.leave_nesting();
+        self.expect_mark(mark!("]"))?;
+        Ok(ScriptExpression::VariableByName {
+            name_value: Box::new(self.program_reader.create_global_name(name_value)),
+            line_number,
+        })
+    }
+
+    /// [`create_assign_target`], which tells the program of a variable
+    /// found by name whose elements change.
+    fn create_assign_target(
+        &mut self,
+        primary_value: ScriptExpression,
+        key_items: Vec<OffsetKey>,
+    ) -> Result<(AssignTarget, u32), (ScriptExpression, Vec<OffsetKey>)> {
+        if !key_items.is_empty() && matches!(primary_value, ScriptExpression::VariableByName { .. })
+        {
+            self.program_reader.changes_named_items = true;
+        }
+        create_assign_target(primary_value, key_items)
+    }
+
+    /// PHP's error for `$GLOBALS` itself changed.
+    fn refuse_whole_globals(
+        &self,
+        changed_value: &ScriptExpression,
+        line_number: u32,
+    ) -> Result<(), ScriptError> {
+        if !matches!(changed_value, ScriptExpression::ListGlobals { .. }) {
+            return Ok(());
+        }
+        Err(self.create_error(
+            ErrorKind::DeclarationMistake,
+            "$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax".to_string(),
+            line_number,
+        ))
+    }
+
     fn create_variable_read(&mut self, variable_name: &str, line_number: u32) -> ScriptExpression {
+        if is_globals_name(variable_name) {
+            return self.program_reader.create_globals_list(line_number);
+        }
         ScriptExpression::VariableRead {
             variable_slot: self.program_reader.find_variable_slot(variable_name),
             line_number,
@@ -2988,8 +3159,9 @@ impl<'reader> FileParser<'reader> {
             return Err(self.create_unexpected_error(variable_token, "a variable"));
         }
         let primary_value = self.parse_primary()?;
+        self.refuse_whole_globals(&primary_value, variable_token.line_number)?;
         let key_items = self.parse_key_list()?;
-        let Ok((assign_target, line_number)) = create_assign_target(primary_value, key_items)
+        let Ok((assign_target, line_number)) = self.create_assign_target(primary_value, key_items)
         else {
             unreachable!("the token starts a variable");
         };
@@ -3017,6 +3189,9 @@ impl<'reader> FileParser<'reader> {
                 ScriptConstant::TextBytes(text_bytes.to_vec()),
             )),
             TokenKind::TemplateStart => self.parse_template(line_number),
+            TokenKind::VariableName(variable_name) if is_globals_name(variable_name) => {
+                self.parse_globals(line_number)
+            }
             TokenKind::VariableName(variable_name) => Ok(ScriptExpression::VariableRead {
                 variable_slot: self.program_reader.find_variable_slot(variable_name),
                 line_number,
@@ -3378,16 +3553,28 @@ impl<'reader> FileParser<'reader> {
             self.skip_token();
             let name_value = self.parse_expression()?;
             self.expect_mark(mark!("}"))?;
+            // A name written there is the variable of that name.
+            if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) =
+                &name_value
+                && let Ok(variable_name) = core::str::from_utf8(name_bytes)
+                && name_bytes != b"this"
+                && check_special_name(name_bytes, false).is_ok()
+            {
+                self.leave_nesting();
+                return match is_globals_name(variable_name) {
+                    true => self.parse_globals(line_number),
+                    false => Ok(self.create_variable_read(variable_name, line_number)),
+                };
+            }
             name_value
         } else {
             // `$$$name` is `${${$name}}`.
             let name_offset = self.token_offset;
             let name_token = self.take_token();
             match &name_token.token_kind {
-                TokenKind::VariableName(variable_name) => ScriptExpression::VariableRead {
-                    variable_slot: self.program_reader.find_variable_slot(variable_name),
-                    line_number: name_token.line_number,
-                },
+                TokenKind::VariableName(variable_name) => {
+                    self.create_variable_read(variable_name, name_token.line_number)
+                }
                 TokenKind::PunctuationMark(mark!("$")) => {
                     self.parse_variable_by_name(name_token.line_number)?
                 }
@@ -3754,6 +3941,13 @@ impl<'reader> FileParser<'reader> {
             }
             let parameter_line = parameter_token.line_number;
             let refusal_text = match &parameter_token.token_kind {
+                TokenKind::VariableName(parameter_name) if is_globals_name(parameter_name) => {
+                    return Err(self.create_error(
+                        ErrorKind::DeclarationMistake,
+                        "Cannot re-assign auto-global variable GLOBALS".to_string(),
+                        parameter_line,
+                    ));
+                }
                 TokenKind::VariableName(parameter_name) => {
                     if parameter_names
                         .iter()
@@ -3886,7 +4080,12 @@ impl<'reader> FileParser<'reader> {
         }) = argument_items.last()
             && matches!(
                 lower_name,
-                "func_num_args" | "func_get_arg" | "func_get_args"
+                "func_num_args"
+                    | "func_get_arg"
+                    | "func_get_args"
+                    | "compact"
+                    | "extract"
+                    | "get_defined_vars"
             )
         {
             return Err(self.create_error(
@@ -3926,8 +4125,27 @@ impl<'reader> FileParser<'reader> {
                 })
             }
             ("call_user_func_array", _) => Ok(call_by_name(argument_items)),
+            ("compact" | "extract" | "get_defined_vars", _) => {
+                match self.create_scope_use(lower_name, argument_items, line_number) {
+                    Ok(scope_expression) => Ok(scope_expression),
+                    Err(argument_items) => Ok(call_by_name(argument_items)),
+                }
+            }
             ("call_user_func", _) => {
                 let name_value = argument_items.remove(0);
+                // PHP lets it call these too, on the variables here.
+                if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) =
+                    &name_value
+                    && argument_count != usize::MAX
+                    && let Some(own_name) = ["compact", "extract", "get_defined_vars"]
+                        .into_iter()
+                        .find(|own_name| name_bytes.eq_ignore_ascii_case(own_name.as_bytes()))
+                {
+                    match self.create_scope_use(own_name, argument_items, line_number) {
+                        Ok(scope_expression) => return Ok(scope_expression),
+                        Err(given_items) => argument_items = given_items,
+                    }
+                }
                 Ok(ScriptExpression::CallByName {
                     name_value: Box::new(name_value),
                     argument_items,
@@ -3979,7 +4197,11 @@ impl<'reader> FileParser<'reader> {
                 | "next"
                 | "prev"
                 | "reset"
-                | "end",
+                | "end"
+                | "get_included_files"
+                | "get_required_files"
+                | "get_defined_functions"
+                | "get_defined_constants",
                 _,
             ) => Ok(call_by_name(argument_items)),
             ("func_num_args", 0) => {
@@ -3997,12 +4219,54 @@ impl<'reader> FileParser<'reader> {
                     line_number,
                 })
             }
+            // A wrong number of values: PHP's error, when the call runs.
+            ("func_num_args" | "func_get_args" | "func_get_arg", _) => {
+                Ok(call_by_name(argument_items))
+            }
             (_, argument_count) => Err(self.create_error(
                 ErrorKind::NotSupported,
                 format!("{lower_name}() with {argument_count} values"),
                 line_number,
             )),
         }
+    }
+
+    /// A call of `compact`, `extract` or `get_defined_vars`; its values
+    /// back when it has a wrong number of them.
+    fn create_scope_use(
+        &mut self,
+        lower_name: &str,
+        argument_items: Vec<ScriptExpression>,
+        line_number: u32,
+    ) -> Result<ScriptExpression, Vec<ScriptExpression>> {
+        let (scope_use, count_range) = match lower_name {
+            "compact" => (ScopeUse::CollectNames, 1..=usize::MAX),
+            "extract" => (ScopeUse::ExtractArray, 1..=3),
+            _ => (ScopeUse::ListVariables, 0..=0),
+        };
+        if !count_range.contains(&argument_items.len()) {
+            return Err(argument_items);
+        }
+        if scope_use == ScopeUse::CollectNames
+            && let Some(written_names) = find_written_names(&argument_items)
+        {
+            return Ok(ScriptExpression::CompactNames {
+                name_items: written_names
+                    .into_iter()
+                    .map(|variable_name| {
+                        let variable_slot = self.program_reader.find_variable_slot(&variable_name);
+                        (variable_name, variable_slot)
+                    })
+                    .collect(),
+                line_number,
+            });
+        }
+        self.program_reader.mark_any_variable();
+        Ok(ScriptExpression::UseScope {
+            scope_use,
+            argument_items,
+            line_number,
+        })
     }
 
     /// The scope asks for the values of its call.
@@ -4153,6 +4417,30 @@ fn describe_token(token_kind: &TokenKind) -> String {
         TokenKind::CastMark(cast_name) => format!("\"({cast_name})\""),
         TokenKind::FileEnd => "end of file".to_string(),
     }
+}
+
+/// The names `compact` is given when they are all written in the script,
+/// each a variable's that the scope can have in a slot.
+fn find_written_names(argument_items: &[ScriptExpression]) -> Option<Vec<String>> {
+    argument_items
+        .iter()
+        .map(|argument_value| match argument_value {
+            ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes))
+                if name_bytes != b"this"
+                    && !is_globals_name(core::str::from_utf8(name_bytes).ok()?)
+                    && matches!(find_text_key(name_bytes), ArrayKey::TextKey(_)) =>
+            {
+                String::from_utf8(name_bytes.clone()).ok()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the variable is `$GLOBALS`, which is not one of its scope's.
+#[inline(always)]
+fn is_globals_name(variable_name: &str) -> bool {
+    variable_name.len() == GLOBALS_NAME.len() && variable_name.as_bytes() == GLOBALS_NAME
 }
 
 /// A variable, with the keys after it, as what an operator changes; the

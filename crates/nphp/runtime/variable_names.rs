@@ -50,6 +50,8 @@ struct NameStore {
 /// A variable made by name. A place with no name block is free.
 #[repr(C)]
 struct StoredVariable {
+    /// The name's hash, but for its lowest [`ORDER_BITS`] bits: the
+    /// name's place in the order they were added.
     name_hash: u64,
     /// The name's bytes, in a string block the heap doesn't count
     /// (interpreter mode keeps names apart from strings too).
@@ -57,6 +59,10 @@ struct StoredVariable {
     value_cell: ValueCell,
 }
 
+/// A table has fewer names than these bits count.
+const ORDER_BITS: u32 = 21;
+const _: () = assert!(MAX_NAMED_VARIABLES < 1 << ORDER_BITS);
+const _: () = assert!(crate::value_rules::MAX_CONSTANTS < 1 << ORDER_BITS);
 const _: () = assert!(core::mem::size_of::<NameStore>() == 32);
 const _: () = assert!(core::mem::size_of::<StoredVariable>() == 32);
 
@@ -231,6 +237,10 @@ const QUIET_FLAG: u64 = 1;
 /// once it is changed.
 const TAKEN_FLAG: u64 = 2;
 
+/// The variable is the script's own, which `$GLOBALS[<name>]` names: its
+/// warning says so.
+const GLOBAL_FLAG: u64 = 4;
+
 /// Moves the array of the variable at `found_cell` to `target_cell`, or
 /// copies a value of another type.
 ///
@@ -336,7 +346,11 @@ unsafe fn read_by_name_slowly(
     if found_cell.is_null() || read_tag(found_cell) == UNSET_TAG {
         if read_flags & QUIET_FLAG == 0 {
             keep_message(E_WARNING, |message_writer| {
-                NameFailure::UnsetName(name_bytes).write_message(message_writer)
+                if read_flags & GLOBAL_FLAG != 0 {
+                    NameFailure::UnsetGlobal(name_bytes).write_message(message_writer)
+                } else {
+                    NameFailure::UnsetName(name_bytes).write_message(message_writer)
+                }
             });
         }
         // Safety: the target is the compiled code's cell; the name's bytes
@@ -635,19 +649,23 @@ pub unsafe extern "C" fn nphp_release_store(store_cell: *mut ValueCell) {
 
 /// Each variable a name table has: its name, and its slot.
 pub(crate) fn list_table_variables(name_table: *const u8) -> impl Iterator<Item = (&'static [u8], u32)> {
-    (0..read_table_number(name_table, 0) as usize).map(move |entry_index| {
-        let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * entry_index;
-        // Safety: the entry is below the table's count, and its offset and
-        // length are those nphp wrote for the name's bytes, in the
-        // constant data, which lives as long as the program.
-        let entry_name = unsafe {
-            core::slice::from_raw_parts(
-                name_table.add(read_table_number(name_table, entry_offset) as usize),
-                read_table_number(name_table, entry_offset + 4) as usize,
-            )
-        };
-        (entry_name, read_table_number(name_table, entry_offset + 8))
-    })
+    (0..read_table_number(name_table, 0) as usize)
+        .map(move |entry_index| read_table_entry(name_table, entry_index))
+}
+
+/// The name and the slot of a name table's entry, below its count.
+fn read_table_entry(name_table: *const u8, entry_index: usize) -> (&'static [u8], u32) {
+    let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * entry_index;
+    // Safety: the entry is below the table's count, and its offset and
+    // length are those nphp wrote for the name's bytes, in the constant
+    // data, which lives as long as the program.
+    let entry_name = unsafe {
+        core::slice::from_raw_parts(
+            name_table.add(read_table_number(name_table, entry_offset) as usize),
+            read_table_number(name_table, entry_offset + 4) as usize,
+        )
+    };
+    (entry_name, read_table_number(name_table, entry_offset + 8))
 }
 
 /// The slot of the hidden cell of the scope a name table is of.
@@ -684,6 +702,136 @@ pub(crate) unsafe fn visit_stored_cells(
             }
         }
     }
+}
+
+/// [`visit_stored_cells`], in the order the names were added; `false`,
+/// with nothing shown, when there is no memory for the order.
+///
+/// # Safety
+/// As [`visit_stored_cells`]'s.
+pub(crate) unsafe fn visit_ordered_cells(
+    store_cell: *mut ValueCell,
+    mut visit_variable: impl FnMut(&[u8], *mut ValueCell),
+) -> bool {
+    if read_tag(store_cell) != STORE_TAG {
+        return true;
+    }
+    // Safety: as in [`visit_stored_cells`]; each used entry has another
+    // place in the order, all below the count of the names, which is the
+    // room the list of their entries has.
+    unsafe {
+        let name_store = (*store_cell).cell_payload as *mut NameStore;
+        let used_count = (*name_store).used_count as usize;
+        visit_in_order(
+            used_count,
+            |entry_items| {
+                for entry_index in 0..(*name_store).entry_capacity {
+                    let stored_variable = find_entry(name_store, entry_index);
+                    if (*stored_variable).name_block != 0 {
+                        let name_order = (*stored_variable).name_hash & ((1 << ORDER_BITS) - 1);
+                        *entry_items.add(name_order as usize) = entry_index as u32;
+                    }
+                }
+            },
+            |entry_index| {
+                let stored_variable = find_entry(name_store, u64::from(entry_index));
+                let name_block = (*stored_variable).name_block as *mut TextBlock;
+                let name_bytes = core::slice::from_raw_parts(
+                    text_heap::find_text_bytes(name_block),
+                    (*name_block).text_length as usize,
+                );
+                visit_variable(name_bytes, &raw mut (*stored_variable).value_cell);
+            },
+        )
+    }
+}
+
+/// Shows `visit_index` the `index_count` numbers `fill_indexes` writes, in
+/// order; `false` when there is no memory to keep them.
+///
+/// # Safety
+/// `fill_indexes` writes each of the `index_count` numbers it is given
+/// room for.
+unsafe fn visit_in_order(
+    index_count: usize,
+    fill_indexes: impl FnOnce(*mut u32),
+    mut visit_index: impl FnMut(u32),
+) -> bool {
+    if index_count == 0 {
+        return true;
+    }
+    let index_block = allocate_uncounted(4 * index_count as u64);
+    if index_block.is_null() {
+        return false;
+    }
+    // Safety: the block, not null, has room for the numbers, all written
+    // before they are read; it is given back once, after.
+    unsafe {
+        let index_items = text_heap::find_text_bytes(index_block) as *mut u32;
+        fill_indexes(index_items);
+        for item_index in 0..index_count {
+            visit_index(*index_items.add(item_index));
+        }
+        release_uncounted(index_block);
+    }
+    true
+}
+
+/// Shows `visit_variable` each variable with a value of the frame at
+/// `frame_base`, whose names are in `name_table`: those its code names, in
+/// the order it does, then those made by name. `false` when there is no
+/// memory for the order. `visit_variable` changes no variable.
+///
+/// # Safety
+/// `frame_base` is the frame's first slot; `name_table` is its table.
+pub(crate) unsafe fn visit_scope_variables(
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+    mut visit_variable: impl FnMut(&[u8], *mut ValueCell),
+) -> bool {
+    let variable_count = read_table_number(name_table, 0) as usize;
+    // Safety: the names' slots are the first ones of the frame, from 0 up,
+    // one for each; the hidden cell's slot is a cell of the frame.
+    unsafe {
+        visit_in_order(
+            variable_count,
+            |entry_items| {
+                for entry_index in 0..variable_count {
+                    let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * entry_index;
+                    let variable_slot = read_table_number(name_table, entry_offset + 8);
+                    *entry_items.add(variable_slot as usize) = entry_index as u32;
+                }
+            },
+            |entry_index| {
+                let (variable_name, variable_slot) =
+                    read_table_entry(name_table, entry_index as usize);
+                let variable_cell = frame_base.add(variable_slot as usize);
+                if read_tag(variable_cell) != UNSET_TAG {
+                    visit_variable(variable_name, variable_cell);
+                }
+            },
+        ) && visit_ordered_cells(
+            frame_base.add(find_store_slot(name_table) as usize),
+            |variable_name, variable_cell| {
+                if read_tag(variable_cell) != UNSET_TAG {
+                    visit_variable(variable_name, variable_cell);
+                }
+            },
+        )
+    }
+}
+
+/// The script's own scope: its first slot, and its table of names; `None`
+/// in a program that finds none of its variables by name.
+pub(crate) fn find_global_scope() -> Option<(*mut ValueCell, *const u8)> {
+    // Safety: the program stored them when it started, or has zeros there.
+    let (frame_base, name_table) = unsafe {
+        (
+            *(crate::native_layout::GLOBAL_BASE_ADDRESS as *const *mut ValueCell),
+            *(crate::native_layout::GLOBAL_TABLE_ADDRESS as *const *const u8),
+        )
+    };
+    (!name_table.is_null()).then_some((frame_base, name_table))
 }
 
 /// Why a name can't be added to a hash table.
@@ -820,7 +968,7 @@ unsafe fn make_hashed_cell(
                 name_bytes.len(),
             );
             (*find_entry(name_store, entry_index)) = StoredVariable {
-                name_hash,
+                name_hash: name_hash >> ORDER_BITS << ORDER_BITS | used_count,
                 name_block: name_block as u64,
                 value_cell: ValueCell {
                     cell_payload: 0,
@@ -931,7 +1079,7 @@ unsafe fn find_stored_entry(
             return (entry_index, false);
         }
         // Safety: an entry of the table.
-        if unsafe { (*stored_variable).name_hash } == name_hash {
+        if (unsafe { (*stored_variable).name_hash } ^ name_hash) >> ORDER_BITS == 0 {
             // Safety: a used place's name block holds the name's bytes.
             let stored_name = unsafe {
                 core::slice::from_raw_parts(

@@ -305,18 +305,28 @@ impl KeyText {
 
     /// A string of its own; `None` past a memory limit.
     pub fn create_text(text_bytes: &[u8]) -> Option<KeyText> {
+        KeyText::create_joined([text_bytes])
+    }
+
+    /// [`Self::create_text`] of strings joined.
+    pub fn create_joined<const PART_COUNT: usize>(
+        text_parts: [&[u8]; PART_COUNT],
+    ) -> Option<KeyText> {
         // Safety: the program's only heap state; the new block has room
-        // for the bytes.
+        // for the bytes of both.
         unsafe {
-            let text_block = text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64);
+            let text_block = text_heap::allocate_text(
+                find_heap_state(),
+                text_parts.iter().map(|text_part| text_part.len()).sum::<usize>() as u64,
+            );
             if text_block.is_null() {
                 return None;
             }
-            core::ptr::copy_nonoverlapping(
-                text_bytes.as_ptr(),
-                text_heap::find_text_bytes(text_block),
-                text_bytes.len(),
-            );
+            let mut text_end = text_heap::find_text_bytes(text_block);
+            for text_part in text_parts {
+                core::ptr::copy_nonoverlapping(text_part.as_ptr(), text_end, text_part.len());
+                text_end = text_end.add(text_part.len());
+            }
             Some(KeyText(text_block))
         }
     }
@@ -341,6 +351,12 @@ impl KeyText {
         };
         core::mem::forget(self);
         value_cell
+    }
+}
+
+impl AsRef<[u8]> for KeyText {
+    fn as_ref(&self) -> &[u8] {
+        self.find_bytes()
     }
 }
 

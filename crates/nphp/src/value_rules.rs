@@ -1446,6 +1446,14 @@ pub fn find_number_constant(constant_name: &[u8]) -> Option<ValueView<'static>> 
         b"PHP_EOL" => ValueView::TextBytes(b"\n"),
         b"COUNT_NORMAL" => ValueView::IntegerNumber(0),
         b"COUNT_RECURSIVE" => ValueView::IntegerNumber(1),
+        b"EXTR_OVERWRITE" => ValueView::IntegerNumber(0),
+        b"EXTR_SKIP" => ValueView::IntegerNumber(1),
+        b"EXTR_PREFIX_SAME" => ValueView::IntegerNumber(2),
+        b"EXTR_PREFIX_ALL" => ValueView::IntegerNumber(3),
+        b"EXTR_PREFIX_INVALID" => ValueView::IntegerNumber(4),
+        b"EXTR_PREFIX_IF_EXISTS" => ValueView::IntegerNumber(5),
+        b"EXTR_IF_EXISTS" => ValueView::IntegerNumber(6),
+        b"EXTR_REFS" => ValueView::IntegerNumber(256),
         _ => return None,
     })
 }
@@ -3087,6 +3095,50 @@ pub const LIST_ARGUMENTS_FUNCTION: i64 = -44;
 pub const SPREAD_CALL: i64 = -45;
 /// `call_user_func_array(name, $values)`, as [`SPREAD_CALL`].
 pub const SPREAD_ARRAY_CALL: i64 = -46;
+pub const COMPACT_FUNCTION: i64 = -47;
+pub const EXTRACT_FUNCTION: i64 = -48;
+pub const DEFINED_VARIABLES_FUNCTION: i64 = -49;
+pub const INCLUDED_FILES_FUNCTION: i64 = -50;
+/// `get_required_files`, the same as `get_included_files`.
+pub const REQUIRED_FILES_FUNCTION: i64 = -51;
+pub const DEFINED_FUNCTIONS_FUNCTION: i64 = -52;
+pub const DEFINED_CONSTANTS_FUNCTION: i64 = -53;
+
+/// What a function that works on the variables of the scope that calls it
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScopeUse {
+    /// `compact`.
+    CollectNames = 0,
+    /// `extract`.
+    ExtractArray = 1,
+    /// `get_defined_vars`.
+    ListVariables = 2,
+}
+
+impl ScopeUse {
+    /// What the function of a number does; `None` for the others.
+    pub fn find_use(function_number: i64) -> Option<ScopeUse> {
+        Some(match function_number {
+            COMPACT_FUNCTION => ScopeUse::CollectNames,
+            EXTRACT_FUNCTION => ScopeUse::ExtractArray,
+            DEFINED_VARIABLES_FUNCTION => ScopeUse::ListVariables,
+            _ => return None,
+        })
+    }
+
+    /// The use of a number, as compiled code gives it.
+    #[cfg_attr(not(nphp_runtime), allow(dead_code))]
+    pub fn find_number(use_number: u64) -> Option<ScopeUse> {
+        ScopeUse::find_use(COMPACT_FUNCTION.wrapping_sub_unsigned(use_number))
+    }
+
+    /// The function's number: the uses are in the order of theirs.
+    pub fn find_function(self) -> i64 {
+        COMPACT_FUNCTION - self as i64
+    }
+}
 
 /// What a function does with an array's own pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3189,7 +3241,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 42] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 49] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3232,6 +3284,13 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 42] = [
     ("end", END_FUNCTION),
     ("call_user_func_array", ARRAY_CALL_FUNCTION),
     ("func_get_args", LIST_ARGUMENTS_FUNCTION),
+    ("compact", COMPACT_FUNCTION),
+    ("extract", EXTRACT_FUNCTION),
+    ("get_defined_vars", DEFINED_VARIABLES_FUNCTION),
+    ("get_included_files", INCLUDED_FILES_FUNCTION),
+    ("get_required_files", REQUIRED_FILES_FUNCTION),
+    ("get_defined_functions", DEFINED_FUNCTIONS_FUNCTION),
+    ("get_defined_constants", DEFINED_CONSTANTS_FUNCTION),
 ];
 
 /// Says at once, for most names (in any case), that none of nphp's own
@@ -3614,6 +3673,14 @@ pub enum FunctionFailure<'name> {
     ArrayCallback(FindKind, CallbackFault),
     /// `error_log` of type 2.
     NetworkLog,
+    /// `extract` with flags that are none of its own.
+    WrongExtractFlags,
+    /// `extract` with flags that need a prefix, and none.
+    MissingPrefix,
+    /// `extract` with a prefix no variable's name can start with.
+    WrongPrefix,
+    /// A variable `compact` or `extract` can't read or write.
+    NameFailed(NameFailure<'name>),
     /// `error_log` of type 3 with no file.
     EmptyLogPath,
     /// `error_log` of type 1, which sends a mail.
@@ -3648,7 +3715,13 @@ impl FunctionFailure<'_> {
             | FunctionFailure::WrongErrorLevel(_)
             | FunctionFailure::WrongCountMode(_)
             | FunctionFailure::NetworkLog
+            | FunctionFailure::WrongExtractFlags
+            | FunctionFailure::MissingPrefix
+            | FunctionFailure::WrongPrefix
             | FunctionFailure::EmptyLogPath => Some(ThrownClass::ValueError),
+            FunctionFailure::NameFailed(name_failure) => {
+                name_failure.is_thrown_error().then_some(ThrownClass::Error)
+            }
             FunctionFailure::MissingFunction(_)
             | FunctionFailure::IndirectCall(_)
             | FunctionFailure::MissingForm(_)
@@ -3721,6 +3794,14 @@ impl FunctionFailure<'_> {
                 message_writer,
                 "{function_name}() must be called from a function context"
             ),
+            FunctionFailure::WrongExtractFlags => message_writer
+                .write_str("extract(): Argument #2 ($flags) must be a valid extract type"),
+            FunctionFailure::MissingPrefix => message_writer.write_str(
+                "extract(): Argument #3 ($prefix) is required when using this extract type",
+            ),
+            FunctionFailure::WrongPrefix => message_writer
+                .write_str("extract(): Argument #3 ($prefix) must be a valid identifier"),
+            FunctionFailure::NameFailed(name_failure) => name_failure.write_message(message_writer),
             FunctionFailure::PositionBelowZero => message_writer.write_str(
                 "func_get_arg(): Argument #1 ($position) must be greater than or equal to 0",
             ),
@@ -4107,7 +4188,12 @@ pub fn find_named_function<'name>(
             | FindKind::ArrayCall,
         ) if matches!(
             function_number,
-            COUNT_ARGUMENTS_FUNCTION | READ_ARGUMENT_FUNCTION | LIST_ARGUMENTS_FUNCTION
+            COUNT_ARGUMENTS_FUNCTION
+                | READ_ARGUMENT_FUNCTION
+                | LIST_ARGUMENTS_FUNCTION
+                | COMPACT_FUNCTION
+                | EXTRACT_FUNCTION
+                | DEFINED_VARIABLES_FUNCTION
         ) =>
         {
             let function_name = find_own_name(function_number).unwrap_or("?");
@@ -4251,6 +4337,8 @@ fn find_own_parameter(
         (TIME_LIMIT_FUNCTION, 0) => ("seconds", "int"),
         (EXIT_FUNCTION | DIE_FUNCTION, 0) => ("status", "string|int"),
         (COUNT_FUNCTION | SIZE_FUNCTION, 1) => ("mode", "int"),
+        (DEFINED_FUNCTIONS_FUNCTION, 0) => ("exclude_disabled", "bool"),
+        (DEFINED_CONSTANTS_FUNCTION, 0) => ("categorize", "bool"),
         _ => return None,
     })
 }
@@ -4357,11 +4445,43 @@ pub fn check_own_count(
             "exactly 2 arguments",
             argument_count,
         )),
-        LIST_ARGUMENTS_FUNCTION if argument_count != 0 => Err(FunctionFailure::WrongCount(
-            "func_get_args",
-            "exactly 0 arguments",
+        COMPACT_FUNCTION | EXTRACT_FUNCTION if argument_count == 0 => {
+            Err(FunctionFailure::WrongCount(
+                find_own_name(function_number).unwrap_or("?"),
+                "at least 1 argument",
+                argument_count,
+            ))
+        }
+        EXTRACT_FUNCTION if argument_count > 3 => Err(FunctionFailure::WrongCount(
+            "extract",
+            "at most 3 arguments",
             argument_count,
         )),
+        DEFINED_FUNCTIONS_FUNCTION | DEFINED_CONSTANTS_FUNCTION if argument_count > 1 => {
+            Err(FunctionFailure::WrongCount(
+                find_own_name(function_number).unwrap_or("?"),
+                "at most 1 argument",
+                argument_count,
+            ))
+        }
+        READ_ARGUMENT_FUNCTION if argument_count != 1 => Err(FunctionFailure::WrongCount(
+            "func_get_arg",
+            "exactly 1 argument",
+            argument_count,
+        )),
+        COUNT_ARGUMENTS_FUNCTION
+        | LIST_ARGUMENTS_FUNCTION
+        | DEFINED_VARIABLES_FUNCTION
+        | INCLUDED_FILES_FUNCTION
+        | REQUIRED_FILES_FUNCTION
+            if argument_count != 0 =>
+        {
+            Err(FunctionFailure::WrongCount(
+                find_own_name(function_number).unwrap_or("?"),
+                "exactly 0 arguments",
+                argument_count,
+            ))
+        }
         RAND_FUNCTION if argument_count == 0 => {
             Err(FunctionFailure::MissingForm("rand() with no values"))
         }
@@ -4769,6 +4889,9 @@ pub const MAX_NAMED_VARIABLES: usize = 1 << 20;
 const MAX_SHOWN_NAME: usize = 100;
 
 /// The superglobals: variables PHP gives every scope, which are arrays.
+/// `$GLOBALS`: the script's own variables, by name.
+pub const GLOBALS_NAME: &[u8] = b"GLOBALS";
+
 pub const SUPERGLOBAL_NAMES: [&[u8]; 9] = [
     b"GLOBALS",
     b"_GET",
@@ -4788,6 +4911,8 @@ pub enum NameFailure<'name> {
     /// No variable of the scope has the name, or it has no value (PHP
     /// warns and goes on with `null`).
     UnsetName(&'name [u8]),
+    /// The same of `$GLOBALS['name']`.
+    UnsetGlobal(&'name [u8]),
     /// `$this` given a value (PHP stops).
     ThisAssigned,
     /// A superglobal, which is an array in PHP.
@@ -4810,6 +4935,10 @@ impl NameFailure<'_> {
                 message_writer.write_str("Undefined variable $")?;
                 write_lossy_text(name_bytes, message_writer)
             }
+            NameFailure::UnsetGlobal(name_bytes) => {
+                message_writer.write_str("Undefined global variable $")?;
+                write_lossy_text(name_bytes, message_writer)
+            }
             NameFailure::ThisAssigned => message_writer.write_str("Cannot re-assign $this"),
             NameFailure::SpecialName(name_bytes) => {
                 message_writer.write_str("the variable $")?;
@@ -4828,9 +4957,10 @@ impl NameFailure<'_> {
 /// own: a superglobal, or `$this` when it is written.
 #[inline]
 pub fn check_special_name(name_bytes: &[u8], is_written: bool) -> Result<(), NameFailure<'_>> {
-    // Every superglobal's name starts with `_` but `GLOBALS`: any other
-    // name needs no search.
-    if matches!(name_bytes.first(), Some(b'_' | b'G')) && SUPERGLOBAL_NAMES.contains(&name_bytes) {
+    // Every other superglobal's name starts with `_`: no search for one
+    // that doesn't.
+    // `$$name` with 'GLOBALS' is a variable like any other in PHP.
+    if name_bytes.first() == Some(&b'_') && SUPERGLOBAL_NAMES.contains(&name_bytes) {
         return Err(NameFailure::SpecialName(name_bytes));
     }
     if is_written && name_bytes == b"this" {
@@ -4840,7 +4970,10 @@ pub fn check_special_name(name_bytes: &[u8], is_written: bool) -> Result<(), Nam
 }
 
 /// Bytes as text: what is not UTF-8 as U+FFFD.
-fn write_lossy_text(text_bytes: &[u8], message_writer: &mut impl Write) -> core::fmt::Result {
+pub(crate) fn write_lossy_text(
+    text_bytes: &[u8],
+    message_writer: &mut impl Write,
+) -> core::fmt::Result {
     for text_chunk in text_bytes.utf8_chunks() {
         message_writer.write_str(text_chunk.valid())?;
         if !text_chunk.invalid().is_empty() {

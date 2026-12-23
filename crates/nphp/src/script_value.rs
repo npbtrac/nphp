@@ -34,6 +34,25 @@ pub enum ScriptValue {
     ArrayItems(ArrayValue),
 }
 
+/// nphp doesn't build when a value of a script could be handed to another
+/// thread, or be seen by two: the counts of uses are plain numbers, which
+/// two threads would get wrong. For a type that is `Send` or `Sync`, `_`
+/// below could be more than one marker, which is an error.
+trait StaysInThread<Marker> {
+    const IS_CHECKED: () = ();
+}
+struct SentMarker;
+struct SharedMarker;
+impl<AnyValue> StaysInThread<()> for AnyValue {}
+impl<SentValue: Send> StaysInThread<SentMarker> for SentValue {}
+impl<SharedValue: Sync> StaysInThread<SharedMarker> for SharedValue {}
+const _: () = <ScriptValue as StaysInThread<_>>::IS_CHECKED;
+const _: () = <TextValue as StaysInThread<_>>::IS_CHECKED;
+const _: () = <ArrayValue as StaysInThread<_>>::IS_CHECKED;
+// A compiled program has one thread, and its cells are plain numbers.
+#[cfg(not(nphp_runtime))]
+const _: () = <crate::array_items::ItemValue as StaysInThread<_>>::IS_CHECKED;
+
 impl ScriptValue {
     /// The value as the rules see it; no value is `null`.
     #[inline(always)]

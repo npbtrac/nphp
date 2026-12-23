@@ -19,7 +19,8 @@ use crate::scope_names::ScopeNames;
 use crate::source_files::FileCheck;
 use crate::source_lexer::SourceNotice;
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, StepDirection, is_integer_range,
+    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, ScopeUse, StepDirection,
+    is_integer_range,
 };
 
 /// A map by name: a hash map in nphp, an ordered map in the runtime's
@@ -53,6 +54,20 @@ pub struct ScriptProgram {
     /// scope that runs it which the code can read or change, by slot;
     /// `None` for all of them (it finds variables by name).
     pub shared_slot_items: Option<Vec<u32>>,
+    /// The slot, in the script's own scope, of each variable
+    /// `$GLOBALS['name']` names in the script, by the index
+    /// [`ScriptExpression::GlobalName`] gives.
+    pub global_slot_items: Vec<u32>,
+    /// Whether the program has `$GLOBALS`: a call to one of its functions
+    /// may then read or change the script's own variables.
+    pub uses_globals: bool,
+    /// Whether it writes an element of a variable found by name: a value
+    /// read by name is then let go of as soon as it is used, or the array
+    /// would be copied when it is written.
+    pub changes_named_items: bool,
+    /// Whether it is code that arrives while the script runs: its own
+    /// scope is that of whatever runs it.
+    pub is_arriving_code: bool,
 }
 
 /// A function a call or a declaration names.
@@ -204,9 +219,19 @@ pub struct UnsetScope {
     /// Whether the scope has labels, which `goto` reaches from places
     /// where fewer variables have a value.
     pub has_labels: bool,
+    /// The variables of the script's own scope `unset($GLOBALS['name'])`
+    /// names, in any scope: no place in the code surely has them set.
+    pub outside_slots: BTreeSet<usize>,
+    /// Whether `unset($GLOBALS[<value>])` can name any of them.
+    pub reaches_outside: bool,
 }
 
 impl UnsetScope {
+    /// Whether the code of a function can take the variable's value away.
+    pub fn is_reached_outside(&self, variable_slot: usize) -> bool {
+        self.reaches_outside || self.outside_slots.contains(&variable_slot)
+    }
+
     /// Whether any variable can lose its value.
     pub fn may_unset_any(&self) -> bool {
         self.reaches_any_variable || !self.slot_items.is_empty()
@@ -449,6 +474,33 @@ pub enum ScriptExpression {
     /// text, in the scope that runs; stops the script if it has no value.
     VariableByName {
         name_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// The name in `$GLOBALS[<name>]`, as the name of a
+    /// [`ScriptExpression::VariableByName`] and of the others by name: the
+    /// variable is the script's own, whatever scope runs. `global_index`:
+    /// its place in [`ScriptProgram::global_slot_items`], when the name is
+    /// written in the script.
+    GlobalName {
+        name_value: Box<ScriptExpression>,
+        global_index: Option<usize>,
+    },
+    /// `$GLOBALS`: a copy of the script's own variables, as an array by
+    /// their names.
+    ListGlobals {
+        line_number: u32,
+    },
+    /// `compact(...)`, `extract(...)` or `get_defined_vars()`: works on
+    /// the variables of the scope that runs.
+    UseScope {
+        scope_use: ScopeUse,
+        argument_items: Vec<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `compact('first', 'second')` with only names written in the script:
+    /// each with the slot of its variable.
+    CompactNames {
+        name_items: Vec<(String, usize)>,
         line_number: u32,
     },
     /// `$$name = <value>` or `${<name>} = <value>`: the name is worked

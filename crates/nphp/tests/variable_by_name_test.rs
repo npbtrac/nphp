@@ -241,8 +241,8 @@ fn stop_where_php_warns() {
             "<?php\n${'GLOBALS'} = 1;",
             (
                 FAILURE_EXIT_CODE,
+                "\nFatal error: $GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
                 "",
-                "nphp: error: the variable $GLOBALS is an array in PHP, which nphp doesn't support yet in main.php on line 2\n",
             ),
         ),
         (

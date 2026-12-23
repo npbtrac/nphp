@@ -51,6 +51,11 @@ impl ScopeNames {
         }
     }
 
+    /// How many of its names, the first, are those of the scope it shares.
+    pub fn count_shared(&self) -> usize {
+        self.shared_count
+    }
+
     pub fn count_names(&self) -> usize {
         self.shared_count + self.own_names.len()
     }
@@ -203,7 +208,17 @@ pub enum NamedItems<Value> {
         name_items: Vec<Box<[u8]>>,
         value_items: Vec<Value>,
     },
-    ManyItems(NameMap<Box<[u8]>, Value>),
+    ManyItems {
+        value_map: NameMap<Box<[u8]>, OrderedItem<Value>>,
+        next_order: u32,
+    },
+}
+
+/// A value of a map, with its place in the order they were added.
+#[derive(Debug, Clone)]
+pub struct OrderedItem<Value> {
+    item_value: Value,
+    item_order: u32,
 }
 
 impl<Value> Default for NamedItems<Value> {
@@ -220,7 +235,7 @@ impl<Value> NamedItems<Value> {
     pub fn count_items(&self) -> usize {
         match self {
             NamedItems::FewItems { key_items, .. } => key_items.len(),
-            NamedItems::ManyItems(value_map) => value_map.len(),
+            NamedItems::ManyItems { value_map, .. } => value_map.len(),
         }
     }
 
@@ -251,7 +266,7 @@ impl<Value> NamedItems<Value> {
                 value_items,
             } => find_item_index(key_items, name_items, name_bytes, name_key)
                 .map(|item_index| &value_items[item_index]),
-            NamedItems::ManyItems(value_map) => find_mapped_value(value_map, name_bytes),
+            NamedItems::ManyItems { value_map, .. } => find_mapped_value(value_map, name_bytes),
         }
     }
 
@@ -266,7 +281,7 @@ impl<Value> NamedItems<Value> {
                 value_items,
             } => find_item_index(key_items, name_items, name_bytes, name_key)
                 .map(|item_index| &mut value_items[item_index]),
-            NamedItems::ManyItems(value_map) => find_mapped_value_mut(value_map, name_bytes),
+            NamedItems::ManyItems { value_map, .. } => find_mapped_value_mut(value_map, name_bytes),
         }
     }
 
@@ -280,7 +295,7 @@ impl<Value> NamedItems<Value> {
                 name_items,
                 ..
             } => find_item_index(key_items, name_items, name_bytes, name_key),
-            NamedItems::ManyItems(_) => None,
+            NamedItems::ManyItems { .. } => None,
         }
     }
 
@@ -289,7 +304,7 @@ impl<Value> NamedItems<Value> {
     pub fn get_at(&self, item_index: usize) -> Option<&Value> {
         match self {
             NamedItems::FewItems { value_items, .. } => value_items.get(item_index),
-            NamedItems::ManyItems(_) => None,
+            NamedItems::ManyItems { .. } => None,
         }
     }
 
@@ -298,7 +313,7 @@ impl<Value> NamedItems<Value> {
     pub fn get_at_mut(&mut self, item_index: usize) -> Option<&mut Value> {
         match self {
             NamedItems::FewItems { value_items, .. } => value_items.get_mut(item_index),
-            NamedItems::ManyItems(_) => None,
+            NamedItems::ManyItems { .. } => None,
         }
     }
 
@@ -322,15 +337,41 @@ impl<Value> NamedItems<Value> {
                 value_items,
                 ..
             } => {
-                let mut value_map: NameMap<Box<[u8]>, Value> = core::mem::take(name_items)
+                let mut next_order = 0;
+                let value_map = core::mem::take(name_items)
                     .into_iter()
-                    .zip(core::mem::take(value_items))
+                    .chain(core::iter::once(name_bytes))
+                    .zip(
+                        core::mem::take(value_items)
+                            .into_iter()
+                            .chain(core::iter::once(item_value)),
+                    )
+                    .map(|(name_bytes, item_value)| {
+                        next_order += 1;
+                        let ordered_item = OrderedItem {
+                            item_value,
+                            item_order: next_order - 1,
+                        };
+                        (name_bytes, ordered_item)
+                    })
                     .collect();
-                value_map.insert(name_bytes, item_value);
-                *self = NamedItems::ManyItems(value_map);
+                *self = NamedItems::ManyItems {
+                    value_map,
+                    next_order,
+                };
             }
-            NamedItems::ManyItems(value_map) => {
-                value_map.insert(name_bytes, item_value);
+            NamedItems::ManyItems {
+                value_map,
+                next_order,
+            } => {
+                value_map.insert(
+                    name_bytes,
+                    OrderedItem {
+                        item_value,
+                        item_order: *next_order,
+                    },
+                );
+                *next_order = next_order.wrapping_add(1);
             }
         }
         None
@@ -345,14 +386,17 @@ impl<Value> NamedItems<Value> {
             } => {
                 let item_index =
                     find_item_index(key_items, name_items, name_bytes, find_name_key(name_bytes))?;
-                key_items.swap_remove(item_index);
-                name_items.swap_remove(item_index);
-                Some(value_items.swap_remove(item_index))
+                key_items.remove(item_index);
+                name_items.remove(item_index);
+                Some(value_items.remove(item_index))
             }
-            NamedItems::ManyItems(value_map) => value_map.remove(name_bytes),
+            NamedItems::ManyItems { value_map, .. } => value_map
+                .remove(name_bytes)
+                .map(|ordered_item| ordered_item.item_value),
         }
     }
 
+    /// The names and values, in the order they were added.
     pub fn iter(&self) -> NamedItemsIter<'_, Value> {
         match self {
             NamedItems::FewItems {
@@ -360,17 +404,27 @@ impl<Value> NamedItems<Value> {
                 value_items,
                 ..
             } => NamedItemsIter::FewItems(name_items.iter().zip(value_items.iter())),
-            NamedItems::ManyItems(value_map) => NamedItemsIter::ManyItems(value_map.iter()),
+            NamedItems::ManyItems { value_map, .. } => {
+                let mut ordered_items: Vec<_> = value_map.iter().collect();
+                ordered_items.sort_unstable_by_key(|(_, ordered_item)| ordered_item.item_order);
+                NamedItemsIter::ManyItems(ordered_items.into_iter())
+            }
         }
     }
 }
 
+/// Each name with its value and its place in the order.
+type OrderedPairs<'items, Value> =
+    alloc::vec::IntoIter<(&'items Box<[u8]>, &'items OrderedItem<Value>)>;
+
 /// The names and values of [`NamedItems`].
+// The names as the map keeps them, for both ways to give the same type.
+#[allow(clippy::borrowed_box)]
 pub enum NamedItemsIter<'items, Value> {
     FewItems(
         core::iter::Zip<core::slice::Iter<'items, Box<[u8]>>, core::slice::Iter<'items, Value>>,
     ),
-    ManyItems(<&'items NameMap<Box<[u8]>, Value> as IntoIterator>::IntoIter),
+    ManyItems(OrderedPairs<'items, Value>),
 }
 
 impl<'items, Value> Iterator for NamedItemsIter<'items, Value> {
@@ -379,7 +433,9 @@ impl<'items, Value> Iterator for NamedItemsIter<'items, Value> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             NamedItemsIter::FewItems(item_iter) => item_iter.next(),
-            NamedItemsIter::ManyItems(item_iter) => item_iter.next(),
+            NamedItemsIter::ManyItems(item_iter) => item_iter
+                .next()
+                .map(|(name_bytes, ordered_item)| (name_bytes, &ordered_item.item_value)),
         }
     }
 }
@@ -404,7 +460,14 @@ impl<Value> IntoIterator for NamedItems<Value> {
                 value_items,
                 ..
             } => name_items.into_iter().zip(value_items).collect(),
-            NamedItems::ManyItems(value_map) => value_map.into_iter().collect(),
+            NamedItems::ManyItems { value_map, .. } => {
+                let mut ordered_items: Vec<_> = value_map.into_iter().collect();
+                ordered_items.sort_unstable_by_key(|(_, ordered_item)| ordered_item.item_order);
+                ordered_items
+                    .into_iter()
+                    .map(|(name_bytes, ordered_item)| (name_bytes, ordered_item.item_value))
+                    .collect()
+            }
         };
         item_list.into_iter()
     }
@@ -414,19 +477,23 @@ impl<Value> IntoIterator for NamedItems<Value> {
 /// list.
 #[inline(never)]
 fn find_mapped_value<'map, Value>(
-    value_map: &'map NameMap<Box<[u8]>, Value>,
+    value_map: &'map NameMap<Box<[u8]>, OrderedItem<Value>>,
     name_bytes: &[u8],
 ) -> Option<&'map Value> {
-    value_map.get(name_bytes)
+    value_map
+        .get(name_bytes)
+        .map(|ordered_item| &ordered_item.item_value)
 }
 
 /// [`find_mapped_value`], to change.
 #[inline(never)]
 fn find_mapped_value_mut<'map, Value>(
-    value_map: &'map mut NameMap<Box<[u8]>, Value>,
+    value_map: &'map mut NameMap<Box<[u8]>, OrderedItem<Value>>,
     name_bytes: &[u8],
 ) -> Option<&'map mut Value> {
-    value_map.get_mut(name_bytes)
+    value_map
+        .get_mut(name_bytes)
+        .map(|ordered_item| &mut ordered_item.item_value)
 }
 
 /// Where `name_bytes` is in a short list of names and their keys: its

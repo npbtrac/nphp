@@ -30,6 +30,8 @@ import tempfile
 
 LIST_PATH = pathlib.Path(__file__).with_name("used_functions.txt")
 RUNTIME_LIST_PATH = pathlib.Path(__file__).with_name("used_runtime_functions.txt")
+# The line of RUNTIME_LIST_PATH after what NEAREST_SCRIPT takes, for build.rs.
+OTHERS_MARK = "# Functions only other scripts take:"
 PIECE_NAMES = ("native_runtime", "names_runtime", "eval_runtime")
 COMPARISON_FOLDER = pathlib.Path(__file__).resolve().parents[2] / "comparison"
 TURN_COUNT = 60
@@ -163,12 +165,14 @@ def find_piece_functions(binary_path):
     return piece_functions
 
 
-def write_list(list_path, function_items, use_counts):
+def write_list(list_path, function_items, use_counts, others_mark=None):
     """Writes the names of the functions used: what NEAREST_SCRIPT takes
-    first, then what most measured scripts take, what only another takes
-    last."""
+    first, then, after `others_mark`, what most measured scripts take, what
+    only another takes last."""
     header_lines = [
-        list_line for list_line in list_path.read_text().splitlines() if list_line.startswith("#")
+        list_line
+        for list_line in list_path.read_text().splitlines()
+        if list_line.startswith("#") and list_line != others_mark
     ]
     nearest_counts, measured_counts, other_counts = use_counts
     used_items = sorted(
@@ -181,6 +185,9 @@ def write_list(list_path, function_items, use_counts):
         ),
     )
     list_lines = header_lines + [function_items[file_address] for file_address in used_items]
+    if others_mark:
+        nearest_count = sum(nearest_counts[file_address] > 0 for file_address in used_items)
+        list_lines.insert(len(header_lines) + nearest_count, others_mark)
     list_path.write_text("\n".join(list_lines) + "\n")
     print(f"{list_path.name}: {len(used_items)} functions of {len(function_items)}")
 
@@ -218,7 +225,7 @@ def write_used_functions(binary_path):
                 for group_number in group_numbers:
                     piece_counts[group_number].update(reached_items)
     write_list(LIST_PATH, function_items, use_counts)
-    write_list(RUNTIME_LIST_PATH, piece_functions, piece_counts)
+    write_list(RUNTIME_LIST_PATH, piece_functions, piece_counts, OTHERS_MARK)
 
 
 if __name__ == "__main__":

@@ -308,7 +308,8 @@ skipped, and their speed.
 from `eval` and included files take away the variables of the scope that
 runs them.
 
-The superglobals (`$_GET`, `$_SERVER`, `$GLOBALS`) are refused when the
+The superglobals (`$_GET`, `$_SERVER`; `$GLOBALS` works since epic 18,
+story 6) are refused when the
 script is read (`not supported`): `isset($_GET)` is `true` in PHP, and
 nphp would have said `false`.
 
