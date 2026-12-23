@@ -5,7 +5,7 @@ and 25 (#135) build on it. A story that must change it changes this
 document first, in its pull request, and gives what the change costs in
 time and memory.
 
-Built so far: strings (epics 13 and 17) and arrays (story 2). Each other
+Built so far: strings (epics 13 and 17) and arrays (stories 2 and 3). Each other
 part names the story that builds it.
 
 ## In short
@@ -355,6 +355,22 @@ echo count($list), ' ', count($copy), "\n";   // 2 3
    room for 4 and a count of 1, puts its address in `$copy`, and writes 3
    at place 2.
 4. `$list` still has the first block: 2 elements.
+
+An array is copied only when two places really have it. Three places
+would have a use of it for no reason, and give it up before the write
+(`array_copies.php` and `share_arrays_until_a_write` fail when one
+doesn't):
+
+- `$$name[] = 3` works on a temporary value: the array is **moved** there
+  (`ReadByName` with `is_taken`), the variable has `[]` meanwhile, and
+  gets it back after the change. An error in between stops the script
+  today; when `try` comes, what catches it must find the array back in
+  the variable.
+- Code from `eval` in a compiled program gets the arrays of the
+  variables it can reach moved to it, and gives them back when it ends,
+  also when it stops.
+- A compiled call by name (`$name($list)`, `call_user_func`) lets go of
+  the arrays it was given as soon as the call ends.
 
 ### `&`, then a write (epic 19, story 3)
 

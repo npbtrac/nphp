@@ -2534,6 +2534,7 @@ enum RunInstruction {
         name_operand: ValueOperand,
         frame_index: u32,
         is_quiet: bool,
+        is_taken: bool,
         /// Its [`NamedPlaceList`] ([`number_named_places`]).
         place_index: u32,
     },
@@ -7438,14 +7439,16 @@ impl<'run> ScriptInterpreter<'run> {
                     name_operand,
                     frame_index,
                     is_quiet,
+                    is_taken,
                     place_index,
                 } => {
                     if let ValueOperand::SlotValue(name_slot) = name_operand
+                        && !is_taken
                         && self.read_named_quickly(target_slot, name_slot, frame_index, place_index)
                     {
                         go_next!()
                     }
-                    self.read_by_name(target_slot, name_operand, frame_index, is_quiet)
+                    self.read_by_name(target_slot, name_operand, frame_index, (is_quiet, is_taken))
                 }
                 RunInstruction::WriteByName {
                     name_operand,
@@ -8550,7 +8553,8 @@ impl<'run> ScriptInterpreter<'run> {
                 name_operand,
                 frame_index,
                 is_quiet,
-            } => self.read_by_name(target_slot, name_operand, frame_index, is_quiet),
+                is_taken,
+            } => self.read_by_name(target_slot, name_operand, frame_index, (is_quiet, is_taken)),
             CodeInstruction::WriteByName {
                 name_operand,
                 source_operand,
@@ -9409,7 +9413,7 @@ impl<'run> ScriptInterpreter<'run> {
         target_slot: u32,
         name_operand: ValueOperand,
         frame_index: u32,
-        is_quiet: bool,
+        (is_quiet, is_taken): (bool, bool),
     ) -> Result<(), InstructionFailure> {
         let Some(name_view) = self.view_operand(name_operand) else {
             return Err(InstructionFailure::UnsetOperand(0));
@@ -9418,6 +9422,13 @@ impl<'run> ScriptInterpreter<'run> {
         let mut value_buffer = ValueBuffer::default();
         let name_bytes = format_value(name_view, &mut value_buffer, &self.notice_list);
         let found_value = match self.find_named_value(name_bytes, frame_index)? {
+            Some(ScriptValue::ArrayItems(array_value)) if is_taken => {
+                // The variable's own use goes, and this one is left.
+                let name_text = Vec::from(name_bytes);
+                let empty_value = ScriptValue::ArrayItems(ArrayValue::create_empty());
+                self.write_named_value(&name_text, frame_index, empty_value)?;
+                ScriptValue::ArrayItems(array_value)
+            }
             Some(found_value) => found_value,
             None if is_quiet => ScriptValue::NullValue,
             None => {
@@ -17659,11 +17670,13 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             name_operand,
             frame_index,
             is_quiet,
+            is_taken,
         } => RunInstruction::ReadByName {
             target_slot,
             name_operand,
             frame_index,
             is_quiet,
+            is_taken,
             place_index: 0,
         },
         CodeInstruction::WriteByName {

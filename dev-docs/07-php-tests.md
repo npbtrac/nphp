@@ -131,7 +131,7 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 18, story 2 (2026-12-23):
+After epic 18, story 3 (2026-12-23), the same as after story 2:
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|

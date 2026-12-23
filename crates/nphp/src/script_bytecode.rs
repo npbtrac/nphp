@@ -463,12 +463,16 @@ pub enum CodeInstruction {
     },
     /// `target = $$name`: the variable of the frame `frame_index` whose
     /// name is the text of `name_operand`. One with no value gives `null`,
-    /// with PHP's warning unless `is_quiet` (`$$name ??= ...`).
+    /// with PHP's warning unless `is_quiet` (`$$name ??= ...`). With
+    /// `is_taken`, an array is moved: the variable has `[]` until the
+    /// [`Self::WriteByName`] after its change gives it back, so that it is
+    /// changed where it is, with no copy.
     ReadByName {
         target_slot: u32,
         name_operand: ValueOperand,
         frame_index: u32,
         is_quiet: bool,
+        is_taken: bool,
     },
     /// `$$name = source`: the variable of the frame `frame_index` whose
     /// name is the text of `name_operand` gets a copy of the value, and is
@@ -3938,6 +3942,7 @@ impl BlockCompiler {
                         name_operand: name_compiled.value_operand,
                         frame_index: self.current_frame_index,
                         is_quiet: false,
+                        is_taken: false,
                     },
                     create_place(*line_number, [name_compiled.read_line, 0]),
                 );
@@ -4409,6 +4414,7 @@ impl BlockCompiler {
                 name_operand: name_compiled.value_operand,
                 frame_index: self.current_frame_index,
                 is_quiet: true,
+                is_taken: false,
             },
             create_place(line_number, [name_compiled.read_line, 0]),
         );
@@ -5042,6 +5048,7 @@ impl BlockCompiler {
         base_target: &AssignTarget,
         name_operand: Option<ValueOperand>,
         (line_number, is_quiet): (u32, bool),
+        is_taken: bool,
     ) -> u32 {
         match (base_target, name_operand) {
             (AssignTarget::VariableSlot(variable_slot), _) => *variable_slot as u32,
@@ -5053,6 +5060,7 @@ impl BlockCompiler {
                         name_operand,
                         frame_index: self.current_frame_index,
                         is_quiet,
+                        is_taken,
                     },
                     create_place(line_number, [0, 0]),
                 );
@@ -5060,6 +5068,53 @@ impl BlockCompiler {
             }
             _ => unreachable!("a variable found by its name has one"),
         }
+    }
+
+    /// The value a write puts in the array `name_operand` names, and
+    /// whether the array may be taken out of its variable meanwhile
+    /// ([`CodeInstruction::ReadByName`]'s `is_taken`). A value that is a
+    /// variable is read before, as it may be that one; when it may have no
+    /// value, which warns only when the write runs, the array stays where
+    /// it is, and is copied.
+    fn settle_named_source(
+        &mut self,
+        name_operand: Option<ValueOperand>,
+        source_compiled: Option<CompiledValue>,
+    ) -> (Option<CompiledValue>, bool) {
+        if name_operand.is_none() {
+            return (source_compiled, false);
+        }
+        match source_compiled {
+            Some(CompiledValue {
+                value_operand: ValueOperand::SlotValue(source_slot),
+                read_line,
+            }) if read_line > 0 => {
+                if !self.surely_set_slots.contains(&source_slot) {
+                    return (source_compiled, false);
+                }
+                let source_compiled = source_compiled
+                    .map(|source_compiled| self.copy_read_value(source_compiled, read_line));
+                (source_compiled, true)
+            }
+            _ => (source_compiled, true),
+        }
+    }
+
+    /// Gives the changed value back to the variable `name_operand` names,
+    /// which has it alone again.
+    fn give_named_value(
+        &mut self,
+        name_operand: ValueOperand,
+        container_slot: u32,
+        line_number: u32,
+    ) {
+        self.emit_write_by_name(name_operand, container_slot, line_number);
+        self.emit_instruction(
+            CodeInstruction::UnsetSlot {
+                variable_slot: container_slot,
+            },
+            InstructionPlace::default(),
+        );
     }
 
     /// The name of the variable an offset is written in, when it is found
@@ -5130,8 +5185,11 @@ impl BlockCompiler {
             );
             return;
         };
+        let (source_compiled, is_taken) =
+            self.settle_named_source(name_operand, Some(value_compiled));
+        let value_compiled = source_compiled.unwrap_or(value_compiled);
         let container_slot =
-            self.find_container_slot(base_target, name_operand, (line_number, true));
+            self.find_container_slot(base_target, name_operand, (line_number, true), is_taken);
         let key_compiled = self.settle_own_key(*key_compiled, container_slot, line_number);
         let value_compiled = self.settle_container(value_compiled, container_slot, line_number);
         let stored_operand = self.create_stored(value_compiled.value_operand);
@@ -5147,7 +5205,7 @@ impl BlockCompiler {
             create_pair_place(line_number, key_compiled, value_compiled),
         );
         if let Some(name_operand) = name_operand {
-            self.emit_write_by_name(name_operand, container_slot, line_number);
+            self.give_named_value(name_operand, container_slot, line_number);
         }
         self.give_result(result_slot, written_slot);
     }
@@ -5299,6 +5357,7 @@ impl BlockCompiler {
     ) {
         // One found by its name warns here when it has no value: then it is
         // `null`, of which `ChangePath` says nothing.
+        let (source_compiled, is_taken) = self.settle_named_source(name_operand, source_compiled);
         let container_slot = self.find_container_slot(
             base_target,
             name_operand,
@@ -5306,6 +5365,7 @@ impl BlockCompiler {
                 line_number,
                 matches!(path_action, PathAction::StoreValue | PathAction::RemoveItem),
             ),
+            is_taken,
         );
         let settled_items: Vec<Option<CompiledValue>> = compiled_items
             .iter()
@@ -5344,7 +5404,7 @@ impl BlockCompiler {
         );
         self.emit_path_keys(&settled_items, line_number);
         if let Some(name_operand) = name_operand {
-            self.emit_write_by_name(name_operand, container_slot, line_number);
+            self.give_named_value(name_operand, container_slot, line_number);
         }
         self.give_result(result_slot, written_slot);
     }
@@ -5359,7 +5419,7 @@ impl BlockCompiler {
     ) {
         let (name_operand, compiled_items) = self.compile_key_list(base_target, key_items);
         let container_slot =
-            self.find_container_slot(base_target, name_operand, (line_number, true));
+            self.find_container_slot(base_target, name_operand, (line_number, true), false);
         let found_slot = self.allocate_temporary();
         self.emit_offset_read(
             CompiledValue {
@@ -5370,6 +5430,15 @@ impl BlockCompiler {
             (OffsetReadKind::FallbackCheck, line_number),
             found_slot,
         );
+        if name_operand.is_some() {
+            // The variable alone has its value again.
+            self.emit_instruction(
+                CodeInstruction::UnsetSlot {
+                    variable_slot: container_slot,
+                },
+                InstructionPlace::default(),
+            );
+        }
         let present_jump = self.emit_instruction(
             CodeInstruction::JumpIfPresent {
                 checked_slot: found_slot,
@@ -5636,6 +5705,7 @@ impl BlockCompiler {
                         name_operand: name_compiled.value_operand,
                         frame_index: self.current_frame_index,
                         is_quiet: true,
+                        is_taken: false,
                     },
                     create_place(line_number, [name_compiled.read_line, 0]),
                 );
@@ -5733,6 +5803,7 @@ impl BlockCompiler {
                 name_operand,
                 frame_index: self.current_frame_index,
                 is_quiet: false,
+                is_taken: false,
             },
             create_place(line_number, [0, 0]),
         );

@@ -19,6 +19,9 @@ $text_total = 0;
 $text_check = 0;
 $size_total = 0;
 $size_check = 0;
+$copy_total = 0;
+$copy_check = 0;
+$kept_list = [1, 2, 3, 4, 5, 6, 7, 8];
 $turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $turn_count++;
@@ -90,6 +93,18 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $cast_list = (array) $size_number;
     $size_total += $cast_list[0] + count($cast_list);
     $size_check += 2 * $size_number + ($size_number > 0) + 4;
+
+    // An array given to a function, which gives back a changed copy.
+    $place_number = rand(0, 7);
+    $changed_list = change_copy($kept_list, $place_number, $first_number);
+    $copy_total += $changed_list[$place_number] + $kept_list[$place_number] + count($changed_list);
+    $copy_total += $changed_list == $kept_list ? 1 : 0;
+    $copy_check += $first_number + $place_number + 9 + ($first_number == $place_number + 1);
+}
+
+function change_copy($given_list, $place_number, $new_number) {
+    $given_list[$place_number] = $new_number;
+    return $given_list;
 }
 echo "\ntotals\n";
 echo $literal_total, ' ', $literal_check, "\n";
@@ -102,4 +117,5 @@ echo $key_total, ' ', $key_check, "\n";
 echo count($check_items), " 0\n";
 echo $text_total, ' ', $text_check, "\n";
 echo $size_total, ' ', $size_check, "\n";
+echo $copy_total, ' ', $copy_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";

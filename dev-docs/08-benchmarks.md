@@ -16,7 +16,7 @@ be greedy"); the rules are in
 
 Until then the whole scripts had 80% and 50% of PHP's time and 25% of its
 memory, but for `script-overall.php`. The tables were recorded on
-Dec 23, 2026, after story 2 of epic 18 (#128), on an Intel i5-10400 with
+Dec 23, 2026, after stories 2 and 3 of epic 18 (#128), on an Intel i5-10400 with
 other programs running (a browser, an editor), against PHP 8.5.14 run as
 `php -n` (no OPcache, no JIT). Output goes to `/dev/null`.
 
@@ -67,8 +67,8 @@ other programs running (a browser, an editor), against PHP 8.5.14 run as
 | `script-epic-15.php` | 6,770 ms, 16,944 KiB | 1,383 ms (20.4%), 2,867 KiB (16.9%) | 1,049 ms (15.5%), 1,244 KiB (7.3%) |
 | `script-epic-16.php` | 9,132 ms, 16,932 KiB | 1,888 ms (20.7%), 2,611 KiB (15.4%) | 829 ms (9.1%), 501 KiB (3.0%) |
 | `script-epic-17.php` | 3,954 ms, 17,024 KiB | 1,308 ms (33.1%), 2,761 KiB (16.2%) | 565 ms (14.3%), 625 KiB (3.7%) |
-| `script-epic-18.php` | 1,937 ms, 17,044 KiB | 1,932 ms (**99.7%**), 2,507 KiB (14.7%) | 1,014 ms (**52.4%**), 460 KiB (2.7%) |
-| `script-overall.php` | 4,990 ms, 17,208 KiB | 2,098 ms (42.0%), 2,675 KiB (15.5%) | 918 ms (18.4%), 531 KiB (3.1%) |
+| `script-epic-18.php` | 2,391 ms, 17,032 KiB | 2,405 ms (**100.6%**), 2,613 KiB (15.3%) | 1,309 ms (**54.8%**), 473 KiB (2.8%) |
+| `script-overall.php` | 5,794 ms, 17,113 KiB | 2,548 ms (44.0%), 2,667 KiB (15.6%) | 1,178 ms (20.3%), 532 KiB (3.1%) |
 
 Every script meets its limits but `script-epic-18.php`: arrays give
 PHP's output and hold little memory, but take as long as PHP's in
@@ -77,7 +77,9 @@ so the comparison test fails on it until improvement 18.1 (#231) makes
 arrays faster. The nearest of the others is `include` compiled, at 9.8%
 of PHP's memory against 10%; in CI's image PHP holds more (about 24,700
 KiB), so there every limit has more room. Measured by
-`php_comparison_test` (3 rounds) after story 2 of epic 18. Before
+`php_comparison_test` (3 rounds) after story 2 of epic 18; the last two
+rows after story 3, which gave both scripts more to do, on a day other
+programs kept the machine busy (PHP and nphp both took about 10% longer). Before
 improvement 16.1, `script-epic-16.php` took 5,341 ms in interpreter
 mode against PHP's 6,354 ms (84.0%), over its limit, and 2,918 ms
 compiled (45.9%); its lines in `script-overall.php` took it from 2,017
@@ -91,13 +93,14 @@ but measures neither time nor memory.
 
 In each table a share in **bold** misses its goal; "at the edge" is a
 time within 3 points of its goal, which one run on this machine can
-cross. Of 49 parts, 28 meet every goal, 7 meet them at the edge and 14
-miss one: all 7 of epic 18 (arrays), 6 of epic 17, and `calls-by-name` of
+cross. Of 50 parts, 28 meet every goal, 7 meet them at the edge and 15
+miss one: all 8 of epic 18 (arrays), 6 of epic 17, and `calls-by-name` of
 epic 15, whose compiled time went from 23.5% to 25.0% (25%) with story 2
 of epic 18. Of epic 17, interpreted, `number-forms`, `assign-forms`,
 `colon-forms`, `value-casts` and `loop-jumps` take 50 to 54% of PHP's time
 (50%); compiled, `string-forms` and `value-casts` take 26% (25%). All were
-measured on Dec 23, 2026, after story 2 of epic 18, with
+measured on Dec 23, 2026, after story 2 of epic 18 (`array-copies.php`
+after story 3), with
 nphp run from a copy outside `target/` (see below), 10 rounds each. A part no
 improvement touched used to move by up to 7%
 from one build to the next, as the code was laid out anew: on Dec 21,
@@ -299,6 +302,16 @@ rounds; interpreter mode, then compiled):
 | `isset`, `empty`, `??`, `unset` of a key (`key-checks.php`) | 201 ms, 16,942 KiB | 202 ms (**100.3%**), 1,942 KiB (11.5%) | 111 ms (**55.3%**), 188 KiB (1.1%) | interpreted time missed, compiled time missed |
 | elements and characters in a string (`text-offsets.php`) | 351 ms, 16,936 KiB | 233 ms (**66.4%**), 2,086 KiB (12.3%) | 136 ms (**38.6%**), 180 KiB (1.1%) | interpreted time missed, compiled time missed |
 | `count`, `sizeof`, an array as a condition (`item-counts.php`) | 139 ms, 16,918 KiB | 130 ms (**93.5%**), 2,130 KiB (12.6%) | 70.5 ms (**50.9%**), 380 KiB (2.2%) | interpreted time missed, compiled time missed |
+| an array given to a function that gives back a changed copy (`array-copies.php`) | 256 ms, 16,966 KiB | 241 ms (**94.0%**), 2,220 KiB (13.1%) | 132 ms (**51.4%**), 200 KiB (1.2%) | interpreted time missed, compiled time missed |
+
+Before story 3, a write through a name, from `eval` or after
+`call_user_func` copied the whole array: 145 to 590 microseconds for each
+write to a list of 100,000 numbers, where it now takes less than one. No
+other part moved by more than the 5% a new build moves them by.
+
+A list of 1,000,000 whole numbers, made by `$list[] = $number`: PHP
+32,692 KiB, interpreter mode 17,728 KiB (54.2%), compiled 16,858 KiB
+(51.6%).
 
 What story 2 of epic 18 changed elsewhere, one build against the other in
 turn (15 runs each): a value may now be an array, so every place that

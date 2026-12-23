@@ -3726,6 +3726,7 @@ impl NativeCompiler<'_> {
                 name_operand,
                 frame_index,
                 is_quiet,
+                is_taken,
             } => {
                 self.emit_operand_address(
                     bytecode_program,
@@ -3738,12 +3739,15 @@ impl NativeCompiler<'_> {
                     RDI_REGISTER,
                     find_cell_field(self.slot_base, target_slot),
                 );
-                // mov r8d, 1 for no warning, or xor r8d, r8d
-                self.code_assembler.emit_bytes(if is_quiet {
-                    &[0x41, 0xB8, 1, 0, 0, 0]
+                // mov r8d, how it is read: 1 for no warning, 2 to take an
+                // array; or xor r8d, r8d
+                let read_flags = u8::from(is_quiet) + 2 * u8::from(is_taken);
+                if read_flags == 0 {
+                    self.code_assembler.emit_bytes(&[0x45, 0x31, 0xC0]);
                 } else {
-                    &[0x45, 0x31, 0xC0]
-                });
+                    self.code_assembler
+                        .emit_bytes(&[0x41, 0xB8, read_flags, 0, 0, 0]);
+                }
                 self.emit_name_call(
                     bytecode_program,
                     (block_index, frame_index, instruction_line),
@@ -3840,6 +3844,7 @@ impl NativeCompiler<'_> {
                 let found_place = self.add_place_record(block_index, instruction_line);
                 self.add_trace_entry(FOUND_KIND, found_place);
                 self.emit_names_check(block_index, instruction_line);
+                self.emit_array_release(argument_slot, argument_count);
                 self.emit_take_return(target_slot);
             }
             CodeInstruction::ReturnFromFile { return_operand } => {
@@ -4193,6 +4198,27 @@ impl NativeCompiler<'_> {
                 slot_index: target_slot,
                 tag_register: Some(RDX_REGISTER),
             });
+        }
+    }
+
+    /// Lets go of the arrays among the values a call by name was given:
+    /// one kept until the place's next call would make the next write to
+    /// the variable it came from copy all of it.
+    fn emit_array_release(&mut self, argument_slot: u32, argument_count: u32) {
+        for slot_index in argument_slot..argument_slot + argument_count {
+            if self.is_text_free(slot_index) {
+                continue;
+            }
+            let next_label = self.code_assembler.create_label();
+            let release_label = self.add_error_stub(StubKind::ReleaseString {
+                cell_field: find_cell_field(self.slot_base, slot_index),
+                kept_registers: (RAX_REGISTER, RAX_REGISTER),
+                return_label: next_label,
+            });
+            let assembler = &mut self.code_assembler;
+            assembler.emit_compare_byte(find_tag_field(self.slot_base, slot_index), ARRAY_TAG);
+            assembler.emit_jump_if(EQUAL_CONDITION, release_label);
+            assembler.place_label(next_label);
         }
     }
 
