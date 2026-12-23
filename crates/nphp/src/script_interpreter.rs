@@ -8477,8 +8477,11 @@ impl<'run> ScriptInterpreter<'run> {
                 self.write_slot(target_slot, cast_result);
                 self.check_notices()
             }
-            CodeInstruction::UnsetSlot { variable_slot } => {
-                self.write_slot(variable_slot, ScriptValue::NoValue);
+            CodeInstruction::UnsetSlot {
+                variable_slot,
+                keeps_room,
+            } => {
+                unset_slot_value(&mut self.slot_cells[variable_slot as usize], keeps_room);
                 Ok(())
             }
             CodeInstruction::UnsetByName {
@@ -14487,15 +14490,26 @@ fn copy_constant_into(
     {
         return;
     }
-    // `$list = []`: a list of its own keeps its room.
+    // `$list = []`, `$list = [1, 2]`: a list of its own keeps its room.
     if let (ScriptValue::ArrayItems(held_array), ScriptValue::ArrayItems(copied_array)) =
         (&mut *target_cell, copied_value)
-        && copied_array.find_view().count_places() == 0
-        && held_array.empty_list()
+        && held_array.refill_list(copied_array.find_view())
     {
         return;
     }
     *target_cell = copied_value.clone();
+}
+
+/// [`CodeInstruction::UnsetSlot`].
+#[inline(always)]
+fn unset_slot_value(slot_cell: &mut ScriptValue, keeps_room: bool) {
+    if keeps_room
+        && let ScriptValue::ArrayItems(held_array) = slot_cell
+        && held_array.empty_list()
+    {
+        return;
+    }
+    *slot_cell = ScriptValue::NoValue;
 }
 
 /// `'<text>' . $number <operator> '<text>'`, with no string made; `None`

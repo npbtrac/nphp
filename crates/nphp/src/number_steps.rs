@@ -18,7 +18,7 @@ use super::{
     read_character_into, read_character_of, read_digit_text, read_joined_item, read_known_item,
     read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly, read_slot_item,
     read_whole_value, remove_quick_number, run_item_quickly, store_keyed_number, take_remainder,
-    write_joined_text, write_keyed_item, write_known_character, write_known_item,
+    unset_slot_value, write_joined_text, write_keyed_item, write_known_character, write_known_item,
     write_nearby_keyed, write_nearby_known,
 };
 use crate::php_messages::NoticeList;
@@ -416,6 +416,7 @@ enum NumberStep {
     },
     /// `unset($name)`.
     UnsetSlot {
+        keeps_room: bool,
         variable_slot: u16,
     },
     /// To `present_index` when `$checked` has a value that is not `null`,
@@ -1574,11 +1575,13 @@ fn find_number_step(
                 source_slot,
             }
         }
-        RunInstruction::GeneralStep(CodeInstruction::UnsetSlot { variable_slot }) => {
-            NumberStep::UnsetSlot {
-                variable_slot: find_slots([variable_slot])?[0],
-            }
-        }
+        RunInstruction::GeneralStep(CodeInstruction::UnsetSlot {
+            variable_slot,
+            keeps_room,
+        }) => NumberStep::UnsetSlot {
+            keeps_room,
+            variable_slot: find_slots([variable_slot])?[0],
+        },
         // The copy it does when there is no value is the next step too.
         RunInstruction::CopyIfMissing {
             checked_slot,
@@ -3777,7 +3780,6 @@ fn run_aside_step(
             );
             (is_kept, target_index as usize, own_index + 1)
         }
-        // Off when the loop's steps were made ([`find_switch_step`]).
         RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray {
             checked_slot,
             target_index,
@@ -4223,6 +4225,12 @@ fn take_constant(
         u32::from(target_slot),
         constant_index,
     );
+}
+
+/// [`unset_slot_value`], out of the loop.
+#[inline(never)]
+fn unset_body_slot(slot_cell: &mut ScriptValue, keeps_room: bool) {
+    unset_slot_value(slot_cell, keeps_room);
 }
 
 /// A copy of a value that is no number: `None` for a variable with no
@@ -6304,12 +6312,12 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     source_slot
                 )),
             },
-            NumberStep::UnsetSlot { variable_slot } if IS_WIDE => {
-                match slot_cells.get_mut(usize::from(variable_slot)) {
-                    Some(ScriptValue::NoValue) => {}
-                    Some(slot_cell) => replace_value(slot_cell, ScriptValue::NoValue),
-                    None => break,
-                }
+            NumberStep::UnsetSlot {
+                keeps_room,
+                variable_slot,
+            } if IS_WIDE => {
+                let slot_cell = unwrap_number!(slot_cells.get_mut(usize::from(variable_slot)));
+                unset_body_slot(slot_cell, keeps_room);
             }
             NumberStep::JumpPresent {
                 checked_slot,
