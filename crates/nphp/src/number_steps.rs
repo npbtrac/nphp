@@ -371,6 +371,65 @@ enum NumberStep {
         second_target: u16,
         second_source: u16,
     },
+    /// `$target = $target + $added`, where it is: [`NumberStep::AddSlots`]
+    /// for a sum kept in a variable.
+    AddToSlot {
+        target_slot: u16,
+        added_slot: u16,
+    },
+    /// `$name++`, `$name--` or a small number added, then the
+    /// [`NumberStep::JumpEqualNumber`] of that variable after it: `if
+    /// (++$name == 2)`.
+    StepThenJumpEqual {
+        added_number: i8,
+        variable_slot: u16,
+        equal_index: u32,
+        other_index: u32,
+        right_number: i64,
+    },
+    /// The same with a [`NumberStep::JumpBelowNumber`].
+    StepThenJumpBelow {
+        added_number: i8,
+        variable_slot: u16,
+        below_index: u32,
+        other_index: u32,
+        right_number: i64,
+    },
+    /// The same with a [`NumberStep::JumpBelowSlot`] whose left side is the
+    /// variable: the end of a `do ... while ($name < $limit)`.
+    StepThenJumpSlot {
+        added_number: i8,
+        variable_slot: u16,
+        limit_slot: u16,
+        below_index: u32,
+        other_index: u32,
+    },
+    /// A [`NumberStep::AddTwice`], then the [`NumberStep::JumpBelowNumber`]
+    /// of its second variable at `jump_index`: a turn of `while ($count >
+    /// 0) { $total++; $count--; }`.
+    AddTwiceThenJumpBelow {
+        first_number: i8,
+        second_number: i8,
+        first_slot: u16,
+        second_slot: u16,
+        right_number: i32,
+        jump_index: u32,
+        below_index: u32,
+        other_index: u32,
+    },
+    /// The same with a [`NumberStep::JumpBelowSlot`] whose left side is the
+    /// second variable: a turn of `for (...; $index < $limit; $index++) {
+    /// $total++; }`.
+    AddTwiceThenJumpSlot {
+        first_number: i8,
+        second_number: i8,
+        first_slot: u16,
+        second_slot: u16,
+        limit_slot: u16,
+        jump_index: u32,
+        below_index: u32,
+        other_index: u32,
+    },
     GoTo {
         next_index: u32,
     },
@@ -1592,19 +1651,124 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         NumberStep::GoTo { next_index } if next_index as usize > jump_index => Some(next_index),
         _ => None,
     };
+    // The comparison of `$variable` at an index, and where it goes, with
+    // the added number as a joined step keeps it.
+    let find_step_jump = |jump_index: usize, variable_slot: u16, added_number: i64| {
+        let added_number = i8::try_from(added_number).ok()?;
+        match *number_steps.get(jump_index)? {
+            NumberStep::JumpEqualNumber {
+                left_slot,
+                equal_index,
+                other_index,
+                right_number,
+            } if left_slot == variable_slot => Some(NumberStep::StepThenJumpEqual {
+                added_number,
+                variable_slot,
+                equal_index,
+                other_index,
+                right_number,
+            }),
+            NumberStep::JumpBelowNumber {
+                left_slot,
+                below_index,
+                other_index,
+                right_number,
+                ..
+            } if left_slot == variable_slot => Some(NumberStep::StepThenJumpBelow {
+                added_number,
+                variable_slot,
+                below_index,
+                other_index,
+                right_number,
+            }),
+            NumberStep::JumpBelowSlot {
+                left_slot,
+                right_slot,
+                below_index,
+                other_index,
+            } if left_slot == variable_slot && right_slot != variable_slot => {
+                Some(NumberStep::StepThenJumpSlot {
+                    added_number,
+                    variable_slot,
+                    limit_slot: right_slot,
+                    below_index,
+                    other_index,
+                })
+            }
+            _ => None,
+        }
+    };
     Some(match number_steps[step_index] {
         NumberStep::AddSlots {
             target_slot,
             left_slot,
             right_slot,
         } => {
-            let (second_target, second_left) = find_addition(next_index, target_slot)?;
-            NumberStep::AddThenAdd {
-                first_target: target_slot,
-                left_slot,
-                right_slot,
-                second_target,
-                second_left,
+            if let Some((second_target, second_left)) = find_addition(next_index, target_slot) {
+                NumberStep::AddThenAdd {
+                    first_target: target_slot,
+                    left_slot,
+                    right_slot,
+                    second_target,
+                    second_left,
+                }
+            } else {
+                (target_slot == left_slot && target_slot != right_slot).then_some(())?;
+                NumberStep::AddToSlot {
+                    target_slot,
+                    added_slot: right_slot,
+                }
+            }
+        }
+        NumberStep::AddTwice {
+            first_slot,
+            second_slot,
+            first_number,
+            second_number,
+            next_index: jump_index,
+        } if first_slot != second_slot => {
+            let (first_number, second_number) = (
+                i8::try_from(first_number).ok()?,
+                i8::try_from(second_number).ok()?,
+            );
+            match *number_steps.get(jump_index as usize)? {
+                NumberStep::JumpBelowNumber {
+                    left_slot,
+                    below_index,
+                    other_index,
+                    right_number,
+                    ..
+                } if left_slot == second_slot => NumberStep::AddTwiceThenJumpBelow {
+                    first_number,
+                    second_number,
+                    first_slot,
+                    second_slot,
+                    right_number: i32::try_from(right_number).ok()?,
+                    jump_index,
+                    below_index,
+                    other_index,
+                },
+                NumberStep::JumpBelowSlot {
+                    left_slot,
+                    right_slot,
+                    below_index,
+                    other_index,
+                } if left_slot == second_slot
+                    && right_slot != first_slot
+                    && right_slot != second_slot =>
+                {
+                    NumberStep::AddTwiceThenJumpSlot {
+                        first_number,
+                        second_number,
+                        first_slot,
+                        second_slot,
+                        limit_slot: right_slot,
+                        jump_index,
+                        below_index,
+                        other_index,
+                    }
+                }
+                _ => return None,
             }
         }
         NumberStep::MultiplySlots {
@@ -1650,24 +1814,34 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         NumberStep::StepSlot {
             variable_slot,
             added_number,
-        } => NumberStep::AddNumberThenGo {
-            target_slot: variable_slot,
-            left_slot: variable_slot,
-            next_index: find_jump(next_index)?,
-            right_number: i64::from(added_number),
-        },
+        } => {
+            if let Some(jump_index) = find_jump(next_index) {
+                NumberStep::AddNumberThenGo {
+                    target_slot: variable_slot,
+                    left_slot: variable_slot,
+                    next_index: jump_index,
+                    right_number: i64::from(added_number),
+                }
+            } else {
+                find_step_jump(next_index, variable_slot, i64::from(added_number))?
+            }
+        }
         NumberStep::AddNumber {
             target_slot,
             left_slot,
             right_number,
         } => {
-            let (second_target, second_left) = find_addition(next_index, target_slot)?;
-            NumberStep::AddNumberThenAdd {
-                first_target: target_slot,
-                left_slot,
-                second_target,
-                second_left,
-                right_number,
+            if let Some((second_target, second_left)) = find_addition(next_index, target_slot) {
+                NumberStep::AddNumberThenAdd {
+                    first_target: target_slot,
+                    left_slot,
+                    second_target,
+                    second_left,
+                    right_number,
+                }
+            } else {
+                (target_slot == left_slot).then_some(())?;
+                find_step_jump(next_index, target_slot, right_number)?
             }
         }
         NumberStep::MultiplyNumber {
@@ -1748,45 +1922,86 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                 add_index,
             }
         }
-        // `for ($i = 0; $i < 3; ...)`: the first comparison of a number
-        // that is known goes one way.
+        // `for ($i = 0; $i < 3; ...)`: the first comparisons of a number
+        // that is known go one way, further on. Then the copy joins the
+        // comparison of two other variables, or the addition, it gets to.
         NumberStep::CopyNumber {
             target_slot,
-            next_index: compare_index,
-            copied_number,
-        } if let Some(&NumberStep::JumpBelowNumber {
-            left_slot,
-            below_index,
-            other_index,
-            right_number,
-            ..
-        }) = number_steps.get(compare_index as usize)
-            && left_slot == target_slot
-            && let known_index = if copied_number < right_number {
-                below_index
-            } else {
-                other_index
-            }
-            && known_index as usize > step_index =>
-        {
-            NumberStep::CopyNumber {
-                target_slot,
-                next_index: known_index,
-                copied_number,
-            }
-        }
-        NumberStep::CopyNumber {
-            target_slot,
-            next_index: add_index,
+            next_index: first_index,
             copied_number,
         } => {
-            let (second_target, second_left) = find_addition(add_index as usize, target_slot)?;
-            NumberStep::CopyNumberThenAdd {
-                first_target: target_slot,
-                second_target,
-                second_left,
-                add_index,
-                copied_number,
+            let mut known_index = first_index;
+            for _ in 0..FOLLOWED_JUMPS {
+                let found_index = match number_steps.get(known_index as usize) {
+                    Some(&NumberStep::JumpBelowNumber {
+                        left_slot,
+                        below_index,
+                        other_index,
+                        right_number,
+                        ..
+                    }) if left_slot == target_slot => {
+                        if copied_number < right_number {
+                            below_index
+                        } else {
+                            other_index
+                        }
+                    }
+                    Some(&NumberStep::JumpEqualNumber {
+                        left_slot,
+                        equal_index,
+                        other_index,
+                        right_number,
+                    }) if left_slot == target_slot => {
+                        if copied_number == right_number {
+                            equal_index
+                        } else {
+                            other_index
+                        }
+                    }
+                    _ => break,
+                };
+                // Further on only: a copy has no look at the time.
+                if found_index <= known_index {
+                    break;
+                }
+                known_index = found_index;
+            }
+            if let Some(&NumberStep::JumpEqualSlot {
+                left_slot,
+                right_slot,
+                equal_index,
+                other_index,
+            }) = number_steps.get(known_index as usize)
+                && ![left_slot, right_slot].contains(&target_slot)
+                && equal_index > known_index
+                && other_index > known_index
+                && known_index as usize > step_index
+            {
+                NumberStep::CopyThenJumpEqual {
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                    copied_number,
+                    equal_index,
+                    other_index,
+                }
+            } else if let Some((second_target, second_left)) =
+                find_addition(known_index as usize, target_slot)
+            {
+                NumberStep::CopyNumberThenAdd {
+                    first_target: target_slot,
+                    second_target,
+                    second_left,
+                    add_index: known_index,
+                    copied_number,
+                }
+            } else {
+                (known_index != first_index).then_some(())?;
+                NumberStep::CopyNumber {
+                    target_slot,
+                    next_index: known_index,
+                    copied_number,
+                }
             }
         }
         NumberStep::JumpEqualNumber {
@@ -3014,6 +3229,72 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 ));
             }};
         }
+        /// The first of two joined steps: a small number added to a
+        /// variable's whole number, which it gives. Any other value gets
+        /// the step as it is on its own ([`NumberStep::StepSlot`]), and
+        /// the loop goes on at the comparison after it.
+        macro_rules! step_whole {
+            ($variable_slot:expr, $added_number:expr) => {{
+                let (variable_slot, added_number): (u16, i8) = ($variable_slot, $added_number);
+                match slot_cells.get_mut(usize::from(variable_slot)) {
+                    Some(ScriptValue::IntegerNumber(slot_number))
+                        if let Some(new_number) =
+                            slot_number.checked_add(i64::from(added_number)) =>
+                    {
+                        *slot_number = new_number;
+                        new_number
+                    }
+                    _ => {
+                        if !add_to_slot(
+                            slot_cells,
+                            u32::from(variable_slot),
+                            i32::from(added_number),
+                        ) {
+                            break 'step_loop;
+                        }
+                        step_index += 1;
+                        go_on!()
+                    }
+                }
+            }};
+        }
+        /// [`NumberStep::AddTwice`] as the first of two joined steps: the
+        /// second variable's new whole number. With any other value there
+        /// the loop goes on at the comparison, at `$jump_index`.
+        macro_rules! add_twice {
+            ($slots:expr, $numbers:expr, $jump_index:expr) => {{
+                let (slot_items, added_numbers): ([u16; 2], [i8; 2]) = ($slots, $numbers);
+                if !add_to_slot(
+                    slot_cells,
+                    u32::from(slot_items[0]),
+                    i32::from(added_numbers[0]),
+                ) {
+                    break 'step_loop;
+                }
+                // The second step, as it is, for another value.
+                step_index += 1;
+                match slot_cells.get_mut(usize::from(slot_items[1])) {
+                    Some(ScriptValue::IntegerNumber(slot_number))
+                        if let Some(new_number) =
+                            slot_number.checked_add(i64::from(added_numbers[1])) =>
+                    {
+                        *slot_number = new_number;
+                        new_number
+                    }
+                    _ => {
+                        if !add_to_slot(
+                            slot_cells,
+                            u32::from(slot_items[1]),
+                            i32::from(added_numbers[1]),
+                        ) {
+                            break 'step_loop;
+                        }
+                        step_index = $jump_index as usize;
+                        go_on!()
+                    }
+                }
+            }};
+        }
         match *number_step {
             NumberStep::AddThenAdd {
                 first_target,
@@ -3216,6 +3497,112 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     second_index,
                     other_index
                 )
+            }
+            NumberStep::AddToSlot {
+                target_slot,
+                added_slot,
+            } if IS_WIDE => {
+                if let Some(&ScriptValue::IntegerNumber(added_number)) =
+                    slot_cells.get(usize::from(added_slot))
+                    && let Some(ScriptValue::IntegerNumber(target_number)) =
+                        slot_cells.get_mut(usize::from(target_slot))
+                    && let Some(sum_number) = target_number.checked_add(added_number)
+                {
+                    *target_number = sum_number;
+                } else {
+                    compute_slots!(
+                        AddOperator,
+                        [target_slot, target_slot, added_slot],
+                        i64::checked_add,
+                        +
+                    );
+                }
+            }
+            NumberStep::StepThenJumpEqual {
+                added_number,
+                variable_slot,
+                equal_index,
+                other_index,
+                right_number,
+            } if IS_WIDE => {
+                check_time!();
+                let new_number = step_whole!(variable_slot, added_number);
+                go_to_either!(new_number == right_number, equal_index, other_index)
+            }
+            NumberStep::StepThenJumpBelow {
+                added_number,
+                variable_slot,
+                below_index,
+                other_index,
+                right_number,
+            } if IS_WIDE => {
+                check_time!();
+                let new_number = step_whole!(variable_slot, added_number);
+                go_to_either!(new_number < right_number, below_index, other_index)
+            }
+            NumberStep::StepThenJumpSlot {
+                added_number,
+                variable_slot,
+                limit_slot,
+                below_index,
+                other_index,
+            } if IS_WIDE => {
+                check_time!();
+                let new_number = step_whole!(variable_slot, added_number);
+                // Another limit is for the comparison's own step.
+                step_index += 1;
+                let Some(&ScriptValue::IntegerNumber(limit_number)) =
+                    slot_cells.get(usize::from(limit_slot))
+                else {
+                    go_on!()
+                };
+                go_to_either!(new_number < limit_number, below_index, other_index)
+            }
+            NumberStep::AddTwiceThenJumpBelow {
+                first_number,
+                second_number,
+                first_slot,
+                second_slot,
+                right_number,
+                jump_index,
+                below_index,
+                other_index,
+            } if IS_WIDE => {
+                check_time!();
+                let new_number = add_twice!(
+                    [first_slot, second_slot],
+                    [first_number, second_number],
+                    jump_index
+                );
+                go_to_either!(
+                    new_number < i64::from(right_number),
+                    below_index,
+                    other_index
+                )
+            }
+            NumberStep::AddTwiceThenJumpSlot {
+                first_number,
+                second_number,
+                first_slot,
+                second_slot,
+                limit_slot,
+                jump_index,
+                below_index,
+                other_index,
+            } if IS_WIDE => {
+                check_time!();
+                let new_number = add_twice!(
+                    [first_slot, second_slot],
+                    [first_number, second_number],
+                    jump_index
+                );
+                let Some(&ScriptValue::IntegerNumber(limit_number)) =
+                    slot_cells.get(usize::from(limit_slot))
+                else {
+                    step_index = jump_index as usize;
+                    go_on!()
+                };
+                go_to_either!(new_number < limit_number, below_index, other_index)
             }
             NumberStep::LeaveLoop => break,
             NumberStep::RunAside => run_aside!(),
