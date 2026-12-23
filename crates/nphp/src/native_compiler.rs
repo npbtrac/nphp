@@ -60,7 +60,7 @@ use crate::value_rules::{
     OffsetReadKind, PARSE_QUANTITY_FUNCTION, RAND_FUNCTION, READ_ARGUMENT_FUNCTION,
     RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION,
     TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView,
-    find_own_name, format_value, read_plain_number, write_missing_argument,
+    find_own_name, format_value, is_text_operation, read_plain_number, write_missing_argument,
 };
 use crate::value_types::{CallRule, RefusedValue, TypeSet, write_type_refusal};
 use crate::whole_loops::{
@@ -7171,15 +7171,22 @@ impl NativeCompiler<'_> {
         };
         // `~` takes no `true`, `false` or `null`, which count as numbers
         // for the others; `<=>` compares by the rules of their own type.
+        let find_constant_view = |value_operand: ValueOperand| match value_operand {
+            ValueOperand::ConstantItem(constant_index) => bytecode_program
+                .constant_items
+                .get(constant_index as usize)
+                .map(view_constant),
+            _ => None,
+        };
         let has_other_constant = |value_operand: ValueOperand| {
-            matches!(value_operand, ValueOperand::ConstantItem(constant_index)
-            if !matches!(
-                bytecode_program.constant_items.get(constant_index as usize).map(view_constant),
-                Some(
-                    crate::value_rules::ValueView::IntegerNumber(_)
-                        | crate::value_rules::ValueView::FloatNumber(_)
+            matches!(value_operand, ValueOperand::ConstantItem(_))
+                && !matches!(
+                    find_constant_view(value_operand),
+                    Some(
+                        crate::value_rules::ValueView::IntegerNumber(_)
+                            | crate::value_rules::ValueView::FloatNumber(_)
+                    )
                 )
-            ))
         };
         let is_refused = match arithmetic_operator {
             ArithmeticOperator::BitNotOperator => {
@@ -7188,7 +7195,13 @@ impl NativeCompiler<'_> {
             ArithmeticOperator::OrderOperator => {
                 has_other_constant(left_operand) || has_other_constant(right_operand)
             }
-            _ => false,
+            // Two strings (`'9' | '4'`, in the copy of a body) are worked
+            // on byte by byte, numbers or not.
+            _ => find_constant_view(left_operand)
+                .zip(find_constant_view(right_operand))
+                .is_some_and(|(left_view, right_view)| {
+                    is_text_operation(arithmetic_operator, left_view, right_view)
+                }),
         };
         let number_pair = find_number(left_operand)
             .zip(find_number(right_operand))
