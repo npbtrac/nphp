@@ -256,6 +256,16 @@ pub(super) fn write_known_item(
         return false;
     }
     let stored_operand = stored_operand.find_operand();
+    if is_moved
+        && let ValueOperand::SlotValue(stored_slot) = stored_operand
+        && swap_moved_text(
+            slot_cells,
+            (container_slot, stored_slot),
+            |_, array_view| known_key.find_place(constant_values, array_view),
+        )
+    {
+        return true;
+    }
     let write_result = with_stored_item!(
         (slot_cells, constant_values, stored_operand),
         false,
@@ -300,11 +310,43 @@ pub(super) fn write_keyed_item(
     (container_slot, key_operand): (u32, ValueOperand),
     (stored_operand, is_moved): (StoredOperand, bool),
 ) -> bool {
+    let stored_operand = stored_operand.find_operand();
+    // Apart from the write below: with the two in one function, the
+    // value written was put together in memory first again.
+    if is_moved
+        && let ValueOperand::SlotValue(stored_slot) = stored_operand
+        && swap_keyed_text(
+            slot_cells,
+            constant_values,
+            (container_slot, key_operand),
+            stored_slot,
+        )
+    {
+        return true;
+    }
     write_item_at(
         slot_cells,
         constant_values,
         (container_slot, key_operand),
-        (stored_operand.find_operand(), is_moved),
+        (stored_operand, is_moved),
+    )
+}
+
+/// [`swap_moved_text`] for [`write_keyed_item`].
+#[inline(never)]
+fn swap_keyed_text(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    (container_slot, key_operand): (u32, ValueOperand),
+    stored_slot: u32,
+) -> bool {
+    swap_moved_text(
+        slot_cells,
+        (container_slot, stored_slot),
+        |slot_cells, array_view| {
+            find_operand_key(slot_cells, constant_values, key_operand)
+                .and_then(|array_key| array_view.find_key_place(array_key))
+        },
     )
 }
 
@@ -861,6 +903,66 @@ fn copy_operand_item(
     })
 }
 
+/// `$container[<key>] = <a string made for it>`, where the element is a
+/// short string: the two change places, so the new string is not counted
+/// once more and let go of, and the old one waits in the temporary slot
+/// for the next string made there, which is written over it when nothing
+/// else holds it, with no memory asked for. The old string is kept a
+/// little longer than it would be, which is why it must be a short one.
+/// `false`, with nothing changed but the array made the variable's own,
+/// for anything else. `find_place` gives the element's place once the
+/// array is the variable's own.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn swap_moved_text(
+    slot_cells: &mut [ScriptValue],
+    (container_slot, stored_slot): (u32, u32),
+    find_place: impl FnOnce(&[ScriptValue], ArrayView<'_>) -> Option<usize>,
+) -> bool {
+    let (container_place, stored_place) = (container_slot as usize, stored_slot as usize);
+    if !matches!(
+        slot_cells.get(stored_place),
+        Some(ScriptValue::TextString(_))
+    ) {
+        return false;
+    }
+    let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get_mut(container_place) else {
+        return false;
+    };
+    if array_value.make_own().is_err() {
+        return false;
+    }
+    let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get(container_place) else {
+        return false;
+    };
+    let Some(item_place) = find_place(slot_cells, array_value.find_view()) else {
+        return false;
+    };
+    let Ok([ScriptValue::ArrayItems(array_value), stored_value]) =
+        slot_cells.get_disjoint_mut([container_place, stored_place])
+    else {
+        return false;
+    };
+    let held_item = array_value.find_place_mut(item_place);
+    match held_item {
+        ScriptValue::TextString(held_text) if held_text.is_short_text() => {}
+        _ => return false,
+    }
+    core::mem::swap(held_item, stored_value);
+    true
+}
+
+/// A compiled program's arrays keep values of their own kind: no swap.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+fn swap_moved_text(
+    _slot_cells: &mut [ScriptValue],
+    _slot_pair: (u32, u32),
+    _find_place: impl FnOnce(&[ScriptValue], ArrayView<'_>) -> Option<usize>,
+) -> bool {
+    false
+}
+
 /// Lets go of a temporary value an array has now.
 #[inline(always)]
 fn release_moved(slot_cells: &mut [ScriptValue], (operand, is_moved): (ValueOperand, bool)) {
@@ -941,7 +1043,8 @@ fn read_item_at(
 
 /// `target = <container>[<key>][<key>]...`, when each array on the way is
 /// there.
-fn read_path_at(
+#[inline(never)]
+pub(super) fn read_path_at(
     slot_cells: &mut [ScriptValue],
     constant_values: ConstantValues<'_>,
     path_steps: &[RunInstruction],
@@ -1093,13 +1196,28 @@ enum LastChange<'value> {
 /// `$container[<key>][<key>]... = <stored>`, and the other changes of
 /// plain numbers and strings there, when all that is on the way is there
 /// or can be made.
-fn change_path_at(
+#[inline(never)]
+pub(super) fn change_path_at(
     slot_cells: &mut [ScriptValue],
     constant_values: ConstantValues<'_>,
     path_steps: &[RunInstruction],
     (container_slot, path_action): (u32, PathAction),
     (stored_operand, is_moved, result_slot): (StoredOperand, bool, u32),
 ) -> bool {
+    // `unset($container[<whole number>])`: the key is no part of the
+    // slots, so the array stays in its own.
+    if path_action == PathAction::RemoveItem
+        && result_slot == NO_RESULT_SLOT
+        && let [path_step] = path_steps
+        && let Some(key_number) = find_step_number(slot_cells, path_step)
+    {
+        let ScriptValue::ArrayItems(array_value) = &mut slot_cells[container_slot as usize] else {
+            return false;
+        };
+        return array_value
+            .remove_item(ArrayKey::WholeNumber(key_number))
+            .is_ok();
+    }
     // A variable with no value is made an array by what is stored in it.
     let is_missing = match slot_cells[container_slot as usize] {
         ScriptValue::ArrayItems(_) => false,
@@ -1228,6 +1346,24 @@ fn change_items_along(
             let changed_item = last_array.find_place_mut(item_place);
             change_item_quickly(changed_item, path_action, source_view, takes_result)
         }
+    }
+}
+
+/// The whole number a path's step has as its key, written in the script
+/// or held by a variable; `None` for any other key.
+#[inline(always)]
+fn find_step_number(slot_cells: &[ScriptValue], path_step: &RunInstruction) -> Option<i64> {
+    match *path_step {
+        RunInstruction::GeneralStep(CodeInstruction::PathKey {
+            key_operand: Some(ValueOperand::ConstantValue(key_number)),
+        }) => Some(key_number),
+        RunInstruction::GeneralStep(CodeInstruction::PathKey {
+            key_operand: Some(ValueOperand::SlotValue(key_slot)),
+        }) => match slot_cells.get(key_slot as usize)? {
+            ScriptValue::IntegerNumber(key_number) => Some(*key_number),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

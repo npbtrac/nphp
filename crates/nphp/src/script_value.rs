@@ -614,6 +614,12 @@ impl TextValue {
         true
     }
 
+    /// Whether the string is a short one, kept in its block.
+    #[inline(always)]
+    pub fn is_short_text(&self) -> bool {
+        matches!(*self.0, TextBlock::ShortText { .. })
+    }
+
     /// Whether [`Self::replace_short`] may write over this string: a short
     /// one that nothing else uses.
     #[inline(always)]

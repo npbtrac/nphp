@@ -1161,6 +1161,13 @@ What makes finding by name fast (improvement 15.1):
   a string written in the code copied into a variable that holds that
   same string is not copied again (`copy_constant`); `$a = $b + 1 - 2`
   is one step (`AddTwiceTo`);
+- in interpreter mode, a string made for an element changes places
+  with the short string the element held (`swap_moved_text`): the old
+  one waits where the new one was made and is written over by the next
+  string made there, so a loop that names an element again on each
+  turn asks for no memory for it. The old string, 22 bytes at most, is
+  held until then, where it was freed at once; a longer one is freed
+  at once as before;
 - in compiled programs, `__FILE__` and `__DIR__` are not copied into a
   variable that holds them already, and `===` or `!==` of one with a
   variable is one call (`emit_place_compare`);
