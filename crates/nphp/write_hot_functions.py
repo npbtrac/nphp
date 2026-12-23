@@ -14,6 +14,10 @@ line says. When a listed function changes size, its pads must change:
 keeps every function's offset, works out the pads again from the sizes
 in that build, and writes the file. hot_functions_test checks a release
 build against the file.
+
+A pad of the list that is not on 16 bytes in the build takes less room
+than planned: a comment `# no pad: <symbol>` keeps it out from then on,
+as it may be on 16 bytes in the next build by chance.
 """
 
 import pathlib
@@ -23,6 +27,7 @@ import sys
 LINE_SIZE = 64
 PAGE_SIZE = 4096
 FUNCTION_ALIGNMENT = 16
+UNFIT_MARK = "# no pad: "
 LIST_PATH = pathlib.Path(__file__).with_name("hot_functions.txt")
 
 
@@ -70,16 +75,28 @@ def write_hot_functions(binary_path):
     """Writes the list again, with the pads the sizes in `binary_path` need."""
     header_lines = []
     hot_items = []
+    listed_pads = []
     for list_line in LIST_PATH.read_text().splitlines():
         if list_line.startswith("#") or not list_line.strip():
             if not hot_items:
                 header_lines.append(list_line)
             continue
         line_offset, symbol_name = list_line.split()
-        if line_offset != "pad":
+        if line_offset == "pad":
+            listed_pads.append(symbol_name)
+        else:
             hot_items.append((int(line_offset), symbol_name))
     symbol_items = read_symbol_items(binary_path)
-    pad_items = find_pad_items(symbol_items, {symbol_name for _, symbol_name in hot_items})
+    for symbol_name in listed_pads:
+        if symbol_items.get(symbol_name, (0, 0))[0] % FUNCTION_ALIGNMENT:
+            header_lines.append(UNFIT_MARK + symbol_name)
+    unfit_names = {
+        header_line.removeprefix(UNFIT_MARK)
+        for header_line in header_lines
+        if header_line.startswith(UNFIT_MARK)
+    }
+    listed_names = {symbol_name for _, symbol_name in hot_items} | unfit_names
+    pad_items = find_pad_items(symbol_items, listed_names)
     output_lines = list(header_lines)
     code_offset = 0
     for wanted_offset, symbol_name in hot_items:
@@ -99,6 +116,10 @@ def write_hot_functions(binary_path):
                 ),
                 None,
             )
+            if pad_size is None and wanted_offset < LINE_SIZE and any(pad_items.values()):
+                # A whole line more: 48 and 32 bytes move by 16 as well.
+                gap_size += LINE_SIZE
+                continue
             if pad_size is None:
                 sys.exit(f"no pad of {gap_size} bytes or fewer left in {binary_path}")
             output_lines.append(f"pad {pad_items[pad_size].pop()}")
