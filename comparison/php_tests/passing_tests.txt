@@ -72,6 +72,7 @@ Zend/tests/php_tag_only.phpt
 Zend/tests/remove_predecessor_of_pi_node.phpt
 Zend/tests/switch/bug26281.phpt
 Zend/tests/switch/bug26801.phpt
+Zend/tests/switch/bug29944.phpt
 Zend/tests/switch/continue_targeting_switch_warning.phpt
 Zend/tests/ternary_associativity.phpt
 Zend/tests/unreachable_phi_cycle.phpt
