@@ -386,15 +386,6 @@ fn refuse_before_running() {
             ),
         ),
         (
-            "default",
-            "<?php function add_two($a, $b = 2) {}",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a default value of a parameter in main.php on line 1\n",
-            ),
-        ),
-        (
             "type",
             "<?php function add_two(int $a) {}",
             (

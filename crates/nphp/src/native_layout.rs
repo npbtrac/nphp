@@ -176,6 +176,12 @@ pub const NAME_SITE_SIZE: u32 = 208;
 /// 18), 8 bytes each: 0 until the first table of a run picks them.
 pub const HASH_SEED_FIELD: u32 = MEMORY_LIMIT_FIELD + 104;
 pub const HASH_SEED_ADDRESS: u64 = DATA_ADDRESS + HASH_SEED_FIELD as u64;
+/// The routine of the piece for `eval` that finds a parameter of a
+/// function code from `eval` declared, by its name (epic 19): 0 until
+/// that piece starts.
+pub const EVAL_PARAMETER_FIELD: u32 = MEMORY_LIMIT_FIELD + 120;
+pub const EVAL_PARAMETER_ADDRESS: u64 = DATA_ADDRESS + EVAL_PARAMETER_FIELD as u64;
+const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);

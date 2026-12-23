@@ -26,6 +26,9 @@ pub const BEGUN_REPORT_KIND: u8 = 9;
 /// [`STOP_PLACE_MARK`]; a 0 byte, the call's frame, a 0 byte and the
 /// address of the record of where the function is declared follow.
 pub const FEW_ARGUMENTS_KIND: u8 = 10;
+/// Around the frame of a call `call_user_func` made with values given by
+/// name, in a message: its own frame follows (PHP shows both).
+pub const USER_CALL_MARK: u8 = 1;
 /// Not a failure: `exit` ends the script. Whether it gives an exit
 /// status (1 byte), the status, then the address and the length of the
 /// text to print follow (8 bytes each).
@@ -341,6 +344,16 @@ pub fn append_frame_views<'value>(
     function_name: &str,
     argument_views: impl Iterator<Item = ValueView<'value>>,
 ) -> u64 {
+    append_frame_text(message_length, |frame_writer| {
+        write_call_frame(function_name.as_bytes(), argument_views, frame_writer)
+    })
+}
+
+/// As [`append_call_frame`], with a frame `write_frame` writes.
+pub fn append_frame_text(
+    message_length: u64,
+    write_frame: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
+) -> u64 {
     // Safety: `message_length` is what write_message gave for the message
     // whose address it left at MESSAGE_ADDRESS.
     let message_start = unsafe { *(MESSAGE_ADDRESS as *const u64) } as *const u8;
@@ -353,7 +366,7 @@ pub fn append_frame_views<'value>(
     let mut frame_bytes = [0u8; 1024];
     let mut frame_writer = MessageWriter::create_writer(frame_bytes.as_mut_ptr(), frame_bytes.len());
     let _ = frame_writer.write_bytes(&[0]);
-    let _ = write_call_frame(function_name.as_bytes(), argument_views, &mut frame_writer);
+    let _ = write_frame(&mut frame_writer);
     // Safety: the writer's bytes, which stay until it lets go of them.
     let frame_bytes =
         unsafe { core::slice::from_raw_parts(frame_writer.find_start(), frame_writer.find_length()) };

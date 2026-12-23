@@ -51,6 +51,9 @@ mod array_items;
 #[path = "../src/name_hasher.rs"]
 #[allow(dead_code)]
 mod name_hasher;
+#[path = "named_calls.rs"]
+#[allow(dead_code)]
+mod named_calls;
 #[path = "value_cells.rs"]
 #[allow(dead_code)]
 mod value_cells;

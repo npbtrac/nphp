@@ -136,6 +136,7 @@ pub fn read_direct_program(
         constant_items: block_compiler.constant_items,
         constant_site_count: block_compiler.constant_site_count,
         place_path_items: block_compiler.place_path_items,
+        named_call_items: Vec::new(),
         inline_site_items: Vec::new(),
         may_limit_time: true,
     };

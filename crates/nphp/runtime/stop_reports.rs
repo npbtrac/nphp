@@ -44,13 +44,14 @@ use crate::native_layout::{
     OUTPUT_LINK_FIELD, PENDING_ADDRESS, RETURN_CELL_ADDRESS, SHOW_RULE_ADDRESS, STACK_LIMIT_FIELD,
     STACK_TOP_FIELD, TEXT_TAG, TRACE_TABLE_FIELD, UNSET_TAG,
 };
+use crate::named_calls::{NamedState, write_user_call};
 use crate::php_messages::{
     E_ALL, E_ERROR, E_USER_ERROR, ReportHead, ShowRule, ThrownClass, find_level_label,
 };
 use crate::site_places::visit_site_path;
 use crate::text_heap::{self, TextBlock, find_text_bytes};
 use crate::value_cells::{
-    BEGUN_REPORT_KIND, EXIT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell,
+    BEGUN_REPORT_KIND, EXIT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, USER_CALL_MARK, ValueCell,
     find_heap_state, release_uncounted, release_value, view_cell, write_failure, write_stop,
 };
 use crate::value_rules::{CallFailure, OperationFailure, ValueView, check_exhausted_message};
@@ -68,6 +69,10 @@ pub const PATH_END: u8 = 2;
 pub const CALL_KIND: u64 = 0;
 pub const ENTRANCE_KIND: u64 = 1;
 pub const FOUND_KIND: u64 = 2;
+/// As [`FOUND_KIND`], for a call whose last values have names: what it
+/// keeps on the stack is above its return address
+/// (`runtime/named_arguments.rs`).
+pub const NAMED_KIND: u64 = 4;
 /// The return address in the program's routine that calls a function for
 /// the runtime (an error handler, a function for the end): the place the
 /// call shows is the 8 bytes above it (0: none, `[internal function]`).
@@ -305,6 +310,21 @@ pub unsafe extern "C" fn nphp_report_stop(
         };
         if !frame_text.is_empty() {
             let stop_place = (!place_record.is_null()).then_some((stop_part, stop_line));
+            // `call_user_func` with names made the call: its frame too.
+            let frame_text = match frame_text.strip_prefix(&[USER_CALL_MARK]) {
+                Some(marked_text) => {
+                    let inner_length = marked_text
+                        .iter()
+                        .position(|&frame_byte| frame_byte == USER_CALL_MARK)
+                        .unwrap_or(marked_text.len());
+                    write_frame_head(output_writer, frame_count, None);
+                    output_writer.write_bytes(&marked_text[..inner_length]);
+                    output_writer.write_bytes(b"\n");
+                    frame_count += 1;
+                    marked_text.get(inner_length + 1..).unwrap_or_default()
+                }
+                None => frame_text,
+            };
             write_frame_head(output_writer, frame_count, stop_place);
             output_writer.write_bytes(frame_text);
             output_writer.write_bytes(b"\n");
@@ -946,6 +966,9 @@ unsafe fn write_frames(
             break;
         };
         let mut handler_inline = core::ptr::null();
+        // The call of `call_user_func` that made this one, when it gives
+        // values by name.
+        let mut user_state: *const NamedState = core::ptr::null();
         let call_place = match call_kind {
             // Safety: a record of a call has its place's address first.
             CALL_KIND => (unsafe { *(call_record as *const u64) }) as *const u8,
@@ -962,6 +985,15 @@ unsafe fn write_frames(
                 // Safety: the address is on the stack, checked above.
                 match find_call_place(unsafe { *(outer_address as *const u64) }) {
                     Some((FOUND_KIND, found_place)) => found_place,
+                    Some((NAMED_KIND, found_place)) => {
+                        user_state = (outer_address + 8) as *const NamedState;
+                        // Safety: the code that made the call keeps the state
+                        // there while it runs.
+                        if !unsafe { (*user_state).is_user_call() } {
+                            user_state = core::ptr::null();
+                        }
+                        found_place
+                    }
                     // The runtime called it (an error handler): the place
                     // its routine keeps, whose inlined call is the next
                     // frame.
@@ -995,7 +1027,8 @@ unsafe fn write_frames(
                 let (call_line, call_part, _) = read_place(call_place);
                 Some((call_part, call_line))
             };
-            write_frame_head(output_writer, frame_count, place_item);
+            let inner_place = if user_state.is_null() { place_item } else { None };
+            write_frame_head(output_writer, frame_count, inner_place);
             // A function that keeps its call's values: as many as the
             // call gave, those past its parameters in its list.
             let (argument_count, argument_list) = match count_slot {
@@ -1026,6 +1059,12 @@ unsafe fn write_frames(
                 }
             });
             write_call_text(output_writer, function_name, &mut parameter_views);
+            if !user_state.is_null() && frame_count + 1 < frame_limit {
+                frame_count += 1;
+                write_frame_head(output_writer, frame_count, place_item);
+                let _ = write_user_call(&*user_state, output_writer);
+                output_writer.write_bytes(b"\n");
+            }
         }
         frame_count += 1;
         // Safety: the word is on the stack, checked above.

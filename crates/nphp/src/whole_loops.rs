@@ -123,7 +123,12 @@ fn find_slot_effect(
         | CodeInstruction::ReturnValue { .. }
         | CodeInstruction::ReturnFromFile { .. }
         | CodeInstruction::StopUnmatched { .. }
-        | CodeInstruction::SilenceEnd { .. } => Vec::new(),
+        | CodeInstruction::SilenceEnd { .. }
+        | CodeInstruction::CheckName { .. }
+        | CodeInstruction::StopName { .. }
+        | CodeInstruction::StopMissing { .. }
+        // It writes only a cell of the place's own.
+        | CodeInstruction::KeepDefault { .. } => Vec::new(),
         CodeInstruction::CopyValue { target_slot, .. }
         | CodeInstruction::ArithmeticValue { target_slot, .. }
         | CodeInstruction::ReadOffset { target_slot, .. }
@@ -160,6 +165,11 @@ fn find_slot_effect(
             written_slots.extend(argument_slot..argument_slot + argument_count);
             written_slots
         }
+        // The runtime puts the values where the call's names say, and lets
+        // go of none of them.
+        CodeInstruction::CallNamed { target_slot, .. } => vec![target_slot],
+        CodeInstruction::FillParameter { parameter_slot, .. }
+        | CodeInstruction::StartDefault { parameter_slot, .. } => vec![parameter_slot],
         CodeInstruction::UnsetSlot { variable_slot }
         | CodeInstruction::StepSlot { variable_slot, .. } => vec![variable_slot],
         CodeInstruction::SilenceStart { saved_slot } => vec![saved_slot],

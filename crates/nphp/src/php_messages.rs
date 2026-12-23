@@ -622,11 +622,33 @@ pub fn write_call_frame<'value>(
     argument_views: impl Iterator<Item = ValueView<'value>>,
     trace_writer: &mut impl Write,
 ) -> core::fmt::Result {
+    write_named_frame(
+        function_name,
+        argument_views,
+        usize::MAX,
+        |_| b"",
+        trace_writer,
+    )
+}
+
+/// The same, of a call whose values from `first_named` on have names,
+/// which `find_name` gives, counted from 0.
+pub fn write_named_frame<'value, 'name>(
+    function_name: &[u8],
+    argument_views: impl Iterator<Item = ValueView<'value>>,
+    first_named: usize,
+    find_name: impl Fn(usize) -> &'name [u8],
+    trace_writer: &mut impl Write,
+) -> core::fmt::Result {
     write_lossy_path(function_name, trace_writer)?;
     trace_writer.write_char('(')?;
     for (argument_index, argument_view) in argument_views.enumerate() {
         if argument_index > 0 {
             trace_writer.write_str(", ")?;
+        }
+        if let Some(name_index) = argument_index.checked_sub(first_named) {
+            write_lossy_path(find_name(name_index), trace_writer)?;
+            trace_writer.write_str(": ")?;
         }
         write_trace_value(argument_view, trace_writer)?;
     }
