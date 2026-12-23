@@ -681,29 +681,56 @@ fn share_constant_keys(mut constant_values: Vec<ScriptValue>) -> Vec<ScriptValue
     if !has_tables {
         return constant_values;
     }
-    let mut text_items = constant_values
-        .iter()
-        .filter_map(|constant_value| match constant_value {
-            ScriptValue::TextString(text_value) => Some(text_value.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    text_items.sort_unstable_by(|left_text, right_text| {
-        left_text.find_bytes().cmp(right_text.find_bytes())
-    });
-    for constant_value in &mut constant_values {
-        let ScriptValue::ArrayItems(array_value) = constant_value else {
+    // Where each string of the program is, by its hash: a small table,
+    // half empty at least.
+    const NO_CONSTANT: u32 = u32::MAX;
+    let hash_seed = crate::array_items::find_hash_seed();
+    let table_size = (constant_values.len() * 2).next_power_of_two();
+    let mut constant_places = vec![NO_CONSTANT; table_size];
+    for (constant_index, constant_value) in constant_values.iter().enumerate() {
+        let ScriptValue::TextString(text_value) = constant_value else {
             continue;
         };
-        for place_index in 0..array_value.find_view().count_places() {
+        let text_key = ArrayKey::TextKey(text_value.find_bytes());
+        let mut table_place =
+            crate::array_blocks::hash_array_key(hash_seed, text_key) as usize & (table_size - 1);
+        while constant_places[table_place] != NO_CONSTANT {
+            table_place = (table_place + 1) & (table_size - 1);
+        }
+        constant_places[table_place] = constant_index as u32;
+    }
+    for array_index in 0..constant_values.len() {
+        let ScriptValue::ArrayItems(array_value) = &constant_values[array_index] else {
+            continue;
+        };
+        let place_count = array_value.find_view().count_places();
+        for place_index in 0..place_count {
+            let ScriptValue::ArrayItems(array_value) = &constant_values[array_index] else {
+                break;
+            };
             let ArrayKey::TextKey(key_bytes) = array_value.find_view().find_place_key(place_index)
             else {
                 continue;
             };
-            if let Ok(text_index) =
-                text_items.binary_search_by(|text_value| text_value.find_bytes().cmp(key_bytes))
+            let mut table_place =
+                crate::array_blocks::hash_array_key(hash_seed, ArrayKey::TextKey(key_bytes))
+                    as usize
+                    & (table_size - 1);
+            let shared_text = loop {
+                let Some(ScriptValue::TextString(text_value)) =
+                    constant_values.get(constant_places[table_place] as usize)
+                else {
+                    break None;
+                };
+                if text_value.find_bytes() == key_bytes {
+                    break Some(text_value.clone());
+                }
+                table_place = (table_place + 1) & (table_size - 1);
+            };
+            if let (Some(shared_text), ScriptValue::ArrayItems(array_value)) =
+                (shared_text, &mut constant_values[array_index])
             {
-                array_value.share_place_key(place_index, text_items[text_index].clone());
+                array_value.share_place_key(place_index, shared_text);
             }
         }
     }
