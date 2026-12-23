@@ -182,7 +182,7 @@ impl NativeCompiler<'_> {
                 ArithmeticOperator::AddOperator | ArithmeticOperator::SubtractOperator
             ),
             PathAction::RemoveItem => !gives_result,
-            PathAction::JoinText => false,
+            PathAction::JoinText | PathAction::MovePointer(_) => false,
         };
         let (last_key, outer_keys) = key_items.split_last()?;
         if !is_known || (last_key.is_none() && path_action != PathAction::StoreValue) {
@@ -306,6 +306,66 @@ impl NativeCompiler<'_> {
         self.emit_source_load(bytecode_program, source_operand, is_moved, general_label);
         emit_value_store(&mut self.code_assembler);
         general_label
+    }
+
+    /// The next turn of a `foreach` ([`CodeInstruction::WalkNext`]): the
+    /// value and the key in their slots, then on to `body_label`; past the
+    /// last element, on to the next instruction.
+    pub(super) fn emit_walk_step(
+        &mut self,
+        [list_slot, value_slot, key_slot]: [u32; 3],
+        body_label: CodeLabel,
+    ) {
+        let slot_base = self.slot_base;
+        let list_field = find_cell_field(slot_base, list_slot);
+        let place_field = find_cell_field(slot_base, list_slot + 1);
+        let assembler = &mut self.code_assembler;
+        let look_label = assembler.create_label();
+        let end_label = assembler.create_label();
+        // The slot has an array since the loop started.
+        assembler.emit_load_memory(RAX_REGISTER, list_field);
+        assembler.place_label(look_label);
+        assembler.emit_load_memory(RCX_REGISTER, place_field);
+        assembler.emit_base_operation(
+            COMPARE_HALF,
+            RCX_REGISTER,
+            RAX_REGISTER,
+            USED_COUNT_OFFSET as u8,
+        );
+        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, end_label);
+        assembler.emit_step_memory(place_field, false);
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+        assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x08, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rcx+32]
+        // A place whose element was taken out.
+        emit_tag_compare(assembler, RDX_REGISTER, UNSET_TAG);
+        assembler.emit_jump_if(EQUAL_CONDITION, look_label);
+        let ready_label = assembler.create_label();
+        assembler.emit_base_operation(LOAD_WORD, RCX_REGISTER, RDX_REGISTER, TAG_OFFSET);
+        assembler.emit_base_operation(LOAD_WORD, RAX_REGISTER, RDX_REGISTER, 0);
+        emit_block_use(assembler, ready_label, None);
+        self.emit_pair_release(value_slot, (RAX_REGISTER, RCX_REGISTER));
+        let assembler = &mut self.code_assembler;
+        assembler.emit_store_memory(find_cell_field(slot_base, value_slot), RAX_REGISTER);
+        assembler.emit_store_memory(find_tag_field(slot_base, value_slot), RCX_REGISTER);
+        if key_slot != NO_RESULT_SLOT {
+            let table_label = assembler.create_label();
+            assembler.emit_load_memory(RAX_REGISTER, list_field);
+            emit_form_compare(assembler);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, table_label);
+            assembler.emit_load_memory(RAX_REGISTER, place_field);
+            assembler.emit_bytes(&[0x48, 0xFF, 0xC8]); // dec rax
+            assembler.begin_cold_code();
+            assembler.place_label(table_label);
+            assembler.emit_load_effective(RDI_REGISTER, find_cell_field(slot_base, key_slot));
+            assembler.emit_load_effective(RSI_REGISTER, list_field);
+            assembler.emit_call_address(NPHP_GIVE_WALK_KEY_ADDRESS);
+            assembler.emit_jump(body_label);
+            assembler.end_cold_code();
+            self.emit_store_slot(key_slot, RAX_REGISTER);
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_jump(body_label);
+        assembler.place_label(end_label);
     }
 
     /// rax = the block of the array a slot has.

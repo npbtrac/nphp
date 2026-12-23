@@ -20,7 +20,7 @@ use crate::array_items::{
     ItemValue, KeyText, allocate_bytes, find_hash_seed, release_bytes, resize_bytes,
 };
 use crate::name_hasher::NameHasher;
-use crate::value_rules::{ValueView, is_same_bytes};
+use crate::value_rules::{PointerUse, ValueView, is_same_bytes};
 
 /// The use count of an array that is never freed: the empty one, and
 /// those written in the script of a compiled program.
@@ -368,6 +368,36 @@ impl<'array> ArrayView<'array> {
     pub fn find_next_place(self, place_index: usize) -> Option<usize> {
         (place_index..self.count_places())
             .find(|&place_index| self.find_place_value(place_index).is_some())
+    }
+
+    /// The place of the element the array's own pointer is at: the next one
+    /// there is, when its own was taken out.
+    #[inline(always)]
+    pub fn find_pointed_place(self) -> Option<usize> {
+        self.find_next_place(self.find_header().pointer_place as usize)
+    }
+
+    /// Whether it is as one just made of its elements: its pointer at the
+    /// first, and its next key the one after the largest.
+    pub fn is_newly_made(self) -> bool {
+        let array_header = self.find_header();
+        if array_header.pointer_place != 0 {
+            return false;
+        }
+        if self.is_list() && array_header.next_key == self.count_places() as i64 {
+            return self.count_places() != 0;
+        }
+        let largest_key = (0..self.count_places())
+            .filter(|&place_index| self.find_place_value(place_index).is_some())
+            .filter_map(|place_index| match self.find_place_key(place_index) {
+                ArrayKey::WholeNumber(key_number) => Some(key_number),
+                ArrayKey::TextKey(_) => None,
+            })
+            .max();
+        array_header.next_key
+            == largest_key.map_or(NO_NEXT_KEY, |largest_key| {
+                largest_key.checked_add(1).unwrap_or(NO_NEXT_KEY)
+            })
     }
 
     /// The array at an address, looked at for as long as the caller says.
@@ -781,6 +811,58 @@ impl ArrayValue {
         assert!(self.is_unshared() && place_index < self.find_view().count_places());
         // Safety: the array is the caller's own, and the place is used.
         unsafe { &mut *self.find_view().find_items().add(place_index) }
+    }
+
+    /// Makes an array another use of which has its pointer past the end one
+    /// of its own, with the pointer at the start again: PHP's copy.
+    pub fn leave_end(&mut self) -> Result<(), ArrayFailure> {
+        let array_view = self.find_view();
+        if array_view.count_elements() != 0
+            && array_view.find_header().pointer_place as usize >= array_view.count_places()
+        {
+            self.make_own()?;
+        }
+        Ok(())
+    }
+
+    /// Moves the array's own pointer (`next`, `prev`, `reset`, `end`), in an
+    /// array made the caller's own when it has to change.
+    pub fn move_pointer(&mut self, pointer_use: PointerUse) -> Result<(), ArrayFailure> {
+        let array_view = self.find_view();
+        let used_count = array_view.count_places();
+        if array_view.count_elements() == 0 {
+            return Ok(());
+        }
+        let old_place = array_view.find_header().pointer_place as usize;
+        // PHP copies a shared array first, and a copy starts again.
+        let start_place = if old_place >= used_count && !self.is_unshared() {
+            0
+        } else {
+            old_place
+        };
+        let find_last_place = |end_place: usize| {
+            (0..end_place)
+                .rev()
+                .find(|&place_index| array_view.find_place_value(place_index).is_some())
+        };
+        let found_place = match pointer_use {
+            PointerUse::MoveNext => array_view
+                .find_next_place(start_place)
+                .and_then(|item_place| array_view.find_next_place(item_place + 1)),
+            PointerUse::MovePrevious => array_view
+                .find_next_place(start_place)
+                .and_then(find_last_place),
+            PointerUse::MoveFirst => array_view.find_next_place(0),
+            PointerUse::MoveLast => find_last_place(used_count),
+            PointerUse::ReadValue | PointerUse::ReadPosition | PointerUse::ReadKey => return Ok(()),
+        };
+        let new_place = found_place.unwrap_or(used_count);
+        if new_place != old_place {
+            self.make_own()?;
+            // Safety: the header of the caller's own array.
+            unsafe { (*self.header_address.as_ptr()).pointer_place = new_place as u32 };
+        }
+        Ok(())
     }
 
     /// `$list[] = <item>`.
@@ -1238,7 +1320,14 @@ impl ArrayValue {
             (*array_header).block_form = old_header.block_form;
             (*array_header).element_count = old_header.element_count;
             (*array_header).used_count = old_header.used_count;
-            (*array_header).pointer_place = old_header.pointer_place;
+            // PHP's copy of a shared array starts again when the pointer
+            // is past its end.
+            (*array_header).pointer_place =
+                if old_header.use_count != 1 && old_header.pointer_place >= old_header.used_count {
+                    0
+                } else {
+                    old_header.pointer_place
+                };
             (*array_header).next_key = old_header.next_key;
         }
     }
@@ -1286,7 +1375,15 @@ impl ArrayValue {
             }
             (*new_header).used_count = new_place as u32;
             (*new_header).element_count = new_place as u32;
-            (*new_header).pointer_place = new_pointer.unwrap_or(new_place) as u32;
+            // Past the end, PHP's copy of a shared array starts again.
+            let end_pointer = if old_view.find_header().use_count != 1
+                && old_pointer >= old_view.count_places()
+            {
+                0
+            } else {
+                new_place
+            };
+            (*new_header).pointer_place = new_pointer.unwrap_or(end_pointer) as u32;
             (*new_header).next_key = old_view.find_header().next_key;
             if is_table {
                 new_array.fill_index(new_place);

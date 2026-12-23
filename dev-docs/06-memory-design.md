@@ -153,6 +153,34 @@ written to. The look at the count and at the bounds costs a write 0.18 ns
 
 A function that only reads an array copies nothing.
 
+### `foreach`
+
+A `foreach` holds the array itself, as one more use of it, and the place
+it is at, in two slots of its own. It never copies the array: when the
+loop's code writes to the variable, that write makes the copy, as any
+write to a shared array does, and the loop goes on over the array as it
+was. The array is let go of when the loop ends, by `break`, `continue`
+or `return` out of it too; after a `goto` out of it, when the function
+ends or the loop starts again.
+
+### An array's own pointer
+
+`current`, `key`, `next` and the others use a place in the array's header
+(`pointer_place`). Moving it is a write: a shared array is copied first,
+and, as in PHP, a copy of an array whose pointer is past the end starts
+again. In 160 scripts of 60 random moves, writes and copies each, nphp
+printed what PHP 8.5.14 printed but in cases that show how PHP keeps an
+array inside, which nphp doesn't copy:
+
+- a pointer past the end, or on an element that was taken out, of an
+  array with numbers for keys that has gaps (`[1 => 5, 7 => 6]`), or that
+  a copy of closes up: PHP may then find another element, or none, than
+  nphp, which finds the next one there is;
+- the key `$list[] = ...` takes after the last elements of a list were
+  taken out and a smaller key was written: PHP may go back to the smaller
+  one (`$list = [1 => 1, 2 => 2]; unset($list[1], $list[2]); $list[1] =
+  3; $list[] = 4;` gives the key 2 in PHP and 3 in nphp).
+
 ### Keys
 
 The rules are PHP's (`'8'` is 8, `'08'` is a string, `true` is 1, `null` is

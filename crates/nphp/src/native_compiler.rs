@@ -55,10 +55,10 @@ use crate::value_rules::{
     ArithmeticOperator, CONSTANT_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind, ComparisonOperator,
     DEFINED_FUNCTION, ERROR_REPORTING_FUNCTION, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE,
     INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, NumberValue, OffsetReadKind,
-    PARSE_QUANTITY_FUNCTION, RAND_FUNCTION, READ_ARGUMENT_FUNCTION, RESTORE_HANDLER_FUNCTION,
-    SET_HANDLER_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
-    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, find_own_name, format_value,
-    read_plain_number,
+    PARSE_QUANTITY_FUNCTION, PointerUse, RAND_FUNCTION, READ_ARGUMENT_FUNCTION,
+    RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION,
+    TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView,
+    find_own_name, format_value, read_plain_number,
 };
 use crate::whole_loops::{
     SlotSet, WholeLoop, find_whole_loops, has_whole_form, list_written_slots,
@@ -96,21 +96,22 @@ use native_runtime_symbols::{
     NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
     NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
     NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS,
-    NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS,
-    NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
-    NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_OPEN_ITEM_ADDRESS,
-    NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
-    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS,
-    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
-    NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS,
-    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
-    NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS,
-    NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
-    NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
-    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_GIVE_WALK_KEY_ADDRESS, NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS,
+    NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
+    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
+    NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS,
+    NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
+    NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
+    NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS,
+    NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
+    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS,
+    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
+    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS,
+    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
+    NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The most values past a function's parameters its frame keeps.
@@ -2877,6 +2878,15 @@ impl NativeCompiler<'_> {
             // A temporary value.
             | CodeInstruction::MoveValue { .. }
             | CodeInstruction::JoinParts { .. }
+            // One with no value is `null` there, of which PHP says nothing.
+            | CodeInstruction::UsePointer {
+                pointer_use:
+                    PointerUse::MoveNext
+                    | PointerUse::MovePrevious
+                    | PointerUse::MoveFirst
+                    | PointerUse::MoveLast,
+                ..
+            }
             // It warned before, where its value was compared.
             | CodeInstruction::StopUnmatched { .. } => [None; JOINED_PART_COUNT],
             _ => list_operands(code_instruction),
@@ -3532,6 +3542,59 @@ impl NativeCompiler<'_> {
                 assembler.emit_store_memory(find_tag_field(slot_base, target_slot), RCX_REGISTER);
                 assembler.emit_store_tag(find_tag_field(slot_base, source_slot), UNSET_TAG);
             }
+            CodeInstruction::UsePointer {
+                target_slot,
+                source_operand,
+                pointer_use,
+                is_moved,
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    source_operand,
+                    block_index,
+                    0,
+                );
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(
+                    RDI_REGISTER,
+                    find_cell_field(self.slot_base, target_slot),
+                );
+                assembler.emit_load_constant(RDX_REGISTER, pointer_use as i64);
+                self.emit_offset_call(NPHP_USE_POINTER_ADDRESS, block_index, instruction_line);
+                self.emit_moved_release(source_operand, is_moved);
+            }
+            CodeInstruction::RefuseReference { pointer_use } => {
+                self.code_assembler
+                    .emit_load_constant(RDI_REGISTER, pointer_use as i64);
+                self.emit_offset_call(NPHP_REFUSE_REFERENCE_ADDRESS, block_index, instruction_line);
+            }
+            CodeInstruction::StartWalk {
+                list_slot,
+                source_operand,
+                is_moved,
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    source_operand,
+                    block_index,
+                    0,
+                );
+                self.code_assembler
+                    .emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
+                self.emit_value_routine(NPHP_START_WALK_ADDRESS, block_index);
+                self.emit_moved_release(source_operand, is_moved);
+            }
+            CodeInstruction::WalkNext {
+                list_slot,
+                value_slot,
+                key_slot,
+                target_index,
+            } => self.emit_walk_step(
+                [list_slot, value_slot, key_slot],
+                instruction_labels[target_index as usize],
+            ),
             CodeInstruction::CountItems {
                 target_slot,
                 source_operand,

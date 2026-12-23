@@ -10,7 +10,7 @@ use crate::array_items::{ItemValue, KeyText};
 use crate::php_messages::NoticeList;
 use crate::value_rules::{
     ArithmeticOperator, KeyUse, NumberValue, OffsetReadKind, OffsetRefusal, OperationFailure,
-    StepDirection, StepOutcome, UnsetStep, ValueBuffer, ValueView, check_new_array,
+    PointerUse, StepDirection, StepOutcome, UnsetStep, ValueBuffer, ValueView, check_new_array,
     check_unset_offset, combine_text_bytes, compute_arithmetic, compute_plain_numbers,
     find_array_key, find_text_offset, format_value, increment_text, is_text_operation,
     measure_text_operation, step_value,
@@ -32,7 +32,13 @@ pub enum PathAction {
     ComputeNumber(ArithmeticOperator),
     /// `unset(...)`.
     RemoveItem,
+    /// `next(...)` and the others that move an array's own pointer: the
+    /// result is the element it is at then.
+    MovePointer(PointerUse),
 }
+
+/// The number of `next` among the actions, after those of the operators.
+const FIRST_POINTER_NUMBER: u8 = 64;
 
 impl PathAction {
     /// The number compiled code gives for an action.
@@ -47,6 +53,7 @@ impl PathAction {
                 gives_old,
             } => 4 + 2 * u8::from(step_direction == StepDirection::StepDown) + u8::from(gives_old),
             PathAction::ComputeNumber(arithmetic_operator) => 8 + arithmetic_operator as u8,
+            PathAction::MovePointer(pointer_use) => FIRST_POINTER_NUMBER + pointer_use as u8,
         }
     }
 
@@ -64,6 +71,8 @@ impl PathAction {
                 },
                 gives_old: action_number & 1 != 0,
             },
+            FIRST_POINTER_NUMBER.. => PointerUse::find_number(action_number - FIRST_POINTER_NUMBER)
+                .map_or(PathAction::StoreValue, PathAction::MovePointer),
             8.. => ArithmeticOperator::find_operator(action_number - 8)
                 .map_or(PathAction::StoreValue, PathAction::ComputeNumber),
             _ => PathAction::StoreValue,
@@ -74,6 +83,7 @@ impl PathAction {
     fn find_refusal(self) -> OffsetRefusal {
         match self {
             PathAction::StepValue { .. } => OffsetRefusal::StepOffset,
+            PathAction::MovePointer(_) => OffsetRefusal::ReferenceOffset,
             _ => OffsetRefusal::CombineOffset,
         }
     }
@@ -81,7 +91,7 @@ impl PathAction {
     /// Whether the value there is read before it is written, so that a key
     /// that isn't there warns.
     fn is_reading(self) -> bool {
-        self != PathAction::StoreValue
+        !matches!(self, PathAction::StoreValue | PathAction::MovePointer(_))
     }
 }
 
@@ -96,6 +106,13 @@ pub trait PathReader<'value> {
     /// Puts those given so far among the messages, in their turn.
     fn keep_notices(&mut self);
     fn fail_operation(&mut self, operation_failure: OperationFailure) -> Self::PathFailure;
+    /// PHP's TypeError for `next` and the others of a value that is no
+    /// array, with the call's own frame.
+    fn refuse_pointer(
+        &mut self,
+        pointer_use: PointerUse,
+        given_item: &ItemValue,
+    ) -> Self::PathFailure;
     /// The key of a level; `None` for `[]`.
     fn read_key(&mut self, key_index: usize) -> Option<ValueView<'value>>;
     /// The string of a level's key, to keep in an array; `None` past a
@@ -151,14 +168,14 @@ pub fn add_arrays(
     left_view: ArrayView<'_>,
     right_view: ArrayView<'_>,
 ) -> Result<ArrayValue, ArrayFailure> {
-    let mut sum_array = if left_view.count_elements() == 0 {
-        right_view.share_array()
-    } else {
-        left_view.share_array()
-    };
-    if left_view.count_elements() != 0 {
-        sum_array.add_missing(right_view)?;
+    // The right one as it is, where nothing tells it from a copy of the
+    // empty left one with its elements.
+    if left_view.count_elements() == 0 && left_view.is_newly_made() && right_view.is_newly_made() {
+        return Ok(right_view.share_array());
     }
+    let mut sum_array = left_view.share_array();
+    sum_array.leave_end()?;
+    sum_array.add_missing(right_view)?;
     Ok(sum_array)
 }
 
@@ -347,6 +364,22 @@ fn change_item<'value, Reader: PathReader<'value>>(
     path_action: PathAction,
     path_reader: &mut Reader,
 ) -> Result<(), Reader::PathFailure> {
+    if let PathAction::MovePointer(pointer_use) = path_action {
+        let Some(moved_array) = changed_item.find_array_mut() else {
+            return Err(path_reader.refuse_pointer(pointer_use, changed_item));
+        };
+        moved_array
+            .move_pointer(pointer_use)
+            .map_err(|array_failure| path_reader.fail_operation(array_failure.into()))?;
+        let array_view = moved_array.find_view();
+        return match array_view
+            .find_pointed_place()
+            .and_then(|item_place| array_view.find_place_value(item_place))
+        {
+            Some(pointed_item) => path_reader.give_result(pointed_item),
+            None => path_reader.give_result(&ItemValue::create_boolean(false)),
+        };
+    }
     let change_result = match path_action {
         PathAction::StepValue {
             step_direction,
@@ -374,7 +407,7 @@ fn change_item<'value, Reader: PathReader<'value>>(
             path_reader.keep_notices();
             compute_result.map(|_| true)
         }
-        PathAction::StoreValue | PathAction::RemoveItem => Ok(false),
+        PathAction::StoreValue | PathAction::RemoveItem | PathAction::MovePointer(_) => Ok(false),
     };
     match change_result {
         Ok(true) => path_reader.give_result(changed_item),

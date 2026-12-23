@@ -16,9 +16,12 @@ be greedy"); the rules are in
 
 Until then the whole scripts had 80% and 50% of PHP's time and 25% of its
 memory, but for `script-overall.php`. The tables were recorded on
-Dec 23, 2026, after stories 2 and 3 of epic 18 (#128), on an Intel i5-10400 with
+Dec 23, 2026, after stories 2, 3 and 4 of epic 18 (#128), on an Intel i5-10400 with
 other programs running (a browser, an editor), against PHP 8.5.14 run as
-`php -n` (no OPcache, no JIT). Output goes to `/dev/null`.
+`php -n` (no OPcache, no JIT). The output of a part goes to `/dev/null`,
+that of a whole script to the test, through a pipe: PHP writes each
+`echo` on its own, so `script-overall.php`, which prints a lot, takes it
+4.1 s into `/dev/null` and 5.8 s into the pipe.
 
 ## How it is measured
 
@@ -67,8 +70,8 @@ other programs running (a browser, an editor), against PHP 8.5.14 run as
 | `script-epic-15.php` | 6,770 ms, 16,944 KiB | 1,383 ms (20.4%), 2,867 KiB (16.9%) | 1,049 ms (15.5%), 1,244 KiB (7.3%) |
 | `script-epic-16.php` | 9,132 ms, 16,932 KiB | 1,888 ms (20.7%), 2,611 KiB (15.4%) | 829 ms (9.1%), 501 KiB (3.0%) |
 | `script-epic-17.php` | 3,954 ms, 17,024 KiB | 1,308 ms (33.1%), 2,761 KiB (16.2%) | 565 ms (14.3%), 625 KiB (3.7%) |
-| `script-epic-18.php` | 2,391 ms, 17,032 KiB | 2,405 ms (**100.6%**), 2,613 KiB (15.3%) | 1,309 ms (**54.8%**), 473 KiB (2.8%) |
-| `script-overall.php` | 5,794 ms, 17,113 KiB | 2,548 ms (44.0%), 2,667 KiB (15.6%) | 1,178 ms (20.3%), 532 KiB (3.1%) |
+| `script-epic-18.php` | 2,520 ms, 17,091 KiB | 2,729 ms (**108.3%**), 2,629 KiB (15.4%) | 1,398 ms (**55.5%**), 497 KiB (2.9%) |
+| `script-overall.php` | 6,050 ms, 17,136 KiB | 2,929 ms (48.4%), 2,643 KiB (15.4%) | 1,231 ms (20.3%), 540 KiB (3.2%) |
 
 Every script meets its limits but `script-epic-18.php`: arrays give
 PHP's output and hold little memory, but take as long as PHP's in
@@ -78,8 +81,8 @@ arrays faster. The nearest of the others is `include` compiled, at 9.8%
 of PHP's memory against 10%; in CI's image PHP holds more (about 24,700
 KiB), so there every limit has more room. Measured by
 `php_comparison_test` (3 rounds) after story 2 of epic 18; the last two
-rows after story 3, which gave both scripts more to do, on a day other
-programs kept the machine busy (PHP and nphp both took about 10% longer). Before
+rows after story 4, which made the turns of `script-epic-18.php` those of
+a `foreach`. Before
 improvement 16.1, `script-epic-16.php` took 5,341 ms in interpreter
 mode against PHP's 6,354 ms (84.0%), over its limit, and 2,918 ms
 compiled (45.9%); its lines in `script-overall.php` took it from 2,017
@@ -93,14 +96,14 @@ but measures neither time nor memory.
 
 In each table a share in **bold** misses its goal; "at the edge" is a
 time within 3 points of its goal, which one run on this machine can
-cross. Of 50 parts, 28 meet every goal, 7 meet them at the edge and 15
-miss one: all 8 of epic 18 (arrays), 6 of epic 17, and `calls-by-name` of
+cross. Of 53 parts, 28 meet every goal, 7 meet them at the edge and 18
+miss one: all 11 of epic 18 (arrays), 6 of epic 17, and `calls-by-name` of
 epic 15, whose compiled time went from 23.5% to 25.0% (25%) with story 2
 of epic 18. Of epic 17, interpreted, `number-forms`, `assign-forms`,
 `colon-forms`, `value-casts` and `loop-jumps` take 50 to 54% of PHP's time
 (50%); compiled, `string-forms` and `value-casts` take 26% (25%). All were
-measured on Dec 23, 2026, after story 2 of epic 18 (`array-copies.php`
-after story 3), with
+measured on Dec 23, 2026, after story 2 of epic 18 (those of epic 18
+after story 4), with
 nphp run from a copy outside `target/` (see below), 10 rounds each. A part no
 improvement touched used to move by up to 7%
 from one build to the next, as the code was laid out anew: on Dec 21,
@@ -295,14 +298,17 @@ rounds; interpreter mode, then compiled):
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| `[...]`, `array(...)`, `(array)`, an array in a constant (`array-literals.php`) | 394 ms, 16,940 KiB | 420 ms (**106.4%**), 2,072 KiB (12.2%) | 196 ms (**49.8%**), 188 KiB (1.1%) | interpreted time missed, compiled time missed |
-| a list that grows, read and written by its number (`list-items.php`) | 286 ms, 16,922 KiB | 261 ms (**91.1%**), 1,942 KiB (11.5%) | 137 ms (**47.8%**), 184 KiB (1.1%) | interpreted time missed, compiled time missed |
-| a small array of labels, written and read by its key (`table-labels.php`) | 264 ms, 16,910 KiB | 194 ms (**73.7%**), 2,060 KiB (12.2%) | 115 ms (**43.7%**), 192 KiB (1.1%) | interpreted time missed, compiled time missed |
-| arrays in arrays, made on the way (`nested-arrays.php`) | 319 ms, 16,982 KiB | 452 ms (**141.8%**), 2,078 KiB (12.2%) | 190 ms (**59.8%**), 196 KiB (1.2%) | interpreted time missed, compiled time missed |
-| `isset`, `empty`, `??`, `unset` of a key (`key-checks.php`) | 201 ms, 16,942 KiB | 202 ms (**100.3%**), 1,942 KiB (11.5%) | 111 ms (**55.3%**), 188 KiB (1.1%) | interpreted time missed, compiled time missed |
-| elements and characters in a string (`text-offsets.php`) | 351 ms, 16,936 KiB | 233 ms (**66.4%**), 2,086 KiB (12.3%) | 136 ms (**38.6%**), 180 KiB (1.1%) | interpreted time missed, compiled time missed |
-| `count`, `sizeof`, an array as a condition (`item-counts.php`) | 139 ms, 16,918 KiB | 130 ms (**93.5%**), 2,130 KiB (12.6%) | 70.5 ms (**50.9%**), 380 KiB (2.2%) | interpreted time missed, compiled time missed |
-| an array given to a function that gives back a changed copy (`array-copies.php`) | 256 ms, 16,966 KiB | 241 ms (**94.0%**), 2,220 KiB (13.1%) | 132 ms (**51.4%**), 200 KiB (1.2%) | interpreted time missed, compiled time missed |
+| `[...]`, `array(...)`, `(array)`, an array in a constant (`array-literals.php`) | 408 ms, 16,980 KiB | 440 ms (**107.9%**), 2,126 KiB (12.5%) | 200 ms (**49.1%**), 192 KiB (1.1%) | interpreted time missed, compiled time missed |
+| a list that grows, read and written by its number (`list-items.php`) | 299 ms, 17,030 KiB | 275 ms (**92.0%**), 1,960 KiB (11.5%) | 143 ms (**47.7%**), 188 KiB (1.1%) | interpreted time missed, compiled time missed |
+| a small array of labels, written and read by its key (`table-labels.php`) | 279 ms, 16,984 KiB | 210 ms (**75.2%**), 2,052 KiB (12.1%) | 119 ms (**42.6%**), 196 KiB (1.2%) | interpreted time missed, compiled time missed |
+| arrays in arrays, made on the way (`nested-arrays.php`) | 353 ms, 17,042 KiB | 480 ms (**136.0%**), 2,074 KiB (12.2%) | 212 ms (**60.1%**), 200 KiB (1.2%) | interpreted time missed, compiled time missed |
+| `isset`, `empty`, `??`, `unset` of a key (`key-checks.php`) | 213 ms, 16,966 KiB | 212 ms (**99.6%**), 2,074 KiB (12.2%) | 118 ms (**55.7%**), 192 KiB (1.1%) | interpreted time missed, compiled time missed |
+| elements and characters in a string (`text-offsets.php`) | 377 ms, 17,012 KiB | 251 ms (**66.6%**), 2,138 KiB (12.6%) | 146 ms (**38.6%**), 188 KiB (1.1%) | interpreted time missed, compiled time missed |
+| `count`, `sizeof`, an array as a condition (`item-counts.php`) | 146 ms, 16,996 KiB | 133 ms (**91.5%**), 2,168 KiB (12.8%) | 72.7 ms (**49.9%**), 384 KiB (2.3%) | interpreted time missed, compiled time missed |
+| an array given to a function that gives back a changed copy (`array-copies.php`) | 256 ms, 16,952 KiB | 229 ms (**89.7%**), 2,194 KiB (12.9%) | 133 ms (**52.0%**), 206 KiB (1.2%) | interpreted time missed, compiled time missed |
+| `foreach` over the values, and the keys and values, of a list of 100 (`foreach-lists.php`) | 46.3 ms, 16,892 KiB | 46.5 ms (**100.4%**), 2,038 KiB (12.1%) | 15.2 ms (**32.9%**), 200 KiB (1.2%) | interpreted time missed, compiled time missed |
+| `foreach` over the keys and values of a small array with names for keys (`foreach-tables.php`) | 238 ms, 16,942 KiB | 276 ms (**115.8%**), 2,050 KiB (12.1%) | 99.6 ms (**41.9%**), 192 KiB (1.1%) | interpreted time missed, compiled time missed |
+| `current`, `key`, `next`, `prev`, `reset`, `end` and `pos` (`array-pointers.php`) | 292 ms, 16,964 KiB | 278 ms (**95.2%**), 1,976 KiB (11.6%) | 119 ms (**40.8%**), 200 KiB (1.2%) | interpreted time missed, compiled time missed |
 
 Before story 3, a write through a name, from `eval` or after
 `call_user_func` copied the whole array: 145 to 590 microseconds for each

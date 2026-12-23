@@ -537,8 +537,11 @@ fn compare_scripts_with_php() {
         let script_text =
             std::fs::read_to_string(comparison_folder.join(source_name)).expect("the script");
         if expected_count == TURN_COUNT {
+            // In one loop, or in 10,000 passes over a list of 100 values.
             assert!(
-                script_text.contains("$turn_index < 1000000;"),
+                script_text.contains("$turn_index < 1000000;")
+                    || (script_text.contains("$pass_index < 10000;")
+                        && script_text.contains("$item_index < 100;")),
                 "{source_name}: a million turns"
             );
         }

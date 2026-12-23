@@ -120,6 +120,12 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $changed_list = change_item($item_list, $form_number);
     $item_total += $changed_list[0] - $item_list[0];
     $item_check += $form_number - $item_number;
+    foreach ($changed_list as $item_key => $item_value) {
+        if ($item_key === 'name') { continue; }
+        $item_total += $item_value;
+    }
+    $item_total += next($item_list) === $form_text ? key($item_list) === 'name' : 5;
+    $item_check += $form_number + $form_kind + 1;
 }
 
 function change_item($given_list, $new_number) {

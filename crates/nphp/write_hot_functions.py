@@ -1,8 +1,7 @@
 """Writes hot_functions.txt again for a release build of nphp.
 
 The file lists the functions interpreter mode spends its time in, each
-with where it starts in a 64-byte line of code (below 64), or in a page
-of 4096 bytes counted from the start of the list (from 64 up); build.rs gives the list
+with where it starts in a 64-byte line of code; build.rs gives the list
 to the linker for release builds, which puts them first in `.text`, in
 this order. A line `pad <symbol>` is a small function of Rust's standard
 library put between two of them, so that the next one starts where its
@@ -21,8 +20,8 @@ import subprocess
 import sys
 
 LINE_SIZE = 64
-PAGE_SIZE = 4096
 FUNCTION_ALIGNMENT = 16
+MAX_PAD_SIZE = 256
 LIST_PATH = pathlib.Path(__file__).with_name("hot_functions.txt")
 
 
@@ -41,12 +40,14 @@ def read_symbol_items(binary_path):
 
 def find_pad_items(symbol_items, listed_names):
     """Small functions of Rust's own crates (whose code doesn't change
-    with nphp's), by the room they take: 16, 32 or 48 bytes. Only those
-    that start on 16 bytes in this build: some are kept on fewer, and
+    with nphp's), by the room they take past whole lines of code: 16, 32
+    or 48 bytes, the smallest last. Only those that start on 16 bytes in this build: some are kept on fewer, and
     would take less room than planned. Run the script again on a build
     with the list it wrote until hot_functions_test passes."""
     pad_items = {16: [], 32: [], 48: []}
-    for symbol_name, (symbol_address, symbol_size) in sorted(symbol_items.items()):
+    for symbol_name, (symbol_address, symbol_size) in sorted(
+        symbol_items.items(), key=lambda symbol_item: (-symbol_item[1][1], symbol_item[0])
+    ):
         is_rust_library = symbol_name.startswith("_R") and any(
             crate_mark in symbol_name for crate_mark in ("4core", "5alloc", "3std")
         )
@@ -57,12 +58,13 @@ def find_pad_items(symbol_items, listed_names):
             is_rust_library
             and not has_build_number
             and "4nphp" not in symbol_name
-            and 8 <= symbol_size <= 48
+            and 8 <= symbol_size <= MAX_PAD_SIZE
             and symbol_address % FUNCTION_ALIGNMENT == 0
             and symbol_name not in listed_names
         ):
             room_size = -(-symbol_size // FUNCTION_ALIGNMENT) * FUNCTION_ALIGNMENT
-            pad_items[room_size].append(symbol_name)
+            if room_size % LINE_SIZE:
+                pad_items[room_size % LINE_SIZE].append(symbol_name)
     return pad_items
 
 
@@ -85,9 +87,7 @@ def write_hot_functions(binary_path):
     for wanted_offset, symbol_name in hot_items:
         if symbol_name not in symbol_items:
             sys.exit(f"{symbol_name} is not in {binary_path}: put in its caller?")
-        # An offset below 64 is in a line of code; one from 64 up is in
-        # a page of 4096 bytes, counted from the start of the list.
-        gap_size = (wanted_offset - code_offset) % (LINE_SIZE if wanted_offset < LINE_SIZE else PAGE_SIZE)
+        gap_size = (wanted_offset - code_offset) % LINE_SIZE
         while gap_size:
             # The largest pad that fits and that the build still has: a
             # build with few pads of 48 bytes fills the room with smaller ones.
@@ -102,7 +102,7 @@ def write_hot_functions(binary_path):
             if pad_size is None:
                 sys.exit(f"no pad of {gap_size} bytes or fewer left in {binary_path}")
             output_lines.append(f"pad {pad_items[pad_size].pop()}")
-            code_offset += pad_size
+            code_offset += pad_size  # and whole lines, which change no offset
             gap_size -= pad_size
         output_lines.append(f"{wanted_offset} {symbol_name}")
         symbol_size = symbol_items[symbol_name][1]

@@ -783,7 +783,7 @@ fn refuse_like_interpreter_mode() {
         ("<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("<?php A::b();", "the name \"A\""),
         ("<?php echo PHP_VERSION;", "the constant PHP_VERSION"),
-        ("<?php foreach ($a as $b) { }", "the keyword \"foreach\""),
+        ("<?php foreach ($a as &$b) { }", "foreach by reference"),
         (
             "<?php echo strlen(1);",
             "the function \"strlen()\" (only rand() and the functions the script declares are)",

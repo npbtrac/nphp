@@ -48,6 +48,8 @@ mod array_paths;
 #[path = "array_items.rs"]
 #[allow(dead_code)]
 mod array_items;
+#[path = "pointer_uses.rs"]
+mod pointer_uses;
 #[path = "../src/name_hasher.rs"]
 #[allow(dead_code)]
 mod name_hasher;
@@ -68,6 +70,7 @@ use native_layout::{
 };
 use array_blocks::{ArrayKey, ArrayValue, ArrayView};
 use array_items::{ItemValue, KeyText};
+use pointer_uses::{read_pointed_item, refuse_pointer_value};
 use array_paths::{PathAction, PathReader, change_path, find_read_item};
 use text_heap::TextBlock;
 use php_messages::{E_WARNING, NoticeList, ValueNotice};
@@ -75,7 +78,7 @@ use value_cells::{
     ValueCell, copy_cell, find_heap_state, is_same_view, keep_message, keep_notices, release_value,
     view_cell, view_text_pair, write_failure,
 };
-use value_rules::{
+use value_rules::{PointerUse, 
     ArgumentSpot, ArithmeticOperator, NumberValue, OperationFailure, StepDirection, StepOutcome,
 };
 
@@ -818,6 +821,11 @@ impl<'value> PathReader<'value> for CellReader {
         write_failure(operation_failure)
     }
 
+    fn refuse_pointer(&mut self, pointer_use: PointerUse, given_item: &ItemValue) -> u64 {
+        keep_notices(&self.notice_list);
+        refuse_pointer_value(pointer_use, given_item)
+    }
+
     fn read_key(&mut self, key_index: usize) -> Option<value_rules::ValueView<'value>> {
         self.path_cells.view_item(key_index + 1)
     }
@@ -1053,6 +1061,106 @@ pub unsafe extern "C" fn nphp_start_array(
             0
         }
         None => write_failure(array_blocks::ArrayFailure::MemoryShortage.into()),
+    }
+}
+
+/// `target = next(source)` and the others of an array's own pointer
+/// (`use_number`, as [`PointerUse`]): 0, or the length of the message of
+/// why it fails. Those that move it change the source's array, or a copy
+/// of it that takes its place when it is shared.
+///
+/// # Safety
+/// Both are cells.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_use_pointer(
+    target_cell: *mut ValueCell,
+    source_cell: *mut ValueCell,
+    use_number: u64,
+) -> u64 {
+    let Some(pointer_use) = PointerUse::find_number(use_number as u8) else {
+        return 0;
+    };
+    // Safety: the caller's promise; a cell is an item's. One in the
+    // program's constant data is only read: nothing moves its pointer.
+    unsafe {
+        if value_cells::read_tag(source_cell) != ARRAY_TAG {
+            if value_cells::read_tag(source_cell) == UNSET_TAG {
+                return refuse_pointer_value(pointer_use, &ItemValue::NULL_VALUE);
+            }
+            return refuse_pointer_value(pointer_use, &*(source_cell as *const ItemValue));
+        }
+        if pointer_use.is_moving()
+            && let Some(array_value) = (*(source_cell as *mut ItemValue)).find_array_mut()
+            && let Err(array_failure) = array_value.move_pointer(pointer_use)
+        {
+            return write_failure(array_failure.into());
+        }
+        let array_view = ArrayView::from_address((*source_cell).cell_payload);
+        write_item(target_cell, read_pointed_item(array_view, pointer_use));
+    }
+    0
+}
+
+/// `next(<value>)` of what is no variable: the length of PHP's message.
+#[cold]
+#[unsafe(no_mangle)]
+pub extern "C" fn nphp_refuse_reference(use_number: u64) -> u64 {
+    PointerUse::find_number(use_number as u8).map_or(0, |pointer_use| {
+        write_failure(OperationFailure::ValueByReference(pointer_use.find_spot()))
+    })
+}
+
+/// The start of a `foreach` over the source: its array in `list_cell`,
+/// or an empty one, with PHP's warning kept, when it has none; and the
+/// first place to look at in the cell after it.
+///
+/// # Safety
+/// Two cells at `list_cell`; the source has a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_start_walk(list_cell: *mut ValueCell, source_cell: *const ValueCell) {
+    // Safety: the caller's promise; an empty array needs no count.
+    unsafe {
+        if value_cells::read_tag(source_cell) == ARRAY_TAG {
+            copy_cell(list_cell, source_cell);
+        } else {
+            value_cells::keep_message(E_WARNING, |message_writer| {
+                value_rules::write_walk_warning(view_cell(source_cell), message_writer)
+            });
+            release_value(list_cell);
+            *list_cell = ValueCell {
+                cell_payload: array_blocks::ArrayValue::create_empty().into_address(),
+                cell_tag: u64::from(ARRAY_TAG),
+            };
+        }
+        *list_cell.add(1) = ValueCell {
+            cell_payload: 0,
+            cell_tag: u64::from(INTEGER_TAG),
+        };
+    }
+}
+
+/// The key of the element a `foreach` over a table has just come to.
+///
+/// # Safety
+/// `list_cell` is a cell of [`nphp_start_walk`]; `key_cell` is a cell.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_give_walk_key(key_cell: *mut ValueCell, list_cell: *const ValueCell) {
+    // Safety: the caller's promise; the place is the one before the next.
+    unsafe {
+        let array_view = ArrayView::from_address((*list_cell).cell_payload);
+        let item_place = (*list_cell.add(1)).cell_payload as usize - 1;
+        let found_cell = match array_view.find_place_key(item_place) {
+            array_blocks::ArrayKey::WholeNumber(key_number) => ValueCell {
+                cell_payload: key_number as u64,
+                cell_tag: u64::from(INTEGER_TAG),
+            },
+            array_blocks::ArrayKey::TextKey(_) => match array_view.find_place_text(item_place) {
+                Some(key_text) => key_text.clone().into_cell(),
+                None => return,
+            },
+        };
+        release_value(key_cell);
+        *key_cell = found_cell;
     }
 }
 

@@ -18,7 +18,7 @@
 use crate::array_blocks::{ArrayKey, ArrayValue};
 use crate::array_items::ItemValue;
 use crate::array_paths::{PathAction, cast_to_array};
-use crate::php_messages::NoticeList;
+use crate::php_messages::{E_NOTICE, NoticeList};
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
     ArrayElement, AssignTarget, CombineOperator, FixedKind, IncludeKind, LogicOperator, MatchArm,
@@ -28,8 +28,8 @@ use crate::script_program::{
 use crate::value_rules::{
     ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind, ComparisonOperator,
     FindKind, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse, NumberValue,
-    OWN_FUNCTION_ITEMS, OffsetReadKind, READ_ARGUMENT_FUNCTION, SIZE_FUNCTION, StepDirection,
-    TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value,
+    OWN_FUNCTION_ITEMS, OffsetReadKind, PointerUse, READ_ARGUMENT_FUNCTION, SIZE_FUNCTION,
+    StepDirection, TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value,
     combine_text_bytes, compare_values, compute_arithmetic, find_array_key, format_value,
     is_integer_range, is_text_operation, measure_text_operation, test_condition,
 };
@@ -461,6 +461,36 @@ pub enum CodeInstruction {
     DeclareFunction {
         function_index: u32,
     },
+    /// `target = current(source)` and the others of an array's own pointer.
+    /// Those that move it change the array where it is: `source` is a slot
+    /// then, whose variable may have no value.
+    UsePointer {
+        target_slot: u32,
+        source_operand: ValueOperand,
+        pointer_use: PointerUse,
+        is_moved: bool,
+    },
+    /// `next(<value>)` of a value that is no variable: PHP's error.
+    RefuseReference {
+        pointer_use: PointerUse,
+    },
+    /// The start of a `foreach` over `source`: the array, or `[]` with
+    /// PHP's warning for any other value, goes into `list_slot`, and the
+    /// first place to look at into the slot after it.
+    StartWalk {
+        list_slot: u32,
+        source_operand: ValueOperand,
+        is_moved: bool,
+    },
+    /// The next turn of a `foreach` over the array in `list_slot`: gives
+    /// `value_slot` the next element's value and `key_slot` its key (or
+    /// [`NO_RESULT_SLOT`]), and jumps; goes on after the last one.
+    WalkNext {
+        list_slot: u32,
+        value_slot: u32,
+        key_slot: u32,
+        target_index: u32,
+    },
     /// `target = $$name`: the variable of the frame `frame_index` whose
     /// name is the text of `name_operand`. One with no value gives `null`,
     /// with PHP's warning unless `is_quiet` (`$$name ??= ...`). With
@@ -558,6 +588,8 @@ impl CodeInstruction {
             CodeInstruction::CopyValue { source_operand, .. }
             | CodeInstruction::NotValue { source_operand, .. }
             | CodeInstruction::SetPlace { source_operand, .. }
+            | CodeInstruction::StartWalk { source_operand, .. }
+            | CodeInstruction::UsePointer { source_operand, .. }
             | CodeInstruction::CastValue { source_operand, .. } => [Some(source_operand), None],
             CodeInstruction::PassArgument {
                 argument_operand, ..
@@ -618,6 +650,7 @@ impl CodeInstruction {
             | CodeInstruction::ReadOffset { target_slot, .. }
             | CodeInstruction::ReadPath { target_slot, .. }
             | CodeInstruction::CountItems { target_slot, .. }
+            | CodeInstruction::UsePointer { target_slot, .. }
             | CodeInstruction::JoinParts { target_slot, .. }
             | CodeInstruction::JoinValues { target_slot, .. }
             | CodeInstruction::CompareValues { target_slot, .. }
@@ -999,6 +1032,66 @@ fn find_own_number(name_value: &ScriptExpression) -> Option<i64> {
         .map(|(_, own_number)| *own_number)
 }
 
+/// The variable, or the element of one, a value is read from, as what a
+/// function that takes it by reference changes; `None` for any other value.
+fn find_changed_target(script_expression: &ScriptExpression) -> Option<AssignTarget> {
+    let mut key_items = Vec::new();
+    let mut offset_line = 0;
+    let mut current_value = script_expression;
+    loop {
+        match current_value {
+            ScriptExpression::ReadOffset {
+                container_value,
+                key_value,
+                line_number,
+                ..
+            } => {
+                key_items.push(Some((**key_value).clone()));
+                offset_line = offset_line.max(*line_number);
+                current_value = container_value;
+            }
+            ScriptExpression::VariableRead { variable_slot, .. } => {
+                return Some(add_target_keys(
+                    AssignTarget::VariableSlot(*variable_slot),
+                    key_items,
+                    offset_line,
+                ));
+            }
+            ScriptExpression::VariableByName {
+                name_value,
+                line_number,
+            } => {
+                return Some(add_target_keys(
+                    AssignTarget::NamedVariable {
+                        name_value: name_value.clone(),
+                        line_number: *line_number,
+                    },
+                    key_items,
+                    offset_line,
+                ));
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// A variable with the keys after it, given from the last to the first.
+fn add_target_keys(
+    base_target: AssignTarget,
+    mut key_items: Vec<Option<ScriptExpression>>,
+    line_number: u32,
+) -> AssignTarget {
+    if key_items.is_empty() {
+        return base_target;
+    }
+    key_items.reverse();
+    AssignTarget::TextOffset {
+        base_target: Box::new(base_target),
+        key_items,
+        line_number,
+    }
+}
+
 /// A value an expression gave, and the line of the variable it reads, if
 /// it is one.
 #[derive(Debug, Clone, Copy)]
@@ -1107,6 +1200,19 @@ struct BranchStart {
 struct LevelJumps {
     leave_jumps: Vec<usize>,
     continue_jumps: Vec<usize>,
+    /// The array a `foreach` goes over, which a way out of it lets go of.
+    walked_slot: Option<u32>,
+}
+
+/// A `foreach` whose body is being compiled.
+struct ArrayWalk {
+    list_slot: u32,
+    value_slot: u32,
+    key_slot: u32,
+    start_jump: usize,
+    body_index: u32,
+    branch_start: BranchStart,
+    line_number: u32,
 }
 
 /// Where a label is, once the compiler is there, and the jumps of the
@@ -1150,7 +1256,7 @@ fn find_inline_bodies(
                 CodeInstruction::ReturnValue { .. } => true,
                 // An `isset` or `??` of a variable, which a copy could
                 // find set from an earlier turn, isn't copied.
-                CodeInstruction::JumpIfPresent { .. } => false,
+                CodeInstruction::JumpIfPresent { .. } | CodeInstruction::WalkNext { .. } => false,
                 _ if let Some(target_index) = find_jump_target(code_instruction) => {
                     target_index as usize <= instruction_count
                 }
@@ -1274,7 +1380,8 @@ fn list_read_slots(code_instruction: CodeInstruction) -> [Option<u32>; JOINED_PA
             container_operand, ..
         } => (read_slot(container_operand), None),
         CodeInstruction::PathKey { key_operand } => (key_operand.and_then(read_slot), None),
-        CodeInstruction::CountItems { source_operand, .. } => (read_slot(source_operand), None),
+        CodeInstruction::CountItems { source_operand, .. }
+        | CodeInstruction::UsePointer { source_operand, .. } => (read_slot(source_operand), None),
         CodeInstruction::JumpIfCompare {
             left_operand,
             right_operand,
@@ -1316,6 +1423,12 @@ pub fn find_written_slot(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::LoadPlacePath { target_slot, .. }
         | CodeInstruction::RandomInto { target_slot, .. } => Some(target_slot),
         CodeInstruction::StepSlot { variable_slot, .. } => Some(variable_slot),
+        // One that moves the pointer writes the array's slot too.
+        CodeInstruction::UsePointer {
+            target_slot,
+            pointer_use,
+            ..
+        } if !pointer_use.is_moving() => Some(target_slot),
         _ => None,
     }
 }
@@ -1432,6 +1545,22 @@ pub fn find_set_variables(
                 known_word = Some((word_index, out_words[word_index]));
                 out_words[word_index] |= 1 << (checked_slot % 64);
             }
+            // Each turn of a `foreach` has its value and its key.
+            let mut walked_words = None;
+            if let CodeInstruction::WalkNext {
+                value_slot,
+                key_slot,
+                ..
+            } = code_instruction
+                && next_number == 1
+            {
+                walked_words = Some(out_words.clone());
+                for written_slot in [value_slot, key_slot] {
+                    if written_slot < variable_count {
+                        out_words[written_slot as usize / 64] |= 1 << (written_slot % 64);
+                    }
+                }
+            }
             let next_offset = next_index * word_count;
             let next_words =
                 &mut set_variable_map.word_items[next_offset..next_offset + word_count];
@@ -1452,6 +1581,9 @@ pub fn find_set_variables(
             }
             if let Some((word_index, out_word)) = known_word {
                 out_words[word_index] = out_word;
+            }
+            if let Some(walked_words) = walked_words {
+                out_words = walked_words;
             }
         }
     }
@@ -1523,6 +1655,7 @@ pub fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::JumpIfLess { target_index, .. }
         | CodeInstruction::JumpIfCompare { target_index, .. }
         | CodeInstruction::JumpIfPresent { target_index, .. }
+        | CodeInstruction::WalkNext { target_index, .. }
         | CodeInstruction::JumpIfValue { target_index, .. } => Some(target_index),
         _ => None,
     }
@@ -1586,6 +1719,10 @@ fn change_target(code_instruction: CodeInstruction, target_slot: u32) -> Option<
             ..
         }
         | CodeInstruction::CountItems {
+            target_slot: own_target,
+            ..
+        }
+        | CodeInstruction::UsePointer {
             target_slot: own_target,
             ..
         }
@@ -1712,6 +1849,17 @@ fn move_slots(
         },
         CodeInstruction::PathKey { key_operand } => CodeInstruction::PathKey {
             key_operand: key_operand.map(move_operand),
+        },
+        CodeInstruction::UsePointer {
+            target_slot,
+            source_operand,
+            pointer_use,
+            is_moved,
+        } => CodeInstruction::UsePointer {
+            target_slot: target_slot + slot_offset,
+            source_operand: move_operand(source_operand),
+            pointer_use,
+            is_moved,
         },
         CodeInstruction::CountItems {
             target_slot,
@@ -2761,6 +2909,10 @@ impl BlockCompiler {
                 target_index: jump_target,
                 ..
             }
+            | CodeInstruction::WalkNext {
+                target_index: jump_target,
+                ..
+            }
             | CodeInstruction::JumpIfValue {
                 target_index: jump_target,
                 ..
@@ -2935,11 +3087,30 @@ impl BlockCompiler {
                 case_items,
                 line_number,
             } => self.compile_switch(subject_value, case_items, *line_number),
+            ScriptStatement::WalkArray {
+                walked_value,
+                value_target,
+                key_target,
+                body_list,
+                line_number,
+            } => {
+                let walked_compiled = self.compile_value(walked_value);
+                let array_walk = self.start_walk(
+                    walked_compiled,
+                    value_target,
+                    key_target.as_ref(),
+                    *line_number,
+                );
+                self.compile_statement_list(body_list);
+                self.finish_walk(array_walk);
+            }
             ScriptStatement::LeaveLoop { level_count } => {
+                self.release_walks(*level_count as usize - 1);
                 let jump_index = self.emit_jump();
                 self.find_level(*level_count).leave_jumps.push(jump_index);
             }
             ScriptStatement::ContinueLoop { level_count } => {
+                self.release_walks(*level_count as usize - 1);
                 let jump_index = self.emit_jump();
                 self.find_level(*level_count)
                     .continue_jumps
@@ -2982,6 +3153,10 @@ impl BlockCompiler {
                     },
                 };
                 let return_operand = compiled_value.value_operand;
+                // A function's frame ends with it, and a file's goes on.
+                if !self.is_compiling_body {
+                    self.release_walks(self.level_items.len());
+                }
                 self.emit_instruction(
                     if self.is_compiling_body {
                         CodeInstruction::ReturnValue { return_operand }
@@ -3019,12 +3194,189 @@ impl BlockCompiler {
         &mut self.level_items[level_index]
     }
 
+    /// `foreach` up to its body, over a value worked out.
+    fn start_walk(
+        &mut self,
+        walked_compiled: CompiledValue,
+        value_target: &AssignTarget,
+        key_target: Option<&AssignTarget>,
+        line_number: u32,
+    ) -> ArrayWalk {
+        let list_slot = self.allocate_temporary();
+        // The place of the next element.
+        self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::StartWalk {
+                list_slot,
+                source_operand: walked_compiled.value_operand,
+                is_moved: walked_compiled.is_moved(),
+            },
+            create_place(line_number, [walked_compiled.read_line, 0]),
+        );
+        // goto next; body: ...; next: if there is one goto body.
+        let start_jump = self.emit_jump();
+        let body_index = self.find_next_index();
+        self.forget_reached(None);
+        let branch_start = self.enter_branch();
+        self.level_items.push(LevelJumps {
+            walked_slot: Some(list_slot),
+            ..LevelJumps::default()
+        });
+        // PHP gives the value its place first, then the key.
+        let value_slot = self.find_walked_slot(value_target, true);
+        let key_slot = key_target.map_or(NO_RESULT_SLOT, |key_target| {
+            self.find_walked_slot(
+                key_target,
+                matches!(value_target, AssignTarget::VariableSlot(_)),
+            )
+        });
+        for (written_target, written_slot) in
+            [(Some(value_target), value_slot), (key_target, key_slot)]
+        {
+            match written_target {
+                Some(AssignTarget::VariableSlot(variable_slot))
+                    if *variable_slot as u32 == written_slot =>
+                {
+                    self.mark_slot_set(written_slot);
+                }
+                Some(written_target) => {
+                    self.emit_target_store(written_target, written_slot, line_number);
+                }
+                None => {}
+            }
+        }
+        ArrayWalk {
+            list_slot,
+            value_slot,
+            key_slot,
+            start_jump,
+            body_index,
+            branch_start,
+            line_number,
+        }
+    }
+
+    /// Where a `foreach` puts a value or a key: the variable itself, or a
+    /// temporary value to give what has another form.
+    fn find_walked_slot(&mut self, written_target: &AssignTarget, is_direct: bool) -> u32 {
+        match written_target {
+            AssignTarget::VariableSlot(variable_slot) if is_direct => *variable_slot as u32,
+            _ => self.allocate_temporary(),
+        }
+    }
+
+    /// `<target> = <the temporary value in source_slot>`, which goes.
+    fn emit_target_store(
+        &mut self,
+        written_target: &AssignTarget,
+        source_slot: u32,
+        line_number: u32,
+    ) {
+        let source_compiled = CompiledValue {
+            value_operand: ValueOperand::SlotValue(source_slot),
+            read_line: 0,
+        };
+        match written_target {
+            AssignTarget::VariableSlot(variable_slot) => {
+                self.emit_instruction(
+                    CodeInstruction::MoveValue {
+                        target_slot: *variable_slot as u32,
+                        source_slot,
+                    },
+                    InstructionPlace::default(),
+                );
+                self.mark_slot_set(*variable_slot as u32);
+            }
+            AssignTarget::NamedVariable {
+                name_value,
+                line_number,
+            } => {
+                let name_compiled = self.compile_value(name_value);
+                self.emit_named_value(name_compiled, source_compiled, *line_number);
+                self.emit_instruction(
+                    CodeInstruction::UnsetSlot {
+                        variable_slot: source_slot,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+            AssignTarget::TextOffset {
+                base_target,
+                key_items,
+                ..
+            } => {
+                let (name_operand, compiled_items) = self.compile_key_list(base_target, key_items);
+                self.emit_offset_write(
+                    (base_target, name_operand),
+                    &compiled_items,
+                    (source_compiled, line_number),
+                    NO_RESULT_SLOT,
+                );
+            }
+        }
+    }
+
+    /// The end of a `foreach`, after its body.
+    fn finish_walk(&mut self, array_walk: ArrayWalk) {
+        let ArrayWalk {
+            list_slot,
+            value_slot,
+            key_slot,
+            start_jump,
+            body_index,
+            mut branch_start,
+            line_number,
+        } = array_walk;
+        self.leave_branch(&mut branch_start);
+        self.patch_jump_here(start_jump);
+        let leave_jumps = self.end_loop_body();
+        let next_jump = self.emit_instruction(
+            CodeInstruction::WalkNext {
+                list_slot,
+                value_slot,
+                key_slot,
+                target_index: 0,
+            },
+            InstructionPlace::default(),
+        );
+        self.aim_back_jumps([next_jump], body_index, line_number);
+        self.land_jumps(leave_jumps);
+        self.emit_walk_release(list_slot);
+    }
+
+    /// Lets go of the array a `foreach` went over: one kept would make the
+    /// next write to the variable it came from copy it.
+    fn emit_walk_release(&mut self, list_slot: u32) {
+        self.emit_instruction(
+            CodeInstruction::UnsetSlot {
+                variable_slot: list_slot,
+            },
+            InstructionPlace::default(),
+        );
+    }
+
+    /// Lets go of the arrays of the `level_count` innermost loops, which a
+    /// jump leaves.
+    fn release_walks(&mut self, level_count: usize) {
+        let walked_slots: Vec<u32> = self
+            .level_items
+            .iter()
+            .rev()
+            .take(level_count)
+            .filter_map(|level_jumps| level_jumps.walked_slot)
+            .collect();
+        for walked_slot in walked_slots {
+            self.emit_walk_release(walked_slot);
+        }
+    }
+
     /// The end of a loop's body, where its `continue`s go on; gives the
     /// jumps of its `break`s, for where the loop ends.
     fn end_loop_body(&mut self) -> Vec<usize> {
         let LevelJumps {
             leave_jumps,
             continue_jumps,
+            ..
         } = self.level_items.pop().expect("the loop is being compiled");
         self.land_jumps(continue_jumps);
         leave_jumps
@@ -3745,6 +4097,18 @@ impl BlockCompiler {
                     },
                     create_place(*line_number, [counted_compiled.read_line, 0]),
                 );
+            }
+            ScriptExpression::CallByName {
+                name_value,
+                argument_items,
+                line_number,
+                find_kind,
+            } if let [pointed_value] = &argument_items[..]
+                && *find_kind == FindKind::VariableCall
+                && let Some(pointer_use) =
+                    find_own_number(name_value).and_then(PointerUse::find_use) =>
+            {
+                self.compile_pointer_use(pointer_use, pointed_value, target_slot, *line_number);
             }
             ScriptExpression::CallByName {
                 name_value,
@@ -5117,6 +5481,105 @@ impl BlockCompiler {
         );
     }
 
+    /// `current(<value>)` and the others of an array's own pointer. Those
+    /// that move it take a variable by reference: it is changed in place.
+    fn compile_pointer_use(
+        &mut self,
+        pointer_use: PointerUse,
+        pointed_value: &ScriptExpression,
+        target_slot: u32,
+        line_number: u32,
+    ) {
+        let emit_use = |block_compiler: &mut Self, source_compiled: CompiledValue| {
+            block_compiler.emit_instruction(
+                CodeInstruction::UsePointer {
+                    target_slot,
+                    source_operand: source_compiled.value_operand,
+                    pointer_use,
+                    is_moved: source_compiled.is_moved(),
+                },
+                create_place(line_number, [source_compiled.read_line, 0]),
+            );
+        };
+        if !pointer_use.is_moving() {
+            let source_compiled = self.compile_value(pointed_value);
+            emit_use(self, source_compiled);
+            return;
+        }
+        match &find_changed_target(pointed_value) {
+            Some(AssignTarget::VariableSlot(variable_slot)) => emit_use(
+                self,
+                CompiledValue {
+                    value_operand: ValueOperand::SlotValue(*variable_slot as u32),
+                    read_line: line_number,
+                },
+            ),
+            Some(offset_target @ AssignTarget::TextOffset { .. }) => self.compile_path_change(
+                offset_target,
+                PathAction::MovePointer(pointer_use),
+                None,
+                target_slot,
+            ),
+            Some(named_target @ AssignTarget::NamedVariable { name_value, .. }) => {
+                let name_operand = self.compile_steady_name(name_value, None);
+                let container_slot = self.find_container_slot(
+                    named_target,
+                    Some(name_operand),
+                    (line_number, true),
+                    true,
+                );
+                let result_slot = self.allocate_temporary();
+                self.emit_instruction(
+                    CodeInstruction::UsePointer {
+                        target_slot: result_slot,
+                        source_operand: ValueOperand::SlotValue(container_slot),
+                        pointer_use,
+                        is_moved: false,
+                    },
+                    create_place(line_number, [0, 0]),
+                );
+                self.give_named_value(name_operand, container_slot, line_number);
+                self.give_result(target_slot, result_slot);
+            }
+            None => {
+                let is_call = matches!(
+                    pointed_value,
+                    ScriptExpression::CallFunction { .. }
+                        | ScriptExpression::CallByName { .. }
+                        | ScriptExpression::EvalCode { .. }
+                        | ScriptExpression::IncludeFile { .. }
+                        | ScriptExpression::IncludePath { .. }
+                );
+                let held_slot = self.allocate_temporary();
+                self.compile_into(pointed_value, held_slot);
+                if !is_call {
+                    self.emit_instruction(
+                        CodeInstruction::RefuseReference { pointer_use },
+                        create_place(line_number, [0, 0]),
+                    );
+                    return;
+                }
+                let text_index = self.text_items.len() as u32;
+                self.text_items
+                    .push(b"Only variables should be passed by reference".to_vec());
+                self.emit_instruction(
+                    CodeInstruction::GiveNotice {
+                        error_level: E_NOTICE as u32,
+                        text_index,
+                    },
+                    create_place(line_number, [0, 0]),
+                );
+                emit_use(
+                    self,
+                    CompiledValue {
+                        value_operand: ValueOperand::SlotValue(held_slot),
+                        read_line: 0,
+                    },
+                );
+            }
+        }
+    }
+
     /// The name of the variable an offset is written in, when it is found
     /// by its name, and the values of the offsets' keys; `None` for `[]`.
     fn compile_key_list(
@@ -5363,7 +5826,10 @@ impl BlockCompiler {
             name_operand,
             (
                 line_number,
-                matches!(path_action, PathAction::StoreValue | PathAction::RemoveItem),
+                matches!(
+                    path_action,
+                    PathAction::StoreValue | PathAction::RemoveItem | PathAction::MovePointer(_)
+                ),
             ),
             is_taken,
         );
@@ -6292,6 +6758,8 @@ pub fn list_operands(
             (Some(ValueOperand::SlotValue(source_slot)), None)
         }
         CodeInstruction::CountItems { source_operand, .. }
+        | CodeInstruction::StartWalk { source_operand, .. }
+        | CodeInstruction::UsePointer { source_operand, .. }
         | CodeInstruction::SetPlace { source_operand, .. } => (Some(source_operand), None),
         CodeInstruction::WriteOffset {
             key_operand,
@@ -6409,6 +6877,8 @@ pub fn replace_operand(
         (
             CodeInstruction::AddElement { source_operand, .. }
             | CodeInstruction::SetPlace { source_operand, .. }
+            | CodeInstruction::StartWalk { source_operand, .. }
+            | CodeInstruction::UsePointer { source_operand, .. }
             | CodeInstruction::CountItems { source_operand, .. },
             0,
         ) => Some(source_operand),

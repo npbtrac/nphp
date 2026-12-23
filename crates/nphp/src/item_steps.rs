@@ -8,15 +8,15 @@ use super::{RunInstruction, ScriptValue};
 use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, hash_array_key};
 use crate::array_items::{ItemValue, KeyText, create_text_key, find_hash_seed};
 #[cfg(not(nphp_runtime))]
-use crate::array_items::{create_item, create_key_text, read_item, take_item};
+use crate::array_items::{create_item, create_key_text, read_item, read_key_text, take_item};
 use crate::array_paths::PathAction;
 #[cfg(nphp_runtime)]
-use crate::item_crossing::{create_item, create_key_text, read_item, take_item};
+use crate::item_crossing::{create_item, create_key_text, read_item, read_key_text, take_item};
 use crate::script_bytecode::{CodeInstruction, NO_RESULT_SLOT, StoredOperand, ValueOperand};
 use crate::script_program::ScriptConstant;
 use crate::value_rules::{
-    CastKind, NumberValue, OffsetReadKind, StepDirection, ValueView, compute_plain_numbers,
-    find_text_key,
+    CastKind, NumberValue, OffsetReadKind, PointerUse, StepDirection, ValueView,
+    compute_plain_numbers, find_text_key,
 };
 
 /// The interpreter's values: its variables and temporaries, and the
@@ -381,6 +381,111 @@ pub(super) fn count_slot_items(
     true
 }
 
+/// `target = next(<array>)` and the others ([`CodeInstruction::UsePointer`]):
+/// `false`, with nothing done, for a value that is no array, and past a
+/// memory limit.
+#[inline(never)]
+fn use_array_pointer(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    (target_slot, source_operand, is_moved): (u32, ValueOperand, bool),
+    pointer_use: PointerUse,
+) -> bool {
+    if pointer_use.is_moving() {
+        let ValueOperand::SlotValue(array_slot) = source_operand else {
+            return false;
+        };
+        let ScriptValue::ArrayItems(array_value) = &mut slot_cells[array_slot as usize] else {
+            return false;
+        };
+        if array_value.move_pointer(pointer_use).is_err() {
+            return false;
+        }
+    }
+    let Some(array_value) = find_container(slot_cells, constant_values, source_operand) else {
+        return false;
+    };
+    let Some(pointed_value) = read_pointed_value(array_value.find_view(), pointer_use) else {
+        return false;
+    };
+    write_found_item(slot_cells, target_slot, pointed_value);
+    if let ValueOperand::SlotValue(source_slot) = source_operand
+        && is_moved
+    {
+        slot_cells[source_slot as usize] = ScriptValue::NoValue;
+    }
+    true
+}
+
+/// What `current`, `key` and the others give of an array, by where its
+/// pointer is: `false`, or `null` for its key, past the end.
+pub(super) fn read_pointed_value(
+    array_view: ArrayView<'_>,
+    pointer_use: PointerUse,
+) -> Option<Result<i64, ScriptValue>> {
+    let Some(item_place) = array_view.find_pointed_place() else {
+        return Some(Err(match pointer_use {
+            PointerUse::ReadKey => ScriptValue::NullValue,
+            _ => ScriptValue::BooleanValue(false),
+        }));
+    };
+    if pointer_use == PointerUse::ReadKey {
+        return read_place_key(array_view, item_place);
+    }
+    give_found_item(
+        array_view.find_place_value(item_place),
+        OffsetReadKind::PlainRead,
+    )
+}
+
+/// The key at a place that has a value; `None` past a memory limit.
+#[inline(always)]
+fn read_place_key(
+    array_view: ArrayView<'_>,
+    item_place: usize,
+) -> Option<Result<i64, ScriptValue>> {
+    match array_view.find_place_text(item_place) {
+        Some(key_text) => Some(Err(ScriptValue::TextString(read_key_text(key_text)?))),
+        None => match array_view.find_place_key(item_place) {
+            ArrayKey::WholeNumber(key_number) => Some(Ok(key_number)),
+            ArrayKey::TextKey(_) => None,
+        },
+    }
+}
+
+/// The next turn of a `foreach` ([`RunInstruction::WalkNext`]): whether
+/// there is one, whose value and key are then in their slots; `None` past
+/// a memory limit.
+#[inline(never)]
+pub(super) fn walk_to_next(
+    slot_cells: &mut [ScriptValue],
+    [list_slot, value_slot, key_slot]: [u32; 3],
+) -> Option<bool> {
+    let ScriptValue::IntegerNumber(next_place) = slot_cells[list_slot as usize + 1] else {
+        return Some(false);
+    };
+    let ScriptValue::ArrayItems(array_value) = &slot_cells[list_slot as usize] else {
+        return Some(false);
+    };
+    let array_view = array_value.find_view();
+    let Some(item_place) = array_view.find_next_place(next_place as usize) else {
+        return Some(false);
+    };
+    let found_value = give_found_item(
+        array_view.find_place_value(item_place),
+        OffsetReadKind::PlainRead,
+    )?;
+    if key_slot == NO_RESULT_SLOT {
+        write_found_item(slot_cells, value_slot, found_value);
+    } else {
+        let found_key = read_place_key(array_view, item_place)?;
+        write_found_item(slot_cells, value_slot, found_value);
+        write_found_item(slot_cells, key_slot, found_key);
+    }
+    slot_cells[list_slot as usize + 1] = ScriptValue::IntegerNumber(item_place as i64 + 1);
+    Some(true)
+}
+
 /// Runs the step at `step_index`, one that makes, reads or writes an
 /// array: the index of the step after it. `None`, with nothing done, for
 /// what is not a usual case.
@@ -525,6 +630,38 @@ pub(super) fn run_item_quickly(
                 target_slot,
                 (source_operand, is_moved),
             ),
+            CodeInstruction::UsePointer {
+                target_slot,
+                source_operand,
+                pointer_use,
+                is_moved,
+            } => use_array_pointer(
+                slot_cells,
+                constant_values,
+                (target_slot, source_operand, is_moved),
+                pointer_use,
+            ),
+            CodeInstruction::StartWalk {
+                list_slot,
+                source_operand,
+                is_moved,
+            } => {
+                let array_value = match source_operand {
+                    ValueOperand::SlotValue(source_slot) if is_moved => {
+                        let source_cell = &mut slot_cells[source_slot as usize];
+                        if !matches!(source_cell, ScriptValue::ArrayItems(_)) {
+                            return None;
+                        }
+                        core::mem::replace(source_cell, ScriptValue::NoValue)
+                    }
+                    _ => ScriptValue::ArrayItems(
+                        find_container(slot_cells, constant_values, source_operand)?.clone(),
+                    ),
+                };
+                slot_cells[list_slot as usize] = array_value;
+                slot_cells[list_slot as usize + 1] = ScriptValue::IntegerNumber(0);
+                true
+            }
             // `(array)` of a number or a string: a list of it.
             CodeInstruction::CastValue {
                 cast_kind: CastKind::ArrayItems,
@@ -1279,7 +1416,9 @@ fn change_item_quickly(
             }
             return Some(ScriptValue::NullValue);
         }
-        PathAction::StoreValue | PathAction::RemoveItem => return None,
+        PathAction::StoreValue | PathAction::RemoveItem | PathAction::MovePointer(_) => {
+            return None;
+        }
     };
     let new_item = ItemValue::create_number(new_number);
     let result_value = match (takes_result, gives_old) {
