@@ -25,8 +25,8 @@ mod native_arrays;
 mod native_server;
 
 use crate::array_blocks::{
-    ARRAY_KIND, ArrayKey, ArrayView, ELEMENT_COUNT_OFFSET, LIST_FORM, UNCOUNTED_USES, WRITTEN_FORM,
-    WRITTEN_SEED, hash_array_key, is_text_hash,
+    ARRAY_KIND, ArrayKey, ArrayView, ELEMENT_COUNT_OFFSET, LIST_FORM, MOST_REFILLED_VALUES,
+    UNCOUNTED_USES, WRITTEN_FORM, WRITTEN_SEED, hash_array_key, is_text_hash,
 };
 use crate::array_items::create_table_index;
 use crate::native_layout::{
@@ -114,15 +114,15 @@ use native_runtime_symbols::{
     NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS,
     NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
     NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS,
-    NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
-    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
-    NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS,
-    NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
-    NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
-    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS,
+    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS,
+    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
+    NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
+    NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The most values past a function's parameters its frame keeps.
@@ -3315,12 +3315,20 @@ impl NativeCompiler<'_> {
                 (cast_kind, target_slot, source_operand),
                 operand_lines[0],
             ),
-            CodeInstruction::UnsetSlot { variable_slot } => {
+            CodeInstruction::UnsetSlot {
+                variable_slot,
+                keeps_room,
+            } => {
                 const _: () = assert!(UNSET_TAG == 0);
+                let done_label = self.code_assembler.create_label();
+                if keeps_room {
+                    self.emit_list_refill(variable_slot, NPHP_EMPTY_LIST_ADDRESS, done_label);
+                }
                 self.code_assembler.emit_load_constant(RAX_REGISTER, 0);
                 self.emit_release_check(variable_slot, RAX_REGISTER);
                 self.code_assembler
                     .emit_store_memory(find_tag_field(self.slot_base, variable_slot), RAX_REGISTER);
+                self.code_assembler.place_label(done_label);
             }
             CodeInstruction::UnsetByName {
                 name_operand,
@@ -6784,25 +6792,20 @@ impl NativeCompiler<'_> {
                         .emit_store_tag(find_tag_field(self.slot_base, target_slot), value_tag);
                     return;
                 }
-                // `$list = []`: a list of the variable's own keeps its
-                // room (`nphp_empty_list`).
+                // `$list = []` and `$list = [1, 2]`: a list of the
+                // variable's own keeps its room.
                 let done_label = self.code_assembler.create_label();
-                if Self::is_empty_array(bytecode_program, source_operand)
+                if Self::is_refilled_list(bytecode_program, source_operand)
                     && !self.is_text_free(target_slot)
                 {
-                    let copy_label = self.code_assembler.create_label();
-                    let assembler = &mut self.code_assembler;
-                    assembler
-                        .emit_compare_byte(find_tag_field(self.slot_base, target_slot), ARRAY_TAG);
-                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, copy_label);
-                    assembler.emit_load_effective(
-                        RDI_REGISTER,
-                        find_cell_field(self.slot_base, target_slot),
+                    self.emit_operand_address(
+                        bytecode_program,
+                        RSI_REGISTER,
+                        source_operand,
+                        block_index,
+                        0,
                     );
-                    assembler.emit_call_address(NPHP_EMPTY_LIST_ADDRESS);
-                    assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
-                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
-                    assembler.place_label(copy_label);
+                    self.emit_list_refill(target_slot, NPHP_REFILL_LIST_ADDRESS, done_label);
                 }
                 // A string or an array the program never frees.
                 self.emit_operand_address(
@@ -6832,16 +6835,34 @@ impl NativeCompiler<'_> {
         }
     }
 
-    /// Whether an operand is `[]`, written in the script.
-    fn is_empty_array(bytecode_program: &BytecodeProgram, value_operand: ValueOperand) -> bool {
+    /// Whether an operand is a list written in the script that
+    /// [`ArrayValue::refill_list`] may copy.
+    fn is_refilled_list(bytecode_program: &BytecodeProgram, value_operand: ValueOperand) -> bool {
         let ValueOperand::ConstantItem(constant_index) = value_operand else {
             return false;
         };
         matches!(
             bytecode_program.constant_items.get(constant_index as usize),
             Some(ScriptConstant::ArrayItems(array_value))
-                if array_value.find_view().count_places() == 0
+                if array_value.find_view().is_list()
+                    && array_value.find_view().count_places() <= MOST_REFILLED_VALUES as usize
         )
+    }
+
+    /// The array a slot holds given to a routine of the runtime
+    /// (`nphp_empty_list`, `nphp_refill_list` with its other value in rsi),
+    /// which may leave a list of the slot's own there: on to `done_label`
+    /// then, else to what follows.
+    fn emit_list_refill(&mut self, list_slot: u32, routine_address: u64, done_label: CodeLabel) {
+        let other_label = self.code_assembler.create_label();
+        let assembler = &mut self.code_assembler;
+        assembler.emit_compare_byte(find_tag_field(self.slot_base, list_slot), ARRAY_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+        assembler.emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
+        assembler.emit_call_address(routine_address);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
+        assembler.place_label(other_label);
     }
 
     /// Before the copy of an array written in the script (rax its block,

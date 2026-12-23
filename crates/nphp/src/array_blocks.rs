@@ -61,6 +61,9 @@ pub const NEXT_KEY_BITS: i64 = i64::MAX;
 /// The most room of a list that [`ArrayValue::empty_list`] keeps: 1,056
 /// bytes with its header.
 const MOST_KEPT_ROOM: u32 = 64;
+/// The most values [`ArrayValue::refill_list`] copies: past them, sharing
+/// the array until it is changed costs less.
+pub const MOST_REFILLED_VALUES: u32 = 8;
 
 pub const ARRAY_HEADER_SIZE: usize = 32;
 pub const ARRAY_ITEM_SIZE: usize = 16;
@@ -837,6 +840,47 @@ impl ArrayValue {
                     drop(item_address.read());
                 }
             }
+        }
+        true
+    }
+
+    /// `$list = [1, 2]`, an array written in the script, for a list as
+    /// [`Self::empty_list`] takes it with room for the new values: they go
+    /// where the old ones were, as the script most often adds to them next
+    /// and the copy that would be made then is not. `false`, with nothing
+    /// done, for any other array and for more than [`MOST_REFILLED_VALUES`]
+    /// values.
+    #[inline(always)]
+    pub fn refill_list(&mut self, written_view: ArrayView<'_>) -> bool {
+        let written_header = written_view.find_header();
+        let written_count = written_header.used_count;
+        if written_count > MOST_REFILLED_VALUES
+            || written_header.block_form != LIST_FORM
+            || written_header.element_count != written_count
+            || written_header.pointer_place != 0
+            || written_header.next_key & NEXT_KEY_BITS != i64::from(written_count)
+            || self.find_view().find_header().room_count < written_count
+            || !self.empty_list()
+        {
+            return false;
+        }
+        if written_count == 0 {
+            return true;
+        }
+        // Safety: the header of an array of its own, which has no place
+        // used and room for as many as the other array has.
+        unsafe {
+            let (item_start, written_start) =
+                (self.find_view().find_items(), written_view.find_items());
+            for place_index in 0..written_count as usize {
+                item_start
+                    .add(place_index)
+                    .write((*written_start.add(place_index)).clone());
+            }
+            let array_header = self.header_address.as_ptr();
+            (*array_header).element_count = written_count;
+            (*array_header).used_count = written_count;
+            (*array_header).next_key = written_header.next_key;
         }
         true
     }

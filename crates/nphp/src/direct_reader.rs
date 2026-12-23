@@ -1391,6 +1391,7 @@ impl DirectReader<'_> {
             self.block_compiler.emit_instruction(
                 CodeInstruction::UnsetSlot {
                     variable_slot: variable_token.token_number as u32,
+                    keeps_room: false,
                 },
                 InstructionPlace::default(),
             );

@@ -15,7 +15,8 @@ use super::{
     create_number_value, divide_number, find_kind_bit, find_slot_append, format_integer,
     is_jump_taken, join_known_parts, join_number_into, read_character_into, read_character_of,
     read_digit_text, read_known_item, read_list_number, read_slot_item, read_whole_value,
-    run_item_quickly, take_remainder, write_joined_text, write_known_character, write_known_item,
+    run_item_quickly, take_remainder, unset_slot_value, write_joined_text, write_known_character,
+    write_known_item,
 };
 use crate::php_messages::NoticeList;
 use crate::script_bytecode::WholeCast;
@@ -296,6 +297,7 @@ enum NumberStep {
     },
     /// `unset($name)`.
     UnsetSlot {
+        keeps_room: bool,
         variable_slot: u16,
     },
     /// To `present_index` when `$checked` has a value that is not `null`,
@@ -1416,11 +1418,13 @@ fn find_number_step(
                 source_slot,
             }
         }
-        RunInstruction::GeneralStep(CodeInstruction::UnsetSlot { variable_slot }) => {
-            NumberStep::UnsetSlot {
-                variable_slot: find_slots([variable_slot])?[0],
-            }
-        }
+        RunInstruction::GeneralStep(CodeInstruction::UnsetSlot {
+            variable_slot,
+            keeps_room,
+        }) => NumberStep::UnsetSlot {
+            keeps_room,
+            variable_slot: find_slots([variable_slot])?[0],
+        },
         // The copy it does when there is no value is the next step too.
         RunInstruction::CopyIfMissing {
             checked_slot,
@@ -3662,12 +3666,17 @@ fn take_constant(
 /// becomes a string: `None`, with nothing done, for one PHP says something
 /// about.
 #[inline(never)]
-fn check_other_value(
-    slot_cells: &mut [ScriptValue],
-    [target_slot, source_slot]: [u16; 2],
-    kind_mask: u8,
-    is_loose: bool,
-) -> Option<()> {
+fn check_other_value(slot_cells: &mut [ScriptValue], number_step: &NumberStep) -> Option<()> {
+    let &NumberStep::CheckSlot {
+        is_loose,
+        kind_mask,
+        target_slot,
+        source_slot,
+        ..
+    } = number_step
+    else {
+        return None;
+    };
     if find_kind_bit(slot_cells.get(usize::from(source_slot))?) & kind_mask != 0 {
         return copy_other_value(slot_cells, target_slot, source_slot);
     }
@@ -3678,6 +3687,52 @@ fn check_other_value(
         is_loose,
     )
     .then_some(())
+}
+
+/// [`NumberStep::JoinParts`], as [`join_known_parts`] does it.
+#[inline(never)]
+fn join_step_parts(
+    slot_cells: &mut [ScriptValue],
+    aside_source: &AsideSource<'_>,
+    number_step: &NumberStep,
+) -> bool {
+    let NumberStep::JoinParts {
+        part_count,
+        target_slot,
+        part_items,
+        ..
+    } = number_step
+    else {
+        return false;
+    };
+    join_known_parts(
+        slot_cells,
+        aside_source.constant_values,
+        u32::from(*target_slot),
+        part_items
+            .get(..usize::from(*part_count))
+            .unwrap_or_default(),
+    )
+}
+
+/// [`unset_slot_value`], out of the loop.
+#[inline(never)]
+fn unset_body_slot(slot_cell: &mut ScriptValue, keeps_room: bool) {
+    unset_slot_value(slot_cell, keeps_room);
+}
+
+/// [`copy_other_value`] of a [`NumberStep::CopySlot`].
+#[inline(never)]
+fn copy_step_value(slot_cells: &mut [ScriptValue], number_step: &NumberStep) -> Option<()> {
+    let &NumberStep::CopySlot {
+        target_slot,
+        source_slot,
+        ..
+    } = number_step
+    else {
+        return None;
+    };
+    copy_other_value(slot_cells, target_slot, source_slot)
 }
 
 /// A copy of a value that is no number: `None` for a variable with no
@@ -3808,20 +3863,67 @@ fn compare_any_cells(
     }
 }
 
-/// `left == right`, or `===`, on two values that are not both whole
-/// numbers; `None` when one is a variable with no value, which warns.
+/// Where a [`NumberStep::JumpEqualSlot`] or a
+/// [`NumberStep::JumpEqualConstant`] goes on, on values of any kinds;
+/// `None` when one is a variable with no value, which warns. It is given
+/// the step and gives the next one, as the loop has both at hand: its own
+/// values stay in registers.
 #[inline(never)]
-fn are_cells_equal(
-    left_cell: &ScriptValue,
-    right_cell: &ScriptValue,
-    is_identical: bool,
-) -> Option<bool> {
-    let comparison_operator = if is_identical {
-        ComparisonOperator::IsIdentical
-    } else {
-        ComparisonOperator::IsEqual
+fn jump_equal_step(
+    slot_cells: &[ScriptValue],
+    aside_source: &AsideSource<'_>,
+    number_step: &NumberStep,
+) -> Option<usize> {
+    let (is_identical, left_slot, right_cell, equal_index, other_index) = match *number_step {
+        NumberStep::JumpEqualSlot {
+            is_identical,
+            left_slot,
+            right_slot,
+            equal_index,
+            other_index,
+        } => (
+            is_identical,
+            left_slot,
+            slot_cells.get(usize::from(right_slot))?,
+            equal_index,
+            other_index,
+        ),
+        NumberStep::JumpEqualConstant {
+            is_identical,
+            left_slot,
+            constant_index,
+            equal_index,
+            other_index,
+        } => (
+            is_identical,
+            left_slot,
+            aside_source.constant_values.get(constant_index as usize)?,
+            equal_index,
+            other_index,
+        ),
+        _ => return None,
     };
-    compare_any_cells(comparison_operator, left_cell, right_cell)
+    let left_cell = slot_cells.get(usize::from(left_slot))?;
+    let is_equal =
+        if let (&ScriptValue::FloatNumber(left_float), &ScriptValue::FloatNumber(right_float)) =
+            (left_cell, right_cell)
+        {
+            left_float == right_float
+        } else {
+            let comparison_operator = if is_identical {
+                ComparisonOperator::IsIdentical
+            } else {
+                ComparisonOperator::IsEqual
+            };
+            compare_any_cells(comparison_operator, left_cell, right_cell)?
+        };
+    // A branch, not a choice of two numbers, which the processor would wait
+    // for before it knows the step that comes next.
+    if is_equal {
+        return Some(equal_index as usize);
+    }
+    core::hint::cold_path();
+    Some(other_index as usize)
 }
 
 /// The quotient, rounded toward zero, and the remainder, which has the
@@ -4059,6 +4161,13 @@ fn turn_number_steps<const IS_WIDE: bool>(
         macro_rules! run_aside {
             () => {{
                 step_index = unwrap_number!(run_aside_step(slot_cells, aside_source, step_index));
+                go_on!();
+            }};
+        }
+        /// To where [`jump_equal_step`] says, or out of the loop.
+        macro_rules! jump_equal {
+            () => {{
+                step_index = unwrap_number!(jump_equal_step(slot_cells, aside_source, number_step));
                 go_on!();
             }};
         }
@@ -4884,7 +4993,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                         write_float!(target_slot, copied_float);
                     }
                     _ => {
-                        unwrap_number!(copy_other_value(slot_cells, target_slot, source_slot));
+                        unwrap_number!(copy_step_value(slot_cells, number_step));
                     }
                 }
                 step_index = next_index as usize;
@@ -4917,10 +5026,10 @@ fn turn_number_steps<const IS_WIDE: bool>(
             }
             NumberStep::CheckSlot {
                 becomes_float,
-                is_loose,
                 kind_mask,
                 target_slot,
                 source_slot,
+                ..
             } => match slot_cells.get(usize::from(source_slot)) {
                 Some(&ScriptValue::IntegerNumber(checked_number)) if becomes_float => {
                     write_float!(target_slot, checked_number as f64);
@@ -4930,12 +5039,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 {
                     write_whole!(target_slot, checked_number);
                 }
-                _ => unwrap_number!(check_other_value(
-                    slot_cells,
-                    [target_slot, source_slot],
-                    kind_mask,
-                    is_loose,
-                )),
+                _ => unwrap_number!(check_other_value(slot_cells, number_step)),
             },
             NumberStep::CompareText if IS_WIDE => compare_aside!(),
             NumberStep::NotSlot {
@@ -4949,20 +5053,8 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 };
                 write_truth!(target_slot, !is_true);
             }
-            NumberStep::JoinParts {
-                part_count,
-                step_count,
-                target_slot,
-                ref part_items,
-            } => {
-                if !join_known_parts(
-                    slot_cells,
-                    aside_source.constant_values,
-                    u32::from(target_slot),
-                    part_items
-                        .get(..usize::from(part_count))
-                        .unwrap_or_default(),
-                ) {
+            NumberStep::JoinParts { step_count, .. } => {
+                if !join_step_parts(slot_cells, aside_source, number_step) {
                     break;
                 }
                 step_index += usize::from(step_count);
@@ -5272,12 +5364,12 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     source_slot
                 )),
             },
-            NumberStep::UnsetSlot { variable_slot } if IS_WIDE => {
-                match slot_cells.get_mut(usize::from(variable_slot)) {
-                    Some(ScriptValue::NoValue) => {}
-                    Some(slot_cell) => replace_value(slot_cell, ScriptValue::NoValue),
-                    None => break,
-                }
+            NumberStep::UnsetSlot {
+                keeps_room,
+                variable_slot,
+            } if IS_WIDE => {
+                let slot_cell = unwrap_number!(slot_cells.get_mut(usize::from(variable_slot)));
+                unset_body_slot(slot_cell, keeps_room);
             }
             NumberStep::JumpPresent {
                 checked_slot,
@@ -5451,46 +5543,27 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 go_to_either!(is_below, below_index, other_index)
             }
             NumberStep::JumpEqualSlot {
-                is_identical,
                 left_slot,
                 right_slot,
                 equal_index,
                 other_index,
+                ..
             } => {
                 check_time!();
-                let left_cell = unwrap_number!(slot_cells.get(usize::from(left_slot)));
-                let right_cell = unwrap_number!(slot_cells.get(usize::from(right_slot)));
-                let is_equal = if let (
-                    &ScriptValue::IntegerNumber(left_number),
-                    &ScriptValue::IntegerNumber(right_number),
-                ) = (left_cell, right_cell)
+                let is_equal = if let Some(&ScriptValue::IntegerNumber(left_number)) =
+                    slot_cells.get(usize::from(left_slot))
+                    && let Some(&ScriptValue::IntegerNumber(right_number)) =
+                        slot_cells.get(usize::from(right_slot))
                 {
                     left_number == right_number
-                } else if let (
-                    &ScriptValue::FloatNumber(left_float),
-                    &ScriptValue::FloatNumber(right_float),
-                ) = (left_cell, right_cell)
-                {
-                    left_float == right_float
                 } else {
-                    unwrap_number!(are_cells_equal(left_cell, right_cell, is_identical))
+                    jump_equal!()
                 };
                 go_to_either!(is_equal, equal_index, other_index)
             }
-            NumberStep::JumpEqualConstant {
-                is_identical,
-                left_slot,
-                constant_index,
-                equal_index,
-                other_index,
-            } => {
+            NumberStep::JumpEqualConstant { .. } => {
                 check_time!();
-                let left_cell = unwrap_number!(slot_cells.get(usize::from(left_slot)));
-                let written_value =
-                    unwrap_number!(aside_source.constant_values.get(constant_index as usize));
-                let is_equal =
-                    unwrap_number!(are_cells_equal(left_cell, written_value, is_identical));
-                go_to_either!(is_equal, equal_index, other_index)
+                jump_equal!()
             }
             NumberStep::JumpEqualRemainder {
                 right_number,

@@ -325,9 +325,13 @@ pub enum CodeInstruction {
         target_slot: u32,
         source_operand: ValueOperand,
     },
-    /// `unset($name)`: the variable has no value any more.
+    /// `unset($name)`: the variable has no value any more. For a variable
+    /// of a copied body, when the body ends (`keeps_room`), which is
+    /// written before it is read again: a small list of its own may stay
+    /// there with no value in it, for the next call to fill.
     UnsetSlot {
         variable_slot: u32,
+        keeps_room: bool,
     },
     /// `unset($$name)`: the variable of the frame `frame_index` whose name
     /// is the text of `name_operand`, if there is one.
@@ -2110,7 +2114,7 @@ pub fn find_set_variables(
             }
         }
         match code_instruction {
-            CodeInstruction::UnsetSlot { variable_slot } => {
+            CodeInstruction::UnsetSlot { variable_slot, .. } => {
                 if let Some(out_word) = out_words.get_mut(variable_slot as usize / 64) {
                     *out_word &= !(1 << (variable_slot % 64));
                 }
@@ -3112,6 +3116,7 @@ impl BlockCompiler {
             self.emit_instruction(
                 CodeInstruction::UnsetSlot {
                     variable_slot: released_slot + slot_offset,
+                    keeps_room: true,
                 },
                 InstructionPlace::default(),
             );
@@ -3525,6 +3530,7 @@ impl BlockCompiler {
             | CodeInstruction::ReadArgument { target_slot, .. }
             | CodeInstruction::UnsetSlot {
                 variable_slot: target_slot,
+                ..
             }
             | CodeInstruction::FillParameter {
                 parameter_slot: target_slot,
@@ -4434,7 +4440,7 @@ impl BlockCompiler {
     /// surely have one no more.
     fn forget_unset(&mut self, code_instruction: CodeInstruction) {
         match code_instruction {
-            CodeInstruction::UnsetSlot { variable_slot } => self
+            CodeInstruction::UnsetSlot { variable_slot, .. } => self
                 .surely_set_slots
                 .retain(|&set_slot| set_slot != variable_slot),
             CodeInstruction::EvalCode { .. }
@@ -5570,6 +5576,7 @@ impl BlockCompiler {
                 self.emit_instruction(
                     CodeInstruction::UnsetSlot {
                         variable_slot: *variable_slot as u32,
+                        keeps_room: false,
                     },
                     InstructionPlace::default(),
                 );
