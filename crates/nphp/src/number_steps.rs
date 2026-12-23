@@ -819,6 +819,10 @@ fn find_number_range(step_items: &[RunInstruction]) -> Option<core::ops::Range<u
         | RunInstruction::CallFoundSlots {
             turns_numbers: true,
             ..
+        }
+        | RunInstruction::CallNamedSlots {
+            turns_numbers: true,
+            ..
         } = run_instruction
         {
             marked_call = Some(step_index);
@@ -3008,12 +3012,15 @@ fn mark_found_calls(step_items: &mut [RunInstruction], joined_range: &core::ops:
                 continue;
             }
             RunInstruction::CopyThenCallFound { .. } => step_index + 2,
-            RunInstruction::CallFoundSlots { .. } => step_index + 1,
+            RunInstruction::CallFoundSlots { .. } | RunInstruction::CallNamedSlots { .. } => {
+                step_index + 1
+            }
             _ => continue,
         };
         let is_long = loop_start <= step_index && starts_with_numbers(step_items, return_index);
         if let RunInstruction::CopyThenCallFound { turns_numbers, .. }
-        | RunInstruction::CallFoundSlots { turns_numbers, .. } = &mut step_items[step_index]
+        | RunInstruction::CallFoundSlots { turns_numbers, .. }
+        | RunInstruction::CallNamedSlots { turns_numbers, .. } = &mut step_items[step_index]
         {
             *turns_numbers = is_long;
         }

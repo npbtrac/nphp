@@ -77,6 +77,57 @@ unsafe fn find_parameter_place(
     Some(ParameterPlace::KnownParameter(parameter_index as u32))
 }
 
+/// Where the first names of a call are in the list of the function's
+/// parameters: each is searched once, and asked for several times.
+struct FoundPlaces {
+    function_table: *const u8,
+    function_number: i64,
+    name_list: NameList,
+    first_places: [Option<ParameterPlace>; PLACE_CELL_COUNT],
+}
+
+impl FoundPlaces {
+    /// Searches the names left to give.
+    ///
+    /// # Safety
+    /// As [`find_parameter_place`]'s.
+    unsafe fn search_names(
+        function_table: *const u8,
+        function_number: i64,
+        left_values: &LeftValues,
+    ) -> FoundPlaces {
+        let mut found_places = FoundPlaces {
+            function_table,
+            function_number,
+            name_list: left_values.name_list,
+            first_places: [None; PLACE_CELL_COUNT],
+        };
+        for name_index in left_values.list_name_indexes().take_while(|&name_index| name_index < PLACE_CELL_COUNT) {
+            // Safety: as this function's contract.
+            found_places.first_places[name_index] = unsafe { found_places.search_name(name_index) };
+        }
+        found_places
+    }
+
+    /// # Safety
+    /// As [`find_parameter_place`]'s.
+    unsafe fn search_name(&self, name_index: usize) -> Option<ParameterPlace> {
+        // Safety: as this function's contract.
+        unsafe {
+            find_parameter_place(self.function_table, self.function_number, self.name_list.find_name(name_index))
+        }
+    }
+
+    /// The place of a name left to give.
+    fn find_place(&self, name_index: usize) -> Option<ParameterPlace> {
+        match self.first_places.get(name_index) {
+            Some(&first_place) => first_place,
+            // Safety: as when the first names were searched.
+            None => unsafe { self.search_name(name_index) },
+        }
+    }
+}
+
 /// Checks the name `name_index` of a call of the function
 /// `function_number`, once its value is worked out: gives 0, or the
 /// length of the message when the function has no such parameter, or it
@@ -162,10 +213,14 @@ pub unsafe extern "C" fn nphp_place_arguments(
         taken_name: None,
     };
     let is_user_call = function_number == USER_CALL_FUNCTION;
+    let mut user_places = None;
     while function_number == USER_CALL_FUNCTION {
         // Safety: as this function's contract.
         match unsafe { find_user_function(&mut left_values, function_table, switch_base) } {
-            Ok(found_number) => function_number = found_number,
+            Ok(found_places) => {
+                function_number = found_places.function_number;
+                user_places = Some(found_places);
+            }
             Err(message_length) => return message_length,
         }
         if named_state.user_cells == 0 {
@@ -176,14 +231,15 @@ pub unsafe extern "C" fn nphp_place_arguments(
             unsafe { *(CALL_RULE_ADDRESS as *mut u64) = CallRule::InternalCall as u64 };
         }
     }
-    let find_place = |name_index: usize| {
+    let found_places = match user_places {
+        Some(found_places) => found_places,
         // Safety: as this function's contract.
-        unsafe { find_parameter_place(function_table, function_number, name_list.find_name(name_index)) }
+        None => unsafe { FoundPlaces::search_names(function_table, function_number, &left_values) },
     };
     let mut argument_count = left_values.positional_count;
     let mut rest_count = 0;
     for name_index in left_values.list_name_indexes() {
-        match find_place(name_index) {
+        match found_places.find_place(name_index) {
             Some(ParameterPlace::KnownParameter(parameter_index)) => {
                 argument_count = argument_count.max(parameter_index as usize + 1);
             }
@@ -222,7 +278,7 @@ pub unsafe extern "C" fn nphp_place_arguments(
             }
         }
         for name_index in left_values.list_name_indexes() {
-            if let Some(ParameterPlace::KnownParameter(parameter_index)) = find_place(name_index) {
+            if let Some(ParameterPlace::KnownParameter(parameter_index)) = found_places.find_place(name_index) {
                 core::ptr::copy_nonoverlapping(
                     left_values.named_cells.add(name_index),
                     place_cells.add(parameter_index as usize),
@@ -249,7 +305,8 @@ pub unsafe extern "C" fn nphp_place_arguments(
 }
 
 /// The function `call_user_func` calls with the values left, which its
-/// first value names and is taken from them; or the length of a message.
+/// first value names and is taken from them, with the places of the names;
+/// or the length of a message.
 ///
 /// # Safety
 /// As [`nphp_place_arguments`]'s.
@@ -257,7 +314,7 @@ unsafe fn find_user_function(
     left_values: &mut LeftValues,
     function_table: *const u8,
     switch_base: *const u8,
-) -> Result<i64, u64> {
+) -> Result<FoundPlaces, u64> {
     let name_list = left_values.name_list;
     if left_values.positional_count == 0 {
         left_values.taken_name = left_values
@@ -286,11 +343,12 @@ unsafe fn find_user_function(
         found_result.map_err(|message_length| append_user_frame(left_values, message_length))?;
     // Each name is one of that function's parameters, before it is called.
     let first_named = left_values.positional_count.saturating_sub(1);
+    // Safety: as this function's contract.
+    let found_places = unsafe { FoundPlaces::search_names(function_table, function_number, left_values) };
     for name_index in left_values.list_name_indexes() {
         let argument_name = name_list.find_name(name_index);
-        // Safety: as this function's contract.
         let name_failure =
-            match unsafe { find_parameter_place(function_table, function_number, argument_name) } {
+            match found_places.find_place(name_index) {
                 None => FunctionFailure::UnknownParameter(argument_name),
                 Some(ParameterPlace::KnownParameter(parameter_index))
                     if (parameter_index as usize) < first_named =>
@@ -306,7 +364,7 @@ unsafe fn find_user_function(
         left_values.positional_cells = unsafe { left_values.positional_cells.add(1) };
         left_values.positional_count -= 1;
     }
-    Ok(function_number)
+    Ok(found_places)
 }
 
 /// Gives nphp's own function PHP's values of the parameters left out
