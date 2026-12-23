@@ -719,6 +719,25 @@ fn find_number_step(
     let find_index = |target_index: u32| target_index.wrapping_sub(first_index);
     let next_index = find_index(step_index as u32 + 1);
     Some(match *step_items.get(step_index)? {
+        // `(int)` is among the steps of arrays for the other loop of steps;
+        // they take no number with a fraction, which this one's own does.
+        RunInstruction::GeneralStep(CodeInstruction::CastValue {
+            cast_kind,
+            target_slot,
+            source_operand: ValueOperand::SlotValue(source_slot),
+        })
+        | RunInstruction::ItemStep(CodeInstruction::CastValue {
+            cast_kind: cast_kind @ CastKind::IntegerNumber,
+            target_slot,
+            source_operand: ValueOperand::SlotValue(source_slot),
+        }) => {
+            let [target_slot, source_slot] = find_slots([target_slot, source_slot])?;
+            NumberStep::CastSlot {
+                cast_kind,
+                target_slot,
+                source_slot,
+            }
+        }
         RunInstruction::ItemStep(_) => {
             if let Some((container_slot, stored_operand, is_moved)) =
                 find_slot_append(step_items, step_index)
@@ -928,18 +947,6 @@ fn find_number_step(
                 target_slot,
                 left_slot,
                 right_slot,
-            }
-        }
-        RunInstruction::GeneralStep(CodeInstruction::CastValue {
-            cast_kind,
-            target_slot,
-            source_operand: ValueOperand::SlotValue(source_slot),
-        }) => {
-            let [target_slot, source_slot] = find_slots([target_slot, source_slot])?;
-            NumberStep::CastSlot {
-                cast_kind,
-                target_slot,
-                source_slot,
             }
         }
         RunInstruction::GeneralStep(CodeInstruction::UnsetSlot { variable_slot }) => {
@@ -4417,4 +4424,50 @@ fn turn_number_steps<const IS_WIDE: bool>(
     }
     *random_source = step_source;
     step_index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NumberStep, create_number_step};
+    use crate::script_bytecode::compile_bytecode;
+    use crate::script_interpreter::create_run_block;
+    use crate::script_reader::read_script_source;
+    use crate::value_rules::CastKind;
+
+    /// The loop of numbers casts by itself, never through the steps of
+    /// arrays: those take no number with a fraction, and `(int) $eighths`
+    /// left this loop in every turn while `(int)` was among them
+    /// (`value-casts.php` took twice as long).
+    #[test]
+    fn casts_without_steps_of_arrays() {
+        let mut script_program = read_script_source(
+            b"<?php $a = 1.5; for ($i = 0; $i < 9; $i++) { $b = (int) $a; $c = (float) $b; $d = (string) $b; }",
+            "t.php",
+        )
+        .expect("valid");
+        let bytecode_program = compile_bytecode(&mut script_program);
+        let instruction_items = &bytecode_program.block_items[0].instruction_items;
+        let run_steps = create_run_block(
+            instruction_items,
+            bytecode_program.frame_items[0].variable_count,
+            &[],
+            0..instruction_items.len(),
+        );
+        let cast_kinds: Vec<CastKind> = (0..run_steps.len())
+            .filter_map(
+                |step_index| match create_number_step(&run_steps, step_index, 0) {
+                    NumberStep::CastSlot { cast_kind, .. } => Some(cast_kind),
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(
+            cast_kinds,
+            [
+                CastKind::IntegerNumber,
+                CastKind::FloatNumber,
+                CastKind::TextBytes
+            ]
+        );
+    }
 }

@@ -1017,6 +1017,7 @@ impl<'reader> FileParser<'reader> {
         self.expect_mark(mark!("("))?;
         let mut statement_list = Vec::new();
         loop {
+            self.refuse_globals_append("Cannot use [] for unsetting")?;
             let (assign_target, line_number) = self.parse_unset_target()?;
             match &assign_target {
                 AssignTarget::VariableSlot(variable_slot) => {
@@ -1124,6 +1125,34 @@ impl<'reader> FileParser<'reader> {
             })
     }
 
+    /// PHP's error for `$GLOBALS[]` as all that `isset`, `empty` or
+    /// `unset` is given; anywhere else it is [`Self::parse_globals`]'s.
+    fn refuse_globals_append(&self, error_message: &str) -> Result<(), ScriptError> {
+        let mut next_tokens = self.token_items[self.token_offset..]
+            .iter()
+            .skip_while(|source_token| source_token.is_mark(mark!("(")));
+        let is_globals_append = next_tokens.next().is_some_and(|source_token| {
+            matches!(&source_token.token_kind, TokenKind::VariableName(variable_name)
+                if is_globals_name(variable_name))
+        }) && next_tokens
+            .next()
+            .is_some_and(|source_token| source_token.is_mark(mark!("[")))
+            && next_tokens
+                .next()
+                .is_some_and(|source_token| source_token.is_mark(mark!("]")))
+            && next_tokens.next().is_some_and(|source_token| {
+                source_token.is_mark(mark!(")")) || source_token.is_mark(mark!(","))
+            });
+        if !is_globals_append {
+            return Ok(());
+        }
+        Err(self.create_error(
+            ErrorKind::DeclarationMistake,
+            error_message.to_string(),
+            self.peek_token().line_number,
+        ))
+    }
+
     /// After `isset`: `(<variable>, <variable>)`.
     fn parse_isset(&mut self) -> Result<ScriptExpression, ScriptError> {
         let start_line = self.expect_mark(mark!("("))?;
@@ -1131,6 +1160,7 @@ impl<'reader> FileParser<'reader> {
         let mut checked_items = Vec::new();
         loop {
             let line_number = self.peek_token().line_number;
+            self.refuse_globals_append("Cannot use [] for reading")?;
             let mut checked_value = self.parse_expression()?;
             if matches!(checked_value, ScriptExpression::ListGlobals { .. }) {
                 // It is always there.
@@ -1163,6 +1193,7 @@ impl<'reader> FileParser<'reader> {
     /// After `empty`: `(<value>)`.
     fn parse_empty(&mut self) -> Result<ScriptExpression, ScriptError> {
         self.expect_mark(mark!("("))?;
+        self.refuse_globals_append("Cannot use [] for reading")?;
         let checked_value = self.parse_expression()?;
         self.expect_mark(mark!(")"))?;
         Ok(ScriptExpression::CheckEmpty(Box::new(checked_value)))

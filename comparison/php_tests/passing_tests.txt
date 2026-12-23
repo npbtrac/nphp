@@ -2,6 +2,7 @@
 # passes them, and nphp does in both modes (epic 17, story 1). CI runs
 # each of them and fails when one stops passing; a pull request that
 # makes more tests pass adds them. dev-docs/07-php-tests.md says how.
+Zend/tests/array_self_add_globals.phpt
 Zend/tests/bug29890.phpt
 Zend/tests/bug32428.phpt
 Zend/tests/bug34786.phpt
@@ -38,7 +39,9 @@ Zend/tests/foreach/foreach_over_null.phpt
 Zend/tests/foreach/foreach_undefined.phpt
 Zend/tests/foreach/goto_in_foreach.phpt
 Zend/tests/gc/bug67314.phpt
+Zend/tests/gh13142.phpt
 Zend/tests/gh15712.phpt
+Zend/tests/globals_005.phpt
 Zend/tests/grammar/bug31341.phpt
 Zend/tests/grammar/bug35411.phpt
 Zend/tests/grammar/bug41401.phpt
@@ -88,9 +91,12 @@ Zend/tests/switch/continue_targeting_switch_warning.phpt
 Zend/tests/ternary_associativity.phpt
 Zend/tests/unreachable_phi_cycle.phpt
 Zend/tests/unset/bug24773.phpt
+Zend/tests/unset/bug81377.phpt
 Zend/tests/unset/unset_cv01.phpt
+Zend/tests/unset/unset_cv02.phpt
 Zend/tests/unset/unset_cv03.phpt
 Zend/tests/unset/unset_cv04.phpt
+Zend/tests/unset/unset_cv12.phpt
 Zend/tests/zend_ini/gh16886.phpt
 Zend/tests/zend_ini/gh16892.phpt
 ext/opcache/tests/bug73668.phpt

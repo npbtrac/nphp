@@ -14033,6 +14033,9 @@ fn take_scope_values(
         shared_slot_items,
         &mut slot_cells[..variable_names.count_shared()],
     )?;
+    if shared_slot_items.is_some() && !variable_names.has_own_names() {
+        return Ok((None, Vec::new()));
+    }
     let mut named_values = match shared_slot_items {
         None => Some(eval_host.take_named_values()?),
         Some(_) => None,
@@ -14061,6 +14064,12 @@ fn split_left_values(
     given_slots: &[usize],
 ) -> (Option<NamedValues>, NamedPairs) {
     let mut made_values = NamedPairs::new();
+    if script_program.shared_slot_items.is_some()
+        && !script_program.variable_names.has_own_names()
+        && left_scope.is_empty()
+    {
+        return (None, made_values);
+    }
     let left_values = if script_program.shared_slot_items.is_none() {
         Some(left_scope)
     } else {

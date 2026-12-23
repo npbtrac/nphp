@@ -130,6 +130,11 @@ impl ScopeNames {
         self.own_key_items.shrink_to_fit();
     }
 
+    /// Whether the scope has a name no other scope shares.
+    pub fn has_own_names(&self) -> bool {
+        !self.own_names.is_empty()
+    }
+
     /// Every name, by slot.
     pub fn list_names(&self) -> impl Iterator<Item = &str> {
         (0..self.count_names()).filter_map(|variable_slot| self.find_name(variable_slot))

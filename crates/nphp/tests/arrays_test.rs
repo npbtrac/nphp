@@ -570,6 +570,22 @@ const STOPPED_LINES: &[(&str, &str)] = &[
         "\nFatal error: Cannot append to $GLOBALS in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
     ),
     (
+        "isset($first_value, $GLOBALS[]);",
+        "\nFatal error: Cannot use [] for reading in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "echo empty($GLOBALS[]);",
+        "\nFatal error: Cannot use [] for reading in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "unset($GLOBALS[]);",
+        "\nFatal error: Cannot use [] for unsetting in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "isset($GLOBALS[]['name']);",
+        "\nFatal error: Cannot append to $GLOBALS in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
         "function take_globals($GLOBALS) {}",
         "\nFatal error: Cannot re-assign auto-global variable GLOBALS in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
     ),
