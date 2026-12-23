@@ -21,6 +21,7 @@ use crate::source_lexer::SourceNotice;
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, StepDirection, is_integer_range,
 };
+use crate::value_types::TypeSet;
 
 /// A map by name: a hash map in nphp, an ordered map in the runtime's
 /// piece for code from `eval`, which has no standard library.
@@ -114,6 +115,10 @@ pub struct FunctionBody {
     pub is_top_level: bool,
     /// Its parameters, in order: they are its first variables.
     pub parameter_items: Vec<FunctionParameter>,
+    /// The types of what it returns; `None` when it says none.
+    pub returned_type: Option<TypeSet>,
+    /// The line of its last `}`, where it ends with no `return`.
+    pub last_line: u32,
     /// Its variables' names, by slot in its own scope.
     pub variable_names: Rc<ScopeNames>,
     pub statement_list: Vec<ScriptStatement>,
@@ -137,6 +142,15 @@ impl FunctionBody {
             .iter()
             .filter(|function_parameter| function_parameter.default_value.is_none())
             .count()
+    }
+
+    /// Whether it says the type of a parameter, or of what it returns.
+    pub fn has_types(&self) -> bool {
+        self.returned_type.is_some()
+            || self
+                .parameter_items
+                .iter()
+                .any(|function_parameter| function_parameter.declared_type.is_some())
     }
 
     /// The parameter of this name (in the case the declaration writes it),
@@ -163,8 +177,10 @@ pub struct FunctionParameter {
     /// worked out when a call needs it. `None` when each call must give it
     /// one.
     pub default_value: Option<ScriptExpression>,
-    /// Its line in the declaration, where PHP names what goes wrong with
-    /// it.
+    /// The types its value may have; `None` when it says none.
+    pub declared_type: Option<TypeSet>,
+    /// Its line in the declaration (its type's, when it has one), where PHP
+    /// names what goes wrong with it.
     pub line_number: u32,
 }
 
@@ -181,6 +197,10 @@ pub struct ScriptFile {
     /// it can't be found): an `include_once` of it by another path finds
     /// it ran.
     pub canonical_path: String,
+    /// Whether it has `declare(strict_types=1)`: the calls in it convert no
+    /// value but a whole number to a float, and what its functions return
+    /// is not converted either.
+    pub is_strict: bool,
     pub statement_list: Vec<ScriptStatement>,
     /// The function whose variables the file's are, when an `include`
     /// inside that function includes it; `None` for the script's.

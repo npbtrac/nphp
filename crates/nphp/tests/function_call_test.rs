@@ -387,29 +387,29 @@ fn refuse_before_running() {
         ),
         (
             "type",
-            "<?php function add_two(int $a) {}",
+            "<?php function add_two(Store $a) {}",
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: not supported: a type of a parameter in main.php on line 1\n",
+                "nphp: not supported: the type \"Store\" (a class) of a parameter in main.php on line 1\n",
             ),
         ),
         (
             "nullable",
-            "<?php function add_two(?int $a) {}",
+            "<?php function add_two(?\\Shop\\Store $a) {}",
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: not supported: a type of a parameter in main.php on line 1\n",
+                "nphp: not supported: the type \"\\Shop\\Store\" (a class) of a parameter in main.php on line 1\n",
             ),
         ),
         (
             "result-type",
-            "<?php function add_two($a): int {}",
+            "<?php function add_two($a): Store {}",
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: not supported: a type of a function's result in main.php on line 1\n",
+                "nphp: not supported: the type \"Store\" (a class) of a function's result in main.php on line 1\n",
             ),
         ),
         (

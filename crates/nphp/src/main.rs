@@ -54,6 +54,7 @@ mod source_words;
 #[path = "../runtime/text_heap.rs"]
 mod text_heap;
 mod value_rules;
+mod value_types;
 mod whole_loops;
 mod x86_assembler;
 

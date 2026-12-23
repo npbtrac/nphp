@@ -28,7 +28,8 @@ use crate::error_handlers::{
     DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_TAKEN, HandlerEntry,
     call_level_handler, create_handler_state, find_handler_state, find_level_handler,
 };
-use crate::native_layout::{
+use crate::value_types::CallRule;
+use crate::native_layout::{CALL_RULE_ADDRESS, 
     ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_PLACE_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
     NULL_TAG, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
@@ -357,6 +358,11 @@ unsafe fn resolve_long_call(
     constant_cell: *mut ValueCell,
 ) -> u64 {
     let notice_list = NoticeList::default();
+    if call_state.function_number == USER_CALL_FUNCTION {
+        // PHP makes the call that `call_user_func` asks for itself.
+        // Safety: the field is in the program's memory.
+        unsafe { *(CALL_RULE_ADDRESS as *mut u64) = CallRule::InternalCall as u64 };
+    }
     loop {
         if let Err(function_failure) =
             check_own_count(call_state.function_number, call_state.argument_count as u32)

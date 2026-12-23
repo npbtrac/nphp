@@ -34,6 +34,7 @@ fn main() {
         "src/slot_paths.rs",
         "src/name_hasher.rs",
         "src/value_rules.rs",
+        "src/value_types.rs",
         "src/float_power.rs",
         "src/php_messages.rs",
         "src/php_settings.rs",
@@ -79,6 +80,11 @@ fn main() {
                 "named_arguments",
                 "constant_names",
             ][..],
+        ),
+        (
+            "types_runtime",
+            native_layout::TYPES_RUNTIME_ADDRESS,
+            &["type_checks"][..],
         ),
         (
             "eval_runtime",

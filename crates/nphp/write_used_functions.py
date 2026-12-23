@@ -30,7 +30,7 @@ import tempfile
 
 LIST_PATH = pathlib.Path(__file__).with_name("used_functions.txt")
 RUNTIME_LIST_PATH = pathlib.Path(__file__).with_name("used_runtime_functions.txt")
-PIECE_NAMES = ("native_runtime", "names_runtime", "eval_runtime")
+PIECE_NAMES = ("native_runtime", "names_runtime", "types_runtime", "eval_runtime")
 COMPARISON_FOLDER = pathlib.Path(__file__).resolve().parents[2] / "comparison"
 TURN_COUNT = 60
 # The script with the least room under its memory limit: what it takes

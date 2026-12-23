@@ -1618,8 +1618,8 @@ fn refuse_what_is_not_there() {
         ),
         (
             "type",
-            "<?php\nfunction f(int $x = 1) {}",
-            "a type of a parameter",
+            "<?php\nfunction f(Store $x = null) {}",
+            "the type \"Store\" (a class) of a parameter",
         ),
         (
             "wrong-own-name",

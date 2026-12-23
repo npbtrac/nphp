@@ -4967,7 +4967,7 @@ pub fn check_special_name(name_bytes: &[u8], is_written: bool) -> Result<(), Nam
 }
 
 /// Bytes as text: what is not UTF-8 as U+FFFD.
-fn write_lossy_text(text_bytes: &[u8], message_writer: &mut impl Write) -> core::fmt::Result {
+pub fn write_lossy_text(text_bytes: &[u8], message_writer: &mut impl Write) -> core::fmt::Result {
     for text_chunk in text_bytes.utf8_chunks() {
         message_writer.write_str(text_chunk.valid())?;
         if !text_chunk.invalid().is_empty() {

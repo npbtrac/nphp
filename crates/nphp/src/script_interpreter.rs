@@ -42,9 +42,9 @@ use crate::random_source::{RandomSource, measure_range};
 use crate::scope_names::{ScopeNames, find_name_key};
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, JOINED_PART_COUNT,
-    MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, StoredOperand, ValueOperand, compile_bytecode,
-    find_character_jump, find_jump_target, find_written_slot, has_turned_sides, list_operands,
-    read_direct_program, replace_operand, view_constant,
+    MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, RETURNED_VALUE, StoredOperand, ValueOperand,
+    compile_bytecode, find_character_jump, find_jump_target, find_written_slot, has_turned_sides,
+    list_operands, read_direct_program, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
@@ -80,6 +80,10 @@ use crate::value_rules::{
     format_integer, format_value, increment_text, is_text_operation, measure_text_operation,
     read_digit_text, read_plain_number, refuse_array_argument, step_value, test_condition,
     warn_other_container, write_missing_argument,
+};
+use crate::value_types::{
+    CallPlace, CallRule, RefusedValue, StrictRule, TypeOutcome, TypeSet, convert_typed_value,
+    find_given_name, write_type_refusal,
 };
 
 #[path = "item_steps.rs"]
@@ -138,7 +142,14 @@ pub struct FatalReport {
     /// The level of nesting of the interpreter that added its frames
     /// last: the one around it adds its own.
     added_level: u32,
+    /// Whether the message has [`CALL_PLACE_MARK`] for the place of the
+    /// call, which the interpreter around this one knows.
+    has_place_mark: bool,
 }
+
+/// The byte that stands for the place of a call in an error's message, as
+/// in a compiled program (`STOP_PLACE_MARK` of `runtime/value_cells.rs`).
+const CALL_PLACE_MARK: u8 = 4;
 
 /// A frame of a stack trace: the call's place (`None` until the
 /// interpreter that made the call fills it), and the call. One that PHP
@@ -169,6 +180,7 @@ impl FatalReport {
             error_place,
             frame_items: Vec::new(),
             added_level: 0,
+            has_place_mark: false,
         }
     }
 
@@ -1702,6 +1714,7 @@ pub(crate) trait EvalHost {
         &mut self,
         lower_name: &[u8],
         argument_values: Vec<ScriptValue>,
+        call_rule: CallRule,
     ) -> Result<ScriptValue, InstructionFailure>;
     /// Puts the variables of the scope that runs the code into
     /// `slot_cells`, by slot ([`ScriptValue::NoValue`] for none yet): those
@@ -1798,6 +1811,17 @@ impl FewArguments {
     }
 }
 
+/// A value a check of a type refuses ([`CodeInstruction::CheckType`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RefusedType {
+    pub(crate) function_index: u32,
+    /// The parameter, by index, or [`RETURNED_VALUE`].
+    pub(crate) parameter_index: u32,
+    pub(crate) type_set: TypeSet,
+    /// The name of the value's type.
+    pub(crate) given_name: &'static str,
+}
+
 /// Why an instruction failed, found again on the slow path to build the
 /// message.
 #[derive(Debug)]
@@ -1825,6 +1849,11 @@ pub(crate) enum InstructionFailure {
     ThrownError(Box<ThrownError>),
     /// Too few values for a function's parameters.
     TooFewArguments(Box<FewArguments>),
+    /// A check of a type refuses a value.
+    TypeRefused(Box<RefusedType>),
+    /// The call of the function that runs gave it only this many values,
+    /// too few.
+    ArgumentMissing(u32),
     /// Not a failure: the instruction is done, and PHP's warnings for it
     /// wait to be printed with its place; then the run goes on at this
     /// index (`usize::MAX`: the one the loop has).
@@ -2514,7 +2543,8 @@ struct CallRecord<'run> {
     callee_target: u64,
     /// The instruction a stack trace shows as the place of a call made
     /// for this interpreter (an error handler's: where the warning is),
-    /// its block plus 1 in the high half; 0 when there is none.
+    /// its block plus 1 in the high half; when there is none, the
+    /// [`CallRule`].
     shown_place: u64,
 }
 
@@ -2557,8 +2587,21 @@ impl<'run> CallRecord<'run> {
         self.return_place as u32 as usize
     }
 
+    /// Who made a call that none of this interpreter's instructions did.
+    fn read_call_rule(&self) -> CallRule {
+        CallRule::find_rule(self.shown_place)
+    }
+
+    /// A call that shows no instruction as its place keeps its caller
+    /// there.
+    fn set_call_rule(&mut self, call_rule: CallRule) {
+        if self.shown_place == 0 {
+            self.shown_place = call_rule as u64;
+        }
+    }
+
     fn read_shown_place(&self) -> Option<(u32, u32)> {
-        (self.shown_place != 0)
+        (self.shown_place >> 32 != 0)
             .then(|| ((self.shown_place >> 32) as u32 - 1, self.shown_place as u32))
     }
 }
@@ -5300,13 +5343,18 @@ impl<'run> ScriptInterpreter<'run> {
         self.reserve_frame_memory(frame_size).ok()?;
         let mut callee_cells = self.take_spare_frame(frame_size);
         // The values are in temporary slots of their own, which nothing
-        // reads again: they are moved, with no copy.
+        // reads again: they are moved, with no copy. But a stack trace shows
+        // those of `call_user_func` too.
         let argument_cells = self.slot_cells[first_slot..].iter_mut();
         for (parameter_index, argument_cell) in (0..positional_count)
             .chain(named_indexes.iter().copied())
             .zip(argument_cells)
         {
-            core::mem::swap(&mut callee_cells[parameter_index], argument_cell);
+            if first_slot == argument_slot as usize {
+                core::mem::swap(&mut callee_cells[parameter_index], argument_cell);
+            } else {
+                callee_cells[parameter_index] = argument_cell.clone();
+            }
         }
         if let Some(count_slot) = direct_call.kept_count_slot {
             callee_cells[count_slot as usize] = ScriptValue::IntegerNumber(argument_count as i64);
@@ -9010,6 +9058,34 @@ impl<'run> ScriptInterpreter<'run> {
                 self.write_slot(target_slot, constant_value);
                 Ok(())
             }
+            CodeInstruction::CheckType {
+                target_slot,
+                source_operand,
+                type_set,
+                strict_rule,
+                is_moved,
+                function_index,
+                parameter_index,
+            } => self.check_type(
+                (target_slot, source_operand, is_moved),
+                (type_set, strict_rule),
+                (function_index, parameter_index),
+            ),
+            CodeInstruction::CheckGiven {
+                parameter_index, ..
+            } => match self.slot_cells[parameter_index as usize] {
+                ScriptValue::NoValue => Err(InstructionFailure::ArgumentMissing(parameter_index)),
+                _ => Ok(()),
+            },
+            CodeInstruction::StopReturn {
+                function_index,
+                returned_type,
+            } => Err(InstructionFailure::TypeRefused(Box::new(RefusedType {
+                function_index,
+                parameter_index: RETURNED_VALUE,
+                type_set: returned_type,
+                given_name: "none",
+            }))),
             CodeInstruction::FillParameter {
                 parameter_slot,
                 default_operand,
@@ -10345,6 +10421,7 @@ impl<'run> ScriptInterpreter<'run> {
         &mut self,
         lower_name: &[u8],
         argument_values: Vec<ScriptValue>,
+        call_rule: CallRule,
     ) -> Result<ScriptValue, InstructionFailure> {
         let eval_function = self
             .shared_world
@@ -10359,8 +10436,8 @@ impl<'run> ScriptInterpreter<'run> {
                 self,
                 &shared_world,
                 random_seed,
-                lower_name,
-                argument_values,
+                (lower_name, argument_values),
+                call_rule,
             );
         }
         self.flush_to_host()
@@ -10369,7 +10446,7 @@ impl<'run> ScriptInterpreter<'run> {
             .eval_host
             .as_mut()
             .expect("a function outside the program was found");
-        eval_host.call_host_function(lower_name, argument_values)
+        eval_host.call_host_function(lower_name, argument_values, call_rule)
     }
 
     /// Calls the program's function `function_index` now, with these
@@ -10379,6 +10456,7 @@ impl<'run> ScriptInterpreter<'run> {
         &mut self,
         function_index: u32,
         argument_values: Vec<ScriptValue>,
+        call_rule: CallRule,
     ) -> Result<ScriptValue, InstructionFailure> {
         let argument_count = argument_values.len() as u32;
         // An error handler's call shows the frames below it, where the
@@ -10409,6 +10487,9 @@ impl<'run> ScriptInterpreter<'run> {
             }
             Ok(()) => unreachable!("a call that is ready enters its function"),
         };
+        if let Some(call_record) = self.call_record_items.last_mut() {
+            call_record.set_call_rule(call_rule);
+        }
         self.run_entered_call(function_block, keeps_trace)
     }
 
@@ -10821,6 +10902,7 @@ impl<'run> ScriptInterpreter<'run> {
         else {
             unreachable!("a call by name has found its function")
         };
+        let is_user_call = function_number == USER_CALL_FUNCTION;
         loop {
             if let Err(function_failure) = check_own_count(function_number, argument_count) {
                 let argument_values = &self.slot_cells
@@ -10856,7 +10938,7 @@ impl<'run> ScriptInterpreter<'run> {
         }
         if function_number < 0 {
             let argument_range = argument_slot as usize..(argument_slot + argument_count) as usize;
-            let own_value = if argument_range.len() <= MAX_MOVED_ARGUMENTS {
+            let own_value = if argument_range.len() <= MAX_MOVED_ARGUMENTS && !is_user_call {
                 // The values are in temporary slots of their own, which
                 // nothing reads again: they are moved, with no list made.
                 let mut moved_items: [ScriptValue; MAX_MOVED_ARGUMENTS] =
@@ -10881,7 +10963,13 @@ impl<'run> ScriptInterpreter<'run> {
             let argument_values = self.slot_cells
                 [argument_slot as usize..(argument_slot + argument_count) as usize]
                 .to_vec();
-            let found_value = self.call_outside_function(&lower_name, argument_values)?;
+            let call_rule = if is_user_call {
+                CallRule::InternalCall
+            } else {
+                CallRule::create_code(self.is_running_strict())
+            };
+            let found_value =
+                self.call_outside_function(&lower_name, argument_values, call_rule)?;
             self.write_slot(target_slot, found_value);
             return Ok(());
         }
@@ -11067,7 +11155,14 @@ impl<'run> ScriptInterpreter<'run> {
                 let lower_name = self.outside_name_items
                     [(function_number - OUTSIDE_FUNCTION_BASE) as usize]
                     .clone();
-                let found_value = self.call_outside_function(&lower_name, argument_values)?;
+                // `call_user_func` with names makes the call itself.
+                let call_rule = if is_user_call {
+                    CallRule::InternalCall
+                } else {
+                    CallRule::create_code(self.is_running_strict())
+                };
+                let found_value =
+                    self.call_outside_function(&lower_name, argument_values, call_rule)?;
                 self.write_slot(target_slot, found_value);
                 return Ok(());
             }
@@ -11933,10 +12028,12 @@ impl<'run> ScriptInterpreter<'run> {
         }
         let required_count =
             bytecode_program.find_required_count(self.script_program, function_index);
-        let is_missing = pending_call.slot_cells[..required_count as usize]
+        let missing_index = pending_call.slot_cells[..required_count as usize]
             .iter()
-            .any(|parameter_cell| matches!(parameter_cell, ScriptValue::NoValue));
-        if is_missing {
+            .position(|parameter_cell| matches!(parameter_cell, ScriptValue::NoValue));
+        let few_block = bytecode_program.few_block_items[function_index as usize]
+            .filter(|_| missing_index.is_some_and(|index| index as u32 >= argument_count));
+        if missing_index.is_some() && few_block.is_none() {
             return Err(self.describe_few_arguments(
                 function_index,
                 &pending_call.slot_cells,
@@ -11961,7 +12058,8 @@ impl<'run> ScriptInterpreter<'run> {
         }
         self.reserve_frame_memory(pending_call.slot_cells.len())?;
         self.frame_slot_count = frame_slot_count;
-        let block_index = bytecode_program.function_block_items[function_index as usize]
+        let block_index = few_block
+            .or(bytecode_program.function_block_items[function_index as usize])
             .expect("a call that started has a function");
         let caller_cells = core::mem::replace(&mut self.slot_cells, pending_call.slot_cells);
         self.call_depth += 1;
@@ -12458,6 +12556,256 @@ impl<'run> ScriptInterpreter<'run> {
         )
     }
 
+    /// [`CodeInstruction::CheckType`]: puts the value of an operand in a
+    /// slot, converted when it is of none of the types and PHP's rules let
+    /// it be.
+    #[inline(never)]
+    fn check_type(
+        &mut self,
+        (target_slot, source_operand, is_moved): (u32, ValueOperand, bool),
+        (type_set, strict_rule): (TypeSet, StrictRule),
+        (function_index, parameter_index): (u32, u32),
+    ) -> Result<(), InstructionFailure> {
+        let Some(source_view) = self.view_operand(source_operand) else {
+            return Err(InstructionFailure::UnsetOperand(0));
+        };
+        let value_type = TypeSet::find_value_type(source_view);
+        if type_set.has_types(value_type)
+            || type_set.has_types(TypeSet::CALLABLE_TYPE)
+                && TypeSet::CALLABLE_TYPE
+                    .find_value_types()
+                    .has_types(value_type)
+                && self.is_callable_operand(source_operand)?
+        {
+            if source_operand != ValueOperand::SlotValue(target_slot) {
+                let checked_value = match source_operand {
+                    ValueOperand::SlotValue(source_slot) if is_moved => self.take_slot(source_slot),
+                    _ => self.read_operand_value(source_operand)?,
+                };
+                self.write_slot(target_slot, checked_value);
+            }
+            return Ok(());
+        }
+        let is_strict = match strict_rule {
+            StrictRule::NeverStrict => false,
+            StrictRule::AlwaysStrict => true,
+            StrictRule::CallerDecides => self.is_caller_strict(),
+        };
+        let source_view = self
+            .view_operand(source_operand)
+            .expect("the value was looked at");
+        let mut value_buffer = ValueBuffer::default();
+        let converted_value = match convert_typed_value(
+            type_set,
+            source_view,
+            is_strict,
+            &mut value_buffer,
+            &self.notice_list,
+        ) {
+            TypeOutcome::BecomesValue(converted_view) => create_view_value(converted_view),
+            TypeOutcome::IsRefused => {
+                return Err(InstructionFailure::TypeRefused(Box::new(RefusedType {
+                    function_index,
+                    parameter_index,
+                    type_set,
+                    given_name: find_given_name(source_view),
+                })));
+            }
+        };
+        self.write_slot(target_slot, converted_value);
+        self.check_notices()
+    }
+
+    /// Whether the value of an operand is one `is_callable` takes.
+    fn is_callable_operand(
+        &mut self,
+        source_operand: ValueOperand,
+    ) -> Result<bool, InstructionFailure> {
+        if let Some(is_found) = self.check_short_name(source_operand) {
+            return Ok(is_found);
+        }
+        let checked_value = self.read_operand_value(source_operand)?;
+        self.check_function(view_argument(&checked_value), FindKind::CallableCheck)
+    }
+
+    /// Whether the file of the code that runs has
+    /// `declare(strict_types=1)`.
+    fn is_running_strict(&self) -> bool {
+        // The frame that runs is the innermost call's, or the script's; an
+        // included file's block runs in it too.
+        self.is_block_strict(self.running_block)
+    }
+
+    fn is_block_strict(&self, block_index: usize) -> bool {
+        let file_index = self.bytecode_program.block_items[block_index].file_index;
+        self.script_program.file_items[file_index].is_strict
+    }
+
+    /// Whether the call of the function that runs is in a file with
+    /// `declare(strict_types=1)`.
+    #[cold]
+    fn is_caller_strict(&self) -> bool {
+        self.find_call_place()
+            .is_some_and(|(is_strict, _)| is_strict)
+    }
+
+    /// Where the call of the function that runs is: whether its file has
+    /// `declare(strict_types=1)`, and its place, but for a call another
+    /// interpreter's code makes. `None` for one PHP makes itself.
+    #[cold]
+    #[allow(clippy::type_complexity)]
+    fn find_call_place(&self) -> Option<(bool, Option<(String, u32)>)> {
+        let call_record = self.call_record_items.last()?;
+        if !call_record.return_items.is_empty() {
+            let return_block = call_record.read_return_block();
+            let call_index = call_record.read_return_index() - 1;
+            let call_instruction =
+                self.bytecode_program.block_items[return_block].instruction_items[call_index];
+            // `call_user_func` with names makes the call itself.
+            if self
+                .describe_user_call(call_instruction, &call_record.caller_cells)
+                .is_some()
+            {
+                return None;
+            }
+            return Some((
+                self.is_block_strict(return_block),
+                Some(self.find_instruction_place(return_block, call_index)),
+            ));
+        }
+        if let Some((shown_block, shown_index)) = call_record.read_shown_place() {
+            return self
+                .find_handler_caller((shown_block as usize, shown_index as usize))
+                .map(|(is_strict, call_place)| (is_strict, Some(call_place)));
+        }
+        match call_record.read_call_rule() {
+            CallRule::InternalCall => None,
+            call_rule => Some((call_rule == CallRule::StrictCode, None)),
+        }
+    }
+
+    /// What calls the error handler for a message of an instruction: the
+    /// code there (whether its file has `declare(strict_types=1)`, and its
+    /// place), or PHP itself (`None`) for a message of one of its
+    /// functions.
+    fn find_handler_caller(
+        &self,
+        (block_index, instruction_index): (usize, usize),
+    ) -> Option<(bool, (String, u32))> {
+        let code_instruction =
+            self.bytecode_program.block_items[block_index].instruction_items[instruction_index];
+        if matches!(
+            code_instruction,
+            CodeInstruction::CallFound { .. }
+                | CodeInstruction::CallNamed { .. }
+                | CodeInstruction::RandomInto { .. }
+        ) {
+            return None;
+        }
+        Some((
+            self.is_block_strict(block_index),
+            self.find_instruction_place(block_index, instruction_index),
+        ))
+    }
+
+    /// PHP's TypeError for a value a check refuses, at the instruction's
+    /// place, and whether the message has [`CALL_PLACE_MARK`].
+    fn describe_refused_type(
+        &self,
+        refused_type: RefusedType,
+        (block_index, inline_site): (usize, u32),
+    ) -> (String, bool) {
+        let script_function =
+            &self.script_program.function_items[refused_type.function_index as usize];
+        let function_body = script_function
+            .function_body
+            .as_ref()
+            .expect("a function that runs has a body");
+        let call_place;
+        let mut has_place_mark = false;
+        let refused_value = if refused_type.parameter_index == RETURNED_VALUE {
+            RefusedValue::ReturnedValue
+        } else {
+            call_place = if inline_site != 0 {
+                let file_index = self.bytecode_program.block_items[block_index].file_index;
+                Some((
+                    self.script_program.file_items[file_index]
+                        .canonical_path
+                        .clone(),
+                    self.bytecode_program.inline_site_items[inline_site as usize - 1].call_line,
+                ))
+            } else {
+                match self.find_call_place() {
+                    Some((_, None)) => {
+                        has_place_mark = true;
+                        None
+                    }
+                    Some((_, known_place)) => known_place,
+                    None => None,
+                }
+            };
+            RefusedValue::GivenArgument {
+                argument_number: refused_type.parameter_index + 1,
+                parameter_name: function_body
+                    .list_parameter_names()
+                    .nth(refused_type.parameter_index as usize)
+                    .unwrap_or_default()
+                    .as_bytes(),
+                call_place: match &call_place {
+                    _ if has_place_mark => CallPlace::MarkByte(CALL_PLACE_MARK),
+                    Some((call_file, call_line)) => {
+                        CallPlace::KnownPlace(call_file.as_bytes(), *call_line)
+                    }
+                    None => CallPlace::PhpItself,
+                },
+            }
+        };
+        let mut error_message = String::new();
+        let _ = write_type_refusal(
+            script_function.function_name.as_bytes(),
+            refused_value,
+            (refused_type.type_set, refused_type.given_name),
+            &mut error_message,
+        );
+        (error_message, has_place_mark)
+    }
+
+    /// PHP's ArgumentCountError in a block for calls with too few values,
+    /// and whether the message has [`CALL_PLACE_MARK`].
+    fn describe_missing_argument(&self, block_index: usize, argument_count: u32) -> (String, bool) {
+        let script_function = self.bytecode_program.block_items[block_index]
+            .body_function
+            .map(|function_index| &self.script_program.function_items[function_index])
+            .expect("the block is a function's");
+        let function_body = script_function
+            .function_body
+            .as_ref()
+            .expect("a function that runs has a body");
+        let required_count = function_body.count_required() as u32;
+        let call_failure = CallFailure::find_few_failure(
+            required_count,
+            function_body.parameter_items.len() as u32,
+        );
+        let place_mark = String::from(char::from(CALL_PLACE_MARK));
+        let (other_place, has_place_mark) = match self.find_call_place() {
+            Some((_, None)) => (Some((place_mark.clone(), 0)), true),
+            Some((_, known_place)) => (known_place, false),
+            None => (None, false),
+        };
+        let mut error_message = call_failure.create_message(
+            &script_function.function_name,
+            (argument_count, required_count),
+            other_place
+                .as_ref()
+                .map(|(call_file, call_line)| (call_file.as_str(), *call_line)),
+        );
+        if has_place_mark {
+            // The mark stands for the line too.
+            error_message = error_message.replace(&format!("{place_mark} on line 0"), &place_mark);
+        }
+        (error_message, has_place_mark)
+    }
+
     /// Whether a message of `message_level` would do anything: a handler
     /// takes it, or the level of `error_reporting` reports it.
     fn is_message_wanted(&self, message_level: i64) -> bool {
@@ -12574,7 +12922,12 @@ impl<'run> ScriptInterpreter<'run> {
                 self.run_entered_call(function_block, true)
             } else {
                 self.slot_cells.pop();
-                self.call_found_function(function_number, argument_values.into())
+                let call_rule = self
+                    .find_handler_caller(instruction_item)
+                    .map_or(CallRule::InternalCall, |(is_strict, _)| {
+                        CallRule::create_code(is_strict)
+                    });
+                self.call_found_function(function_number, argument_values.into(), call_rule)
             };
             self.shared_world.borrow_mut().handler_depth -= 1;
             self.shown_call_place = None;
@@ -12599,6 +12952,7 @@ impl<'run> ScriptInterpreter<'run> {
         &mut self,
         mut function_number: i64,
         mut argument_values: Vec<ScriptValue>,
+        call_rule: CallRule,
     ) -> Result<ScriptValue, InstructionFailure> {
         while function_number == USER_CALL_FUNCTION && !argument_values.is_empty() {
             let name_value = argument_values.remove(0);
@@ -12615,9 +12969,9 @@ impl<'run> ScriptInterpreter<'run> {
         if function_number >= OUTSIDE_FUNCTION_BASE {
             let lower_name =
                 self.outside_name_items[(function_number - OUTSIDE_FUNCTION_BASE) as usize].clone();
-            return self.call_outside_function(&lower_name, argument_values);
+            return self.call_outside_function(&lower_name, argument_values, call_rule);
         }
-        self.call_function_now(function_number as u32, argument_values)
+        self.call_function_now(function_number as u32, argument_values, call_rule)
     }
 
     /// Prints the warnings a function for the end left with no place
@@ -12640,7 +12994,11 @@ impl<'run> ScriptInterpreter<'run> {
             .and_then(|function_number| {
                 let function_number = function_number.expect("a function for the end exists");
                 is_own_call = function_number < 0 && function_number != USER_CALL_FUNCTION;
-                self.call_found_function(function_number, shutdown_call.argument_values)
+                self.call_found_function(
+                    function_number,
+                    shutdown_call.argument_values,
+                    CallRule::InternalCall,
+                )
             });
         match call_result {
             Ok(_) => self.print_messages_unplaced(),
@@ -12662,6 +13020,7 @@ impl<'run> ScriptInterpreter<'run> {
                         call_text: call_frame,
                     }],
                     added_level: u32::MAX,
+                    has_place_mark: false,
                 })))
             }
             Err(exit_failure @ InstructionFailure::ExitCalled(_)) => {
@@ -12822,12 +13181,20 @@ impl<'run> ScriptInterpreter<'run> {
         };
         let file_path =
             String::from(self.find_place_file(block_index, instruction_place.inline_site));
+        let mut has_place_mark = false;
         let thrown_error = match instruction_failure {
             InstructionFailure::RunStopped(RunStop::PhpFatal(mut fatal_report)) => {
                 // From an interpreter inside this one's instruction: the
                 // calls it can't place are this instruction's, and this
                 // one's own frames follow.
                 if fatal_report.added_level != self.nesting_level {
+                    if core::mem::take(&mut fatal_report.has_place_mark) {
+                        fatal_report.error_message = fatal_report.error_message.replacen(
+                            char::from(CALL_PLACE_MARK),
+                            &format!("{file_path} on line {line_number}"),
+                            1,
+                        );
+                    }
                     // `call_user_func` with names called a function outside
                     // the program: PHP shows both calls.
                     let user_frame = match fatal_report.frame_items.last() {
@@ -12890,6 +13257,30 @@ impl<'run> ScriptInterpreter<'run> {
                     error_place: declared_place,
                 })
             }
+            InstructionFailure::TypeRefused(refused_type) => {
+                let error_message;
+                (error_message, has_place_mark) = self.describe_refused_type(
+                    *refused_type,
+                    (block_index, instruction_place.inline_site),
+                );
+                Box::new(ThrownError {
+                    thrown_class: Some(ThrownClass::TypeError),
+                    error_message,
+                    call_frame: None,
+                    error_place: None,
+                })
+            }
+            InstructionFailure::ArgumentMissing(argument_count) => {
+                let error_message;
+                (error_message, has_place_mark) =
+                    self.describe_missing_argument(block_index, argument_count);
+                Box::new(ThrownError {
+                    thrown_class: Some(ThrownClass::ArgumentCountError),
+                    error_message,
+                    call_frame: None,
+                    error_place: None,
+                })
+            }
             InstructionFailure::OperationFailed(operation_failure) => {
                 let mut error_message = String::new();
                 let _ = operation_failure.write_message(&mut error_message);
@@ -12938,6 +13329,7 @@ impl<'run> ScriptInterpreter<'run> {
             error_place: error_place.unwrap_or_else(|| (file_path.clone(), line_number)),
             frame_items: Vec::new(),
             added_level: self.nesting_level,
+            has_place_mark,
         });
         // A function declared again at the top level of a file is an error
         // of PHP's compiler, in the file an include reads: that include is
@@ -13091,6 +13483,15 @@ impl<'run> ScriptInterpreter<'run> {
             let frame_layout = bytecode_program.frame_items[frame_index];
             let mut argument_values =
                 callee_cells[..parameter_count.min(callee_cells.len())].to_vec();
+            // Too few values: those the call gave.
+            if bytecode_program.few_block_items[function_index]
+                == Some(call_record.read_callee_block() as usize)
+            {
+                let given_count = argument_values
+                    .iter()
+                    .position(|argument_value| matches!(argument_value, ScriptValue::NoValue));
+                argument_values.truncate(given_count.unwrap_or(argument_values.len()));
+            }
             // A parameter the function took the value of away.
             for argument_value in &mut argument_values {
                 if matches!(argument_value, ScriptValue::NoValue) {
@@ -13152,14 +13553,33 @@ impl<'run> ScriptInterpreter<'run> {
     }
 
     /// The call of `call_user_func` that `code_instruction` makes, when it
-    /// gives values by name, as a stack trace shows it: such a call is one
-    /// of its own, where PHP makes the others the function's it names.
+    /// gives values by name or finds that function by name, as a stack
+    /// trace shows it: such a call is one of its own, where PHP makes the
+    /// others the function's it names.
     /// `caller_cells` are the slots of the frame that makes it.
     fn describe_user_call(
         &self,
         code_instruction: CodeInstruction,
         caller_cells: &[ScriptValue],
     ) -> Option<String> {
+        if let CodeInstruction::CallFound {
+            callee_slot,
+            argument_slot,
+            argument_count,
+            ..
+        } = code_instruction
+            && matches!(
+                caller_cells[callee_slot as usize],
+                ScriptValue::IntegerNumber(USER_CALL_FUNCTION)
+            )
+        {
+            // `call_user_func` that a call by name finds.
+            let argument_range = argument_slot as usize..(argument_slot + argument_count) as usize;
+            return Some(create_call_frame(
+                "call_user_func",
+                &caller_cells[argument_range],
+            ));
+        }
         let CodeInstruction::CallNamed {
             callee_slot,
             argument_slot,
@@ -13715,8 +14135,8 @@ pub(crate) fn call_eval_function(
     eval_host: &mut dyn EvalHost,
     shared_world: &Rc<RefCell<SharedWorld>>,
     random_seed: u64,
-    lower_name: &[u8],
-    argument_values: Vec<ScriptValue>,
+    (lower_name, argument_values): (&[u8], Vec<ScriptValue>),
+    call_rule: CallRule,
 ) -> Result<ScriptValue, InstructionFailure> {
     let (prepared_program, function_index) = shared_world
         .borrow()
@@ -13737,7 +14157,8 @@ pub(crate) fn call_eval_function(
     nested_interpreter.arrived_program = Some(&prepared_program);
     // Its declaration ran, which may not be at the top level.
     nested_interpreter.function_switch_items[function_index as usize] = true;
-    let call_result = nested_interpreter.call_function_now(function_index, argument_values);
+    let call_result =
+        nested_interpreter.call_function_now(function_index, argument_values, call_rule);
     let flush_result = nested_interpreter.flush_to_host();
     shared_world.borrow_mut().nesting_depth -= 1;
     flush_result.map_err(InstructionFailure::RunStopped)?;
@@ -13977,6 +14398,7 @@ impl EvalHost for ScriptInterpreter<'_> {
         &mut self,
         lower_name: &[u8],
         argument_values: Vec<ScriptValue>,
+        call_rule: CallRule,
     ) -> Result<ScriptValue, InstructionFailure> {
         let function_name_map = self.function_name_map.get_or_insert_with(|| {
             Box::new(create_function_name_map(
@@ -13986,9 +14408,9 @@ impl EvalHost for ScriptInterpreter<'_> {
         });
         match find_switched_function(function_name_map, &self.function_switch_items, lower_name) {
             Some(function_number) if function_number >= 0 => {
-                self.call_function_now(function_number as u32, argument_values)
+                self.call_function_now(function_number as u32, argument_values, call_rule)
             }
-            _ => self.call_outside_function(lower_name, argument_values),
+            _ => self.call_outside_function(lower_name, argument_values, call_rule),
         }
     }
 }

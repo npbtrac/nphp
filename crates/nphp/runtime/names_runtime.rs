@@ -22,6 +22,9 @@ mod text_heap;
 #[path = "../src/value_rules.rs"]
 #[allow(dead_code)]
 mod value_rules;
+#[path = "../src/value_types.rs"]
+#[allow(dead_code)]
+mod value_types;
 #[path = "../src/script_clock.rs"]
 #[allow(dead_code)]
 mod script_clock;

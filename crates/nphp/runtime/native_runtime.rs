@@ -26,6 +26,9 @@ mod text_heap;
 #[path = "../src/value_rules.rs"]
 #[allow(dead_code)]
 mod value_rules;
+#[path = "../src/value_types.rs"]
+#[allow(dead_code)]
+mod value_types;
 #[path = "../src/script_clock.rs"]
 #[allow(dead_code)]
 mod script_clock;
@@ -62,6 +65,9 @@ mod runtime_support;
 #[path = "site_places.rs"]
 #[allow(dead_code)]
 mod site_places;
+#[path = "call_places.rs"]
+#[allow(dead_code)]
+mod call_places;
 #[path = "stop_reports.rs"]
 mod stop_reports;
 
@@ -76,7 +82,7 @@ use text_heap::TextBlock;
 use php_messages::{E_WARNING, NoticeList, ValueNotice};
 use value_cells::{
     ValueCell, copy_cell, find_heap_state, is_same_view, keep_message, keep_notices, release_value,
-    view_cell, view_text_pair, write_failure,
+    view_cell, view_text_pair, write_failure, write_text,
 };
 use value_rules::{
     ArgumentSpot, ArithmeticOperator, NumberValue, OperationFailure, StepDirection, StepOutcome,
@@ -400,33 +406,6 @@ unsafe fn write_character(target_cell: *mut ValueCell, text_byte: u8) -> u64 {
         }
         write_text(target_cell, &[text_byte])
     }
-}
-
-/// Puts a new string in a cell. 0, or the length of the message of why it
-/// fails.
-///
-/// # Safety
-/// `target_cell` is a cell of the program's memory, and `text_bytes` are
-/// not those of the string it holds.
-unsafe fn write_text(target_cell: *mut ValueCell, text_bytes: &[u8]) -> u64 {
-    // Safety: the block holds `text_bytes.len()` bytes.
-    unsafe {
-        let text_block = text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64);
-        if text_block.is_null() {
-            return write_failure(crate::script_memory::find_text_failure());
-        }
-        core::ptr::copy_nonoverlapping(
-            text_bytes.as_ptr(),
-            text_heap::find_text_bytes(text_block),
-            text_bytes.len(),
-        );
-        release_value(target_cell);
-        (*target_cell) = ValueCell {
-            cell_payload: text_block as u64,
-            cell_tag: u64::from(TEXT_TAG),
-        };
-    }
-    0
 }
 
 /// `target = null`.
