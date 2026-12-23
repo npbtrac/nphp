@@ -124,7 +124,10 @@ script is read:
 - **one declaration, on from the start** (the top level of the script's
   own file): the call goes to it with no check, as before;
 - **one declaration that a run may not reach**: the call goes to it, and
-  `StartCall` checks its one switch first;
+  `StartCall` checks its one switch first. In interpreter mode that is
+  one step (`CheckDeclared`) before the same one-step call other
+  functions have, and a function that calls itself checks nothing: it
+  runs, so it is on. Its body is never copied into the caller;
 - **several declarations of the name**, or a script with `eval` or an
   include by a worked-out path, which can bring one: the call finds the
   function by its name, as `$name()` does, with the same lists of names

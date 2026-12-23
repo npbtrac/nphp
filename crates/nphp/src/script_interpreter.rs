@@ -715,7 +715,10 @@ fn prepare_bytecode(
                 bytecode_program.frame_items[code_block.frame_index].variable_count;
             let mut run_instruction_items = create_run_block(
                 instruction_items,
-                variable_count,
+                (
+                    variable_count,
+                    bytecode_program.frame_items[code_block.frame_index].function_index,
+                ),
                 &direct_call_items,
                 joined_range.clone(),
             );
@@ -834,9 +837,6 @@ fn add_light_program(
     light_program.found_entry_items = (0..script_program.function_items.len())
         .map(|function_index| {
             let function_block = bytecode_program.function_block_items[function_index]?;
-            if !bytecode_program.function_start_items[function_index] {
-                return None;
-            }
             let frame_layout = &bytecode_program.frame_items
                 [bytecode_program.block_items[function_block].frame_index];
             if frame_layout.argument_list_slot.is_some()
@@ -3246,6 +3246,10 @@ enum RunInstruction {
     /// [`CodeInstruction::PassArgument`]s of a call a
     /// [`RunInstruction::CallDirect`] makes at its FinishCall.
     SkipStep,
+    /// The [`CodeInstruction::StartCall`] of a function that isn't on from
+    /// the script's start, before the [`RunInstruction::CallDirect`] that
+    /// makes the call: stops the script when its declaration has not run.
+    CheckDeclared { function_index: u32 },
     /// The [`CodeInstruction::PassArgument`] of a variable past the
     /// parameters of a call a [`RunInstruction::CallDirect`] makes at its
     /// FinishCall: dropped, after PHP's warning when it has no value.
@@ -4256,11 +4260,13 @@ struct DirectCall {
     /// that asks for its call's values (`func_get_arg`); those past its
     /// parameters are kept at the frame's end.
     kept_count_slot: Option<u32>,
+    /// Whether it exists from the script's start. A call of any other
+    /// checks its switch first ([`RunInstruction::CheckDeclared`]).
+    is_on_from_start: bool,
 }
 
 /// For each function, by index, what a direct call needs: `None` for a
-/// function no file declares or an included file's, which a call must
-/// check.
+/// function no file declares.
 fn find_direct_calls(
     script_program: &ScriptProgram,
     bytecode_program: &BytecodeProgram,
@@ -4268,9 +4274,6 @@ fn find_direct_calls(
     (0..script_program.function_items.len())
         .map(|function_index| {
             let function_block = bytecode_program.function_block_items[function_index]?;
-            if !bytecode_program.function_start_items[function_index] {
-                return None;
-            }
             let frame_index = bytecode_program.block_items[function_block].frame_index;
             Some(DirectCall {
                 function_block: function_block as u32,
@@ -4278,6 +4281,7 @@ fn find_direct_calls(
                 parameter_count: bytecode_program
                     .find_parameter_count(script_program, function_index as u32),
                 kept_count_slot: bytecode_program.frame_items[frame_index].argument_list_slot,
+                is_on_from_start: bytecode_program.function_start_items[function_index],
             })
         })
         .collect()
@@ -7496,6 +7500,14 @@ impl<'run> ScriptInterpreter<'run> {
                     self.write_by_name(name_operand, source_operand, frame_index)
                 }
                 RunInstruction::SkipStep => go_next!(),
+                RunInstruction::CheckDeclared { function_index } => {
+                    if self.function_switch_items[function_index as usize] {
+                        go_next!()
+                    }
+                    Err(InstructionFailure::CallFailed(
+                        CallFailure::UndefinedFunction,
+                    ))
+                }
                 RunInstruction::CheckArgument { slot_index } => {
                     if matches!(self.slot_cells[slot_index as usize], ScriptValue::NoValue) {
                         let pass_index = find_next_index!() - 1;
@@ -15619,10 +15631,12 @@ fn mark_light_calls(
     }
 }
 
+/// The steps of a block whose frame has `variable_count` variables, in
+/// the body of `running_function`, if any.
 #[inline(never)]
 fn create_run_block(
     instruction_items: &[CodeInstruction],
-    variable_count: u32,
+    (variable_count, running_function): (u32, Option<usize>),
     direct_call_items: &[Option<DirectCall>],
     joined_range: Range<usize>,
 ) -> Box<[RunInstruction]> {
@@ -15710,7 +15724,8 @@ fn create_run_block(
     // they are passed one after the other, at its StartCall, and the
     // PassArgument and FinishCall stay, to explain a failure; nothing
     // jumps to them. When values are worked out between, at its
-    // FinishCall, and the StartCall and PassArguments do nothing.
+    // FinishCall, and the StartCall and PassArguments do nothing. For a
+    // function that a run may not declare, the StartCall is a check.
     let has_direct_calls = direct_call_items.iter().any(Option::is_some);
     for (finish_index, code_instruction) in instruction_items.iter().enumerate() {
         if !has_direct_calls {
@@ -15721,8 +15736,16 @@ fn create_run_block(
             && let Some(found_call) =
                 find_direct_call(instruction_items, finish_index, direct_call, variable_count)
         {
+            // A function that runs is on: its calls of itself look no more.
+            let start_step = if direct_call.is_on_from_start
+                || running_function == Some(function_index as usize)
+            {
+                RunInstruction::SkipStep
+            } else {
+                RunInstruction::CheckDeclared { function_index }
+            };
             if found_call.is_worked_out {
-                run_instruction_items[found_call.start_index] = RunInstruction::SkipStep;
+                run_instruction_items[found_call.start_index] = start_step;
                 for (argument_index, &pass_index) in found_call.pass_indexes
                     [..found_call.pass_count]
                     .iter()
@@ -15750,8 +15773,13 @@ fn create_run_block(
                 }
                 run_instruction_items[call_index] = found_call.direct_instruction;
                 run_instruction_items[finish_index] = found_call.direct_instruction;
-            } else {
+            } else if start_step == RunInstruction::SkipStep {
                 run_instruction_items[found_call.start_index] = found_call.direct_instruction;
+            } else {
+                // The step after it is of the same call, which a check
+                // that fails never reaches.
+                run_instruction_items[found_call.start_index] = start_step;
+                run_instruction_items[found_call.start_index + 1] = found_call.direct_instruction;
             }
         }
     }
@@ -17847,7 +17875,7 @@ mod script_interpreter_tests {
         let joined_range = 0..instruction_items.len();
         let mut run_block = create_run_block(
             instruction_items,
-            variable_count,
+            (variable_count, None),
             direct_call_items,
             joined_range.clone(),
         );
