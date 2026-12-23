@@ -536,6 +536,9 @@ struct JoinedCompare {
     comparison_operator: ComparisonOperator,
     jump_when: bool,
     target_index: u32,
+    /// The slot the comparison's result is written to, when the
+    /// instruction after the join is no jump.
+    value_slot: Option<u32>,
 }
 
 /// The [`JoinedCompare`] at `join_index`, which [`find_once_read_texts`]
@@ -562,20 +565,46 @@ fn find_joined_compare(
         }
         _ => return None,
     };
-    let CodeInstruction::JumpIfCompare {
-        comparison_operator:
-            comparison_operator @ (ComparisonOperator::IsEqual
+    let (comparison_operator, left_operand, right_operand, jump_when, target_index, value_slot) =
+        match *instruction_items.get(join_index + 1)? {
+            CodeInstruction::JumpIfCompare {
+                comparison_operator,
+                jump_when,
+                left_operand,
+                right_operand,
+                target_index,
+            } => (
+                comparison_operator,
+                left_operand,
+                right_operand,
+                jump_when,
+                target_index,
+                None,
+            ),
+            CodeInstruction::CompareValues {
+                comparison_operator,
+                target_slot,
+                left_operand,
+                right_operand,
+            } => (
+                comparison_operator,
+                left_operand,
+                right_operand,
+                true,
+                join_index as u32 + 2,
+                Some(target_slot),
+            ),
+            _ => return None,
+        };
+    if !matches!(
+        comparison_operator,
+        ComparisonOperator::IsEqual
             | ComparisonOperator::NotEqual
             | ComparisonOperator::IsIdentical
-            | ComparisonOperator::NotIdentical),
-        jump_when,
-        left_operand,
-        right_operand,
-        target_index,
-    } = *instruction_items.get(join_index + 1)?
-    else {
+            | ComparisonOperator::NotIdentical
+    ) {
         return None;
-    };
+    }
     let join_operand = ValueOperand::SlotValue(join_slot);
     let other_operand = match (left_operand == join_operand, right_operand == join_operand) {
         (true, false) => right_operand,
@@ -621,6 +650,7 @@ fn find_joined_compare(
         comparison_operator,
         jump_when,
         target_index,
+        value_slot,
     })
 }
 
@@ -4807,8 +4837,9 @@ impl NativeCompiler<'_> {
 
     /// `target = '<text>' . $right` when the right side is a whole number:
     /// the runtime writes over the target's string if it can (one only it
-    /// holds, in a block of the size the new one takes), then on to
-    /// `joined_label`; on to the join as written otherwise.
+    /// holds, in a block of the size the new one takes) or makes a new
+    /// one, then on to `joined_label`; on to the join as written
+    /// otherwise.
     fn emit_number_join(
         &mut self,
         target_slot: u32,
@@ -4823,8 +4854,6 @@ impl NativeCompiler<'_> {
         let general_label = self.code_assembler.create_label();
         let assembler = &mut self.code_assembler;
         assembler.emit_compare_byte(find_tag_field(self.slot_base, right_slot), INTEGER_TAG);
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
-        assembler.emit_compare_byte(find_tag_field(self.slot_base, target_slot), TEXT_TAG);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
         assembler.emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, target_slot));
         assembler.emit_load_address(RSI_REGISTER, left_offset);
@@ -4984,6 +5013,13 @@ impl NativeCompiler<'_> {
         assembler.emit_call_address(NPHP_COMPARE_PARTS_ADDRESS);
         assembler.emit_compare_constant(RAX_REGISTER, NOT_COMPARED as i32);
         assembler.emit_jump_if(EQUAL_CONDITION, written_label);
+        if let Some(value_slot) = joined_compare.value_slot {
+            self.emit_store_boolean(value_slot);
+            let assembler = &mut self.code_assembler;
+            assembler.emit_jump(after_label);
+            assembler.place_label(written_label);
+            return;
+        }
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(
             if joined_compare.jump_when {
@@ -6031,6 +6067,37 @@ impl NativeCompiler<'_> {
             }
             self.code_assembler.emit_jump(done_label);
             self.code_assembler.place_label(general_label);
+        }
+        // A part of a join that is a whole number or a string: itself.
+        if let (CastKind::JoinedPart, ValueOperand::SlotValue(source_slot)) =
+            (cast_kind, source_operand)
+            && source_slot != target_slot
+        {
+            self.emit_value_check(source_slot, block_index, read_line);
+            let general_label = self.code_assembler.create_label();
+            let store_label = self.code_assembler.create_label();
+            let source_field = find_cell_field(self.slot_base, source_slot);
+            let tag_field = find_tag_field(self.slot_base, source_slot);
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_memory(RCX_REGISTER, tag_field);
+            assembler.emit_load_memory(RAX_REGISTER, source_field);
+            assembler.emit_bytes(&[0x80, 0xF9, INTEGER_TAG]); // cmp cl, imm8
+            assembler.emit_jump_if(EQUAL_CONDITION, store_label);
+            assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, imm8
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            // One use more of the string, unless the program never frees it.
+            const _: () = assert!(STATIC_COUNT == u64::MAX);
+            assembler.emit_bytes(&[0x48, 0x83, 0x38, 0xFF]); // cmp qword [rax], -1
+            assembler.emit_jump_if(EQUAL_CONDITION, store_label);
+            assembler.emit_bytes(&[0x48, 0xFF, 0x00]); // inc qword [rax]
+            assembler.place_label(store_label);
+            self.emit_pair_release(target_slot, (RAX_REGISTER, RCX_REGISTER));
+            let slot_base = self.slot_base;
+            let assembler = &mut self.code_assembler;
+            assembler.emit_store_memory(find_cell_field(slot_base, target_slot), RAX_REGISTER);
+            assembler.emit_store_memory(find_tag_field(slot_base, target_slot), RCX_REGISTER);
+            assembler.emit_jump(done_label);
+            assembler.place_label(general_label);
         }
         self.emit_operand_address(
             bytecode_program,
