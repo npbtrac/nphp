@@ -63,6 +63,7 @@ Zend/tests/match/040.phpt
 Zend/tests/match/041.phpt
 Zend/tests/match/047.phpt
 Zend/tests/match/match_of_phi_optimization.phpt
+Zend/tests/named_params/defaults.phpt
 Zend/tests/oct_overflow_char.phpt
 Zend/tests/offset_assign.phpt
 Zend/tests/offsets/gh20194.phpt
@@ -86,6 +87,7 @@ ext/opcache/tests/bug75255.phpt
 ext/opcache/tests/bug77058.phpt
 ext/opcache/tests/bug77310_1.phpt
 ext/opcache/tests/jit/gh15972.phpt
+ext/opcache/tests/jmp_elim_002.phpt
 ext/opcache/tests/jmpz_jmp_elim.phpt
 ext/opcache/tests/opt/dce_011.phpt
 ext/opcache/tests/range_inference_hang.phpt
@@ -132,6 +134,7 @@ tests/lang/026.phpt
 tests/lang/027.phpt
 tests/lang/033.phpt
 tests/lang/bison1.phpt
+tests/lang/bug25922.phpt
 tests/lang/bug35382.phpt
 tests/lang/bug44654.phpt
 tests/lang/comments.phpt

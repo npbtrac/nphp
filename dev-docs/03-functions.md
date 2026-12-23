@@ -36,6 +36,9 @@ echo add_twice(1, 2), "\n";
   circle, each call with its own variables, at least 100,000 calls deep
   (as deep as the memory limit allows, as in PHP; up to 4,000,000 with
   no limit).
+- A parameter can have a default value, and a call can give values by the
+  names of the parameters
+  ([below](#default-values-and-arguments-given-by-name)).
 
 Refused before the script runs, with the file and the line:
 
@@ -46,7 +49,7 @@ Refused before the script runs, with the file and the line:
 | a call to a function no file declares and that PHP has | `not supported: the function "strlen()" (only rand() and the functions the script declares are)` |
 | `return` outside a function | `not supported: "return" outside a function` |
 | one function declared in two files (PHP stops when the second file's include runs) | `not supported: the function f() declared in two files` |
-| a declaration inside `if`, a loop or a function, a function without a name (`function () {}`, `fn () =>`), default values, types, `&`, `...`, named arguments | `not supported: ...` |
+| a declaration inside `if`, a loop or a function, a function without a name (`function () {}`, `fn () =>`), types, `&`, `...` in a declaration and in a call | `not supported: ...` |
 
 Stopped while it runs, as PHP stops, in both modes:
 
@@ -54,12 +57,62 @@ Stopped while it runs, as PHP stops, in both modes:
 |---|---|
 | a call to a function no file declares and PHP doesn't have, or to an included file's function before its `include` has run | `error: call to undefined function f()` |
 | a file that declares a function included a second time (by the script or by a function) | `error: cannot redeclare function f()`, with the declaration's file and line |
-| fewer arguments than parameters | `error: too few arguments to function f(), 1 passed and exactly 2 expected` |
+| no value for a parameter with no default value | PHP's `ArgumentCountError`: `Too few arguments to function f(), 1 passed in ... and exactly 2 expected` (`at least 2` when others have default values), or `f(): Argument #1 ($a) not passed` for one left out before a value given by name |
+| a name the function has no parameter of, or of one that has a value already | PHP's `Error`: `Unknown named parameter $size`, `Named parameter $size overwrites previous argument` |
 | calls that pass the memory limit (a function that calls itself without end, under PHP's built-in `128M`) | PHP's `Fatal error: Allowed memory size of 134217728 bytes exhausted`, with the call that ran (epic 16, story 5) |
 | with no memory limit or a very high one: calls nested deeper than 4,000,000 levels | `error: calls nested deeper than 4000000 levels, in f()` |
 | with no memory limit or a very high one: calls whose variables would take more than 1 GiB together (3,000 variables a call stop it at about 21,000 calls) | `error: calls nested so deep that their variables take more than 1024 MiB, in f()` |
 
 More arguments than parameters are worked out and dropped, as PHP does.
+
+### Default values and arguments given by name
+
+Epic 19 (#129), story 1:
+
+```php
+<?php
+const PAGE_SIZE = 10;
+function show_list($title, $size = PAGE_SIZE * 2, $items = []) {
+    return "$title: $size, " . count($items);
+}
+echo show_list('all'), "\n";                       // all: 20, 0
+echo show_list(items: [1, 2], title: 'two'), "\n"; // two: 20, 2
+```
+
+- A default value is what PHP can work out from numbers, strings, arrays,
+  constants and operators. It is worked out when a call needs it, after
+  the call's own values: a constant can be made after the function is
+  declared, and one that doesn't exist stops only the call that needs it,
+  inside the function, as in PHP.
+- A parameter with a default value before one with none must be given a
+  value all the same. PHP says so with a deprecation when it reads the
+  file, and so does nphp.
+- Values with names come after those without, in any order; they are
+  worked out in the order they are written. The names are those of the
+  function called, compared letter by letter.
+- `func_num_args()` counts up to the last parameter the call gives a
+  value, and `func_get_arg()` gives a default value for one left out
+  before it, as in PHP.
+- `$name(size: 3)` and `call_user_func($name, size: 3)` find the parameters
+  when they run. nphp's own functions take the names PHP gives their
+  parameters: `function_parameter_test` calls each one by the names PHP's
+  Reflection gives.
+- `func_num_args()` and `func_get_arg()` with a wrong name are refused
+  before the script runs; `...` is refused until epic 18, story 5.
+
+How it works: each parameter with a default value has steps at the start
+of the function's block, which give it one when the call didn't.
+`FillParameter` gives a value written in the script; `StartDefault`, the
+steps that work a value out, and `KeepDefault` do it for the others, and
+keep a value made of constants, when it is no string and no array, for the
+next call. A call of a function known when the script is read puts each value at its
+parameter's place then, and passes the written default values it leaves
+out, so it costs what a call with no names does. A call of a function
+found by its name checks each name once its value is worked out
+(`CheckName`), then puts the values in their places (`CallNamed`).
+
+A parameter is a record of its own (`FunctionParameter` in
+`script_program.rs`), with its default value and its line.
 
 ## How a call works
 
@@ -157,7 +210,8 @@ if the `if` held that test; `add_scaled()` puts its sum straight into
   Script 4 is still copied;
 - its body reads no variable before giving it a value, so no failure
   names one of its variables;
-- the call passes one value for each parameter.
+- the call passes one value for each parameter, or leaves out only those
+  whose default value is written in the script.
 
 A parameter the body never changes reads the value passed where it is,
 when nothing can change that value before the body runs (a constant, a
