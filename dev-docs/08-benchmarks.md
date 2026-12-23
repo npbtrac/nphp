@@ -16,7 +16,7 @@ be greedy"); the rules are in
 
 Until then the whole scripts had 80% and 50% of PHP's time and 25% of its
 memory, but for `script-overall.php`. The tables were recorded on
-Dec 23, 2026, at the end of epic 17 (#127), on an Intel i5-10400 with
+Dec 23, 2026, after story 2 of epic 18 (#128), on an Intel i5-10400 with
 other programs running (a browser, an editor), against PHP 8.5.14 run as
 `php -n` (no OPcache, no JIT). Output goes to `/dev/null`.
 
@@ -59,20 +59,25 @@ other programs running (a browser, an editor), against PHP 8.5.14 run as
 
 | Script | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 1,003 ms, 16,901 KiB | 279 ms (27.8%), 2,021 KiB (12.0%) | 102 ms (10.2%), 177 KiB (1.0%) |
-| `script-epic-12.php` | 2,365 ms, 16,879 KiB | 356 ms (15.1%), 2,145 KiB (12.7%) | 127 ms (5.4%), 241 KiB (1.4%) |
-| `script-epic-12-include.php` (100 files, each included once) | 9.9 ms, 17,219 KiB | 3.74 ms (37.8%), 3,045 KiB (17.7%) | 2.00 ms (20.2%), 1,699 KiB (9.9%) |
-| `script-epic-13.php` | 5,468 ms, 17,131 KiB | 1,087 ms (19.9%), 2,411 KiB (14.1%) | 628 ms (11.5%), 365 KiB (2.1%) |
-| `script-epic-14.php` | 3,071 ms, 17,040 KiB | 620 ms (20.2%), 2,276 KiB (13.4%) | 256 ms (8.3%), 277 KiB (1.6%) |
-| `script-epic-15.php` | 6,780 ms, 17,043 KiB | 1,386 ms (20.4%), 2,560 KiB (15.0%) | 1,038 ms (15.3%), 1,327 KiB (7.8%) |
-| `script-epic-16.php` | 8,950 ms, 17,099 KiB | 1,870 ms (20.9%), 2,497 KiB (14.6%) | 797 ms (8.9%), 517 KiB (3.0%) |
-| `script-epic-17.php` | 3,937 ms, 17,189 KiB | 1,305 ms (33.2%), 2,457 KiB (14.3%) | 553 ms (14.1%), 637 KiB (3.7%) |
-| `script-overall.php` | 4,660 ms, 17,241 KiB | 1,561 ms (33.5%), 2,452 KiB (14.2%) | 627 ms (13.4%), 524 KiB (3.0%) |
+| `script-epic-12.php`, only numbers and loops | 1,010 ms, 16,760 KiB | 283 ms (28.0%), 2,071 KiB (12.4%) | 104 ms (10.3%), 161 KiB (1.0%) |
+| `script-epic-12.php` | 2,352 ms, 16,839 KiB | 359 ms (15.3%), 2,195 KiB (13.0%) | 122 ms (5.2%), 227 KiB (1.3%) |
+| `script-epic-12-include.php` (100 files, each included once) | 10.9 ms, 17,101 KiB | 3.69 ms (33.8%), 3,029 KiB (17.7%) | 1.94 ms (17.8%), 1,683 KiB (9.8%) |
+| `script-epic-13.php` | 5,380 ms, 17,029 KiB | 1,096 ms (20.4%), 2,649 KiB (15.6%) | 641 ms (11.9%), 344 KiB (2.0%) |
+| `script-epic-14.php` | 3,053 ms, 16,929 KiB | 627 ms (20.5%), 2,579 KiB (15.2%) | 255 ms (8.4%), 263 KiB (1.6%) |
+| `script-epic-15.php` | 6,770 ms, 16,944 KiB | 1,383 ms (20.4%), 2,867 KiB (16.9%) | 1,049 ms (15.5%), 1,244 KiB (7.3%) |
+| `script-epic-16.php` | 9,132 ms, 16,932 KiB | 1,888 ms (20.7%), 2,611 KiB (15.4%) | 829 ms (9.1%), 501 KiB (3.0%) |
+| `script-epic-17.php` | 3,954 ms, 17,024 KiB | 1,308 ms (33.1%), 2,761 KiB (16.2%) | 565 ms (14.3%), 625 KiB (3.7%) |
+| `script-epic-18.php` | 1,937 ms, 17,044 KiB | 1,932 ms (**99.7%**), 2,507 KiB (14.7%) | 1,014 ms (**52.4%**), 460 KiB (2.7%) |
+| `script-overall.php` | 4,990 ms, 17,208 KiB | 2,098 ms (42.0%), 2,675 KiB (15.5%) | 918 ms (18.4%), 531 KiB (3.1%) |
 
-Every script meets its limits. The nearest is `include` compiled, at
-9.9% of PHP's memory against 10%; in CI's image PHP holds more (about
-24,700 KiB), so there every limit has more room. Measured by
-`php_comparison_test` (3 rounds) at the end of epic 17. Before
+Every script meets its limits but `script-epic-18.php`: arrays give
+PHP's output and hold little memory, but take as long as PHP's in
+interpreter mode and half as long compiled. Its limits are the others',
+so the comparison test fails on it until improvement 18.1 (#231) makes
+arrays faster. The nearest of the others is `include` compiled, at 9.8%
+of PHP's memory against 10%; in CI's image PHP holds more (about 24,700
+KiB), so there every limit has more room. Measured by
+`php_comparison_test` (3 rounds) after story 2 of epic 18. Before
 improvement 16.1, `script-epic-16.php` took 5,341 ms in interpreter
 mode against PHP's 6,354 ms (84.0%), over its limit, and 2,918 ms
 compiled (45.9%); its lines in `script-overall.php` took it from 2,017
@@ -86,13 +91,13 @@ but measures neither time nor memory.
 
 In each table a share in **bold** misses its goal; "at the edge" is a
 time within 3 points of its goal, which one run on this machine can
-cross. Of 42 parts, 27 meet every goal, 9 meet them at the edge and 6
-miss one: all 33 of epics 12 to 16 meet theirs, and the 6 are new, of
-epic 17. Interpreted, `number-forms`, `assign-forms`, `colon-forms`,
-`value-casts` and `loop-jumps` take 52 to 58% of PHP's time (50%);
-compiled, `string-forms` and `value-casts` take 25.2% and 25.5% (25%).
-`script-epic-17.php`, with all its parts, meets every goal. All were
-measured on Dec 23, 2026, at the end of epic 17, with
+cross. Of 49 parts, 28 meet every goal, 7 meet them at the edge and 14
+miss one: all 7 of epic 18 (arrays), 6 of epic 17, and `calls-by-name` of
+epic 15, whose compiled time went from 23.5% to 25.0% (25%) with story 2
+of epic 18. Of epic 17, interpreted, `number-forms`, `assign-forms`,
+`colon-forms`, `value-casts` and `loop-jumps` take 50 to 54% of PHP's time
+(50%); compiled, `string-forms` and `value-casts` take 26% (25%). All were
+measured on Dec 23, 2026, after story 2 of epic 18, with
 nphp run from a copy outside `target/` (see below), 10 rounds each. A part no
 improvement touched used to move by up to 7%
 from one build to the next, as the code was laid out anew: on Dec 21,
@@ -200,73 +205,73 @@ take about 40% less than before 15.2.
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| `rand()` and `=` (`random-numbers.php`) | 157 ms, 16,896 KiB | 20.6 ms (13.1%), 1,748 KiB (10.3%) | 9.5 ms (6.0%), 128 KiB (0.8%) | met |
-| `+` in every case (`plus-sums.php`) | 528 ms, 16,924 KiB | 91.1 ms (17.3%), 1,740 KiB (10.3%) | 31.5 ms (6.0%), 148 KiB (0.9%) | met |
-| `++` (`plus-steps.php`) | 51.2 ms, 16,924 KiB | 18.4 ms (35.9%), 1,714 KiB (10.1%) | 4.4 ms (8.6%), 128 KiB (0.8%) | met |
-| `for` and `<` (`for-loops.php`) | 458 ms, 16,940 KiB | 190 ms (41.5%), 1,774 KiB (10.5%) | 74.2 ms (16.2%), 140 KiB (0.8%) | met |
-| `echo`, and text outside the tags (`echo-text.php`) | 878 ms, 16,902 KiB | 89.8 ms (10.2%), 1,878 KiB (11.1%) | 34.6 ms (3.9%), 196 KiB (1.2%) | met |
+| `rand()` and `=` (`random-numbers.php`) | 157 ms, 16,762 KiB | 22.0 ms (14.0%), 1,816 KiB (10.8%) | 9.8 ms (6.2%), 112 KiB (0.7%) | met |
+| `+` in every case (`plus-sums.php`) | 525 ms, 16,734 KiB | 93.2 ms (17.7%), 1,836 KiB (11.0%) | 31.3 ms (6.0%), 132 KiB (0.8%) | met |
+| `++` (`plus-steps.php`) | 51.0 ms, 16,732 KiB | 16.6 ms (32.5%), 1,802 KiB (10.8%) | 4.5 ms (8.9%), 112 KiB (0.7%) | met |
+| `for` and `<` (`for-loops.php`) | 455 ms, 16,742 KiB | 192 ms (42.2%), 1,914 KiB (11.4%) | 74.3 ms (16.3%), 124 KiB (0.7%) | met |
+| `echo`, and text outside the tags (`echo-text.php`) | 876 ms, 16,736 KiB | 93.4 ms (10.7%), 1,984 KiB (11.9%) | 35.6 ms (4.1%), 180 KiB (1.1%) | met |
 
 ### Epic 13: floats, strings, comparisons, `if`, `while` (`comparison/parts-epic-13/`)
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| `-`, `*`, `/`, `%`, `--` on whole numbers (`whole-operators.php`) | 142 ms, 16,942 KiB | 51.7 ms (36.3%), 1,838 KiB (10.8%) | 31.1 ms (21.8%), 144 KiB (0.8%) | met |
-| floats (`float-numbers.php`) | 200 ms, 16,950 KiB | 73.0 ms (36.5%), 1,890 KiB (11.2%) | 49.3 ms (24.6%), 144 KiB (0.8%) | compiled time at the edge |
-| strings and `.` (`string-joins.php`) | 950 ms, 16,952 KiB | 299 ms (31.5%), 1,920 KiB (11.3%) | 207 ms (21.8%), 208 KiB (1.2%) | met |
-| strings that are numbers (`numeric-strings.php`) | 211 ms, 17,000 KiB | 88.8 ms (42.0%), 1,792 KiB (10.5%) | 41.8 ms (19.8%), 140 KiB (0.8%) | met |
-| comparisons, `!`, `&&`, `\|\|` (`value-comparisons.php`) | 373 ms, 17,044 KiB | 177 ms (47.3%), 1,964 KiB (11.5%) | 73.2 ms (19.6%), 216 KiB (1.3%) | interpreted time at the edge |
-| `if`, `elseif`, `else` (`if-branches.php`) | 153 ms, 17,076 KiB | 54.8 ms (35.9%), 1,906 KiB (11.2%) | 26.4 ms (17.3%), 212 KiB (1.2%) | met |
-| `while` (`while-loops.php`) | 164 ms, 17,044 KiB | 68.0 ms (41.6%), 1,814 KiB (10.6%) | 32.2 ms (19.7%), 140 KiB (0.8%) | met |
-| `echo` with four values (`echo-values.php`) | 2,096 ms, 16,974 KiB | 183 ms (8.7%), 1,924 KiB (11.3%) | 104 ms (5.0%), 208 KiB (1.2%) | met |
+| `-`, `*`, `/`, `%`, `--` on whole numbers (`whole-operators.php`) | 142 ms, 16,844 KiB | 50.7 ms (35.7%), 1,892 KiB (11.2%) | 30.9 ms (21.8%), 128 KiB (0.8%) | met |
+| floats (`float-numbers.php`) | 200 ms, 16,920 KiB | 76.5 ms (38.2%), 1,954 KiB (11.5%) | 49.0 ms (24.5%), 124 KiB (0.7%) | compiled time at the edge |
+| strings and `.` (`string-joins.php`) | 956 ms, 16,844 KiB | 309 ms (32.3%), 2,040 KiB (12.1%) | 208 ms (21.8%), 192 KiB (1.1%) | met |
+| strings that are numbers (`numeric-strings.php`) | 212 ms, 16,782 KiB | 92.0 ms (43.3%), 1,878 KiB (11.2%) | 42.8 ms (20.1%), 124 KiB (0.7%) | met |
+| comparisons, `!`, `&&`, `\|\|` (`value-comparisons.php`) | 364 ms, 16,866 KiB | 172 ms (47.1%), 1,968 KiB (11.7%) | 74.5 ms (20.5%), 196 KiB (1.2%) | interpreted time at the edge |
+| `if`, `elseif`, `else` (`if-branches.php`) | 136 ms, 16,864 KiB | 52.5 ms (38.6%), 1,964 KiB (11.6%) | 26.4 ms (19.4%), 196 KiB (1.2%) | met |
+| `while` (`while-loops.php`) | 163 ms, 16,864 KiB | 65.1 ms (39.8%), 1,894 KiB (11.2%) | 32.2 ms (19.7%), 124 KiB (0.7%) | met |
+| `echo` with four values (`echo-values.php`) | 2,096 ms, 16,792 KiB | 196 ms (9.3%), 2,016 KiB (12.0%) | 109 ms (5.2%), 188 KiB (1.1%) | met |
 
 ### Epic 14: functions (`comparison/parts-epic-14/`)
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| calls with up to three values, a call in a call (`whole-calls.php`) | 165 ms, 16,936 KiB | 45.8 ms (27.7%), 1,928 KiB (11.4%) | 11.1 ms (6.7%), 152 KiB (0.9%) | met |
-| `return` of every type (`typed-returns.php`) | 283 ms, 17,054 KiB | 115 ms (40.6%), 1,962 KiB (11.5%) | 57.5 ms (20.3%), 156 KiB (0.9%) | met |
-| names in another case, extra values (`call-names.php`) | 240 ms, 16,968 KiB | 55.2 ms (23.0%), 1,952 KiB (11.5%) | 18.9 ms (7.9%), 156 KiB (0.9%) | met |
-| parameters are copies (`copied-parameters.php`) | 72.2 ms, 16,990 KiB | 25.3 ms (35.0%), 1,952 KiB (11.5%) | 4.5 ms (6.2%), 148 KiB (0.9%) | met |
-| functions that call themselves and each other (`recursive-calls.php`) | 341 ms, 16,976 KiB | 160 ms (46.9%), 1,962 KiB (11.6%) | 81.0 ms (23.8%), 152 KiB (0.9%) | compiled time at the edge |
-| `return` inside `if`, `while`, `for` (`inner-returns.php`) | 179 ms, 16,956 KiB | 76.7 ms (42.9%), 1,986 KiB (11.7%) | 29.1 ms (16.2%), 152 KiB (0.9%) | met |
-| `echo` with a call (`echo-call.php`) | 1,105 ms, 16,972 KiB | 112 ms (10.1%), 2,092 KiB (12.3%) | 59.0 ms (5.3%), 212 KiB (1.2%) | met |
+| calls with up to three values, a call in a call (`whole-calls.php`) | 164 ms, 16,838 KiB | 43.7 ms (26.7%), 2,162 KiB (12.8%) | 10.0 ms (6.1%), 136 KiB (0.8%) | met |
+| `return` of every type (`typed-returns.php`) | 283 ms, 16,872 KiB | 119 ms (41.9%), 2,138 KiB (12.7%) | 58.0 ms (20.5%), 136 KiB (0.8%) | met |
+| names in another case, extra values (`call-names.php`) | 241 ms, 16,804 KiB | 51.2 ms (21.3%), 2,132 KiB (12.7%) | 18.4 ms (7.6%), 140 KiB (0.8%) | met |
+| parameters are copies (`copied-parameters.php`) | 71.5 ms, 16,804 KiB | 26.1 ms (36.5%), 2,134 KiB (12.7%) | 4.4 ms (6.2%), 132 KiB (0.8%) | met |
+| functions that call themselves and each other (`recursive-calls.php`) | 336 ms, 16,792 KiB | 161 ms (47.8%), 2,112 KiB (12.6%) | 82.0 ms (24.4%), 136 KiB (0.8%) | interpreted time at the edge, compiled time at the edge |
+| `return` inside `if`, `while`, `for` (`inner-returns.php`) | 179 ms, 16,762 KiB | 71.8 ms (40.0%), 2,134 KiB (12.7%) | 29.3 ms (16.3%), 132 KiB (0.8%) | met |
+| `echo` with a call (`echo-call.php`) | 1,107 ms, 16,772 KiB | 121 ms (10.9%), 2,230 KiB (13.3%) | 61.8 ms (5.6%), 196 KiB (1.2%) | met |
 
 ### Epic 15: names, constants, `eval`, places (`comparison/parts-epic-15/`)
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| `function_exists`, `is_callable` (`function-checks.php`) | 222 ms, 16,960 KiB | 104 ms (46.6%), 1,962 KiB (11.6%) | 50.9 ms (22.9%), 334 KiB (2.0%) | compiled time at the edge |
-| `define`, `defined`, `constant` (`defined-constants.php`) | 297 ms, 16,994 KiB | 135 ms (45.3%), 2,004 KiB (11.8%) | 71.3 ms (24.0%), 340 KiB (2.0%) | compiled time at the edge |
-| `$$name`, `${...}` (`variables-by-name.php`) | 171 ms, 16,948 KiB | 79.4 ms (46.3%), 1,996 KiB (11.8%) | 41.1 ms (24.0%), 336 KiB (2.0%) | compiled time at the edge |
-| `$name()`, `call_user_func`, `func_get_arg` (`calls-by-name.php`) | 332 ms, 17,050 KiB | 158 ms (47.5%), 1,940 KiB (11.4%) | 78.1 ms (23.5%), 340 KiB (2.0%) | interpreted time at the edge, compiled time at the edge |
-| `eval` of new code, and its `return` (`eval-code.php`) | 2,058 ms, 16,956 KiB | 618 ms (30.1%), 2,254 KiB (13.3%) | 557 ms (27.1%), 1,212 KiB (7.1%) | compiled time at the edge |
-| `__FILE__`, `__DIR__`, `__LINE__` (`place-constants.php`) | 23.5 ms, 16,942 KiB | 8.8 ms (37.6%), 1,946 KiB (11.5%) | 4.4 ms (18.7%), 332 KiB (2.0%) | met |
-| `echo` with four values (`echo-values.php`) | 1,751 ms, 16,968 KiB | 121 ms (6.9%), 2,000 KiB (11.8%) | 66.1 ms (3.8%), 392 KiB (2.3%) | met |
+| `function_exists`, `is_callable` (`function-checks.php`) | 222 ms, 16,798 KiB | 104 ms (46.7%), 2,088 KiB (12.4%) | 50.8 ms (22.9%), 316 KiB (1.9%) | compiled time at the edge |
+| `define`, `defined`, `constant` (`defined-constants.php`) | 300 ms, 16,890 KiB | 135 ms (45.1%), 2,106 KiB (12.5%) | 71.4 ms (23.8%), 324 KiB (1.9%) | compiled time at the edge |
+| `$$name`, `${...}` (`variables-by-name.php`) | 171 ms, 16,798 KiB | 81.8 ms (47.8%), 2,128 KiB (12.7%) | 41.0 ms (24.0%), 320 KiB (1.9%) | interpreted time at the edge, compiled time at the edge |
+| `$name()`, `call_user_func`, `func_get_arg` (`calls-by-name.php`) | 329 ms, 16,882 KiB | 164 ms (49.7%), 2,192 KiB (13.0%) | 82.1 ms (**25.0%**), 324 KiB (1.9%) | interpreted time at the edge, compiled time missed |
+| `eval` of new code, and its `return` (`eval-code.php`) | 2,062 ms, 16,838 KiB | 636 ms (30.8%), 2,390 KiB (14.2%) | 575 ms (27.9%), 1,068 KiB (6.3%) | compiled time at the edge |
+| `__FILE__`, `__DIR__`, `__LINE__` (`place-constants.php`) | 19.7 ms, 16,778 KiB | 7.1 ms (36.2%), 2,022 KiB (12.1%) | 3.4 ms (17.3%), 252 KiB (1.5%) | met |
+| `echo` with four values (`echo-values.php`) | 1,745 ms, 16,842 KiB | 126 ms (7.2%), 2,118 KiB (12.6%) | 69.0 ms (4.0%), 312 KiB (1.9%) | met |
 
 ### Epic 16: messages, handlers, settings, limits (`comparison/parts-epic-16/`)
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| PHP's own warning, read with `@` and without (`own-warnings.php`) | 738 ms, 17,076 KiB | 306 ms (41.5%), 2,182 KiB (12.8%) | 92.4 ms (12.5%), 408 KiB (2.4%) | met |
-| `trigger_error`, `user_error`, `display_errors` (`script-messages.php`) | 1,312 ms, 16,932 KiB | 444 ms (33.9%), 2,170 KiB (12.8%) | 182 ms (13.9%), 480 KiB (2.8%) | met |
-| `error_reporting`, and a notice it leaves out (`error-reporting.php`) | 721 ms, 16,954 KiB | 290 ms (40.2%), 2,118 KiB (12.5%) | 112 ms (15.5%), 408 KiB (2.4%) | met |
-| a handler set and given back around one call (`handler-swaps.php`) | 534 ms, 17,006 KiB | 237 ms (44.4%), 2,126 KiB (12.5%) | 100 ms (18.7%), 408 KiB (2.4%) | met |
-| `ini_*`, `set_time_limit`, memory in use (`setting-calls.php`) | 1,092 ms, 16,982 KiB | 452 ms (41.4%), 2,046 KiB (12.0%) | 221 ms (20.2%), 352 KiB (2.1%) | met |
-| `echo` with three values (`echo-values.php`) | 1,224 ms, 16,892 KiB | 85.3 ms (7.0%), 2,134 KiB (12.6%) | 44.9 ms (3.7%), 400 KiB (2.4%) | met |
+| PHP's own warning, read with `@` and without (`own-warnings.php`) | 736 ms, 16,920 KiB | 319 ms (43.3%), 2,304 KiB (13.6%) | 96.6 ms (13.1%), 392 KiB (2.3%) | met |
+| `trigger_error`, `user_error`, `display_errors` (`script-messages.php`) | 1,316 ms, 16,828 KiB | 450 ms (34.2%), 2,258 KiB (13.4%) | 196 ms (14.9%), 464 KiB (2.8%) | met |
+| `error_reporting`, and a notice it leaves out (`error-reporting.php`) | 727 ms, 16,802 KiB | 296 ms (40.8%), 2,310 KiB (13.7%) | 120 ms (16.5%), 392 KiB (2.3%) | met |
+| a handler set and given back around one call (`handler-swaps.php`) | 534 ms, 16,806 KiB | 245 ms (45.8%), 2,304 KiB (13.7%) | 101 ms (18.9%), 392 KiB (2.3%) | met |
+| `ini_*`, `set_time_limit`, memory in use (`setting-calls.php`) | 1,092 ms, 16,784 KiB | 458 ms (42.0%), 2,168 KiB (12.9%) | 227 ms (20.7%), 336 KiB (2.0%) | met |
+| `echo` with three values (`echo-values.php`) | 1,225 ms, 16,754 KiB | 87.7 ms (7.2%), 2,252 KiB (13.4%) | 45.3 ms (3.7%), 384 KiB (2.3%) | met |
 
 ### Epic 17: the other operators, strings, casts and statements (`comparison/parts-epic-17/`)
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| numbers in every form, `**`, `<<`, `&` (`number-forms.php`) | 216 ms, 17,058 KiB | 111 ms (**51.6%**), 2,042 KiB (12.0%) | 48.8 ms (22.6%), 420 KiB (2.5%) | interpreted time missed, compiled time at the edge |
-| `+=`, `.=`, `??=`, `++$name`, `$a = $b` (`assign-forms.php`) | 313 ms, 17,132 KiB | 168 ms (**53.8%**), 2,034 KiB (11.9%) | 67.4 ms (21.5%), 416 KiB (2.4%) | interpreted time missed |
-| `? :`, `?:`, `??`, `<=>`, `xor` (`value-choices.php`) | 196 ms, 17,124 KiB | 95.2 ms (48.7%), 1,970 KiB (11.5%) | 41.2 ms (21.0%), 412 KiB (2.4%) | interpreted time at the edge |
-| `"n{$value}"`, heredoc, `$text[0]` (`string-forms.php`) | 446 ms, 17,164 KiB | 210 ms (47.0%), 2,034 KiB (11.9%) | 113 ms (**25.2%**), 404 KiB (2.4%) | interpreted time at the edge, compiled time missed |
-| casts, `isset`, `empty`, `unset` (`value-casts.php`) | 334 ms, 17,092 KiB | 188 ms (**56.5%**), 1,956 KiB (11.4%) | 85.1 ms (**25.5%**), 408 KiB (2.4%) | interpreted time missed, compiled time missed |
-| `switch` and `match` (`switch-match.php`) | 138 ms, 17,074 KiB | 62.8 ms (45.5%), 2,056 KiB (12.0%) | 25.5 ms (18.5%), 404 KiB (2.4%) | met |
-| `do ... while`, `continue 2`, `break 2`, `goto` (`loop-jumps.php`) | 233 ms, 17,078 KiB | 136 ms (**58.2%**), 2,004 KiB (11.7%) | 41.2 ms (17.7%), 404 KiB (2.4%) | interpreted time missed |
-| `if`, `for`, `while`, `switch` with a colon (`colon-forms.php`) | 143 ms, 17,138 KiB | 79.0 ms (**55.3%**), 1,998 KiB (11.7%) | 32.2 ms (22.5%), 404 KiB (2.4%) | interpreted time missed, compiled time at the edge |
-| `print`, `<?=`, `const`, `__FUNCTION__` (`print-values.php`) | 877 ms, 17,154 KiB | 80.3 ms (9.2%), 2,150 KiB (12.5%) | 24.2 ms (2.8%), 468 KiB (2.7%) | met |
+| numbers in every form, `**`, `<<`, `&` (`number-forms.php`) | 216 ms, 16,898 KiB | 108 ms (**50.4%**), 2,138 KiB (12.7%) | 49.1 ms (22.8%), 404 KiB (2.4%) | interpreted time missed, compiled time at the edge |
+| `+=`, `.=`, `??=`, `++$name`, `$a = $b` (`assign-forms.php`) | 313 ms, 16,918 KiB | 168 ms (**53.8%**), 2,126 KiB (12.6%) | 65.0 ms (20.8%), 400 KiB (2.4%) | interpreted time missed |
+| `? :`, `?:`, `??`, `<=>`, `xor` (`value-choices.php`) | 196 ms, 16,930 KiB | 91.1 ms (46.5%), 2,096 KiB (12.4%) | 41.9 ms (21.4%), 396 KiB (2.3%) | met |
+| `"n{$value}"`, heredoc, `$text[0]` (`string-forms.php`) | 447 ms, 17,024 KiB | 222 ms (49.6%), 2,174 KiB (12.8%) | 117 ms (**26.3%**), 388 KiB (2.3%) | interpreted time at the edge, compiled time missed |
+| casts, `isset`, `empty`, `unset` (`value-casts.php`) | 334 ms, 16,886 KiB | 177 ms (**52.9%**), 2,094 KiB (12.4%) | 87.5 ms (**26.2%**), 392 KiB (2.3%) | interpreted time missed, compiled time missed |
+| `switch` and `match` (`switch-match.php`) | 137 ms, 16,914 KiB | 55.5 ms (40.5%), 2,152 KiB (12.7%) | 22.7 ms (16.5%), 388 KiB (2.3%) | met |
+| `do ... while`, `continue 2`, `break 2`, `goto` (`loop-jumps.php`) | 235 ms, 16,978 KiB | 128 ms (**54.4%**), 2,160 KiB (12.7%) | 41.3 ms (17.5%), 388 KiB (2.3%) | interpreted time missed |
+| `if`, `for`, `while`, `switch` with a colon (`colon-forms.php`) | 146 ms, 16,948 KiB | 73.6 ms (**50.4%**), 2,132 KiB (12.6%) | 32.2 ms (22.1%), 388 KiB (2.3%) | interpreted time missed, compiled time at the edge |
+| `print`, `<?=`, `const`, `__FUNCTION__` (`print-values.php`) | 877 ms, 16,964 KiB | 80.6 ms (9.2%), 2,268 KiB (13.4%) | 25.3 ms (2.9%), 452 KiB (2.7%) | met |
 
 What each part took before the end of epic 17 and after it (5 and 10
 rounds; interpreter mode, then compiled):
@@ -282,6 +287,30 @@ rounds; interpreter mode, then compiled):
 | `loop-jumps.php` | 148 ms, 42.6 ms | 136 ms, 41.2 ms |
 | `colon-forms.php` | 113 ms, 35.8 ms | 79.0 ms, 32.2 ms |
 | `print-values.php` | 80.3 ms, 24.5 ms | 80.3 ms, 24.2 ms |
+
+### Epic 18: arrays (`comparison/parts-epic-18/`)
+
+| Part | PHP | Interpreter mode | Compiler mode | Goals |
+|---|---|---|---|---|
+| `[...]`, `array(...)`, `(array)`, an array in a constant (`array-literals.php`) | 394 ms, 16,940 KiB | 420 ms (**106.4%**), 2,072 KiB (12.2%) | 196 ms (**49.8%**), 188 KiB (1.1%) | interpreted time missed, compiled time missed |
+| a list that grows, read and written by its number (`list-items.php`) | 286 ms, 16,922 KiB | 261 ms (**91.1%**), 1,942 KiB (11.5%) | 137 ms (**47.8%**), 184 KiB (1.1%) | interpreted time missed, compiled time missed |
+| a small array of labels, written and read by its key (`table-labels.php`) | 264 ms, 16,910 KiB | 194 ms (**73.7%**), 2,060 KiB (12.2%) | 115 ms (**43.7%**), 192 KiB (1.1%) | interpreted time missed, compiled time missed |
+| arrays in arrays, made on the way (`nested-arrays.php`) | 319 ms, 16,982 KiB | 452 ms (**141.8%**), 2,078 KiB (12.2%) | 190 ms (**59.8%**), 196 KiB (1.2%) | interpreted time missed, compiled time missed |
+| `isset`, `empty`, `??`, `unset` of a key (`key-checks.php`) | 201 ms, 16,942 KiB | 202 ms (**100.3%**), 1,942 KiB (11.5%) | 111 ms (**55.3%**), 188 KiB (1.1%) | interpreted time missed, compiled time missed |
+| elements and characters in a string (`text-offsets.php`) | 351 ms, 16,936 KiB | 233 ms (**66.4%**), 2,086 KiB (12.3%) | 136 ms (**38.6%**), 180 KiB (1.1%) | interpreted time missed, compiled time missed |
+| `count`, `sizeof`, an array as a condition (`item-counts.php`) | 139 ms, 16,918 KiB | 130 ms (**93.5%**), 2,130 KiB (12.6%) | 70.5 ms (**50.9%**), 380 KiB (2.2%) | interpreted time missed, compiled time missed |
+
+What story 2 of epic 18 changed elsewhere, one build against the other in
+turn (15 runs each): a value may now be an array, so every place that
+lets go of one, reads one or gives one to a function of nphp's asks for
+one more type. Compiled, the parts that send messages or call by name take
+4 to 7% longer; interpreted, most parts take 1 to 5% longer and
+`echo-call` 8%, while `while-loops`, `loop-jumps`, `colon-forms`,
+`switch-match` and `value-casts` take 5 to 12% less. Two causes were found
+and removed: each call of nphp's own functions looked at its values one
+by one for an array before anything else (`error_reporting` 10% slower),
+and reading a character saved registers that only an element needs
+(`string-forms` 13% slower compiled, now 5%).
 
 The cost of nphp before a script does anything:
 
@@ -473,7 +502,13 @@ What improvement 16.1 changed, in the parts of epic 16 (10 rounds before,
 Ordered by how far each part is from its goal, or by how much it would
 bring to every script.
 
-1. **Calls that can't be put in their caller.** Since improvement 14.4
+1. **Arrays** (improvement 18.1, #231): every part of epic 18 misses its
+   time goals. In interpreter mode each read or write of an element is a
+   step outside the loop of numbers, which copies or counts the value, and
+   `nested-arrays` pays for every level of keys. In compiler mode a small
+   array made in every turn is a block taken from the heap and given
+   back, and a key that isn't written in the script is hashed.
+2. **Calls that can't be put in their caller.** Since improvement 14.4
    every part of epic 14 meets its goals. Since improvement 14.2 every
    function of up to 16 instructions that calls no other is put in its
    caller; what is left is a function that calls itself, or a longer
@@ -488,7 +523,7 @@ bring to every script.
    there; a frame that lives on one stack of slots, read from where the
    frame starts, would remove most of the rest, but changes how every
    step reads a variable (epic 33).
-2. **Built-in functions, and error handlers.** Since improvement 16.3
+3. **Built-in functions, and error handlers.** Since improvement 16.3
    every part of epic 16 meets its goals: `handler-swaps` takes 20.8%
    compiled (31.0% before) and 44.3% interpreted. A compiled program
    calls a built-in function the script names directly, at the function's
@@ -499,16 +534,16 @@ bring to every script.
    messages that wait and read back from there. What is left of a
    message's way is the handler's call: the program's routine for calls
    by number, then the values copied into the handler's frame.
-3. **Names worked out while running**: all of epic 15's parts meet
-   their goals. `calls-by-name` (49% and 23%) and `variables-by-name`
-   (48% and 23%) are the nearest. Since improvement 15.3 a condition that
+4. **Names worked out while running**: epic 15's parts meet
+   their goals but `calls-by-name` (50% and 25.0% since arrays);
+   `variables-by-name` (48% and 24%) is the nearest. Since improvement 15.3 a condition that
    is `true`, `false` or a whole number is tested where it is, with no
    call, in compiler mode: `function-checks` takes 23.5% (25.1% before).
    Each step or place that works out a name keeps what its last names
    found; a function found by name runs in a light frame, and so does one
    that reads its own values; a name joined only for a call is found by
    the number on its right, with no string made, in both modes.
-4. **Floats, strings and comparisons of values of several types**:
+5. **Floats, strings and comparisons of values of several types**:
    `float-numbers` (39% and 24%), `string-joins` (40% and 23%),
    `numeric-strings` (42% and 21%) and `value-comparisons` (48% and 21%)
    meet their goals. Since improvement 15.3 a compiled join of three to
@@ -523,16 +558,16 @@ bring to every script.
    A float is boxed in the value and its checks are not folded into the
    step as whole numbers are (a run of float steps in the loop of whole
    numbers was tried: no faster, and `for-loops` 4% slower).
-5. **`eval`** meets its goals (70% and 30% of PHP's time) at 31% and 28%:
+6. **`eval`** meets its goals (70% and 30% of PHP's time) at 31% and 28%:
    the compiled time is the one near its goal. Texts that differ in more
    than whole numbers still take a program each.
-6. **Interpreter mode's memory floor.** An empty script holds 1,492 KiB,
+7. **Interpreter mode's memory floor.** An empty script holds 1,492 KiB,
    8.8% of PHP's (2,580 KiB before improvement 15.2), most of it nphp's
    own code, counted once its pages are read.
-7. **`__FILE__`, `__DIR__`, `__LINE__`** (39% and 19%; 51% interpreted
+8. **`__FILE__`, `__DIR__`, `__LINE__`** (39% and 19%; 51% interpreted
    before improvement 15.3): a string copied into a variable in every
    turn is now a step of the loop of numbers, which has nothing to do when
    the variable holds that string already.
-8. **The web page**: `script-web.php` has no numbers yet. A benchmark of
+9. **The web page**: `script-web.php` has no numbers yet. A benchmark of
    requests per second and memory behind nginx and Apache, against
    PHP-FPM, would fill the gap.
