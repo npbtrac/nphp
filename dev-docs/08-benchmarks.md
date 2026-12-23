@@ -542,47 +542,64 @@ and reading a character saved registers that only an element needs
 
 ### Epic 19: functions (`comparison/parts-epic-19/`)
 
-Measured on Dec 23, 2026, after stories 1 and 6 of epic 19 (#129), in a
-cloud container of 4 processors against PHP 8.5.13 of the pinned image
-(`php -n`), 10 rounds each: PHP holds more memory there than on the
-machine of the other tables, so compare the shares, not the times.
+Measured on Dec 23, 2026, after stories 1, 2 and 6 of epic 19 (#129),
+with improvements 17.1 and 18.1, in a cloud container of 4 processors
+against PHP 8.5.13 of the pinned image (`php -n`), 10 rounds each: PHP
+holds more memory there than on the machine of the other tables, so
+compare the shares, not the times. "Before" is the same code before the
+work on speed that followed the stories, interpreter mode, then compiled.
 
-| Part | PHP | Interpreter mode | Compiler mode | Goals |
-|---|---|---|---|---|
-| default values written in the script (`default-values.php`) | 85.5 ms, 23,364 KiB | 25.4 ms (29.7%), 2,650 KiB (11.3%) | 4.2 ms (4.9%), 116 KiB (0.5%) | met |
-| values given by name (`named-arguments.php`) | 207 ms, 23,356 KiB | 63.7 ms (30.8%), 2,790 KiB (11.9%) | 34.4 ms (16.7%), 124 KiB (0.5%) | met |
-| functions declared in some runs (`conditional-functions.php`) | 86.0 ms, 23,242 KiB | 25.8 ms (30.0%), 2,780 KiB (12.0%) | 4.9 ms (5.7%), 276 KiB (1.2%) | met |
-| functions with a body in each branch (`chosen-functions.php`) | 122 ms, 23,232 KiB | 63.7 ms (**52.3%**), 2,876 KiB (12.4%) | 28.9 ms (23.7%), 320 KiB (1.4%) | interpreted time missed, compiled at the edge |
-| values given by name in calls by name (`found-names.php`) | 257 ms, 23,242 KiB | 179 ms (**69.7%**), 3,098 KiB (13.3%) | 119 ms (**46.2%**), 452 KiB (1.9%) | interpreted time missed, compiled time missed |
-| default values that are worked out (`worked-defaults.php`) | 138 ms, 23,306 KiB | 159 ms (**115.4%**), 2,826 KiB (12.1%) | 68.5 ms (**49.7%**), 406 KiB (1.7%) | interpreted time missed, compiled time missed |
+| Part | PHP | Interpreter mode | Compiler mode | Before | Goals |
+|---|---|---|---|---|---|
+| default values written in the script (`default-values.php`) | 91.9 ms, 23,878 KiB | 24.5 ms (26.7%), 3,020 KiB (12.6%) | 4.5 ms (4.9%), 116 KiB (0.5%) | 26.6%, 4.9% | met |
+| values given by name (`named-arguments.php`) | 209 ms, 23,944 KiB | 61.5 ms (29.5%), 2,970 KiB (12.4%) | 30.6 ms (14.7%), 120 KiB (0.5%) | 29.2%, 14.7% | met |
+| functions declared in some runs (`conditional-functions.php`) | 91.5 ms, 23,922 KiB | 26.4 ms (28.9%), 3,056 KiB (12.8%) | 5.1 ms (5.6%), 276 KiB (1.2%) | 29.0%, 5.5% | met |
+| functions with a body in each branch (`chosen-functions.php`) | 125 ms, 23,924 KiB | 53.6 ms (43.0%), 3,060 KiB (12.8%) | 30.8 ms (24.8%), 252 KiB (1.1%) | 50.1%, 24.8% | met, compiled at the edge |
+| values given by name in calls by name (`found-names.php`) | 269 ms, 23,844 KiB | 155 ms (**57.8%**), 3,008 KiB (12.6%) | 109 ms (**40.5%**), 450 KiB (1.9%) | 71.0%, 46.7% | time missed in both modes |
+| default values that are worked out (`worked-defaults.php`) | 140 ms, 24,008 KiB | 109 ms (**77.9%**), 2,966 KiB (12.4%) | 43.7 ms (**31.2%**), 408 KiB (1.7%) | 109.5%, 52.1% | time missed in both modes |
+| parameters with types (`typed-parameters.php`) | 244 ms, 23,898 KiB | 103 ms (42.3%), 3,098 KiB (13.0%) | 54.7 ms (22.4%), 124 KiB (0.5%) | 45.7%, 22.5% | met |
+| values that are converted (`converted-values.php`) | 198 ms, 23,860 KiB | 81.8 ms (41.3%), 2,930 KiB (12.3%) | 62.2 ms (**31.4%**), 200 KiB (0.8%) | 60.9%, 33.4% | compiled time missed |
+| returned values with types (`typed-returns.php`) | 136 ms, 23,946 KiB | 76.9 ms (**56.4%**), 3,110 KiB (13.0%) | 37.0 ms (**27.2%**), 116 KiB (0.5%) | 71.6%, 28.2% | time missed in both modes |
+| `strict_types` (`strict-types.php`) | 126 ms, 23,820 KiB | 61.3 ms (48.6%), 2,968 KiB (12.5%) | 29.1 ms (23.1%), 252 KiB (1.1%) | 52.1%, 23.0% | met, interpreted at the edge |
+| the epic's script (`script-epic-19.php`) | 477 ms, 23,946 KiB | 173 ms (36.4%), 3,132 KiB (13.1%) | 90.8 ms (19.0%), 296 KiB (1.2%) | 41.6%, 17.6% | met |
 
-Types (story 2), measured the same way on the same day:
+`script-overall.php` in the same run: 2,822 ms in PHP, 1,702 ms (60.3%)
+interpreted, 713 ms (25.3%) compiled; before, 63.1% and 22.4%. The
+compiled program takes as long as before when the two run in turn (726
+against 723 ms, 7 rounds), so its share moves by a few points from run to
+run.
 
-| Part | PHP | Interpreter mode | Compiler mode | Goals |
-|---|---|---|---|---|
-| parameters with types (`typed-parameters.php`) | 242 ms, 23,952 KiB | 111 ms (45.8%), 2,164 KiB (9.0%) | 52.9 ms (21.8%), 192 KiB (0.8%) | met |
-| values that are converted (`converted-values.php`) | 189 ms, 23,862 KiB | 120 ms (**63.5%**), 2,228 KiB (9.3%) | 63.0 ms (**33.3%**), 200 KiB (0.8%) | time missed in both modes |
-| returned values with types (`typed-returns.php`) | 136 ms, 23,962 KiB | 99.4 ms (**73.4%**), 2,104 KiB (8.8%) | 41.1 ms (**30.3%**), 124 KiB (0.5%) | time missed in both modes |
-| `strict_types` (`strict-types.php`) | 125 ms, 23,972 KiB | 66.9 ms (**53.6%**), 2,228 KiB (9.3%) | 28.9 ms (23.1%), 256 KiB (1.1%) | interpreted time missed |
-| the epic's script (`script-epic-19.php`), all with types | 469 ms, 24,120 KiB | 204 ms (43.5%), 2,212 KiB (9.2%) | 89.1 ms (19.0%), 360 KiB (1.5%) | met |
+What is left of the parts that miss, from the same scripts without one
+line or one kind of value (21 rounds, interpreter mode, then compiled):
 
-The string that `typed-returns` makes in a call costs as much in a
-function with no types: interpreted, such a function alone takes 65% of
-PHP's time either way. Against the build before the story, in turn, 25
-rounds each: interpreted, `chosen-functions` takes 4 to 5% longer,
-`echo-values` of epic 15 and `number-forms` 2 to 3%; compiled, no part
-takes more than 3% longer.
+| Script | Interpreter mode | Compiler mode |
+|---|---|---|
+| `typed-returns` with no types at all | 54.8% | 27.4% |
+| `typed-returns` without the line that makes strings | 47.4% | 22.8% |
+| `converted-values` without its strings | 33.3% | 16.7% |
+| `worked-defaults` without the array, its worked-out default kept | 50.3% | 10.9% |
+| `found-names` without the line that counts a new array | 39.5% | 36.2% |
 
-A second run of `chosen-functions` gave 52.6% and 25.7%. What is left of
-`worked-defaults` is the arrays it makes, fills and frees in every turn
-(#231): the same calls without them take 58% and 13%. `found-names` also
-counts a new array in every turn, and its `call_user_func` with a named
-value is a call that is not copied into its caller.
+So the types of `typed-returns` cost nothing that can be measured: what
+is left is strings made and compared, as in `converted-values`, and in
+`worked-defaults` mostly an array filled, changed and emptied in every
+call. Compiled, `found-names` misses for a reason of its own: its
+`call_user_func` with named values is not copied into its caller, and
+looks for the function, for each name's place and checks for values left
+out at each call.
 
-`script-epic-19.php` has all of these but the last two, which are only
-measured alone until they meet their goals. Before its functions had
-types: 363 ms in PHP, 180 ms interpreted (49.7%, at the edge), 62.7 ms
-compiled (17.3%); with them, the table above.
+`script-epic-19.php` has all of these but `found-names` and
+`worked-defaults`, which are only measured alone until they meet their
+goals.
+
+Against the code before the work on speed, in turn, 21 rounds each,
+interpreted: `call-names` and `copied-parameters` of epic 14 take 8 to 9%
+longer (46 against 42.5 ms, 24.7 against 22.7 ms), `random-numbers` of
+epic 12 and `table-labels` of epic 18 5 to 7%; the first three run no more
+instructions than before, so it is where the code lies and what the
+processor guesses, and still meet their goals (24.6%, 40.2%, 15.1%).
+`echo-call` takes 6% less. Compiled, `nested-arrays` takes 3% longer, the
+others measured this way within 2%.
 
 Against the build before epic 19, in turn, 25 rounds each: interpreted,
 `typed-returns` takes 5% longer (107 against 102 ms), with as many
