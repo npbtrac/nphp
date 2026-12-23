@@ -115,7 +115,12 @@ next call. A call of a function known when the script is read puts each value at
 parameter's place then, and passes the written default values it leaves
 out, so it costs what a call with no names does. A call of a function
 found by its name checks each name once its value is worked out
-(`CheckName`), then puts the values in their places (`CallNamed`).
+(`CheckName`), then puts the values in their places (`CallNamed`). When at
+most 4 functions of the program have a parameter for each of the names, the
+call compares what it found with each of them first, and calls the one it is
+as if the script had written its name; nothing is kept from one call to the
+next. `count(value: $list)` counts an array in one step, and is a call only
+for PHP's error, whose stack trace shows it.
 
 A parameter is a record of its own (`FunctionParameter` in
 `script_program.rs`), with its default value and its line.

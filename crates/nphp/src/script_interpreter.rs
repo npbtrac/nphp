@@ -8467,6 +8467,18 @@ impl<'run> ScriptInterpreter<'run> {
                 }
                 Ok(())
             }
+            CodeInstruction::JumpUnlessArray {
+                checked_slot,
+                target_index,
+            } => {
+                if !matches!(
+                    self.slot_cells[checked_slot as usize],
+                    ScriptValue::ArrayItems(_)
+                ) {
+                    *instruction_index = target_index as usize;
+                }
+                Ok(())
+            }
             CodeInstruction::CheckDeclared { function_index } => {
                 if self.function_switch_items[function_index as usize] {
                     Ok(())

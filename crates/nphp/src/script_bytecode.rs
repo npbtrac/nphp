@@ -470,6 +470,12 @@ pub enum CodeInstruction {
         function_index: u32,
         target_index: u32,
     },
+    /// Goes to `target_index` when the temporary value in `checked_slot`
+    /// isn't an array.
+    JumpUnlessArray {
+        checked_slot: u32,
+        target_index: u32,
+    },
     /// Stops the script when the program's function `function_index` isn't
     /// switched on: the start of a call whose body is copied.
     CheckDeclared {
@@ -1481,7 +1487,8 @@ fn find_inline_bodies(
                 // An `isset` or `??` of a variable, which a copy could
                 // find set from an earlier turn, isn't copied.
                 CodeInstruction::JumpIfPresent { .. }
-                | CodeInstruction::JumpUnlessDeclared { .. } => false,
+                | CodeInstruction::JumpUnlessDeclared { .. }
+                | CodeInstruction::JumpUnlessArray { .. } => false,
                 _ if let Some(target_index) = find_jump_target(code_instruction) => {
                     target_index as usize <= instruction_count
                 }
@@ -1917,6 +1924,7 @@ pub fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::JumpIfCompare { target_index, .. }
         | CodeInstruction::JumpIfPresent { target_index, .. }
         | CodeInstruction::JumpUnlessDeclared { target_index, .. }
+        | CodeInstruction::JumpUnlessArray { target_index, .. }
         | CodeInstruction::StartDefault { target_index, .. }
         | CodeInstruction::JumpIfValue { target_index, .. } => Some(target_index),
         _ => None,
@@ -3020,6 +3028,16 @@ impl BlockCompiler {
         let callee_slot = self.compile_callee(name_value, FindKind::VariableCall, line_number);
         let own_number = find_own_number(name_value);
         let positional_count = argument_items.len() - name_items.len();
+        let known_jumps = if own_number.is_none() {
+            self.compile_likely_calls(
+                callee_slot,
+                (argument_items, name_items),
+                line_number,
+                target_slot,
+            )
+        } else {
+            Vec::new()
+        };
         let named_index = self.named_call_items.len() as u32;
         self.named_call_items.push(NamedArguments {
             positional_count: positional_count as u32,
@@ -3050,6 +3068,36 @@ impl BlockCompiler {
                 );
             }
         }
+        // An array is counted here; the call is for PHP's error, whose
+        // stack trace shows it.
+        let count_jump = (matches!(own_number, Some(COUNT_FUNCTION | SIZE_FUNCTION))
+            && argument_items.len() == 1
+            && is_own_name_right(COUNT_FUNCTION, positional_count, name_items, 0))
+        .then(|| {
+            let guard_index = self.emit_instruction(
+                CodeInstruction::JumpUnlessArray {
+                    checked_slot: argument_slot,
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            );
+            self.emit_instruction(
+                CodeInstruction::CountItems {
+                    target_slot,
+                    source_operand: ValueOperand::SlotValue(argument_slot),
+                    is_size_name: own_number == Some(SIZE_FUNCTION),
+                    is_moved: true,
+                },
+                create_place(line_number, [0, 0]),
+            );
+            let end_jump = self.emit_instruction(
+                CodeInstruction::JumpTo { target_index: 0 },
+                InstructionPlace::default(),
+            );
+            let call_index = self.instruction_items.len() as u32;
+            self.patch_jump(guard_index, call_index);
+            end_jump
+        });
         self.emit_instruction(
             CodeInstruction::CallNamed {
                 target_slot,
@@ -3060,6 +3108,73 @@ impl BlockCompiler {
             // PHP looks for a value left out once it has the last one.
             create_place(line_number, [last_line, 0]),
         );
+        let end_index = self.instruction_items.len() as u32;
+        for end_jump in known_jumps.into_iter().chain(count_jump) {
+            self.patch_jump(end_jump, end_index);
+        }
+    }
+
+    /// The calls of the functions that the call by name found in
+    /// `callee_slot` may call: those of the program with a parameter for
+    /// each of its names, when they are few. Each runs as any call of that
+    /// function when it is the one found. Gives the jumps to the call's end.
+    fn compile_likely_calls(
+        &mut self,
+        callee_slot: u32,
+        (argument_items, name_items): (&[ScriptExpression], &[ArgumentName]),
+        line_number: u32,
+        target_slot: u32,
+    ) -> Vec<usize> {
+        let mut end_jumps = Vec::new();
+        if argument_items.iter().any(is_changing_variables) {
+            return end_jumps;
+        }
+        let likely_items: Vec<u32> = (0..)
+            .zip(&self.called_function_items)
+            .filter(|(_, called_function)| {
+                called_function.as_ref().is_some_and(|called_function| {
+                    called_function
+                        .place_arguments(argument_items.len(), name_items)
+                        .is_complete()
+                })
+            })
+            .map(|(function_index, _)| function_index)
+            .take(MAX_LOOKED_BODIES + 1)
+            .collect();
+        if likely_items.len() > MAX_LOOKED_BODIES {
+            return end_jumps;
+        }
+        let start_index = self.instruction_items.len();
+        for function_index in likely_items {
+            if self.instruction_items.len() - start_index > MAX_LOOKED_STEPS {
+                break;
+            }
+            let guard_index = self.emit_instruction(
+                CodeInstruction::JumpIfCompare {
+                    comparison_operator: ComparisonOperator::IsIdentical,
+                    jump_when: false,
+                    left_operand: ValueOperand::SlotValue(callee_slot),
+                    right_operand: ValueOperand::ConstantValue(i64::from(function_index)),
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            );
+            let mut branch_start = self.enter_branch();
+            self.compile_known_call(
+                function_index,
+                (argument_items, name_items),
+                line_number,
+                target_slot,
+            );
+            self.leave_branch(&mut branch_start);
+            end_jumps.push(self.emit_instruction(
+                CodeInstruction::JumpTo { target_index: 0 },
+                InstructionPlace::default(),
+            ));
+            let next_index = self.instruction_items.len() as u32;
+            self.patch_jump(guard_index, next_index);
+        }
+        end_jumps
     }
 
     /// The function a call by name calls, found before the call's values
@@ -3835,6 +3950,10 @@ impl BlockCompiler {
                 ..
             }
             | CodeInstruction::JumpUnlessDeclared {
+                target_index: jump_target,
+                ..
+            }
+            | CodeInstruction::JumpUnlessArray {
                 target_index: jump_target,
                 ..
             }

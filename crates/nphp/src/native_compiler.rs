@@ -3205,6 +3205,17 @@ impl NativeCompiler<'_> {
                 self.code_assembler
                     .emit_jump_if(EQUAL_CONDITION, instruction_labels[target_index as usize]);
             }
+            CodeInstruction::JumpUnlessArray {
+                checked_slot,
+                target_index,
+            } => {
+                let tag_field = find_tag_field(self.slot_base, checked_slot);
+                self.code_assembler.emit_compare_byte(tag_field, ARRAY_TAG);
+                self.code_assembler.emit_jump_if(
+                    NOT_EQUAL_CONDITION,
+                    instruction_labels[target_index as usize],
+                );
+            }
             CodeInstruction::CheckDeclared { function_index } => self.emit_switch_check(
                 bytecode_program,
                 block_index,

@@ -1481,7 +1481,8 @@ every cast of every kind of value, `isset`, `empty` and `unset` (story 6:
 given by name (epic 19, story 1: `default_values.php`; of functions
 declared only in some runs: `conditional_defaults.php` and
 `chosen_functions.php`; of calls whose
-body is copied: `copied_calls.php`),
+body is copied: `copied_calls.php`; of functions found by their names:
+`found_calls.php`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's

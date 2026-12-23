@@ -752,6 +752,7 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
             | RunInstruction::GeneralStep(CodeInstruction::KeepDefault { .. })
             | RunInstruction::JumpUnlessDeclared { .. }
             | RunInstruction::CheckDeclared { .. }
+            | RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray { .. })
             | RunInstruction::JumpLoopEnd {
                 is_turning: false,
                 ..
@@ -2509,6 +2510,16 @@ fn run_aside_step(
         RunInstruction::CheckDeclared { function_index } => {
             let is_on = *aside_source.switch_items.get(function_index as usize)?;
             return is_on.then_some(step_index + 1);
+        }
+        RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray {
+            checked_slot,
+            target_index,
+        }) => {
+            let is_array = matches!(
+                slot_cells[checked_slot as usize],
+                ScriptValue::ArrayItems(_)
+            );
+            (!is_array, target_index as usize, own_index + 1)
         }
         // Nothing for a string or an array, which no call keeps.
         RunInstruction::GeneralStep(CodeInstruction::KeepDefault { parameter_slot, .. }) => {
