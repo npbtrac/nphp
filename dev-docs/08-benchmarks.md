@@ -312,6 +312,40 @@ by one for an array before anything else (`error_reporting` 10% slower),
 and reading a character saved registers that only an element needs
 (`string-forms` 13% slower compiled, now 5%).
 
+### Epic 19: functions (`comparison/parts-epic-19/`)
+
+Measured on Dec 23, 2026, after stories 1 and 6 of epic 19 (#129), in a
+cloud container of 4 processors against PHP 8.5.13 of the pinned image
+(`php -n`), 10 rounds each: PHP holds more memory there than on the
+machine of the other tables, so compare the shares, not the times.
+
+| Part | PHP | Interpreter mode | Compiler mode | Goals |
+|---|---|---|---|---|
+| default values written in the script (`default-values.php`) | 85.5 ms, 23,364 KiB | 25.4 ms (29.7%), 2,650 KiB (11.3%) | 4.2 ms (4.9%), 116 KiB (0.5%) | met |
+| values given by name (`named-arguments.php`) | 207 ms, 23,356 KiB | 63.7 ms (30.8%), 2,790 KiB (11.9%) | 34.4 ms (16.7%), 124 KiB (0.5%) | met |
+| functions declared in some runs (`conditional-functions.php`) | 86.0 ms, 23,242 KiB | 25.8 ms (30.0%), 2,780 KiB (12.0%) | 4.9 ms (5.7%), 276 KiB (1.2%) | met |
+| functions with a body in each branch (`chosen-functions.php`) | 122 ms, 23,232 KiB | 63.7 ms (**52.3%**), 2,876 KiB (12.4%) | 28.9 ms (23.7%), 320 KiB (1.4%) | interpreted time missed, compiled at the edge |
+| values given by name in calls by name (`found-names.php`) | 257 ms, 23,242 KiB | 179 ms (**69.7%**), 3,098 KiB (13.3%) | 119 ms (**46.2%**), 452 KiB (1.9%) | interpreted time missed, compiled time missed |
+| default values that are worked out (`worked-defaults.php`) | 138 ms, 23,306 KiB | 159 ms (**115.4%**), 2,826 KiB (12.1%) | 68.5 ms (**49.7%**), 406 KiB (1.7%) | interpreted time missed, compiled time missed |
+
+A second run of `chosen-functions` gave 52.6% and 25.7%. What is left of
+`worked-defaults` is the arrays it makes, fills and frees in every turn
+(#231): the same calls without them take 58% and 13%. `found-names` also
+counts a new array in every turn, and its `call_user_func` with a named
+value is a call that is not copied into its caller.
+
+`script-epic-19.php` has all of these but the last two, which are only
+measured alone until they meet their goals: 363 ms in PHP, 180 ms
+interpreted (49.7%, at the edge), 62.7 ms compiled (17.3%).
+
+Against the build before epic 19, in turn, 25 rounds each: interpreted,
+`typed-returns` takes 5% longer (107 against 102 ms), with as many
+instructions; `recursive-calls`, `inner-returns` and `calls-by-name` take
+as long as before in both modes. Compiled, `recursive-calls` took 6%
+longer for a while, as a larger runtime moved the start of the code: a
+compiled program's code now starts on a multiple of 256 bytes, whatever
+the runtime's size.
+
 The cost of nphp before a script does anything:
 
 | Script | PHP | Interpreter mode | Compiler mode |
