@@ -123,6 +123,20 @@ fn run_like_php() {
         )],
         (0, "26 5 15 15 1000000 1000 0.0005\n", ""),
     );
+    // One digit past what 64 bits hold, in a file and in eval's code: a
+    // float, and no sum past 64 bits on the way.
+    check_answer(
+        "longest-numbers",
+        &[(
+            "main.php",
+            "<?php\necho 0xFFFFFFFFFFFFFFFF, ' ', 0x7FFFFFFFFFFFFFFF, ' ', 9999999999999999999, ' ', 9223372036854775807, \"\\n\";\necho eval('return 0xFFFFFFFFFFFFFFFF;'), ' ', eval('return 0x7FFFFFFFFFFFFFFF;'), ' ', eval('return 0x0000000000000000001;'), \"\\n\";\necho eval('return 9999999999999999999;'), ' ', eval('return 9223372036854775807;'), ' ', eval('return 123456789012345678;'), \"\\n\";\n",
+        )],
+        (
+            0,
+            "1.844674407371E+19 9223372036854775807 1.0E+19 9223372036854775807\n1.844674407371E+19 9223372036854775807 1\n1.0E+19 9223372036854775807 123456789012345678\n",
+            "",
+        ),
+    );
     check_answer(
         "ticket-operators",
         &[(

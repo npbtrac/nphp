@@ -1895,8 +1895,8 @@ pub fn format_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Result<
     if float_value.is_nan() {
         return Err(());
     }
-    if let Some(start_offset) = write_short_float(float_value, float_buffer) {
-        return Ok(&float_buffer[start_offset..]);
+    if let Some(text_range) = write_short_float(float_value, float_buffer) {
+        return Ok(&float_buffer[text_range]);
     }
     Ok(write_long_float(float_value, float_buffer))
 }
@@ -1984,16 +1984,19 @@ const SHORT_SCALE_ITEMS: [f64; 5] = [1.0, 10.0, 100.0, 1000.0, 10000.0];
 /// A float from 10^-4 up to below 10^14 that is a whole number, or has at
 /// most four digits after the point (`3`, `-123.375`, `0.1`), and a whole
 /// number from 10^14 up to below 2^64, as [`format_float`] prints them,
-/// without working out 14 digits: the text is written backwards and ends
-/// at the end of `float_buffer`, and this is where it starts. `None` for
-/// any other, which takes the long way. When `float_value * 10^k` is a
+/// without working out 14 digits: this is where the text is in
+/// `float_buffer`. `None` for any other, which takes the long way. When `float_value * 10^k` is a
 /// whole number `m` below 10^14, the float is within one part in 2^53 of
 /// `m / 10^k`, a number of at most 14 digits, so rounding to 14 digits
 /// gives it: half a step of the 14th digit is 5 parts in 10^15.
-fn write_short_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Option<usize> {
+fn write_short_float(
+    float_value: f64,
+    float_buffer: &mut FloatBuffer,
+) -> Option<core::ops::Range<usize>> {
     let size_value = float_value.abs();
     if (1e14..18446744073709551616.0).contains(&size_value) {
-        return write_large_whole_float(float_value, float_buffer);
+        let start_offset = write_large_whole_float(float_value, float_buffer)?;
+        return Some(start_offset..float_buffer.len());
     }
     if !(1e-4..1e14).contains(&size_value) {
         return None;
@@ -2012,14 +2015,20 @@ fn write_short_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Option
         Some(scaled_pair) => scaled_pair,
         None => (0..SHORT_SCALE_ITEMS.len() - 1).find_map(find_scaled)?,
     };
+    if point_count == 4 {
+        return Some(write_scaled_float(
+            scaled_number,
+            float_value < 0.0,
+            float_buffer,
+        ));
+    }
     // No zeros at the end after the point.
     // Each power written out, so that each division is a multiplication.
     let whole_number = match point_count {
         0 => scaled_number,
         1 => scaled_number / 10,
         2 => scaled_number / 100,
-        3 => scaled_number / 1_000,
-        _ => scaled_number / 10_000,
+        _ => scaled_number / 1_000,
     };
     let (fraction_number, fraction_count) = strip_end_zeros(
         scaled_number - whole_number * TEN_POWERS[point_count] as u64,
@@ -2038,7 +2047,42 @@ fn write_short_float(float_value: f64, float_buffer: &mut FloatBuffer) -> Option
         start_offset -= 1;
         float_buffer[start_offset] = b'-';
     }
-    Some(start_offset)
+    Some(start_offset..float_buffer.len())
+}
+
+/// `scaled_number / 10^4`, below 10^10, as [`format_float`] prints it:
+/// where the text is in `float_buffer`. How many digits come before and
+/// after the point, and the sign, differ from one float to the next, and
+/// the processor can't guess them: the four digits after the point are
+/// written whole, and where the text starts and ends is worked out with
+/// no branch on any of them.
+fn write_scaled_float(
+    scaled_number: u64,
+    is_negative: bool,
+    float_buffer: &mut FloatBuffer,
+) -> core::ops::Range<usize> {
+    let whole_number = scaled_number / 10_000;
+    let fraction_number = (scaled_number - whole_number * 10_000) as u32;
+    // Without the zeros at its end, and no point before no digits.
+    let end_zeros = usize::from(fraction_number.is_multiple_of(10))
+        + usize::from(fraction_number.is_multiple_of(100))
+        + usize::from(fraction_number.is_multiple_of(1000))
+        + 2 * usize::from(fraction_number == 0);
+    let text_end = float_buffer.len() - end_zeros;
+    write_four_digits(fraction_number, float_buffer, size_of::<FloatBuffer>());
+    let mut end_offset = float_buffer.len() - 5;
+    float_buffer[end_offset] = b'.';
+    let mut left_number = whole_number;
+    while left_number >= 10_000 {
+        write_four_digits((left_number % 10_000) as u32, float_buffer, end_offset);
+        left_number /= 10_000;
+        end_offset -= 4;
+    }
+    let first_group = left_number as u32;
+    write_four_digits(first_group, float_buffer, end_offset);
+    let start_offset = find_group_start(first_group, end_offset);
+    float_buffer[start_offset - 1] = b'-';
+    start_offset - usize::from(is_negative)..text_end
 }
 
 /// `digit_number`, of `digit_count` digits counted with the zeros in
@@ -2390,25 +2434,32 @@ pub fn format_integer(integer_value: i64, integer_buffer: &mut IntegerBuffer) ->
     // processor to guess.
     let first_group = remaining_value as u32;
     write_four_digits(first_group, integer_buffer, end_offset);
-    let mut start_offset = end_offset
-        - 1
-        - usize::from(first_group >= 10)
-        - usize::from(first_group >= 100)
-        - usize::from(first_group >= 1000);
-    if integer_value < 0 {
-        start_offset -= 1;
-        integer_buffer[start_offset] = b'-';
-    }
+    let mut start_offset = find_group_start(first_group, end_offset);
+    // The sign is as hard to guess: written before the digits (19 at
+    // most, so there is room), and taken when there is one.
+    integer_buffer[start_offset - 1] = b'-';
+    start_offset -= usize::from(integer_value < 0);
     &integer_buffer[start_offset..]
+}
+
+/// Where the first digit of a number below 10,000 is, when its four
+/// digits end at `end_offset` (the last one for 0).
+#[inline(always)]
+fn find_group_start(group_number: u32, end_offset: usize) -> usize {
+    end_offset
+        - 1
+        - usize::from(group_number >= 10)
+        - usize::from(group_number >= 100)
+        - usize::from(group_number >= 1000)
 }
 
 /// A number below 10,000 as four digits, in the bytes before
 /// `end_offset`.
 #[inline(always)]
-fn write_four_digits(group_number: u32, integer_buffer: &mut IntegerBuffer, end_offset: usize) {
+fn write_four_digits(group_number: u32, digit_buffer: &mut [u8], end_offset: usize) {
     let high_offset = (group_number / 100) as usize * 2;
     let low_offset = (group_number % 100) as usize * 2;
-    let group_bytes = &mut integer_buffer[end_offset - 4..end_offset];
+    let group_bytes = &mut digit_buffer[end_offset - 4..end_offset];
     group_bytes[..2].copy_from_slice(&DIGIT_PAIRS[high_offset..high_offset + 2]);
     group_bytes[2..].copy_from_slice(&DIGIT_PAIRS[low_offset..low_offset + 2]);
 }
@@ -4300,10 +4351,10 @@ mod value_rules_tests {
                 }
                 let mut short_buffer = FloatBuffer::default();
                 let mut long_buffer = FloatBuffer::default();
-                if let Some(start_offset) = write_short_float(float_value, &mut short_buffer) {
+                if let Some(text_range) = write_short_float(float_value, &mut short_buffer) {
                     short_count += 1;
                     assert_eq!(
-                        &short_buffer[start_offset..],
+                        &short_buffer[text_range],
                         write_long_float(float_value, &mut long_buffer),
                         "{float_value:e}"
                     );
@@ -4311,6 +4362,29 @@ mod value_rules_tests {
             }
         }
         assert!(short_count > 100_000, "{short_count}");
+    }
+
+    /// Checked against the standard library's, at the edges of each number
+    /// of digits and in between.
+    #[test]
+    fn writes_whole_numbers() {
+        let mut checked_items = vec![i64::MIN, i64::MIN + 1, i64::MAX];
+        for ten_power in 0..19 {
+            let edge_number = 10_i64.pow(ten_power);
+            checked_items.extend((-2..=2).map(|step_number| edge_number + step_number));
+        }
+        checked_items.extend(0..20_000);
+        checked_items.extend((0..100_000_000).step_by(997));
+        checked_items.extend((0..i64::MAX).step_by(9_123_456_789_012_345));
+        for checked_number in checked_items {
+            for signed_number in [checked_number, checked_number.wrapping_neg()] {
+                let mut integer_buffer = [0; 20];
+                assert_eq!(
+                    format_integer(signed_number, &mut integer_buffer),
+                    signed_number.to_string().as_bytes()
+                );
+            }
+        }
     }
 
     /// Each answer is what `php -n` 8.5.13 prints.

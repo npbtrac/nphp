@@ -875,8 +875,9 @@ fn keep_small_program() {
         // (4.5 KB). This script runs none of them, so its memory stays
         // at about 160 KB. Improvement 15.2 starts each function that
         // programs use on a 64-byte line, and the first on a page: 5 KB
-        // of padding.
-        program_bytes.len() < 153 * 1024,
+        // of padding. Improvement 15.3 joins and compares short texts in
+        // one pass, beside the longer way for the others (3.5 KB).
+        program_bytes.len() < 157 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -911,7 +912,8 @@ fn keep_small_program() {
         // padding named above. Improvement 14.4 writes a whole number with
         // no branch on its length (384 bytes), and improvement 16.3 prints
         // a message its handler declined without asking it again (64).
-        memory_total < 297 * 1024,
+        // Improvement 15.3 adds its one pass for short joins (3.5 KB).
+        memory_total < 300 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

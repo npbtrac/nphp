@@ -2,6 +2,8 @@
 //! does if it ever panics, and the memory routines the compiled Rust code
 //! calls. Each piece of the runtime builds this file into itself.
 
+use core::arch::x86_64::{__m128i, _mm_storeu_si128};
+
 #[panic_handler]
 fn handle_panic(_panic_info: &core::panic::PanicInfo) -> ! {
     // The runtime's code checks what could fail; if it ever panics, the
@@ -51,14 +53,13 @@ pub unsafe fn copy_text_part(target_bytes: *mut u8, source_bytes: *const u8, byt
             4..=7 => copy_both_ends::<u32>(target_bytes, source_bytes, byte_count),
             8..=16 => copy_both_ends::<u64>(target_bytes, source_bytes, byte_count),
             17..=32 => {
-                copy_both_ends::<core::arch::x86_64::__m128i>(
+                copy_both_ends::<__m128i>(
                     target_bytes,
                     source_bytes,
                     byte_count,
                 );
             }
             33..=MAX_PIECED_COPY => {
-                use core::arch::x86_64::__m128i;
                 // The last bytes first: `memmove` may have the pieces
                 // before them written over theirs.
                 let last_offset = byte_count - 16;
@@ -75,6 +76,60 @@ pub unsafe fn copy_text_part(target_bytes: *mut u8, source_bytes: *const u8, byt
             _ => copy_long(target_bytes, source_bytes, byte_count),
         }
     }
+}
+
+/// Whether 16 bytes from `text_bytes` on can be read, whatever they
+/// are: they are in one page of memory, whose first byte is the text's.
+#[inline(always)]
+fn has_piece_room(text_bytes: *const u8) -> bool {
+    text_bytes as usize & 0xFFF <= 0x1000 - 16
+}
+
+/// 16 bytes, which may go past the end of the text at `text_bytes`: read
+/// by the processor's own instruction, as nothing says what they are.
+///
+/// # Safety
+/// The 16 bytes can be read ([`has_piece_room`], and one of them is a
+/// text's).
+#[inline(always)]
+unsafe fn read_text_piece(text_bytes: *const u8) -> __m128i {
+    let text_piece;
+    // Safety: as this function's contract.
+    unsafe {
+        core::arch::asm!(
+            "movdqu {text_piece}, xmmword ptr [{text}]",
+            text_piece = out(xmm_reg) text_piece,
+            text = in(reg) text_bytes,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    text_piece
+}
+
+/// [`copy_text_part`] to where at least 32 bytes can be written: a part
+/// of up to 32 bytes is copied as its first 16 and its last 16 (the same
+/// ones when it has fewer), so no jump depends on how many it has, which
+/// the processor can't guess. What is past the part is written over by
+/// the parts after it.
+///
+/// # Safety
+/// As [`copy_text_part`], and 32 bytes at `target_bytes` are the caller's.
+#[inline(always)]
+pub unsafe fn copy_next_part(target_bytes: *mut u8, source_bytes: *const u8, byte_count: usize) {
+    if byte_count.wrapping_sub(1) < 32 && has_piece_room(source_bytes) {
+        let last_offset = byte_count.max(16) - 16;
+        // Safety: the first 16 bytes can be read (the text's first byte is
+        // in the same page); the last 16 are the part's, or the same ones.
+        unsafe {
+            let first_piece = read_text_piece(source_bytes);
+            let last_piece = read_text_piece(source_bytes.add(last_offset));
+            _mm_storeu_si128(target_bytes.cast(), first_piece);
+            _mm_storeu_si128(target_bytes.add(last_offset).cast(), last_piece);
+        }
+        return;
+    }
+    // Safety: as this function's contract.
+    unsafe { copy_text_part(target_bytes, source_bytes, byte_count) };
 }
 
 /// Copies the first and the last bytes, a `Piece` of each.
