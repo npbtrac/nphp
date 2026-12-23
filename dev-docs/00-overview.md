@@ -361,8 +361,14 @@ name worked out while it runs.
   values are numbers already (or plain digits, for `hexdec` and those
   like it) with no conversion and no message; it gives up on any other
   value, and `call_number_function` then converts, warns or throws as
-  PHP does. Interpreter mode joins the copies of a call's one or two
-  values, the function's number and the call into one step.
+  PHP does. Interpreter mode joins the copies of a call's values, the
+  function's number and the call into one step, which holds the address
+  of a routine for that one function
+  (`crates/nphp/src/direct_calls.rs`). A compiled program works out the
+  shortest functions (such as `abs`, `min`, `intdiv` and `is_nan`) itself
+  and calls an entry of the runtime for each of the others; a float goes
+  to and from the entry in a register, and the next step takes it from
+  there.
 - **Random numbers.** After `mt_srand` or `srand`, `mt_rand` and `rand`
   give PHP's own row of numbers for the seed
   (`crates/nphp/src/seeded_source.rs`). With no seed they take nphp's own
@@ -1538,7 +1544,8 @@ every cast of every kind of value, `isset`, `empty` and `unset` (story 6:
 `casts.php` and `variable_checks.php`), the other statements (story 7:
 `statements.php` and `jumps.php`),
 the functions on numbers with values of every type (epic 20, story 6:
-`number_functions.php` and `number_calls.php`),
+`number_functions.php`, `number_calls.php`, `number_call_loops.php`,
+`number_call_results.php` and `number_held_floats.php`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's

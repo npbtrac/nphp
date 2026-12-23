@@ -18,10 +18,11 @@
 # `add_slot_numbers` comes after `divide_number`, as both are called in
 # every turn of `float-numbers`. Since improvement 14.4
 # `turn_number_steps`, the loop of numbers, is a function of its own.
-# Both of its copies start 32 bytes after a line, so that their code
-# from one step to the next is in one line: on a line, where that code
-# was cut in two, `number-forms` took 5% longer and `colon-forms` 6%,
-# with as many instructions (measured on an Intel Xeon, model 167).
+# Its copies start where their code from one step to the next is in one
+# line (the first 32 bytes after a line, the second, since epic 20's
+# story 6, on one): where that code was cut in two, `number-forms` took
+# 5% longer and `colon-forms` 6%, with as many instructions (measured on
+# an Intel Xeon, model 167).
 # The functions that code from `eval` is read and run through come after
 # the loops' own (since improvement 15.2): `eval-code` took 5% longer
 # where they fell without a line here, their code unchanged.

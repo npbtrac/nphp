@@ -535,45 +535,55 @@ What improvement 16.1 changed, in the parts of epic 16 (10 rounds before,
 
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
-Measured on Dec 23, 2026 with `compare_parts.py`, 5 rounds, on the
-machine this story was built on, against PHP 8.5.14. Every part meets the
-memory goals; **most miss a time goal**, and so does the whole script.
+Measured on Dec 24, 2026 with `compare_parts.py`, 10 rounds, on the
+i5-10400, against PHP 8.5.14, nphp run from a copy outside `target/`.
+Every part meets the memory goals. `float-functions` misses both time
+goals, and `number-bases`, `whole-division` (by less than its runs
+differ) and the whole script the compiled one.
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
 |---|---|---|---|---|
-| `intdiv`, `abs` (`whole-division.php`) | 141 ms, 16,932 KiB | 68.5 ms (48.6%), 2,068 KiB (12.2%) | 35.8 ms (**25.4%**), 204 KiB (1.2%) | interpreted time at the edge, compiled time missed |
-| `round`, `floor`, `ceil`, `sqrt` (`number-rounding.php`) | 378 ms, 16,952 KiB | 228 ms (**60.3%**), 2,084 KiB (12.3%) | 102 ms (**27.0%**), 280 KiB (1.7%) | both times missed |
-| `min`, `max` (`least-greatest.php`) | 227 ms, 16,956 KiB | 142 ms (**62.7%**), 2,216 KiB (13.1%) | 54.9 ms (24.3%), 268 KiB (1.6%) | interpreted time missed, compiled time at the edge |
-| `exp`, `log`, `pow`, `fmod`, `hypot` (`float-functions.php`) | 339 ms, 17,144 KiB | 298 ms (**87.9%**), 2,336 KiB (13.6%) | 173 ms (**50.9%**), 276 KiB (1.6%) | both times missed |
-| `dechex`, `hexdec`, `base_convert` (`number-bases.php`) | 387 ms, 16,968 KiB | 252 ms (**65.3%**), 2,128 KiB (12.5%) | 168 ms (**43.5%**), 268 KiB (1.6%) | both times missed |
-| `mt_srand`, `mt_rand`, `rand` (`seeded-numbers.php`) | 121 ms, 16,832 KiB | 68.4 ms (**56.6%**), 2,184 KiB (13.0%) | 55.7 ms (**46.1%**), 264 KiB (1.6%) | both times missed |
-| `script-epic-20.php` | 1,614 ms, 17,116 KiB | 1,130 ms (**70.0%**), 2,500 KiB (14.6%) | 642 ms (**39.8%**), 360 KiB (2.1%) | both times missed |
+| `intdiv`, `abs` (`whole-division.php`) | 142 ms, 16,902 KiB | 53.6 ms (37.7%), 2,140 KiB (12.7%) | 36.2 ms (**25.4%**), 136 KiB (0.8%) | compiled time at the edge |
+| `round`, `floor`, `ceil`, `sqrt` (`number-rounding.php`) | 382 ms, 16,970 KiB | 147 ms (38.5%), 2,168 KiB (12.8%) | 86.4 ms (22.6%), 304 KiB (1.8%) | compiled time at the edge |
+| `min`, `max` (`least-greatest.php`) | 229 ms, 16,942 KiB | 106 ms (46.3%), 2,234 KiB (13.2%) | 46.0 ms (20.1%), 228 KiB (1.3%) | met |
+| `exp`, `log`, `pow`, `fmod`, `hypot` (`float-functions.php`) | 334 ms, 17,128 KiB | 184 ms (**55.2%**), 2,350 KiB (13.7%) | 127 ms (**37.9%**), 300 KiB (1.8%) | both times missed |
+| `dechex`, `hexdec`, `base_convert` (`number-bases.php`) | 394 ms, 16,914 KiB | 179 ms (45.5%), 2,282 KiB (13.5%) | 107 ms (**27.3%**), 288 KiB (1.7%) | compiled time missed |
+| `mt_srand`, `mt_rand`, `rand` (`seeded-numbers.php`) | 123 ms, 16,894 KiB | 46.1 ms (37.5%), 2,252 KiB (13.3%) | 29.4 ms (23.9%), 284 KiB (1.7%) | compiled time at the edge |
+| `script-epic-20.php` | 1,623 ms, 17,190 KiB | 772 ms (47.6%), 2,546 KiB (14.8%) | 495 ms (**30.5%**), 384 KiB (2.2%) | interpreted time at the edge, compiled time missed |
+| `script-overall.php` | 3,912 ms, 17,078 KiB | 2,052 ms (**52.5%**), 2,524 KiB (14.8%) | 692 ms (17.7%), 756 KiB (4.4%) | interpreted time missed |
 
-`script-overall.php` with this story's lines takes 2,146 ms where PHP
-takes 3,933 ms (**54.6%**), and 749 ms compiled (19.0%). Its older lines
-alone take 1,681 ms, and 1,602 ms on main (PHP 3,440 ms). Of the older
-parts repeated for 24 rounds, `calls-by-name` (7%), `assign-forms` (5%)
-and `whole-calls` (5%) are slower interpreted than on main;
-`calls-by-name` is now at 50.6%.
+**Compiled `float-functions` can't reach 25% this way.** A C program
+with the same loop and nothing but glibc's own `exp`, `log`, `pow`,
+`log10`, `fmod`, `hypot` and `round`, built with `-O2 -march=native`,
+takes 74 ms, 22% of PHP's time. nphp's own versions of them, which have
+to take glibc's steps to give PHP's last bit, take about as long (75 of
+the 127 ms). The goal is 84 ms.
 
-`php_comparison_test` (3 rounds) agrees on `script-epic-20.php`: 73.6%
-interpreted and 41.0% compiled. It gives `script-overall.php` 38.6%
-(2,092 of 5,423 ms), within its limit: PHP takes longer there than with
+`php_comparison_test` (3 rounds) gives `script-epic-20.php` 47.1%
+interpreted and 30.3% compiled, and `script-overall.php` 40.2% (2,132 of
+5,299 ms), within its limit: PHP takes longer there than with
 `compare_parts.py`.
-`script-epic-12-include.php` compiled holds 1,860 KiB there against
-main's 1,792 KiB: 10.9% and 10.5% of PHP's 17,112 KiB on this machine, so
-both are over the 10% limit here. The 68 KiB more come from the bigger
-piece for `eval`, which now has the functions on numbers.
+`script-epic-12-include.php` holds 3,503 KiB there interpreted (20.4% of
+PHP's 17,165 KiB) and 1,905 KiB compiled (11.1%), over the 20% and 10%
+limits on this machine, where main was over the compiled one too (10.5%).
+From fresh copies outside `target/` it holds 3,132 KiB (18.3%) and
+1,652 KiB (9.6%), and main's build 2,836 and 1,704 KiB.
+
+Of the parts of epics 12 to 17, interpreted, against main's build in turn
+for 16 rounds: `random-numbers` takes 12 to 17% longer (24 for 21 ms),
+`for-loops` 8% and `if-branches` 7%, and `typed-returns` 17% less. All
+of them meet their goals.
 
 ## What to look at next
 
 Ordered by how far each part is from its goal, or by how much it would
 bring to every script.
 
-0. **Epic 20's functions on numbers.** Each call in interpreter mode
-   goes through a function that picks the function by its number. In
-   `float-functions` much of the time is in the functions' own steps,
-   which have to be glibc's to give PHP's last bit, as PHP's have.
+0. **Epic 20's functions on numbers.** Compiled, `number-bases` is 9 ms
+   from its goal: each call lets go of a string or writes over one, and
+   the memory limit is counted again whenever its length changes.
+   `float-functions` spends most of its time in glibc's steps (above):
+   interpreted, it is 17 ms from its goal.
 0. **Epic 17's parts.** Improvement 17.1 has to be measured on the
    i5-10400 first: by its estimate every part meets the interpreted
    goal, four of them within 5 points (`number-forms`, `value-choices`,

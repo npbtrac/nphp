@@ -379,15 +379,15 @@ fn serve_code_from_eval() {
     .expect("test file");
     let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "server"]);
     assert!(compile_output.status.success(), "{compile_output:?}");
-    let server_port = TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free port")
-        .port();
+    // Below Linux's ephemeral ports (32768 and up by default), so that a
+    // client's socket never takes it before the server listens on it.
+    let server_port = (10_000 + (std::process::id() % 20_000) as u16..32_768)
+        .find(|&port_number| TcpListener::bind(("127.0.0.1", port_number)).is_ok())
+        .expect("a free port");
     let server_process = Command::new(test_folder.join("server"))
         .current_dir(&test_folder)
         .args(["--http", &format!("127.0.0.1:{server_port}")])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .spawn()
         .expect("the server starts");
     let running_server = RunningServer(server_process);
