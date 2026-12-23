@@ -345,10 +345,8 @@ impl ProgramReader {
                         .function_body
                         .as_ref()
                         .is_some_and(|function_body| {
-                            self.found_argument_names.iter().any(|argument_name| {
-                                function_body
-                                    .find_parameter(argument_name.as_bytes())
-                                    .is_some()
+                            function_body.list_parameter_names().any(|parameter_name| {
+                                self.found_argument_names.contains(parameter_name)
                             })
                         });
             }
