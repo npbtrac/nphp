@@ -325,6 +325,8 @@ machine of the other tables, so compare the shares, not the times.
 | values given by name (`named-arguments.php`) | 207 ms, 23,356 KiB | 63.7 ms (30.8%), 2,790 KiB (11.9%) | 34.4 ms (16.7%), 124 KiB (0.5%) | met |
 | functions declared in some runs (`conditional-functions.php`) | 86.0 ms, 23,242 KiB | 25.8 ms (30.0%), 2,780 KiB (12.0%) | 4.9 ms (5.7%), 276 KiB (1.2%) | met |
 | functions with a body in each branch (`chosen-functions.php`) | 122 ms, 23,232 KiB | 63.7 ms (**52.3%**), 2,876 KiB (12.4%) | 28.9 ms (23.7%), 320 KiB (1.4%) | interpreted time missed, compiled at the edge |
+| values given by name in calls by name (`found-names.php`) | 257 ms, 23,242 KiB | 179 ms (**69.7%**), 3,098 KiB (13.3%) | 119 ms (**46.2%**), 452 KiB (1.9%) | interpreted time missed, compiled time missed |
+| default values that are worked out (`worked-defaults.php`) | 138 ms, 23,306 KiB | 159 ms (**115.4%**), 2,826 KiB (12.1%) | 68.5 ms (**49.7%**), 406 KiB (1.7%) | interpreted time missed, compiled time missed |
 
 Types (story 2), measured the same way on the same day:
 
@@ -342,9 +344,6 @@ PHP's time either way. Against the build before the story, in turn, 25
 rounds each: interpreted, `chosen-functions` takes 4 to 5% longer,
 `echo-values` of epic 15 and `number-forms` 2 to 3%; compiled, no part
 takes more than 3% longer.
-
-| values given by name in calls by name (`found-names.php`) | 257 ms, 23,242 KiB | 179 ms (**69.7%**), 3,098 KiB (13.3%) | 119 ms (**46.2%**), 452 KiB (1.9%) | interpreted time missed, compiled time missed |
-| default values that are worked out (`worked-defaults.php`) | 138 ms, 23,306 KiB | 159 ms (**115.4%**), 2,826 KiB (12.1%) | 68.5 ms (**49.7%**), 406 KiB (1.7%) | interpreted time missed, compiled time missed |
 
 A second run of `chosen-functions` gave 52.6% and 25.7%. What is left of
 `worked-defaults` is the arrays it makes, fills and frees in every turn
