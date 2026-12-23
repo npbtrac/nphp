@@ -442,13 +442,13 @@ impl<'array> ArrayView<'array> {
     }
 
     /// The place of a string key whose hash (of this process) is known,
-    /// at once when the array keeps the very string at `key_address`
-    /// (0: none is known).
+    /// at once when the array keeps the very string of the key
+    /// (`is_same_text` knows it).
     #[inline(always)]
     pub fn find_known_place<'key>(
         self,
         key_hash: u32,
-        key_address: u64,
+        is_same_text: impl Fn(&KeyText) -> bool,
         find_bytes: impl Fn() -> &'key [u8],
     ) -> Option<usize> {
         match self.find_header().block_form {
@@ -456,10 +456,8 @@ impl<'array> ArrayView<'array> {
             WRITTEN_FORM => self.find_table_place(ArrayKey::TextKey(find_bytes())),
             _ => self.find_hash_place(key_hash, |key_place| {
                 // Safety: the place of a string key, by its hash.
-                unsafe {
-                    *key_place == key_address
-                        || is_same_key(&*(key_place as *const KeyText), find_bytes())
-                }
+                let held_text = unsafe { &*(key_place as *const KeyText) };
+                is_same_text(held_text) || is_same_key(held_text, find_bytes())
             }),
         }
     }
@@ -758,6 +756,74 @@ impl ArrayValue {
     #[inline(always)]
     pub fn is_unshared(&self) -> bool {
         self.find_view().find_header().use_count == 1
+    }
+
+    /// Keeps `key_text` for the string key at a place, in the place of
+    /// the array's own string of the same bytes: one string in memory the
+    /// less, and a key [`ArrayView::find_known_place`] knows at once.
+    /// Whoever else uses the array sees no change. `false`, with nothing
+    /// done, for a place whose key is not these bytes.
+    pub fn share_place_key(&mut self, place_index: usize, key_text: KeyText) -> bool {
+        let array_view = self.find_view();
+        if array_view.find_header().use_count == UNCOUNTED_USES
+            || array_view.find_header().block_form != TABLE_FORM
+            || place_index >= array_view.count_places()
+        {
+            return false;
+        }
+        match array_view.find_place_text(place_index) {
+            Some(held_text) if is_same_bytes(held_text.find_bytes(), key_text.find_bytes()) => {}
+            _ => return false,
+        }
+        // Safety: the place's key is a string, as above, which is let go
+        // of for one of the same bytes: its hash stays.
+        unsafe {
+            let key_address = array_view.find_keys().add(place_index) as *mut KeyText;
+            drop(key_address.replace(key_text));
+        }
+        true
+    }
+
+    /// The values of the array, to write over where they are, when nothing
+    /// else uses it and it has the keys of `other_view` at the same places
+    /// and no other place, none of them taken out: what a copy of that
+    /// array has when only its values were changed since. `None` for any
+    /// other. The same string kept twice counts as two keys.
+    #[inline(always)]
+    pub fn find_refilled_items(&mut self, other_view: ArrayView<'_>) -> Option<&mut [ItemValue]> {
+        let own_view = self.find_view();
+        let (own_header, other_header) = (own_view.find_header(), other_view.find_header());
+        let used_count = own_header.used_count as usize;
+        if own_header.use_count != 1
+            || own_header.block_form != other_header.block_form
+            || own_header.element_count != own_header.used_count
+            || own_header.element_count != other_header.element_count
+            || own_header.used_count != other_header.used_count
+            || own_header.pointer_place != other_header.pointer_place
+            || own_header.next_key != other_header.next_key
+        {
+            return None;
+        }
+        // Safety: both arrays have this many used places; a table has a
+        // key of 8 bytes and a hash of 4 for each. The array is the
+        // caller's own, and each of its used places holds a value.
+        unsafe {
+            if !own_view.is_list() {
+                let (own_keys, other_keys) = (own_view.find_keys(), other_view.find_keys());
+                let (own_hashes, other_hashes) = (own_view.find_hashes(), other_view.find_hashes());
+                for place_index in 0..used_count {
+                    if *own_keys.add(place_index) != *other_keys.add(place_index)
+                        || *own_hashes.add(place_index) != *other_hashes.add(place_index)
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some(core::slice::from_raw_parts_mut(
+                own_view.find_items(),
+                used_count,
+            ))
+        }
     }
 
     /// The place of a key that is there, in an array made the caller's own

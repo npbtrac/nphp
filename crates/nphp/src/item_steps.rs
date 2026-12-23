@@ -149,12 +149,11 @@ impl KnownKey {
             return None;
         };
         // An array of a compiled program keeps strings of its own.
-        let key_address = if cfg!(nphp_runtime) {
-            0
-        } else {
-            key_text.find_address()
-        };
-        array_view.find_known_place(self.key_hash, key_address, || key_text.find_bytes())
+        #[cfg(nphp_runtime)]
+        let is_same_text = |_: &KeyText| false;
+        #[cfg(not(nphp_runtime))]
+        let is_same_text = |held_text: &KeyText| held_text.is_same_block(key_text);
+        array_view.find_known_place(self.key_hash, is_same_text, || key_text.find_bytes())
     }
 }
 
@@ -434,6 +433,24 @@ pub(super) fn run_item_quickly(
             (container_slot, character_key.find_operand()),
             (stored_operand.find_operand(), is_moved),
         ),
+        // From the loop of numbers only: the copy of an array written in
+        // the script whose values that are worked out follow, when it
+        // could not write them over the array their variable holds.
+        RunInstruction::CopyConstant {
+            target_slot,
+            constant_index,
+        } => {
+            let ScriptValue::ArrayItems(written_array) = &constant_values[constant_index as usize]
+            else {
+                return None;
+            };
+            return Some(make_array(
+                slot_cells,
+                constant_values,
+                (written_array.clone(), target_slot),
+                (step_items, next_index),
+            ));
+        }
         RunInstruction::ItemStep(code_instruction) => match code_instruction {
             CodeInstruction::ReadOffset {
                 target_slot,
@@ -492,6 +509,18 @@ pub(super) fn run_item_quickly(
                 ));
             }
             CodeInstruction::SetPlace { target_slot, .. } => {
+                if let ScriptValue::ArrayItems(written_array) = &slot_cells[target_slot as usize] {
+                    let written_array = written_array.clone();
+                    if let Some(end_index) = refill_array(
+                        slot_cells,
+                        constant_values,
+                        (step_items, step_index),
+                        (target_slot, written_array.find_view()),
+                    ) {
+                        slot_cells[target_slot as usize] = ScriptValue::NoValue;
+                        return Some(end_index);
+                    }
+                }
                 let ScriptValue::ArrayItems(array_value) =
                     core::mem::replace(&mut slot_cells[target_slot as usize], ScriptValue::NoValue)
                 else {
@@ -595,6 +624,134 @@ pub(super) fn run_item_quickly(
         _ => false,
     };
     is_done.then_some(next_index)
+}
+
+/// The most places of an array that [`refill_array`] fills.
+#[cfg(not(nphp_runtime))]
+const MOST_REFILLED_PLACES: usize = 64;
+
+/// An array written in the script with values worked out
+/// (`$pair = [$first, $second]`), when the variable it goes to holds the
+/// array an earlier turn made of the same one, used by nothing else: the
+/// values are written over the old ones where they are, so no array is
+/// made and none freed. `written_view` is the array as it is written,
+/// which `written_slot` is about to hold or holds; the steps that fill it
+/// start at `first_index`. The index after the step that moves the array;
+/// `None`, with nothing done, for any other case.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn refill_array(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    (step_items, first_index): (&[RunInstruction], usize),
+    (written_slot, written_view): (u32, ArrayView<'_>),
+) -> Option<usize> {
+    // The steps that fill the array, up to the one that moves it.
+    let mut move_index = first_index;
+    let (mut filled_places, mut source_slots) = (0u64, 0u64);
+    let kept_slot = loop {
+        match *step_items.get(move_index)? {
+            RunInstruction::ItemStep(CodeInstruction::SetPlace {
+                target_slot,
+                source_operand,
+                place_index,
+                ..
+            }) if target_slot == written_slot && (place_index as usize) < MOST_REFILLED_PLACES => {
+                if let ValueOperand::SlotValue(source_slot) = source_operand {
+                    // A variable with no value gives PHP's warning.
+                    if source_slot == written_slot
+                        || matches!(slot_cells[source_slot as usize], ScriptValue::NoValue)
+                    {
+                        return None;
+                    }
+                    source_slots |= 1 << (source_slot % 64);
+                }
+                filled_places |= 1 << place_index;
+            }
+            RunInstruction::ItemStep(CodeInstruction::MoveValue {
+                target_slot,
+                source_slot,
+            }) if source_slot == written_slot && target_slot != written_slot => break target_slot,
+            _ => return None,
+        }
+        move_index += 1;
+    };
+    // A value of the variable itself would be read from the array that is
+    // being written: any slot that may be it, 64 slots apart.
+    if source_slots >> (kept_slot % 64) & 1 != 0 {
+        return None;
+    }
+    let place_count = written_view.count_places();
+    if place_count > MOST_REFILLED_PLACES
+        || (place_count < MOST_REFILLED_PLACES && filled_places >> place_count != 0)
+    {
+        return None;
+    }
+    let ScriptValue::ArrayItems(kept_array) = &mut slot_cells[kept_slot as usize] else {
+        return None;
+    };
+    // Checked before it leaves its slot; none of the slots read below is
+    // this one.
+    kept_array.find_refilled_items(written_view)?;
+    let ScriptValue::ArrayItems(mut kept_array) =
+        core::mem::replace(&mut slot_cells[kept_slot as usize], ScriptValue::NoValue)
+    else {
+        unreachable!("an array, as above");
+    };
+    let kept_items = kept_array
+        .find_refilled_items(written_view)
+        .expect("as above");
+    // The values written in the script: what the variable holds may have
+    // had them changed since.
+    let mut written_places = !filled_places;
+    if place_count < MOST_REFILLED_PLACES {
+        written_places &= (1 << place_count) - 1;
+    }
+    while written_places != 0 {
+        let place_index = written_places.trailing_zeros() as usize;
+        written_places &= written_places - 1;
+        if let Some(written_item) = written_view.find_place_value(place_index) {
+            kept_items[place_index] = written_item.clone();
+        }
+    }
+    for fill_step in &step_items[first_index..move_index] {
+        let RunInstruction::ItemStep(CodeInstruction::SetPlace {
+            source_operand,
+            place_index,
+            is_moved,
+            ..
+        }) = *fill_step
+        else {
+            continue;
+        };
+        kept_items[place_index as usize] = match source_operand {
+            ValueOperand::ConstantValue(whole_number) => ScriptValue::IntegerNumber(whole_number),
+            ValueOperand::ConstantItem(constant_index) => {
+                constant_values[constant_index as usize].clone()
+            }
+            ValueOperand::SlotValue(source_slot) => match &mut slot_cells[source_slot as usize] {
+                &mut ScriptValue::IntegerNumber(whole_number) => {
+                    ScriptValue::IntegerNumber(whole_number)
+                }
+                source_cell if is_moved => core::mem::replace(source_cell, ScriptValue::NoValue),
+                source_cell => source_cell.clone(),
+            },
+        };
+    }
+    slot_cells[kept_slot as usize] = ScriptValue::ArrayItems(kept_array);
+    Some(move_index + 1)
+}
+
+/// Code from `eval` in a compiled program makes its arrays the long way.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+fn refill_array(
+    _slot_cells: &mut [ScriptValue],
+    _constant_values: ConstantValues<'_>,
+    _fill_steps: (&[RunInstruction], usize),
+    _written_array: (u32, ArrayView<'_>),
+) -> Option<usize> {
+    None
 }
 
 /// Adds the elements of the steps that follow [`CodeInstruction::StartArray`]

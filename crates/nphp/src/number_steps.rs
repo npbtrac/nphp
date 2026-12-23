@@ -38,6 +38,24 @@ enum NumberStep {
     RunAside,
     /// A step that makes, reads or writes an array ([`run_item_quickly`]).
     RunItem,
+    /// An array written in the script with values worked out, for a
+    /// variable to keep: the steps from the copy of the array to the one
+    /// that moves it, in one ([`refill_slot_array`]). The
+    /// [`NumberStep::FillPlace`]s that follow are its `fill_count` values.
+    RefillArray {
+        kept_slot: u16,
+        fill_count: u16,
+        constant_index: u32,
+        /// The places the values go to, a bit each.
+        filled_places: u64,
+    },
+    /// A value of [`NumberStep::RefillArray`], in its place; run alone,
+    /// it is a [`NumberStep::RunItem`].
+    FillPlace {
+        is_moved: bool,
+        place_index: u16,
+        source_slot: u16,
+    },
     /// [`RunInstruction::ReadKnownItem`].
     ReadKnownItem {
         read_kind: OffsetReadKind,
@@ -677,6 +695,177 @@ fn create_number_step(
     }
 }
 
+/// The most places [`NumberStep::RefillArray`] has a bit for.
+const MOST_REFILLED_PLACES: u32 = 64;
+
+/// The [`NumberStep::RefillArray`] of the steps from `first_index` that
+/// fill the copy of an array written in the script, in `written_slot`:
+/// each a value of a slot in a place, up to the step that moves the array
+/// to a variable none of them reads. `None` for any other steps.
+fn find_array_refill(
+    step_items: &[RunInstruction],
+    first_index: usize,
+    (written_slot, constant_index): (u32, u32),
+) -> Option<NumberStep> {
+    let mut filled_places = 0u64;
+    let mut move_index = first_index;
+    let kept_slot = loop {
+        match *step_items.get(move_index)? {
+            RunInstruction::ItemStep(CodeInstruction::SetPlace {
+                target_slot,
+                source_operand: ValueOperand::SlotValue(source_slot),
+                place_index,
+                ..
+            }) if target_slot == written_slot
+                && source_slot != written_slot
+                && place_index < MOST_REFILLED_PLACES
+                && find_slots([source_slot]).is_some() =>
+            {
+                filled_places |= 1 << place_index;
+            }
+            RunInstruction::ItemStep(CodeInstruction::MoveValue {
+                target_slot,
+                source_slot,
+            }) if source_slot == written_slot && target_slot != written_slot => break target_slot,
+            _ => return None,
+        }
+        move_index += 1;
+    };
+    // A value of the variable itself would be read from the array that
+    // is being written.
+    let reads_kept = step_items[first_index..move_index].iter().any(|fill_step| {
+        matches!(
+            fill_step,
+            RunInstruction::ItemStep(CodeInstruction::SetPlace {
+                source_operand: ValueOperand::SlotValue(source_slot),
+                ..
+            }) if *source_slot == kept_slot
+        )
+    });
+    if reads_kept {
+        return None;
+    }
+    Some(NumberStep::RefillArray {
+        kept_slot: find_slots([kept_slot])?[0],
+        fill_count: u16::try_from(move_index - first_index).ok()?,
+        constant_index,
+        filled_places,
+    })
+}
+
+/// [`NumberStep::RefillArray`]: writes the values of the `fill_steps`
+/// over those of the array `kept_slot` holds, when it is the array an
+/// earlier turn made of the same one written in the script
+/// (`written_value`) and nothing else uses it, so that no array is made
+/// and none freed. `false`, with nothing done, for any other case.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn refill_slot_array(
+    slot_cells: &mut [ScriptValue],
+    written_value: &ScriptValue,
+    (kept_slot, filled_places): (u16, u64),
+    fill_steps: &[NumberStep],
+) -> bool {
+    let ScriptValue::ArrayItems(written_array) = written_value else {
+        return false;
+    };
+    let written_view = written_array.find_view();
+    let place_count = written_view.count_places() as u32;
+    // A place the array has not would be written past its end.
+    if place_count > MOST_REFILLED_PLACES
+        || (place_count < MOST_REFILLED_PLACES && filled_places >> place_count != 0)
+    {
+        return false;
+    }
+    // A variable with no value gives PHP's warning.
+    for fill_step in fill_steps {
+        let NumberStep::FillPlace { source_slot, .. } = *fill_step else {
+            return false;
+        };
+        if let None | Some(ScriptValue::NoValue) = slot_cells.get(usize::from(source_slot)) {
+            return false;
+        }
+    }
+    // Out of its slot while the others are read: none of them is this one.
+    let Some(kept_cell) = slot_cells.get_mut(usize::from(kept_slot)) else {
+        return false;
+    };
+    let ScriptValue::ArrayItems(_) = kept_cell else {
+        return false;
+    };
+    let ScriptValue::ArrayItems(mut kept_array) =
+        core::mem::replace(kept_cell, ScriptValue::NoValue)
+    else {
+        unreachable!("an array, as above");
+    };
+    let is_refilled = match kept_array.find_refilled_items(written_view) {
+        Some(kept_items) => {
+            // The values written in the script: what the variable holds
+            // may have had them changed since.
+            let mut written_places = !filled_places;
+            if place_count < MOST_REFILLED_PLACES {
+                written_places &= (1 << place_count) - 1;
+            }
+            while written_places != 0 {
+                let place_index = written_places.trailing_zeros() as usize;
+                written_places &= written_places - 1;
+                if let Some(written_item) = written_view.find_place_value(place_index) {
+                    write_value_over(&mut kept_items[place_index], written_item);
+                }
+            }
+            for fill_step in fill_steps {
+                let NumberStep::FillPlace {
+                    is_moved,
+                    place_index,
+                    source_slot,
+                } = *fill_step
+                else {
+                    continue;
+                };
+                let source_cell = &mut slot_cells[usize::from(source_slot)];
+                let filled_item = &mut kept_items[usize::from(place_index)];
+                if is_moved && !matches!(source_cell, ScriptValue::IntegerNumber(_)) {
+                    *filled_item = core::mem::replace(source_cell, ScriptValue::NoValue);
+                } else {
+                    write_value_over(filled_item, source_cell);
+                }
+            }
+            true
+        }
+        None => false,
+    };
+    // The slot holds no value: nothing of it to let go of.
+    core::mem::forget(core::mem::replace(
+        &mut slot_cells[usize::from(kept_slot)],
+        ScriptValue::ArrayItems(kept_array),
+    ));
+    is_refilled
+}
+
+/// A copy of `new_value` over `held_value`: a whole number over a whole
+/// number with nothing to let go of.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn write_value_over(held_value: &mut ScriptValue, new_value: &ScriptValue) {
+    match (held_value, new_value) {
+        (ScriptValue::IntegerNumber(held_number), &ScriptValue::IntegerNumber(new_number)) => {
+            *held_number = new_number;
+        }
+        (held_value, new_value) => *held_value = new_value.clone(),
+    }
+}
+
+/// Code from `eval` in a compiled program makes its arrays the long way.
+#[cfg(nphp_runtime)]
+fn refill_slot_array(
+    _slot_cells: &mut [ScriptValue],
+    _written_value: &ScriptValue,
+    _refilled_places: (u16, u64),
+    _fill_steps: &[NumberStep],
+) -> bool {
+    false
+}
+
 /// The index of the step after one of arrays, past the keys it reads.
 fn find_item_end(run_instruction: &RunInstruction, step_index: usize) -> usize {
     let key_count = match *run_instruction {
@@ -730,6 +919,21 @@ fn find_number_step(
                     stored_operand,
                 });
             }
+            if let Some(RunInstruction::ItemStep(CodeInstruction::SetPlace {
+                source_operand: ValueOperand::SlotValue(source_slot),
+                place_index,
+                is_moved,
+                ..
+            })) = step_items.get(step_index)
+                && let Some([source_slot]) = find_slots([*source_slot])
+                && let Ok(place_index) = u16::try_from(*place_index)
+            {
+                return Some(NumberStep::FillPlace {
+                    is_moved: *is_moved,
+                    place_index,
+                    source_slot,
+                });
+            }
             NumberStep::RunItem
         }
         RunInstruction::ReadKnownItem {
@@ -781,6 +985,20 @@ fn find_number_step(
                 target_slot,
                 source_slot,
             }
+        }
+        // An array written in the script, and the values that are worked
+        // out, in their places.
+        RunInstruction::CopyConstant {
+            target_slot,
+            constant_index,
+        } if let Some(RunInstruction::ItemStep(CodeInstruction::SetPlace {
+            target_slot: filled_slot,
+            ..
+        })) = step_items.get(step_index + 1)
+            && *filled_slot == target_slot =>
+        {
+            find_array_refill(step_items, step_index + 1, (target_slot, constant_index))
+                .unwrap_or(NumberStep::RunItem)
         }
         // A string that the next step adds to.
         RunInstruction::CopyConstant {
@@ -1637,6 +1855,8 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
         number_step,
         NumberStep::CompareText
             | NumberStep::RunItem
+            | NumberStep::RefillArray { .. }
+            | NumberStep::FillPlace { .. }
             | NumberStep::AppendSlot { .. }
             | NumberStep::ReadKnownItem { .. }
             | NumberStep::WriteKnownItem { .. }
@@ -2309,6 +2529,7 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
             NumberStep::RunItem | NumberStep::AppendSlot { .. } => step_items
                 .get(step_index)
                 .map_or(step_index, |step_item| find_item_end(step_item, step_index)),
+            NumberStep::RefillArray { fill_count, .. } => step_index + usize::from(fill_count) + 2,
             NumberStep::AddTwice { next_index, .. }
             | NumberStep::CopyNumber { next_index, .. }
             | NumberStep::CopySlot { next_index, .. }
@@ -3944,7 +4165,29 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     run_item!()
                 }
             }
-            NumberStep::RunItem if IS_WIDE => run_item!(),
+            NumberStep::RefillArray {
+                kept_slot,
+                fill_count,
+                constant_index,
+                filled_places,
+            } if IS_WIDE => {
+                let fill_end = step_index + 1 + usize::from(fill_count);
+                if let Some(fill_steps) = number_steps.get(step_index + 1..fill_end)
+                    && let Some(written_value) =
+                        aside_source.constant_values.get(constant_index as usize)
+                    && refill_slot_array(
+                        slot_cells,
+                        written_value,
+                        (kept_slot, filled_places),
+                        fill_steps,
+                    )
+                {
+                    step_index = fill_end + 1;
+                    continue 'step_loop;
+                }
+                run_item!()
+            }
+            NumberStep::RunItem | NumberStep::FillPlace { .. } if IS_WIDE => run_item!(),
             NumberStep::AppendSlot {
                 container_slot,
                 stored_operand,

@@ -1042,6 +1042,10 @@ struct BlockCompiler {
     by_name_function_items: Vec<Option<String>>,
     /// Whether the block being compiled is a function's body.
     is_compiling_body: bool,
+    /// The variable an array written in the script is being compiled
+    /// for, in a statement that only gives it that array
+    /// ([`Self::compile_template`]).
+    kept_array_slot: Option<u32>,
     /// [`BytecodeProgram::may_limit_time`], so far.
     may_limit_time: bool,
     /// The variables of the block being compiled that surely have a value
@@ -2147,6 +2151,7 @@ impl BlockCompiler {
             unset_scope: UnsetScope::default(),
             by_name_function_items: Vec::new(),
             is_compiling_body: false,
+            kept_array_slot: None,
             may_limit_time: false,
         }
     }
@@ -3347,7 +3352,11 @@ impl BlockCompiler {
                 assigned_value,
                 line_number,
             } => {
+                if let ScriptExpression::ArrayLiteral { .. } = **assigned_value {
+                    self.kept_array_slot = Some(*variable_slot as u32);
+                }
                 self.compile_assigned(assigned_value, *variable_slot as u32, *line_number);
+                self.kept_array_slot = None;
                 self.mark_slot_set(*variable_slot as u32);
             }
             ScriptExpression::AssignByName {
@@ -4538,7 +4547,12 @@ impl BlockCompiler {
         // Made aside: its values may read what the target holds.
         let array_slot = self.allocate_temporary();
         if let Some((array_template, written_places)) = self.create_array_template(element_items) {
-            self.compile_template(element_items, (array_template, &written_places), array_slot);
+            let is_kept = self.kept_array_slot.take() == Some(target_slot);
+            self.compile_template(
+                element_items,
+                (array_template, &written_places),
+                (array_slot, is_kept),
+            );
             self.emit_instruction(
                 CodeInstruction::MoveValue {
                     target_slot,
@@ -4625,14 +4639,51 @@ impl BlockCompiler {
     }
 
     /// Makes an array from its template ([`Self::create_array_template`]):
-    /// a copy, then each value that isn't written, in its place.
+    /// a copy, then each value that isn't written, in its place. For an
+    /// array a variable keeps (`is_kept`), the values are worked out
+    /// first, so that nothing comes between the copy and the step that
+    /// moves it: the interpreter and a compiled program then write over
+    /// the array the variable holds, when they can. A variable read
+    /// before a value that is worked out is copied where PHP reads it:
+    /// what comes after may change it, or warn.
     fn compile_template(
         &mut self,
         element_items: &[ArrayElement],
         (array_template, written_places): (ScriptConstant, &[bool]),
-        array_slot: u32,
+        (array_slot, is_kept): (u32, bool),
     ) {
         let source_operand = self.add_constant(array_template);
+        let filled_elements = element_items
+            .iter()
+            .enumerate()
+            .filter(|(place_index, _)| !written_places[*place_index]);
+        let is_read_later = |array_element: &ArrayElement| {
+            matches!(
+                array_element.element_value,
+                ScriptExpression::VariableRead { .. } | ScriptExpression::ConstantValue(_)
+            )
+        };
+        let mut compiled_elements = Vec::new();
+        if is_kept {
+            let last_worked = filled_elements
+                .clone()
+                .filter(|(_, array_element)| !is_read_later(array_element))
+                .map(|(place_index, _)| place_index)
+                .next_back();
+            for (place_index, array_element) in filled_elements.clone() {
+                let element_value = &array_element.element_value;
+                let source_compiled = match element_value {
+                    ScriptExpression::VariableRead { .. }
+                        if last_worked.is_some_and(|worked_place| place_index < worked_place) =>
+                    {
+                        let read_compiled = self.compile_value(element_value);
+                        self.copy_read_value(read_compiled, read_compiled.read_line)
+                    }
+                    _ => self.compile_value(element_value),
+                };
+                compiled_elements.push(source_compiled);
+            }
+        }
         self.emit_instruction(
             CodeInstruction::CopyValue {
                 target_slot: array_slot,
@@ -4640,11 +4691,11 @@ impl BlockCompiler {
             },
             InstructionPlace::default(),
         );
-        for (place_index, array_element) in element_items.iter().enumerate() {
-            if written_places[place_index] {
-                continue;
-            }
-            let source_compiled = self.compile_value(&array_element.element_value);
+        for (element_index, (place_index, array_element)) in filled_elements.enumerate() {
+            let source_compiled = match compiled_elements.get(element_index) {
+                Some(&source_compiled) => source_compiled,
+                None => self.compile_value(&array_element.element_value),
+            };
             let element_line = array_element.line_number;
             self.emit_instruction(
                 CodeInstruction::SetPlace {

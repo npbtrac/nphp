@@ -668,6 +668,48 @@ fn prepare_program(mut script_program: ScriptProgram) -> PreparedProgram {
     prepare_bytecode(script_program, bytecode_program)
 }
 
+/// Gives each array written in the program the program's own string for
+/// each of its keys that the program also has as a string
+/// (`$pair['first']` next to `['first' => ...]`): the step that reads such
+/// a key then knows it by where it is in memory, with no bytes compared
+/// ([`KnownKey`]), and the key is in memory once.
+#[cfg(not(nphp_runtime))]
+fn share_constant_keys(mut constant_values: Vec<ScriptValue>) -> Vec<ScriptValue> {
+    let has_tables = constant_values.iter().any(|constant_value| {
+        matches!(constant_value, ScriptValue::ArrayItems(array_value) if !array_value.find_view().is_list())
+    });
+    if !has_tables {
+        return constant_values;
+    }
+    let mut text_items = constant_values
+        .iter()
+        .filter_map(|constant_value| match constant_value {
+            ScriptValue::TextString(text_value) => Some(text_value.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    text_items.sort_unstable_by(|left_text, right_text| {
+        left_text.find_bytes().cmp(right_text.find_bytes())
+    });
+    for constant_value in &mut constant_values {
+        let ScriptValue::ArrayItems(array_value) = constant_value else {
+            continue;
+        };
+        for place_index in 0..array_value.find_view().count_places() {
+            let ArrayKey::TextKey(key_bytes) = array_value.find_view().find_place_key(place_index)
+            else {
+                continue;
+            };
+            if let Ok(text_index) =
+                text_items.binary_search_by(|text_value| text_value.find_bytes().cmp(key_bytes))
+            {
+                array_value.share_place_key(place_index, text_items[text_index].clone());
+            }
+        }
+    }
+    constant_values
+}
+
 /// [`prepare_program`], once a program is turned into instructions.
 fn prepare_bytecode(
     script_program: ScriptProgram,
@@ -687,6 +729,8 @@ fn prepare_bytecode(
         // The last is what a value that isn't there counts as.
         .chain([ScriptValue::NullValue])
         .collect::<Vec<_>>();
+    #[cfg(not(nphp_runtime))]
+    let constant_values = share_constant_keys(constant_values);
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
     let run_block_items = bytecode_program
         .block_items
