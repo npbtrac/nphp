@@ -846,6 +846,7 @@ pub fn compile_native_program(
         boolean_slot_items: Vec::new(),
         instruction_index: None,
         whole_slots: SlotSet::default(),
+        whole_operand_slots: [None; 2],
         text_free_items: Vec::new(),
         fresh_slot_items: Vec::new(),
         held_value: None,
@@ -1216,6 +1217,11 @@ struct NativeCompiler<'program> {
     /// hold whole numbers when the instruction being written starts, if it
     /// has a faster form; none anywhere else.
     whole_slots: SlotSet,
+    /// The slots the code just written for this instruction found to
+    /// hold whole numbers, while the code that follows that look is
+    /// written: one of them written over keeps its type, and holds
+    /// nothing to let go of.
+    whole_operand_slots: [Option<u32>; 2],
     /// In that copy, the slot whose whole number rax holds too.
     held_slot: Option<u32>,
     /// The temporary slots of the function being written that never hold
@@ -6261,11 +6267,17 @@ impl NativeCompiler<'_> {
                     | ArithmeticOperator::MultiplyOperator => float_label,
                     _ => general_label,
                 };
+                self.whole_operand_slots =
+                    [fast_left, fast_right].map(|fast_operand| match fast_operand {
+                        ValueOperand::SlotValue(slot_index) => Some(slot_index),
+                        _ => None,
+                    });
                 self.emit_integer_arithmetic(
                     arithmetic_operator,
                     (target_slot, fast_left, fast_right),
                     (overflow_label, integer_done_label),
                 );
+                self.whole_operand_slots = [None; 2];
                 if holds_result {
                     self.code_assembler.place_label(integer_done_label);
                 }
@@ -7381,7 +7393,10 @@ impl NativeCompiler<'_> {
     /// Stores a register's 8 bytes in a slot with the type `value_tag`
     /// (a whole number or a float), letting go of a string there first.
     fn emit_store_tagged(&mut self, slot_index: u32, register_code: RegisterCode, value_tag: u8) {
-        if value_tag == INTEGER_TAG && self.whole_slots.has_slot(slot_index) {
+        if value_tag == INTEGER_TAG
+            && (self.whole_slots.has_slot(slot_index)
+                || self.whole_operand_slots.contains(&Some(slot_index)))
+        {
             // It holds a whole number already: its type stays.
             self.code_assembler
                 .emit_store_memory(find_cell_field(self.slot_base, slot_index), register_code);

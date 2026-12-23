@@ -1189,6 +1189,10 @@ impl ArrayValue {
                     if key_number >= (*array_header).next_key {
                         (*array_header).next_key = key_number.saturating_add(1);
                     }
+                    // The read that follows a write finds it at once.
+                    array_view
+                        .find_place_hint(key_number)
+                        .store(place_index as u32, Ordering::Relaxed);
                     key_number as u64
                 }
                 (_, Some(key_text)) => core::mem::transmute::<KeyText, u64>(key_text),

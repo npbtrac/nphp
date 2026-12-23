@@ -64,16 +64,11 @@ pub struct HeapState {
 pub unsafe fn allocate_text(heap_state: &mut HeapState, text_length: u64) -> *mut TextBlock {
     // The memory limit (epic 16, story 5).
     #[cfg(nphp_runtime)]
-    if !crate::script_memory::check_memory(text_length) {
+    if !crate::script_memory::check_block_memory(text_length) {
         return core::ptr::null_mut();
     }
     // Safety: the caller's promise is the one allocate_block asks for.
-    let text_block = unsafe { allocate_block(heap_state, text_length) };
-    #[cfg(nphp_runtime)]
-    if !text_block.is_null() {
-        crate::script_memory::update_stack_limit();
-    }
-    text_block
+    unsafe { allocate_block(heap_state, text_length) }
 }
 
 /// As [`allocate_text`], with no look at the memory limit: for the
@@ -358,7 +353,7 @@ pub unsafe fn release_text(heap_state: &mut HeapState, text_block: *mut TextBloc
         }
         heap_state.live_bytes -= (*text_block).text_length;
         #[cfg(nphp_runtime)]
-        crate::script_memory::update_stack_limit();
+        crate::script_memory::lower_block_memory();
         let block_size = (*text_block).block_size;
         give_block(heap_state, text_block as *mut u8, block_size);
     }

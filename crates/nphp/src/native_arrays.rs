@@ -14,6 +14,7 @@ use crate::array_blocks::{
     ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
+use crate::native_layout::{NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD};
 use crate::value_rules::{OffsetReadKind, StepDirection, find_text_key};
 
 /// `mov r64, [base + disp8]` and the like, for
@@ -475,10 +476,11 @@ impl NativeCompiler<'_> {
                 }
                 assembler.begin_cold_code();
                 assembler.place_label(table_label);
+                assembler.emit_load_constant(RSI_REGISTER, key_number);
+                emit_hint_search(assembler, found_label);
                 if is_opening {
                     assembler.emit_jump(missing_label);
                 }
-                assembler.emit_load_constant(RSI_REGISTER, key_number);
                 emit_search_call(
                     assembler,
                     NPHP_FIND_NUMBER_ITEM_ADDRESS,
@@ -509,6 +511,7 @@ impl NativeCompiler<'_> {
                 assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x30, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rsi+32]
                 assembler.begin_cold_code();
                 assembler.place_label(table_label);
+                emit_hint_search(assembler, found_label);
                 if is_opening {
                     assembler.emit_jump(missing_label);
                 }
@@ -905,6 +908,50 @@ fn emit_block_use(
         assembler.emit_jump(ready_label);
     }
     assembler.end_cold_code();
+}
+
+/// rdx = the element of the table rax whose key is the whole number rsi,
+/// and on to `found_label`, when it is at the place kept for such a key
+/// of this table (`ArrayView::find_place_hint`, which the runtime's
+/// searches write); the code goes on here otherwise, with rax and rsi as
+/// they were. rcx and rdi are used.
+fn emit_hint_search(assembler: &mut CodeAssembler, found_label: CodeLabel) {
+    const _: () = assert!(NUMBER_HINT_COUNT == 64);
+    let other_label = assembler.create_label();
+    assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RAX_REGISTER);
+    assembler.emit_bytes(&[0x48, 0xC1, 0xE9, 0x06]); // shr rcx, 6
+    assembler.emit_bytes(&[0x48, 0x31, 0xF1]); // xor rcx, rsi
+    assembler.emit_bytes(&[0x83, 0xE1, 0x3F]); // and ecx, 63
+    assembler.emit_bytes(&[0x8B, 0x8C, 0x8B]); // mov ecx, [rbx+rcx*4+disp32]
+    assembler.emit_bytes(&NUMBER_HINTS_FIELD.to_le_bytes());
+    assembler.emit_base_operation(
+        COMPARE_HALF,
+        RCX_REGISTER,
+        RAX_REGISTER,
+        USED_COUNT_OFFSET as u8,
+    );
+    assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, other_label);
+    assembler.emit_base_operation(
+        LOAD_HALF,
+        RDI_REGISTER,
+        RAX_REGISTER,
+        ROOM_COUNT_OFFSET as u8,
+    );
+    assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RDI_REGISTER);
+    assembler.emit_bytes(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+    assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x10, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rdx+32]
+    assembler.emit_bytes(&[0x48, 0x3B, 0x34, 0xCA]); // cmp rsi, [rdx+rcx*8]
+    assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+    // A string whose block is at that number has the first bit of its
+    // hash.
+    assembler.emit_bytes(&[0x48, 0x8D, 0x14, 0xFA]); // lea rdx, [rdx+rdi*8]
+    assembler.emit_bytes(&[0x83, 0x3C, 0x8A, 0x00]); // cmp dword [rdx+rcx*4], 0
+    assembler.emit_jump_if(SIGN_CONDITION, other_label);
+    assembler.emit_bytes(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+    assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x08, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rcx+32]
+    emit_tag_compare(assembler, RDX_REGISTER, UNSET_TAG);
+    assembler.emit_jump_if(NOT_EQUAL_CONDITION, found_label);
+    assembler.place_label(other_label);
 }
 
 /// Calls a search of the runtime for the array rax and what rsi and rdx

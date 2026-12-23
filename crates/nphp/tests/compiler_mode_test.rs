@@ -884,6 +884,8 @@ fn keep_small_program() {
         // script runs none). Improvement 18.1's second round adds the
         // short ways for an array's first element and for a join with a
         // number that takes a new string (4 KB; 220.9 KB in all).
+        // Improvement 18.2 counts blocks against the memory limit ahead,
+        // out of every place that takes or gives one (3.6 KB less).
         program_bytes.len() < 216 * 1024,
         "the file is {} bytes",
         program_bytes.len()

@@ -164,10 +164,16 @@ interpreter mode counts strings and frames 64 KiB ahead at a time (for
 each thread's strings and each interpreter's frames), so most strings
 and calls don't touch the script's count, and what is counted ahead and
 not used yet, at most 128 KiB for each, is far less than the headers
-nphp leaves out. A compiled program checks a string with one comparison
-while it holds less than 2 MiB, and its calls check only the stack
-limit they always checked, which the runtime moves as strings come and
-go. The numbers are nphp's own: `memory_get_usage()` and
+nphp leaves out. A compiled program counts its strings and arrays
+64 KiB ahead too (since improvement 18.2): one comparison for each that
+is taken or given back, and the limit, the most held and the stack's
+limit worked out when the 64 KiB are used or when more than 128 KiB
+were given back. Its calls check only the stack limit they always
+checked, which follows the bytes counted ahead: so a call may be
+stopped by the memory limit up to 128 KiB before the bytes held ask for
+it (the same headers left out cover it), while a string or an array is
+stopped at the limit exactly, as near the limit nothing is counted
+ahead. The numbers are nphp's own: `memory_get_usage()` and
 `memory_get_peak_usage()` give its count, and the bytes in "tried to
 allocate", and how deep calls got when they passed the limit, are not
 PHP's. With `true`, `memory_get_usage(true)` and
@@ -681,7 +687,7 @@ listed here, and in the pull request that changes it:
 | The steps of loops of numbers in the form their own loop runs (since improvement 14.4) | interpreter mode (`NumberProgramList`) | 24 bytes a step of the block, from its first such loop to its last, made when one first turns; counted with the code of an `include` or `eval` that is kept | never: they are the block's own steps, and go when the block's steps go or a number is written into them (`eval`) |
 | The place of an element read or written by a key written in the code (`$list['name']`; since epic 18, story 2) | compiled programs (`native_arrays.rs`) | 4 bytes for each such place in the code | at each read and write: the place is used only when the array has that very key there; else the key is looked for by its hash |
 | The room of a list given `[]` (`$list = []`), and the array a variable holds when the same array written in the script is given to it again (`$pair = [$first, $second]`; since improvement 18.1) | both modes (`array_blocks.rs`: `empty_list`, `find_refilled_items`) | nothing more than the variable held: a list's room for at most 64 values (1,056 bytes) stays the variable's while it is empty, where PHP gives it back; an array written again is the same block | at each such statement: only for an array nothing else uses, and for one written again only when it has the very keys of the one written, at the same places, with none added or taken out; else a new array is made as before |
-| The place of the element last found by a whole-number key in a table (`$totals[$number]` where the array is no list; since improvement 18.1's second round) | both modes (`array_blocks.rs`: `find_table_place`, `find_number_hints`) | 64 places of 4 bytes, by the key and the array's address: 256 bytes, in a compiled program's fixed memory | at each lookup: the place is used only when it is within the array, holds an element, and that element's key is the one asked for; any other lookup searches the table and writes the place it finds. Never emptied: a place that is wrong is just not used |
+| The place of the element last found by a whole-number key in a table (`$totals[$number]` where the array is no list; since improvement 18.1's second round) | both modes (`array_blocks.rs`: `find_table_place`, `find_number_hints`; a compiled program's own code tries it before any call, `native_arrays.rs`: `emit_hint_search`, since improvement 18.2) | 64 places of 4 bytes, by the key and the array's address: 256 bytes, in a compiled program's fixed memory | at each lookup: the place is used only when it is within the array, holds an element, and that element's key is the one asked for; any other lookup searches the table and writes the place it finds, as a key put in the table does. Never emptied: a place that is wrong is just not used |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
 | The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | at most 512 KiB (1.5 MiB in a compiled program until improvement 15.2's fifth round), from at most 64 places, and no text longer than 4,096 bytes; texts of one place that differ only in whole numbers share one set of instructions and keep their text and their numbers, which are written into it before it runs, so the 2,002 texts of `script-epic-15.php` take about 250 KiB as the store counts them; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code (an `eval` inside itself with other numbers is read again); its functions are declared, and its messages given, each time it runs |
 

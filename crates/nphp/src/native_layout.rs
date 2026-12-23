@@ -185,6 +185,12 @@ const _: () = assert!(
     NUMBER_HINTS_FIELD + 4 * NUMBER_HINT_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
 );
 const _: () = assert!(NUMBER_HINTS_FIELD.is_multiple_of(4));
+/// Up to how many bytes of strings and arrays the memory limit and the
+/// stack's limit were last looked at for (`script_memory.rs`, since
+/// improvement 18.2): 0 when each block is to be looked at.
+pub const CHECKED_BYTES_FIELD: u32 = NUMBER_HINTS_FIELD + 4 * NUMBER_HINT_COUNT as u32;
+pub const CHECKED_BYTES_ADDRESS: u64 = DATA_ADDRESS + CHECKED_BYTES_FIELD as u64;
+const _: () = assert!(CHECKED_BYTES_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);

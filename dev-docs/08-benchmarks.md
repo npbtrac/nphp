@@ -528,6 +528,73 @@ taken and given back at the cost of the free list and kinds known when
 compiling in compiled programs. Until it lands, the comparison test
 stays red on `script-epic-18.php`'s two times (the owner's choice).
 
+#### Improvement 18.2 (#240), first round: compiled programs' lookups and blocks
+
+Measured on Dec 23, 2026 on the same machine (the Xeon, PHP 8.5.13 as
+`php -n`, 10 rounds, in turn). "Before" is the table above, measured the
+same day; PHP's times in this run are within 3 ms of it.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-literals.php` | 206 ms, 24,308 KiB | 131 ms (**63.7%**), 2,276 KiB | 131 ms (**63.4%**), 2,368 KiB (9.7%) | 59.5 ms (**28.9%**), 212 KiB | 55.8 ms (**27.1%**), 210 KiB (0.9%) |
+| `list-items.php` | 211 ms, 24,294 KiB | 136 ms (**64.7%**), 2,182 KiB | 136 ms (**64.5%**), 2,272 KiB (9.4%) | 61.3 ms (**29.2%**), 202 KiB | 59.4 ms (**28.2%**), 192 KiB (0.8%) |
+| `table-labels.php` | 163 ms, 24,378 KiB | 110 ms (**67.6%**), 2,278 KiB | 108 ms (**66.3%**), 2,366 KiB (9.7%) | 59.3 ms (**36.4%**), 208 KiB | 60.1 ms (**37.0%**), 200 KiB (0.8%) |
+| `nested-arrays.php` | 182 ms, 24,240 KiB | 201 ms (**112.1%**), 2,272 KiB | 201 ms (**110.5%**), 2,360 KiB (9.7%) | 92.8 ms (**51.8%**), 208 KiB | 74.9 ms (**41.2%**), 208 KiB (0.9%) |
+| `key-checks.php` | 142 ms, 24,338 KiB | 112 ms (**79.8%**), 2,276 KiB | 112 ms (**79.0%**), 2,372 KiB (9.7%) | 59.3 ms (**42.4%**), 200 KiB | 57.1 ms (**40.2%**), 196 KiB (0.8%) |
+| `text-offsets.php` | 222 ms, 24,344 KiB | 120 ms (**53.4%**), 2,320 KiB | 120 ms (**53.9%**), 2,412 KiB (9.9%) | 57.8 ms (**25.8%**), 196 KiB | 53.3 ms (**24.0%**), 192 KiB (0.8%) |
+| `item-counts.php` | 92.3 ms, 24,342 KiB | 79.3 ms (**87.6%**), 2,340 KiB | 79.4 ms (**86.0%**), 2,432 KiB (10.0%) | 38.6 ms (**42.7%**), 420 KiB | 34.0 ms (**36.8%**), 356 KiB (1.5%) |
+| `script-epic-18.php` | 1,146 ms, 24,452 KiB | 974 ms (**85.1%**), 2,492 KiB | 960 ms (**83.7%**), 2,592 KiB (10.6%) | 532 ms (**46.5%**), 514 KiB | 479 ms (**41.8%**), 516 KiB (2.1%) |
+
+**Every part and the whole script still miss their time goals**, but
+for `text-offsets.php` compiled, which is at 24.0% against 25%: a gap of
+the size of the runs' spread, so it is not called met. Every memory
+goal is met. `php_comparison_test` still fails on
+`script-epic-18.php`'s two times. The whole script runs 15,900
+instructions a turn interpreted and 7,360 compiled (16,140 and 8,210
+before); its goals need about 8,800 and 4,300 on this machine.
+
+The round is about compiled programs; interpreter mode moves only by
+what the two share (a key's place written when it is put in). The
+interpreter's 90 KiB more than "before" is in both builds of today
+(PHP's 900 KiB more too): the machine's, not the round's.
+
+What the round did:
+
+- **A compiled program counts its blocks against the memory limit
+  64 KiB ahead**, as interpreter mode has since epic 16. A string or an
+  array taken or given back compares one number; the limit itself, the
+  stack's limit that follows it and the most held are worked out when
+  the 64 KiB are used, or when more than 128 KiB were given back.
+  Before, each take and each give did all three (about 40 of the 110
+  instructions a block cost). The trade, in the overview: a call may be
+  stopped by the memory limit up to 128 KiB before the bytes held ask
+  for it; a string or an array is still stopped at the limit exactly.
+  8 bytes more of fixed memory.
+- **The place kept for a whole-number key is tried by the program's own
+  code** before any call (`$totals[$number]` where the array is no
+  list: 14 instructions when it is the place), for reads, `isset`,
+  `??`, writes and paths of keys. A key put in a table writes its place
+  there too, in both modes, so the lookup that follows finds it.
+- **`$total = $total + $number` keeps the type it has** in a compiled
+  program when both are whole numbers: the variable written is one of
+  the two just looked at, so it holds no string to let go of, and its
+  type is not written again (3 instructions of 9, on each such line).
+
+A compiled program is 3.6 KiB smaller (the smallest: 215.5 KiB, 219.2
+KiB before the round as this machine builds it): the count ahead takes
+the limit's sums out of every place that takes or gives a block.
+
+What is left in a compiled program, by its profile (instructions a
+turn, of 7,360): its own code 3,060, of which 340 looks at a type and
+420 jumps on one; comparing joined parts 530; the three arrays written
+again in each turn 410; text keys made in the turn, hashed and compared
+410; elements put in 390; joins with a number 570; arrays let go of
+370; elements opened for writing 280; values let go of 280. So the next
+rounds are: kinds known when compiling (the looks and the jumps), text
+keys hashed once and joins written into the element (improvement 18.2's
+third and sixth points), then interpreter mode's array steps inside the
+loop of numbers, which is the larger half of what is left there.
+
 What story 2 of epic 18 changed elsewhere, one build against the other in
 turn (15 runs each): a value may now be an array, so every place that
 lets go of one, reads one or gives one to a function of nphp's asks for
@@ -745,8 +812,9 @@ bring to every script.
    where each of epic 17's lines costs a step: its loop is left for the
    loop of numbers only where a turn starts.
 1. **Arrays** (improvement 18.1, #231): every part of epic 18 misses its
-   time goals, and `script-epic-18.php` its two time limits (85.1%
-   interpreted and 46.5% compiled after the second round, on the Xeon).
+   time goals, and `script-epic-18.php` its two time limits (83.7%
+   interpreted and 41.8% compiled after improvement 18.2's first round,
+   on the Xeon; 85.1% and 46.5% after 18.1's second).
    Its first round took the block made and freed for each
    array written again, and for each list emptied, out of both modes;
    its second the hash of a whole-number key found again, and the block

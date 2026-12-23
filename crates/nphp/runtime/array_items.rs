@@ -371,7 +371,7 @@ pub fn allocate_bytes(byte_count: usize) -> *mut u8 {
     let heap_state = find_heap_state();
     let byte_count = byte_count as u64;
     if byte_count > MAX_TEXT_TOTAL - heap_state.live_bytes
-        || !crate::script_memory::check_memory(byte_count)
+        || !crate::script_memory::check_block_memory(byte_count)
     {
         return core::ptr::null_mut();
     }
@@ -379,7 +379,6 @@ pub fn allocate_bytes(byte_count: usize) -> *mut u8 {
     let block_address = unsafe { text_heap::take_block(heap_state, byte_count) };
     if !block_address.is_null() {
         heap_state.live_bytes += byte_count;
-        crate::script_memory::update_stack_limit();
     }
     block_address
 }
@@ -420,7 +419,7 @@ pub unsafe fn release_bytes(block_address: *mut u8, byte_count: usize) {
     heap_state.live_bytes -= byte_count as u64;
     // Safety: the caller's promise.
     unsafe { text_heap::give_block(heap_state, block_address, byte_count as u64) };
-    crate::script_memory::update_stack_limit();
+    crate::script_memory::lower_block_memory();
 }
 
 /// Where the places whole-number keys were last found at are kept
