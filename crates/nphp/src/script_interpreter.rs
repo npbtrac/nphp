@@ -10707,7 +10707,7 @@ impl<'run> ScriptInterpreter<'run> {
             }
             function_number = self
                 .find_function_by_view(view_argument(&positional_values[0]), FindKind::UserCall)
-                .map_err(&fail_user_call)?;
+                .map_err(fail_user_call)?;
             // Each name is one of that function's parameters, before it is
             // called.
             for (name_index, _) in &named_values {
