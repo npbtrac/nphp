@@ -1092,6 +1092,418 @@ Stack trace:
     }
 }
 
+/// PHP works out every default value left out before a call's last value
+/// before it checks a type; those after it, each before its own check.
+#[test]
+fn work_out_skipped_first() {
+    for (test_name, script_text, output_text) in [
+        (
+            "skip-type-last",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a = 1, $b = 2 + 2, $c = 5, $d = 6) { return $c; }
+echo f(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #1 ($a) must be of type int, string given, called in ROOT/main.php on line 4 and defined in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f('x', 4, 5, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-type-last-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a = 1, $b = 2 + 2, $c = 5, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #1 ($a) must be of type int, string given, called in ROOT/main.php on line 5 and defined in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f('x', 4, 5, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-type-last-user",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a = 1, $b = 2 + 2, $c = 5, $d = 6) { return $c; }
+echo call_user_func('f', d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #1 ($a) must be of type int, string given in ROOT/main.php:3
+Stack trace:
+#0 [internal function]: f('x', 4, 5, 3)
+#1 ROOT/main.php(4): call_user_func('f', d: 3, a: 'x')
+#2 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-type-last-eval",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+eval('function f(int $a = 1, $b = 2 + 2, $c = 5, $d = 6) { return $c; } echo f(d: 3, a: \'x\');');"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #1 ($a) must be of type int, string given, called in ROOT/main.php(3) : eval()'d code on line 1 and defined in ROOT/main.php(3) : eval()'d code:1
+Stack trace:
+#0 ROOT/main.php(3) : eval()'d code(1): f('x', 4, 5, 3)
+#1 ROOT/main.php(3): eval()
+#2 {main}
+  thrown in ROOT/main.php(3) : eval()'d code on line 1
+"#,
+        ),
+        (
+            "skip-undef-before-type",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a, $b = NOPE, $c = 5, $d = 6) { return $c; }
+echo f(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-undef-before-type-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a, $b = NOPE, $c = 5, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-undef-before-type-user",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a, $b = NOPE, $c = 5, $d = 6) { return $c; }
+echo call_user_func('f', d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 [internal function]: f('x', NULL, NULL, 3)
+#1 ROOT/main.php(4): call_user_func('f', d: 3, a: 'x')
+#2 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-undef-before-type-eval",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+eval('function f(int $a, $b = NOPE, $c = 5, $d = 6) { return $c; } echo f(d: 3, a: \'x\');');"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php(3) : eval()'d code:1
+Stack trace:
+#0 ROOT/main.php(3) : eval()'d code(1): f('x', NULL, NULL, 3)
+#1 ROOT/main.php(3): eval()
+#2 {main}
+  thrown in ROOT/main.php(3) : eval()'d code on line 1
+"#,
+        ),
+        (
+            "skip-first-of-two-undef",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a = 1, $b = WORD_TEXT, $c = NOPE, $d = OTHER) { return $c; }
+echo f(1, d: 3);"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f(1, 'word', NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-first-of-two-undef-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a = 1, $b = WORD_TEXT, $c = NOPE, $d = OTHER) { return $c; }
+$n = 'f';
+echo $n(1, d: 3);"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f(1, 'word', NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-zero-before-type",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a = 1, $b = 1 % 0, $c = 5, $d = 6) { return $c; }
+echo f(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-zero-before-type-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a = 1, $b = 1 % 0, $c = 5, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-warnings-before-type",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function on_message($l, $m, $f, $n) { echo "[$m]"; return true; }
+set_error_handler("on_message");
+function f(int $a = 1, $b = APPLE_TEXT * 2, $c = APPLE_TEXT + 1, $d = 6) { return $c; }
+echo f(d: 3, a: 'y');"#,
+            r#"[A non-numeric value encountered][A non-numeric value encountered]
+Fatal error: Uncaught TypeError: f(): Argument #1 ($a) must be of type int, string given, called in ROOT/main.php on line 6 and defined in ROOT/main.php:5
+Stack trace:
+#0 ROOT/main.php(6): f('y', 10, 6, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 5
+"#,
+        ),
+        (
+            "skip-warnings-before-type-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function on_message($l, $m, $f, $n) { echo "[$m]"; return true; }
+set_error_handler("on_message");
+function f(int $a = 1, $b = APPLE_TEXT * 2, $c = APPLE_TEXT + 1, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: 'y');"#,
+            r#"[A non-numeric value encountered][A non-numeric value encountered]
+Fatal error: Uncaught TypeError: f(): Argument #1 ($a) must be of type int, string given, called in ROOT/main.php on line 7 and defined in ROOT/main.php:5
+Stack trace:
+#0 ROOT/main.php(7): f('y', 10, 6, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 5
+"#,
+        ),
+        (
+            "skip-wrong-default",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a = 1, int $b = WORD_TEXT, $c = 5, $d = 6) { return $c; }
+echo f(d: 3, a: '1');"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #2 ($b) must be of type int, string given, called in ROOT/main.php on line 4 and defined in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f(1, 'word', 5, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-wrong-default-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a = 1, int $b = WORD_TEXT, $c = 5, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: '1');"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #2 ($b) must be of type int, string given, called in ROOT/main.php on line 5 and defined in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f(1, 'word', 5, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-undef-after-wrong-default",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a = 1, int $b = WORD_TEXT, $c = NOPE, $d = 6) { return $c; }
+echo f(d: 3, a: 1);"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f(1, 'word', NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-undef-after-wrong-default-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a = 1, int $b = WORD_TEXT, $c = NOPE, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: 1);"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f(1, 'word', NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-strict-default",
+            r#"<?php
+declare(strict_types=1);
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+const FIVE_TEXT = "5"; function f(int $a = 1, int $b = FIVE_TEXT, $c = 5, $d = 6) { return $c; }
+echo f(d: 3, a: 1);"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #2 ($b) must be of type int, string given, called in ROOT/main.php on line 5 and defined in ROOT/main.php:4
+Stack trace:
+#0 ROOT/main.php(5): f(1, '5', 5, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 4
+"#,
+        ),
+        (
+            "skip-strict-default-found",
+            r#"<?php
+declare(strict_types=1);
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+const FIVE_TEXT = "5"; function f(int $a = 1, int $b = FIVE_TEXT, $c = 5, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: 1);"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #2 ($b) must be of type int, string given, called in ROOT/main.php on line 6 and defined in ROOT/main.php:4
+Stack trace:
+#0 ROOT/main.php(6): f(1, '5', 5, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 4
+"#,
+        ),
+        (
+            "skip-later-default-waits",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a, $b = 2 * 2, int $c = 5, $d = NOPE) { return $c; }
+echo f(1, c: 'x');"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #3 ($c) must be of type int, string given, called in ROOT/main.php on line 4 and defined in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f(1, 4, 'x')
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-later-default-waits-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a, $b = 2 * 2, int $c = 5, $d = NOPE) { return $c; }
+$n = 'f';
+echo $n(1, c: 'x');"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #3 ($c) must be of type int, string given, called in ROOT/main.php on line 5 and defined in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f(1, 4, 'x')
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-later-default-in-turn",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a, int $b = WORD_TEXT, int $c = NOPE) { return $c; }
+echo f(1);"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #2 ($b) must be of type int, string given, called in ROOT/main.php on line 4 and defined in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f(1)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-later-default-in-turn-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a, int $b = WORD_TEXT, int $c = NOPE) { return $c; }
+$n = 'f';
+echo $n(1);"#,
+            r#"
+Fatal error: Uncaught TypeError: f(): Argument #2 ($b) must be of type int, string given, called in ROOT/main.php on line 5 and defined in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f(1)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-missing-before-undef",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a, $b, $c = NOPE, $d = 6) { return $c; }
+echo f(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught ArgumentCountError: f(): Argument #2 ($b) not passed in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-missing-before-undef-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a, $b, $c = NOPE, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught ArgumentCountError: f(): Argument #2 ($b) not passed in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "skip-missing-before-undef-user",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f(int $a, $b, $c = NOPE, $d = 6) { return $c; }
+echo call_user_func('f', d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught ArgumentCountError: f(): Argument #2 ($b) not passed in ROOT/main.php:3
+Stack trace:
+#0 [internal function]: f('x', NULL, NULL, 3)
+#1 ROOT/main.php(4): call_user_func('f', d: 3, a: 'x')
+#2 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+    ] {
+        check_answer(
+            test_name,
+            &[("main.php", script_text)],
+            (FAILURE_EXIT_CODE, output_text, ""),
+        );
+    }
+}
+
 /// A default value that fails when a call needs it, and those PHP refuses
 /// when it reads the function.
 #[test]

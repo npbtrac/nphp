@@ -133,6 +133,7 @@ pub fn read_direct_program(
         }],
         function_block_items: vec![None; function_count],
         few_block_items: vec![None; function_count],
+        skipped_block_items: vec![None; function_count],
         function_start_items: vec![false; function_count],
         text_items: block_compiler.text_items,
         constant_items: block_compiler.constant_items,

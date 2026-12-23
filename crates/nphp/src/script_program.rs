@@ -153,6 +153,19 @@ impl FunctionBody {
                 .any(|function_parameter| function_parameter.declared_type.is_some())
     }
 
+    /// Whether a call can leave out a parameter before its last value whose
+    /// default value PHP works out before it checks the type of a parameter
+    /// before that one.
+    pub fn may_fill_first(&self) -> bool {
+        let last_filled = self.parameter_items.len().saturating_sub(2);
+        self.count_required() <= last_filled
+            && self
+                .parameter_items
+                .iter()
+                .take(last_filled)
+                .any(|function_parameter| function_parameter.declared_type.is_some())
+    }
+
     /// The parameter of this name (in the case the declaration writes it),
     /// by its place in the list.
     pub fn find_parameter(&self, parameter_name: &[u8]) -> Option<usize> {

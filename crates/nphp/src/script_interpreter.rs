@@ -1933,6 +1933,9 @@ pub(crate) enum InstructionFailure {
     /// Not a failure: a call is ready, and the function's block (this
     /// one) runs next, in the same loop.
     EnterFunction(usize),
+    /// Not a failure: the function that runs goes on in this block of its
+    /// own ([`CodeInstruction::EnterBody`]).
+    EnterBody(usize),
     /// A failure of nphp's own limits whose message is known already,
     /// at the instruction's line.
     DescribedFailure(String),
@@ -4604,6 +4607,10 @@ struct NamedPlaces {
     name_count: u8,
     /// The parameter of each name, by the names' order.
     parameter_indexes: [u8; MAX_QUICK_NAMES],
+    /// Whether the function's block for calls that leave out parameters
+    /// before their last value runs
+    /// ([`BytecodeProgram::skipped_block_items`]).
+    starts_skipped: bool,
 }
 
 impl NamedPlaces {
@@ -4630,6 +4637,7 @@ fn find_named_places(
     direct_call: DirectCall,
     (function_index, positional_count): (usize, usize),
     argument_names: &[String],
+    has_skipped_block: bool,
 ) -> Option<NamedPlaces> {
     if argument_names.len() > MAX_QUICK_NAMES
         || positional_count > direct_call.parameter_count as usize
@@ -4658,6 +4666,9 @@ fn find_named_places(
         argument_count: u8::try_from(argument_count).ok()?,
         name_count: argument_names.len() as u8,
         parameter_indexes,
+        // No name comes twice here.
+        starts_skipped: has_skipped_block
+            && positional_count + argument_names.len() < argument_count,
     })
 }
 
@@ -5517,6 +5528,89 @@ impl<'run> ScriptInterpreter<'run> {
         true
     }
 
+    /// Whether the parameters a call leaves out before its last value have
+    /// their default values, given here to `fill_parameter` in order: all
+    /// are written in the script, or kept from an earlier call. Then the
+    /// function's own block can run; `false` leaves the rest to
+    /// `skipped_block` ([`BytecodeProgram::skipped_block_items`]), whose
+    /// steps say which they are. `fill_parameter` gets the default value,
+    /// if it is there, and says whether the parameter has a value now.
+    #[inline]
+    fn fill_skipped(
+        &self,
+        skipped_block: usize,
+        argument_count: u32,
+        mut fill_parameter: impl FnMut(usize, Option<ScriptValue>) -> bool,
+    ) -> bool {
+        let instruction_items = &self.bytecode_program.block_items[skipped_block].instruction_items;
+        let mut step_index = 0;
+        loop {
+            let (parameter_slot, default_value, next_index) = match instruction_items[step_index] {
+                CodeInstruction::FillParameter {
+                    parameter_slot,
+                    default_operand,
+                } => (
+                    parameter_slot,
+                    self.read_operand_value(default_operand).ok(),
+                    step_index + 1,
+                ),
+                CodeInstruction::StartDefault {
+                    parameter_slot,
+                    cache_index,
+                    target_index,
+                    ..
+                } => (
+                    parameter_slot,
+                    self.constant_cache_items[cache_index as usize].clone(),
+                    target_index as usize,
+                ),
+                CodeInstruction::JumpIfCompare { .. } => {
+                    step_index += 1;
+                    continue;
+                }
+                _ => return true,
+            };
+            // Those after the last value wait for the checks.
+            if parameter_slot >= argument_count {
+                return true;
+            }
+            if !fill_parameter(parameter_slot as usize, default_value) {
+                return false;
+            }
+            step_index = next_index;
+        }
+    }
+
+    /// The block a call of `function_index` starts in when it leaves out
+    /// parameters before its last value, once those of `callee_cells` that
+    /// can have their default values at once have them; `None` for the
+    /// function's own.
+    fn find_skipped_start(
+        &self,
+        function_index: u32,
+        argument_count: u32,
+        callee_cells: &mut [ScriptValue],
+    ) -> Option<usize> {
+        self.bytecode_program.skipped_block_items[function_index as usize].filter(
+            |&skipped_block| {
+                !self.fill_skipped(
+                    skipped_block,
+                    argument_count,
+                    |parameter_slot, default_value| {
+                        let parameter_cell = &mut callee_cells[parameter_slot];
+                        if matches!(parameter_cell, ScriptValue::NoValue) {
+                            let Some(default_value) = default_value else {
+                                return false;
+                            };
+                            *parameter_cell = default_value;
+                        }
+                        true
+                    },
+                )
+            },
+        )
+    }
+
     /// A call by name whose last values have names, the way of
     /// [`Self::start_found_call`]: a function of the script, or the one
     /// `call_user_func` calls, when each name is one of its parameters and
@@ -5598,6 +5692,7 @@ impl<'run> ScriptInterpreter<'run> {
             (*self.direct_call_items.get(function_index)?)?,
             (function_index, positional_count),
             &named_arguments.argument_names,
+            self.bytecode_program.skipped_block_items[function_index].is_some(),
         )?;
         *kept_item = Some(named_places);
         Some((named_places, first_slot))
@@ -5632,7 +5727,29 @@ impl<'run> ScriptInterpreter<'run> {
             };
             *light_cell = argument_cell;
         }
-        found_entry.keep_count(&mut light_cells, u32::from(named_places.argument_count));
+        let argument_count = u32::from(named_places.argument_count);
+        if named_places.starts_skipped
+            && let Some(skipped_block) =
+                self.bytecode_program.skipped_block_items[named_places.function_index as usize]
+            && !self.fill_skipped(
+                skipped_block,
+                argument_count,
+                |parameter_slot, default_value| {
+                    let Some(light_cell) = light_cells.get_mut(parameter_slot) else {
+                        return false;
+                    };
+                    if *light_cell == LightCell::NO_VALUE {
+                        let default_cell = default_value
+                            .and_then(|default_value| LightCell::find_cell(&default_value));
+                        *light_cell = default_cell.unwrap_or(LightCell::NO_VALUE);
+                    }
+                    *light_cell != LightCell::NO_VALUE
+                },
+            )
+        {
+            return LightExit::NotStarted;
+        }
+        found_entry.keep_count(&mut light_cells, argument_count);
         self.run_light_cells(
             light_cells,
             (
@@ -5680,16 +5797,26 @@ impl<'run> ScriptInterpreter<'run> {
             callee_cells[count_slot as usize] =
                 ScriptValue::IntegerNumber(i64::from(named_places.argument_count));
         }
+        let skipped_block = if named_places.starts_skipped {
+            self.find_skipped_start(
+                named_places.function_index,
+                u32::from(named_places.argument_count),
+                &mut callee_cells,
+            )
+        } else {
+            None
+        };
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
         self.frame_slot_count = frame_slot_count;
+        let function_block = skipped_block.unwrap_or(direct_call.function_block as usize);
         self.call_record_items.push(CallRecord::create_record(
-            (direct_call.function_block, target_slot),
+            (function_block as u32, target_slot),
             None,
             caller_cells,
             (return_block as u32, return_index as u32, return_items),
         ));
-        Some(direct_call.function_block as usize)
+        Some(function_block)
     }
 
     /// The instruction a faster step stands for (the first one, when it
@@ -8399,6 +8526,9 @@ impl<'run> ScriptInterpreter<'run> {
         instruction_failure: InstructionFailure,
     ) -> Result<usize, Result<BlockExit, RunStop>> {
         let instruction_failure = match instruction_failure {
+            InstructionFailure::EnterBody(function_block) => {
+                return Err(Ok(BlockExit::FunctionEntered(function_block)));
+            }
             InstructionFailure::EnterFunction(_) => instruction_failure,
             other_failure => {
                 match self.recover_failure(block_index, instruction_index, other_failure) {
@@ -9452,6 +9582,7 @@ impl<'run> ScriptInterpreter<'run> {
                 function_index,
                 argument_count,
                 target_slot,
+                ..
             } => self.finish_call(function_index, argument_count, target_slot),
             CodeInstruction::ReadByName {
                 target_slot,
@@ -9538,6 +9669,10 @@ impl<'run> ScriptInterpreter<'run> {
                 ScriptValue::NoValue => Err(InstructionFailure::ArgumentMissing(parameter_index)),
                 _ => Ok(()),
             },
+            CodeInstruction::EnterBody { function_index } => Err(InstructionFailure::EnterBody(
+                self.bytecode_program.function_block_items[function_index as usize]
+                    .expect("a function that runs has a block"),
+            )),
             CodeInstruction::StopReturn {
                 function_index,
                 returned_type,
@@ -12534,7 +12669,10 @@ impl<'run> ScriptInterpreter<'run> {
         }
         self.reserve_frame_memory(pending_call.slot_cells.len())?;
         self.frame_slot_count = frame_slot_count;
+        let skipped_block =
+            self.find_skipped_start(function_index, argument_count, &mut pending_call.slot_cells);
         let block_index = few_block
+            .or(skipped_block)
             .or(bytecode_program.function_block_items[function_index as usize])
             .expect("a call that started has a function");
         let caller_cells = core::mem::replace(&mut self.slot_cells, pending_call.slot_cells);
@@ -13782,6 +13920,7 @@ impl<'run> ScriptInterpreter<'run> {
             | InstructionFailure::WarnedPart(_)
             | InstructionFailure::Noticed(_)
             | InstructionFailure::EnterFunction(_)
+            | InstructionFailure::EnterBody(_)
             | InstructionFailure::FailedLast(_) => {
                 unreachable!("these are not failures that stop the script")
             }

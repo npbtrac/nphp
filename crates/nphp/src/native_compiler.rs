@@ -3860,10 +3860,11 @@ impl NativeCompiler<'_> {
                 function_index,
                 argument_count,
                 target_slot,
+                leaves_gap,
             } => self.emit_finish_call(
                 bytecode_program,
                 block_index,
-                (function_index, argument_count, target_slot),
+                (function_index, argument_count, target_slot, leaves_gap),
                 instruction_line,
                 block_labels,
             ),
@@ -4159,6 +4160,13 @@ impl NativeCompiler<'_> {
                 assembler.emit_jump(stub_label);
                 assembler.place_label(given_label);
                 self.uses_types_runtime = true;
+            }
+            // The return address is still the call's: the function's block
+            // ends the call.
+            CodeInstruction::EnterBody { function_index } => {
+                let function_block = bytecode_program.function_block_items[function_index as usize]
+                    .expect("a function with a frame has a block");
+                self.code_assembler.emit_jump(block_labels[function_block]);
             }
             CodeInstruction::StopReturn {
                 function_index,
@@ -5219,6 +5227,7 @@ impl NativeCompiler<'_> {
             self.add_trace_entry(ENTRANCE_KIND, call_record);
             self.code_assembler.place_label(given_label);
         }
+        let gap_label = self.emit_gap_search(bytecode_program, function_index);
         let assembler = &mut self.code_assembler;
         assembler.emit_call(block_labels[function_block]);
         let call_record = self.add_call_record(
@@ -5226,6 +5235,15 @@ impl NativeCompiler<'_> {
             function_index,
             (parameter_count, frame_size, count_slot),
         );
+        if let Some((skipped_block, gap_label)) = gap_label {
+            self.add_trace_entry(ENTRANCE_KIND, call_record);
+            let assembler = &mut self.code_assembler;
+            let entered_label = assembler.create_label();
+            assembler.emit_jump(entered_label);
+            assembler.place_label(gap_label);
+            assembler.emit_call(block_labels[skipped_block]);
+            assembler.place_label(entered_label);
+        }
         self.add_trace_entry(ENTRANCE_KIND, call_record);
         let assembler = &mut self.code_assembler;
         assembler.emit_pop(RBP_REGISTER);
@@ -6048,6 +6066,47 @@ impl NativeCompiler<'_> {
         assembler.place_label(done_label);
     }
 
+    /// In an entrance of a function with a block for calls that leave out
+    /// parameters before their last value: goes to the label it gives, with
+    /// that block, when a parameter with no value has one after it that has
+    /// one.
+    fn emit_gap_search(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        function_index: u32,
+    ) -> Option<(usize, CodeLabel)> {
+        let skipped_block = bytecode_program.skipped_block_items[function_index as usize]?;
+        let parameter_count =
+            bytecode_program.find_parameter_count(self.script_program, function_index);
+        let first_index = bytecode_program.find_required_count(self.script_program, function_index);
+        let assembler = &mut self.code_assembler;
+        let gap_label = assembler.create_label();
+        let whole_label = assembler.create_label();
+        // One label for each parameter after the first that may be left
+        // out: a search for a value goes on there.
+        let search_labels: Vec<CodeLabel> = (first_index + 1..parameter_count)
+            .map(|_| assembler.create_label())
+            .collect();
+        for (parameter_index, &search_label) in (first_index..).zip(&search_labels) {
+            assembler.emit_compare_byte(
+                find_tag_field(FRAME_OFFSET_FLAG, parameter_index),
+                UNSET_TAG,
+            );
+            assembler.emit_jump_if(EQUAL_CONDITION, search_label);
+        }
+        assembler.emit_jump(whole_label);
+        for (parameter_index, &search_label) in (first_index + 1..).zip(&search_labels) {
+            assembler.place_label(search_label);
+            assembler.emit_compare_byte(
+                find_tag_field(FRAME_OFFSET_FLAG, parameter_index),
+                UNSET_TAG,
+            );
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, gap_label);
+        }
+        assembler.place_label(whole_label);
+        Some((skipped_block, gap_label))
+    }
+
     /// Runs the function of the call started last, with rbp at its frame,
     /// then takes what it gives into `target_slot`. Too few values, or
     /// calls nested too deep, stop the program.
@@ -6055,7 +6114,7 @@ impl NativeCompiler<'_> {
         &mut self,
         bytecode_program: &BytecodeProgram,
         block_index: usize,
-        (function_index, argument_count, target_slot): (u32, u32, u32),
+        (function_index, argument_count, target_slot, leaves_gap): (u32, u32, u32, bool),
         call_line: u32,
         block_labels: &[CodeLabel],
     ) {
@@ -6086,6 +6145,10 @@ impl NativeCompiler<'_> {
         );
         let function_block = few_block
             .filter(|_| is_few)
+            .or(
+                bytecode_program.skipped_block_items[function_index as usize]
+                    .filter(|_| leaves_gap),
+            )
             .or(bytecode_program.function_block_items[function_index as usize])
             .expect("a function with a frame has a block");
         let assembler = &mut self.code_assembler;

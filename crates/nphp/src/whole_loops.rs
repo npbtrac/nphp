@@ -132,6 +132,7 @@ fn find_slot_effect(
         | CodeInstruction::StopMissing { .. }
         | CodeInstruction::StopReturn { .. }
         | CodeInstruction::CheckGiven { .. }
+        | CodeInstruction::EnterBody { .. }
         // It writes only a cell of the place's own.
         | CodeInstruction::KeepDefault { .. } => Vec::new(),
         CodeInstruction::CopyValue { target_slot, .. }
@@ -594,5 +595,6 @@ fn is_path_end(code_instruction: CodeInstruction) -> bool {
             | CodeInstruction::ReturnFromFile { .. }
             | CodeInstruction::StopUnmatched { .. }
             | CodeInstruction::StopReturn { .. }
+            | CodeInstruction::EnterBody { .. }
     )
 }

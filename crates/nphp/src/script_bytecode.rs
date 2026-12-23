@@ -474,6 +474,9 @@ pub enum CodeInstruction {
         function_index: u32,
         argument_count: u32,
         target_slot: u32,
+        /// Whether a parameter before the last value has none yet: the
+        /// function gives it its default value.
+        leaves_gap: bool,
     },
     /// Ends the function that runs: the call gives the value of
     /// `return_operand`.
@@ -693,6 +696,13 @@ pub enum CodeInstruction {
     CheckGiven {
         function_index: u32,
         parameter_index: u32,
+    },
+    /// Goes on in the block of the function `function_index`, which runs
+    /// in the same frame: the end of a block that gave the parameters a
+    /// call leaves out before its last value their default values
+    /// ([`BytecodeProgram::skipped_block_items`]).
+    EnterBody {
+        function_index: u32,
     },
     /// `target = func_num_args()`, in a frame of the layout
     /// `frame_index`; stops the script outside a function.
@@ -955,6 +965,13 @@ pub struct BytecodeProgram {
     /// before it stops. `None` for a function that needs none, or that
     /// nothing calls so.
     pub few_block_items: Vec<Option<usize>>,
+    /// The block a call with names runs first when it leaves out
+    /// parameters before its last value: PHP works out the default values
+    /// of those, in order, before it checks any type, and those of the
+    /// parameters after the last value each before its own check. `None`
+    /// for a function whose checks come after them anyway, or that nothing
+    /// calls so.
+    pub skipped_block_items: Vec<Option<usize>>,
     /// Whether each function, by index, is on when the script starts: the
     /// script's own file's are, but for those declared inside an `if`, a
     /// loop or a function; these, and an included file's, are switched on
@@ -1000,6 +1017,7 @@ impl BytecodeProgram {
             && self.frame_items == other_program.frame_items
             && self.function_block_items == other_program.function_block_items
             && self.few_block_items == other_program.few_block_items
+            && self.skipped_block_items == other_program.skipped_block_items
             && self.function_start_items == other_program.function_start_items
             && self.text_items == other_program.text_items
             && self.constant_items == other_program.constant_items
@@ -1164,6 +1182,7 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         let variable_count = function_body.variable_names.count_names() as u32;
         let frame_index = frame_items.len();
         block_compiler.slot_count = variable_count;
+        block_compiler.variable_count = variable_count;
         block_compiler.unset_scope = function_body.unset_scope.clone();
         block_compiler.current_file_index = function_body.file_index;
         block_compiler.current_frame_index = frame_index as u32;
@@ -1210,6 +1229,12 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         &mut block_items,
         &mut frame_items,
     );
+    let skipped_block_items = add_skipped_blocks(
+        script_program,
+        &mut block_compiler,
+        &mut block_items,
+        &mut frame_items,
+    );
     let function_start_items = script_program
         .function_items
         .iter()
@@ -1220,6 +1245,7 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         frame_items,
         function_block_items,
         few_block_items,
+        skipped_block_items,
         function_start_items,
         text_items: block_compiler.text_items,
         constant_items: block_compiler.constant_items,
@@ -1978,6 +2004,75 @@ fn find_inline_bodies(
         .collect()
 }
 
+/// Adds the blocks for calls that leave out parameters before their last
+/// value ([`BytecodeProgram::skipped_block_items`]), each with a frame laid
+/// out as its function's. Gives each function's, by index.
+fn add_skipped_blocks(
+    script_program: &ScriptProgram,
+    block_compiler: &mut BlockCompiler,
+    block_items: &mut Vec<CodeBlock>,
+    frame_items: &mut Vec<FrameLayout>,
+) -> Vec<Option<usize>> {
+    let mut skipped_block_items = vec![None; script_program.function_items.len()];
+    let mut is_any_named = script_program.uses_eval;
+    let mut leaves_gap_items = vec![false; skipped_block_items.len()];
+    for code_instruction in block_items
+        .iter()
+        .flat_map(|code_block| &code_block.instruction_items)
+    {
+        match *code_instruction {
+            CodeInstruction::CallNamed { .. } => is_any_named = true,
+            CodeInstruction::FinishCall {
+                function_index,
+                leaves_gap: true,
+                ..
+            } => leaves_gap_items[function_index as usize] = true,
+            _ => {}
+        }
+    }
+    let mut function_frames = vec![None; skipped_block_items.len()];
+    for frame_layout in frame_items.iter().rev() {
+        if let Some(function_index) = frame_layout.function_index {
+            function_frames[function_index] = Some(*frame_layout);
+        }
+    }
+    for (function_index, script_function) in script_program.function_items.iter().enumerate() {
+        if !(is_any_named || leaves_gap_items[function_index]) {
+            continue;
+        }
+        let Some(function_body) = script_function
+            .function_body
+            .as_ref()
+            .filter(|function_body| function_body.may_fill_first())
+        else {
+            continue;
+        };
+        let Some(mut frame_layout) = function_frames[function_index] else {
+            continue;
+        };
+        let count_slot = frame_layout
+            .argument_list_slot
+            .expect("a function with default values keeps how many values it got");
+        frame_layout.name_store_slot = None;
+        block_compiler.slot_count = frame_layout.variable_count;
+        block_compiler.variable_count = frame_layout.variable_count;
+        block_compiler.current_file_index = function_body.file_index;
+        block_compiler.current_frame_index = frame_items.len() as u32;
+        block_compiler.current_function = Some(function_index as u32);
+        block_compiler.compile_skipped(function_index as u32, function_body, count_slot);
+        // The function's own block starts with the same steps, whose
+        // temporary values these are.
+        assert!(block_compiler.slot_count <= count_slot);
+        let mut skipped_block =
+            block_compiler.take_block(function_body.file_index, frame_items.len());
+        skipped_block.body_function = Some(function_index);
+        skipped_block_items[function_index] = Some(block_items.len());
+        block_items.push(skipped_block);
+        frame_items.push(frame_layout);
+    }
+    skipped_block_items
+}
+
 /// The slots an instruction of a body a call may copy reads, in the
 /// order of its operands.
 fn list_read_slots(code_instruction: CodeInstruction) -> [Option<u32>; JOINED_PART_COUNT] {
@@ -2250,6 +2345,7 @@ fn is_path_end(code_instruction: CodeInstruction) -> bool {
             | CodeInstruction::StopName { .. }
             | CodeInstruction::StopMissing { .. }
             | CodeInstruction::StopReturn { .. }
+            | CodeInstruction::EnterBody { .. }
             | CodeInstruction::ReturnValue { .. }
             | CodeInstruction::ReturnFromFile { .. }
     )
@@ -2875,6 +2971,41 @@ impl BlockCompiler {
             );
             given_operands[argument_index] = Some(ValueOperand::SlotValue(parameter_slot));
         }
+        // The default values of the parameters left out before the last value
+        // are there before any check, and are checked as the others.
+        for (parameter_index, given_operand) in given_operands
+            .iter_mut()
+            .enumerate()
+            .take(argument_places.argument_count as usize)
+        {
+            let InlineDefault::WrittenValue(default_operand) =
+                inline_body.default_items[parameter_index]
+            else {
+                continue;
+            };
+            if given_operand.is_some() {
+                continue;
+            }
+            // A constant read by its name may be of another type.
+            let default_types = self.find_operand_types(default_operand);
+            checked_items[parameter_index] = self
+                .find_checked_type((inline_body.function_index, parameter_index))
+                .is_some_and(|type_set| !type_set.has_types(default_types));
+            *given_operand = Some(default_operand);
+            if !checked_items[parameter_index]
+                && inline_body.written_parameter_items[parameter_index]
+            {
+                let parameter_slot = slot_offset + parameter_index as u32;
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot: parameter_slot,
+                        source_operand: default_operand,
+                    },
+                    create_place(call_line, [0, 0]),
+                );
+                *given_operand = Some(ValueOperand::SlotValue(parameter_slot));
+            }
+        }
         // What a stack trace shows, once the checks are done.
         let inline_site = self.inline_site_items.len() as u32 + 1;
         self.inline_site_items.push(InlineSite {
@@ -2913,10 +3044,7 @@ impl BlockCompiler {
                         .get(shown_index)
                         .copied()
                         .or(given_operands[shown_index])
-                        .unwrap_or(match inline_body.default_items[shown_index] {
-                            InlineDefault::WrittenValue(default_operand) => default_operand,
-                            _ => ValueOperand::SlotValue(slot_offset + shown_index as u32),
-                        })
+                        .unwrap_or(ValueOperand::SlotValue(slot_offset + shown_index as u32))
                 });
                 let shown_operands = shown_operands
                     .chain(extra_operands.iter().copied())
@@ -3221,7 +3349,29 @@ impl BlockCompiler {
             },
             InstructionPlace::default(),
         );
-        self.compile_into(default_value, parameter_slot);
+        // The parameter gets the value once PHP's warnings for it are given:
+        // a stack trace shows none before. Only an operation on numbers
+        // writes its value first.
+        if !is_left_out
+            && matches!(
+                default_value,
+                ScriptExpression::ArithmeticValue { .. }
+                    | ScriptExpression::ChooseValue { .. }
+                    | ScriptExpression::FallbackValue { .. }
+            )
+        {
+            let source_slot = self.allocate_temporary();
+            self.compile_into(default_value, source_slot);
+            self.emit_instruction(
+                CodeInstruction::MoveValue {
+                    target_slot: parameter_slot,
+                    source_slot,
+                },
+                InstructionPlace::default(),
+            );
+        } else {
+            self.compile_into(default_value, parameter_slot);
+        }
         self.emit_instruction(
             CodeInstruction::KeepDefault {
                 parameter_slot,
@@ -3239,23 +3389,7 @@ impl BlockCompiler {
     fn compile_parameters(&mut self, function_index: u32, parameter_items: &[FunctionParameter]) {
         for (parameter_index, function_parameter) in parameter_items.iter().enumerate() {
             let parameter_slot = parameter_index as u32;
-            if let Some(default_value) = &function_parameter.default_value {
-                if let Some(default_operand) = self.find_written_default(default_value) {
-                    self.emit_instruction(
-                        CodeInstruction::FillParameter {
-                            parameter_slot,
-                            default_operand,
-                        },
-                        InstructionPlace::default(),
-                    );
-                } else {
-                    self.work_out_default(
-                        (function_index, parameter_index),
-                        default_value,
-                        (parameter_slot, false),
-                    );
-                }
-            }
+            self.fill_parameter(function_index, (parameter_index, function_parameter));
             if let Some(type_set) = function_parameter.declared_type {
                 self.check_type(CheckedType {
                     source_operand: ValueOperand::SlotValue(parameter_slot),
@@ -3267,6 +3401,96 @@ impl BlockCompiler {
                 });
             }
         }
+    }
+
+    /// Gives a parameter its default value, if it has one, when the call
+    /// gave it none.
+    fn fill_parameter(
+        &mut self,
+        function_index: u32,
+        (parameter_index, function_parameter): (usize, &FunctionParameter),
+    ) {
+        let parameter_slot = parameter_index as u32;
+        let Some(default_value) = &function_parameter.default_value else {
+            return;
+        };
+        if let Some(default_operand) = self.find_written_default(default_value) {
+            self.emit_instruction(
+                CodeInstruction::FillParameter {
+                    parameter_slot,
+                    default_operand,
+                },
+                InstructionPlace::default(),
+            );
+        } else {
+            self.work_out_default(
+                (function_index, parameter_index),
+                default_value,
+                (parameter_slot, false),
+            );
+        }
+    }
+
+    /// The start of a function that a call leaves parameters out of before
+    /// its last value: those up to that value get their default values, in
+    /// order, with no check; then the function's own block runs, which
+    /// checks them all. `count_slot` has how many values the call gave.
+    fn compile_skipped(
+        &mut self,
+        function_index: u32,
+        function_body: &FunctionBody,
+        count_slot: u32,
+    ) {
+        let temporary_start = self.slot_count;
+        let mut end_jumps = Vec::new();
+        let last_index = function_body.parameter_items.len() - 1;
+        let first_index = function_body.count_required();
+        for (parameter_index, function_parameter) in function_body
+            .parameter_items
+            .iter()
+            .enumerate()
+            .take(last_index)
+            .skip(first_index)
+        {
+            // Those after the last value wait for the checks before them.
+            if parameter_index > first_index {
+                end_jumps.push(self.emit_instruction(
+                    CodeInstruction::JumpIfCompare {
+                        comparison_operator: ComparisonOperator::IsGreater,
+                        jump_when: false,
+                        left_operand: ValueOperand::SlotValue(count_slot),
+                        right_operand: ValueOperand::ConstantValue(parameter_index as i64),
+                        target_index: 0,
+                    },
+                    InstructionPlace::default(),
+                ));
+            }
+            self.fill_parameter(function_index, (parameter_index, function_parameter));
+        }
+        for end_jump in end_jumps {
+            self.patch_jump_here(end_jump);
+        }
+        // The function's block takes its temporary values for empty.
+        for variable_slot in temporary_start..self.slot_count {
+            self.emit_instruction(
+                CodeInstruction::UnsetSlot {
+                    variable_slot,
+                    keeps_room: false,
+                },
+                InstructionPlace::default(),
+            );
+        }
+        self.emit_instruction(
+            CodeInstruction::EnterBody { function_index },
+            InstructionPlace::default(),
+        );
+        let null_index = self.find_constant_index(ScriptConstant::NullValue);
+        self.emit_instruction(
+            CodeInstruction::ReturnValue {
+                return_operand: ValueOperand::ConstantItem(null_index),
+            },
+            InstructionPlace::default(),
+        );
     }
 
     /// The start of a function that a call gives too few values: each is
@@ -3443,6 +3667,7 @@ impl BlockCompiler {
             | CodeInstruction::StopMissing { .. }
             | CodeInstruction::StopReturn { .. }
             | CodeInstruction::CheckGiven { .. }
+            | CodeInstruction::EnterBody { .. }
             // What was worked out stays in the parameter.
             | CodeInstruction::KeepDefault { .. } => None,
             CodeInstruction::CopyValue {
@@ -3815,14 +4040,14 @@ impl BlockCompiler {
                 create_place(find_last_line(name_items, line_number), [0, 0]),
             );
         }
-        if argument_places.is_complete() {
-            self.pass_left_defaults(function_index, argument_places, line_number);
-        }
+        let leaves_gap = argument_places.is_complete()
+            && self.pass_left_defaults(function_index, argument_places, line_number);
         self.emit_instruction(
             CodeInstruction::FinishCall {
                 function_index,
                 argument_count: argument_places.argument_count,
                 target_slot,
+                leaves_gap,
             },
             create_place(line_number, [0, 0]),
         );
@@ -3832,15 +4057,16 @@ impl BlockCompiler {
     /// with names leaves out before its last value: passed as the values
     /// it gives are, so the call is like any other. The function fills in
     /// the first one that is worked out and those after it, in their
-    /// order: when one fails, PHP's stack trace shows no value for the rest.
+    /// order: when one fails, PHP's stack trace shows no value for the
+    /// rest. Gives whether it leaves any.
     fn pass_left_defaults(
         &mut self,
         function_index: u32,
         argument_places: &ArgumentPlaces,
         line_number: u32,
-    ) {
+    ) -> bool {
         if argument_places.argument_count as usize == argument_places.position_items.len() {
-            return;
+            return false;
         }
         let mut is_given_items = vec![false; argument_places.argument_count as usize];
         for &parameter_index in &argument_places.position_items {
@@ -3857,7 +4083,7 @@ impl BlockCompiler {
             let Some(default_operand) =
                 default_value.and_then(|default_value| self.find_written_default(&default_value))
             else {
-                break;
+                return true;
             };
             self.emit_instruction(
                 CodeInstruction::PassArgument {
@@ -3869,6 +4095,7 @@ impl BlockCompiler {
                 create_place(line_number, [0, 0]),
             );
         }
+        false
     }
 
     /// A call of a function the program names (its index and the name as
@@ -4377,6 +4604,7 @@ impl BlockCompiler {
                 function_index: inline_body.function_index,
                 argument_count: 0,
                 target_slot,
+                leaves_gap: false,
             });
         }
     }
