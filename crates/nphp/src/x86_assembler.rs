@@ -533,6 +533,11 @@ impl CodeAssembler {
         self.emit_bytes(&[0x66, 0x0F, 0x57, 0xD2, 0x66, 0x0F, 0x2E, 0xCA]);
     }
 
+    /// `movaps xmm1, xmm0`.
+    pub fn emit_copy_float(&mut self) {
+        self.emit_bytes(&[0x0F, 0x28, 0xC8]);
+    }
+
     /// `movq xmm, reg`: a float from its bits.
     pub fn emit_float_from_bits(&mut self, float_register: u8, register_code: RegisterCode) {
         self.emit_bytes(&[
