@@ -1479,7 +1479,8 @@ every cast of every kind of value, `isset`, `empty` and `unset` (story 6:
 `statements.php` and `jumps.php`), arrays (epic 18, story 2:
 `array_values.php` and `array_loops.php`), default values and arguments
 given by name (epic 19, story 1: `default_values.php`; of functions
-declared only in some runs: `conditional_defaults.php`; of calls whose
+declared only in some runs: `conditional_defaults.php` and
+`chosen_functions.php`; of calls whose
 body is copied: `copied_calls.php`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must

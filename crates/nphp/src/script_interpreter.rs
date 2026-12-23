@@ -3364,6 +3364,11 @@ enum RunInstruction {
     /// the script's start, before the [`RunInstruction::CallDirect`] that
     /// makes the call: stops the script when its declaration has not run.
     CheckDeclared { function_index: u32 },
+    /// [`CodeInstruction::JumpUnlessDeclared`].
+    JumpUnlessDeclared {
+        function_index: u32,
+        target_index: u32,
+    },
     /// The [`CodeInstruction::PassArgument`] of a variable past the
     /// parameters of a call a [`RunInstruction::CallDirect`] makes at its
     /// FinishCall: dropped, after PHP's warning when it has no value.
@@ -5803,6 +5808,7 @@ impl<'run> ScriptInterpreter<'run> {
             self.random_source,
             (self.number_program_list, block_index),
             (step_items, self.constant_values, &self.constant_cache_items),
+            &self.function_switch_items,
             start_index,
         )
     }
@@ -7807,6 +7813,13 @@ impl<'run> ScriptInterpreter<'run> {
                         CallFailure::UndefinedFunction,
                     ))
                 }
+                RunInstruction::JumpUnlessDeclared {
+                    function_index,
+                    target_index,
+                } => go_to_if!(
+                    !self.function_switch_items[function_index as usize],
+                    target_index
+                ),
                 RunInstruction::CheckArgument { slot_index } => {
                     if matches!(self.slot_cells[slot_index as usize], ScriptValue::NoValue) {
                         let pass_index = find_next_index!() - 1;
@@ -8444,6 +8457,24 @@ impl<'run> ScriptInterpreter<'run> {
                     *instruction_index = target_index as usize;
                 }
                 self.check_notices()
+            }
+            CodeInstruction::JumpUnlessDeclared {
+                function_index,
+                target_index,
+            } => {
+                if !self.function_switch_items[function_index as usize] {
+                    *instruction_index = target_index as usize;
+                }
+                Ok(())
+            }
+            CodeInstruction::CheckDeclared { function_index } => {
+                if self.function_switch_items[function_index as usize] {
+                    Ok(())
+                } else {
+                    Err(InstructionFailure::CallFailed(
+                        CallFailure::UndefinedFunction,
+                    ))
+                }
             }
             CodeInstruction::JumpIfPresent {
                 checked_slot,
@@ -13175,6 +13206,7 @@ impl<'run> ScriptInterpreter<'run> {
         call_failure: CallFailure,
     ) -> InstructionFailure {
         let (CodeInstruction::StartCall { function_index }
+        | CodeInstruction::CheckDeclared { function_index }
         | CodeInstruction::FinishCall { function_index, .. }) = code_instruction
         else {
             unreachable!("a call fails at its start or its end");
@@ -16560,8 +16592,15 @@ fn create_run_block(
             && let Some(found_call) =
                 find_direct_call(instruction_items, finish_index, direct_call, variable_count)
         {
-            // A function that runs is on: its calls of itself look no more.
+            // A function that runs is on: its calls of itself look no more,
+            // nor do those that a look at the switch comes just before.
+            let is_looked_at = matches!(
+                found_call.start_index.checked_sub(1).map(|look_index| instruction_items[look_index]),
+                Some(CodeInstruction::JumpUnlessDeclared { function_index: looked_index, .. })
+                    if looked_index == function_index
+            );
             let start_step = if direct_call.is_on_from_start
+                || is_looked_at
                 || running_function == Some(function_index as usize)
             {
                 RunInstruction::SkipStep
@@ -18596,6 +18635,16 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_index,
         ),
         CodeInstruction::JumpTo { target_index } => RunInstruction::JumpAlways { target_index },
+        CodeInstruction::JumpUnlessDeclared {
+            function_index,
+            target_index,
+        } => RunInstruction::JumpUnlessDeclared {
+            function_index,
+            target_index,
+        },
+        CodeInstruction::CheckDeclared { function_index } => {
+            RunInstruction::CheckDeclared { function_index }
+        }
         CodeInstruction::JumpIfPresent {
             checked_slot,
             jump_when,

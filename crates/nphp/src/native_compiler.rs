@@ -3196,6 +3196,21 @@ impl NativeCompiler<'_> {
                     instruction_labels[target_index as usize],
                 );
             }
+            CodeInstruction::JumpUnlessDeclared {
+                function_index,
+                target_index,
+            } => {
+                let switch_field = self.switch_field + function_index;
+                self.code_assembler.emit_compare_byte_zero(switch_field);
+                self.code_assembler
+                    .emit_jump_if(EQUAL_CONDITION, instruction_labels[target_index as usize]);
+            }
+            CodeInstruction::CheckDeclared { function_index } => self.emit_switch_check(
+                bytecode_program,
+                block_index,
+                function_index,
+                instruction_line,
+            ),
             CodeInstruction::JumpIfPresent {
                 checked_slot,
                 jump_when,
@@ -5356,6 +5371,27 @@ impl NativeCompiler<'_> {
         }
     }
 
+    /// Stops the script when a function that isn't on from the start is
+    /// off: its declaration hasn't run.
+    fn emit_switch_check(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        block_index: usize,
+        function_index: u32,
+        call_line: u32,
+    ) {
+        let stub_label = self.add_call_stub(
+            bytecode_program,
+            block_index,
+            (CallFailure::UndefinedFunction, function_index, 0),
+            call_line,
+        );
+        let switch_field = self.switch_field + function_index;
+        self.code_assembler.emit_compare_byte_zero(switch_field);
+        self.code_assembler
+            .emit_jump_if(EQUAL_CONDITION, stub_label);
+    }
+
     /// The start of a call: the function's frame, below the stack, with no
     /// values. A call of a function no file declares stops the program.
     fn emit_start_call(
@@ -5376,17 +5412,7 @@ impl NativeCompiler<'_> {
             return;
         };
         if !bytecode_program.function_start_items[function_index as usize] {
-            // An included file's function: on once its include has run.
-            let stub_label = self.add_call_stub(
-                bytecode_program,
-                block_index,
-                (CallFailure::UndefinedFunction, function_index, 0),
-                call_line,
-            );
-            let switch_field = self.switch_field + function_index;
-            self.code_assembler.emit_compare_byte_zero(switch_field);
-            self.code_assembler
-                .emit_jump_if(EQUAL_CONDITION, stub_label);
+            self.emit_switch_check(bytecode_program, block_index, function_index, call_line);
         }
         let large_label = self.add_frames_stub(
             bytecode_program,

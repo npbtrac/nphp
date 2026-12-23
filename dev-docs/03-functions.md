@@ -177,18 +177,27 @@ script is read:
 - **one declaration, on from the start** (the top level of the script's
   own file): the call goes to it with no check, as before;
 - **one declaration that a run may not reach**: the call goes to it, and
-  `StartCall` checks its one switch first. In interpreter mode that is
-  one step (`CheckDeclared`) before the same one-step call other
-  functions have, and a function that calls itself checks nothing: it
-  runs, so it is on. Its body is never copied into the caller;
+  checks its one switch first (`StartCall`, or `CheckDeclared` where the
+  body is copied into the caller). In interpreter mode that is one step
+  before the same one-step call other functions have;
 - **several declarations of the name**, or a script with `eval` or an
-  include by a worked-out path, which can bring one: the call finds the
-  function by its name, as `$name()` does, with the same lists of names
-  found before. A function never goes away, so what was found stays
-  true;
+  include by a worked-out path, which can bring one: the call looks at the
+  switches of up to 4 of them, one by one (`JumpUnlessDeclared`), and the
+  one that is on is called, or copied, as any other function. When none
+  is on, the call finds the function by its name, as `$name()` does, which
+  finds one of `eval` or stops as PHP does. The call's values are written
+  in each of these branches, so this is only for values that call nothing
+  and change no variable, and at most 64 instructions before the last
+  branch; other calls find the function by its name at once;
 - **another spelling** than the declaration's (`F()` for `f`), for a
-  function that isn't on from the start: by its name too, since PHP's
-  error shows the name as the call writes it.
+  function that isn't on from the start: the same way, since PHP's error
+  shows the name as the call writes it;
+- **a function that calls itself** checks nothing: it runs, so it is on.
+
+A switch that is on stays on, and no other function of its name can be
+switched on then. So a loop of numbers in interpreter mode, whose steps
+are made when it first turns, has no step for a switch that is on: only
+one that was off then is looked at in each turn.
 
 PHP finds the functions at a file's top level when it compiles the file:
 a second one of a name stops the script before a line of that file runs.

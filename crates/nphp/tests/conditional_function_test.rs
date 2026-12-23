@@ -5,7 +5,8 @@
 //! refuses, compiled programs that move, and hostile scripts. What PHP
 //! prints for a script that uses them all is checked in
 //! `comparison/same_output/conditional_functions.php`, and, with default
-//! values and arguments given by name, in `conditional_defaults.php`.
+//! values and arguments given by name, in `conditional_defaults.php`, and
+//! in loops of calls in `chosen_functions.php`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod common;
@@ -1000,4 +1001,110 @@ fn work_out_conditional_defaults() {
             "",
         ),
     );
+}
+
+/// Calls that look at the bodies of a name one by one, or whose body is
+/// copied: no body is on, and what fails in the one that is.
+#[test]
+fn stop_looked_calls() {
+    for (test_name, script_text, output_text) in [
+        (
+            "looked-one-body",
+            r#"<?php
+if (rand(1, 1) == 2) { function gone($a) { return $a; } }
+function shows() { echo "arg\n"; return 1; }
+for ($i = 0; $i < 3; $i++) { echo $i, "\n"; if ($i == 2) { echo gone(shows()); } }"#,
+            r"0
+1
+2
+
+Fatal error: Uncaught Error: Call to undefined function gone() in ROOT/main.php:4
+Stack trace:
+#0 {main}
+  thrown in ROOT/main.php on line 4
+",
+        ),
+        (
+            "looked-no-body-on",
+            r"<?php
+if (rand(1, 1) == 2) { function gone($a) { return $a; } } else if (rand(1, 1) == 3) { function gone($b) { return $b . 1; } }
+$q = 4;
+echo GONE($q + 1);",
+            r"
+Fatal error: Uncaught Error: Call to undefined function GONE() in ROOT/main.php:4
+Stack trace:
+#0 {main}
+  thrown in ROOT/main.php on line 4
+",
+        ),
+        (
+            "looked-failing-body",
+            r"<?php
+if (rand(1, 1) == 1) { function fails($a) { return $a % 0; } } else { function fails($b) { return $b . 1; } }
+function wraps($x) { return fails($x) + 1; }
+echo wraps('7');",
+            r"
+Fatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(3): fails('7')
+#1 ROOT/main.php(4): wraps('7')
+#2 {main}
+  thrown in ROOT/main.php on line 2
+",
+        ),
+        (
+            "looked-body-of-eval",
+            r#"<?php
+if (rand(1, 1) == 2) { function by_eval($a) { return "own $a"; } }
+if (rand(1, 1) == 1) { eval('function by_eval($a, $b = 2) { return "eval $a $b"; }'); }
+for ($i = 0; $i < 3; $i++) { echo by_eval($i), by_eval(a: 5), "\n"; }
+eval('echo by_eval(3);');
+if (rand(1, 1) == 1) { function by_eval($a) { return "again $a"; } }"#,
+            r"eval 0 2eval 5 2
+eval 1 2eval 5 2
+eval 2 2eval 5 2
+eval 3 2
+Fatal error: Cannot redeclare function by_eval() (previously declared in ROOT/main.php(3) : eval()'d code:1) in ROOT/main.php on line 6
+Stack trace:
+#0 {main}
+",
+        ),
+        (
+            "looked-other-name",
+            r#"<?php
+$k = rand(1, 1);
+if ($k) { function named($first, $second = 2, $third = 3) { return "$first $second $third"; } } else { function named($other, $second) { return 0; } }
+echo named(second: 5, first: 1), named(1, third: 9), named(1), "\n";
+echo named(1, other: 2);"#,
+            r"1 5 31 2 91 2 3
+
+Fatal error: Uncaught Error: Unknown named parameter $other in ROOT/main.php:5
+Stack trace:
+#0 {main}
+  thrown in ROOT/main.php on line 5
+",
+        ),
+        (
+            "looked-few-values",
+            r"<?php
+$k = rand(1, 1);
+if ($k) { function lack($first, $second) { return 1; } } else { function lack() { return 0; } }
+function call_it() { return lack(3); }
+echo call_it();",
+            r"
+Fatal error: Uncaught ArgumentCountError: Too few arguments to function lack(), 1 passed in ROOT/main.php on line 4 and exactly 2 expected in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): lack(3)
+#1 ROOT/main.php(5): call_it()
+#2 {main}
+  thrown in ROOT/main.php on line 3
+",
+        ),
+    ] {
+        check_answer(
+            test_name,
+            &[("main.php", script_text)],
+            (FAILURE_EXIT_CODE, output_text, ""),
+        );
+    }
 }
