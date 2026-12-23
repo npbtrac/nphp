@@ -2782,7 +2782,22 @@ fn turn_number_steps<const IS_WIDE: bool>(
     aside_source: &AsideSource<'_>,
 ) -> usize {
     let mut step_source = random_source.clone();
-    'step_loop: while let Some(number_step) = number_steps.get(step_index) {
+    let Some(mut number_step) = number_steps.get(step_index) else {
+        return step_index;
+    };
+    'step_loop: loop {
+        /// On at the step `step_index` names, or out of the loop past
+        /// the last one. Each step has the next one's fetch after it, so
+        /// that the loop's head is the choice of a step's code alone.
+        macro_rules! go_on {
+            () => {{
+                let Some(next_step) = number_steps.get(step_index) else {
+                    break 'step_loop;
+                };
+                number_step = next_step;
+                continue 'step_loop;
+            }};
+        }
         /// A slot's whole number, or out of the loop.
         macro_rules! read_whole {
             ($slot_index:expr) => {{
@@ -2892,11 +2907,11 @@ fn turn_number_steps<const IS_WIDE: bool>(
             ($is_first:expr, $first_index:expr, $second_index:expr) => {{
                 if $is_first {
                     step_index = $first_index as usize;
-                    continue 'step_loop;
+                    go_on!();
                 }
                 core::hint::cold_path();
                 step_index = $second_index as usize;
-                continue 'step_loop;
+                go_on!();
             }};
         }
         /// Every way back to an earlier step has this first.
@@ -2912,7 +2927,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
         macro_rules! run_aside {
             () => {{
                 step_index = unwrap_number!(run_aside_step(slot_cells, aside_source, step_index));
-                continue 'step_loop;
+                go_on!();
             }};
         }
         /// [`run_aside!`] in the wide loop, out of the other one.
@@ -2928,7 +2943,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
         macro_rules! compare_aside {
             () => {{
                 step_index = unwrap_number!(compare_aside(slot_cells, aside_source, step_index));
-                continue 'step_loop;
+                go_on!();
             }};
         }
         /// The second of two joined steps, on a whole number the first
@@ -2958,7 +2973,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     }
                     _ => {}
                 }
-                continue 'step_loop;
+                go_on!();
             }};
         }
         /// Two joined steps whose first is on two variables.
@@ -3142,7 +3157,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 }
                 unwrap_number!(copy_other_value(slot_cells, first_target, source_slot));
                 step_index = add_index as usize;
-                continue;
+                go_on!();
             }
             NumberStep::CopyNumberThenAdd {
                 first_target,
@@ -3166,7 +3181,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 {
                     write_whole!(target_slot, sum_number);
                     step_index = next_index as usize;
-                    continue;
+                    go_on!();
                 }
                 // A step is no addition on every type.
                 if target_slot == left_slot {
@@ -3194,7 +3209,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 };
                 if left_number == i64::from(first_number) {
                     step_index = first_index as usize;
-                    continue;
+                    go_on!();
                 }
                 go_to_either!(
                     left_number == i64::from(second_number),
@@ -3396,7 +3411,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 {
                     write_float!(target_slot, left_float / f64::from(divisor_number));
                     step_index += 1;
-                    continue;
+                    go_on!();
                 }
                 let left_number = read_whole!(left_slot);
                 write_number!(
@@ -3446,7 +3461,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     );
                 }
                 step_index += usize::from(slot_count) - 1;
-                continue;
+                go_on!();
             }
             NumberStep::AddTwiceTo {
                 target_slot,
@@ -3461,7 +3476,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     unwrap_number!(middle_number.checked_add(second_number))
                 );
                 step_index += 2;
-                continue;
+                go_on!();
             }
             NumberStep::AddTwice {
                 first_slot,
@@ -3479,7 +3494,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     break;
                 }
                 step_index = next_index as usize;
-                continue;
+                go_on!();
             }
             NumberStep::StepSlot {
                 variable_slot,
@@ -3529,7 +3544,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
             } => {
                 write_whole!(target_slot, copied_number);
                 step_index = next_index as usize;
-                continue;
+                go_on!();
             }
             NumberStep::CopySlot {
                 target_slot,
@@ -3549,7 +3564,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     _ => break,
                 }
                 step_index = next_index as usize;
-                continue;
+                go_on!();
             }
             NumberStep::KeepConstant {
                 target_slot,
@@ -3574,7 +3589,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     _ => run_aside!(),
                 }
                 step_index = next_index as usize;
-                continue;
+                go_on!();
             }
             NumberStep::CompareText if IS_WIDE => compare_aside!(),
             NumberStep::NotSlot {
@@ -3739,11 +3754,11 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 if condition_number != 0 {
                     write_whole!(target_slot, condition_number);
                     step_index = true_index as usize;
-                    continue;
+                    go_on!();
                 }
                 core::hint::cold_path();
                 step_index = false_index as usize;
-                continue;
+                go_on!();
             }
             NumberStep::CopyTwoSlots {
                 first_target,
@@ -3803,7 +3818,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
             NumberStep::GoTo { next_index } => {
                 check_time!();
                 step_index = next_index as usize;
-                continue;
+                go_on!();
             }
             NumberStep::JumpBelowNumber {
                 left_slot,
@@ -3983,6 +3998,10 @@ fn turn_number_steps<const IS_WIDE: bool>(
             _ => break,
         }
         step_index += 1;
+        let Some(next_step) = number_steps.get(step_index) else {
+            break;
+        };
+        number_step = next_step;
     }
     *random_source = step_source;
     step_index
