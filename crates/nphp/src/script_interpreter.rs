@@ -3144,9 +3144,13 @@ enum RunInstruction {
     /// function, or what it gives. `kind_masks` has the kinds of values
     /// each may have ([`TypeSet::find_kind_mask`]). A value of another
     /// kind goes to its own step, and there the long way.
+    ///
+    /// `is_loose` when a value of another kind may become one of those by
+    /// PHP's conversions without `strict_types`: the first slot's.
     CheckSlots {
         first_slot: u32,
         slot_count: u8,
+        is_loose: bool,
         kind_masks: [u8; MAX_CHECKED_SLOTS],
     },
     /// A [`CodeInstruction::CheckType`] whose value goes into another
@@ -3156,6 +3160,7 @@ enum RunInstruction {
         source_slot: u32,
         kind_mask: u8,
         becomes_float: bool,
+        is_loose: bool,
         is_moved: bool,
     },
     /// The [`CodeInstruction::CheckType`] of what a function gives, then
@@ -3592,6 +3597,8 @@ enum RunInstruction {
         argument_slot: u32,
         target_slot: u32,
         callee_slot: u32,
+        /// See [`mark_number_loops`]: for the steps after the call.
+        turns_numbers: bool,
     },
     /// [`CodeInstruction::CallFound`]: a function of the script found by
     /// its name, called as a [`RunInstruction::CallDirect`] when its
@@ -3601,6 +3608,8 @@ enum RunInstruction {
         callee_slot: u32,
         argument_slot: u32,
         argument_count: u32,
+        /// See [`mark_number_loops`]: for the steps after the call.
+        turns_numbers: bool,
     },
     /// [`CodeInstruction::CallNamed`]: a function of the script found by
     /// its name, called with no list of its values when they fit it; else
@@ -3854,6 +3863,17 @@ fn compare_present_cells(
                 *right_integer,
             ));
         }
+        // Never identical, as `$found === null` asks most often.
+        (left_cell, right_cell)
+            if let ComparisonOperator::IsIdentical | ComparisonOperator::NotIdentical =
+                comparison_operator
+                && let (left_bit @ 1.., right_bit @ 1..) =
+                    (find_kind_bit(left_cell), find_kind_bit(right_cell))
+                && (left_bit != right_bit || left_bit == NULL_KIND_BIT) =>
+        {
+            let is_identical = left_bit == right_bit;
+            return Some(is_identical == (comparison_operator == ComparisonOperator::IsIdentical));
+        }
         _ => {
             return Some(compare_values(
                 comparison_operator,
@@ -4023,6 +4043,9 @@ struct LoopEnd {
     loop_slot: u32,
     start_index: u32,
     loop_limit: LoopLimit,
+    /// Whether its turns go to the loop of number steps
+    /// ([`mark_number_loops`]).
+    turns_numbers: bool,
 }
 
 /// The most turns of a loop from 0 that [`LoopLimit::is_short_loop`]
@@ -4090,21 +4113,25 @@ impl LoopEnd {
                 variable_slot,
                 limit_value,
                 target_index,
+                turns_numbers,
                 ..
             }) => Some(LoopEnd {
                 loop_slot: variable_slot,
                 start_index: target_index,
                 loop_limit: LoopLimit::create_number(limit_value),
+                turns_numbers,
             }),
             Some(&RunInstruction::IncrementJumpSlots {
                 variable_slot,
                 limit_slot,
                 target_index,
+                turns_numbers,
                 ..
             }) if limit_slot != variable_slot => Some(LoopEnd {
                 loop_slot: variable_slot,
                 start_index: target_index,
                 loop_limit: LoopLimit::SlotLimit(limit_slot),
+                turns_numbers,
             }),
             _ => None,
         }
@@ -4127,6 +4154,7 @@ impl LoopEnd {
             variable_slot,
             limit_value,
             target_index,
+            turns_numbers,
             ..
         }) = run_instruction
         {
@@ -4135,6 +4163,7 @@ impl LoopEnd {
                     loop_slot: variable_slot,
                     start_index: target_index,
                     loop_limit: LoopLimit::create_number(limit_value),
+                    turns_numbers,
                 },
                 loop_step: 1,
                 other_addition: Some((step_slot, 1)),
@@ -4148,6 +4177,7 @@ impl LoopEnd {
             variable_slot,
             loop_limit,
             target_index,
+            turns_numbers,
             ..
         }) = run_instruction
         else {
@@ -4164,6 +4194,7 @@ impl LoopEnd {
             loop_slot: variable_slot,
             start_index: target_index,
             loop_limit,
+            turns_numbers,
         };
         if loop_end.list_loop_slots().contains(&other_slot)
             || loop_limit == LoopLimit::SlotLimit(variable_slot)
@@ -6912,6 +6943,7 @@ impl<'run> ScriptInterpreter<'run> {
                     first_slot,
                     slot_count,
                     kind_masks,
+                    ..
                 } => {
                     let first_slot = first_slot as usize;
                     let checked_cells =
@@ -6937,6 +6969,7 @@ impl<'run> ScriptInterpreter<'run> {
                     kind_mask,
                     becomes_float,
                     is_moved,
+                    ..
                 } => match &self.slot_cells[source_slot as usize] {
                     &ScriptValue::IntegerNumber(whole_number) if becomes_float => {
                         self.write_float(target_slot, whole_number as f64);
@@ -7142,7 +7175,7 @@ impl<'run> ScriptInterpreter<'run> {
                         && loop_end
                             .count_turn(slot_cells, loop_end.loop_limit.read_turn_limit(slot_cells))
                     {
-                        go_to!(loop_end.start_index)
+                        turn_loop!(loop_end.start_index, loop_end.turns_numbers)
                     } else {
                         // The last turn: counted here, as the loop's end
                         // would, and on past it.
@@ -7734,12 +7767,15 @@ impl<'run> ScriptInterpreter<'run> {
                     argument_slot,
                     target_slot,
                     callee_slot,
+                    turns_numbers,
                 } => {
                     match self.copy_then_call_found(
                         [source_slot, argument_slot, target_slot, callee_slot],
                         (block_index, run_instruction_items, find_next_index!() + 1),
                     ) {
-                        Ok(LightExit::CallReturned) => skip_steps!(1),
+                        Ok(LightExit::CallReturned) => {
+                            turn_loop!((find_next_index!() + 1) as u32, turns_numbers)
+                        }
                         Ok(LightExit::HandedBack) => {
                             let run_index;
                             (block_index, run_index) = self.handed_place;
@@ -7756,12 +7792,15 @@ impl<'run> ScriptInterpreter<'run> {
                     callee_slot,
                     argument_slot,
                     argument_count,
+                    turns_numbers,
                 } => {
                     match self.run_light_found_call(
                         (target_slot, callee_slot, argument_slot, argument_count),
                         (block_index, run_instruction_items, find_next_index!()),
                     ) {
-                        LightExit::CallReturned => go_next!(),
+                        LightExit::CallReturned => {
+                            turn_loop!(find_next_index!() as u32, turns_numbers)
+                        }
                         LightExit::HandedBack => {
                             let run_index;
                             (block_index, run_index) = self.handed_place;
@@ -8129,13 +8168,13 @@ impl<'run> ScriptInterpreter<'run> {
             strict_rule,
             ..
         } = code_instruction
-            && let Some(converted_value) = convert_plain_value(
+            && convert_slot_value(
+                &mut self.slot_cells,
+                [target_slot, source_slot],
                 type_set,
-                &self.slot_cells[source_slot as usize],
                 strict_rule == StrictRule::NeverStrict,
             )
         {
-            self.write_slot(target_slot, converted_value);
             return Ok(next_index);
         }
         self.run_general_step(code_instruction, next_index)
@@ -17694,13 +17733,16 @@ fn create_run_block(
     run_instruction_items.into()
 }
 
+/// The bit of `null` in [`TypeSet::find_kind_mask`].
+const NULL_KIND_BIT: u8 = 1;
+
 /// The bit of a value's kind in [`TypeSet::find_kind_mask`]; 0 for no
 /// value.
 #[inline(always)]
 fn find_kind_bit(script_value: &ScriptValue) -> u8 {
     match script_value {
         ScriptValue::NoValue => 0,
-        ScriptValue::NullValue => 1,
+        ScriptValue::NullValue => NULL_KIND_BIT,
         ScriptValue::BooleanValue(_) => 1 << 1,
         ScriptValue::IntegerNumber(_) => 1 << 2,
         ScriptValue::FloatNumber(_) => 1 << 3,
@@ -17715,19 +17757,34 @@ fn is_whole_made_float(type_set: TypeSet) -> bool {
     type_set.has_types(TypeSet::FLOAT_TYPE) && !type_set.has_types(TypeSet::INTEGER_TYPE)
 }
 
-/// [`find_plain_conversion`] of a value none of whose types is in
-/// `type_set`, as a value; `None` goes the long way.
-fn convert_plain_value(
+/// `target = $source` by [`find_plain_conversion`], for a value none of
+/// whose types is in `type_set`: `false`, with nothing done, for what goes
+/// the long way. A string is written over the one the target held.
+#[inline(always)]
+fn convert_slot_value(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, source_slot]: [u32; 2],
     type_set: TypeSet,
-    script_value: &ScriptValue,
     is_loose: bool,
-) -> Option<ScriptValue> {
-    match find_plain_conversion(type_set, script_value.view_value(), is_loose)? {
-        PlainConversion::BecomesNumber(number_value) => Some(create_number_value(number_value)),
+) -> bool {
+    let source_view = slot_cells[source_slot as usize].view_value();
+    let Some(plain_conversion) = find_plain_conversion(type_set, source_view, is_loose) else {
+        return false;
+    };
+    let target_value = &mut slot_cells[target_slot as usize];
+    match plain_conversion {
+        PlainConversion::BecomesNumber(number_value) => {
+            *target_value = create_number_value(number_value);
+            true
+        }
         PlainConversion::BecomesDigits(whole_number) => {
-            let mut integer_buffer = [0; 20];
-            TextValue::create_joined(format_integer(whole_number, &mut integer_buffer), b"")
-                .map(ScriptValue::TextString)
+            let mut packed_text = PackedText::default();
+            if packed_text.push_number(whole_number) {
+                return write_packed_text(target_value, packed_text);
+            }
+            let mut gathered_text = GatheredText::default();
+            gathered_text.push_number(whole_number)
+                && write_gathered_text(target_value, &gathered_text)
         }
     }
 }
@@ -17741,6 +17798,7 @@ fn join_type_checks(run_instruction_items: &mut [RunInstruction]) {
         let RunInstruction::CheckSlots {
             first_slot,
             slot_count: 1,
+            is_loose,
             kind_masks: [kind_mask, ..],
         } = run_instruction_items[step_index]
         else {
@@ -17757,6 +17815,7 @@ fn join_type_checks(run_instruction_items: &mut [RunInstruction]) {
                 first_slot: next_slot,
                 slot_count,
                 kind_masks,
+                ..
             } if next_slot == first_slot + 1 && usize::from(slot_count) < MAX_CHECKED_SLOTS => {
                 let mut joined_masks = [0; MAX_CHECKED_SLOTS];
                 joined_masks[0] = kind_mask;
@@ -17764,6 +17823,7 @@ fn join_type_checks(run_instruction_items: &mut [RunInstruction]) {
                 run_instruction_items[step_index] = RunInstruction::CheckSlots {
                     first_slot,
                     slot_count: slot_count + 1,
+                    is_loose,
                     kind_masks: joined_masks,
                 };
             }
@@ -17866,6 +17926,7 @@ fn join_found_calls(run_instruction_items: &mut [RunInstruction], joined_range: 
                 callee_slot,
                 argument_slot: call_argument_slot,
                 argument_count: 1,
+                ..
             },
         ) = (
             run_instruction_items[copy_index],
@@ -17877,6 +17938,7 @@ fn join_found_calls(run_instruction_items: &mut [RunInstruction], joined_range: 
                 argument_slot,
                 target_slot,
                 callee_slot,
+                turns_numbers: false,
             };
         }
     }
@@ -19104,16 +19166,19 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_slot,
             source_operand: ValueOperand::SlotValue(source_slot),
             type_set,
+            strict_rule,
             is_moved,
             ..
         } => {
             let kind_mask = type_set.find_kind_mask();
+            let is_loose = strict_rule == StrictRule::NeverStrict;
             if target_slot == source_slot {
                 let mut kind_masks = [0; MAX_CHECKED_SLOTS];
                 kind_masks[0] = kind_mask;
                 RunInstruction::CheckSlots {
                     first_slot: source_slot,
                     slot_count: 1,
+                    is_loose,
                     kind_masks,
                 }
             } else {
@@ -19122,6 +19187,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
                     source_slot,
                     kind_mask,
                     becomes_float: is_whole_made_float(type_set),
+                    is_loose,
                     is_moved,
                 }
             }
@@ -19155,6 +19221,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             callee_slot,
             argument_slot,
             argument_count,
+            turns_numbers: false,
         },
         CodeInstruction::CallNamed {
             target_slot,

@@ -59,6 +59,15 @@ impl TypeSet {
         .fold(0, |kind_mask, (_, kind_bit)| kind_mask | kind_bit)
     }
 
+    /// The types a [`Self::find_kind_mask`] stands for: each bit is that
+    /// of a type one lower, but for `null`'s and, as a boolean's has two,
+    /// for that of `false`.
+    #[allow(dead_code)]
+    pub const fn find_mask_types(kind_mask: u8) -> TypeSet {
+        let kind_types = kind_mask as u16;
+        TypeSet(kind_types & 0b11 | (kind_types & 0b11_1110) << 1)
+    }
+
     /// The type a word names (`int`), in any case; `None` for a class's
     /// name.
     pub fn find_named_type(type_name: &str) -> Option<TypeSet> {
