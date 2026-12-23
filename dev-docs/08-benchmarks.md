@@ -300,6 +300,75 @@ rounds; interpreter mode, then compiled):
 | elements and characters in a string (`text-offsets.php`) | 351 ms, 16,936 KiB | 233 ms (**66.4%**), 2,086 KiB (12.3%) | 136 ms (**38.6%**), 180 KiB (1.1%) | interpreted time missed, compiled time missed |
 | `count`, `sizeof`, an array as a condition (`item-counts.php`) | 139 ms, 16,918 KiB | 130 ms (**93.5%**), 2,130 KiB (12.6%) | 70.5 ms (**50.9%**), 380 KiB (2.2%) | interpreted time missed, compiled time missed |
 
+#### Improvement 18.1 (#231), first round: an array written again, a list emptied
+
+The table above is from before this round, on the i5-10400; it has not
+been measured there since. Below, the build before the round and the
+build after it, on another machine (an Intel Xeon with 4 cores, a cloud
+container, against PHP 8.5.13 run as `php -n`; 10 rounds, in turn), so
+the shares of PHP's are not those of the table above: on this machine
+PHP is faster against nphp than on the i5 (`array-literals` took 125% of
+PHP's time before the round here, 106% there).
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-literals.php` | 206 ms, 23,362 KiB | 255 ms (**125.2%**), 2,220 KiB | 133 ms (**64.4%**), 2,328 KiB | 108 ms (**52.9%**), 196 KiB | 66.4 ms (**32.2%**), 208 KiB |
+| `list-items.php` | 209 ms, 23,368 KiB | 197 ms (**94.3%**), 2,084 KiB | 148 ms (**70.6%**), 2,192 KiB | 95.7 ms (**45.8%**), 192 KiB | 71.1 ms (**34.0%**), 196 KiB |
+| `table-labels.php` | 161 ms, 23,434 KiB | 123 ms (**77.1%**), 2,220 KiB | 111 ms (**69.4%**), 2,326 KiB | 66.9 ms (**41.9%**), 200 KiB | 66.4 ms (**41.3%**), 200 KiB |
+| `nested-arrays.php` | 180 ms, 23,412 KiB | 274 ms (**152.9%**), 2,164 KiB | 226 ms (**125.1%**), 2,332 KiB | 113 ms (**62.7%**), 204 KiB | 112 ms (**61.9%**), 206 KiB |
+| `key-checks.php` | 141 ms, 23,420 KiB | 119 ms (**85.2%**), 2,160 KiB | 120 ms (**85.0%**), 2,200 KiB | 64.2 ms (**45.9%**), 196 KiB | 64.3 ms (**45.7%**), 196 KiB |
+| `text-offsets.php` | 221 ms, 23,446 KiB | 138 ms (**62.7%**), 2,280 KiB | 128 ms (**57.9%**), 2,388 KiB | 73.8 ms (**33.5%**), 188 KiB | 73.4 ms (**33.2%**), 192 KiB |
+| `item-counts.php` | 91.9 ms, 23,464 KiB | 88.6 ms (**97.5%**), 2,222 KiB | 87.2 ms (**95.0%**), 2,326 KiB | 43.0 ms (**47.3%**), 420 KiB | 43.2 ms (**47.0%**), 420 KiB |
+| `script-epic-18.php` | 1,146 ms, 23,510 KiB | 1,277 ms (**111.2%**), 2,392 KiB | 1,047 ms (**91.3%**), 2,560 KiB | 678 ms (**59.1%**), 508 KiB | 621 ms (**54.1%**), 508 KiB |
+| `script-overall.php` | 2,161 ms, 23,546 KiB | 1,461 ms, 2,550 KiB | 1,468 ms, 2,724 KiB | 657 ms, 536 KiB | 658 ms, 536 KiB |
+
+Every part still misses its time goals. What the round did:
+
+- **An array written in the script is written over the one its variable
+  holds** (`$pair = [$first, 'kept', $second]` in a loop), in both modes,
+  when that array is the one an earlier turn made of the same one (the
+  same keys at the same places, of at most 64) and nothing else uses it:
+  no array is made and none is freed. The values are worked out before
+  the array is taken, as PHP's order of warnings asks. `array-literals`
+  ran 4,785 instructions a turn in interpreter mode and runs 2,774; a
+  compiled program ran 2,260 and runs 1,510.
+- **`$list = []` keeps the room of a list** nothing else uses, up to 64
+  values (1,056 bytes), in both modes: the values that come next take
+  no new block. `list-items` ran 3,757 instructions a turn interpreted
+  and runs 2,667; compiled, 1,865 and 1,305.
+- **A key written in the script is the program's own string** in an
+  array written in the script too (`['first' => 1]` next to
+  `$pair['first']`), so a read finds it by where it is, with no bytes
+  compared. The check that was there compared two different addresses
+  and never matched.
+
+Memory, interpreter mode: every script holds 40 to 175 KiB more of
+nphp's own code (`nested-arrays`: 1,552 KiB of code resident before,
+1,696 after; the heap is the same). The code that is used grew by about
+10 KiB; Linux maps it 64 KiB at a time, and where those pieces fall
+moved with it. Two things tried against it: the new functions listed in
+`used_functions.txt` (kept: `array-literals` held 130 KiB less), and a
+sort taken out of the code that shares keys (kept: 7.7 KiB of code that
+every script with a keyed array held). Compiled programs hold what they held,
+within 12 KiB.
+
+Also seen: with the two new functions of the runtime listed beside
+their neighbours, `string-forms` took 73.8 ms compiled where it took
+68.9 with them at the end of the list, its own code the same; at the
+end, `array-literals` and `list-items` held 64 KiB more compiled. The
+list keeps the first, for the memory.
+
+What is left, by the profiles (instructions a turn, interpreter mode
+then compiled): `nested-arrays` 4,920 and 2,400, of which the walk
+along a path of keys is 3,450 (`change_path_at`, `read_path_at`: about
+200 instructions that every call runs, whatever its keys) and three
+arrays made and freed in each turn; `item-counts` 1,550 and 770, 18 steps of
+about 37 instructions each in the loop of numbers; `key-checks` 2,440
+and 1,350, where a key that is a whole number is hashed at each lookup
+(`find_number_place`, 312 instructions a turn interpreted); `table-labels`
+2,110 and 1,340, where a worked-out key is joined, hashed and compared
+twice a turn.
+
 What story 2 of epic 18 changed elsewhere, one build against the other in
 turn (15 runs each): a value may now be an array, so every place that
 lets go of one, reads one or gives one to a function of nphp's asks for
@@ -503,11 +572,16 @@ Ordered by how far each part is from its goal, or by how much it would
 bring to every script.
 
 1. **Arrays** (improvement 18.1, #231): every part of epic 18 misses its
-   time goals. In interpreter mode each read or write of an element is a
-   step outside the loop of numbers, which copies or counts the value, and
-   `nested-arrays` pays for every level of keys. In compiler mode a small
-   array made in every turn is a block taken from the heap and given
-   back, and a key that isn't written in the script is hashed.
+   time goals. Its first round took the block made and freed for each
+   array written again, and for each list emptied, out of both modes
+   (see "Improvement 18.1" above). Left: in interpreter mode each read
+   or write of an element is a step outside the loop of numbers, which
+   copies or counts the value, and `nested-arrays` pays about 200
+   instructions for each path of keys, whatever its keys; in
+   both modes a key that is a whole number, or isn't written in the
+   script, is hashed at each read, and an array made new in each turn
+   (`$new['a']['b'][] = ...`, `(array) $number`) is a block taken and
+   given back for each level.
 2. **Calls that can't be put in their caller.** Since improvement 14.4
    every part of epic 14 meets its goals. Since improvement 14.2 every
    function of up to 16 instructions that calls no other is put in its
