@@ -14,9 +14,10 @@ use super::{
     compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
     count_slot_items, create_jump_mask, create_number_value, divide_number, find_slot_append,
     format_integer, is_jump_taken, join_known_parts, join_number_into, read_character_into,
-    read_character_of, read_digit_text, read_keyed_number, read_known_item, read_list_number,
-    read_path_at, read_path_quickly, read_slot_item, read_whole_value, run_item_quickly,
-    take_remainder, write_joined_text, write_keyed_item, write_known_character, write_known_item,
+    read_character_of, read_digit_text, read_known_item, read_nearby_keyed, read_nearby_known,
+    read_path_at, read_path_quickly, read_slot_item, read_whole_value, remove_quick_number,
+    run_item_quickly, store_keyed_number, take_remainder, write_joined_text, write_keyed_item,
+    write_known_character, write_known_item, write_nearby_keyed, write_nearby_known,
 };
 use crate::php_messages::NoticeList;
 use crate::script_bytecode::WholeCast;
@@ -141,6 +142,25 @@ enum NumberStep {
         first_target: u16,
         second_target: u16,
         second_left: u16,
+    },
+    /// `$first_target = $container['<key>']`, then `$second_target =
+    /// $second_left + $first_target`.
+    ReadKnownThenAdd {
+        read_kind: OffsetReadKind,
+        container_slot: u16,
+        first_target: u16,
+        second_target: u16,
+        second_left: u16,
+        known_key: KnownKey,
+    },
+    /// `$first_target = $container[<offset>]`, then `$second_target =
+    /// $second_left + $first_target`.
+    ReadKeyedThenAdd {
+        container_slot: u16,
+        first_target: u16,
+        second_target: u16,
+        second_left: u16,
+        offset_value: i32,
     },
     /// [`RunInstruction::CountSlot`].
     CountSlot {
@@ -2410,6 +2430,36 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             }
             _ => return None,
         },
+        NumberStep::ReadKnownItem {
+            read_kind,
+            target_slot,
+            container_slot,
+            known_key,
+        } => {
+            let (second_target, second_left) = find_addition(next_index, target_slot)?;
+            NumberStep::ReadKnownThenAdd {
+                read_kind,
+                container_slot,
+                first_target: target_slot,
+                second_target,
+                second_left,
+                known_key,
+            }
+        }
+        NumberStep::ReadCharacter {
+            target_slot,
+            container_slot,
+            offset_value,
+        } => {
+            let (second_target, second_left) = find_addition(next_index, target_slot)?;
+            NumberStep::ReadKeyedThenAdd {
+                container_slot,
+                first_target: target_slot,
+                second_target,
+                second_left,
+                offset_value,
+            }
+        }
         NumberStep::ReadSlotItem {
             read_kind: OffsetReadKind::PlainRead,
             target_slot,
@@ -4952,7 +5002,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 offset_value,
             } if IS_WIDE => {
                 if let Some(found_number) =
-                    read_keyed_number(slot_cells, container_slot, i64::from(offset_value))
+                    read_nearby_keyed(slot_cells, container_slot, i64::from(offset_value))
                 {
                     write_whole!(target_slot, found_number);
                 } else if !read_character_into(
@@ -5035,7 +5085,10 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 second_target,
                 second_left,
             } if IS_WIDE => {
-                if let Some(found_number) = read_list_number(slot_cells, [container_slot, key_slot])
+                if let Some(&ScriptValue::IntegerNumber(key_number)) =
+                    slot_cells.get(usize::from(key_slot))
+                    && let Some(found_number) =
+                        read_nearby_keyed(slot_cells, container_slot, key_number)
                 {
                     write_whole!(first_target, found_number);
                     add_then!(found_number, second_target, second_left, step_index + 1);
@@ -5052,13 +5105,67 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     run_aside!()
                 }
             }
+            NumberStep::ReadKnownThenAdd {
+                read_kind,
+                container_slot,
+                first_target,
+                second_target,
+                second_left,
+                known_key,
+            } if IS_WIDE => {
+                if let Some(found_number) = read_nearby_known(
+                    slot_cells,
+                    aside_source.constant_values,
+                    container_slot,
+                    known_key,
+                ) {
+                    write_whole!(first_target, found_number);
+                    add_then!(found_number, second_target, second_left, step_index + 1);
+                }
+                if !read_known_item(
+                    slot_cells,
+                    aside_source.constant_values,
+                    [u32::from(first_target), u32::from(container_slot)],
+                    (known_key, read_kind),
+                ) {
+                    break;
+                }
+            }
+            NumberStep::ReadKeyedThenAdd {
+                container_slot,
+                first_target,
+                second_target,
+                second_left,
+                offset_value,
+            } if IS_WIDE => {
+                if let Some(found_number) =
+                    read_nearby_keyed(slot_cells, container_slot, i64::from(offset_value))
+                {
+                    write_whole!(first_target, found_number);
+                    add_then!(found_number, second_target, second_left, step_index + 1);
+                }
+                if !read_character_into(
+                    slot_cells,
+                    [u32::from(first_target), u32::from(container_slot)],
+                    i64::from(offset_value),
+                ) {
+                    run_item!()
+                }
+            }
             NumberStep::ReadKnownItem {
                 read_kind,
                 target_slot,
                 container_slot,
                 known_key,
             } if IS_WIDE => {
-                if !read_known_item(
+                if let Some(found_number) = read_nearby_known(
+                    slot_cells,
+                    aside_source.constant_values,
+                    container_slot,
+                    known_key,
+                ) {
+                    write_whole!(target_slot, found_number);
+                } else if !read_known_item(
                     slot_cells,
                     aside_source.constant_values,
                     [u32::from(target_slot), u32::from(container_slot)],
@@ -5073,7 +5180,15 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 known_key,
                 stored_operand,
             } if IS_WIDE => {
-                if !write_known_item(
+                if let Some(new_number) = read_stored_number(slot_cells, stored_operand)
+                    && write_nearby_known(
+                        slot_cells,
+                        aside_source.constant_values,
+                        (container_slot, known_key),
+                        new_number,
+                    )
+                {
+                } else if !write_known_item(
                     slot_cells,
                     aside_source.constant_values,
                     (u32::from(container_slot), known_key),
@@ -5121,6 +5236,20 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 path_action,
                 stored_operand,
             } if IS_WIDE => {
+                if key_count == 1
+                    && matches!(path_action, PathAction::RemoveItem)
+                    && let Some(&NumberStep::PathKey { quick_key }) =
+                        number_steps.get(step_index + 1)
+                    && remove_quick_number(
+                        slot_cells,
+                        aside_source.constant_values,
+                        container_slot,
+                        quick_key,
+                    )
+                {
+                    step_index += 2;
+                    go_on!();
+                }
                 let key_start = step_index + aside_source.first_index + 1;
                 let key_end = key_start + usize::from(key_count);
                 if let Some(path_steps) = number_steps.get(step_index..)
@@ -5150,7 +5279,13 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 key_slot,
                 stored_operand,
             } if IS_WIDE => {
-                if !write_keyed_item(
+                if let Some(new_number) = read_stored_number(slot_cells, stored_operand)
+                    && let Some(&ScriptValue::IntegerNumber(key_number)) =
+                        slot_cells.get(usize::from(key_slot))
+                    && (write_nearby_keyed(slot_cells, container_slot, key_number, new_number)
+                        || store_keyed_number(slot_cells, container_slot, key_number, new_number))
+                {
+                } else if !write_keyed_item(
                     slot_cells,
                     aside_source.constant_values,
                     (
@@ -5168,7 +5303,20 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 key_number,
                 stored_operand,
             } if IS_WIDE => {
-                if !write_keyed_item(
+                if let Some(new_number) = read_stored_number(slot_cells, stored_operand)
+                    && (write_nearby_keyed(
+                        slot_cells,
+                        container_slot,
+                        i64::from(key_number),
+                        new_number,
+                    ) || store_keyed_number(
+                        slot_cells,
+                        container_slot,
+                        i64::from(key_number),
+                        new_number,
+                    ))
+                {
+                } else if !write_keyed_item(
                     slot_cells,
                     aside_source.constant_values,
                     (
@@ -5186,7 +5334,13 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 container_slot,
                 key_slot,
             } if IS_WIDE => {
-                if !read_slot_item(
+                if let Some(&ScriptValue::IntegerNumber(key_number)) =
+                    slot_cells.get(usize::from(key_slot))
+                    && let Some(found_number) =
+                        read_nearby_keyed(slot_cells, container_slot, key_number)
+                {
+                    write_whole!(target_slot, found_number);
+                } else if !read_slot_item(
                     slot_cells,
                     [
                         u32::from(target_slot),
@@ -5666,4 +5820,16 @@ fn turn_number_steps<const IS_WIDE: bool>(
     }
     *random_source = step_source;
     step_index
+}
+
+/// The whole number a step stores, when it stores a slot's.
+#[inline(always)]
+fn read_stored_number(slot_cells: &[ScriptValue], stored_operand: StoredOperand) -> Option<i64> {
+    let StoredOperand::SlotValue(stored_slot) = stored_operand else {
+        return None;
+    };
+    match slot_cells.get(stored_slot as usize) {
+        Some(&ScriptValue::IntegerNumber(stored_number)) => Some(stored_number),
+        _ => None,
+    }
 }

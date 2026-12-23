@@ -83,6 +83,16 @@ impl ItemValue {
         read_tag(&self.0) >= TEXT_TAG
     }
 
+    /// Its whole number, when it is one.
+    #[inline(always)]
+    pub fn read_whole(&self) -> Option<i64> {
+        if read_tag(&self.0) == INTEGER_TAG {
+            Some(self.0.cell_payload as i64)
+        } else {
+            None
+        }
+    }
+
     #[inline(always)]
     pub fn view_value(&self) -> ValueView<'_> {
         // Safety: the cell is a value's, which lives as long as `self`.

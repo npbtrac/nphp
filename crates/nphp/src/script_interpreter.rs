@@ -86,9 +86,10 @@ use crate::value_rules::{
 mod item_steps;
 use item_steps::{
     KnownKey, QuickKey, add_known_keys, append_number, cast_to_list, change_path_at,
-    change_path_quickly, count_slot_items, find_slot_append, read_keyed_number, read_known_item,
-    read_list_number, read_path_at, read_path_quickly, read_slot_item, run_item_quickly,
-    write_keyed_item, write_known_item,
+    change_path_quickly, count_slot_items, find_slot_append, read_known_item, read_nearby_keyed,
+    read_nearby_known, read_path_at, read_path_quickly, read_slot_item, remove_quick_number,
+    run_item_quickly, store_keyed_number, write_keyed_item, write_known_item, write_nearby_keyed,
+    write_nearby_known,
 };
 #[path = "number_steps.rs"]
 mod number_steps;

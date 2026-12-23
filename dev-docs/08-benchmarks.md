@@ -872,6 +872,88 @@ nphp runs 40 interpreted and 14 compiled: that is all of what nphp
 is ahead by. The next rounds take each kind of statement in turn, to
 about half of PHP's instructions interpreted and a quarter compiled.
 
+#### Improvement 18.2 (#240), sixth round: a build with a profile, and whole-number keys stored and taken out in one walk
+
+Measured on Dec 23, 2026 on the same machine (the Xeon, PHP 8.5.13 as
+`php -n`, 10 rounds, in turn). "Before" is the fifth round's table;
+compiler mode's code did not change, and its numbers moved by less than
+the runs do.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-literals.php` | 205 ms, 24,270 KiB | 114 ms (**55.6%**), 2,076 KiB | 100 ms (49.0%), 1,916 KiB (7.9%) | 56.4 ms (**27.6%**), 216 KiB | 56.3 ms (**27.5%**), 216 KiB (0.9%) |
+| `list-items.php` | 208 ms, 24,234 KiB | 134 ms (**63.8%**), 2,044 KiB | 135 ms (**64.6%**), 1,888 KiB (7.8%) | 58.0 ms (**27.7%**), 200 KiB | 58.2 ms (**27.9%**), 200 KiB (0.8%) |
+| `table-labels.php` | 160 ms, 24,352 KiB | 104 ms (**64.5%**), 2,080 KiB | 94.3 ms (**59.0%**), 1,920 KiB (7.9%) | 58.8 ms (**36.4%**), 208 KiB | 58.8 ms (**36.7%**), 208 KiB (0.9%) |
+| `nested-arrays.php` | 180 ms, 24,284 KiB | 110 ms (**60.5%**), 2,080 KiB | 108 ms (**60.4%**), 1,976 KiB (8.1%) | 62.4 ms (**34.4%**), 212 KiB | 63.4 ms (**35.3%**), 212 KiB (0.9%) |
+| `key-checks.php` | 140 ms, 24,292 KiB | 98.8 ms (**69.9%**), 2,074 KiB | 95.0 ms (**67.8%**), 1,920 KiB (7.9%) | 53.2 ms (**37.6%**), 204 KiB | 52.5 ms (**37.5%**), 204 KiB (0.8%) |
+| `text-offsets.php` | 221 ms, 24,342 KiB | 98.1 ms (44.1%), 2,128 KiB | 92.9 ms (42.0%), 1,970 KiB (8.1%) | 50.4 ms (22.7%), 200 KiB | 50.1 ms (22.6%), 206 KiB (0.8%) |
+| `item-counts.php` | 91.3 ms, 24,342 KiB | 48.6 ms (**53.0%**), 2,208 KiB | 48.5 ms (**53.1%**), 1,984 KiB (8.2%) | 20.2 ms (22.0%), 424 KiB | 20.0 ms (21.9%), 436 KiB (1.8%) |
+| `script-epic-18.php` | 1,146 ms, 24,408 KiB | 724 ms (**63.0%**), 2,304 KiB | 653 ms (**57.0%**), 2,144 KiB (8.8%) | 425 ms (**37.1%**), 492 KiB | 422 ms (**36.8%**), 528 KiB (2.2%) |
+
+`array-literals.php` is at 49.0% interpreted, one point below its goal:
+less than the runs move by, so **it is not counted as met**.
+`text-offsets.php` meets both goals and `item-counts.php` its compiled
+one, as before. **Every other time goal is still missed**, and
+`php_comparison_test` still fails on `script-epic-18.php`'s two times.
+Every memory goal is met; interpreter mode holds 90 to 220 KiB less than
+in the table before, as the build below puts the code that runs
+together.
+
+What the round did:
+
+- **nphp is built with a profile of itself**
+  (`crates/nphp/build_profile.profdata`, 474 KiB in the repository,
+  which `.cargo/config.toml` gives every build; written by
+  `crates/nphp/write_build_profile.sh`, which builds nphp so that it
+  counts its branches and runs all 158 scripts of `comparison/` in
+  interpreter mode, 1.5 minutes in all). The loop of numbers is one
+  function of 8,000 lines, and the compiler laid it out anew at each
+  change to any step, keeping values in memory in the code that goes
+  from one step to the next in one build and in registers in the next:
+  the same instructions took 2 to 5% more or less time from one round to
+  the next. With how often each branch is taken, it keeps the paths
+  taken most together. One build against the other in turn, nphp alone
+  (5 runs each): `script-epic-18.php` 732 to 676 ms,
+  `script-overall.php` 1,455 to 1,243 ms, `script-epic-16.php` 1,365 to
+  1,084 ms, `script-epic-13.php` 786 to 717 ms, `script-epic-17.php`
+  860 to 844 ms. The program's file is 5.71 MB (5.74 MB before). A
+  profile of `script-epic-18.php` alone made that script 13% faster
+  (632 ms) and `script-epic-16.php` 10% slower, so the profile is of
+  every script. A function changed after the profile was written is
+  built with no profile until the script runs again
+  ([CONTRIBUTING.md](../CONTRIBUTING.md#before-you-open-a-pull-request)).
+  `hot_functions.txt` was written again: the build put two of its
+  functions in their callers.
+- **An element stored by a whole-number key is found and written in one
+  walk of the table's index** (`$items[$number] = $value` on a table
+  nothing else uses, with room): the key is hashed once, the place is
+  written over or the element added, with no second walk to add it.
+  Taking one out (`unset($items[$number])`) is one walk too. 81
+  instructions where a store took 173, and 355 for a store and an
+  `unset` where they took 517.
+- **A whole number read from an element found where it was last found
+  is added, or written to its variable, in the step itself**
+  (`$total += $items['last']`, `$total += $items[$number]`,
+  `$number = $items[$key]`), and a whole number written over a whole
+  number is written there too; anything else (another type, a key not
+  where it was, an array something else uses) goes the way it went.
+  `$total += $items['last']` runs 104 instructions where it ran 150.
+- **By themselves the two changes to steps gave no time** on this
+  machine (the whole script 736 ms against 731 ms, 5 runs each, with no
+  profile): they are in the table above through the build.
+
+Each statement in time, with no profile (a loop of 5,000,000 turns
+less an empty one, nphp interpreted against PHP, in ns a turn): reads
+and writes of one element take less than PHP's (`$total +=
+$items['last']` 4.0 against 7.9, `$items[$number] = $value` 3.4 against
+6.4, `count($items)` 5.6 against 7.8), and a turn of the loop alone 4.0
+against 23.5. What takes more than PHP's, and what the next rounds
+are about: a key that is not there (`$items['none'] ?? $number` 14.1
+against 7.9, `isset()` of one 8.0 against 6.1), a store followed by an
+`unset` (15.6 against 11.1), and a loop over a list's elements, which
+PHP runs in 3.2 to 3.9 ns an element and nphp in 2.9 to 3.4, where the
+goal needs half of PHP's.
+
 What story 2 of epic 18 changed elsewhere, one build against the other in
 turn (15 runs each): a value may now be an array, so every place that
 lets go of one, reads one or gives one to a function of nphp's asks for
@@ -1090,8 +1172,9 @@ bring to every script.
    loop of numbers only where a turn starts.
 1. **Arrays** (improvement 18.1, #231): every part of epic 18 misses its
    time goals but `text-offsets.php` and, compiled, `item-counts.php`, and
-   `script-epic-18.php` its two time limits (63.0% interpreted and
-   37.1% compiled after improvement 18.2's fifth round, 73.9% and 39.4%
+   `script-epic-18.php` its two time limits (57.0% interpreted and
+   36.8% compiled after improvement 18.2's sixth round, 63.0% and
+   37.1% after its fifth, 73.9% and 39.4%
    after its fourth, 74.8% and 40.7%
    after its third, 80.6% and 41.1% after its second,
    on the Xeon; 85.1% and 46.5% after 18.1's second).

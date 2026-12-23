@@ -1338,6 +1338,16 @@ What makes interpreter mode fast and small:
 - nphp is linked statically (`.cargo/config.toml`): no dynamic loader
   and no shared libraries to map at start, which halves its memory; it
   needs glibc's `libc.a` (libc6-dev, part of build-essential);
+- nphp is built with a profile of itself
+  (`crates/nphp/build_profile.profdata`, which `.cargo/config.toml`
+  gives every build): how often each branch was taken while interpreter
+  mode ran every script of `comparison/`. The compiler puts the paths
+  taken most together and keeps their values in the processor's
+  registers; the code and what it does are the same, and the program's
+  file is no longer. `crates/nphp/write_build_profile.sh` writes the
+  profile again after a change to the code interpreter mode spends its
+  time in; a function changed since is built as it was before there was
+  a profile, until then (improvement 18.2, sixth round);
 - each instruction is made into a form that knows its operands' kinds
   before the script runs (a sum of two variables, `rand()` with
   constant bounds whose range is measured once), and a `for` loop's

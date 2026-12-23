@@ -732,13 +732,18 @@ pub(super) fn read_known_item(
     [target_slot, container_slot]: [u32; 2],
     (known_key, read_kind): (KnownKey, OffsetReadKind),
 ) -> bool {
-    let ScriptValue::ArrayItems(array_value) = &slot_cells[container_slot as usize] else {
+    let (Some(ScriptValue::ArrayItems(array_value)), Some(ScriptValue::TextString(key_text))) = (
+        slot_cells.get(container_slot as usize),
+        constant_values.get(known_key.constant_index as usize),
+    ) else {
         return false;
     };
-    let array_view = array_value.find_view();
-    let found_item = known_key
-        .find_place(constant_values, array_view)
-        .and_then(|item_place| array_view.find_place_value(item_place));
+    // The key is looked for where it was last found, once.
+    let found_item = array_value.find_view().find_text_item(
+        known_key.key_hash,
+        find_known_text(key_text),
+        (key_text, TextValue::find_bytes),
+    );
     let Some(found_value) = give_found_item(found_item, read_kind) else {
         return false;
     };
@@ -855,28 +860,178 @@ fn swap_keyed_text(
     )
 }
 
-/// The whole number an array has at a whole-number key written in the
-/// script (`$pair[0]`, `$totals[7]`); `None` for anything else.
-#[inline(never)]
-pub(super) fn read_keyed_number(
+/// The whole number of `$container['<key>']` where the key is found with
+/// no search ([`ArrayView::find_nearby_text`]): `None` for anything else,
+/// which says nothing of the element.
+#[inline(always)]
+pub(super) fn read_nearby_known(
+    slot_cells: &[ScriptValue],
+    constant_values: ConstantValues<'_>,
+    container_slot: u16,
+    known_key: KnownKey,
+) -> Option<i64> {
+    let (Some(ScriptValue::ArrayItems(array_value)), Some(ScriptValue::TextString(key_text))) = (
+        slot_cells.get(usize::from(container_slot)),
+        constant_values.get(known_key.constant_index as usize),
+    ) else {
+        return None;
+    };
+    array_value
+        .find_view()
+        .find_nearby_text(known_key.key_hash, find_known_text(key_text)?)?
+        .read_whole()
+}
+
+/// The whole number of `$container[<whole number>]`, as
+/// [`read_nearby_known`].
+#[inline(always)]
+pub(super) fn read_nearby_keyed(
     slot_cells: &[ScriptValue],
     container_slot: u16,
     key_number: i64,
 ) -> Option<i64> {
-    let ScriptValue::ArrayItems(array_value) = slot_cells.get(usize::from(container_slot))? else {
+    let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get(usize::from(container_slot))
+    else {
         return None;
     };
-    let array_view = array_value.find_view();
-    let item_place = array_view.find_key_place(ArrayKey::WholeNumber(key_number))?;
-    match array_view.find_place_value(item_place)?.view_value() {
-        ValueView::IntegerNumber(found_number) => Some(found_number),
-        _ => None,
+    array_value
+        .find_view()
+        .find_nearby_number(key_number)?
+        .read_whole()
+}
+
+/// `$container['<key>'] = <whole number>` over the whole number of an
+/// element found with no search, in an array nothing else uses: `false`,
+/// with nothing done, for any other.
+#[inline(always)]
+pub(super) fn write_nearby_known(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    (container_slot, known_key): (u16, KnownKey),
+    new_number: i64,
+) -> bool {
+    let (Some(ScriptValue::ArrayItems(array_value)), Some(ScriptValue::TextString(key_text))) = (
+        slot_cells.get_mut(usize::from(container_slot)),
+        constant_values.get(known_key.constant_index as usize),
+    ) else {
+        return false;
+    };
+    let Some(known_text) = find_known_text(key_text) else {
+        return false;
+    };
+    match array_value.find_nearby_text_mut(known_key.key_hash, known_text) {
+        Some(held_item) if held_item.read_whole().is_some() => {
+            held_item.write_over(ItemValue::create_number(NumberValue::IntegerNumber(
+                new_number,
+            )));
+            true
+        }
+        _ => false,
     }
+}
+
+/// `$container[<whole number>] = <whole number>`, as
+/// [`write_nearby_known`].
+#[inline(always)]
+pub(super) fn write_nearby_keyed(
+    slot_cells: &mut [ScriptValue],
+    container_slot: u16,
+    key_number: i64,
+    new_number: i64,
+) -> bool {
+    let Some(ScriptValue::ArrayItems(array_value)) =
+        slot_cells.get_mut(usize::from(container_slot))
+    else {
+        return false;
+    };
+    match array_value.find_nearby_number_mut(key_number) {
+        Some(held_item) if held_item.read_whole().is_some() => {
+            held_item.write_over(ItemValue::create_number(NumberValue::IntegerNumber(
+                new_number,
+            )));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `$container[<whole number>] = <whole number>` where the table does it
+/// in place ([`ArrayValue::store_number_item`]): `false`, with nothing
+/// done, for any other.
+#[inline(never)]
+pub(super) fn store_keyed_number(
+    slot_cells: &mut [ScriptValue],
+    container_slot: u16,
+    key_number: i64,
+    new_number: i64,
+) -> bool {
+    let Some(ScriptValue::ArrayItems(array_value)) =
+        slot_cells.get_mut(usize::from(container_slot))
+    else {
+        return false;
+    };
+    array_value
+        .store_number_item(
+            key_number,
+            ItemValue::create_number(NumberValue::IntegerNumber(new_number)),
+        )
+        .is_ok()
+}
+
+/// `unset($container[<whole number>])` where the table does it in place
+/// ([`ArrayValue::remove_number_item`]): `false`, with nothing done, for
+/// any other key and any other container.
+#[inline(never)]
+pub(super) fn remove_quick_number(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    container_slot: u16,
+    quick_key: QuickKey,
+) -> bool {
+    let Some(ReadKey::WholeNumber(key_number)) = quick_key.read_key(slot_cells, constant_values)
+    else {
+        return false;
+    };
+    let Some(ScriptValue::ArrayItems(array_value)) =
+        slot_cells.get_mut(usize::from(container_slot))
+    else {
+        return false;
+    };
+    array_value.remove_number_item(key_number)
 }
 
 /// `target = $container[$key]`, as [`read_known_item`].
 #[inline(never)]
 pub(super) fn read_slot_item(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, container_slot, key_slot]: [u32; 3],
+    read_kind: OffsetReadKind,
+) -> bool {
+    // A whole number as the key: looked for where it was last found.
+    if let (
+        Some(ScriptValue::ArrayItems(array_value)),
+        Some(&ScriptValue::IntegerNumber(key_number)),
+    ) = (
+        slot_cells.get(container_slot as usize),
+        slot_cells.get(key_slot as usize),
+    ) {
+        let found_item = array_value.find_view().find_number_item(key_number);
+        let Some(found_value) = give_found_item(found_item, read_kind) else {
+            return false;
+        };
+        write_found_item(slot_cells, target_slot, found_value);
+        return true;
+    }
+    read_slot_slowly(
+        slot_cells,
+        [target_slot, container_slot, key_slot],
+        read_kind,
+    )
+}
+
+/// [`read_slot_item`] for a key that is no whole number.
+#[inline(never)]
+fn read_slot_slowly(
     slot_cells: &mut [ScriptValue],
     [target_slot, container_slot, key_slot]: [u32; 3],
     read_kind: OffsetReadKind,
@@ -891,21 +1046,6 @@ pub(super) fn read_slot_item(
         ),
         read_kind,
     )
-}
-
-/// The whole number at a whole number's place of the list a slot has.
-#[inline(always)]
-pub(super) fn read_list_number(
-    slot_cells: &[ScriptValue],
-    [container_slot, key_slot]: [u16; 2],
-) -> Option<i64> {
-    let (Some(ScriptValue::ArrayItems(array_value)), Some(&ScriptValue::IntegerNumber(key_number))) = (
-        slot_cells.get(usize::from(container_slot)),
-        slot_cells.get(usize::from(key_slot)),
-    ) else {
-        return None;
-    };
-    array_value.find_view().read_list_number(key_number)
 }
 
 /// `$container[] = <whole number>` where the list has room: `false`, with
@@ -1538,9 +1678,7 @@ fn give_found_item(
     read_kind: OffsetReadKind,
 ) -> Option<Result<i64, ScriptValue>> {
     let found_value = match found_item {
-        Some(item_value)
-            if let ValueView::IntegerNumber(found_number) = item_value.view_value() =>
-        {
+        Some(item_value) if let Some(found_number) = item_value.read_whole() => {
             return Some(Ok(found_number));
         }
         // `isset` and `empty` ask only whether an array has elements.

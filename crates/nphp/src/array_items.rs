@@ -70,6 +70,15 @@ impl ScriptValue {
         )
     }
 
+    /// Its whole number, when it is one.
+    #[inline(always)]
+    pub fn read_whole(&self) -> Option<i64> {
+        match self {
+            &ScriptValue::IntegerNumber(whole_number) => Some(whole_number),
+            _ => None,
+        }
+    }
+
     pub fn view_array(&self) -> Option<ArrayView<'_>> {
         match self {
             ScriptValue::ArrayItems(array_value) => Some(array_value.find_view()),
