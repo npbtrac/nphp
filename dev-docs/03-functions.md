@@ -14,9 +14,13 @@ function add_twice($a, $b) {
 echo add_twice(1, 2), "\n";
 ```
 
-- `function name($a, $b) { ... }` at the top level of a file, outside any
-  `if`, loop or other function. The name is case-insensitive, as in PHP,
-  and a function can be called before its declaration in the file.
+- `function name($a, $b) { ... }` at the top level of a file, or in
+  braces alone there. The name is case-insensitive, as in PHP, and a
+  function can be called before its declaration in the file.
+- The same declaration inside `if`, a loop, `switch` or another function
+  (epic 19, story 6): the function exists once that line has run, for the
+  whole script
+  ([below](#functions-that-are-declared-only-in-some-runs)).
 - A call `name(value, ...)` anywhere a value can be. Each argument is
   worked out and passed before the next one is, as PHP does.
 - Each call has its own variables: the parameters and the variables the
@@ -45,15 +49,17 @@ Refused before the script runs, with the file and the line:
 | two parameters with one name | `fatal error: redefinition of parameter $a` |
 | a call to a function no file declares and that PHP has | `not supported: the function "strlen()" (only rand() and the functions the script declares are)` |
 | `return` outside a function | `not supported: "return" outside a function` |
-| one function declared in two files (PHP stops when the second file's include runs) | `not supported: the function f() declared in two files` |
-| a declaration inside `if`, a loop or a function, a function without a name (`function () {}`, `fn () =>`), default values, types, `&`, `...`, named arguments | `not supported: ...` |
+| a function named `assert` or `__autoload`, anywhere, also where it never runs | PHP's fatal error |
+| `if (...) function f() {}`, with no braces | `syntax error: unexpected "f", expecting "("`, as PHP refuses it |
+| a function without a name (`function () {}`, `fn () =>`), default values, types, `&`, `...`, named arguments | `not supported: ...` |
 
 Stopped while it runs, as PHP stops, in both modes:
 
 | Script | Message |
 |---|---|
-| a call to a function no file declares and PHP doesn't have, or to an included file's function before its `include` has run | `error: call to undefined function f()` |
-| a file that declares a function included a second time (by the script or by a function) | `error: cannot redeclare function f()`, with the declaration's file and line |
+| a call to a function no file declares and PHP doesn't have, or to one whose declaration, or its file's `include`, hasn't run | `Call to undefined function f()`, with the name as the call writes it; no value of the call is worked out |
+| a declaration that runs for a name that is taken: a function that declares another run twice, a file included a second time, a second file or branch with the same name | `Cannot redeclare function f() (previously declared in FILE:LINE)`, at the line of the word `function` |
+| a declaration that runs for a name PHP has (`strlen`) | `Cannot redeclare function strlen()` |
 | fewer arguments than parameters | `error: too few arguments to function f(), 1 passed and exactly 2 expected` |
 | calls that pass the memory limit (a function that calls itself without end, under PHP's built-in `128M`) | PHP's `Fatal error: Allowed memory size of 134217728 bytes exhausted`, with the call that ran (epic 16, story 5) |
 | with no memory limit or a very high one: calls nested deeper than 4,000,000 levels | `error: calls nested deeper than 4000000 levels, in f()` |
@@ -94,6 +100,54 @@ scope's: a file included by `show_view()` runs in `show_view()`'s frame,
 its temporary values among the function's. A function a file declares
 is the same function in every reading, so the second `include` of that
 file stops, whichever scope runs it.
+
+### Functions that are declared only in some runs
+
+A function declared inside `if`, a loop, `switch` or another function
+exists from the moment its line runs (epic 19, story 6):
+
+```php
+<?php
+if (!function_exists('make_label')) {
+    function make_label($text) { return "[$text]"; }
+}
+echo make_label('a');
+```
+
+Each declaration is compiled ahead, a function of its own with its own
+block and switch, also when several have one name. The line is a
+`DeclareFunction f`, which looks for the name among the functions that
+are on, those of `eval`, and PHP's, stops the script when it is taken,
+and switches `f` on. How a call finds its function is decided when the
+script is read:
+
+- **one declaration, on from the start** (the top level of the script's
+  own file): the call goes to it with no check, as before;
+- **one declaration that a run may not reach**: the call goes to it, and
+  `StartCall` checks its one switch first;
+- **several declarations of the name**, or a script with `eval` or an
+  include by a worked-out path, which can bring one: the call finds the
+  function by its name, as `$name()` does, with the same lists of names
+  found before. A function never goes away, so what was found stays
+  true;
+- **another spelling** than the declaration's (`F()` for `f`), for a
+  function that isn't on from the start: by its name too, since PHP's
+  error shows the name as the call writes it.
+
+PHP finds the functions at a file's top level when it compiles the file:
+a second one of a name stops the script before a line of that file runs.
+nphp does the same when the `include` runs.
+
+**Names of PHP's functions.** `function_exists` and `is_callable` say
+yes for every function `php -n` 8.5.13 has on the command line, also for
+those nphp can't run yet; `php_function_names.txt` has their names, and
+`list_php_names` checks it against PHP. So a script that
+brings its own version for old PHPs (`if (!function_exists(
+'str_contains'))`) doesn't declare it, as in PHP 8.5, and a call to
+`str_contains()` is PHP's: until nphp has it, the script is refused
+before it runs, never given another answer than PHP's. A function of an
+extension `php -n` doesn't have (`sodium_pad`) doesn't exist, and the
+script's own version is declared.
 
 ### Interpreter mode
 
@@ -244,5 +298,6 @@ here:
   `call_user_func` and `function_exists`, needs nothing else.
 - **A function can come into being while the script runs.** An included
   file's functions are switched on when its `include` runs
-  (`DeclareFunction`); a function from `eval`, or from a file chosen
-  while the script runs, can be switched on the same way.
+  (`DeclareFunction`), and one declared inside `if` or a function when
+  its line runs; a function from `eval`, or from a file chosen while the
+  script runs, is found by its name from then on.
