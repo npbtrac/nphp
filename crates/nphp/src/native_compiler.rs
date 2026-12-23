@@ -709,6 +709,11 @@ const MAX_PROGRAM_HEADERS: u32 = 5;
 /// Where the runtime starts in the file; the code follows it, from
 /// [`find_code_file_offset`].
 const RUNTIME_FILE_OFFSET: u64 = RUNTIME_ADDRESS - CODE_ADDRESS;
+/// The code starts on a multiple of this, so that its loops and jumps stand
+/// where they did in the processor's lines whatever size the runtime before
+/// it has: 192 bytes further on, the same code of `inner-returns.php` took
+/// 17% longer.
+const CODE_START_STEP: u64 = 256;
 
 /// The fixed fields of the program's memory, by offset.
 const RANDOM_STATE_FIELD: u32 = 0;
@@ -1043,9 +1048,9 @@ pub fn compile_native_program(
 }
 
 /// Where the code written here starts in the file: after the runtime,
-/// on 32 bytes ([`CodeAssembler::emit_jump_if`] counts on it).
+/// on a multiple of 32 bytes ([`CodeAssembler::emit_jump_if`] counts on it).
 fn find_code_file_offset() -> u64 {
-    (RUNTIME_FILE_OFFSET + RUNTIME_BYTES.len() as u64).next_multiple_of(32)
+    (RUNTIME_FILE_OFFSET + RUNTIME_BYTES.len() as u64).next_multiple_of(CODE_START_STEP)
 }
 
 /// The scripts the server runs: the compiled files in the first file's
