@@ -949,6 +949,8 @@ pub fn compile_native_program(
         constant_bytes[payload_range]
             .copy_from_slice(&(u64::from(constant_address) + block_offset).to_le_bytes());
     }
+    #[cfg(test)]
+    native_compiler_tests::keep_code_size(code_bytes.len());
     Ok(write_elf_file(
         &code_bytes,
         &constant_bytes,
@@ -7943,4 +7945,122 @@ fn write_elf_file(
         file_bytes.extend_from_slice(EVAL_RUNTIME_BYTES);
     }
     file_bytes
+}
+
+#[cfg(test)]
+mod native_compiler_tests {
+    use std::cell::Cell;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    thread_local! {
+        /// How many bytes of code the program compiled last on this
+        /// thread has: its constant data follows them.
+        static CODE_SIZE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn keep_code_size(code_size: usize) {
+        CODE_SIZE.set(code_size);
+    }
+
+    /// The instructions of machine code that hold the processor's lock,
+    /// but for those named here (none: a request has one thread). `xchg`
+    /// with memory holds it with no prefix.
+    const NAMED_LOCKS: [&str; 0] = [];
+
+    fn list_locks(objdump_arguments: &[&str], code_path: &Path) -> Vec<String> {
+        let dump_output = Command::new("objdump")
+            .args(objdump_arguments)
+            .arg("--no-show-raw-insn")
+            .arg(code_path)
+            .output()
+            .expect("objdump, of the tools nphp is built with");
+        assert!(dump_output.status.success(), "{}", code_path.display());
+        let dump_text = String::from_utf8_lossy(&dump_output.stdout);
+        let instruction_lines: Vec<&str> = dump_text
+            .lines()
+            .filter_map(|dump_line| Some(dump_line.split_once(":\t")?.1.trim()))
+            .collect();
+        assert!(instruction_lines.len() > 50, "{}", code_path.display());
+        instruction_lines
+            .into_iter()
+            .filter(|instruction_text| {
+                instruction_text
+                    .split_whitespace()
+                    .any(|instruction_word| instruction_word == "lock")
+                    || (instruction_text.starts_with("xchg") && instruction_text.contains('('))
+            })
+            .filter(|instruction_text| !NAMED_LOCKS.contains(instruction_text))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn list_comparison_scripts() -> Vec<PathBuf> {
+        let comparison_folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../comparison");
+        let mut folder_items = vec![
+            comparison_folder.clone(),
+            comparison_folder.join("same_output"),
+        ];
+        for folder_entry in std::fs::read_dir(&comparison_folder).expect("the comparison's folder")
+        {
+            let folder_path = folder_entry.expect("an entry").path();
+            if folder_path.is_dir() && folder_path.to_string_lossy().contains("parts-epic-") {
+                folder_items.push(folder_path);
+            }
+        }
+        let mut script_items: Vec<PathBuf> = folder_items
+            .iter()
+            .flat_map(|folder_path| std::fs::read_dir(folder_path).expect("a folder"))
+            .map(|folder_entry| folder_entry.expect("an entry").path())
+            .filter(|file_path| {
+                file_path
+                    .extension()
+                    .is_some_and(|extension| extension == "php")
+            })
+            .collect();
+        script_items.sort();
+        script_items
+    }
+
+    /// The count of uses of a block is changed by a plain addition, in
+    /// the runtime and in the code of every script of the comparison
+    /// (dev-docs/06-memory-design.md).
+    #[test]
+    fn use_no_locked_instruction() {
+        for piece_name in ["native_runtime", "names_runtime", "eval_runtime"] {
+            let piece_path = Path::new(env!("OUT_DIR")).join(format!("{piece_name}.elf"));
+            assert_eq!(
+                list_locks(&["-d"], &piece_path),
+                Vec::<String>::new(),
+                "{piece_name}"
+            );
+        }
+        let script_items = list_comparison_scripts();
+        assert!(script_items.len() > 100);
+        let code_path = std::env::temp_dir().join(format!("nphp-locks-{}", std::process::id()));
+        for script_path in script_items {
+            let path_text = script_path.to_str().expect("utf-8");
+            let mut script_program =
+                crate::read_script_program(&script_path, path_text, crate::FileReading::ReadOnce)
+                    .unwrap_or_else(|script_error| panic!("{path_text}: {script_error:?}"));
+            let program_bytes = super::compile_native_program(
+                &mut script_program,
+                "/",
+                crate::find_start_settings(),
+            )
+            .unwrap_or_else(|script_error| panic!("{path_text}: {script_error:?}"));
+            let code_offset = super::find_code_file_offset() as usize;
+            std::fs::write(
+                &code_path,
+                &program_bytes[code_offset..code_offset + CODE_SIZE.get()],
+            )
+            .expect("a file for the code");
+            assert_eq!(
+                list_locks(&["-D", "-b", "binary", "-m", "i386:x86-64"], &code_path),
+                Vec::<String>::new(),
+                "{path_text}"
+            );
+        }
+        let _ = std::fs::remove_file(&code_path);
+    }
 }

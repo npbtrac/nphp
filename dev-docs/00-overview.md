@@ -1470,6 +1470,18 @@ its parts, and with `same_output/epic_17_everywhere.php`: everything it
 built, in one piece of code, run at the top of a file, in a function, in
 an included file and in `eval`.
 
+## Roadmap: epic 18's stories
+
+Epic 18 (#128) brings arrays and `foreach`.
+
+1. **One design for the memory of arrays, references, objects and
+   closures.** *(done: [the design](06-memory-design.md))*
+2. **Making an array and reading it.**
+3. **Arrays are values.**
+4. **`foreach`.**
+5. **Taking an array apart, and `...`.**
+6. **Names and arrays.**
+
 ## The same output as PHP
 
 `comparison/same_output` holds small scripts that go over what nphp
@@ -1596,6 +1608,8 @@ comparison/                the scripts that compare nphp with PHP, one
                            parts-epic-N/ has each part of an epic's
                            script alone, and compare_parts.py
                            measures them against PHP;
+                           page_values/ counts what a page of a real
+                           site holds (06-memory-design.md);
                            php_tests/ fetches PHP's own tests and lists
                            those that pass
 docker/Dockerfile          the comparison image
@@ -1606,6 +1620,9 @@ dev-docs/                  this documentation
                            marked; tests/blocker_marks_test.rs checks it
   05-compiler-ways.md      the 8 ways: how each works, what it costs,
                            what a later epic must not do
+  06-memory-design.md      how arrays, references, objects and closures
+                           are kept, counted and freed, and what a real
+                           page of WordPress and Laravel needs
   07-php-tests.md          PHP's own tests: how they run, how each ends,
                            the counts for each folder
   08-benchmarks.md         every benchmark against PHP, time and memory
