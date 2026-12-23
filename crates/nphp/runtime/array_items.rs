@@ -2,10 +2,12 @@
 //! (`src/array_blocks.rs`): the program's cells, and the blocks of its
 //! heap. Code from `eval` in the program works on the same arrays.
 
+use core::sync::atomic::AtomicU32;
+
 use crate::array_blocks::{ArrayValue, ArrayView};
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG,
-    TEXT_TAG, UNSET_TAG,
+    NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
@@ -419,6 +421,15 @@ pub unsafe fn release_bytes(block_address: *mut u8, byte_count: usize) {
     // Safety: the caller's promise.
     unsafe { text_heap::give_block(heap_state, block_address, byte_count as u64) };
     crate::script_memory::update_stack_limit();
+}
+
+/// Where the places whole-number keys were last found at are kept
+/// ([`crate::array_blocks::ArrayView::find_key_place`]).
+#[inline(always)]
+pub fn find_number_hints() -> &'static [AtomicU32; NUMBER_HINT_COUNT] {
+    // Safety: the field is the program's own, always mapped; all zeros
+    // is a valid state.
+    unsafe { &*(NUMBER_HINTS_ADDRESS as *const [AtomicU32; NUMBER_HINT_COUNT]) }
 }
 
 /// What this run's hashes start from: numbers nobody outside knows,

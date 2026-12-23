@@ -149,12 +149,11 @@ impl KnownKey {
             return None;
         };
         // An array of a compiled program keeps strings of its own.
-        let key_address = if cfg!(nphp_runtime) {
-            0
-        } else {
-            key_text.find_address()
-        };
-        array_view.find_known_place(self.key_hash, key_address, || key_text.find_bytes())
+        #[cfg(nphp_runtime)]
+        let is_same_text = |_: &KeyText| false;
+        #[cfg(not(nphp_runtime))]
+        let is_same_text = |held_text: &KeyText| held_text.is_same_block(key_text);
+        array_view.find_known_place(self.key_hash, is_same_text, || key_text.find_bytes())
     }
 }
 
@@ -434,6 +433,24 @@ pub(super) fn run_item_quickly(
             (container_slot, character_key.find_operand()),
             (stored_operand.find_operand(), is_moved),
         ),
+        // From the loop of numbers only: the copy of an array written in
+        // the script whose values that are worked out follow, when it
+        // could not write them over the array their variable holds.
+        RunInstruction::CopyConstant {
+            target_slot,
+            constant_index,
+        } => {
+            let ScriptValue::ArrayItems(written_array) = &constant_values[constant_index as usize]
+            else {
+                return None;
+            };
+            return Some(make_array(
+                slot_cells,
+                constant_values,
+                (written_array.clone(), target_slot),
+                (step_items, next_index),
+            ));
+        }
         RunInstruction::ItemStep(code_instruction) => match code_instruction {
             CodeInstruction::ReadOffset {
                 target_slot,

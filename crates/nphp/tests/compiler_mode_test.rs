@@ -881,7 +881,12 @@ fn keep_small_program() {
         // number below 10,000 and for the parts of a string (6 KB).
         // Epic 18, story 2 adds arrays: making, reading, changing,
         // casting, comparing and letting go of them (50 KB, of which this
-        // script runs none).
+        // script runs none). Improvement 18.1's second round adds the
+        // short ways for an array's first element and for a join with a
+        // number that takes a new string (4 KB; 220.9 KB in all).
+        // Epic 19 adds arguments by name to stack traces (4 KB), and gives
+        // the reports one copy of the code that writes their bytes, which
+        // takes 9 KB away.
         program_bytes.len() < 216 * 1024,
         "the file is {} bytes",
         program_bytes.len()
