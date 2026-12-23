@@ -22,7 +22,7 @@ use crate::array_items::{
     read_kept_block, release_bytes, resize_bytes, swap_kept_block,
 };
 use crate::name_hasher::NameHasher;
-use crate::value_rules::{ValueView, is_same_bytes};
+use crate::value_rules::{NumberValue, ValueView, is_same_bytes};
 
 /// The use count of an array that is never freed: the empty one, and
 /// those written in the script of a compiled program.
@@ -521,6 +521,20 @@ impl<'array> ArrayView<'array> {
         // the view is one.
         self.find_number_nearby(key_number)
             .map(|item_address| unsafe { &*item_address.as_ptr() })
+    }
+
+    /// The values of a list in their places, those taken out among them:
+    /// `None` for a table.
+    #[inline(always)]
+    pub fn read_list_items(self) -> Option<&'array [ItemValue]> {
+        // Safety: the places below the count of those used hold values,
+        // for as long as the view is one.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            ((*array_header).block_form == LIST_FORM).then(|| {
+                core::slice::from_raw_parts(self.find_items(), (*array_header).used_count as usize)
+            })
+        }
     }
 
     /// [`Self::find_nearby_number`] for the string of a key.
@@ -1528,6 +1542,46 @@ impl ArrayValue {
             }
         }
         Some(item_value)
+    }
+
+    /// `$list[] = <number>` for whole numbers that go up by one from
+    /// `first_number`: as many as asked for, as the list has room for and
+    /// as are whole numbers, in a list of the caller's own. How many were
+    /// added: 0 for any other array.
+    #[inline(never)]
+    pub fn append_number_run(&mut self, first_number: i64, wanted_count: usize) -> usize {
+        // Safety: the header of the caller's array; the places written
+        // are after its last one and in its room.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            let used_count = (*array_header).used_count;
+            if (*array_header).use_count != 1
+                || (*array_header).block_form != LIST_FORM
+                || (*array_header).next_key & NEXT_KEY_BITS != i64::from(used_count)
+            {
+                return 0;
+            }
+            // The numbers up to the largest one, and no further.
+            let most_count = usize::try_from(i64::MAX.wrapping_sub(first_number).max(0))
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            let free_count = ((*array_header).room_count - used_count) as usize;
+            let added_count = wanted_count.min(free_count).min(most_count);
+            let item_start = self.find_view().find_items().add(used_count as usize);
+            for added_index in 0..added_count {
+                item_start.add(added_index).write(ItemValue::create_number(
+                    NumberValue::IntegerNumber(first_number.wrapping_add(added_index as i64)),
+                ));
+            }
+            // At most the room of an array, which a `u32` counts.
+            let new_count = used_count + added_count as u32;
+            (*array_header).used_count = new_count;
+            (*array_header).element_count += added_count as u32;
+            if added_count != 0 {
+                (*array_header).next_key = i64::from(new_count);
+            }
+            added_count
+        }
     }
 
     /// Makes this an array of its own with room for `$list[] = ...`, if it is

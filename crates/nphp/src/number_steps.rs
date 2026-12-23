@@ -9,15 +9,16 @@ use super::{
     ArithmeticOperator, CharacterKey, CodeInstruction, ComparedValue, ComparisonOperator, KnownKey,
     MAX_CHAIN_SLOTS, NO_RESULT_SLOT, OffsetReadKind, PartOperand, PathAction, QuickKey,
     RandomSource, RunInstruction, ScriptValue, SmallStep, StepDirection, StoredOperand,
-    ValueOperand, add_slot_numbers, add_to_slot, append_known_part, append_number, cast_to_list,
-    change_path_at, change_path_quickly, compare_joined_text, compare_present_cells,
-    compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
-    count_slot_items, create_jump_mask, create_number_value, divide_number, find_slot_append,
-    format_integer, is_jump_taken, join_known_parts, join_number_into, read_character_into,
-    read_character_of, read_digit_text, read_known_item, read_nearby_keyed, read_nearby_known,
-    read_path_at, read_path_quickly, read_slot_item, read_whole_value, remove_quick_number,
-    run_item_quickly, store_keyed_number, take_remainder, write_joined_text, write_keyed_item,
-    write_known_character, write_known_item, write_nearby_keyed, write_nearby_known,
+    ValueOperand, add_list_turns, add_slot_numbers, add_to_slot, append_known_part, append_number,
+    append_number_turns, cast_to_list, change_path_at, change_path_quickly, compare_joined_text,
+    compare_present_cells, compare_text_values, compute_all_integers, compute_floats,
+    copy_constant_into, count_slot_items, create_jump_mask, create_number_value, divide_number,
+    find_slot_append, format_integer, is_jump_taken, join_known_parts, join_number_into,
+    read_character_into, read_character_of, read_digit_text, read_joined_item, read_known_item,
+    read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly, read_slot_item,
+    read_whole_value, remove_quick_number, run_item_quickly, store_keyed_number, take_remainder,
+    write_joined_text, write_keyed_item, write_known_character, write_known_item,
+    write_nearby_keyed, write_nearby_known,
 };
 use crate::php_messages::NoticeList;
 use crate::script_bytecode::WholeCast;
@@ -142,6 +143,27 @@ enum NumberStep {
         first_target: u16,
         second_target: u16,
         second_left: u16,
+    },
+    /// [`NumberStep::ReadThenAdd`] as all of a loop's turn: `$total_slot +=
+    /// $container[$key]`, and two steps further the step that adds one to
+    /// the key and comes back here while it is below a limit. The turns
+    /// run here, one after the other, for as long as each element is a
+    /// whole number of a list.
+    ReadAddTurns {
+        container_slot: u16,
+        key_slot: u16,
+        first_target: u16,
+        total_slot: u16,
+    },
+    /// [`NumberStep::AddThenAppend`] as all of a loop's turn: `$container[]
+    /// = $other + $key`, and three steps further the step that adds one to
+    /// the key and comes back here while it is below a limit. The turns
+    /// run here for as long as the list has room.
+    AddAppendTurns {
+        container_slot: u16,
+        target_slot: u16,
+        key_slot: u16,
+        other_slot: u16,
     },
     /// `$first_target = $container['<key>']`, then `$second_target =
     /// $second_left + $first_target`.
@@ -403,6 +425,15 @@ enum NumberStep {
     JoinParts {
         part_count: u8,
         step_count: u8,
+        target_slot: u16,
+        part_items: [PartOperand; JOINED_STEP_PARTS],
+    },
+    /// [`NumberStep::JoinParts`] of the key of the read that is the next
+    /// step, a temporary value nothing else reads (`$items['key' .
+    /// $number]`): both steps at once, with no string made, when the key
+    /// is short.
+    JoinKeyParts {
+        part_count: u8,
         target_slot: u16,
         part_items: [PartOperand; JOINED_STEP_PARTS],
     },
@@ -1268,6 +1299,7 @@ fn find_number_step(
             container_slot,
             offset_slot,
             read_kind,
+            ..
         } => {
             let [target_slot, container_slot, key_slot] =
                 find_slots([target_slot, container_slot, offset_slot])?;
@@ -1351,20 +1383,27 @@ fn find_number_step(
                 PartOperand::create_part(ValueOperand::ConstantItem(constant_index))?,
                 PartOperand::create_part(ValueOperand::SlotValue(right_slot))?,
             ],
+            step_items.get(step_index + 1),
         )?,
         RunInstruction::JoinTwoParts {
             target_slot,
             left_part,
             right_part,
-        } => create_join_step(target_slot, &[left_part, right_part])?,
+        } => create_join_step(
+            target_slot,
+            &[left_part, right_part],
+            step_items.get(step_index + 1),
+        )?,
         RunInstruction::JoinParts {
             target_slot,
             ref part_items,
             part_count,
             ..
-        } if usize::from(part_count) <= JOINED_STEP_PARTS => {
-            create_join_step(target_slot, &part_items[..usize::from(part_count)])?
-        }
+        } if usize::from(part_count) <= JOINED_STEP_PARTS => create_join_step(
+            target_slot,
+            &part_items[..usize::from(part_count)],
+            step_items.get(step_index + 1),
+        )?,
         RunInstruction::ReadCharacterAt {
             target_slot,
             container_slot,
@@ -2150,6 +2189,56 @@ fn is_either_step(run_instruction: &RunInstruction) -> bool {
     )
 }
 
+/// Whether a step adds one to `$key` and comes back to the step at
+/// `turn_start` while the key is below a limit that the turn doesn't
+/// change: a number, or another variable.
+fn is_turn_step(turn_step: Option<&NumberStep>, turn_start: usize, key_slot: u16) -> bool {
+    match turn_step {
+        Some(&NumberStep::TurnBelowNumber {
+            variable_slot,
+            turn_index,
+            ..
+        }) => variable_slot == key_slot && turn_index as usize == turn_start,
+        Some(&NumberStep::TurnBelowSlot {
+            variable_slot,
+            limit_slot,
+            turn_index,
+            ..
+        }) => {
+            variable_slot == key_slot && limit_slot != key_slot && turn_index as usize == turn_start
+        }
+        _ => false,
+    }
+}
+
+/// The limit of the step that ends a loop's turn ([`is_turn_step`]), and
+/// the index after the loop: `None` when the limit is no whole number, or
+/// the step another one.
+#[inline(always)]
+fn read_turn_limit(
+    turn_step: Option<&NumberStep>,
+    slot_cells: &[ScriptValue],
+) -> Option<(i64, usize)> {
+    match turn_step {
+        Some(&NumberStep::TurnBelowNumber {
+            limit_value,
+            end_index,
+            ..
+        }) => Some((limit_value, end_index as usize)),
+        Some(&NumberStep::TurnBelowSlot {
+            limit_slot,
+            end_index,
+            ..
+        }) => match slot_cells.get(usize::from(limit_slot)) {
+            Some(&ScriptValue::IntegerNumber(limit_value)) => {
+                Some((limit_value, end_index as usize))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether only the wide loop has a step, among those of one
 /// [`RunInstruction`].
 fn is_wide_step(number_step: &NumberStep) -> bool {
@@ -2175,6 +2264,7 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
             | NumberStep::CopyWholePast { .. }
             | NumberStep::NotSlot { .. }
             | NumberStep::JoinParts { .. }
+            | NumberStep::JoinKeyParts { .. }
             | NumberStep::AppendPart { .. }
             | NumberStep::TakeConstant { .. }
             | NumberStep::TakeCached { .. }
@@ -2340,6 +2430,20 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             }) = number_steps.get(next_index)
                 && source_slot == u32::from(target_slot)
             {
+                for (key_slot, other_slot) in [(left_slot, right_slot), (right_slot, left_slot)] {
+                    if is_turn_step(number_steps.get(step_index + 3), step_index, key_slot)
+                        && key_slot != other_slot
+                        && ![key_slot, other_slot, container_slot].contains(&target_slot)
+                        && ![key_slot, other_slot].contains(&container_slot)
+                    {
+                        return Some(NumberStep::AddAppendTurns {
+                            container_slot,
+                            target_slot,
+                            key_slot,
+                            other_slot,
+                        });
+                    }
+                }
                 return Some(NumberStep::AddThenAppend {
                     container_slot,
                     target_slot,
@@ -2467,6 +2571,19 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             key_slot,
         } => {
             let (second_target, second_left) = find_addition(next_index, target_slot)?;
+            if second_target == second_left
+                && is_turn_step(number_steps.get(step_index + 2), step_index, key_slot)
+                && ![target_slot, second_target, container_slot].contains(&key_slot)
+                && ![target_slot, container_slot].contains(&second_target)
+                && target_slot != container_slot
+            {
+                return Some(NumberStep::ReadAddTurns {
+                    container_slot,
+                    key_slot,
+                    first_target: target_slot,
+                    total_slot: second_target,
+                });
+            }
             NumberStep::ReadThenAdd {
                 container_slot,
                 key_slot,
@@ -2788,12 +2905,31 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
     })
 }
 
-/// `target = <all parts>`, for no more parts than the step holds.
-fn create_join_step(target_slot: u32, part_items: &[PartOperand]) -> Option<NumberStep> {
+/// `target = <all parts>`, for no more parts than the step holds. With
+/// the step after it, when that reads an element by this key and nothing
+/// else reads the key ([`NumberStep::JoinKeyParts`]).
+fn create_join_step(
+    target_slot: u32,
+    part_items: &[PartOperand],
+    next_step: Option<&RunInstruction>,
+) -> Option<NumberStep> {
     let mut step_parts = [PartOperand::NO_PART; JOINED_STEP_PARTS];
     step_parts
         .get_mut(..part_items.len())?
         .copy_from_slice(part_items);
+    if let Some(&RunInstruction::ReadCharacterSlot {
+        offset_slot,
+        is_key_moved: true,
+        ..
+    }) = next_step
+        && offset_slot == target_slot
+    {
+        return Some(NumberStep::JoinKeyParts {
+            part_count: part_items.len() as u8,
+            target_slot: find_slots([target_slot])?[0],
+            part_items: step_parts,
+        });
+    }
     Some(NumberStep::JoinParts {
         part_count: part_items.len() as u8,
         step_count: 1,
@@ -4961,6 +5097,39 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 step_index += usize::from(step_count);
                 go_on!();
             }
+            NumberStep::JoinKeyParts {
+                part_count,
+                target_slot,
+                part_items,
+            } if IS_WIDE => {
+                let part_items = part_items
+                    .get(..usize::from(part_count))
+                    .unwrap_or_default();
+                if let Some(&NumberStep::ReadSlotItem {
+                    read_kind,
+                    target_slot: read_target,
+                    container_slot,
+                    ..
+                }) = number_steps.get(step_index + 1)
+                    && read_joined_item(
+                        slot_cells,
+                        aside_source.constant_values,
+                        part_items,
+                        ([read_target, container_slot], read_kind),
+                    )
+                {
+                    step_index += 2;
+                    go_on!();
+                }
+                if !join_known_parts(
+                    slot_cells,
+                    aside_source.constant_values,
+                    u32::from(target_slot),
+                    part_items,
+                ) {
+                    break;
+                }
+            }
             NumberStep::AppendPart {
                 target_slot,
                 part_operand,
@@ -5074,6 +5243,106 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 compute_slots!(
                     AddOperator,
                     [target_slot, left_slot, right_slot],
+                    i64::checked_add,
+                    +
+                );
+            }
+            NumberStep::ReadAddTurns {
+                container_slot,
+                key_slot,
+                first_target,
+                total_slot,
+            } if IS_WIDE => {
+                if !crate::script_clock::is_time_pending()
+                    && let Some((limit_value, end_index)) =
+                        read_turn_limit(number_steps.get(step_index + 2), slot_cells)
+                    && let Some(&ScriptValue::IntegerNumber(key_number)) =
+                        slot_cells.get(usize::from(key_slot))
+                    && let Some(&ScriptValue::IntegerNumber(total_number)) =
+                        slot_cells.get(usize::from(total_slot))
+                    && let Some([next_key, new_total, found_number]) = add_list_turns(
+                        slot_cells,
+                        container_slot,
+                        [key_number, limit_value, total_number],
+                    )
+                {
+                    write_whole!(first_target, found_number);
+                    write_whole!(total_slot, new_total);
+                    write_whole!(key_slot, next_key);
+                    // Another element is not one of these: this step
+                    // again, which then runs as it does alone.
+                    if next_key >= limit_value {
+                        step_index = end_index;
+                    }
+                    go_on!();
+                }
+                if let Some(&ScriptValue::IntegerNumber(key_number)) =
+                    slot_cells.get(usize::from(key_slot))
+                    && let Some(found_number) =
+                        read_nearby_keyed(slot_cells, container_slot, key_number)
+                {
+                    write_whole!(first_target, found_number);
+                    add_then!(found_number, total_slot, total_slot, step_index + 1);
+                }
+                if !read_slot_item(
+                    slot_cells,
+                    [
+                        u32::from(first_target),
+                        u32::from(container_slot),
+                        u32::from(key_slot),
+                    ],
+                    OffsetReadKind::PlainRead,
+                ) {
+                    run_aside!()
+                }
+            }
+            NumberStep::AddAppendTurns {
+                container_slot,
+                target_slot,
+                key_slot,
+                other_slot,
+            } if IS_WIDE => {
+                if let Some(&ScriptValue::IntegerNumber(key_number)) =
+                    slot_cells.get(usize::from(key_slot))
+                    && let Some(&ScriptValue::IntegerNumber(other_number)) =
+                        slot_cells.get(usize::from(other_slot))
+                    && let Some(first_number) = key_number.checked_add(other_number)
+                {
+                    if !crate::script_clock::is_time_pending()
+                        && let Some((limit_value, end_index)) =
+                            read_turn_limit(number_steps.get(step_index + 3), slot_cells)
+                        && let Some(wanted_count) = limit_value
+                            .checked_sub(key_number)
+                            .and_then(|turn_count| usize::try_from(turn_count).ok())
+                        && wanted_count != 0
+                    {
+                        let added_count = append_number_turns(
+                            slot_cells,
+                            container_slot,
+                            first_number,
+                            wanted_count,
+                        );
+                        // No room, or no list of the script's own: this
+                        // turn as the step runs alone.
+                        if added_count != 0 {
+                            // As many as the limit is away, at most.
+                            let added_number = added_count as i64;
+                            write_whole!(target_slot, first_number + (added_number - 1));
+                            write_whole!(key_slot, key_number + added_number);
+                            if key_number + added_number >= limit_value {
+                                step_index = end_index;
+                            }
+                            go_on!();
+                        }
+                    }
+                    if append_number(slot_cells, container_slot, first_number) {
+                        step_index += 3;
+                        go_on!();
+                    }
+                }
+                compute_slots!(
+                    AddOperator,
+                    [target_slot, key_slot, other_slot],
                     i64::checked_add,
                     +
                 );

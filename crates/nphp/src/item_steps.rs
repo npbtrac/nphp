@@ -4,7 +4,7 @@
 //! at all: `None` or `false` sends it the general way, which gives PHP's
 //! messages and errors. Both of the interpreter's loops run them.
 
-use super::{RunInstruction, ScriptValue, TextValue};
+use super::{PartOperand, RunInstruction, ScriptValue, TextValue, pack_known_parts};
 use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, hash_array_key};
 use crate::array_items::{ItemValue, KeyText, create_text_key, find_hash_seed};
 #[cfg(not(nphp_runtime))]
@@ -751,6 +751,35 @@ pub(super) fn read_known_item(
     true
 }
 
+/// `target = $container[<parts joined>]` where the key is short and nothing
+/// else reads it: the element is looked for by the key's bytes, and no
+/// string is made. `false`, with nothing done, for what is not a usual
+/// case: the parts are then joined and the element read as two steps.
+#[inline(never)]
+pub(super) fn read_joined_item(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    part_items: &[PartOperand],
+    ([target_slot, container_slot], read_kind): ([u16; 2], OffsetReadKind),
+) -> bool {
+    let Some(packed_text) = pack_known_parts(slot_cells, constant_values, part_items) else {
+        return false;
+    };
+    let (packed_bytes, key_length) = packed_text.read_bytes();
+    let (Some(key_bytes), Some(ScriptValue::ArrayItems(array_value))) = (
+        packed_bytes.get(..key_length),
+        slot_cells.get(usize::from(container_slot)),
+    ) else {
+        return false;
+    };
+    let found_item = array_value.find_view().find_item(find_text_key(key_bytes));
+    let Some(found_value) = give_found_item(found_item, read_kind) else {
+        return false;
+    };
+    write_found_item(slot_cells, u32::from(target_slot), found_value);
+    true
+}
+
 /// [`RunInstruction::WriteKnownItem`], as [`read_known_item`].
 #[inline(never)]
 pub(super) fn write_known_item(
@@ -1068,6 +1097,59 @@ pub(super) fn append_number(
         .is_none()
 }
 
+/// The turns of `for (...; $key < <limit>; $key++) { $total +=
+/// $list[$key]; }` from one key on, for as long as each element is a whole
+/// number of the list and the total stays one: the key after the last
+/// turn run, the total, and the last element read. `None` when not one
+/// turn runs this way; the step then runs as it does alone.
+#[inline(never)]
+pub(super) fn add_list_turns(
+    slot_cells: &[ScriptValue],
+    container_slot: u16,
+    [first_key, limit_value, first_total]: [i64; 3],
+) -> Option<[i64; 3]> {
+    let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get(usize::from(container_slot))
+    else {
+        return None;
+    };
+    let list_items = array_value.find_view().read_list_items()?;
+    let mut key_place = usize::try_from(first_key).ok()?;
+    let mut total_number = first_total;
+    let mut found_number = None;
+    while let Some(list_item) = list_items.get(key_place)
+        && let Some(item_number) = list_item.read_whole()
+        && let Some(new_total) = total_number.checked_add(item_number)
+    {
+        total_number = new_total;
+        found_number = Some(item_number);
+        key_place += 1;
+        // A list has fewer places than the largest whole number.
+        if key_place as i64 >= limit_value {
+            break;
+        }
+    }
+    Some([key_place as i64, total_number, found_number?])
+}
+
+/// The turns of `for (...; $key < <limit>; $key++) { $list[] = $other +
+/// $key; }`: as many of `wanted_count` numbers from `first_number` on as
+/// the list has room for. How many were added: 0 when the step is to run
+/// as it does alone.
+#[inline(never)]
+pub(super) fn append_number_turns(
+    slot_cells: &mut [ScriptValue],
+    container_slot: u16,
+    first_number: i64,
+    wanted_count: usize,
+) -> usize {
+    let Some(ScriptValue::ArrayItems(array_value)) =
+        slot_cells.get_mut(usize::from(container_slot))
+    else {
+        return 0;
+    };
+    array_value.append_number_run(first_number, wanted_count)
+}
+
 /// The list and the source of `$container[] = $source`, and whether the source
 /// is a temporary value read for the last time; `None` for any other step.
 pub(super) fn find_slot_append(
@@ -1167,6 +1249,7 @@ pub(super) fn run_item_quickly(
             container_slot,
             offset_slot,
             read_kind,
+            ..
         } => read_item_at(
             slot_cells,
             constant_values,

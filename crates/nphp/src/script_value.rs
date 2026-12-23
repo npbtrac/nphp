@@ -422,6 +422,12 @@ impl PackedText {
         true
     }
 
+    /// The bytes, with 0 after the last one, and how many there are.
+    #[inline(always)]
+    pub fn read_bytes(self) -> ([u8; PackedText::MOST_BYTES], usize) {
+        (self.packed_bytes.to_le_bytes(), self.text_length)
+    }
+
     /// The string as one of its own; `None` past a memory limit.
     pub fn create_text(self) -> Option<TextValue> {
         let text_bytes = self.packed_bytes.to_le_bytes();

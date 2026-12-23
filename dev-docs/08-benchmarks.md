@@ -954,6 +954,77 @@ against 7.9, `isset()` of one 8.0 against 6.1), a store followed by an
 PHP runs in 3.2 to 3.9 ns an element and nphp in 2.9 to 3.4, where the
 goal needs half of PHP's.
 
+#### Improvement 18.2 (#240), seventh round: a loop over a list in one step, and a joined key with no string made
+
+Measured on Dec 23, 2026 on the same machine (the Xeon, PHP 8.5.13 as
+`php -n`, 10 rounds, in turn). "Before" is the sixth round's table;
+compiler mode's code did not change.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-literals.php` | 204 ms, 24,276 KiB | 100 ms (49.0%), 1,916 KiB | 98.7 ms (48.5%), 2,058 KiB (8.5%) | 56.3 ms (**27.5%**), 216 KiB | 56.4 ms (**27.7%**), 218 KiB (0.9%) |
+| `list-items.php` | 209 ms, 24,310 KiB | 135 ms (**64.6%**), 1,888 KiB | 42.6 ms (20.4%), 1,960 KiB (8.1%) | 58.2 ms (**27.9%**), 200 KiB | 58.3 ms (**27.9%**), 202 KiB (0.8%) |
+| `table-labels.php` | 160 ms, 24,372 KiB | 94.3 ms (**59.0%**), 1,920 KiB | 92.2 ms (**57.6%**), 1,926 KiB (7.9%) | 58.8 ms (**36.7%**), 208 KiB | 58.0 ms (**36.2%**), 210 KiB (0.9%) |
+| `nested-arrays.php` | 180 ms, 24,294 KiB | 108 ms (**60.4%**), 1,976 KiB | 107 ms (**59.4%**), 2,022 KiB (8.3%) | 63.4 ms (**35.3%**), 212 KiB | 64.3 ms (**35.7%**), 220 KiB (0.9%) |
+| `key-checks.php` | 139 ms, 24,326 KiB | 95.0 ms (**67.8%**), 1,920 KiB | 85.9 ms (**61.6%**), 1,990 KiB (8.2%) | 52.5 ms (**37.5%**), 204 KiB | 52.7 ms (**37.8%**), 204 KiB (0.8%) |
+| `text-offsets.php` | 221 ms, 24,314 KiB | 92.9 ms (42.0%), 1,970 KiB | 90.3 ms (40.8%), 2,040 KiB (8.4%) | 50.1 ms (22.6%), 206 KiB | 50.3 ms (22.7%), 202 KiB (0.8%) |
+| `item-counts.php` | 90.2 ms, 24,314 KiB | 48.5 ms (**53.1%**), 1,984 KiB | 42.6 ms (47.2%), 2,050 KiB (8.4%) | 20.0 ms (21.9%), 436 KiB | 20.0 ms (22.1%), 424 KiB (1.7%) |
+| `script-epic-18.php` | 1,143 ms, 24,472 KiB | 653 ms (**57.0%**), 2,144 KiB | 610 ms (**53.4%**), 2,208 KiB (9.0%) | 422 ms (**36.8%**), 528 KiB | 425 ms (**37.2%**), 494 KiB (2.0%) |
+
+**`list-items.php` meets its interpreted goal** (20.4% against 50%).
+`item-counts.php` (47.2%) and `array-literals.php` (48.5%) are below
+theirs by less than the runs move by, so **they are not counted as
+met**; `item-counts.php` has no change of its own in this round and
+moved with the build's profile. `text-offsets.php` meets both goals
+and `item-counts.php` its compiled one. **Still missed**: interpreted
+`table-labels.php`, `nested-arrays.php` and `key-checks.php`, every
+compiled part but those two, and both times of `script-epic-18.php`,
+on which `php_comparison_test` still fails. Every memory goal is met;
+interpreter mode holds 6 to 140 KiB more than in the table before, with
+where the build's code lies (the changes keep nothing).
+
+What the round did, in interpreter mode:
+
+- **A `for` loop whose turn is one element of a list added to a
+  variable runs in one step** (`for (...; $key < <limit>; $key++) {
+  $total += $list[$key]; }`, the limit a number or another variable):
+  the step reads the elements one after the other for as long as each
+  is a whole number of a list and the total stays one, then goes on
+  after the loop; at an element of another type, a place that is taken
+  out, the list's end or a total that leaves the whole numbers, that
+  turn runs as it did (with PHP's warning for a key that is not there).
+  18 instructions an element where a turn took 110; a turn of
+  `list-items.php`, with both of its loops, runs 950 instructions where
+  it ran 2,490.
+- **A loop whose turn puts one sum at a list's end runs in one step
+  too** (`$list[] = $other + $key`): as many numbers as the list has
+  room for are written at once; when it has none, or something else
+  holds the list, the turn runs as it did, which makes the room.
+- **An element read by a key joined where it is used is looked for by
+  the key's bytes** (`isset($items['none' . $number])`, `$items['k' .
+  $number] ?? ...`): no string is made, when the key has 16 bytes at
+  most and its parts are strings and whole numbers below 10,000, and
+  when nothing else reads the joined key (the reads of each temporary
+  value are counted when the script is prepared). 356 instructions for
+  `$total += isset($items['none' . $number]) ? 1 : 0` where it took
+  435; PHP takes 598.
+
+Where the rest of `key-checks.php` goes, in instructions a turn (1,774
+interpreted, 2,366 for PHP, with no profile): 1,096 are in the loop of
+numbers itself and 680 in the functions it calls. Each read of an
+element is a step of about 70 instructions before any call (the types
+of its three slots, the place the key was last found at, its key and
+hash), and the jump and the sum after it are two steps more of 13 and
+36. PHP runs about as many for the same lines: nphp is ahead by its
+turn (70 against 400 with `rand()`), not by its arrays. The next
+rounds join a read with the jump that tests it, and look once for a
+key that is not there.
+
+`crates/nphp/write_hot_functions.py` now remembers the functions that
+are no good as pads (`# avoid` lines at the end of `hot_functions.txt`):
+with two of them the list went back and forth between two layouts and
+never settled.
+
 What story 2 of epic 18 changed elsewhere, one build against the other in
 turn (15 runs each): a value may now be an array, so every place that
 lets go of one, reads one or gives one to a function of nphp's asks for
@@ -1170,10 +1241,12 @@ bring to every script.
    `script-overall.php` runs in the interpreter's own loop of steps,
    where each of epic 17's lines costs a step: its loop is left for the
    loop of numbers only where a turn starts.
-1. **Arrays** (improvement 18.1, #231): every part of epic 18 misses its
-   time goals but `text-offsets.php` and, compiled, `item-counts.php`, and
-   `script-epic-18.php` its two time limits (57.0% interpreted and
-   36.8% compiled after improvement 18.2's sixth round, 63.0% and
+1. **Arrays** (improvement 18.1, #231): interpreted, `table-labels.php`,
+   `nested-arrays.php` and `key-checks.php` miss their time goal; compiled,
+   every part of epic 18 but `text-offsets.php` and `item-counts.php`; and
+   `script-epic-18.php` its two time limits (53.4% interpreted and
+   37.2% compiled after improvement 18.2's seventh round, 57.0% and
+   36.8% after its sixth, 63.0% and
    37.1% after its fifth, 73.9% and 39.4%
    after its fourth, 74.8% and 40.7%
    after its third, 80.6% and 41.1% after its second,

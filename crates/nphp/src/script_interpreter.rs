@@ -85,11 +85,11 @@ use crate::value_rules::{
 #[path = "item_steps.rs"]
 mod item_steps;
 use item_steps::{
-    KnownKey, QuickKey, add_known_keys, append_number, cast_to_list, change_path_at,
-    change_path_quickly, count_slot_items, find_slot_append, read_known_item, read_nearby_keyed,
-    read_nearby_known, read_path_at, read_path_quickly, read_slot_item, remove_quick_number,
-    run_item_quickly, store_keyed_number, write_keyed_item, write_known_item, write_nearby_keyed,
-    write_nearby_known,
+    KnownKey, QuickKey, add_known_keys, add_list_turns, append_number, append_number_turns,
+    cast_to_list, change_path_at, change_path_quickly, count_slot_items, find_slot_append,
+    read_joined_item, read_known_item, read_nearby_keyed, read_nearby_known, read_path_at,
+    read_path_quickly, read_slot_item, remove_quick_number, run_item_quickly, store_keyed_number,
+    write_keyed_item, write_known_item, write_nearby_keyed, write_nearby_known,
 };
 #[path = "number_steps.rs"]
 mod number_steps;
@@ -794,6 +794,12 @@ fn prepare_bytecode(
             );
             if has_joined_steps {
                 join_float_pairs(
+                    &mut run_instruction_items,
+                    instruction_items,
+                    variable_count,
+                    &joined_range,
+                );
+                mark_moved_keys(
                     &mut run_instruction_items,
                     instruction_items,
                     variable_count,
@@ -2818,11 +2824,15 @@ enum RunInstruction {
         read_kind: OffsetReadKind,
     },
     /// `target = $text[$offset]`, as [`RunInstruction::ReadCharacterAt`].
+    /// `is_key_moved`: the offset is a temporary value that the step just
+    /// before joined from its parts and that nothing else reads
+    /// ([`mark_moved_keys`]).
     ReadCharacterSlot {
         target_slot: u32,
         container_slot: u32,
         offset_slot: u32,
         read_kind: OffsetReadKind,
+        is_key_moved: bool,
     },
     /// `if ($text[<key>] === '<byte>')`: the character is compared where it
     /// is ([`find_character_jump`]). When there is no such character, the
@@ -7386,6 +7396,7 @@ impl<'run> ScriptInterpreter<'run> {
                     container_slot,
                     offset_slot,
                     read_kind,
+                    ..
                 } if matches!(
                     self.slot_cells[container_slot as usize],
                     ScriptValue::ArrayItems(_)
@@ -7875,6 +7886,7 @@ impl<'run> ScriptInterpreter<'run> {
                 container_slot,
                 offset_slot,
                 read_kind,
+                ..
             } => match self
                 .read_integer(offset_slot)
                 .and_then(|offset_value| self.read_character(container_slot, offset_value))
@@ -14218,18 +14230,10 @@ fn add_number_constants(
     }
 }
 
-/// Two steps of floats in a row whose middle value nothing else reads
-/// ([`RunInstruction::FloatConstantTwice`],
-/// [`RunInstruction::FloatSlotsThen`]): both in one step. The second
-/// stays after it, for values that are not numbers.
-fn join_float_pairs(
-    run_instruction_items: &mut [RunInstruction],
-    instruction_items: &[CodeInstruction],
-    variable_count: u32,
-    joined_range: &Range<usize>,
-) {
-    // A temporary value read by one instruction alone: the reads of each
-    // counted once, in the whole block.
+/// How many instructions of a block read each temporary value: the reads
+/// of each counted once, in the whole block, by its slot less
+/// `variable_count`.
+fn count_slot_reads(instruction_items: &[CodeInstruction], variable_count: u32) -> Vec<u8> {
     let mut read_counts: Vec<u8> = Vec::new();
     for &code_instruction in instruction_items {
         for value_operand in list_operands(code_instruction) {
@@ -14244,6 +14248,65 @@ fn join_float_pairs(
             }
         }
     }
+    read_counts
+}
+
+/// Marks each read of an element whose key the step just before joins from
+/// its parts into a temporary value that nothing else reads
+/// (`$items['key' . $number]`): the loop of numbers then looks for the
+/// element by the key's bytes, and makes no string.
+fn mark_moved_keys(
+    run_instruction_items: &mut [RunInstruction],
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let mut read_counts = None;
+    for read_index in joined_range.start + 1..joined_range.end {
+        let (
+            Some(
+                &RunInstruction::JoinTextSlot { target_slot, .. }
+                | &RunInstruction::JoinTwoParts { target_slot, .. }
+                | &RunInstruction::JoinParts {
+                    target_slot,
+                    is_target_read: false,
+                    ..
+                },
+            ),
+            Some(&RunInstruction::ReadCharacterSlot { offset_slot, .. }),
+        ) = (
+            run_instruction_items.get(read_index - 1),
+            run_instruction_items.get(read_index),
+        )
+        else {
+            continue;
+        };
+        if target_slot != offset_slot || offset_slot < variable_count {
+            continue;
+        }
+        let read_counts =
+            read_counts.get_or_insert_with(|| count_slot_reads(instruction_items, variable_count));
+        if read_counts.get((offset_slot - variable_count) as usize) == Some(&1)
+            && let Some(RunInstruction::ReadCharacterSlot { is_key_moved, .. }) =
+                run_instruction_items.get_mut(read_index)
+        {
+            *is_key_moved = true;
+        }
+    }
+}
+
+/// Two steps of floats in a row whose middle value nothing else reads
+/// ([`RunInstruction::FloatConstantTwice`],
+/// [`RunInstruction::FloatSlotsThen`]): both in one step. The second
+/// stays after it, for values that are not numbers.
+fn join_float_pairs(
+    run_instruction_items: &mut [RunInstruction],
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    // A temporary value read by one instruction alone.
+    let read_counts = count_slot_reads(instruction_items, variable_count);
     let is_read_once = |middle_slot: u32| {
         middle_slot >= variable_count
             && read_counts.get((middle_slot - variable_count) as usize) == Some(&1)
@@ -17515,6 +17578,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             container_slot,
             offset_slot,
             read_kind,
+            is_key_moved: false,
         },
         CodeInstruction::WriteOffset {
             result_slot: NO_RESULT_SLOT,
