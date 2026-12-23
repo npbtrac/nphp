@@ -2648,7 +2648,29 @@ impl BlockCompiler {
             },
             InstructionPlace::default(),
         );
-        self.compile_into(default_value, parameter_slot);
+        // The parameter gets the value once PHP's warnings for it are given:
+        // a stack trace shows none before. Only an operation on numbers
+        // writes its value first.
+        if !is_left_out
+            && matches!(
+                default_value,
+                ScriptExpression::ArithmeticValue { .. }
+                    | ScriptExpression::ChooseValue { .. }
+                    | ScriptExpression::FallbackValue { .. }
+            )
+        {
+            let source_slot = self.allocate_temporary();
+            self.compile_into(default_value, source_slot);
+            self.emit_instruction(
+                CodeInstruction::MoveValue {
+                    target_slot: parameter_slot,
+                    source_slot,
+                },
+                InstructionPlace::default(),
+            );
+        } else {
+            self.compile_into(default_value, parameter_slot);
+        }
         self.emit_instruction(
             CodeInstruction::KeepDefault {
                 parameter_slot,

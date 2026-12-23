@@ -1856,3 +1856,207 @@ Stack trace:
         );
     }
 }
+
+/// The default values a call leaves out before its last value are worked
+/// out in order: when one fails, a stack trace shows no value for it and
+/// those after it.
+#[test]
+fn show_left_defaults() {
+    for (test_name, script_text, output_text) in [
+        (
+            "left-undef-before-type",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a, $b = NOPE, $c = 5, $d = 6) { return $c; }
+echo f(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "left-undef-before-type-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a, $b = NOPE, $c = 5, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "left-undef-before-type-user",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a, $b = NOPE, $c = 5, $d = 6) { return $c; }
+echo call_user_func('f', d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 [internal function]: f('x', NULL, NULL, 3)
+#1 ROOT/main.php(4): call_user_func('f', d: 3, a: 'x')
+#2 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "left-undef-before-type-eval",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+eval('function f($a, $b = NOPE, $c = 5, $d = 6) { return $c; } echo f(d: 3, a: \'x\');');"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php(3) : eval()'d code:1
+Stack trace:
+#0 ROOT/main.php(3) : eval()'d code(1): f('x', NULL, NULL, 3)
+#1 ROOT/main.php(3): eval()
+#2 {main}
+  thrown in ROOT/main.php(3) : eval()'d code on line 1
+"#,
+        ),
+        (
+            "left-first-of-two-undef",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a = 1, $b = WORD_TEXT, $c = NOPE, $d = OTHER) { return $c; }
+echo f(1, d: 3);"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f(1, 'word', NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "left-first-of-two-undef-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a = 1, $b = WORD_TEXT, $c = NOPE, $d = OTHER) { return $c; }
+$n = 'f';
+echo $n(1, d: 3);"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f(1, 'word', NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "left-zero-before-type",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a = 1, $b = 1 % 0, $c = 5, $d = 6) { return $c; }
+echo f(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "left-zero-before-type-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a = 1, $b = 1 % 0, $c = 5, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "left-undef-after-wrong-default",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a = 1, $b = WORD_TEXT, $c = NOPE, $d = 6) { return $c; }
+echo f(d: 3, a: 1);"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f(1, 'word', NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "left-undef-after-wrong-default-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a = 1, $b = WORD_TEXT, $c = NOPE, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: 1);"#,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f(1, 'word', NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "left-missing-before-undef",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a, $b, $c = NOPE, $d = 6) { return $c; }
+echo f(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught ArgumentCountError: f(): Argument #2 ($b) not passed in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(4): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "left-missing-before-undef-found",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a, $b, $c = NOPE, $d = 6) { return $c; }
+$n = 'f';
+echo $n(d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught ArgumentCountError: f(): Argument #2 ($b) not passed in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(5): f('x', NULL, NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+        (
+            "left-missing-before-undef-user",
+            r#"<?php
+const WORD_TEXT = "word"; const APPLE_TEXT = "5 apples";
+function f($a, $b, $c = NOPE, $d = 6) { return $c; }
+echo call_user_func('f', d: 3, a: 'x');"#,
+            r#"
+Fatal error: Uncaught ArgumentCountError: f(): Argument #2 ($b) not passed in ROOT/main.php:3
+Stack trace:
+#0 [internal function]: f('x', NULL, NULL, 3)
+#1 ROOT/main.php(4): call_user_func('f', d: 3, a: 'x')
+#2 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+    ] {
+        check_answer(
+            test_name,
+            &[("main.php", script_text)],
+            (FAILURE_EXIT_CODE, output_text, ""),
+        );
+    }
+}
