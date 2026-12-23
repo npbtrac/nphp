@@ -387,6 +387,15 @@ PHP's time before the round here, 106% there).
 | `script-epic-18.php` | 1,146 ms, 23,510 KiB | 1,277 ms (**111.2%**), 2,392 KiB | 1,047 ms (**91.3%**), 2,560 KiB | 678 ms (**59.1%**), 508 KiB | 621 ms (**54.1%**), 508 KiB |
 | `script-overall.php` | 2,161 ms, 23,546 KiB | 1,461 ms, 2,550 KiB | 1,468 ms, 2,724 KiB | 657 ms, 536 KiB | 658 ms, 536 KiB |
 
+With main merged in after the round (improvement 17.1, which made the
+loop of numbers cheaper from one step to the next), the same machine
+and rounds give, interpreted: `array-literals` 131 ms, `list-items`
+144 ms, `table-labels` 106 ms, `nested-arrays` 226 ms, `key-checks`
+118 ms, `text-offsets` 124 ms, `item-counts` 83.5 ms and
+`script-epic-18.php` 1,026 ms (89.7% of PHP's 1,143 ms), with 2,256 to
+2,392 KiB for the parts; compiled, every part within 1 ms of the table
+and `script-epic-18.php` 623 ms (54.5%).
+
 Every part still misses its time goals. What the round did:
 
 - **An array written in the script is written over the one its variable
