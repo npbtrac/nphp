@@ -1,9 +1,9 @@
 <?php
 // What epic 19 has built, in a loop of 1,000,000 turns: a function with a
 // default value, called with and without it, arguments given by name, and
-// a function declared inside an if. Default values that make an array,
-// names given to a function found by its name, and functions with a body
-// in each branch are only in parts-epic-19/ until they meet the limits.
+// a function declared inside an if, and functions with a body in each
+// branch. Default values that make an array, and names given to a function
+// found by its name, are only in parts-epic-19/ until they meet the limits.
 // Every value comes from rand(), so no turn can use what another worked
 // out. Totals that must be the same are counted in two ways and printed in
 // pairs.
@@ -18,6 +18,17 @@ if (!function_exists('scale_number')) {
         return $given_number * $scale_factor;
     }
 }
+$chosen_total = 0;
+$chosen_check = 0;
+$chosen_step = rand(1, 2);
+if ($chosen_step == 1) {
+    function step_number($given_number) { return $given_number + 1; }
+    function join_step($given_number) { return 'one ' . $given_number; }
+} else {
+    function step_number($given_number) { return $given_number + 2; }
+    function join_step($given_number) { return 'two ' . $given_number; }
+}
+$chosen_word = $chosen_step == 1 ? 'one ' : 'two ';
 $turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $turn_count++;
@@ -40,6 +51,11 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $scale_factor = rand(1, 9);
     $scaled_total += scale_number($given_number, $scale_factor);
     $scaled_check += $given_number * $scale_factor;
+
+    // Functions with a body in each branch, of which the run picked one.
+    $chosen_total += step_number($given_number);
+    $chosen_check += $given_number + $chosen_step + 1;
+    if (join_step($given_number) === $chosen_word . $given_number) { $chosen_total++; }
 }
 
 function add_step($some_number, $step_number = 3) {
@@ -52,4 +68,5 @@ echo "\ntotals\n";
 echo $default_total, ' ', $default_check, "\n";
 echo $named_total, ' ', $named_check, "\n";
 echo $scaled_total, ' ', $scaled_check, "\n";
+echo $chosen_total, ' ', $chosen_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";
