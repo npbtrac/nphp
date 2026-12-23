@@ -23,10 +23,12 @@ use crate::call_places::{
 use crate::value_cells::{
     STOP_PLACE_MARK, ValueCell, keep_notices, release_value, view_cell, write_stop, write_text,
 };
-use crate::value_rules::{CallFailure, ValueBuffer, ValueView, write_lossy_text};
+use crate::value_rules::{
+    CallFailure, NumberValue, ValueBuffer, ValueView, format_integer, write_lossy_text,
+};
 use crate::value_types::{
     CallPlace, CallRule, RefusedValue, StrictRule, TypeOutcome, TypeSet, convert_typed_value,
-    find_given_name, write_type_refusal,
+    PlainConversion, find_given_name, find_plain_conversion, write_type_refusal,
 };
 
 /// The head of a check's record, and of that of a call with too few
@@ -61,6 +63,27 @@ pub unsafe extern "C" fn nphp_check_type(
     // Safety: the record and the cell are the program's.
     let (check_record, source_view) = unsafe { (&*type_record, view_cell(source_cell)) };
     let type_set = TypeSet::create_set(check_record.type_number as u16);
+    let is_loose = check_record.rule_number == StrictRule::NeverStrict as u32;
+    if let Some(plain_conversion) = find_plain_conversion(type_set, source_view, is_loose) {
+        let (cell_payload, cell_tag) = match plain_conversion {
+            PlainConversion::BecomesDigits(whole_number) => {
+                let mut integer_buffer = [0; 20];
+                let digit_bytes = format_integer(whole_number, &mut integer_buffer);
+                // Safety: the digits are in the buffer, not in the target.
+                return unsafe { write_text(target_cell, digit_bytes) };
+            }
+            PlainConversion::BecomesNumber(NumberValue::IntegerNumber(whole_number)) => {
+                (whole_number as u64, INTEGER_TAG)
+            }
+            PlainConversion::BecomesNumber(NumberValue::FloatNumber(float_number)) => {
+                (float_number.to_bits(), FLOAT_TAG)
+            }
+        };
+        // Safety: the source's view, maybe of the same cell, is not used
+        // any more.
+        unsafe { put_number(target_cell, cell_payload, cell_tag) };
+        return 0;
+    }
     let is_strict = match check_record.rule_number {
         rule_number if rule_number == StrictRule::NeverStrict as u32 => false,
         rule_number if rule_number == StrictRule::AlwaysStrict as u32 => true,
@@ -110,6 +133,16 @@ pub unsafe extern "C" fn nphp_check_type(
     };
     // Safety: the source's view, maybe of the same cell, is not used any
     // more.
+    unsafe { put_number(target_cell, cell_payload, cell_tag) };
+    0
+}
+
+/// `target` = a value that holds no memory of its own.
+///
+/// # Safety
+/// The cell is the program's; nothing still looks at its value.
+unsafe fn put_number(target_cell: *mut ValueCell, cell_payload: u64, cell_tag: u8) {
+    // Safety: as this function's contract.
     unsafe {
         release_value(target_cell);
         (*target_cell) = ValueCell {
@@ -117,7 +150,6 @@ pub unsafe extern "C" fn nphp_check_type(
             cell_tag: u64::from(cell_tag),
         };
     }
-    0
 }
 
 /// Writes PHP's TypeError for a value a check refuses; gives its length.

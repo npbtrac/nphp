@@ -11,11 +11,11 @@ use super::{
     SmallStep, StepDirection, StoredOperand, ValueOperand, add_slot_numbers, add_to_slot,
     append_known_part, append_number, compare_joined_text, compare_present_cells,
     compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
-    count_slot_items, create_jump_mask, create_number_value, divide_number, find_slot_append,
-    format_integer, is_jump_taken, join_known_parts, join_number_into, read_character_into,
-    read_character_of, read_digit_text, read_known_item, read_list_number, read_slot_item,
-    read_whole_value, run_item_quickly, take_remainder, write_joined_text, write_known_character,
-    write_known_item,
+    count_slot_items, create_jump_mask, create_number_value, divide_number, find_kind_bit,
+    find_slot_append, format_integer, is_jump_taken, join_known_parts, join_number_into,
+    read_character_into, read_character_of, read_digit_text, read_known_item, read_list_number,
+    read_slot_item, read_whole_value, run_item_quickly, take_remainder, write_joined_text,
+    write_known_character, write_known_item,
 };
 use crate::php_messages::NoticeList;
 use crate::value_rules::{
@@ -752,6 +752,8 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
             | RunInstruction::GeneralStep(CodeInstruction::KeepDefault { .. })
             | RunInstruction::JumpUnlessDeclared { .. }
             | RunInstruction::CheckDeclared { .. }
+            | RunInstruction::CheckSlots { .. }
+            | RunInstruction::CheckSlotInto { .. }
             | RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray { .. })
             | RunInstruction::JumpLoopEnd {
                 is_turning: false,
@@ -2510,6 +2512,34 @@ fn run_aside_step(
         RunInstruction::CheckDeclared { function_index } => {
             let is_on = *aside_source.switch_items.get(function_index as usize)?;
             return is_on.then_some(step_index + 1);
+        }
+        // One of the slots, whose others have their own steps after it.
+        RunInstruction::CheckSlots {
+            first_slot,
+            kind_masks: [kind_mask, ..],
+            ..
+        } => {
+            return (find_kind_bit(&slot_cells[first_slot as usize]) & kind_mask != 0)
+                .then_some(step_index + 1);
+        }
+        RunInstruction::CheckSlotInto {
+            target_slot,
+            source_slot,
+            kind_mask,
+            becomes_float,
+            is_moved,
+        } => {
+            let source_cell = &mut slot_cells[source_slot as usize];
+            let checked_value = match source_cell {
+                &mut ScriptValue::IntegerNumber(whole_number) if becomes_float => {
+                    ScriptValue::FloatNumber(whole_number as f64)
+                }
+                _ if find_kind_bit(source_cell) & kind_mask == 0 => return None,
+                _ if is_moved => core::mem::take(source_cell),
+                _ => source_cell.clone(),
+            };
+            slot_cells[target_slot as usize] = checked_value;
+            return Some(step_index + 1);
         }
         RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray {
             checked_slot,

@@ -18,10 +18,10 @@ use crate::error_handlers::{
     DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_NONE, HANDLER_TAKEN, find_handler_state,
 };
 use crate::native_layout::{
-    DATA_ADDRESS, ERROR_LEVEL_ADDRESS, EXIT_STATUS_ADDRESS, FALSE_TAG, INCLUDE_TOP_FIELD, INTEGER_TAG,
-    GIVEN_COUNT_SLOT, INTERNAL_PLACE_FLAG, MESSAGE_ADDRESS, PLACE_LENGTH_MASK, STRICT_PLACE_FLAG,
-    OUTPUT_LINK_FIELD, PENDING_ADDRESS, RETURN_CELL_ADDRESS, SHOW_RULE_ADDRESS, STACK_LIMIT_FIELD,
-    STACK_TOP_FIELD, TEXT_TAG, TRACE_TABLE_FIELD, UNSET_TAG,
+    DATA_ADDRESS, ERROR_LEVEL_ADDRESS, EXIT_STATUS_ADDRESS, INCLUDE_TOP_FIELD, 
+    GIVEN_COUNT_SLOT, MESSAGE_ADDRESS, 
+    OUTPUT_LINK_FIELD, PENDING_ADDRESS, SHOW_RULE_ADDRESS, 
+    STACK_TOP_FIELD, UNSET_TAG,
 };
 use crate::call_places::{
     CALL_KIND, ENTRANCE_KIND, FOUND_KIND, FoundRecord, HANDLER_KIND, NAMED_KIND, PATH_END, PATH_START, find_call_place,
@@ -35,7 +35,7 @@ use crate::site_places::visit_site_path;
 use crate::text_heap::{self, TextBlock, find_text_bytes};
 use crate::value_cells::{
     BEGUN_REPORT_KIND, EXIT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, USER_CALL_MARK, ValueCell,
-    find_heap_state, read_tag, release_uncounted, release_value, view_cell, write_failure, write_stop,
+    read_tag, release_uncounted, view_cell, write_failure, write_stop,
 };
 use crate::value_rules::{CallFailure, OperationFailure, ValueView, check_exhausted_message};
 use core::fmt::Write;

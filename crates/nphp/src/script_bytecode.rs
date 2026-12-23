@@ -1525,6 +1525,9 @@ struct InlineBody {
     /// Whether the body jumps, or has a `return` before its end: then
     /// each `return` is a copy and a jump to the copy's end.
     has_paths: bool,
+    /// Its file, by index, when it calls one of nphp's own functions, or
+    /// one by name, which follow the `strict_types` of the file.
+    rule_file_index: Option<usize>,
 }
 
 /// The default value of a parameter, for a call that is copied.
@@ -1852,7 +1855,18 @@ fn find_inline_bodies(
                     })
                 })
                 .collect();
+            let follows_rule = code_block.instruction_items.iter().any(|code_instruction| {
+                matches!(
+                    code_instruction,
+                    CodeInstruction::CallFound { .. }
+                        | CodeInstruction::CallNamed { .. }
+                        | CodeInstruction::CheckFunction { .. }
+                        | CodeInstruction::ReadArgument { .. }
+                        | CodeInstruction::RandomInto { .. }
+                )
+            });
             Some(InlineBody {
+                rule_file_index: follows_rule.then_some(function_body.file_index),
                 function_index: function_index as u32,
                 instruction_items: code_block.instruction_items,
                 place_items: code_block.place_items,
@@ -3882,6 +3896,9 @@ impl BlockCompiler {
             && argument_places.is_complete()
             && let Some(Some(inline_body)) = self.inline_body_items.get(function_index as usize)
             && inline_body.has_defaults_for(&argument_places)
+            && inline_body.rule_file_index.is_none_or(|file_index| {
+                self.strict_file_items.get(file_index) == self.strict_file_items.first()
+            })
             && self.count_checked_parameters(function_index) <= MAX_COPIED_CHECKS
         {
             let inline_body = inline_body.clone();

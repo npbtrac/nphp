@@ -7,7 +7,8 @@ use core::fmt::Write;
 use crate::php_messages::{NoticeList, ValueNotice};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, NumberValue, ShortText, TextNumber, ValueBuffer, ValueView,
-    convert_to_boolean, format_value, is_integer_range, parse_numeric_text, write_lossy_text,
+    convert_to_boolean, format_value, is_integer_range, parse_numeric_text, read_digit_text,
+    write_lossy_text,
 };
 
 /// A set of types, one bit each: `?int` is `int` and `null`.
@@ -39,6 +40,24 @@ impl TypeSet {
     /// The word `mixed`: an object too, which no value is yet. PHP writes
     /// it so, and `string|int|...` for the types of every other value.
     pub const WRITTEN_MIXED_TYPE: TypeSet = TypeSet(((1 << 7) - 1) | (1 << 11));
+
+    /// A bit for each kind of value that surely has one of the types: from
+    /// the lowest `null`, a boolean, a whole number, a float, a string and
+    /// an array.
+    #[allow(dead_code)]
+    pub fn find_kind_mask(self) -> u8 {
+        [
+            (TypeSet::NULL_TYPE, 1),
+            (TypeSet::BOOLEAN_TYPE, 1 << 1),
+            (TypeSet::INTEGER_TYPE, 1 << 2),
+            (TypeSet::FLOAT_TYPE, 1 << 3),
+            (TypeSet::TEXT_TYPE, 1 << 4),
+            (TypeSet::ARRAY_TYPE, 1 << 5),
+        ]
+        .into_iter()
+        .filter(|&(kind_types, _)| self.has_types(kind_types))
+        .fold(0, |kind_mask, (_, kind_bit)| kind_mask | kind_bit)
+    }
 
     /// The type a word names (`int`), in any case; `None` for a class's
     /// name.
@@ -359,6 +378,53 @@ pub fn convert_typed_value<'value>(
         return TypeOutcome::BecomesValue(ValueView::BooleanValue(convert_to_boolean(value_view)));
     }
     TypeOutcome::IsRefused
+}
+
+/// What [`find_plain_conversion`] finds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlainConversion {
+    BecomesNumber(NumberValue),
+    /// The string of a whole number.
+    BecomesDigits(i64),
+}
+
+/// The usual conversions of a value none of whose types is in `type_set`,
+/// which have no message and need no long way: [`convert_typed_value`]
+/// does all of them. Without `strict_types` (`is_loose`) a string of a
+/// sign and up to 18 digits, or a float with no fraction, becomes a whole
+/// number, and a whole number a string; always, a whole number becomes a
+/// float.
+#[inline(always)]
+pub fn find_plain_conversion(
+    type_set: TypeSet,
+    value_view: ValueView<'_>,
+    is_loose: bool,
+) -> Option<PlainConversion> {
+    let whole_number = match value_view {
+        ValueView::IntegerNumber(whole_number) if type_set.has_types(TypeSet::FLOAT_TYPE) => {
+            return Some(PlainConversion::BecomesNumber(NumberValue::FloatNumber(
+                whole_number as f64,
+            )));
+        }
+        _ if !is_loose => return None,
+        ValueView::IntegerNumber(whole_number) if type_set.has_types(TypeSet::TEXT_TYPE) => {
+            return Some(PlainConversion::BecomesDigits(whole_number));
+        }
+        _ if !type_set.has_types(TypeSet::INTEGER_TYPE) => return None,
+        ValueView::TextBytes(text_bytes) => match text_bytes.strip_prefix(b"-") {
+            Some(digit_bytes) => -read_digit_text(digit_bytes)?,
+            None => read_digit_text(text_bytes)?,
+        },
+        ValueView::FloatNumber(float_number)
+            if float_number.abs() < 1e18 && float_number as i64 as f64 == float_number =>
+        {
+            float_number as i64
+        }
+        _ => return None,
+    };
+    Some(PlainConversion::BecomesNumber(NumberValue::IntegerNumber(
+        whole_number,
+    )))
 }
 
 /// What a value becomes for a type with `int`; `None` when it is no whole

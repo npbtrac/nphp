@@ -3757,6 +3757,7 @@ impl NativeCompiler<'_> {
                 minimum_operand,
                 maximum_operand,
             } => {
+                self.emit_call_rule(block_index);
                 // The minimum waits on the stack while the maximum is read.
                 self.emit_load_argument(
                     bytecode_program,
@@ -3901,6 +3902,9 @@ impl NativeCompiler<'_> {
                 checked_operand,
                 find_kind,
             } => {
+                if find_kind == FindKind::ExistsCheck {
+                    self.emit_call_rule(block_index);
+                }
                 self.emit_operand_address(
                     bytecode_program,
                     RDI_REGISTER,
@@ -4217,6 +4221,7 @@ impl NativeCompiler<'_> {
                 position_operand,
                 frame_index,
             } => {
+                self.emit_call_rule(block_index);
                 let frame_layout = &bytecode_program.frame_items[frame_index as usize];
                 let (Some(count_slot), Some(function_index)) =
                     (frame_layout.argument_list_slot, frame_layout.function_index)

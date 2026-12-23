@@ -53,7 +53,7 @@ use crate::value_cells::{
 };
 use crate::value_rules::{
     ArgumentSpot, CALLABLE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, SIZE_FUNCTION, count_items,
-    refuse_array_argument, CallFailure, DEFINE_FUNCTION,
+    refuse_own_argument, CallFailure, DEFINE_FUNCTION,
     CONFIG_VALUE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, EXIT_FUNCTION, ExitRequest,
     convert_exit_argument, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
     INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
@@ -154,13 +154,16 @@ pub unsafe extern "C" fn nphp_find_function(
     // Can't fail: the emitted code passes the number of a `FindKind`, a constant.
     let find_kind = FindKind::find_kind_of(find_kind as u8).expect("nphp passes a kind");
     let notice_list = NoticeList::default();
-    if find_kind == FindKind::ExistsCheck && read_tag(name_cell) == ARRAY_TAG {
-        // It is no string: PHP's error, with the call's frame.
-        return NumberPair {
-            // Safety: the cell has a value, the call's only one.
-            first_number: unsafe { refuse_named_array(name_cell) },
-            second_number: 0,
-        };
+    if find_kind == FindKind::ExistsCheck && read_tag(name_cell) != TEXT_TAG {
+        // It is no string: PHP's error, if it is one, with the call's frame.
+        // Safety: the cell has a value, the call's only one.
+        let message_length = unsafe { refuse_checked_name(name_cell) };
+        if message_length != 0 {
+            return NumberPair {
+                first_number: message_length,
+                second_number: 0,
+            };
+        }
     }
     // Safety: the emitted code passes a cell with a value and the program's table and switches.
     let found_result = unsafe {
@@ -261,12 +264,13 @@ pub unsafe extern "C" fn nphp_declare_function(
     })
 }
 
-/// The length of the message of `function_exists([...])`.
+/// The length of the message of `function_exists([...])`, or under
+/// `strict_types` of a value that is no string; 0 when it is a name.
 ///
 /// # Safety
-/// `name_cell` holds an array.
+/// `name_cell` has a value.
 #[cold]
-unsafe fn refuse_named_array(name_cell: *const ValueCell) -> u64 {
+unsafe fn refuse_checked_name(name_cell: *const ValueCell) -> u64 {
     let call_state = CallState {
         function_number: EXISTS_FUNCTION,
         argument_cells: name_cell as u64,
@@ -274,10 +278,11 @@ unsafe fn refuse_named_array(name_cell: *const ValueCell) -> u64 {
     };
     // Safety: the caller's promise.
     unsafe {
-        match refuse_array_argument(
+        match refuse_own_argument(
             EXISTS_FUNCTION,
             1,
             |_| view_cell(name_cell),
+            is_call_strict(),
             &NoticeList::default(),
         ) {
             Err(operation_failure) => {
@@ -286,6 +291,14 @@ unsafe fn refuse_named_array(name_cell: *const ValueCell) -> u64 {
             Ok(()) => 0,
         }
     }
+}
+
+/// Whether the call being made of one of nphp's own functions is under
+/// `strict_types`: its file kept that ([`CALL_RULE_ADDRESS`]).
+#[inline(always)]
+fn is_call_strict() -> bool {
+    // Safety: the field is in the program's memory.
+    unsafe { *(CALL_RULE_ADDRESS as *const u64) == CallRule::StrictCode as u64 }
 }
 
 /// Works out a call by name before the compiled code makes it: checks
@@ -312,7 +325,7 @@ pub unsafe extern "C" fn nphp_resolve_call(
     let call_state = unsafe { &mut *call_state };
     // The usual calls of the handlers' functions and of some functions
     // for settings first; the others don't pay for a call.
-    if matches!(
+    if !is_call_strict() && matches!(
         call_state.function_number,
         GET_HANDLER_FUNCTION
             | RESTORE_HANDLER_FUNCTION
@@ -397,12 +410,14 @@ unsafe fn resolve_long_call(
     let has_array = (0..call_state.argument_count as usize)
         // Safety: the call state still holds the call's own cells.
         .any(|argument_index| unsafe { read_tag(argument_cells.add(argument_index)) } == ARRAY_TAG);
-    if has_array {
-        let refuse_result = refuse_array_argument(
+    let is_strict = is_call_strict();
+    if has_array || is_strict {
+        let refuse_result = refuse_own_argument(
             call_state.function_number,
             call_state.argument_count as usize,
             // Safety: the call state still holds the call's own cells.
             |argument_index| unsafe { view_cell(argument_cells.add(argument_index)) },
+            is_strict,
             &notice_list,
         );
         if let Err(operation_failure) = refuse_result {
@@ -446,7 +461,12 @@ unsafe fn call_known_function(
     };
     // Safety: as this function's contract.
     let message_length = unsafe {
-        match resolve_quick_call(&mut call_state, function_table, switch_base) {
+        let quick_result = if is_call_strict() {
+            None
+        } else {
+            resolve_quick_call(&mut call_state, function_table, switch_base)
+        };
+        match quick_result {
             Some(message_length) => message_length,
             None => resolve_long_call(&mut call_state, function_table, switch_base, constant_cell),
         }
@@ -1557,7 +1577,7 @@ unsafe fn view_own_call(
         .iter()
         .find(|(_, own_number)| *own_number == call_state.function_number)?;
     // A parameter of type `string` took `null` as "".
-    let is_text_first = matches!(
+    let is_text_first = !is_call_strict() && matches!(
         *own_name,
         "constant" | "defined" | "define" | "trigger_error" | "user_error" | "error_log"
             | "function_exists"
@@ -1727,10 +1747,12 @@ pub unsafe extern "C" fn nphp_read_argument_at(
         // Safety: the emitted code passes a cell with a value.
         unsafe { view_cell(position_cell) },
         argument_count,
+        is_call_strict(),
         &notice_list,
     ) {
         Ok(argument_position) => argument_position,
         Err(function_failure) => {
+            keep_notices(&notice_list);
             let message_length = write_function_failure(function_failure);
             // Safety: the position cell is one cell with a value.
             return unsafe { append_call_frame(message_length, "func_get_arg", position_cell, 1) };

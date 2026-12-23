@@ -27,6 +27,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use crate::path_store::FolderStore;
+use crate::php_messages::NoticeList;
 use crate::php_messages::{E_DEPRECATED, E_WARNING};
 use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{find_refused_key, fold_written_value, view_constant};
@@ -44,7 +45,8 @@ use crate::source_lexer::{
 use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, NameFilter, OwnDefault,
-    StepDirection, ValueView, find_own_parameters, find_sorted_line, find_type_name,
+    StepDirection, ValueBuffer, ValueView, find_own_parameters, find_sorted_line, find_type_name,
+    format_value,
 };
 use crate::value_types::TypeSet;
 
@@ -4191,6 +4193,26 @@ impl<'reader> FileParser<'reader> {
                 line_number,
             }),
             ("function_exists" | "is_callable", _) => Ok(call_by_name(argument_items)),
+            // PHP makes a string of a number written there as it compiles,
+            // whatever `strict_types` says.
+            ("defined", 1)
+                if let ScriptExpression::ConstantValue(
+                    number_constant @ (ScriptConstant::IntegerNumber(_)
+                    | ScriptConstant::FloatNumber(_)),
+                ) = &argument_items[0]
+                    // `NAN` and `INF` are names.
+                    && !matches!(number_constant, ScriptConstant::FloatNumber(float_value) if !float_value.is_finite()) =>
+            {
+                let name_bytes = format_value(
+                    view_constant(number_constant),
+                    &mut ValueBuffer::default(),
+                    &NoticeList::default(),
+                )
+                .to_vec();
+                Ok(call_by_name(vec![ScriptExpression::ConstantValue(
+                    ScriptConstant::TextBytes(name_bytes),
+                )]))
+            }
             // Made by name, by the function's number, which a constant
             // name gives without looking it up.
             (

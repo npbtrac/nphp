@@ -2541,12 +2541,26 @@ pub unsafe extern "C" fn nphp_read_argument(
         parameter_name: if argument_number == 1 { "min" } else { "max" },
     };
     let notice_list = NoticeList::default();
-    let converted_result = value_rules::convert_to_integer_argument(
-        argument_spot,
-        // Safety: the code checked that the cell has a value.
-        unsafe { view_cell(value_cell) },
+    // Safety: the code checked that the cells have values, and the field is
+    // in the program's memory.
+    let (value_view, argument_views, is_strict) = unsafe {
+        (
+            view_cell(value_cell),
+            [view_cell(minimum_cell), view_cell(maximum_cell)],
+            *(native_layout::CALL_RULE_ADDRESS as *const u64)
+                == value_types::CallRule::StrictCode as u64,
+        )
+    };
+    let converted_result = value_rules::refuse_own_argument(
+        value_rules::RAND_FUNCTION,
+        if is_strict { 2 } else { 0 },
+        |argument_index| argument_views[argument_index],
+        is_strict,
         &notice_list,
-    );
+    )
+    .and_then(|()| {
+        value_rules::convert_to_integer_argument(argument_spot, value_view, &notice_list)
+    });
     keep_notices(&notice_list);
     match converted_result {
         Ok(integer_value) => NumberPair {
@@ -2556,12 +2570,8 @@ pub unsafe extern "C" fn nphp_read_argument(
         Err(operation_failure) => {
             // The stack trace's first frame: `rand(min, max)`.
             let message_length = write_failure(operation_failure);
-            let argument_views = [minimum_cell, maximum_cell]
-                .into_iter()
-                // Safety: both of `rand`'s values, which the code checked.
-                .map(|argument_cell| unsafe { view_cell(argument_cell) });
             NumberPair {
-                first_number: value_cells::append_frame_views(message_length, "rand", argument_views),
+                first_number: value_cells::append_frame_views(message_length, "rand", argument_views.into_iter()),
                 second_number: 0,
             }
         }
