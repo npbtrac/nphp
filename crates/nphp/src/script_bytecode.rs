@@ -1181,6 +1181,9 @@ struct BlockCompiler {
     /// What a call that gives values by name needs of each function, by
     /// index; `None` for one no file declares.
     called_function_items: Vec<Option<CalledFunction>>,
+    /// The functions with a parameter of each name, by index: listed when
+    /// the first call by name gives a value a name.
+    parameter_function_map: Option<NameMap<String, Vec<u32>>>,
     /// For each function, by index: its name, when a call to it is a
     /// call by its name (it is not on from the start, and code that
     /// arrives while the script runs can declare it).
@@ -1386,9 +1389,32 @@ const MAX_INLINE_SIZE: usize = 16;
 /// How many functions a call by a worked-out name compares what it found
 /// with, at most.
 const MAX_LOOKED_BODIES: usize = 4;
+/// How many functions may have a parameter of the first name a call by
+/// name gives, at most, for the call to try those it may find: each such
+/// call goes through them when it is compiled.
+const MAX_NAMED_FUNCTIONS: usize = 64;
 /// How many instructions the calls of those before the last may have, at
 /// most: the call's values are worked out in each.
 const MAX_LOOKED_STEPS: usize = 64;
+
+/// The functions with a parameter of each name, by index.
+fn list_parameter_functions(
+    called_function_items: &[Option<CalledFunction>],
+) -> NameMap<String, Vec<u32>> {
+    let mut parameter_function_map: NameMap<String, Vec<u32>> = NameMap::default();
+    for (function_index, called_function) in (0..).zip(called_function_items) {
+        let Some(called_function) = called_function else {
+            continue;
+        };
+        for parameter_name in &called_function.parameter_names {
+            parameter_function_map
+                .entry(parameter_name.clone())
+                .or_default()
+                .push(function_index);
+        }
+    }
+    parameter_function_map
+}
 
 /// The body a call copies, for each function by index.
 fn find_inline_bodies(
@@ -2971,16 +2997,29 @@ impl BlockCompiler {
         if argument_items.iter().any(is_changing_variables) {
             return end_jumps;
         }
-        let likely_items: Vec<u32> = (0..)
-            .zip(&self.called_function_items)
-            .filter(|(_, called_function)| {
-                called_function.as_ref().is_some_and(|called_function| {
-                    called_function
-                        .place_arguments(argument_items.len(), name_items)
-                        .is_complete()
-                })
+        let Some(first_name) = name_items.first() else {
+            return end_jumps;
+        };
+        let named_items = self
+            .parameter_function_map
+            .get_or_insert_with(|| list_parameter_functions(&self.called_function_items))
+            .get(&first_name.argument_name)
+            .map_or(&[][..], Vec::as_slice);
+        if named_items.len() > MAX_NAMED_FUNCTIONS {
+            return end_jumps;
+        }
+        let likely_items: Vec<u32> = named_items
+            .iter()
+            .copied()
+            .filter(|&function_index| {
+                self.called_function_items[function_index as usize]
+                    .as_ref()
+                    .is_some_and(|called_function| {
+                        called_function
+                            .place_arguments(argument_items.len(), name_items)
+                            .is_complete()
+                    })
             })
-            .map(|(function_index, _)| function_index)
             .take(MAX_LOOKED_BODIES + 1)
             .collect();
         if likely_items.len() > MAX_LOOKED_BODIES {
@@ -3155,6 +3194,7 @@ impl BlockCompiler {
             inline_site_items: Vec::new(),
             named_call_items: Vec::new(),
             called_function_items: Vec::new(),
+            parameter_function_map: None,
             level_items: Vec::new(),
             label_place_map: NameMap::default(),
             surely_set_slots: Vec::new(),

@@ -1505,6 +1505,23 @@ fn survive_hostile_calls() {
             "",
         ),
     );
+    // More functions with one parameter's name than a call by name tries.
+    let named_functions: String = (0..3000)
+        .map(|index| {
+            format!("function f{index}($a, $b = {index} * 2) {{ return $a . '-' . $b; }}\n")
+        })
+        .collect();
+    let named_calls = "$n(a: 'x'), ' ', $n(b: 1, a: 2), ' ', ".repeat(1000);
+    check_answer(
+        "many-named-functions",
+        &[(
+            "main.php",
+            &format!(
+                "<?php\n{named_functions}$n = 'f' . rand(2999, 2999);\necho {named_calls}'end';"
+            ),
+        )],
+        (0, &format!("{}end", "x-5998 2-1 ".repeat(1000)), ""),
+    );
     let exhausted_report = |first_frame: &str| {
         format!(
             "\nFatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate 80 bytes) in ROOT/main.php on line 2\nStack trace:\n#0 {first_frame}\n#1 {{main}}\n"
