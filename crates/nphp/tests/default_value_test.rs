@@ -1124,6 +1124,38 @@ Stack trace:
 "#,
         ),
         (
+            "def-undef-first",
+            r#"<?php
+function d($a = NOPE, $b = 5, $c = 1) {
+    return $c;
+}
+d(c: 2);"#,
+            FAILURE_EXIT_CODE,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(5): d(NULL, NULL, 2)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+"#,
+        ),
+        (
+            "def-undef-first-found",
+            r#"<?php
+function d($a = NOPE, $b = 5, $c = 1) {
+    return $c;
+}
+$n = "d"; $n(c: 2);"#,
+            FAILURE_EXIT_CODE,
+            r#"
+Fatal error: Uncaught Error: Undefined constant "NOPE" in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(5): d(NULL, NULL, 2)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+"#,
+        ),
+        (
             "def-undef-hole",
             r#"<?php
 function f($a, $b = 2, $c = 3) {

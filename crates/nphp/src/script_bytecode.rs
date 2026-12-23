@@ -2728,8 +2728,9 @@ impl BlockCompiler {
 
     /// The default values written in the script of the parameters a call
     /// with names leaves out before its last value: passed as the values
-    /// it gives are, so the call is like any other. The function works out
-    /// the others.
+    /// it gives are, so the call is like any other. The function fills in
+    /// the first one that is worked out and those after it, in their
+    /// order: when one fails, PHP's stack trace shows no value for the rest.
     fn pass_left_defaults(
         &mut self,
         function_index: u32,
@@ -2751,19 +2752,20 @@ impl BlockCompiler {
             let default_value = self.called_function_items[function_index as usize]
                 .as_ref()
                 .and_then(|called_function| called_function.default_values[argument_index].clone());
-            if let Some(default_value) = default_value
-                && let Some(default_operand) = self.find_written_default(&default_value)
-            {
-                self.emit_instruction(
-                    CodeInstruction::PassArgument {
-                        function_index,
-                        argument_index: argument_index as u32,
-                        argument_operand: default_operand,
-                        is_moved: false,
-                    },
-                    create_place(line_number, [0, 0]),
-                );
-            }
+            let Some(default_operand) =
+                default_value.and_then(|default_value| self.find_written_default(&default_value))
+            else {
+                break;
+            };
+            self.emit_instruction(
+                CodeInstruction::PassArgument {
+                    function_index,
+                    argument_index: argument_index as u32,
+                    argument_operand: default_operand,
+                    is_moved: false,
+                },
+                create_place(line_number, [0, 0]),
+            );
         }
     }
 
