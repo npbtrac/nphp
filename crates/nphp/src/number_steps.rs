@@ -9,11 +9,11 @@ use super::{
     ArithmeticOperator, CharacterKey, CodeInstruction, ComparedValue, ComparisonOperator,
     MAX_CHAIN_SLOTS, PartOperand, RandomSource, RunInstruction, ScriptValue, SmallStep,
     StepDirection, ValueOperand, add_slot_numbers, add_to_slot, append_known_part,
-    compare_joined_text, compare_present_cells, compare_text_values, compute_all_integers,
-    compute_floats, copy_constant_into, create_jump_mask, create_number_value, divide_number,
-    format_integer, is_jump_taken, join_known_parts, join_number_into, read_character_into,
-    read_character_of, read_digit_text, read_whole_value, take_remainder, write_joined_text,
-    write_known_character,
+    compare_joined_parts, compare_joined_text, compare_present_cells, compare_text_values,
+    compute_all_integers, compute_floats, copy_constant_into, create_jump_mask,
+    create_number_value, divide_number, format_integer, is_jump_taken, join_known_parts,
+    join_number_into, read_character_into, read_character_of, read_digit_text, read_whole_value,
+    take_remainder, write_joined_text, write_known_character,
 };
 use crate::php_messages::NoticeList;
 use crate::value_rules::{
@@ -31,6 +31,13 @@ use core::cell::OnceCell;
 enum NumberStep {
     /// Any step that is not one of these: the interpreter's loop runs it.
     LeaveLoop,
+    /// [`RunInstruction::CastWholeText`]: the slot's whole number into the
+    /// target, and on past the cast after it; out of the loop for a slot
+    /// that holds anything else.
+    CopyWholePast {
+        target_slot: u16,
+        source_slot: u16,
+    },
     /// A step of strings, constants or several comparisons, run by a
     /// function outside the loop ([`run_aside_step`]).
     RunAside,
@@ -710,6 +717,7 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
             | RunInstruction::AddConstant { .. }
             | RunInstruction::ArithmeticConstant { .. }
             | RunInstruction::JumpJoinedText { .. }
+            | RunInstruction::JumpJoinedParts { .. }
             | RunInstruction::JumpTwice { .. }
             | RunInstruction::JumpLoopEnd {
                 is_turning: false,
@@ -1341,6 +1349,16 @@ fn find_number_step(
                 first_source,
                 second_target,
                 second_source,
+            }
+        }
+        RunInstruction::CastWholeText {
+            target_slot,
+            whole_slot,
+        } => {
+            let [target_slot, source_slot] = find_slots([target_slot, whole_slot])?;
+            NumberStep::CopyWholePast {
+                target_slot,
+                source_slot,
             }
         }
         RunInstruction::JumpAlways { target_index } => NumberStep::GoTo {
@@ -2646,6 +2664,20 @@ fn run_aside_step(
             )?;
             (is_true == jump_when, target_index as usize, own_index + 2)
         }
+        RunInstruction::JumpJoinedParts {
+            jumps_on_same,
+            other_slot,
+            part_items,
+            target_index,
+        } => {
+            let is_same =
+                compare_joined_parts(slot_cells, constant_values, other_slot, &part_items)?;
+            (
+                is_same == jumps_on_same,
+                target_index as usize,
+                own_index + 2,
+            )
+        }
         RunInstruction::JumpTwice {
             first_test,
             second_test,
@@ -3672,6 +3704,15 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 go_to_either!(new_number < limit_number, below_index, other_index)
             }
             NumberStep::LeaveLoop => break,
+            NumberStep::CopyWholePast {
+                target_slot,
+                source_slot,
+            } => {
+                let copied_number = read_whole!(source_slot);
+                write_whole!(target_slot, copied_number);
+                step_index += 2;
+                go_on!();
+            }
             NumberStep::RunAside => run_aside!(),
             NumberStep::RandomFrom {
                 target_slot,

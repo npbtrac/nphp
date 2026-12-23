@@ -32,6 +32,7 @@ use crate::value_rules::{
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -5541,6 +5542,124 @@ pub fn replace_operand(
         *operand_place = new_operand;
     }
     code_instruction
+}
+
+/// `(int)` of a string made just before from a whole number, into a
+/// temporary slot nothing else reads ([`find_once_read_texts`]): the
+/// number itself when the slot holds a whole number, with no string made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WholeCast {
+    pub target_slot: u32,
+    pub whole_slot: u32,
+}
+
+/// The [`WholeCast`] at `text_index`: `(int) (string) $slot`, or `(int)`
+/// of `$slot` joined with strings written in the script, the first of
+/// which can't go on a number (`(int) ($slot . ' pieces')`).
+pub fn find_whole_cast(
+    instruction_items: &[CodeInstruction],
+    constant_items: &[ScriptConstant],
+    text_index: usize,
+) -> Option<WholeCast> {
+    // Whether the constant is a string that leaves a number before it as
+    // it is: a digit, `.`, `e` or `E` would make another number of it.
+    let ends_number =
+        |constant_index: usize, may_be_empty: bool| match constant_items.get(constant_index) {
+            Some(ScriptConstant::TextBytes(text_bytes)) => match text_bytes.first() {
+                Some(&first_byte) => {
+                    !first_byte.is_ascii_digit() && !matches!(first_byte, b'.' | b'e' | b'E')
+                }
+                None => may_be_empty,
+            },
+            _ => false,
+        };
+    let (text_slot, whole_slot) = match *instruction_items.get(text_index)? {
+        CodeInstruction::CastValue {
+            cast_kind: CastKind::TextBytes,
+            target_slot,
+            source_operand: ValueOperand::SlotValue(whole_slot),
+        } => (target_slot, whole_slot),
+        CodeInstruction::JoinValues {
+            target_slot,
+            left_operand: ValueOperand::SlotValue(whole_slot),
+            right_operand: ValueOperand::ConstantItem(constant_index),
+        } if ends_number(constant_index as usize, true) => (target_slot, whole_slot),
+        CodeInstruction::JoinParts {
+            target_slot,
+            part_items,
+        } => {
+            let whole_slot = part_items[0].find_slot()?;
+            // The string right after the number is not empty: the one
+            // after an empty one could go on the number.
+            let is_ended = part_items[1].find_operand().is_some_and(|part_operand| {
+                matches!(part_operand, ValueOperand::ConstantItem(constant_index)
+                    if ends_number(constant_index as usize, false))
+            });
+            let has_other_texts = part_items[2..].iter().all(|part_operand| {
+                *part_operand == PartOperand::NO_PART
+                    || matches!(
+                        part_operand.find_operand(),
+                        Some(ValueOperand::ConstantItem(constant_index))
+                            if matches!(
+                                constant_items.get(constant_index as usize),
+                                Some(ScriptConstant::TextBytes(_))
+                            )
+                    )
+            });
+            if !is_ended || !has_other_texts {
+                return None;
+            }
+            (target_slot, whole_slot)
+        }
+        _ => return None,
+    };
+    let CodeInstruction::CastValue {
+        cast_kind: CastKind::IntegerNumber,
+        target_slot,
+        source_operand: ValueOperand::SlotValue(source_slot),
+    } = *instruction_items.get(text_index + 1)?
+    else {
+        return None;
+    };
+    (source_slot == text_slot && whole_slot != text_slot).then_some(WholeCast {
+        target_slot,
+        whole_slot,
+    })
+}
+
+/// The joins and casts to a string into a temporary slot (from
+/// `temporary_start`) whose value one instruction reads, by index: one
+/// pass from the end, which counts the reads of each slot up to the
+/// instruction that writes it next. An instruction whose writes aren't
+/// known counts as writing none, which counts more reads, never fewer.
+pub fn find_once_read_texts(
+    instruction_items: &[CodeInstruction],
+    temporary_start: u32,
+) -> Vec<bool> {
+    let mut once_read_items = vec![false; instruction_items.len()];
+    let mut read_counts: BTreeMap<u32, u32> = BTreeMap::new();
+    for (instruction_index, &code_instruction) in instruction_items.iter().enumerate().rev() {
+        if let Some(written_slot) = find_written_slot(code_instruction) {
+            let read_count = read_counts.remove(&written_slot).unwrap_or(0);
+            once_read_items[instruction_index] = written_slot >= temporary_start
+                && read_count == 1
+                && matches!(
+                    code_instruction,
+                    CodeInstruction::JoinParts { .. }
+                        | CodeInstruction::JoinValues { .. }
+                        | CodeInstruction::CastValue {
+                            cast_kind: CastKind::TextBytes,
+                            ..
+                        }
+                );
+        }
+        for value_operand in list_operands(code_instruction).into_iter().flatten() {
+            if let ValueOperand::SlotValue(slot_index) = value_operand {
+                *read_counts.entry(slot_index).or_insert(0) += 1;
+            }
+        }
+    }
+    once_read_items
 }
 
 #[cfg(test)]
