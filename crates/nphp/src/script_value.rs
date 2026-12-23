@@ -31,6 +31,20 @@ pub enum ScriptValue {
     TextString(TextValue),
 }
 
+/// Nothing a script holds can be handed to another thread: the counts of
+/// uses are plain numbers (dev-docs/06-memory-design.md). If a value ever
+/// could, both `check_thread` below would fit and nphp would not build.
+const _: () = {
+    trait StaysOnThread<Marker> {
+        fn check_thread() {}
+    }
+    struct CrossesThreads;
+    impl<Kept: ?Sized> StaysOnThread<()> for Kept {}
+    impl<Kept: ?Sized + Send> StaysOnThread<CrossesThreads> for Kept {}
+    let _ = <ScriptValue as StaysOnThread<_>>::check_thread;
+    let _ = <TextValue as StaysOnThread<_>>::check_thread;
+};
+
 /// A string: its bytes, shared by every place that uses it.
 #[derive(Debug, Clone)]
 pub struct TextValue(Rc<TextBlock>);
