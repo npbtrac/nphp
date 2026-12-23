@@ -1371,6 +1371,10 @@ struct BlockCompiler {
     /// for, in a statement that only gives it that array
     /// ([`Self::compile_template`]).
     kept_array_slot: Option<u32>,
+    /// Where the last call copied with one `return`, of a variable of its
+    /// own, copies that variable, and the variable's slot
+    /// ([`Self::find_given_slot`]).
+    given_variable: Option<(usize, u32)>,
     /// [`BytecodeProgram::may_limit_time`], so far.
     may_limit_time: bool,
     /// The variables of the block being compiled that surely have a value
@@ -1532,6 +1536,41 @@ struct InlineBody {
     /// Its file, by index, when it calls one of nphp's own functions, or
     /// one by name, which follow the `strict_types` of the file.
     rule_file_index: Option<usize>,
+}
+
+impl InlineBody {
+    /// Whether each instruction is a `return` of the temporary value that
+    /// the one before it writes, which no jump leads past.
+    fn list_given_values(&self) -> Vec<bool> {
+        let mut given_items: Vec<bool> = (0..self.instruction_items.len())
+            .map(|body_index| {
+                let CodeInstruction::ReturnValue {
+                    return_operand: ValueOperand::SlotValue(return_slot),
+                } = self.instruction_items[body_index]
+                else {
+                    return false;
+                };
+                return_slot >= self.variable_count
+                    && body_index
+                        .checked_sub(1)
+                        .map(|before_index| self.instruction_items[before_index])
+                        .is_some_and(|before_instruction| {
+                            find_written_slot(before_instruction) == Some(return_slot)
+                                && change_target(before_instruction, return_slot).is_some()
+                        })
+            })
+            .collect();
+        for target_index in self
+            .instruction_items
+            .iter()
+            .filter_map(|&code_instruction| find_jump_target(code_instruction))
+        {
+            if let Some(is_given) = given_items.get_mut(target_index as usize) {
+                *is_given = false;
+            }
+        }
+        given_items
+    }
 }
 
 /// The default value of a parameter, for a call that is copied.
@@ -2987,7 +3026,7 @@ impl BlockCompiler {
             self.release_body_arrays(inline_body, slot_offset);
             return;
         }
-        self.emit_instruction(
+        let copy_index = self.emit_instruction(
             CodeInstruction::CopyValue {
                 target_slot,
                 source_operand: return_operand,
@@ -2995,6 +3034,12 @@ impl BlockCompiler {
             InstructionPlace::default(),
         );
         self.release_body_arrays(inline_body, slot_offset);
+        if let ValueOperand::SlotValue(return_slot) = return_operand
+            && return_slot >= slot_offset
+            && inline_body.released_slots.is_empty()
+        {
+            self.given_variable = Some((copy_index, return_slot));
+        }
     }
 
     /// The type a parameter's values are checked for, when it has one that
@@ -4187,13 +4232,15 @@ impl BlockCompiler {
         target_slot: u32,
     ) {
         let start_index = self.instruction_items.len();
-        // Where each instruction's copy starts: a `return` takes two.
+        let given_items = inline_body.list_given_values();
+        // Where each instruction's copy starts: a `return` takes two, or
+        // only its jump when the value is written where the call's goes.
         let mut copy_index = self.instruction_items.len() as u32;
         let mut copy_items = Vec::with_capacity(inline_body.instruction_items.len() + 1);
-        for code_instruction in &inline_body.instruction_items {
+        for (body_index, code_instruction) in inline_body.instruction_items.iter().enumerate() {
             copy_items.push(copy_index);
             copy_index += match code_instruction {
-                CodeInstruction::ReturnValue { .. } => 2,
+                CodeInstruction::ReturnValue { .. } if !given_items[body_index] => 2,
                 _ => 1,
             };
         }
@@ -4205,11 +4252,13 @@ impl BlockCompiler {
             inline_site,
             ..InstructionPlace::default()
         };
-        for (&code_instruction, &instruction_place) in inline_body
+        for (body_index, (&code_instruction, &instruction_place)) in inline_body
             .instruction_items
             .iter()
             .zip(&inline_body.place_items)
+            .enumerate()
         {
+            let is_given = given_items.get(body_index + 1) == Some(&true);
             let copy_place = InstructionPlace {
                 inline_site,
                 ..instruction_place
@@ -4217,13 +4266,15 @@ impl BlockCompiler {
             end_place = copy_place;
             match move_slots(code_instruction, copied_call) {
                 CodeInstruction::ReturnValue { return_operand } => {
-                    self.emit_instruction(
-                        CodeInstruction::CopyValue {
-                            target_slot,
-                            source_operand: return_operand,
-                        },
-                        copy_place,
-                    );
+                    if !given_items[body_index] {
+                        self.emit_instruction(
+                            CodeInstruction::CopyValue {
+                                target_slot,
+                                source_operand: return_operand,
+                            },
+                            copy_place,
+                        );
+                    }
                     self.emit_instruction(
                         CodeInstruction::JumpTo {
                             target_index: past_index,
@@ -4242,6 +4293,12 @@ impl BlockCompiler {
                         _ => self
                             .settle_check(moved_instruction)
                             .unwrap_or(moved_instruction),
+                    };
+                    let moved_instruction = if is_given {
+                        change_target(moved_instruction, target_slot)
+                            .expect("a value given at once has a target to change")
+                    } else {
+                        moved_instruction
                     };
                     let jump_index = self.emit_instruction(moved_instruction, copy_place);
                     if let Some(target_index) = find_jump_target(moved_instruction) {
@@ -4303,6 +4360,7 @@ impl BlockCompiler {
             call_target_items: Vec::new(),
             is_compiling_body: false,
             kept_array_slot: None,
+            given_variable: None,
             may_limit_time: false,
         }
     }
@@ -6293,10 +6351,37 @@ impl BlockCompiler {
                 let target_slot = self.allocate_temporary();
                 self.compile_into(script_expression, target_slot);
                 CompiledValue {
-                    value_operand: ValueOperand::SlotValue(target_slot),
+                    value_operand: ValueOperand::SlotValue(
+                        self.find_given_slot(script_expression, target_slot),
+                    ),
                     read_line: 0,
                 }
             }
+        }
+    }
+
+    /// Where the value of the expression just compiled into `target_slot`
+    /// is read: for a call copied there that ends with the copy of one of
+    /// the body's own variables (`return $label;`), that variable, which
+    /// nothing writes before the call runs again, and the copy goes.
+    fn find_given_slot(&mut self, script_expression: &ScriptExpression, target_slot: u32) -> u32 {
+        let last_index = self.instruction_items.len().wrapping_sub(1);
+        match (self.given_variable.take(), script_expression) {
+            (
+                Some((copy_index, given_slot)),
+                ScriptExpression::CallFunction { .. } | ScriptExpression::NamedCall(_),
+            ) if copy_index == last_index
+                && self.instruction_items[last_index]
+                    == (CodeInstruction::CopyValue {
+                        target_slot,
+                        source_operand: ValueOperand::SlotValue(given_slot),
+                    }) =>
+            {
+                self.instruction_items.pop();
+                self.place_items.pop();
+                given_slot
+            }
+            _ => target_slot,
         }
     }
 
