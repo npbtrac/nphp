@@ -15,8 +15,9 @@ use core::cell::Cell;
 #[cfg(not(nphp_runtime))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::array_blocks::ArrayValue;
 use crate::native_layout::MAX_TEXT_TOTAL;
-use crate::value_rules::{format_float, format_integer, pack_short_number};
+use crate::value_rules::{ValueView, format_float, format_integer, pack_short_number};
 
 /// A variable's or a temporary value's value.
 #[derive(Debug, Clone, Default)]
@@ -29,6 +30,23 @@ pub enum ScriptValue {
     IntegerNumber(i64),
     FloatNumber(f64),
     TextString(TextValue),
+    /// An array (epic 18), shared as a string is.
+    ArrayItems(ArrayValue),
+}
+
+impl ScriptValue {
+    /// The value as the rules see it; no value is `null`.
+    #[inline(always)]
+    pub fn view_value(&self) -> ValueView<'_> {
+        match self {
+            ScriptValue::NoValue | ScriptValue::NullValue => ValueView::NullValue,
+            ScriptValue::BooleanValue(boolean_value) => ValueView::BooleanValue(*boolean_value),
+            ScriptValue::IntegerNumber(integer_value) => ValueView::IntegerNumber(*integer_value),
+            ScriptValue::FloatNumber(float_value) => ValueView::FloatNumber(*float_value),
+            ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
+            ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
+        }
+    }
 }
 
 /// Nothing a script holds can be handed to another thread: the counts of
@@ -43,6 +61,7 @@ const _: () = {
     impl<Kept: ?Sized + Send> StaysOnThread<CrossesThreads> for Kept {}
     let _ = <ScriptValue as StaysOnThread<_>>::check_thread;
     let _ = <TextValue as StaysOnThread<_>>::check_thread;
+    let _ = <ArrayValue as StaysOnThread<_>>::check_thread;
 };
 
 /// A string: its bytes, shared by every place that uses it.
@@ -193,6 +212,12 @@ thread_local! {
     static THREAD_TEXT_BYTES: Cell<u64> = const { Cell::new(0) };
 }
 
+/// The bytes of the strings and arrays this thread holds.
+#[cfg(test)]
+pub fn count_thread_bytes() -> u64 {
+    THREAD_TEXT_BYTES.with(Cell::get)
+}
+
 /// A thread's spare bytes: given back when the thread ends.
 #[cfg(not(nphp_runtime))]
 struct SpareBytes(Cell<u64>);
@@ -292,6 +317,26 @@ fn release_text_bytes(text_length: u64) {
     if SPARE_TEXT_BYTES.try_with(release_spare).is_err() {
         give_back_text_bytes(text_length);
     }
+}
+
+/// Counts `byte_count` more bytes of arrays, as those of strings
+/// ([`reserve_text_bytes`]).
+#[cfg(not(nphp_runtime))]
+#[inline]
+pub fn reserve_block_bytes(byte_count: u64) -> bool {
+    let is_reserved = reserve_text_bytes(byte_count);
+    #[cfg(test)]
+    if is_reserved {
+        THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() + byte_count));
+    }
+    is_reserved
+}
+
+/// Gives back the bytes of a freed array.
+#[cfg(not(nphp_runtime))]
+#[inline]
+pub fn release_block_bytes(byte_count: u64) {
+    release_text_bytes(byte_count);
 }
 
 /// Gives `byte_count` spare bytes back to both counts.
@@ -686,6 +731,7 @@ impl TextValue {
         true
     }
 
+    #[inline]
     pub fn find_bytes(&self) -> &[u8] {
         self.0.find_bytes()
     }
@@ -704,6 +750,12 @@ impl TextValue {
             }
             _ => false,
         }
+    }
+
+    /// Where the string is in memory, as an array keeps it of a key.
+    #[inline(always)]
+    pub fn find_address(&self) -> u64 {
+        Rc::as_ptr(&self.0) as u64
     }
 
     /// Whether both are the same string in memory, so that copying one
@@ -946,12 +998,13 @@ impl TextValue {
 
     /// The bytes of the strings this thread holds.
     #[cfg(test)]
-    fn count_thread_bytes() -> u64 {
+    pub fn count_thread_bytes() -> u64 {
         THREAD_TEXT_BYTES.with(Cell::get)
     }
 }
 
 impl TextBlock {
+    #[inline]
     fn find_bytes(&self) -> &[u8] {
         match self {
             TextBlock::ShortText {

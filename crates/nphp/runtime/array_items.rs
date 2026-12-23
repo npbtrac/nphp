@@ -1,0 +1,466 @@
+//! What the arrays of a compiled program hold
+//! (`src/array_blocks.rs`): the program's cells, and the blocks of its
+//! heap. Code from `eval` in the program works on the same arrays.
+
+use crate::array_blocks::{ArrayValue, ArrayView};
+use crate::native_layout::{
+    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG,
+    TEXT_TAG, UNSET_TAG,
+};
+use crate::text_heap::{self, TextBlock};
+use crate::value_cells::{
+    ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell,
+};
+use crate::value_rules::{NumberValue, ValueView};
+
+/// A value in an array: a cell, which holds its string or its array.
+#[repr(transparent)]
+pub struct ItemValue(ValueCell);
+
+impl ItemValue {
+    pub const NO_VALUE: ItemValue = ItemValue(ValueCell {
+        cell_payload: 0,
+        cell_tag: UNSET_TAG as u64,
+    });
+    pub const NULL_VALUE: ItemValue = ItemValue(ValueCell {
+        cell_payload: 0,
+        cell_tag: NULL_TAG as u64,
+    });
+
+    /// A copy of a cell's value.
+    ///
+    /// # Safety
+    /// The cell has a value.
+    #[allow(dead_code)]
+    pub unsafe fn copy_from(value_cell: *const ValueCell) -> ItemValue {
+        let mut item_value = ItemValue::NO_VALUE;
+        // Safety: the caller's promise.
+        unsafe { copy_cell(&mut item_value.0, value_cell) };
+        item_value
+    }
+
+    /// The cell, which now holds the value's use.
+    #[allow(dead_code)]
+    pub fn into_cell(self) -> ValueCell {
+        let value_cell = ValueCell {
+            cell_payload: self.0.cell_payload,
+            cell_tag: self.0.cell_tag,
+        };
+        core::mem::forget(self);
+        value_cell
+    }
+
+    /// The value a cell holds the use of, which this takes.
+    ///
+    /// # Safety
+    /// The cell holds a value of its own, and isn't used as such again.
+    #[allow(dead_code)]
+    pub unsafe fn take_cell(value_cell: ValueCell) -> ItemValue {
+        ItemValue(value_cell)
+    }
+
+    #[allow(dead_code)]
+    pub fn find_cell(&self) -> *const ValueCell {
+        &self.0
+    }
+
+    #[allow(dead_code)]
+    pub fn find_cell_mut(&mut self) -> *mut ValueCell {
+        &mut self.0
+    }
+
+    #[inline(always)]
+    pub fn is_unset(&self) -> bool {
+        read_tag(&self.0) == UNSET_TAG
+    }
+
+    /// Whether it is a string or an array.
+    #[inline(always)]
+    pub fn is_block(&self) -> bool {
+        read_tag(&self.0) >= TEXT_TAG
+    }
+
+    #[inline(always)]
+    pub fn view_value(&self) -> ValueView<'_> {
+        // Safety: the cell is a value's, which lives as long as `self`.
+        unsafe { view_cell(&self.0) }
+    }
+
+    pub fn view_array(&self) -> Option<ArrayView<'_>> {
+        match self.view_value() {
+            ValueView::ArrayItems(array_view) => Some(array_view),
+            _ => None,
+        }
+    }
+
+    /// The array it is; the value itself when it is none.
+    pub fn take_array(self) -> Result<ArrayValue, ItemValue> {
+        if read_tag(&self.0) != ARRAY_TAG {
+            return Err(self);
+        }
+        // Safety: the tag says the payload is an array's block, whose use
+        // goes with it.
+        Ok(unsafe { ArrayValue::from_address(self.into_cell().cell_payload) })
+    }
+
+    pub fn create_array(array_value: ArrayValue) -> ItemValue {
+        ItemValue(ValueCell {
+            cell_payload: array_value.into_address(),
+            cell_tag: u64::from(ARRAY_TAG),
+        })
+    }
+
+    /// Takes another value's place.
+    #[inline(always)]
+    pub fn write_over(&mut self, new_value: ItemValue) {
+        let old_value = core::mem::replace(self, new_value);
+        drop(old_value);
+    }
+
+    #[inline(always)]
+    pub fn create_number(number_value: NumberValue) -> ItemValue {
+        let (cell_payload, cell_tag) = match number_value {
+            NumberValue::IntegerNumber(integer_value) => (integer_value as u64, INTEGER_TAG),
+            NumberValue::FloatNumber(float_value) => (float_value.to_bits(), FLOAT_TAG),
+        };
+        ItemValue(ValueCell {
+            cell_payload,
+            cell_tag: u64::from(cell_tag),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn create_boolean(boolean_value: bool) -> ItemValue {
+        ItemValue(ValueCell {
+            cell_payload: 0,
+            cell_tag: u64::from(FALSE_TAG + u8::from(boolean_value)),
+        })
+    }
+
+    /// A string of at most `most_length` bytes, which `fill_bytes` writes
+    /// and says how many there are; `None` past a memory limit.
+    pub fn create_filled(
+        most_length: usize,
+        fill_bytes: impl FnOnce(&mut [u8]) -> usize,
+    ) -> Option<ItemValue> {
+        // Safety: the program's only heap state; the new block has room
+        // for `most_length` bytes, and its length is at most that.
+        unsafe {
+            let text_block = text_heap::allocate_text(find_heap_state(), most_length as u64);
+            if text_block.is_null() {
+                return None;
+            }
+            let text_bytes = core::slice::from_raw_parts_mut(
+                text_heap::find_text_bytes(text_block),
+                most_length,
+            );
+            (*text_block).text_length = fill_bytes(text_bytes).min(most_length) as u64;
+            Some(ItemValue(KeyText(text_block).into_cell()))
+        }
+    }
+
+    /// `.=` on a string: `false` past a memory limit.
+    pub fn append_text(&mut self, added_bytes: &[u8]) -> bool {
+        if read_tag(&self.0) != TEXT_TAG {
+            return false;
+        }
+        // Safety: the tag says the payload is a live block; one used once
+        // is this cell's alone, and a grown one has room for both.
+        unsafe {
+            let text_block = self.0.cell_payload as *mut TextBlock;
+            let text_length = (*text_block).text_length as usize;
+            let joined_length = text_length + added_bytes.len();
+            if (*text_block).reference_count == 1 {
+                let grown_block =
+                    text_heap::grow_text(find_heap_state(), text_block, joined_length as u64);
+                if !grown_block.is_null() {
+                    core::ptr::copy_nonoverlapping(
+                        added_bytes.as_ptr(),
+                        text_heap::find_text_bytes(grown_block).add(text_length),
+                        added_bytes.len(),
+                    );
+                    self.0.cell_payload = grown_block as u64;
+                    return true;
+                }
+            }
+            let held_bytes =
+                core::slice::from_raw_parts(text_heap::find_text_bytes(text_block), text_length);
+            let joined_item = ItemValue::create_filled(joined_length, |joined_bytes| {
+                joined_bytes[..text_length].copy_from_slice(held_bytes);
+                joined_bytes[text_length..].copy_from_slice(added_bytes);
+                joined_length
+            });
+            match joined_item {
+                Some(joined_item) => {
+                    *self = joined_item;
+                    true
+                }
+                None => false,
+            }
+        }
+    }
+
+    /// `$text[<offset>] = <byte>` on a string: `false` past a memory limit.
+    pub fn write_character(&mut self, byte_offset: usize, text_byte: u8) -> bool {
+        if read_tag(&self.0) != TEXT_TAG {
+            return false;
+        }
+        // Safety: the cell holds a string, whose block is now its own and
+        // long enough.
+        unsafe {
+            let text_block = own_text(&mut self.0, byte_offset as u64 + 1);
+            if text_block.is_null() {
+                return false;
+            }
+            *text_heap::find_text_bytes(text_block).add(byte_offset) = text_byte;
+        }
+        true
+    }
+
+    /// The array it is, to change.
+    pub fn find_array_mut(&mut self) -> Option<&mut ArrayValue> {
+        // Safety: the tag says the payload is an array's block: as an
+        // [`ArrayValue`], which is that address and nothing else.
+        (read_tag(&self.0) == ARRAY_TAG)
+            .then(|| unsafe { &mut *(&raw mut self.0.cell_payload as *mut ArrayValue) })
+    }
+}
+
+/// The string of a cell, made the cell's alone (a copy, when other places
+/// use it) and at least `needed_length` bytes long, with spaces after its
+/// own; null, with the string as it was, when there is no memory.
+///
+/// # Safety
+/// The cell holds a string.
+pub unsafe fn own_text(value_cell: *mut ValueCell, needed_length: u64) -> *mut TextBlock {
+    // Safety: the cell's block is live; a grown or new block holds the
+    // larger of the two lengths, so every byte written is inside it.
+    unsafe {
+        let text_block = (*value_cell).cell_payload as *mut TextBlock;
+        let text_length = (*text_block).text_length;
+        let is_alone = (*text_block).reference_count == 1;
+        if is_alone && needed_length <= text_length {
+            return text_block;
+        }
+        let mut owned_block = core::ptr::null_mut();
+        if is_alone {
+            owned_block = text_heap::grow_text(find_heap_state(), text_block, needed_length);
+        }
+        if owned_block.is_null() {
+            owned_block =
+                text_heap::allocate_text(find_heap_state(), text_length.max(needed_length));
+            if owned_block.is_null() {
+                return owned_block;
+            }
+            core::ptr::copy_nonoverlapping(
+                text_heap::find_text_bytes(text_block),
+                text_heap::find_text_bytes(owned_block),
+                text_length as usize,
+            );
+            release_value(value_cell);
+        }
+        if needed_length > text_length {
+            core::ptr::write_bytes(
+                text_heap::find_text_bytes(owned_block).add(text_length as usize),
+                b' ',
+                (needed_length - text_length) as usize,
+            );
+        }
+        (*value_cell).cell_payload = owned_block as u64;
+        owned_block
+    }
+}
+
+impl Clone for ItemValue {
+    #[inline(always)]
+    fn clone(&self) -> ItemValue {
+        // Safety: the cell is a value's.
+        unsafe { ItemValue::copy_from(&self.0) }
+    }
+}
+
+impl Drop for ItemValue {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // Safety: the cell's use of its block ends with it.
+        unsafe { release_value(&mut self.0) };
+    }
+}
+
+/// An array's key that is a string: one use of its block.
+#[repr(transparent)]
+pub struct KeyText(*mut TextBlock);
+
+impl KeyText {
+    /// One more use of a string's block.
+    ///
+    /// # Safety
+    /// The block is live.
+    #[allow(dead_code)]
+    pub unsafe fn share_block(text_block: *mut TextBlock) -> KeyText {
+        // Safety: the caller's promise.
+        unsafe { text_heap::retain_text(text_block) };
+        KeyText(text_block)
+    }
+
+    /// A string of its own; `None` past a memory limit.
+    pub fn create_text(text_bytes: &[u8]) -> Option<KeyText> {
+        // Safety: the program's only heap state; the new block has room
+        // for the bytes.
+        unsafe {
+            let text_block = text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64);
+            if text_block.is_null() {
+                return None;
+            }
+            core::ptr::copy_nonoverlapping(
+                text_bytes.as_ptr(),
+                text_heap::find_text_bytes(text_block),
+                text_bytes.len(),
+            );
+            Some(KeyText(text_block))
+        }
+    }
+
+    #[inline(always)]
+    pub fn find_bytes(&self) -> &[u8] {
+        // Safety: the block is live as long as this use of it.
+        unsafe {
+            core::slice::from_raw_parts(
+                text_heap::find_text_bytes(self.0),
+                (*self.0).text_length as usize,
+            )
+        }
+    }
+
+    /// The string as a value: this use of its block is the cell's.
+    #[allow(dead_code)]
+    pub fn into_cell(self) -> ValueCell {
+        let value_cell = ValueCell {
+            cell_payload: self.0 as u64,
+            cell_tag: u64::from(TEXT_TAG),
+        };
+        core::mem::forget(self);
+        value_cell
+    }
+}
+
+impl Clone for KeyText {
+    fn clone(&self) -> KeyText {
+        // Safety: the block is live as long as this use of it.
+        unsafe { KeyText::share_block(self.0) }
+    }
+}
+
+impl Drop for KeyText {
+    fn drop(&mut self) {
+        // Safety: this use of the block ends.
+        unsafe { text_heap::release_text(find_heap_state(), self.0) };
+    }
+}
+
+/// The string an array keeps of a key; `None` past a memory limit.
+#[allow(dead_code)]
+pub fn create_text_key(key_bytes: &[u8]) -> Option<KeyText> {
+    KeyText::create_text(key_bytes)
+}
+
+/// Memory for an array, counted against the memory limit; null past it.
+pub fn allocate_bytes(byte_count: usize) -> *mut u8 {
+    let heap_state = find_heap_state();
+    let byte_count = byte_count as u64;
+    if byte_count > MAX_TEXT_TOTAL - heap_state.live_bytes
+        || !crate::script_memory::check_memory(byte_count)
+    {
+        return core::ptr::null_mut();
+    }
+    // Safety: the program's only heap state; at most MAX_TEXT_TOTAL bytes.
+    let block_address = unsafe { text_heap::take_block(heap_state, byte_count) };
+    if !block_address.is_null() {
+        heap_state.live_bytes += byte_count;
+        crate::script_memory::update_stack_limit();
+    }
+    block_address
+}
+
+/// Memory of [`allocate_bytes`] made larger, with its bytes; null, with
+/// the memory as it was, past the limit.
+pub fn resize_bytes(block_address: *mut u8, old_count: usize, new_count: usize) -> *mut u8 {
+    let heap_state = find_heap_state();
+    let added_count = (new_count - old_count) as u64;
+    if added_count > MAX_TEXT_TOTAL - heap_state.live_bytes
+        || !crate::script_memory::check_memory(added_count)
+    {
+        return core::ptr::null_mut();
+    }
+    // Safety: the array's own block, which it uses no more at its old
+    // address.
+    let new_address = unsafe {
+        text_heap::extend_block(
+            heap_state,
+            block_address,
+            old_count as u64,
+            new_count as u64,
+        )
+    };
+    if !new_address.is_null() {
+        heap_state.live_bytes += added_count;
+        crate::script_memory::update_stack_limit();
+    }
+    new_address
+}
+
+/// Takes back memory of [`allocate_bytes`].
+///
+/// # Safety
+/// It is such memory, for `byte_count` bytes, and nothing uses it any more.
+pub unsafe fn release_bytes(block_address: *mut u8, byte_count: usize) {
+    let heap_state = find_heap_state();
+    heap_state.live_bytes -= byte_count as u64;
+    // Safety: the caller's promise.
+    unsafe { text_heap::give_block(heap_state, block_address, byte_count as u64) };
+    crate::script_memory::update_stack_limit();
+}
+
+/// What this run's hashes start from: numbers nobody outside knows,
+/// picked by the first table.
+#[inline(always)]
+pub fn find_hash_seed() -> (u64, u64) {
+    // Safety: the field is the program's own; all zeros is no seed yet.
+    let hash_seed = unsafe { *(HASH_SEED_ADDRESS as *const (u64, u64)) };
+    if hash_seed.1 == 0 {
+        return pick_hash_seed();
+    }
+    hash_seed
+}
+
+#[cold]
+#[inline(never)]
+fn pick_hash_seed() -> (u64, u64) {
+    let mut seed_numbers = [0u64; 2];
+    let mut call_result: i64 = 318;
+    // Safety: `getrandom` writes at most the 16 bytes of the array.
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") call_result,
+            in("rdi") seed_numbers.as_mut_ptr(),
+            in("rsi") 16u64,
+            in("rdx") 0u64,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    if call_result != 16 {
+        // An old Linux: the processor's counter and the stack's place,
+        // which Linux picks for each run.
+        // Safety: every x86-64 processor has the counter.
+        let clock_count = unsafe { core::arch::x86_64::_rdtsc() };
+        seed_numbers[0] = clock_count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        seed_numbers[1] = (&raw const seed_numbers as u64) ^ clock_count.rotate_left(32);
+    }
+    let hash_seed = (seed_numbers[0], seed_numbers[1] | 1);
+    // Safety: the field is the program's own.
+    unsafe { *(HASH_SEED_ADDRESS as *mut (u64, u64)) = hash_seed };
+    hash_seed
+}

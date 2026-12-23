@@ -6,14 +6,16 @@
 //! they run already made.
 
 use super::{
-    ArithmeticOperator, CharacterKey, CodeInstruction, ComparedValue, ComparisonOperator,
-    MAX_CHAIN_SLOTS, PartOperand, RandomSource, RunInstruction, ScriptValue, SmallStep,
-    StepDirection, ValueOperand, add_slot_numbers, add_to_slot, append_known_part,
-    compare_joined_text, compare_present_cells, compare_text_values, compute_all_integers,
-    compute_floats, copy_constant_into, create_jump_mask, create_number_value, divide_number,
+    ArithmeticOperator, CharacterKey, CodeInstruction, ComparedValue, ComparisonOperator, KnownKey,
+    MAX_CHAIN_SLOTS, OffsetReadKind, PartOperand, RandomSource, RunInstruction, ScriptValue,
+    SmallStep, StepDirection, StoredOperand, ValueOperand, add_slot_numbers, add_to_slot,
+    append_known_part, append_number, compare_joined_text, compare_present_cells,
+    compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
+    count_slot_items, create_jump_mask, create_number_value, divide_number, find_slot_append,
     format_integer, is_jump_taken, join_known_parts, join_number_into, read_character_into,
-    read_character_of, read_digit_text, read_whole_value, take_remainder, write_joined_text,
-    write_known_character,
+    read_character_of, read_digit_text, read_known_item, read_list_number, read_slot_item,
+    read_whole_value, run_item_quickly, take_remainder, write_joined_text, write_known_character,
+    write_known_item,
 };
 use crate::php_messages::NoticeList;
 use crate::value_rules::{
@@ -34,6 +36,57 @@ enum NumberStep {
     /// A step of strings, constants or several comparisons, run by a
     /// function outside the loop ([`run_aside_step`]).
     RunAside,
+    /// A step that makes, reads or writes an array ([`run_item_quickly`]).
+    RunItem,
+    /// [`RunInstruction::ReadKnownItem`].
+    ReadKnownItem {
+        read_kind: OffsetReadKind,
+        target_slot: u16,
+        container_slot: u16,
+        known_key: KnownKey,
+    },
+    /// [`RunInstruction::WriteKnownItem`].
+    WriteKnownItem {
+        is_moved: bool,
+        container_slot: u16,
+        known_key: KnownKey,
+        stored_operand: StoredOperand,
+    },
+    /// `target = $container[$key]`, of an array or a string.
+    ReadSlotItem {
+        read_kind: OffsetReadKind,
+        target_slot: u16,
+        container_slot: u16,
+        key_slot: u16,
+    },
+    /// `$container[] = $source`: past its key.
+    AppendSlot {
+        is_moved: bool,
+        container_slot: u16,
+        stored_operand: StoredOperand,
+    },
+    /// Two steps in one ([`join_number_steps`]): `$left + $right`, a
+    /// temporary value, then `$container[] =` it.
+    AddThenAppend {
+        container_slot: u16,
+        target_slot: u16,
+        left_slot: u16,
+        right_slot: u16,
+    },
+    /// `$first_target = $container[$key]`, then `$second_target =
+    /// $second_left + $first_target`.
+    ReadThenAdd {
+        container_slot: u16,
+        key_slot: u16,
+        first_target: u16,
+        second_target: u16,
+        second_left: u16,
+    },
+    /// [`RunInstruction::CountSlot`].
+    CountSlot {
+        target_slot: u16,
+        source_slot: u16,
+    },
     RandomFrom {
         target_slot: u16,
         low_value: i64,
@@ -239,6 +292,11 @@ enum NumberStep {
     TakeConstant {
         target_slot: u16,
         constant_index: u32,
+    },
+    /// `target = NAME`, a constant read before.
+    TakeCached {
+        target_slot: u16,
+        cache_index: u32,
     },
     /// `target = $container[<offset>]`.
     ReadCharacter {
@@ -619,6 +677,18 @@ fn create_number_step(
     }
 }
 
+/// The index of the step after one of arrays, past the keys it reads.
+fn find_item_end(run_instruction: &RunInstruction, step_index: usize) -> usize {
+    let key_count = match *run_instruction {
+        RunInstruction::ItemStep(
+            CodeInstruction::ReadPath { key_count, .. }
+            | CodeInstruction::ChangePath { key_count, .. },
+        ) => key_count as usize,
+        _ => 0,
+    };
+    step_index + 1 + key_count
+}
+
 /// Whether [`run_aside_step`] knows a step.
 fn is_aside_step(run_instruction: &RunInstruction) -> bool {
     matches!(
@@ -626,7 +696,6 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
         RunInstruction::CopyConstant { .. }
             | RunInstruction::CopyConstantTo { .. }
             | RunInstruction::JoinParts { .. }
-            | RunInstruction::ReadCharacterSlot { .. }
             | RunInstruction::WriteCharacter { .. }
             | RunInstruction::NotSlot { .. }
             | RunInstruction::AddConstant { .. }
@@ -650,6 +719,69 @@ fn find_number_step(
     let find_index = |target_index: u32| target_index.wrapping_sub(first_index);
     let next_index = find_index(step_index as u32 + 1);
     Some(match *step_items.get(step_index)? {
+        RunInstruction::ItemStep(_) => {
+            if let Some((container_slot, stored_operand, is_moved)) =
+                find_slot_append(step_items, step_index)
+                && let Some([container_slot]) = find_slots([container_slot])
+            {
+                return Some(NumberStep::AppendSlot {
+                    is_moved,
+                    container_slot,
+                    stored_operand,
+                });
+            }
+            NumberStep::RunItem
+        }
+        RunInstruction::ReadKnownItem {
+            target_slot,
+            container_slot,
+            known_key,
+            read_kind,
+        } => {
+            let [target_slot, container_slot] = find_slots([target_slot, container_slot])?;
+            NumberStep::ReadKnownItem {
+                read_kind,
+                target_slot,
+                container_slot,
+                known_key,
+            }
+        }
+        RunInstruction::WriteKnownItem {
+            container_slot,
+            known_key,
+            stored_operand,
+            is_moved,
+        } => NumberStep::WriteKnownItem {
+            is_moved,
+            container_slot: find_slots([container_slot])?[0],
+            known_key,
+            stored_operand,
+        },
+        RunInstruction::ReadCharacterSlot {
+            target_slot,
+            container_slot,
+            offset_slot,
+            read_kind,
+        } => {
+            let [target_slot, container_slot, key_slot] =
+                find_slots([target_slot, container_slot, offset_slot])?;
+            NumberStep::ReadSlotItem {
+                read_kind,
+                target_slot,
+                container_slot,
+                key_slot,
+            }
+        }
+        RunInstruction::CountSlot {
+            target_slot,
+            source_slot,
+        } => {
+            let [target_slot, source_slot] = find_slots([target_slot, source_slot])?;
+            NumberStep::CountSlot {
+                target_slot,
+                source_slot,
+            }
+        }
         // A string that the next step adds to.
         RunInstruction::CopyConstant {
             target_slot,
@@ -815,6 +947,24 @@ fn find_number_step(
                 variable_slot: find_slots([variable_slot])?[0],
             }
         }
+        // The copy it does when there is no value is the next step too.
+        RunInstruction::CopyIfMissing {
+            checked_slot,
+            present_index,
+            ..
+        } if present_index as usize > step_index => NumberStep::JumpPresent {
+            checked_slot: find_slots([checked_slot])?[0],
+            present_index: find_index(present_index),
+            missing_index: next_index,
+        },
+        RunInstruction::ReadCached {
+            target_slot,
+            cache_index,
+            ..
+        } => NumberStep::TakeCached {
+            target_slot: find_slots([target_slot])?[0],
+            cache_index,
+        },
         RunInstruction::JumpIfPresent {
             checked_slot,
             jump_when,
@@ -1486,10 +1636,17 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
     matches!(
         number_step,
         NumberStep::CompareText
+            | NumberStep::RunItem
+            | NumberStep::AppendSlot { .. }
+            | NumberStep::ReadKnownItem { .. }
+            | NumberStep::WriteKnownItem { .. }
+            | NumberStep::ReadSlotItem { .. }
+            | NumberStep::CountSlot { .. }
             | NumberStep::NotSlot { .. }
             | NumberStep::JoinParts { .. }
             | NumberStep::AppendPart { .. }
             | NumberStep::TakeConstant { .. }
+            | NumberStep::TakeCached { .. }
             | NumberStep::ReadCharacter { .. }
             | NumberStep::JumpEqualCharacter { .. }
             | NumberStep::ComputeTurned { .. }
@@ -1598,11 +1755,40 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             left_slot,
             right_slot,
         } => {
+            if let Some(&NumberStep::AppendSlot {
+                is_moved: true,
+                container_slot,
+                stored_operand: StoredOperand::SlotValue(source_slot),
+            }) = number_steps.get(next_index)
+                && source_slot == u32::from(target_slot)
+            {
+                return Some(NumberStep::AddThenAppend {
+                    container_slot,
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                });
+            }
             let (second_target, second_left) = find_addition(next_index, target_slot)?;
             NumberStep::AddThenAdd {
                 first_target: target_slot,
                 left_slot,
                 right_slot,
+                second_target,
+                second_left,
+            }
+        }
+        NumberStep::ReadSlotItem {
+            read_kind: OffsetReadKind::PlainRead,
+            target_slot,
+            container_slot,
+            key_slot,
+        } => {
+            let (second_target, second_left) = find_addition(next_index, target_slot)?;
+            NumberStep::ReadThenAdd {
+                container_slot,
+                key_slot,
+                first_target: target_slot,
                 second_target,
                 second_left,
             }
@@ -2120,6 +2306,9 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
             | NumberStep::AddTwiceTo { .. }
             | NumberStep::CopyTwoSlots { .. } => step_index + 2,
             NumberStep::AddChain { slot_count, .. } => step_index + slot_count as usize - 1,
+            NumberStep::RunItem | NumberStep::AppendSlot { .. } => step_items
+                .get(step_index)
+                .map_or(step_index, |step_item| find_item_end(step_item, step_index)),
             NumberStep::AddTwice { next_index, .. }
             | NumberStep::CopyNumber { next_index, .. }
             | NumberStep::CopySlot { next_index, .. }
@@ -2201,6 +2390,8 @@ fn compute_other_values(
 struct AsideSource<'run> {
     step_items: &'run [RunInstruction],
     constant_values: &'run [ScriptValue],
+    /// The constants the script read before, by their place.
+    cached_items: &'run [Option<ScriptValue>],
     /// [`NumberProgram::first_index`].
     first_index: usize,
 }
@@ -2267,6 +2458,66 @@ fn run_aside_step(
             )
             .then_some(step_index + 1);
         }
+        RunInstruction::ReadKnownItem {
+            target_slot,
+            container_slot,
+            known_key,
+            read_kind,
+        } => {
+            return read_known_item(
+                slot_cells,
+                constant_values,
+                [target_slot, container_slot],
+                (known_key, read_kind),
+            )
+            .then_some(step_index + 1);
+        }
+        RunInstruction::WriteKnownItem {
+            container_slot,
+            known_key,
+            stored_operand,
+            is_moved,
+        } => {
+            return write_known_item(
+                slot_cells,
+                constant_values,
+                (container_slot, known_key),
+                (stored_operand, is_moved),
+            )
+            .then_some(step_index + 1);
+        }
+        RunInstruction::CountSlot {
+            target_slot,
+            source_slot,
+        } => {
+            return count_slot_items(slot_cells, [target_slot, source_slot])
+                .then_some(step_index + 1);
+        }
+        RunInstruction::ItemStep(_) => {
+            return run_item_quickly(
+                slot_cells,
+                constant_values,
+                aside_source.step_items,
+                own_index,
+            )
+            .map(|next_index| next_index - aside_source.first_index);
+        }
+        RunInstruction::ReadCharacterAt { container_slot, .. }
+        | RunInstruction::ReadCharacterSlot { container_slot, .. }
+        | RunInstruction::WriteCharacter { container_slot, .. }
+            if matches!(
+                slot_cells[container_slot as usize],
+                ScriptValue::ArrayItems(_)
+            ) =>
+        {
+            return run_item_quickly(
+                slot_cells,
+                constant_values,
+                aside_source.step_items,
+                own_index,
+            )
+            .map(|next_index| next_index - aside_source.first_index);
+        }
         RunInstruction::ReadCharacterSlot {
             target_slot,
             container_slot,
@@ -2283,6 +2534,7 @@ fn run_aside_step(
             container_slot,
             character_key,
             stored_operand,
+            ..
         } => {
             return write_known_character(
                 slot_cells,
@@ -2544,6 +2796,25 @@ fn compute_aside(
     Some(())
 }
 
+/// The value of a constant read before, once more in a slot
+/// ([`NumberStep::TakeCached`]): `false` for one still to be found.
+#[inline(never)]
+fn take_cached(
+    slot_cells: &mut [ScriptValue],
+    cached_items: &[Option<ScriptValue>],
+    target_slot: u16,
+    cache_index: u32,
+) -> bool {
+    let (Some(target_cell), Some(Some(cached_value))) = (
+        slot_cells.get_mut(usize::from(target_slot)),
+        cached_items.get(cache_index as usize),
+    ) else {
+        return false;
+    };
+    *target_cell = cached_value.clone();
+    true
+}
+
 /// A constant into a variable that the next step adds to
 /// ([`NumberStep::TakeConstant`]).
 #[inline(never)]
@@ -2640,7 +2911,11 @@ fn cast_slot_value(
             let target_value = slot_cells.get_mut(usize::from(target_slot))?;
             return write_joined_text(target_value, &[text_bytes], text_bytes.len()).then_some(());
         }
-        (CastKind::TextBytes, _) => return None,
+        (CastKind::TextBytes | CastKind::ArrayItems | CastKind::OwnKey, _) => return None,
+        (CastKind::JoinedPart, ScriptValue::TextString(_) | ScriptValue::IntegerNumber(_)) => {
+            source_value.clone()
+        }
+        (CastKind::JoinedPart, _) => return None,
         (_, other_value) => {
             let whole_number = match other_value {
                 ScriptValue::NullValue => 0,
@@ -2745,7 +3020,11 @@ pub(super) fn run_number_steps<'run>(
     slot_cells: &mut [ScriptValue],
     random_source: &mut RandomSource,
     (program_list, block_index): (&NumberProgramList, usize),
-    (step_items, constant_values): (&'run [RunInstruction], &[ScriptValue]),
+    (step_items, constant_values, cached_items): (
+        &'run [RunInstruction],
+        &[ScriptValue],
+        &[Option<ScriptValue>],
+    ),
     start_index: u32,
 ) -> &'run [RunInstruction] {
     let number_program = program_list.find_program(block_index, step_items);
@@ -2762,6 +3041,7 @@ pub(super) fn run_number_steps<'run>(
         &AsideSource {
             step_items,
             constant_values,
+            cached_items,
             first_index: number_program.first_index as usize,
         },
     );
@@ -2912,6 +3192,18 @@ fn turn_number_steps<const IS_WIDE: bool>(
         macro_rules! run_aside {
             () => {{
                 step_index = unwrap_number!(run_aside_step(slot_cells, aside_source, step_index));
+                continue 'step_loop;
+            }};
+        }
+        /// The step as [`run_item_quickly`] does it, or out of the loop.
+        macro_rules! run_item {
+            () => {{
+                step_index = unwrap_number!(run_item_quickly(
+                    slot_cells,
+                    aside_source.constant_values,
+                    aside_source.step_items,
+                    step_index + aside_source.first_index,
+                )) - aside_source.first_index;
                 continue 'step_loop;
             }};
         }
@@ -3617,6 +3909,19 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     break;
                 }
             }
+            NumberStep::TakeCached {
+                target_slot,
+                cache_index,
+            } if IS_WIDE => {
+                if !take_cached(
+                    slot_cells,
+                    aside_source.cached_items,
+                    target_slot,
+                    cache_index,
+                ) {
+                    break;
+                }
+            }
             NumberStep::TakeConstant {
                 target_slot,
                 constant_index,
@@ -3636,6 +3941,129 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     [u32::from(target_slot), u32::from(container_slot)],
                     i64::from(offset_value),
                 ) {
+                    run_item!()
+                }
+            }
+            NumberStep::RunItem if IS_WIDE => run_item!(),
+            NumberStep::AppendSlot {
+                container_slot,
+                stored_operand,
+                ..
+            } if IS_WIDE => {
+                let source_value = match stored_operand {
+                    StoredOperand::SlotValue(source_slot) => slot_cells.get(source_slot as usize),
+                    StoredOperand::ConstantItem(constant_index) => {
+                        aside_source.constant_values.get(constant_index as usize)
+                    }
+                };
+                if let Some(&ScriptValue::IntegerNumber(source_number)) = source_value
+                    && append_number(slot_cells, container_slot, source_number)
+                {
+                    step_index += 2;
+                    continue 'step_loop;
+                }
+                run_item!()
+            }
+            NumberStep::AddThenAppend {
+                container_slot,
+                target_slot,
+                left_slot,
+                right_slot,
+            } if IS_WIDE => {
+                if let Some(&ScriptValue::IntegerNumber(left_number)) =
+                    slot_cells.get(usize::from(left_slot))
+                    && let Some(&ScriptValue::IntegerNumber(right_number)) =
+                        slot_cells.get(usize::from(right_slot))
+                    && let Some(new_number) = left_number.checked_add(right_number)
+                    && append_number(slot_cells, container_slot, new_number)
+                {
+                    step_index += 3;
+                    continue 'step_loop;
+                }
+                compute_slots!(
+                    AddOperator,
+                    [target_slot, left_slot, right_slot],
+                    i64::checked_add,
+                    +
+                );
+            }
+            NumberStep::ReadThenAdd {
+                container_slot,
+                key_slot,
+                first_target,
+                second_target,
+                second_left,
+            } if IS_WIDE => {
+                if let Some(found_number) = read_list_number(slot_cells, [container_slot, key_slot])
+                {
+                    write_whole!(first_target, found_number);
+                    add_then!(found_number, second_target, second_left, step_index + 1);
+                }
+                if !read_slot_item(
+                    slot_cells,
+                    [
+                        u32::from(first_target),
+                        u32::from(container_slot),
+                        u32::from(key_slot),
+                    ],
+                    OffsetReadKind::PlainRead,
+                ) {
+                    run_aside!()
+                }
+            }
+            NumberStep::ReadKnownItem {
+                read_kind,
+                target_slot,
+                container_slot,
+                known_key,
+            } if IS_WIDE => {
+                if !read_known_item(
+                    slot_cells,
+                    aside_source.constant_values,
+                    [u32::from(target_slot), u32::from(container_slot)],
+                    (known_key, read_kind),
+                ) {
+                    break;
+                }
+            }
+            NumberStep::WriteKnownItem {
+                is_moved,
+                container_slot,
+                known_key,
+                stored_operand,
+            } if IS_WIDE => {
+                if !write_known_item(
+                    slot_cells,
+                    aside_source.constant_values,
+                    (u32::from(container_slot), known_key),
+                    (stored_operand, is_moved),
+                ) {
+                    break;
+                }
+            }
+            NumberStep::ReadSlotItem {
+                read_kind,
+                target_slot,
+                container_slot,
+                key_slot,
+            } if IS_WIDE => {
+                if !read_slot_item(
+                    slot_cells,
+                    [
+                        u32::from(target_slot),
+                        u32::from(container_slot),
+                        u32::from(key_slot),
+                    ],
+                    read_kind,
+                ) {
+                    run_aside!()
+                }
+            }
+            NumberStep::CountSlot {
+                target_slot,
+                source_slot,
+            } if IS_WIDE => {
+                if !count_slot_items(slot_cells, [u32::from(target_slot), u32::from(source_slot)]) {
                     break;
                 }
             }
@@ -3725,6 +4153,9 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 let is_true = match slot_cells.get(usize::from(condition_slot)) {
                     Some(&ScriptValue::BooleanValue(is_true)) => is_true,
                     Some(&ScriptValue::IntegerNumber(condition_number)) => condition_number != 0,
+                    Some(ScriptValue::ArrayItems(array_value)) => {
+                        array_value.find_view().count_elements() != 0
+                    }
                     _ => break,
                 };
                 go_to_either!(is_true, true_index, false_index)

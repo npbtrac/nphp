@@ -773,10 +773,10 @@ fn refuse_like_interpreter_mode() {
         "nphp: not supported: the operator \"|>\" in main.php on line 3\n"
     );
     assert!(!test_folder.join("main").exists());
-    // Arrays, objects, classes, user functions, constants and the forms
+    // Arrays taken apart, objects, classes, user functions, constants and the forms
     // the list leaves out.
     for (script_text, refusal_text) in [
-        ("<?php $a = [1];", "the operator \"[\""),
+        ("<?php [$a, $b] = $c;", "taking an array apart"),
         ("<?php $a = new Foo();", "the keyword \"new\""),
         ("<?php class A {}", "the keyword \"class\""),
         ("<?php $f = function () {};", "a function without a name"),
@@ -879,7 +879,10 @@ fn keep_small_program() {
         // one pass, beside the longer way for the others (3.5 KB). The
         // end of epic 17 adds short ways for casts, for joins with a
         // number below 10,000 and for the parts of a string (6 KB).
-        program_bytes.len() < 164 * 1024,
+        // Epic 18, story 2 adds arrays: making, reading, changing,
+        // casting, comparing and letting go of them (50 KB, of which this
+        // script runs none).
+        program_bytes.len() < 216 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -916,7 +919,9 @@ fn keep_small_program() {
         // a message its handler declined without asking it again (64).
         // Improvement 15.3 adds its one pass for short joins (3.5 KB).
         // The end of epic 17 adds its short ways, named above (6 KB).
-        memory_total < 312 * 1024,
+        // Epic 18, story 2 adds the code of arrays named above (50 KB):
+        // address space, whose pages this script never reads.
+        memory_total < 364 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

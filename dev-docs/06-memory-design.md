@@ -5,8 +5,8 @@ and 25 (#135) build on it. A story that must change it changes this
 document first, in its pull request, and gives what the change costs in
 time and memory.
 
-Built so far: strings (epics 13 and 17). Each other part names the story
-that builds it.
+Built so far: strings (epics 13 and 17) and arrays (story 2). Each other
+part names the story that builds it.
 
 ## In short
 
@@ -32,7 +32,7 @@ that builds it.
 |---|---|---|
 | 0 to 3 | `use_count` | how many places use the block; all ones: never counted, never freed |
 | 4 | `block_kind` | 0 string, 1 array, 2 reference, 3 object |
-| 5 | `block_form` | an array's form (0 list, 1 table); 1 for an object that is a closure |
+| 5 | `block_form` | an array's form (0 list, 1 table, 3 a table written in a compiled program); 1 for an object that is a closure |
 | 6 to 7 | `collector_marks` | the collector's colour, and whether the block is on its list (epic 22) |
 
 A string's header stays what it is today: 8 bytes of count, 8 of length, 8
@@ -42,9 +42,10 @@ instruction for strings changes, so the header costs a string nothing**, in
 time or memory.
 
 A count of 4 bytes can't be passed: a place takes 16 bytes, so 4 billion
-of them take 64 GiB, and all the blocks of a script may hold 16 GiB, even
-with no memory limit (`MAX_BLOCK_TOTAL`, story 2). Past it the script ends
-with PHP's error for memory.
+of them take 64 GiB, and all the strings and arrays of a script together
+may hold 1 GiB, even with no memory limit (`MAX_TEXT_TOTAL`, the limit
+strings have had since epic 13). Past it the script ends with PHP's error
+for memory.
 
 One part of the runtime gives, counts, measures and frees every block, in
 each mode: `runtime/text_heap.rs` in a compiled program, nphp's allocator
@@ -58,7 +59,7 @@ written once, and works on 16-byte values of either mode.
 24 bytes and the string's own in a compiled program; in interpreter mode
 40 bytes for up to 22, else 40 and the string's own.
 
-**The sizes blocks come in change (story 2).** Today a compiled program's
+**The sizes blocks come in change (story 6, which measures them).** Today a compiled program's
 blocks are powers of two (32, 64, 128, ...). For the strings of the two
 pages below that holds 2.46 MB where PHP holds 2.04, and 3.28 where PHP
 holds 2.41: 21 and 36% more than PHP. In steps of 8 bytes up to 128, then 4
@@ -82,7 +83,7 @@ One block:
 | 32 on | values | 16 bytes for each place |
 | after them, a table only | keys | 8 bytes each: a whole number, or a string's block |
 | | hashes | 4 bytes each; one bit says the key is a string |
-| | index | 2 places for each element: 1 byte each up to 128 elements, 4 past that |
+| | index | at least 1.5 places for each element, a power of two: 1 byte each up to 128 elements, 4 past that |
 
 - **A list** has the keys 0, 1, 2, ... in order: an element's place is its
   key. A place whose element was taken out keeps no value (its type says
@@ -91,16 +92,24 @@ One block:
   key's place: the hash picks where to look first, then the next ones in
   turn.
 - **A list becomes a table** when it gets a key that is a string, below 0,
-  or past its next one by more than its room allows. The values don't move
+  or one so far past its next one that more than half of the places would
+  have no element. The values don't move
   within the block, only the block grows.
-- **Room** doubles when it runs out (2, 4, 8, ...). An array written in
+- **Room** doubles when it runs out (4, 8, 16, ...). An array written in
   the code, or a copy, has just the room it needs. A block over 1 MiB
   grows where it is or is moved by Linux without a copy (`mremap`), as a
   long string does today. When half of the places used have no element,
   they are closed up, and the room is not made larger.
 - **An empty array** is one block that all share and nobody counts.
 - An array written in the code, whose values are all written too, is a
-  block in the program's constant data that is never counted.
+  block in the program's constant data that is never counted. When its
+  keys are all written and different and some values are not, up to 256
+  elements, that block has `null` in their places: a copy of it is taken,
+  and each value put in its place, with no key looked for.
+- A table in a compiled program's constant data has its hashes worked out
+  when compiling, so with a number that is the same for every run (form
+  3). A copy that gets a new key makes its hashes again with the
+  process's own number.
 
 ### Why values and keys are apart
 

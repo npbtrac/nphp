@@ -228,6 +228,10 @@ pub enum ValueNotice {
     OffsetCast,
     /// `$text[0] = 'ab'`.
     FirstByteOnly,
+    /// An array made a string.
+    ArrayText,
+    /// `$list[null]`.
+    NullArrayKey,
     /// `unset($name[0])` where `$name` is `false`.
     FalseMadeArray,
     /// `$number[0]`: the value as PHP names it.
@@ -244,6 +248,7 @@ impl ValueNotice {
             | ValueNotice::TextDecrement
             | ValueNotice::EmptyDecrement
             | ValueNotice::FalseMadeArray
+            | ValueNotice::NullArrayKey
             | ValueNotice::ZeroNegativePower => E_DEPRECATED,
             _ => E_WARNING,
         }
@@ -310,6 +315,10 @@ impl ValueNotice {
             ValueNotice::OffsetCast => message_writer.write_str("String offset cast occurred"),
             ValueNotice::FirstByteOnly => message_writer
                 .write_str("Only the first byte will be assigned to the string offset"),
+            ValueNotice::ArrayText => message_writer.write_str("Array to string conversion"),
+            ValueNotice::NullArrayKey => message_writer.write_str(
+                "Using null as an array offset is deprecated, use an empty string instead",
+            ),
             ValueNotice::FalseMadeArray => {
                 message_writer.write_str("Automatic conversion of false to array is deprecated")
             }
@@ -489,6 +498,7 @@ pub fn write_trace_value(
 ) -> core::fmt::Result {
     match value_view {
         ValueView::NullValue => trace_writer.write_str("NULL"),
+        ValueView::ArrayItems(_) => trace_writer.write_str("Array"),
         ValueView::BooleanValue(true) => trace_writer.write_str("true"),
         ValueView::BooleanValue(false) => trace_writer.write_str("false"),
         ValueView::IntegerNumber(integer_value) => write!(trace_writer, "{integer_value}"),
@@ -629,6 +639,9 @@ pub fn write_unmatched_message(
     subject_view: ValueView<'_>,
     message_writer: &mut impl Write,
 ) -> core::fmt::Result {
+    if let ValueView::ArrayItems(_) = subject_view {
+        return message_writer.write_str("Unhandled match case of type array");
+    }
     message_writer.write_str("Unhandled match case ")?;
     write_trace_value(subject_view, message_writer)
 }

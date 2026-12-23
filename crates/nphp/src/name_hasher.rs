@@ -4,41 +4,55 @@
 //! so that a script can't be written whose names all meet in one place
 //! of a map, as with the standard library's.
 
-use std::hash::{BuildHasher, Hasher, RandomState};
-use std::sync::OnceLock;
+use core::hash::Hasher;
 
-/// Random numbers, the same for every map of the process.
-static SEED_NUMBERS: OnceLock<(u64, u64)> = OnceLock::new();
+#[cfg(not(nphp_runtime))]
+pub use process_seed::{NameHashBuilder, find_process_seed};
 
-/// Starts the hash of a key.
-#[derive(Debug, Clone, Copy)]
-pub struct NameHashBuilder {
-    seed_numbers: (u64, u64),
-}
+/// The numbers nphp's process starts its hashes from. (A compiled program
+/// keeps its own in its memory: `runtime/array_items.rs`.)
+#[cfg(not(nphp_runtime))]
+mod process_seed {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::OnceLock;
 
-impl Default for NameHashBuilder {
-    fn default() -> NameHashBuilder {
-        NameHashBuilder {
-            seed_numbers: *SEED_NUMBERS.get_or_init(|| {
-                let random_state = RandomState::new();
-                (
-                    random_state.hash_one(1u64),
-                    // Odd: a multiplication by it loses nothing.
-                    random_state.hash_one(2u64) | 1,
-                )
-            }),
+    use super::NameHasher;
+
+    /// Random numbers, the same for every map of the process.
+    static SEED_NUMBERS: OnceLock<(u64, u64)> = OnceLock::new();
+
+    #[inline(always)]
+    pub fn find_process_seed() -> (u64, u64) {
+        *SEED_NUMBERS.get_or_init(|| {
+            let random_state = RandomState::new();
+            (
+                random_state.hash_one(1u64),
+                // Odd: a multiplication by it loses nothing.
+                random_state.hash_one(2u64) | 1,
+            )
+        })
+    }
+
+    /// Starts the hash of a key.
+    #[derive(Debug, Clone, Copy)]
+    pub struct NameHashBuilder {
+        seed_numbers: (u64, u64),
+    }
+
+    impl Default for NameHashBuilder {
+        fn default() -> NameHashBuilder {
+            NameHashBuilder {
+                seed_numbers: find_process_seed(),
+            }
         }
     }
-}
 
-impl BuildHasher for NameHashBuilder {
-    type Hasher = NameHasher;
+    impl BuildHasher for NameHashBuilder {
+        type Hasher = NameHasher;
 
-    #[inline]
-    fn build_hasher(&self) -> NameHasher {
-        NameHasher {
-            hash_state: self.seed_numbers.0,
-            fold_number: self.seed_numbers.1,
+        #[inline]
+        fn build_hasher(&self) -> NameHasher {
+            NameHasher::create_hasher(self.seed_numbers)
         }
     }
 }
@@ -51,6 +65,22 @@ pub struct NameHasher {
 }
 
 impl NameHasher {
+    #[inline(always)]
+    pub fn create_hasher(seed_numbers: (u64, u64)) -> NameHasher {
+        NameHasher {
+            hash_state: seed_numbers.0,
+            fold_number: seed_numbers.1,
+        }
+    }
+
+    /// The hash of a string alone.
+    #[inline(always)]
+    pub fn hash_bytes(seed_numbers: (u64, u64), key_bytes: &[u8]) -> u64 {
+        let mut name_hasher = NameHasher::create_hasher(seed_numbers);
+        name_hasher.write(key_bytes);
+        name_hasher.finish()
+    }
+
     /// Mixes 16 bytes into the hash: both halves of a product of 128
     /// bits, each number changed first by one nobody outside knows.
     #[inline]

@@ -30,7 +30,7 @@ use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_sta
 use crate::function_names::{find_table_function, find_table_place};
 use crate::native_layout::{
     DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_STATE_ADDRESS,
-    FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
+    FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, ARRAY_TAG, TEXT_TAG, UNSET_TAG,
 };
 use crate::php_messages::{ReportHead, ThrownClass, write_fatal_report, write_lossy_path};
 use crate::scope_names::ScopeNames;
@@ -1163,6 +1163,8 @@ unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, I
                 crate::script_memory::find_text_failure(),
             ))?,
         ),
+        // The program's own block in both.
+        ValueView::ArrayItems(array_view) => ScriptValue::ArrayItems(array_view.share_array()),
     })
 }
 
@@ -1199,6 +1201,7 @@ unsafe fn write_cell_value(
             }
             (text_block as u64, TEXT_TAG)
         }
+        ScriptValue::ArrayItems(array_value) => (array_value.clone().into_address(), ARRAY_TAG),
     };
     // Safety: the caller passes a cell; its old value is let go of once.
     unsafe {

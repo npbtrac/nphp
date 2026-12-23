@@ -1,0 +1,229 @@
+//! What the arrays of interpreter mode hold (`array_blocks.rs`): its own
+//! values, in memory of nphp's allocator, counted as its strings are.
+
+use std::alloc::{Layout, alloc, dealloc, realloc};
+
+use crate::array_blocks::{
+    ARRAY_HEADER_SIZE, ArrayValue, ArrayView, TABLE_PLACE_SIZE, fill_table_index, find_block_size,
+};
+use crate::script_value::{ScriptValue, TextValue, release_block_bytes, reserve_block_bytes};
+use crate::value_rules::NumberValue;
+
+pub type ItemValue = ScriptValue;
+pub type KeyText = TextValue;
+
+pub use crate::name_hasher::find_process_seed as find_hash_seed;
+
+impl ScriptValue {
+    pub const NO_VALUE: ScriptValue = ScriptValue::NoValue;
+    pub const NULL_VALUE: ScriptValue = ScriptValue::NullValue;
+
+    #[inline(always)]
+    pub fn is_unset(&self) -> bool {
+        matches!(self, ScriptValue::NoValue)
+    }
+
+    /// Whether it is a string or an array.
+    #[inline(always)]
+    pub fn is_block(&self) -> bool {
+        matches!(
+            self,
+            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_)
+        )
+    }
+
+    pub fn view_array(&self) -> Option<ArrayView<'_>> {
+        match self {
+            ScriptValue::ArrayItems(array_value) => Some(array_value.find_view()),
+            _ => None,
+        }
+    }
+
+    /// The array it is; the value itself when it is none.
+    #[inline(always)]
+    pub fn take_array(self) -> Result<ArrayValue, ScriptValue> {
+        match self {
+            ScriptValue::ArrayItems(array_value) => Ok(array_value),
+            other_value => Err(other_value),
+        }
+    }
+
+    pub fn create_array(array_value: ArrayValue) -> ScriptValue {
+        ScriptValue::ArrayItems(array_value)
+    }
+
+    #[inline(always)]
+    pub fn create_number(number_value: NumberValue) -> ScriptValue {
+        match number_value {
+            NumberValue::IntegerNumber(integer_value) => ScriptValue::IntegerNumber(integer_value),
+            NumberValue::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
+        }
+    }
+
+    /// Takes another value's place; a whole number over another at once.
+    #[inline(always)]
+    pub fn write_over(&mut self, new_value: ScriptValue) {
+        if let (ScriptValue::IntegerNumber(held_number), ScriptValue::IntegerNumber(new_number)) =
+            (&mut *self, &new_value)
+        {
+            *held_number = *new_number;
+            return;
+        }
+        let old_value = core::mem::replace(self, new_value);
+        drop(old_value);
+    }
+
+    pub fn create_boolean(boolean_value: bool) -> ScriptValue {
+        ScriptValue::BooleanValue(boolean_value)
+    }
+
+    /// A string of at most `most_length` bytes, which `fill_bytes` writes
+    /// and says how many there are; `None` past a memory limit.
+    pub fn create_filled(
+        most_length: usize,
+        fill_bytes: impl FnOnce(&mut [u8]) -> usize,
+    ) -> Option<ScriptValue> {
+        let mut text_bytes = vec![0; most_length];
+        let text_length = fill_bytes(&mut text_bytes);
+        TextValue::create_joined(&text_bytes[..text_length], b"").map(ScriptValue::TextString)
+    }
+
+    /// `.=` on a string: `false` past a memory limit.
+    pub fn append_text(&mut self, added_bytes: &[u8]) -> bool {
+        let ScriptValue::TextString(text_value) = self else {
+            return false;
+        };
+        if text_value.append_bytes(added_bytes) {
+            return true;
+        }
+        match TextValue::create_joined(text_value.find_bytes(), added_bytes) {
+            Some(joined_value) => {
+                *text_value = joined_value;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `$text[<offset>] = <byte>` on a string: `false` past a memory limit.
+    pub fn write_character(&mut self, byte_offset: usize, text_byte: u8) -> bool {
+        match self {
+            ScriptValue::TextString(text_value) => text_value.write_byte(byte_offset, text_byte),
+            _ => false,
+        }
+    }
+
+    /// The array it is, to change.
+    #[inline(always)]
+    pub fn find_array_mut(&mut self) -> Option<&mut ArrayValue> {
+        match self {
+            ScriptValue::ArrayItems(array_value) => Some(array_value),
+            _ => None,
+        }
+    }
+}
+
+/// What the interpreter puts in an array: its value as it is. (Code from
+/// `eval` in a compiled program makes it the program's:
+/// `runtime/item_crossing.rs`.)
+#[inline(always)]
+pub fn create_item(script_value: ScriptValue) -> Option<ItemValue> {
+    Some(script_value)
+}
+
+/// The value of [`create_item`] back.
+#[inline(always)]
+pub fn take_item(item_value: ItemValue) -> Option<ScriptValue> {
+    Some(item_value)
+}
+
+/// An array's value as the interpreter's own.
+#[inline(always)]
+pub fn read_item(item_value: &ItemValue) -> Option<ScriptValue> {
+    Some(item_value.clone())
+}
+
+/// The key a string of the interpreter's is.
+#[inline(always)]
+pub fn create_key_text(text_value: &TextValue) -> Option<KeyText> {
+    Some(text_value.clone())
+}
+
+/// The string an array keeps of a key; `None` past a memory limit.
+pub fn create_text_key(key_bytes: &[u8]) -> Option<KeyText> {
+    TextValue::create_joined(key_bytes, b"")
+}
+
+/// The layout of an array's block; `None` for a size no block has.
+#[inline(always)]
+fn find_layout(byte_count: usize) -> Option<Layout> {
+    Layout::from_size_align(byte_count, 8).ok()
+}
+
+/// Memory for an array, counted against the memory limit; null past it.
+#[inline(always)]
+pub fn allocate_bytes(byte_count: usize) -> *mut u8 {
+    let Some(block_layout) = find_layout(byte_count) else {
+        return core::ptr::null_mut();
+    };
+    if !reserve_block_bytes(byte_count as u64) {
+        return core::ptr::null_mut();
+    }
+    // Safety: a block is a header at least, so the size isn't 0.
+    let block_address = unsafe { alloc(block_layout) };
+    if block_address.is_null() {
+        release_block_bytes(byte_count as u64);
+    }
+    block_address
+}
+
+/// Memory of [`allocate_bytes`] made larger, with its bytes; null, with
+/// the memory as it was, past the limit.
+pub fn resize_bytes(block_address: *mut u8, old_count: usize, new_count: usize) -> *mut u8 {
+    let (Some(old_layout), Some(_)) = (find_layout(old_count), find_layout(new_count)) else {
+        return core::ptr::null_mut();
+    };
+    let added_count = (new_count - old_count) as u64;
+    if !reserve_block_bytes(added_count) {
+        return core::ptr::null_mut();
+    }
+    // Safety: the array's own block, of this layout; the new size isn't 0
+    // and fits a layout.
+    let new_address = unsafe { realloc(block_address, old_layout, new_count) };
+    if new_address.is_null() {
+        release_block_bytes(added_count);
+    }
+    new_address
+}
+
+/// Takes back memory of [`allocate_bytes`].
+///
+/// # Safety
+/// It is such memory, for `byte_count` bytes, and nothing uses it any more.
+#[inline(always)]
+pub unsafe fn release_bytes(block_address: *mut u8, byte_count: usize) {
+    if let Some(block_layout) = find_layout(byte_count) {
+        // Safety: the caller's promise.
+        unsafe { dealloc(block_address, block_layout) };
+        release_block_bytes(byte_count as u64);
+    }
+}
+
+/// The index of a table with room for exactly its keys, for a compiled
+/// program's constant data.
+pub fn create_table_index(key_hashes: impl Iterator<Item = u32>, room_count: u32) -> Vec<u8> {
+    let index_size = find_block_size(true, room_count)
+        - ARRAY_HEADER_SIZE
+        - TABLE_PLACE_SIZE * room_count as usize;
+    // In whole numbers, for the places of 4 bytes.
+    let mut index_words = vec![0u32; index_size.div_ceil(4)];
+    // Safety: the index's size and alignment for this room; the hashes are
+    // those of the table's keys, as many as its room.
+    unsafe { fill_table_index(key_hashes, room_count, index_words.as_mut_ptr() as *mut u8) };
+    let mut index_bytes: Vec<u8> = index_words
+        .iter()
+        .flat_map(|index_word| index_word.to_le_bytes())
+        .collect();
+    index_bytes.truncate(index_size);
+    index_bytes
+}

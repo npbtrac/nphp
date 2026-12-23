@@ -388,6 +388,26 @@ impl CodeAssembler {
         self.emit_bytes(&[0xFF, 0xD0 | register_code]);
     }
 
+    /// `mov reg32, [rbx + disp]`, which clears the upper half.
+    pub fn emit_half_load(&mut self, register_code: RegisterCode, memory_offset: u32) {
+        let (base_register, displacement) = split_memory_offset(memory_offset);
+        self.emit_bytes(&[0x8B, 0x80 | (register_code << 3) | base_register]);
+        self.emit_bytes(&displacement.to_le_bytes());
+    }
+
+    /// `op reg, [base + disp8]`, by the bytes before the operands; a
+    /// constant the operation takes follows. `base` is not rsp.
+    pub fn emit_base_operation(
+        &mut self,
+        operation_bytes: &[u8],
+        register_code: RegisterCode,
+        base_register: RegisterCode,
+        base_offset: u8,
+    ) {
+        self.emit_bytes(operation_bytes);
+        self.emit_bytes(&[0x40 | (register_code << 3) | base_register, base_offset]);
+    }
+
     /// `movzx reg32, byte [rbx + disp]`.
     pub fn emit_load_byte(&mut self, register_code: RegisterCode, memory_offset: u32) {
         let (base_register, displacement) = split_memory_offset(memory_offset);
@@ -423,6 +443,13 @@ impl CodeAssembler {
         self.address_fixups
             .push((self.find_position(), data_offset));
         self.emit_bytes(&[0; 4]);
+    }
+
+    /// `lea r8..r15, [rbx + disp]`.
+    pub fn emit_load_extended_effective(&mut self, extended_index: u8, memory_offset: u32) {
+        let (base_register, displacement) = split_memory_offset(memory_offset);
+        self.emit_bytes(&[0x4C, 0x8D, 0x80 | (extended_index << 3) | base_register]);
+        self.emit_bytes(&displacement.to_le_bytes());
     }
 
     pub fn emit_jump(&mut self, code_label: CodeLabel) {
@@ -748,6 +775,8 @@ mod x86_assembler_tests {
         code_assembler.emit_compare_byte_zero(0x20); // cmp byte [rbx+0x20], 0
         code_assembler.emit_multiply(RCX_REGISTER); // mul rcx
         code_assembler.emit_set_if(LESS_CONDITION); // setl al; movzx eax, al
+        code_assembler.emit_half_load(RCX_REGISTER, 0x10); // mov ecx, [rbx+0x10]
+        code_assembler.emit_base_operation(&[0x48, 0x8B], RAX_REGISTER, RDX_REGISTER, 8); // mov rax, [rdx+8]
         assert_eq!(
             code_assembler.code_bytes,
             [
@@ -758,7 +787,9 @@ mod x86_assembler_tests {
                 0xBE, 5, 0, 0, 0, //
                 0x80, 0xBB, 0x20, 0, 0, 0, 0, //
                 0x48, 0xF7, 0xE1, //
-                0x0F, 0x9C, 0xC0, 0x0F, 0xB6, 0xC0,
+                0x0F, 0x9C, 0xC0, 0x0F, 0xB6, 0xC0, //
+                0x8B, 0x8B, 0x10, 0, 0, 0, //
+                0x48, 0x8B, 0x42, 8,
             ]
         );
     }

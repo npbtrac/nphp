@@ -3,8 +3,9 @@
 //! `names_runtime.rs`, which only a program that finds variables or
 //! functions by name carries. Each piece builds this file into itself.
 
+use crate::array_blocks::{ArrayValue, ArrayView};
 use crate::native_layout::{
-    FALSE_TAG, FLOAT_TAG, HEAP_STATE_ADDRESS, INTEGER_TAG, MESSAGE_ADDRESS, MESSAGE_SIZE,
+    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HEAP_STATE_ADDRESS, INTEGER_TAG, MESSAGE_ADDRESS, MESSAGE_SIZE,
     PENDING_ADDRESS, PENDING_SIZE, TEXT_TAG, TRUE_TAG,
 };
 use crate::php_messages::{NoticeList, ThrownClass, write_call_frame};
@@ -75,6 +76,9 @@ pub unsafe fn view_cell<'cell>(value_cell: *const ValueCell) -> ValueView<'cell>
                 (*text_block).text_length as usize,
             ))
         },
+        // Safety: only a cell tagged as an array holds one's block, live as
+        // long as the cell keeps it.
+        ARRAY_TAG => unsafe { ValueView::ArrayItems(ArrayView::from_address(cell_payload)) },
         _ => ValueView::NullValue,
     }
 }
@@ -133,10 +137,11 @@ pub unsafe fn is_same_view(left_bytes: &[u8], right_bytes: &[u8]) -> bool {
     (read_end(left_bytes) ^ read_end(right_bytes)) >> (64 - 8 * text_length) == 0
 }
 
-/// Lets go of a cell's value: a string may be freed.
+/// Lets go of a cell's value: a string or an array may be freed.
 ///
 /// # Safety
 /// `value_cell` is a cell of the program's memory.
+#[inline(always)]
 pub unsafe fn release_value(value_cell: *mut ValueCell) {
     if read_tag(value_cell) == TEXT_TAG {
         // Safety: the tag says the payload is a live block, which this
@@ -144,7 +149,21 @@ pub unsafe fn release_value(value_cell: *mut ValueCell) {
         unsafe {
             text_heap::release_text(find_heap_state(), (*value_cell).cell_payload as *mut TextBlock);
         }
+    } else if read_tag(value_cell) == ARRAY_TAG {
+        // Safety: the tag says the payload is an array's live block.
+        unsafe { release_array(value_cell) };
     }
+}
+
+/// [`release_value`] of an array: apart from it, so that the routines that
+/// let go of a string or a number need nothing saved for it.
+///
+/// # Safety
+/// As [`release_value`]; the cell holds an array.
+#[inline(never)]
+unsafe fn release_array(value_cell: *mut ValueCell) {
+    // Safety: the cell's use of the block is let go of.
+    unsafe { drop(ArrayValue::from_address((*value_cell).cell_payload)) };
 }
 
 /// `target = source`: a string is shared, and counted once more.
@@ -157,6 +176,9 @@ pub unsafe fn copy_cell(target_cell: *mut ValueCell, source_cell: *const ValueCe
     unsafe {
         if read_tag(source_cell) == TEXT_TAG {
             text_heap::retain_text((*source_cell).cell_payload as *mut TextBlock);
+        } else if read_tag(source_cell) == ARRAY_TAG {
+            let array_view = ArrayView::from_address((*source_cell).cell_payload);
+            core::mem::forget(array_view.share_array());
         }
         let (cell_payload, cell_tag) = ((*source_cell).cell_payload, (*source_cell).cell_tag);
         release_value(target_cell);

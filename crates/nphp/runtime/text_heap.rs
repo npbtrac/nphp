@@ -88,56 +88,123 @@ pub unsafe fn allocate_block(heap_state: &mut HeapState, text_length: u64) -> *m
         return core::ptr::null_mut();
     }
     let needed_size = TEXT_HEADER_SIZE + text_length;
-    let text_block = if needed_size > LARGEST_CLASS_SIZE {
-        let block_size = needed_size.next_multiple_of(4096);
-        // Safety: an anonymous mapping touches no memory of ours.
-        let block_address = unsafe { map_memory(block_size) };
-        if block_address == 0 {
-            return core::ptr::null_mut();
-        }
-        let text_block = block_address as *mut TextBlock;
-        // Safety: the mapping is `block_size` bytes, more than a header.
-        unsafe { (*text_block).block_size = block_size };
-        text_block
-    } else {
-        // At most LARGEST_CLASS_SIZE here, so the index is below
-        // CLASS_COUNT and the lists can't be indexed out of bounds.
-        let class_index = find_class(needed_size);
-        let block_size = SMALLEST_CLASS_SIZE << class_index;
-        let free_head = heap_state.free_heads[class_index];
-        let block_address = if free_head != 0 {
-            // Safety: a freed block of this size, whose first 8 bytes
-            // release_text wrote with the next one's address.
-            heap_state.free_heads[class_index] = unsafe { *(free_head as *const u64) };
-            free_head
-        } else {
-            // `piece_next` never passes `piece_end` (a block is at most a
-            // piece), so this can't wrap.
-            if heap_state.piece_end - heap_state.piece_next < block_size {
-                // Safety: an anonymous mapping touches no memory of ours.
-                let piece_address = unsafe { map_memory(PIECE_SIZE) };
-                if piece_address == 0 {
-                    return core::ptr::null_mut();
-                }
-                heap_state.piece_next = piece_address;
-                heap_state.piece_end = piece_address + PIECE_SIZE;
-            }
-            let block_address = heap_state.piece_next;
-            heap_state.piece_next += block_size;
-            block_address
-        };
-        let text_block = block_address as *mut TextBlock;
-        // Safety: a free block of `block_size` bytes, all ours now.
-        unsafe { (*text_block).block_size = block_size };
-        text_block
-    };
+    // Safety: at most a few bytes past MAX_TEXT_TOTAL.
+    let text_block = unsafe { take_block(heap_state, needed_size) } as *mut TextBlock;
+    if text_block.is_null() {
+        return text_block;
+    }
     // Safety: the block was just given, and holds at least a header.
     unsafe {
         (*text_block).reference_count = 1;
         (*text_block).text_length = text_length;
+        (*text_block).block_size = find_given_size(needed_size);
     }
     heap_state.live_bytes += text_length;
     text_block
+}
+
+/// The size of the block [`take_block`] gives for `needed_size` bytes.
+#[inline(always)]
+pub fn find_given_size(needed_size: u64) -> u64 {
+    if needed_size > LARGEST_CLASS_SIZE {
+        needed_size.next_multiple_of(4096)
+    } else {
+        SMALLEST_CLASS_SIZE << find_class(needed_size)
+    }
+}
+
+/// Memory for `needed_size` bytes, which nobody counts; null when Linux
+/// has none to give. Its bytes are what they were.
+///
+/// # Safety
+/// `heap_state` is the heap's only state; `needed_size` is at most a few
+/// pages past [`MAX_TEXT_TOTAL`].
+pub unsafe fn take_block(heap_state: &mut HeapState, needed_size: u64) -> *mut u8 {
+    if needed_size > LARGEST_CLASS_SIZE {
+        // Safety: an anonymous mapping touches no memory of ours.
+        return unsafe { map_memory(needed_size.next_multiple_of(4096)) } as *mut u8;
+    }
+    // At most LARGEST_CLASS_SIZE here, so the index is below CLASS_COUNT
+    // and the lists can't be indexed out of bounds.
+    let class_index = find_class(needed_size);
+    let block_size = SMALLEST_CLASS_SIZE << class_index;
+    let free_head = heap_state.free_heads[class_index];
+    if free_head != 0 {
+        // Safety: a freed block of this size, whose first 8 bytes
+        // give_block wrote with the next one's address.
+        heap_state.free_heads[class_index] = unsafe { *(free_head as *const u64) };
+        return free_head as *mut u8;
+    }
+    // `piece_next` never passes `piece_end` (a block is at most a piece),
+    // so this can't wrap.
+    if heap_state.piece_end - heap_state.piece_next < block_size {
+        // Safety: an anonymous mapping touches no memory of ours.
+        let piece_address = unsafe { map_memory(PIECE_SIZE) };
+        if piece_address == 0 {
+            return core::ptr::null_mut();
+        }
+        heap_state.piece_next = piece_address;
+        heap_state.piece_end = piece_address + PIECE_SIZE;
+    }
+    let block_address = heap_state.piece_next;
+    heap_state.piece_next += block_size;
+    block_address as *mut u8
+}
+
+/// Takes back memory [`take_block`] gave for `needed_size` bytes.
+///
+/// # Safety
+/// It is such memory of this heap, and nothing uses it any more.
+pub unsafe fn give_block(heap_state: &mut HeapState, block_address: *mut u8, needed_size: u64) {
+    // Safety: the caller's promise: the size gives back the class, and the
+    // first 8 bytes become the list's link.
+    unsafe {
+        if needed_size > LARGEST_CLASS_SIZE {
+            unmap_memory(block_address as u64, needed_size.next_multiple_of(4096));
+            return;
+        }
+        let class_index = find_class(needed_size);
+        *(block_address as *mut u64) = heap_state.free_heads[class_index];
+        heap_state.free_heads[class_index] = block_address as u64;
+    }
+}
+
+/// Memory [`take_block`] gave for `old_size` bytes made larger, with the
+/// bytes it has: where it is, moved without a copy, or copied; null, with
+/// the memory as it was, when there is none.
+///
+/// # Safety
+/// As [`give_block`], and the caller uses only what this gives.
+pub unsafe fn extend_block(
+    heap_state: &mut HeapState,
+    block_address: *mut u8,
+    old_size: u64,
+    needed_size: u64,
+) -> *mut u8 {
+    if find_given_size(old_size) == find_given_size(needed_size) {
+        return block_address;
+    }
+    // Safety: the caller's promise; the new memory is as large as the old
+    // one at least, and is another.
+    unsafe {
+        if old_size > LARGEST_CLASS_SIZE && needed_size > LARGEST_CLASS_SIZE {
+            return remap_memory(
+                block_address as u64,
+                old_size.next_multiple_of(4096),
+                needed_size.next_multiple_of(4096),
+            ) as *mut u8;
+        }
+        let new_address = take_block(heap_state, needed_size);
+        if !new_address.is_null() {
+            core::ptr::copy_nonoverlapping(
+                block_address,
+                new_address,
+                old_size.min(needed_size) as usize,
+            );
+            give_block(heap_state, block_address, old_size);
+        }
+        new_address
+    }
 }
 
 /// Makes a string used in one place `text_length` bytes long, longer
@@ -293,13 +360,7 @@ pub unsafe fn release_text(heap_state: &mut HeapState, text_block: *mut TextBloc
         #[cfg(nphp_runtime)]
         crate::script_memory::update_stack_limit();
         let block_size = (*text_block).block_size;
-        if block_size > LARGEST_CLASS_SIZE {
-            unmap_memory(text_block as u64, block_size);
-            return;
-        }
-        let class_index = find_class(block_size);
-        *(text_block as *mut u64) = heap_state.free_heads[class_index];
-        heap_state.free_heads[class_index] = text_block as u64;
+        give_block(heap_state, text_block as *mut u8, block_size);
     }
 }
 
@@ -441,6 +502,31 @@ mod text_heap_tests {
         assert!(unsafe { grow_text(&mut heap_state, large_block, too_long) }.is_null());
         unsafe { release_text(&mut heap_state, large_block) };
         assert_eq!(heap_state.live_bytes, 0);
+    }
+
+    /// An array's memory made larger keeps its bytes, from the smallest
+    /// block to mappings of its own.
+    #[test]
+    fn extends_blocks() {
+        let mut heap_state = HeapState::default();
+        let mut byte_count = 48;
+        // Safety (here and below): a heap of the test's own, and memory
+        // of the size it was last asked for.
+        let mut block_address = unsafe { take_block(&mut heap_state, byte_count) };
+        unsafe { core::ptr::write_bytes(block_address, 7, byte_count as usize) };
+        while byte_count < 64 << 20 {
+            let next_count = byte_count * 2 - 16;
+            block_address =
+                unsafe { extend_block(&mut heap_state, block_address, byte_count, next_count) };
+            assert!(!block_address.is_null());
+            unsafe {
+                assert_eq!(*block_address, 7);
+                assert_eq!(*block_address.add(byte_count as usize - 1), 7);
+                core::ptr::write_bytes(block_address, 7, next_count as usize);
+            }
+            byte_count = next_count;
+        }
+        unsafe { give_block(&mut heap_state, block_address, byte_count) };
     }
 
     /// A block is used again only for a string that would get one of its

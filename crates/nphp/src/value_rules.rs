@@ -12,6 +12,7 @@ use core::fmt::Write;
 #[path = "float_power.rs"]
 mod float_power;
 
+use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayView, WalkStack, WalkedPair};
 use crate::php_messages::{
     E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, NoticeList, ThrownClass,
     ValueNotice, find_level_constant,
@@ -25,6 +26,8 @@ pub enum ValueView<'value> {
     IntegerNumber(i64),
     FloatNumber(f64),
     TextBytes(&'value [u8]),
+    /// An array (epic 18).
+    ArrayItems(ArrayView<'value>),
 }
 
 /// A number: what arithmetic gives.
@@ -330,6 +333,9 @@ pub fn is_identical(left_view: ValueView<'_>, right_view: ValueView<'_>) -> bool
         (ValueView::FloatNumber(left_float), ValueView::FloatNumber(right_float)) => {
             left_float == right_float
         }
+        (ValueView::ArrayItems(left_array), ValueView::ArrayItems(right_array)) => {
+            compare_arrays(left_array, right_array, true) == 0
+        }
         (ValueView::TextBytes(left_bytes), ValueView::TextBytes(right_bytes)) => {
             is_same_bytes(left_bytes, right_bytes)
         }
@@ -369,8 +375,8 @@ pub enum OperationFailure {
     /// TypeError: the operator and the operands' types.
     UnsupportedOperands(&'static str, &'static str, &'static str),
     /// A function's argument of a type it doesn't take: where it is
-    /// given, and its type.
-    UnsupportedArgument(ArgumentSpot, &'static str),
+    /// given, the type it takes, and the type it got.
+    UnsupportedArgument(ArgumentSpot, &'static str, &'static str),
     /// `$text['x']`: a string that isn't a whole number.
     UnsupportedOffset,
     /// `$text[0] = ''`.
@@ -381,9 +387,12 @@ pub enum OperationFailure {
     ScalarContainer,
     /// `unset($number[0])`.
     ScalarUnset,
-    /// `$name[0] = 'a'` where `$name` is `null`, `false` or has no value:
-    /// PHP makes an array, which nphp has from epic 18.
-    ArrayContainer,
+    /// A key that is an array (`$list[[]]`): what it was a key for.
+    ArrayAsKey(KeyUse),
+    /// `$list[] = 1` past the largest key.
+    NextKeyTaken,
+    /// `++` or `--` on an array.
+    ArrayStep(StepDirection),
     /// A string that would take all strings past `MAX_TEXT_TOTAL`.
     TextTooLarge,
     /// PHP's fatal error for the memory limit (epic 16, story 5): the
@@ -405,13 +414,15 @@ impl OperationFailure {
             OperationFailure::UnsupportedBitNot(_) => Some(ThrownClass::TypeError),
             OperationFailure::UnsupportedOperands(..)
             | OperationFailure::UnsupportedArgument(..) => Some(ThrownClass::TypeError),
-            OperationFailure::UnsupportedOffset => Some(ThrownClass::TypeError),
+            OperationFailure::UnsupportedOffset
+            | OperationFailure::ArrayAsKey(_)
+            | OperationFailure::ArrayStep(_) => Some(ThrownClass::TypeError),
             OperationFailure::EmptyOffsetText
             | OperationFailure::RefusedOffset(_)
             | OperationFailure::ScalarContainer
+            | OperationFailure::NextKeyTaken
             | OperationFailure::ScalarUnset => Some(ThrownClass::Error),
-            OperationFailure::ArrayContainer
-            | OperationFailure::TextTooLarge
+            OperationFailure::TextTooLarge
             | OperationFailure::MemoryExhausted(..)
             | OperationFailure::TimeExceeded(_) => None,
         }
@@ -442,18 +453,14 @@ impl OperationFailure {
                     "Unsupported operand types: {left_type} {operator_symbol} {right_type}"
                 )
             }
-            OperationFailure::UnsupportedArgument(argument_spot, value_type) => {
+            OperationFailure::UnsupportedArgument(argument_spot, wanted_type, value_type) => {
                 argument_spot.write_start(message_writer)?;
-                // `error_reporting` takes `null` too.
-                let type_name = if argument_spot.function_name == "error_reporting" {
-                    "?int"
-                } else {
-                    "int"
-                };
-                write!(
-                    message_writer,
-                    " must be of type {type_name}, {value_type} given"
-                )
+                write!(message_writer, " must be of type {wanted_type}")?;
+                // PHP says no more of a type like `ini_set`'s value.
+                if wanted_type == INI_VALUE_TYPE {
+                    return Ok(());
+                }
+                write!(message_writer, ", {value_type} given")
             }
             OperationFailure::UnsupportedOffset => {
                 message_writer.write_str("Cannot access offset of type string on string")
@@ -478,9 +485,21 @@ impl OperationFailure {
             OperationFailure::ScalarUnset => {
                 message_writer.write_str("Cannot unset offset in a non-array variable")
             }
-            OperationFailure::ArrayContainer => message_writer.write_str(
-                "an offset of a variable that is null, false or not set makes an array, which nphp doesn't support yet",
+            OperationFailure::ArrayAsKey(key_use) => message_writer.write_str(match key_use {
+                KeyUse::TextOffset => "Cannot access offset of type array on string",
+                KeyUse::PresentTest => "Cannot access offset of type array in isset or empty",
+                KeyUse::UnsetKey => "Cannot unset offset of type array on array",
+                KeyUse::PlainKey => "Cannot access offset of type array on array",
+            }),
+            OperationFailure::NextKeyTaken => message_writer.write_str(
+                "Cannot add element to the array as the next element is already occupied",
             ),
+            OperationFailure::ArrayStep(StepDirection::StepUp) => {
+                message_writer.write_str("Cannot increment array")
+            }
+            OperationFailure::ArrayStep(StepDirection::StepDown) => {
+                message_writer.write_str("Cannot decrement array")
+            }
             OperationFailure::TextTooLarge => {
                 message_writer.write_str("the strings would take more than 1 GiB of memory")
             }
@@ -493,6 +512,137 @@ impl OperationFailure {
                 "Maximum execution time of {limit_seconds} second{} exceeded",
                 if limit_seconds == 1 { "" } else { "s" }
             ),
+        }
+    }
+}
+
+impl From<ArrayFailure> for OperationFailure {
+    /// (A memory limit: the one the script just passed.)
+    fn from(array_failure: ArrayFailure) -> OperationFailure {
+        match array_failure {
+            ArrayFailure::MemoryShortage => crate::script_memory::find_text_failure(),
+            ArrayFailure::NextKeyTaken => OperationFailure::NextKeyTaken,
+        }
+    }
+}
+
+/// What a key is for: PHP's messages about one tell them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum KeyUse {
+    /// Reading, writing, and making an array.
+    PlainKey = 0,
+    /// The last key of `isset` and `empty`.
+    PresentTest = 1,
+    /// `unset`.
+    UnsetKey = 2,
+    /// An offset of a string.
+    TextOffset = 3,
+}
+
+/// The key of an array a value gives, by PHP's rules, with its warnings.
+#[inline(always)]
+pub fn find_array_key<'key>(
+    key_view: ValueView<'key>,
+    key_use: KeyUse,
+    notice_list: &NoticeList,
+) -> Result<ArrayKey<'key>, OperationFailure> {
+    match key_view {
+        ValueView::IntegerNumber(key_number) => Ok(ArrayKey::WholeNumber(key_number)),
+        ValueView::TextBytes(key_bytes) => Ok(find_text_key(key_bytes)),
+        _ => find_other_key(key_view, key_use, notice_list),
+    }
+}
+
+/// The key a string is: a whole number when it is written as PHP writes
+/// that number (`'8'`, `'-8'`; not `'08'`, `'-0'` or `' 8'`).
+#[inline(always)]
+pub fn find_text_key(key_bytes: &[u8]) -> ArrayKey<'_> {
+    // Nearly every key that is a string starts with a letter.
+    match key_bytes.first() {
+        Some(b'0'..=b'9' | b'-') => {
+            read_key_number(key_bytes).map_or(ArrayKey::TextKey(key_bytes), ArrayKey::WholeNumber)
+        }
+        _ => ArrayKey::TextKey(key_bytes),
+    }
+}
+
+fn read_key_number(key_bytes: &[u8]) -> Option<i64> {
+    let (is_negative, digit_bytes) = match key_bytes {
+        [b'-', digit_bytes @ ..] => (true, digit_bytes),
+        digit_bytes => (false, digit_bytes),
+    };
+    match digit_bytes {
+        [] | [b'0', _, ..] => return None,
+        [b'0'] if is_negative => return None,
+        _ if digit_bytes.len() > 19 => return None,
+        _ => {}
+    }
+    let mut key_number = 0i64;
+    for digit_byte in digit_bytes {
+        if !digit_byte.is_ascii_digit() {
+            return None;
+        }
+        // Below 0, so that the smallest whole number is one.
+        key_number = key_number
+            .checked_mul(10)?
+            .checked_sub(i64::from(digit_byte - b'0'))?;
+    }
+    if is_negative {
+        Some(key_number)
+    } else {
+        key_number.checked_neg()
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn find_other_key(
+    key_view: ValueView<'_>,
+    key_use: KeyUse,
+    notice_list: &NoticeList,
+) -> Result<ArrayKey<'static>, OperationFailure> {
+    Ok(match key_view {
+        ValueView::NullValue => {
+            if key_use != KeyUse::UnsetKey {
+                notice_list.add_notice(ValueNotice::NullArrayKey);
+            }
+            ArrayKey::TextKey(b"")
+        }
+        ValueView::BooleanValue(boolean_value) => ArrayKey::WholeNumber(boolean_value.into()),
+        ValueView::FloatNumber(float_value) => {
+            if !is_integer_range(float_value) {
+                notice_list.add_notice(ValueNotice::UnrepresentableFloat(float_value));
+                if float_value.is_nan() {
+                    notice_list.add_notice(ValueNotice::LossyFloat(float_value));
+                }
+            } else if float_value as i64 as f64 != float_value {
+                notice_list.add_notice(ValueNotice::LossyFloat(float_value));
+            }
+            ArrayKey::WholeNumber(if is_integer_range(float_value) {
+                float_value as i64
+            } else {
+                wrap_float(float_value)
+            })
+        }
+        ValueView::ArrayItems(_) => return Err(OperationFailure::ArrayAsKey(key_use)),
+        // The caller looked at these.
+        ValueView::IntegerNumber(key_number) => ArrayKey::WholeNumber(key_number),
+        ValueView::TextBytes(_) => ArrayKey::TextKey(b""),
+    })
+}
+
+/// The warning for a key that isn't in an array, as PHP writes it.
+pub fn write_missing_key(array_key: ArrayKey<'_>, mut write_bytes: impl FnMut(&[u8])) {
+    write_bytes(b"Undefined array key ");
+    match array_key {
+        ArrayKey::WholeNumber(key_number) => {
+            write_bytes(format_integer(key_number, &mut [0; 20]));
+        }
+        ArrayKey::TextKey(key_bytes) => {
+            write_bytes(b"\"");
+            write_bytes(key_bytes);
+            write_bytes(b"\"");
         }
     }
 }
@@ -559,14 +709,49 @@ pub enum OffsetReadKind {
     FallbackCheck = 1,
     /// For the last offset in `isset` and `empty`: as for `??`, but a key
     /// that only starts with a whole number is none (and gives no
-    /// warning), and a float with a fraction is deprecated.
+    /// warning), and a float with a fraction is deprecated. An array gives
+    /// only whether it has elements, which is all they ask: it isn't shared.
     PresentTest = 2,
+    /// With PHP's warnings, for a condition: an array gives what
+    /// [`OffsetReadKind::PresentTest`] gives.
+    ConditionTest = 3,
 }
 
 impl OffsetReadKind {
     /// Whether what isn't there is `null`, with no warning.
     pub fn is_quiet(self) -> bool {
-        self != OffsetReadKind::PlainRead
+        matches!(
+            self,
+            OffsetReadKind::FallbackCheck | OffsetReadKind::PresentTest
+        )
+    }
+
+    /// Whether an array only gives whether it has elements.
+    pub fn is_test(self) -> bool {
+        matches!(
+            self,
+            OffsetReadKind::PresentTest | OffsetReadKind::ConditionTest
+        )
+    }
+
+    /// The kind of this number, as compiled code gives it.
+    #[cfg_attr(not(nphp_runtime), allow(dead_code))]
+    pub fn find_kind(kind_number: u8) -> OffsetReadKind {
+        match kind_number {
+            0 => OffsetReadKind::PlainRead,
+            1 => OffsetReadKind::FallbackCheck,
+            2 => OffsetReadKind::PresentTest,
+            _ => OffsetReadKind::ConditionTest,
+        }
+    }
+
+    /// The kind of the keys before the last one of a path.
+    pub fn find_outer_kind(self) -> OffsetReadKind {
+        match self {
+            OffsetReadKind::PresentTest => OffsetReadKind::FallbackCheck,
+            OffsetReadKind::ConditionTest => OffsetReadKind::PlainRead,
+            _ => self,
+        }
     }
 }
 
@@ -595,9 +780,9 @@ impl UnsetStep {
     }
 }
 
-/// `unset($container[key])`: nothing happens when the variable is `null`
-/// or `false` (which is deprecated); nphp has no arrays yet, and anything
-/// else fails.
+/// `unset($container[key])` of anything but an array: nothing happens
+/// when it is `null` or `false` (which is deprecated); anything else
+/// fails.
 pub fn check_unset_offset(
     unset_step: UnsetStep,
     container_view: ValueView<'_>,
@@ -651,9 +836,13 @@ pub fn find_text_offset<'key>(
             _ if read_kind.is_quiet() => return Ok(None),
             _ => return Err(OperationFailure::UnsupportedOffset),
         },
+        ValueView::ArrayItems(_) if read_kind == OffsetReadKind::PresentTest => return Ok(None),
+        ValueView::ArrayItems(_) => {
+            return Err(OperationFailure::ArrayAsKey(KeyUse::TextOffset));
+        }
         ValueView::FloatNumber(_) | ValueView::BooleanValue(_) | ValueView::NullValue => {
             match (read_kind, key_view) {
-                (OffsetReadKind::PlainRead, _) => {
+                (OffsetReadKind::PlainRead | OffsetReadKind::ConditionTest, _) => {
                     notice_list.add_notice(ValueNotice::OffsetCast);
                 }
                 (OffsetReadKind::PresentTest, ValueView::FloatNumber(float_value)) => {
@@ -701,14 +890,20 @@ pub fn warn_other_container(
     }
 }
 
-/// Why writing to an offset of a container that is not a string (`None`:
-/// a variable with no value) stops the script.
-pub fn find_container_failure(container_view: Option<ValueView<'_>>) -> OperationFailure {
+/// Whether writing to a key of a container that is neither a string nor an
+/// array (`None`: a variable with no value) makes an array of it; `false`
+/// does with a deprecation.
+pub fn check_new_array(
+    container_view: Option<ValueView<'_>>,
+    notice_list: &NoticeList,
+) -> Result<(), OperationFailure> {
     match container_view {
-        None | Some(ValueView::NullValue | ValueView::BooleanValue(false)) => {
-            OperationFailure::ArrayContainer
+        None | Some(ValueView::NullValue) => Ok(()),
+        Some(ValueView::BooleanValue(false)) => {
+            notice_list.add_notice(ValueNotice::FalseMadeArray);
+            Ok(())
         }
-        _ => OperationFailure::ScalarContainer,
+        _ => Err(OperationFailure::ScalarContainer),
     }
 }
 
@@ -743,6 +938,7 @@ pub fn find_type_name(value_view: ValueView<'_>) -> &'static str {
         ValueView::IntegerNumber(_) => "int",
         ValueView::FloatNumber(_) => "float",
         ValueView::TextBytes(_) => "string",
+        ValueView::ArrayItems(_) => "array",
     }
 }
 
@@ -772,6 +968,7 @@ pub fn compute_arithmetic(
             }
             // A string is worked out byte by byte (`is_text_operation`).
             ValueView::TextBytes(_) => return Err(OperationFailure::UnsupportedBitNot("string")),
+            ValueView::ArrayItems(_) => return Err(OperationFailure::UnsupportedBitNot("array")),
             ValueView::NullValue => return Err(OperationFailure::UnsupportedBitNot("null")),
             ValueView::BooleanValue(true) => {
                 return Err(OperationFailure::UnsupportedBitNot("true"));
@@ -880,6 +1077,14 @@ pub enum CastKind {
     TextBytes = 2,
     /// `(bool)`
     BooleanValue = 3,
+    /// `(array)`
+    ArrayItems = 4,
+    /// A part of a string that waits to be joined: made a string now when
+    /// that gives a warning (an array, NAN), and the same value otherwise.
+    JoinedPart = 5,
+    /// A key that is the variable being written (`$list[$list] = 1`), which
+    /// PHP reads once it is an array: `false` is one by then.
+    OwnKey = 6,
 }
 
 impl CastKind {
@@ -890,6 +1095,7 @@ impl CastKind {
             "float" => Some(CastKind::FloatNumber),
             "string" => Some(CastKind::TextBytes),
             "bool" => Some(CastKind::BooleanValue),
+            "array" => Some(CastKind::ArrayItems),
             _ => None,
         }
     }
@@ -901,15 +1107,19 @@ impl CastKind {
             0 => CastKind::IntegerNumber,
             1 => CastKind::FloatNumber,
             2 => CastKind::TextBytes,
-            _ => CastKind::BooleanValue,
+            3 => CastKind::BooleanValue,
+            4 => CastKind::ArrayItems,
+            5 => CastKind::JoinedPart,
+            _ => CastKind::OwnKey,
         }
     }
 }
 
 /// `(int)`, `(float)` or `(bool)` of a value. Of a string, the number it
 /// starts with, or 0, with no warning; a float is cut, and one out of the
-/// range of whole numbers warns and wraps around 2^64. `None` for
-/// `(string)`, which [`format_value`] gives.
+/// range of whole numbers warns and wraps around 2^64. `None` for a
+/// string, which [`format_value`] gives, and for `(array)`
+/// ([`crate::array_paths::cast_to_array`]).
 pub fn cast_value(
     cast_kind: CastKind,
     value_view: ValueView<'_>,
@@ -917,6 +1127,9 @@ pub fn cast_value(
 ) -> Option<ValueView<'static>> {
     let find_number = || match value_view {
         ValueView::TextBytes(text_bytes) => parse_numeric_text(text_bytes).find_number(),
+        ValueView::ArrayItems(array_view) => {
+            NumberValue::IntegerNumber((array_view.count_elements() != 0).into())
+        }
         _ => convert_to_number(value_view).unwrap_or(NumberValue::IntegerNumber(0)),
     };
     Some(match cast_kind {
@@ -954,7 +1167,15 @@ pub fn cast_value(
             _ => convert_to_float(find_number()),
         }),
         CastKind::BooleanValue => ValueView::BooleanValue(test_condition(value_view, notice_list)),
-        CastKind::TextBytes => return None,
+        CastKind::TextBytes | CastKind::ArrayItems | CastKind::OwnKey => return None,
+        CastKind::JoinedPart => match value_view {
+            ValueView::IntegerNumber(integer_value) => ValueView::IntegerNumber(integer_value),
+            ValueView::BooleanValue(boolean_value) => ValueView::BooleanValue(boolean_value),
+            ValueView::FloatNumber(float_value) if !float_value.is_nan() => {
+                ValueView::FloatNumber(float_value)
+            }
+            _ => return None,
+        },
     })
 }
 
@@ -1160,6 +1381,8 @@ pub fn find_number_constant(constant_name: &[u8]) -> Option<ValueView<'static>> 
         b"NAN" => ValueView::FloatNumber(f64::NAN),
         b"INF" => ValueView::FloatNumber(f64::INFINITY),
         b"PHP_EOL" => ValueView::TextBytes(b"\n"),
+        b"COUNT_NORMAL" => ValueView::IntegerNumber(0),
+        b"COUNT_RECURSIVE" => ValueView::IntegerNumber(1),
         _ => return None,
     })
 }
@@ -1351,6 +1574,8 @@ pub enum StepOutcome {
     /// A string that is not a number, `++`: the next string, as
     /// [`increment_text`] makes it.
     IncrementedText,
+    /// An array, which PHP refuses ([`OperationFailure::ArrayStep`]).
+    RefusedArray,
 }
 
 /// `$name++` or `$name--`, as PHP 8.5 does it, with its warnings in
@@ -1392,6 +1617,7 @@ pub fn step_value(
             notice_list.add_notice(ValueNotice::TextIncrement);
             StepOutcome::IncrementedText
         }
+        ValueView::ArrayItems(_) => StepOutcome::RefusedArray,
         // PHP makes `null` 1 on `++`; `null--` only warns, and stays null.
         ValueView::NullValue if step_direction == StepDirection::StepUp => {
             StepOutcome::SteppedNumber(NumberValue::IntegerNumber(1))
@@ -1454,8 +1680,9 @@ pub fn convert_to_integer_argument(
     value_view: ValueView<'_>,
     notice_list: &NoticeList,
 ) -> Result<i64, OperationFailure> {
-    let unsupported_failure =
-        OperationFailure::UnsupportedArgument(argument_spot, find_type_name(value_view));
+    if let ValueView::IntegerNumber(integer_value) = value_view {
+        return Ok(integer_value);
+    }
     match value_view {
         ValueView::NullValue => {
             notice_list.add_notice(ValueNotice::NullArgument(argument_spot, "int"));
@@ -1465,7 +1692,7 @@ pub fn convert_to_integer_argument(
         ValueView::IntegerNumber(integer_value) => Ok(integer_value),
         ValueView::FloatNumber(float_value) => {
             if !is_integer_range(float_value) {
-                return Err(unsupported_failure);
+                return Err(refuse_argument(argument_spot, value_view));
             }
             if float_value as i64 as f64 != float_value {
                 notice_list.add_notice(ValueNotice::LossyFloat(float_value));
@@ -1484,9 +1711,26 @@ pub fn convert_to_integer_argument(
                 }
                 Ok(float_value as i64)
             }
-            _ => Err(unsupported_failure),
+            _ => Err(refuse_argument(argument_spot, value_view)),
         },
+        ValueView::ArrayItems(_) => Err(refuse_argument(argument_spot, value_view)),
     }
+}
+
+/// The TypeError for a value that a parameter of type `int` doesn't take.
+#[cold]
+#[inline(never)]
+fn refuse_argument(argument_spot: ArgumentSpot, value_view: ValueView<'_>) -> OperationFailure {
+    OperationFailure::UnsupportedArgument(
+        argument_spot,
+        // `error_reporting` takes `null` too.
+        if argument_spot.function_name == "error_reporting" {
+            "?int"
+        } else {
+            "int"
+        },
+        find_type_name(value_view),
+    )
 }
 
 /// Whether a float is in the range of whole numbers: -2^63 <= value <
@@ -1530,6 +1774,7 @@ pub fn convert_to_boolean(value_view: ValueView<'_>) -> bool {
         ValueView::IntegerNumber(integer_value) => integer_value != 0,
         ValueView::FloatNumber(float_value) => float_value != 0.0,
         ValueView::TextBytes(text_bytes) => !(text_bytes.is_empty() || text_bytes == b"0"),
+        ValueView::ArrayItems(array_view) => array_view.count_elements() != 0,
     }
 }
 
@@ -1571,7 +1816,7 @@ pub fn compare_text_order(left_bytes: &[u8], right_bytes: &[u8]) -> i8 {
 /// `left < right`, 0 when they are equal (`==`), above 0 otherwise, and
 /// also when a float is NAN (so `<`, `==` and `>` are all false).
 pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i8 {
-    use ValueView::{BooleanValue, FloatNumber, IntegerNumber, NullValue, TextBytes};
+    use ValueView::{ArrayItems, BooleanValue, FloatNumber, IntegerNumber, NullValue, TextBytes};
     match (left_view, right_view) {
         (IntegerNumber(left_integer), IntegerNumber(right_integer)) => {
             compare_ordered(left_integer, right_integer)
@@ -1609,6 +1854,12 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
         (TextBytes(left_bytes), TextBytes(right_bytes)) => {
             compare_text_order(left_bytes, right_bytes)
         }
+        (ArrayItems(left_array), ArrayItems(right_array)) => {
+            compare_arrays(left_array, right_array, false)
+        }
+        // An array is above anything that is none.
+        (ArrayItems(_), _) => 1,
+        (_, ArrayItems(_)) => -1,
         // A number against a string: as numbers when the string is one,
         // as the number's text against the string when not.
         // NAN is not comparable to a string either way.
@@ -1617,6 +1868,71 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
         (TextBytes(left_bytes), _) => -compare_number_to_text(right_view, left_bytes),
         (_, TextBytes(right_bytes)) => compare_number_to_text(left_view, right_bytes),
     }
+}
+
+/// Two arrays as PHP compares them. In order (`===`): 0 when they have the
+/// same keys in the same order, with identical values. If not: the one
+/// with fewer elements is below; then the first element of the left one
+/// that differs from the right one's of its key tells, and a key the right
+/// one doesn't have makes it above. Never deeper on the stack for arrays
+/// inside arrays, however many.
+#[cold]
+#[inline(never)]
+fn compare_arrays(left_array: ArrayView<'_>, right_array: ArrayView<'_>, in_order: bool) -> i8 {
+    let compare_counts = |left_view: ArrayView<'_>, right_view: ArrayView<'_>| {
+        compare_ordered(left_view.count_elements(), right_view.count_elements())
+    };
+    if left_array == right_array {
+        return 0;
+    }
+    let count_order = compare_counts(left_array, right_array);
+    if count_order != 0 {
+        return count_order;
+    }
+    let mut walk_stack = WalkStack::create_stack(WalkedPair::create_pair(left_array, right_array));
+    while let Some(walked_pair) = walk_stack.find_last() {
+        let (left_view, right_view) = (walked_pair.left_view, walked_pair.right_view);
+        let Some(left_place) = left_view.find_next_place(walked_pair.place_index) else {
+            walk_stack.leave_pair();
+            continue;
+        };
+        walked_pair.place_index = left_place + 1;
+        let left_key = left_view.find_place_key(left_place);
+        let right_place = if in_order {
+            // As many elements in both: there is one.
+            let right_place = right_view.find_next_place(walked_pair.right_place);
+            walked_pair.right_place = right_place.map_or(0, |right_place| right_place + 1);
+            right_place.filter(|&right_place| right_view.find_place_key(right_place) == left_key)
+        } else {
+            right_view.find_key_place(left_key)
+        };
+        let (Some(left_item), Some(right_item)) = (
+            left_view.find_place_value(left_place),
+            right_place.and_then(|right_place| right_view.find_place_value(right_place)),
+        ) else {
+            return 1;
+        };
+        let value_order = match (left_item.view_value(), right_item.view_value()) {
+            (ValueView::ArrayItems(left_inner), ValueView::ArrayItems(right_inner)) => {
+                if left_inner == right_inner {
+                    continue;
+                }
+                let count_order = compare_counts(left_inner, right_inner);
+                if count_order == 0
+                    && walk_stack.push_pair(WalkedPair::create_pair(left_inner, right_inner))
+                {
+                    continue;
+                }
+                if count_order == 0 { 1 } else { count_order }
+            }
+            (left_item, right_item) if in_order => i8::from(!is_identical(left_item, right_item)),
+            (left_item, right_item) => compare_loosely(left_item, right_item),
+        };
+        if value_order != 0 {
+            return value_order;
+        }
+    }
+    0
 }
 
 /// Two strings that are numbers, as numbers; byte by byte when they are
@@ -1719,6 +2035,7 @@ pub fn convert_to_number(value_view: ValueView<'_>) -> Option<NumberValue> {
             TextNumber::WholeText(number_value) => Some(number_value),
             _ => None,
         },
+        ValueView::ArrayItems(_) => None,
     }
 }
 
@@ -1757,6 +2074,10 @@ pub fn format_value<'value>(
         ValueView::BooleanValue(true) => b"1",
         ValueView::NullValue | ValueView::BooleanValue(false) => b"",
         ValueView::TextBytes(text_bytes) => text_bytes,
+        ValueView::ArrayItems(_) => {
+            notice_list.add_notice(ValueNotice::ArrayText);
+            b"Array"
+        }
     }
 }
 
@@ -1829,6 +2150,7 @@ pub fn read_plain_number(value_view: ValueView) -> Option<NumberValue> {
             TextNumber::WholeText(number_value) => Some(number_value),
             _ => None,
         },
+        ValueView::ArrayItems(_) => None,
     }
 }
 
@@ -2684,6 +3006,9 @@ pub const RESET_PEAK_FUNCTION: i64 = -30;
 pub const TIME_LIMIT_FUNCTION: i64 = -31;
 pub const EXIT_FUNCTION: i64 = -32;
 pub const DIE_FUNCTION: i64 = -33;
+pub const COUNT_FUNCTION: i64 = -34;
+/// `sizeof`, the same as `count`.
+pub const SIZE_FUNCTION: i64 = -35;
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -2696,7 +3021,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 31] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 33] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -2728,6 +3053,8 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 31] = [
     ("set_time_limit", TIME_LIMIT_FUNCTION),
     ("exit", EXIT_FUNCTION),
     ("die", DIE_FUNCTION),
+    ("count", COUNT_FUNCTION),
+    ("sizeof", SIZE_FUNCTION),
 ];
 
 /// Says at once, for most names (in any case), that none of nphp's own
@@ -3037,6 +3364,19 @@ impl FindKind {
     }
 }
 
+/// What is wrong with an array that is called.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallbackFault {
+    /// Not two elements.
+    WrongCount,
+    /// Two, but not of the keys 0 and 1.
+    MissingKeys,
+    /// The first is no string.
+    WrongClass,
+    /// The second is no string.
+    WrongMethod,
+}
+
 /// Why a function found by its name can't be called, or asked about, in
 /// both modes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3088,6 +3428,10 @@ pub enum FunctionFailure<'name> {
     /// `trigger_error` with a level that is not one of the user's: the
     /// function's name.
     WrongErrorLevel(&'static str),
+    /// `count` with a mode that is neither 0 nor 1: the function's number.
+    WrongCountMode(i64),
+    /// An array called, or given as a callback, that names no method.
+    ArrayCallback(FindKind, CallbackFault),
     /// `error_log` of type 2.
     NetworkLog,
     /// `error_log` of type 3 with no file.
@@ -3111,8 +3455,10 @@ impl FunctionFailure<'_> {
             | FunctionFailure::DynamicCall(_)
             | FunctionFailure::NoFunctionContext(_)
             | FunctionFailure::UndefinedConstant(_)
+            | FunctionFailure::ArrayCallback(FindKind::VariableCall, _)
             | FunctionFailure::ClassConstant(_) => Some(ThrownClass::Error),
             FunctionFailure::NoCallback(_)
+            | FunctionFailure::ArrayCallback(..)
             | FunctionFailure::MissingCallback(..)
             | FunctionFailure::MissingClass(..) => Some(ThrownClass::TypeError),
             FunctionFailure::WrongCount(..) => Some(ThrownClass::ArgumentCountError),
@@ -3120,6 +3466,7 @@ impl FunctionFailure<'_> {
             | FunctionFailure::PositionPastEnd
             | FunctionFailure::ClassConstantDefined
             | FunctionFailure::WrongErrorLevel(_)
+            | FunctionFailure::WrongCountMode(_)
             | FunctionFailure::NetworkLog
             | FunctionFailure::EmptyLogPath => Some(ThrownClass::ValueError),
             FunctionFailure::MissingFunction(_)
@@ -3227,6 +3574,36 @@ impl FunctionFailure<'_> {
                 message_writer,
                 "{function_name}(): Argument #2 ($error_level) must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED"
             ),
+            FunctionFailure::WrongCountMode(function_number) => write!(
+                message_writer,
+                "{}(): Argument #2 ($mode) must be either COUNT_NORMAL or COUNT_RECURSIVE",
+                find_own_name(function_number).unwrap_or("?")
+            ),
+            FunctionFailure::ArrayCallback(FindKind::VariableCall, callback_fault) => {
+                message_writer.write_str(match callback_fault {
+                    CallbackFault::WrongCount => "Array callback must have exactly two elements",
+                    CallbackFault::MissingKeys => {
+                        "Array callback has to contain indices 0 and 1"
+                    }
+                    CallbackFault::WrongClass => {
+                        "First array member is not a valid class name or object"
+                    }
+                    CallbackFault::WrongMethod => "Second array member is not a valid method",
+                })
+            }
+            FunctionFailure::ArrayCallback(find_kind, callback_fault) => {
+                write_callback_start(find_kind, message_writer)?;
+                message_writer.write_str(match callback_fault {
+                    CallbackFault::WrongCount => "array callback must have exactly two members",
+                    CallbackFault::MissingKeys => {
+                        "array callback has to contain indices 0 and 1"
+                    }
+                    CallbackFault::WrongClass => {
+                        "first array member is not a valid class name or object"
+                    }
+                    CallbackFault::WrongMethod => "second array member is not a valid method",
+                })
+            }
             FunctionFailure::NetworkLog => {
                 message_writer.write_str("TCP/IP option is not available for error logging")
             }
@@ -3480,6 +3857,10 @@ pub fn find_named_function<'name>(
 ) -> Result<Option<i64>, FunctionFailure<'name>> {
     let name_bytes = match (name_view, find_kind) {
         (ValueView::TextBytes(name_bytes), _) => name_bytes,
+        // `is_callable` finds no method either: nphp has no classes yet.
+        (ValueView::ArrayItems(callback_view), _) if find_kind != FindKind::CallableCheck => {
+            return Err(fail_array_callback(callback_view, find_kind));
+        }
         (_, FindKind::VariableCall) => {
             return Err(FunctionFailure::NotCallable(find_type_name(name_view)));
         }
@@ -3547,6 +3928,27 @@ pub fn find_named_function<'name>(
     }
 }
 
+/// Why an array can't be called: `['Name', 'method']` names a class, which
+/// doesn't exist (nphp has no classes yet).
+#[cold]
+fn fail_array_callback(callback_view: ArrayView<'_>, find_kind: FindKind) -> FunctionFailure<'_> {
+    let find_member = |key_number| {
+        callback_view
+            .find_item(ArrayKey::WholeNumber(key_number))
+            .map(|item_value| item_value.view_value())
+    };
+    let callback_fault = match (find_member(0), find_member(1)) {
+        _ if callback_view.count_elements() != 2 => CallbackFault::WrongCount,
+        (None, _) | (_, None) => CallbackFault::MissingKeys,
+        (Some(ValueView::TextBytes(class_name)), Some(ValueView::TextBytes(_))) => {
+            return FunctionFailure::MissingClass(class_name, find_kind);
+        }
+        (Some(ValueView::TextBytes(_)), _) => CallbackFault::WrongMethod,
+        _ => CallbackFault::WrongClass,
+    };
+    FunctionFailure::ArrayCallback(find_kind, callback_fault)
+}
+
 /// `call_user_func(): Argument #1 ($callback) must be a valid callback, `,
 /// for the function that takes the callback, by the kind of its search.
 fn write_callback_start(find_kind: FindKind, message_writer: &mut impl Write) -> core::fmt::Result {
@@ -3609,8 +4011,137 @@ pub fn convert_exit_argument<'text>(
         }
         Some(ValueView::IntegerNumber(integer_value)) => integer_value,
         Some(ValueView::BooleanValue(boolean_value)) => i64::from(boolean_value),
+        // Refused before ([`refuse_array_argument`]).
+        Some(ValueView::ArrayItems(_)) => 0,
     };
     ExitRequest::GiveStatus(status_number as u8)
+}
+
+/// The type of the value `ini_set` takes.
+const INI_VALUE_TYPE: &str = "string|int|float|bool|null";
+
+/// The name and the type of a parameter of one of nphp's own functions
+/// that takes no array; `None` for one that does, or looks at it itself.
+fn find_own_parameter(
+    function_number: i64,
+    argument_index: usize,
+) -> Option<(&'static str, &'static str)> {
+    Some(match (function_number, argument_index) {
+        (RAND_FUNCTION, 0) => ("min", "int"),
+        (RAND_FUNCTION, 1) => ("max", "int"),
+        (EXISTS_FUNCTION, 0) => ("function", "string"),
+        (DEFINE_FUNCTION | DEFINED_FUNCTION, 0) => ("constant_name", "string"),
+        (CONSTANT_FUNCTION, 0) => ("name", "string"),
+        (ERROR_REPORTING_FUNCTION, 0) => ("error_level", "?int"),
+        (TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION | ERROR_LOG_FUNCTION, 0) => {
+            ("message", "string")
+        }
+        (TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION, 1) => ("error_level", "int"),
+        (ERROR_LOG_FUNCTION, 1) => ("message_type", "int"),
+        (ERROR_LOG_FUNCTION, 2) => ("destination", "?string"),
+        (ERROR_LOG_FUNCTION, 3) => ("additional_headers", "?string"),
+        (SET_HANDLER_FUNCTION, 1) => ("error_levels", "int"),
+        (
+            INI_GET_FUNCTION
+            | INI_SET_FUNCTION
+            | INI_ALTER_FUNCTION
+            | INI_RESTORE_FUNCTION
+            | CONFIG_VALUE_FUNCTION,
+            0,
+        ) => ("option", "string"),
+        (INI_SET_FUNCTION | INI_ALTER_FUNCTION, 1) => ("value", INI_VALUE_TYPE),
+        (PARSE_QUANTITY_FUNCTION, 0) => ("shorthand", "string"),
+        (MEMORY_USAGE_FUNCTION | PEAK_USAGE_FUNCTION, 0) => ("real_usage", "bool"),
+        (TIME_LIMIT_FUNCTION, 0) => ("seconds", "int"),
+        (EXIT_FUNCTION | DIE_FUNCTION, 0) => ("status", "string|int"),
+        (COUNT_FUNCTION | SIZE_FUNCTION, 1) => ("mode", "int"),
+        _ => return None,
+    })
+}
+
+/// PHP's TypeError for an array given to one of nphp's own functions that
+/// takes none there; `find_argument` gives the value at an index. A `null`
+/// given before it warns first, as PHP looks at the values in order.
+/// Callers ask only once one of the values is an array, as few calls have one.
+#[cold]
+#[inline(never)]
+pub fn refuse_array_argument<'value>(
+    function_number: i64,
+    argument_count: usize,
+    find_argument: impl Fn(usize) -> ValueView<'value>,
+    notice_list: &NoticeList,
+) -> Result<(), OperationFailure> {
+    let refused_index = (0..argument_count).find(|&argument_index| {
+        matches!(find_argument(argument_index), ValueView::ArrayItems(_))
+            && find_own_parameter(function_number, argument_index).is_some()
+    });
+    let Some(refused_index) = refused_index else {
+        return Ok(());
+    };
+    for argument_index in 0..=refused_index {
+        let Some((parameter_name, type_name)) = find_own_parameter(function_number, argument_index)
+        else {
+            continue;
+        };
+        let argument_spot = ArgumentSpot {
+            function_name: find_own_name(function_number).unwrap_or("?"),
+            argument_number: argument_index as u8 + 1,
+            parameter_name,
+        };
+        if argument_index == refused_index {
+            return Err(OperationFailure::UnsupportedArgument(
+                argument_spot,
+                type_name,
+                "array",
+            ));
+        }
+        if find_argument(argument_index) == ValueView::NullValue
+            && !(type_name.starts_with('?') || type_name.ends_with("null"))
+        {
+            notice_list.add_notice(ValueNotice::NullArgument(argument_spot, type_name));
+        }
+    }
+    Ok(())
+}
+
+/// `count(value, mode)` and `sizeof(value, mode)` (`function_number` says
+/// which): how many elements the array has.
+pub fn count_items(
+    function_number: i64,
+    counted_view: ValueView<'_>,
+    mode_view: Option<ValueView<'_>>,
+    notice_list: &NoticeList,
+) -> Result<i64, FunctionFailure<'static>> {
+    let create_spot = |argument_number, parameter_name| ArgumentSpot {
+        function_name: find_own_name(function_number).unwrap_or("?"),
+        argument_number,
+        parameter_name,
+    };
+    // PHP looks at the mode first.
+    let count_mode = match mode_view {
+        Some(mode_view) => {
+            convert_to_integer_argument(create_spot(2, "mode"), mode_view, notice_list)
+                .map_err(FunctionFailure::OperationFailed)?
+        }
+        None => 0,
+    };
+    if !(0..=1).contains(&count_mode) {
+        return Err(FunctionFailure::WrongCountMode(function_number));
+    }
+    let ValueView::ArrayItems(array_view) = counted_view else {
+        return Err(FunctionFailure::OperationFailed(
+            OperationFailure::UnsupportedArgument(
+                create_spot(1, "value"),
+                "Countable|array",
+                find_type_name(counted_view),
+            ),
+        ));
+    };
+    Ok(if count_mode == 0 {
+        array_view.count_elements()
+    } else {
+        crate::array_blocks::count_all_elements(array_view)
+    } as i64)
 }
 
 /// Whether one of nphp's own functions, called by its name, got as many
@@ -3738,6 +4269,17 @@ pub fn check_own_count(
             "exactly 0 arguments",
             argument_count,
         )),
+        COUNT_FUNCTION | SIZE_FUNCTION if !(1..=2).contains(&argument_count) => {
+            Err(FunctionFailure::WrongCount(
+                find_own_name(function_number).unwrap_or("?"),
+                if argument_count == 0 {
+                    "at least 1 argument"
+                } else {
+                    "at most 2 arguments"
+                },
+                argument_count,
+            ))
+        }
         TIME_LIMIT_FUNCTION if argument_count != 1 => Err(FunctionFailure::WrongCount(
             "set_time_limit",
             "exactly 1 argument",

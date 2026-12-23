@@ -1,0 +1,1292 @@
+//! The usual cases of the steps that make, read and write arrays in
+//! interpreter mode (epic 18, #128): keys that are whole numbers or
+//! strings, in a variable that holds an array. A step is done whole or not
+//! at all: `None` or `false` sends it the general way, which gives PHP's
+//! messages and errors. Both of the interpreter's loops run them.
+
+use super::{RunInstruction, ScriptValue};
+use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, hash_array_key};
+use crate::array_items::{ItemValue, KeyText, create_text_key, find_hash_seed};
+#[cfg(not(nphp_runtime))]
+use crate::array_items::{create_item, create_key_text, read_item, take_item};
+use crate::array_paths::PathAction;
+#[cfg(nphp_runtime)]
+use crate::item_crossing::{create_item, create_key_text, read_item, take_item};
+use crate::script_bytecode::{CodeInstruction, NO_RESULT_SLOT, StoredOperand, ValueOperand};
+use crate::script_program::ScriptConstant;
+use crate::value_rules::{
+    CastKind, NumberValue, OffsetReadKind, StepDirection, ValueView, compute_plain_numbers,
+    find_text_key,
+};
+
+/// The interpreter's values: its variables and temporaries, and the
+/// constants of the program.
+type ConstantValues<'run> = &'run [ScriptValue];
+
+/// Leaves an array being made in its slot, for the general way to go on.
+#[cold]
+fn keep_array(
+    slot_cells: &mut [ScriptValue],
+    target_slot: u32,
+    array_value: ArrayValue,
+    step_index: usize,
+) -> usize {
+    slot_cells[target_slot as usize] = ScriptValue::ArrayItems(array_value);
+    step_index
+}
+
+/// Runs the code with the value of an operand once more, as an array
+/// keeps it, or leaves the function with `$missed` for a variable with
+/// none. The code is there twice, for a whole number and for the rest: a
+/// value put together in memory first, then read whole from there to be
+/// written to the array, made the processor wait for it.
+macro_rules! with_stored_item {
+    (($slot_cells:expr, $constant_values:expr, $operand:expr), $missed:expr, |$item:ident| $code:expr) => {{
+        let whole_number = match $operand {
+            ValueOperand::ConstantValue(whole_number) => Some(whole_number),
+            ValueOperand::SlotValue(stored_slot) => match $slot_cells[stored_slot as usize] {
+                ScriptValue::IntegerNumber(whole_number) => Some(whole_number),
+                _ => None,
+            },
+            ValueOperand::ConstantItem(_) => None,
+        };
+        if let Some(whole_number) = whole_number {
+            let $item = ItemValue::create_number(NumberValue::IntegerNumber(whole_number));
+            $code
+        } else {
+            let Some($item) = copy_operand_item($slot_cells, $constant_values, $operand) else {
+                return $missed;
+            };
+            $code
+        }
+    }};
+}
+
+/// Gives a slot a value read from an array, a whole number with no way
+/// round through memory, as [`with_stored_item`].
+#[inline(always)]
+fn write_found_item(
+    slot_cells: &mut [ScriptValue],
+    target_slot: u32,
+    found_result: Result<i64, ScriptValue>,
+) {
+    let target_cell = &mut slot_cells[target_slot as usize];
+    match (found_result, target_cell) {
+        (Ok(found_number), ScriptValue::IntegerNumber(held_number)) => *held_number = found_number,
+        (Ok(found_number), target_cell) => *target_cell = ScriptValue::IntegerNumber(found_number),
+        (Err(found_value), target_cell) => *target_cell = found_value,
+    }
+}
+
+/// A key written in the script that is a string and no number: the index
+/// of its constant, and its hash in this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KnownKey {
+    constant_index: u32,
+    key_hash: u32,
+}
+
+impl KnownKey {
+    /// The key a constant is, if it is one of these.
+    fn create_key(constant_items: &[ScriptConstant], key_operand: ValueOperand) -> Option<Self> {
+        let ValueOperand::ConstantItem(constant_index) = key_operand else {
+            return None;
+        };
+        let ScriptConstant::TextBytes(key_bytes) = constant_items.get(constant_index as usize)?
+        else {
+            return None;
+        };
+        let array_key @ ArrayKey::TextKey(_) = find_text_key(key_bytes) else {
+            return None;
+        };
+        Some(KnownKey {
+            constant_index,
+            key_hash: hash_array_key(find_hash_seed(), array_key),
+        })
+    }
+
+    /// The instruction [`read_known_item`] stands for.
+    pub(super) fn create_read(
+        self,
+        target_slot: u32,
+        container_slot: u32,
+        read_kind: OffsetReadKind,
+    ) -> CodeInstruction {
+        CodeInstruction::ReadOffset {
+            target_slot,
+            container_operand: ValueOperand::SlotValue(container_slot),
+            key_operand: ValueOperand::ConstantItem(self.constant_index),
+            read_kind,
+            is_compared: false,
+        }
+    }
+
+    /// The instruction [`write_known_item`] stands for.
+    pub(super) fn create_write(
+        self,
+        container_slot: u32,
+        stored_operand: StoredOperand,
+        is_moved: bool,
+    ) -> CodeInstruction {
+        CodeInstruction::WriteOffset {
+            result_slot: NO_RESULT_SLOT,
+            container_slot,
+            key_operand: ValueOperand::ConstantItem(self.constant_index),
+            stored_operand,
+            is_moved,
+        }
+    }
+
+    /// Its place in an array.
+    #[inline(always)]
+    fn find_place(
+        self,
+        constant_values: ConstantValues<'_>,
+        array_view: ArrayView<'_>,
+    ) -> Option<usize> {
+        let ScriptValue::TextString(key_text) = &constant_values[self.constant_index as usize]
+        else {
+            return None;
+        };
+        // An array of a compiled program keeps strings of its own.
+        let key_address = if cfg!(nphp_runtime) {
+            0
+        } else {
+            key_text.find_address()
+        };
+        array_view.find_known_place(self.key_hash, key_address, || key_text.find_bytes())
+    }
+}
+
+/// Gives the steps on one element their own form where their key is known.
+pub(super) fn add_known_keys(
+    run_instruction_items: &mut [RunInstruction],
+    constant_items: &[ScriptConstant],
+) {
+    for run_instruction in run_instruction_items {
+        let code_instruction = match *run_instruction {
+            RunInstruction::ItemStep(code_instruction) => code_instruction,
+            RunInstruction::GeneralStep(CodeInstruction::PathKey {
+                key_operand: Some(key_operand),
+            }) => {
+                if let Some(known_key) = KnownKey::create_key(constant_items, key_operand) {
+                    *run_instruction = RunInstruction::KnownPathKey(known_key);
+                }
+                continue;
+            }
+            _ => continue,
+        };
+        *run_instruction = match code_instruction {
+            CodeInstruction::ReadOffset {
+                target_slot,
+                container_operand: ValueOperand::SlotValue(container_slot),
+                key_operand,
+                read_kind,
+                ..
+            } if let Some(known_key) = KnownKey::create_key(constant_items, key_operand) => {
+                RunInstruction::ReadKnownItem {
+                    target_slot,
+                    container_slot,
+                    known_key,
+                    read_kind,
+                }
+            }
+            CodeInstruction::WriteOffset {
+                result_slot: NO_RESULT_SLOT,
+                container_slot,
+                key_operand,
+                stored_operand,
+                is_moved,
+            } if let Some(known_key) = KnownKey::create_key(constant_items, key_operand) => {
+                RunInstruction::WriteKnownItem {
+                    container_slot,
+                    known_key,
+                    stored_operand,
+                    is_moved,
+                }
+            }
+            CodeInstruction::CountItems {
+                target_slot,
+                source_operand: ValueOperand::SlotValue(source_slot),
+                is_moved: false,
+                ..
+            } => RunInstruction::CountSlot {
+                target_slot,
+                source_slot,
+            },
+            _ => continue,
+        };
+    }
+}
+
+/// [`RunInstruction::ReadKnownItem`]: `false`, with nothing done, for what
+/// is not a usual case.
+#[inline(never)]
+pub(super) fn read_known_item(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    [target_slot, container_slot]: [u32; 2],
+    (known_key, read_kind): (KnownKey, OffsetReadKind),
+) -> bool {
+    let ScriptValue::ArrayItems(array_value) = &slot_cells[container_slot as usize] else {
+        return false;
+    };
+    let array_view = array_value.find_view();
+    let found_item = known_key
+        .find_place(constant_values, array_view)
+        .and_then(|item_place| array_view.find_place_value(item_place));
+    let Some(found_value) = give_found_item(found_item, read_kind) else {
+        return false;
+    };
+    write_found_item(slot_cells, target_slot, found_value);
+    true
+}
+
+/// [`RunInstruction::WriteKnownItem`], as [`read_known_item`].
+#[inline(never)]
+pub(super) fn write_known_item(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    (container_slot, known_key): (u32, KnownKey),
+    (stored_operand, is_moved): (StoredOperand, bool),
+) -> bool {
+    if !matches!(
+        slot_cells[container_slot as usize],
+        ScriptValue::ArrayItems(_)
+    ) {
+        return false;
+    }
+    let stored_operand = stored_operand.find_operand();
+    let write_result = with_stored_item!(
+        (slot_cells, constant_values, stored_operand),
+        false,
+        |stored_item| {
+            let ScriptValue::ArrayItems(array_value) = &mut slot_cells[container_slot as usize]
+            else {
+                return false;
+            };
+            match known_key.find_place(constant_values, array_value.find_view()) {
+                Some(item_place) => array_value.replace_item(item_place, stored_item),
+                None => {
+                    let ScriptValue::TextString(key_text) =
+                        &constant_values[known_key.constant_index as usize]
+                    else {
+                        return false;
+                    };
+                    array_value
+                        .insert_item(
+                            ArrayKey::TextKey(key_text.find_bytes()),
+                            create_key_text(key_text),
+                            stored_item,
+                        )
+                        .map(|_| ())
+                }
+            }
+        }
+    );
+    if write_result.is_err() {
+        return false;
+    }
+    release_moved(slot_cells, (stored_operand, is_moved));
+    true
+}
+
+/// `target = $container[$key]`, as [`read_known_item`].
+#[inline(never)]
+pub(super) fn read_slot_item(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, container_slot, key_slot]: [u32; 3],
+    read_kind: OffsetReadKind,
+) -> bool {
+    read_item_at(
+        slot_cells,
+        &[],
+        (
+            target_slot,
+            ValueOperand::SlotValue(container_slot),
+            ValueOperand::SlotValue(key_slot),
+        ),
+        read_kind,
+    )
+}
+
+/// The whole number at a whole number's place of the list a slot has.
+#[inline(always)]
+pub(super) fn read_list_number(
+    slot_cells: &[ScriptValue],
+    [container_slot, key_slot]: [u16; 2],
+) -> Option<i64> {
+    let (Some(ScriptValue::ArrayItems(array_value)), Some(&ScriptValue::IntegerNumber(key_number))) = (
+        slot_cells.get(usize::from(container_slot)),
+        slot_cells.get(usize::from(key_slot)),
+    ) else {
+        return None;
+    };
+    array_value.find_view().read_list_number(key_number)
+}
+
+/// `$container[] = <whole number>` where the list has room: `false`, with
+/// nothing done, for any other.
+#[inline(always)]
+pub(super) fn append_number(
+    slot_cells: &mut [ScriptValue],
+    container_slot: u16,
+    added_number: i64,
+) -> bool {
+    let Some(ScriptValue::ArrayItems(array_value)) =
+        slot_cells.get_mut(usize::from(container_slot))
+    else {
+        return false;
+    };
+    array_value
+        .append_quickly(ItemValue::create_number(NumberValue::IntegerNumber(
+            added_number,
+        )))
+        .is_none()
+}
+
+/// The list and the source of `$container[] = $source`, and whether the source
+/// is a temporary value read for the last time; `None` for any other step.
+pub(super) fn find_slot_append(
+    step_items: &[RunInstruction],
+    step_index: usize,
+) -> Option<(u32, StoredOperand, bool)> {
+    match step_items.get(step_index..step_index + 2)? {
+        [
+            RunInstruction::ItemStep(CodeInstruction::ChangePath {
+                result_slot: NO_RESULT_SLOT,
+                container_slot,
+                stored_operand,
+                path_action: PathAction::StoreValue,
+                key_count: 1,
+                is_moved,
+            }),
+            RunInstruction::GeneralStep(CodeInstruction::PathKey { key_operand: None }),
+        ] => Some((*container_slot, *stored_operand, *is_moved)),
+        _ => None,
+    }
+}
+
+/// `target = count($source)`, as [`read_known_item`].
+#[inline(never)]
+pub(super) fn count_slot_items(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, source_slot]: [u32; 2],
+) -> bool {
+    let ScriptValue::ArrayItems(array_value) = &slot_cells[source_slot as usize] else {
+        return false;
+    };
+    let element_count = array_value.find_view().count_elements() as i64;
+    slot_cells[target_slot as usize] = ScriptValue::IntegerNumber(element_count);
+    true
+}
+
+/// Runs the step at `step_index`, one that makes, reads or writes an
+/// array: the index of the step after it. `None`, with nothing done, for
+/// what is not a usual case.
+#[inline(never)]
+pub(super) fn run_item_quickly(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    step_items: &[RunInstruction],
+    step_index: usize,
+) -> Option<usize> {
+    let next_index = step_index + 1;
+    let is_done = match *step_items.get(step_index)? {
+        RunInstruction::ReadCharacterAt {
+            target_slot,
+            container_slot,
+            offset_value,
+            read_kind,
+        } => read_item_at(
+            slot_cells,
+            constant_values,
+            (
+                target_slot,
+                ValueOperand::SlotValue(container_slot),
+                ValueOperand::ConstantValue(offset_value),
+            ),
+            read_kind,
+        ),
+        RunInstruction::ReadCharacterSlot {
+            target_slot,
+            container_slot,
+            offset_slot,
+            read_kind,
+        } => read_item_at(
+            slot_cells,
+            constant_values,
+            (
+                target_slot,
+                ValueOperand::SlotValue(container_slot),
+                ValueOperand::SlotValue(offset_slot),
+            ),
+            read_kind,
+        ),
+        RunInstruction::WriteCharacter {
+            container_slot,
+            character_key,
+            stored_operand,
+            is_moved,
+        } => write_item_at(
+            slot_cells,
+            constant_values,
+            (container_slot, character_key.find_operand()),
+            (stored_operand.find_operand(), is_moved),
+        ),
+        RunInstruction::ItemStep(code_instruction) => match code_instruction {
+            CodeInstruction::ReadOffset {
+                target_slot,
+                container_operand,
+                key_operand,
+                read_kind,
+                ..
+            } => read_item_at(
+                slot_cells,
+                constant_values,
+                (target_slot, container_operand, key_operand),
+                read_kind,
+            ),
+            CodeInstruction::WriteOffset {
+                result_slot: NO_RESULT_SLOT,
+                container_slot,
+                key_operand,
+                stored_operand,
+                is_moved,
+            } => write_item_at(
+                slot_cells,
+                constant_values,
+                (container_slot, key_operand),
+                (stored_operand.find_operand(), is_moved),
+            ),
+            CodeInstruction::AddElement {
+                target_slot,
+                source_operand,
+                key_operand,
+                is_moved,
+            } => match key_operand {
+                Some(key_operand) => write_item_at(
+                    slot_cells,
+                    constant_values,
+                    (target_slot, key_operand),
+                    (source_operand, is_moved),
+                ),
+                None => append_item_to(
+                    slot_cells,
+                    constant_values,
+                    target_slot,
+                    (source_operand, is_moved),
+                ),
+            },
+            CodeInstruction::StartArray {
+                target_slot,
+                element_count,
+                has_keys,
+            } => {
+                let array_value = ArrayValue::create_with_room(has_keys, element_count as usize)?;
+                return Some(make_array(
+                    slot_cells,
+                    constant_values,
+                    (array_value, target_slot),
+                    (step_items, next_index),
+                ));
+            }
+            CodeInstruction::SetPlace { target_slot, .. } => {
+                let ScriptValue::ArrayItems(array_value) =
+                    core::mem::replace(&mut slot_cells[target_slot as usize], ScriptValue::NoValue)
+                else {
+                    return None;
+                };
+                let end_index = make_array(
+                    slot_cells,
+                    constant_values,
+                    (array_value, target_slot),
+                    (step_items, step_index),
+                );
+                return (end_index != step_index).then_some(end_index);
+            }
+            CodeInstruction::MoveValue {
+                target_slot,
+                source_slot,
+            } => {
+                let moved_value =
+                    core::mem::replace(&mut slot_cells[source_slot as usize], ScriptValue::NoValue);
+                slot_cells[target_slot as usize] = moved_value;
+                true
+            }
+            CodeInstruction::CountItems {
+                target_slot,
+                source_operand,
+                is_moved,
+                ..
+            } => count_items_of(
+                slot_cells,
+                constant_values,
+                target_slot,
+                (source_operand, is_moved),
+            ),
+            // `(array)` of a number or a string: a list of it.
+            CodeInstruction::CastValue {
+                cast_kind: CastKind::ArrayItems,
+                target_slot,
+                source_operand,
+            } => {
+                let source_item = copy_operand_item(slot_cells, constant_values, source_operand)?;
+                match source_item.view_value() {
+                    ValueView::NullValue => return None,
+                    _ if source_item.view_array().is_some() => return None,
+                    _ => {}
+                }
+                let mut array_value = ArrayValue::create_with_room(false, 1)?;
+                array_value.append_item(source_item).ok()?;
+                slot_cells[target_slot as usize] = ScriptValue::ArrayItems(array_value);
+                true
+            }
+            CodeInstruction::ReadPath {
+                target_slot,
+                container_operand,
+                read_kind,
+                key_count,
+            } => {
+                let end_index = next_index + key_count as usize;
+                return read_path_at(
+                    slot_cells,
+                    constant_values,
+                    step_items.get(next_index..end_index)?,
+                    (target_slot, container_operand, read_kind),
+                )
+                .then_some(end_index);
+            }
+            CodeInstruction::ChangePath {
+                result_slot,
+                container_slot,
+                stored_operand,
+                path_action,
+                key_count,
+                is_moved,
+            } => {
+                let end_index = next_index + key_count as usize;
+                let path_steps = step_items.get(next_index..end_index)?;
+                let is_done = if let [
+                    RunInstruction::GeneralStep(CodeInstruction::PathKey { key_operand: None }),
+                ] = path_steps
+                    && path_action == PathAction::StoreValue
+                    && result_slot == NO_RESULT_SLOT
+                {
+                    append_item_to(
+                        slot_cells,
+                        constant_values,
+                        container_slot,
+                        (stored_operand.find_operand(), is_moved),
+                    )
+                } else {
+                    change_path_at(
+                        slot_cells,
+                        constant_values,
+                        path_steps,
+                        (container_slot, path_action),
+                        (stored_operand, is_moved, result_slot),
+                    )
+                };
+                return is_done.then_some(end_index);
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    is_done.then_some(next_index)
+}
+
+/// Adds the elements of the steps that follow [`CodeInstruction::StartArray`]
+/// to its array, up to one that is not a usual case, and moves the array
+/// where the step after them does: the index of the step to go on at.
+#[inline(always)]
+fn make_array(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    (mut array_value, target_slot): (ArrayValue, u32),
+    (step_items, mut step_index): (&[RunInstruction], usize),
+) -> usize {
+    while let Some(&RunInstruction::ItemStep(code_instruction)) = step_items.get(step_index) {
+        match code_instruction {
+            CodeInstruction::AddElement {
+                target_slot: element_target,
+                source_operand,
+                key_operand,
+                is_moved,
+            } if element_target == target_slot => {
+                if let ValueOperand::SlotValue(source_slot) = source_operand
+                    && matches!(slot_cells[source_slot as usize], ScriptValue::NoValue)
+                {
+                    break;
+                }
+                let add_result = match key_operand {
+                    None => with_stored_item!(
+                        (slot_cells, constant_values, source_operand),
+                        keep_array(slot_cells, target_slot, array_value, step_index),
+                        |stored_item| array_value.append_item(stored_item)
+                    ),
+                    Some(key_operand) => {
+                        let Some(array_key) =
+                            find_operand_key(slot_cells, constant_values, key_operand)
+                        else {
+                            break;
+                        };
+                        with_stored_item!(
+                            (slot_cells, constant_values, source_operand),
+                            keep_array(slot_cells, target_slot, array_value, step_index),
+                            |stored_item| array_value.set_item(
+                                array_key,
+                                || create_step_text(
+                                    slot_cells,
+                                    constant_values,
+                                    key_operand,
+                                    array_key
+                                ),
+                                stored_item,
+                            )
+                        )
+                    }
+                };
+                if add_result.is_err() {
+                    break;
+                }
+                release_moved(slot_cells, (source_operand, is_moved));
+            }
+            CodeInstruction::SetPlace {
+                target_slot: element_target,
+                source_operand,
+                place_index,
+                is_moved,
+            } if element_target == target_slot => {
+                if let ValueOperand::SlotValue(source_slot) = source_operand
+                    && matches!(slot_cells[source_slot as usize], ScriptValue::NoValue)
+                {
+                    break;
+                }
+                let set_result = with_stored_item!(
+                    (slot_cells, constant_values, source_operand),
+                    keep_array(slot_cells, target_slot, array_value, step_index),
+                    |stored_item| array_value.replace_item(place_index as usize, stored_item)
+                );
+                if set_result.is_err() {
+                    break;
+                }
+                release_moved(slot_cells, (source_operand, is_moved));
+            }
+            CodeInstruction::MoveValue {
+                target_slot: moved_target,
+                source_slot,
+            } if source_slot == target_slot => {
+                slot_cells[moved_target as usize] = ScriptValue::ArrayItems(array_value);
+                return step_index + 1;
+            }
+            _ => break,
+        }
+        step_index += 1;
+    }
+    slot_cells[target_slot as usize] = ScriptValue::ArrayItems(array_value);
+    step_index
+}
+
+/// The key a value is, when it is one with no message.
+#[inline(always)]
+fn find_plain_key(key_value: &ScriptValue) -> Option<ArrayKey<'_>> {
+    match key_value {
+        ScriptValue::IntegerNumber(key_number) => Some(ArrayKey::WholeNumber(*key_number)),
+        ScriptValue::TextString(key_text) => Some(find_text_key(key_text.find_bytes())),
+        _ => None,
+    }
+}
+
+#[inline(always)]
+fn find_operand_key<'value>(
+    slot_cells: &'value [ScriptValue],
+    constant_values: ConstantValues<'value>,
+    key_operand: ValueOperand,
+) -> Option<ArrayKey<'value>> {
+    match key_operand {
+        ValueOperand::ConstantValue(key_number) => Some(ArrayKey::WholeNumber(key_number)),
+        ValueOperand::SlotValue(key_slot) => find_plain_key(&slot_cells[key_slot as usize]),
+        ValueOperand::ConstantItem(key_index) => {
+            find_plain_key(&constant_values[key_index as usize])
+        }
+    }
+}
+
+/// The key of a path's step.
+#[derive(Clone, Copy)]
+enum StepKey<'value> {
+    /// `[]`.
+    NextPlace,
+    PlainKey(ArrayKey<'value>),
+    /// A string written in the script.
+    WrittenText(KnownKey, ArrayKey<'value>),
+}
+
+impl<'value> StepKey<'value> {
+    /// The key, when it is a plain one.
+    #[inline(always)]
+    fn find_key(
+        slot_cells: &'value [ScriptValue],
+        constant_values: ConstantValues<'value>,
+        path_step: &RunInstruction,
+    ) -> Option<StepKey<'value>> {
+        match *path_step {
+            RunInstruction::GeneralStep(CodeInstruction::PathKey { key_operand: None }) => {
+                Some(StepKey::NextPlace)
+            }
+            RunInstruction::GeneralStep(CodeInstruction::PathKey {
+                key_operand: Some(key_operand),
+            }) => find_operand_key(slot_cells, constant_values, key_operand).map(StepKey::PlainKey),
+            RunInstruction::KnownPathKey(known_key) => {
+                match &constant_values[known_key.constant_index as usize] {
+                    ScriptValue::TextString(key_text) => Some(StepKey::WrittenText(
+                        known_key,
+                        ArrayKey::TextKey(key_text.find_bytes()),
+                    )),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn find_place(
+        self,
+        constant_values: ConstantValues<'_>,
+        array_view: ArrayView<'_>,
+    ) -> Option<usize> {
+        match self {
+            StepKey::NextPlace => None,
+            StepKey::PlainKey(array_key) => array_view.find_key_place(array_key),
+            StepKey::WrittenText(known_key, _) => known_key.find_place(constant_values, array_view),
+        }
+    }
+}
+
+/// The string an array keeps of a key: that of the value it comes from,
+/// once more.
+#[inline(always)]
+fn create_step_text(
+    slot_cells: &[ScriptValue],
+    constant_values: ConstantValues<'_>,
+    key_operand: ValueOperand,
+    array_key: ArrayKey<'_>,
+) -> Option<KeyText> {
+    let ArrayKey::TextKey(key_bytes) = array_key else {
+        return None;
+    };
+    let key_value = match key_operand {
+        ValueOperand::SlotValue(key_slot) => &slot_cells[key_slot as usize],
+        ValueOperand::ConstantItem(key_index) => &constant_values[key_index as usize],
+        ValueOperand::ConstantValue(_) => return None,
+    };
+    match key_value {
+        ScriptValue::TextString(key_text) => create_key_text(key_text),
+        _ => create_text_key(key_bytes),
+    }
+}
+
+/// The value of an operand once more, as an array keeps it; `None` for a
+/// variable with none.
+#[inline(always)]
+fn copy_operand_item(
+    slot_cells: &[ScriptValue],
+    constant_values: ConstantValues<'_>,
+    stored_operand: ValueOperand,
+) -> Option<ItemValue> {
+    create_item(match stored_operand {
+        ValueOperand::ConstantValue(stored_number) => ScriptValue::IntegerNumber(stored_number),
+        ValueOperand::ConstantItem(stored_index) => constant_values[stored_index as usize].clone(),
+        ValueOperand::SlotValue(stored_slot) => match &slot_cells[stored_slot as usize] {
+            ScriptValue::NoValue => return None,
+            stored_value => stored_value.clone(),
+        },
+    })
+}
+
+/// Lets go of a temporary value an array has now.
+#[inline(always)]
+fn release_moved(slot_cells: &mut [ScriptValue], (operand, is_moved): (ValueOperand, bool)) {
+    if is_moved && let ValueOperand::SlotValue(moved_slot) = operand {
+        let moved_cell = &mut slot_cells[moved_slot as usize];
+        // A whole number holds nothing, and the next one is written over
+        // it sooner than over no value.
+        if !matches!(moved_cell, ScriptValue::IntegerNumber(_)) {
+            *moved_cell = ScriptValue::NoValue;
+        }
+    }
+}
+
+#[inline(always)]
+fn find_container<'value>(
+    slot_cells: &'value [ScriptValue],
+    constant_values: ConstantValues<'value>,
+    container_operand: ValueOperand,
+) -> Option<&'value ArrayValue> {
+    let container_value = match container_operand {
+        ValueOperand::SlotValue(container_slot) => &slot_cells[container_slot as usize],
+        ValueOperand::ConstantItem(container_index) => &constant_values[container_index as usize],
+        ValueOperand::ConstantValue(_) => return None,
+    };
+    match container_value {
+        ScriptValue::ArrayItems(array_value) => Some(array_value),
+        _ => None,
+    }
+}
+
+/// What a read gives of the element it found, or of none.
+#[inline(always)]
+fn give_found_item(
+    found_item: Option<&ItemValue>,
+    read_kind: OffsetReadKind,
+) -> Option<Result<i64, ScriptValue>> {
+    let found_value = match found_item {
+        Some(item_value)
+            if let ValueView::IntegerNumber(found_number) = item_value.view_value() =>
+        {
+            return Some(Ok(found_number));
+        }
+        // `isset` and `empty` ask only whether an array has elements.
+        Some(item_value)
+            if read_kind.is_test()
+                && let Some(array_view) = item_value.view_array() =>
+        {
+            Some(ScriptValue::BooleanValue(array_view.count_elements() != 0))
+        }
+        Some(item_value) => read_item(item_value),
+        None if read_kind.is_quiet() => Some(ScriptValue::NullValue),
+        None => None,
+    };
+    found_value.map(Err)
+}
+
+/// `target = <container>[<key>]`.
+#[inline(always)]
+fn read_item_at(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    (target_slot, container_operand, key_operand): (u32, ValueOperand, ValueOperand),
+    read_kind: OffsetReadKind,
+) -> bool {
+    let Some(array_value) = find_container(slot_cells, constant_values, container_operand) else {
+        return false;
+    };
+    let Some(array_key) = find_operand_key(slot_cells, constant_values, key_operand) else {
+        return false;
+    };
+    let found_item = array_value.find_view().find_item(array_key);
+    let Some(found_value) = give_found_item(found_item, read_kind) else {
+        return false;
+    };
+    write_found_item(slot_cells, target_slot, found_value);
+    true
+}
+
+/// `target = <container>[<key>][<key>]...`, when each array on the way is
+/// there.
+fn read_path_at(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    path_steps: &[RunInstruction],
+    (target_slot, container_operand, read_kind): (u32, ValueOperand, OffsetReadKind),
+) -> bool {
+    let Some(array_value) = find_container(slot_cells, constant_values, container_operand) else {
+        return false;
+    };
+    let mut array_view = array_value.find_view();
+    let mut found_item = None;
+    for (key_index, path_step) in path_steps.iter().enumerate() {
+        let Some(step_key @ (StepKey::PlainKey(_) | StepKey::WrittenText(..))) =
+            StepKey::find_key(slot_cells, constant_values, path_step)
+        else {
+            return false;
+        };
+        found_item = step_key
+            .find_place(constant_values, array_view)
+            .and_then(|item_place| array_view.find_place_value(item_place));
+        if key_index + 1 < path_steps.len() {
+            let Some(inner_view) = found_item.and_then(ItemValue::view_array) else {
+                return false;
+            };
+            array_view = inner_view;
+        }
+    }
+    let Some(found_value) = give_found_item(found_item, read_kind) else {
+        return false;
+    };
+    write_found_item(slot_cells, target_slot, found_value);
+    true
+}
+
+/// `$container[<key>] = <stored>`, with no use for the result.
+#[inline(always)]
+fn write_item_at(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    (container_slot, key_operand): (u32, ValueOperand),
+    (stored_operand, is_moved): (ValueOperand, bool),
+) -> bool {
+    if !matches!(
+        slot_cells[container_slot as usize],
+        ScriptValue::ArrayItems(_)
+    ) || find_operand_key(slot_cells, constant_values, key_operand).is_none()
+    {
+        return false;
+    }
+    let write_result = with_stored_item!(
+        (slot_cells, constant_values, stored_operand),
+        false,
+        |stored_item| {
+            let number_key;
+            let (container_value, key_value) = match key_operand {
+                ValueOperand::SlotValue(key_slot) => {
+                    // Never the same slot: one has an array, the other a key.
+                    let Ok([container_value, key_value]) =
+                        slot_cells.get_disjoint_mut([container_slot as usize, key_slot as usize])
+                    else {
+                        return false;
+                    };
+                    (container_value, &*key_value)
+                }
+                ValueOperand::ConstantItem(key_index) => (
+                    &mut slot_cells[container_slot as usize],
+                    &constant_values[key_index as usize],
+                ),
+                ValueOperand::ConstantValue(key_number) => {
+                    number_key = ScriptValue::IntegerNumber(key_number);
+                    (&mut slot_cells[container_slot as usize], &number_key)
+                }
+            };
+            let (ScriptValue::ArrayItems(array_value), Some(array_key)) =
+                (container_value, find_plain_key(key_value))
+            else {
+                return false;
+            };
+            let create_text = || match (key_value, array_key) {
+                (ScriptValue::TextString(key_text), _) => create_key_text(key_text),
+                (_, ArrayKey::TextKey(key_bytes)) => create_text_key(key_bytes),
+                _ => None,
+            };
+            array_value.set_item(array_key, create_text, stored_item)
+        }
+    );
+    if write_result.is_err() {
+        return false;
+    }
+    release_moved(slot_cells, (stored_operand, is_moved));
+    true
+}
+
+/// `$container[] = <stored>`, with no use for the result.
+#[inline(always)]
+fn append_item_to(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    container_slot: u32,
+    (stored_operand, is_moved): (ValueOperand, bool),
+) -> bool {
+    if !matches!(
+        slot_cells[container_slot as usize],
+        ScriptValue::ArrayItems(_)
+    ) {
+        return false;
+    }
+    let append_result = with_stored_item!(
+        (slot_cells, constant_values, stored_operand),
+        false,
+        |stored_item| {
+            let ScriptValue::ArrayItems(array_value) = &mut slot_cells[container_slot as usize]
+            else {
+                return false;
+            };
+            array_value.append_item(stored_item)
+        }
+    );
+    if append_result.is_err() {
+        return false;
+    }
+    release_moved(slot_cells, (stored_operand, is_moved));
+    true
+}
+
+#[inline(always)]
+fn count_items_of(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    target_slot: u32,
+    (source_operand, is_moved): (ValueOperand, bool),
+) -> bool {
+    let Some(array_value) = find_container(slot_cells, constant_values, source_operand) else {
+        return false;
+    };
+    let element_count = array_value.find_view().count_elements() as i64;
+    release_moved(slot_cells, (source_operand, is_moved));
+    slot_cells[target_slot as usize] = ScriptValue::IntegerNumber(element_count);
+    true
+}
+
+/// What [`change_path_at`] does where the path ends.
+#[derive(Clone, Copy)]
+enum LastChange<'value> {
+    StoreItem,
+    AddNumber(ValueView<'value>, PathAction),
+    RemoveItem,
+}
+
+/// `$container[<key>][<key>]... = <stored>`, and the other changes of
+/// plain numbers and strings there, when all that is on the way is there
+/// or can be made.
+fn change_path_at(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    path_steps: &[RunInstruction],
+    (container_slot, path_action): (u32, PathAction),
+    (stored_operand, is_moved, result_slot): (StoredOperand, bool, u32),
+) -> bool {
+    // A variable with no value is made an array by what is stored in it.
+    let is_missing = match slot_cells[container_slot as usize] {
+        ScriptValue::ArrayItems(_) => false,
+        ScriptValue::NoValue if path_action == PathAction::StoreValue => true,
+        _ => return false,
+    };
+    let source_item = if stored_operand == StoredOperand::NO_VALUE {
+        ItemValue::NULL_VALUE
+    } else {
+        let source_operand = stored_operand.find_operand();
+        match copy_operand_item(slot_cells, constant_values, source_operand) {
+            Some(source_item) => source_item,
+            None => return false,
+        }
+    };
+    // Out of its slot while the keys are read from the others.
+    let root_value = core::mem::replace(
+        &mut slot_cells[container_slot as usize],
+        ScriptValue::NoValue,
+    );
+    let mut root_item = if is_missing {
+        ItemValue::NULL_VALUE
+    } else {
+        match create_item(root_value) {
+            Some(root_item) => root_item,
+            None => return false,
+        }
+    };
+    let takes_result = result_slot != NO_RESULT_SLOT;
+    let last_change = match path_action {
+        PathAction::StoreValue => LastChange::StoreItem,
+        PathAction::RemoveItem => LastChange::RemoveItem,
+        _ => LastChange::AddNumber(source_item.view_value(), path_action),
+    };
+    let change_result = change_items_along(
+        &mut root_item,
+        (slot_cells, constant_values, path_steps),
+        last_change,
+        &source_item,
+        takes_result,
+    );
+    // The first key may not have been a plain one.
+    if (!is_missing || root_item.view_array().is_some())
+        && let Some(root_value) = take_item(root_item)
+    {
+        slot_cells[container_slot as usize] = root_value;
+    }
+    let Some(result_value) = change_result else {
+        return false;
+    };
+    if stored_operand != StoredOperand::NO_VALUE {
+        release_moved(slot_cells, (stored_operand.find_operand(), is_moved));
+    }
+    if takes_result {
+        slot_cells[result_slot as usize] = result_value;
+    }
+    true
+}
+
+/// The walk of [`change_path_at`]: its result, `null` when none is asked.
+#[inline(always)]
+fn change_items_along(
+    root_item: &mut ItemValue,
+    (slot_cells, constant_values, path_steps): (
+        &[ScriptValue],
+        ConstantValues<'_>,
+        &[RunInstruction],
+    ),
+    last_change: LastChange<'_>,
+    source_item: &ItemValue,
+    takes_result: bool,
+) -> Option<ScriptValue> {
+    let is_storing = matches!(last_change, LastChange::StoreItem);
+    let mut current_item = root_item;
+    let (last_step, outer_steps) = path_steps.split_last()?;
+    for path_step in outer_steps {
+        let step_key = StepKey::find_key(slot_cells, constant_values, path_step)?;
+        current_item = open_step_item(
+            current_item,
+            (slot_cells, constant_values),
+            (path_step, step_key),
+            is_storing,
+        )?;
+    }
+    let last_key = StepKey::find_key(slot_cells, constant_values, last_step)?;
+    match last_change {
+        LastChange::StoreItem => {
+            let result_value = if takes_result {
+                read_item(source_item)?
+            } else {
+                ScriptValue::NullValue
+            };
+            let last_array = open_array(current_item)?;
+            match last_key {
+                StepKey::NextPlace => last_array.append_item(source_item.clone()).ok()?,
+                StepKey::PlainKey(array_key) | StepKey::WrittenText(_, array_key) => match last_key
+                    .find_place(constant_values, last_array.find_view())
+                {
+                    Some(item_place) => last_array
+                        .replace_item(item_place, source_item.clone())
+                        .ok()?,
+                    None => {
+                        let key_operand = find_step_operand(last_step)?;
+                        let key_text =
+                            create_step_text(slot_cells, constant_values, key_operand, array_key);
+                        last_array
+                            .insert_item(array_key, key_text, source_item.clone())
+                            .ok()?;
+                    }
+                },
+            }
+            Some(result_value)
+        }
+        LastChange::RemoveItem => {
+            let (StepKey::PlainKey(array_key) | StepKey::WrittenText(_, array_key)) = last_key
+            else {
+                return None;
+            };
+            current_item.find_array_mut()?.remove_item(array_key).ok()?;
+            Some(ScriptValue::NullValue)
+        }
+        LastChange::AddNumber(source_view, path_action) => {
+            let last_array = current_item.find_array_mut()?;
+            let item_place = last_key.find_place(constant_values, last_array.find_view())?;
+            last_array.make_own().ok()?;
+            let changed_item = last_array.find_place_mut(item_place);
+            change_item_quickly(changed_item, path_action, source_view, takes_result)
+        }
+    }
+}
+
+fn find_step_operand(path_step: &RunInstruction) -> Option<ValueOperand> {
+    match *path_step {
+        RunInstruction::GeneralStep(CodeInstruction::PathKey { key_operand }) => key_operand,
+        RunInstruction::KnownPathKey(known_key) => {
+            Some(ValueOperand::ConstantItem(known_key.constant_index))
+        }
+        _ => None,
+    }
+}
+
+/// The array a value is, or a new one in the place of `null`.
+#[inline(always)]
+fn open_array(current_item: &mut ItemValue) -> Option<&mut ArrayValue> {
+    if current_item.view_array().is_none() {
+        if current_item.is_unset() || current_item.view_value() != ValueView::NullValue {
+            return None;
+        }
+        *current_item = ItemValue::create_array(ArrayValue::create_empty());
+    }
+    current_item.find_array_mut()
+}
+
+/// The element a path goes on in, its array the caller's own: made when it
+/// isn't there and the path stores a value.
+#[inline(always)]
+fn open_step_item<'item>(
+    current_item: &'item mut ItemValue,
+    (slot_cells, constant_values): (&[ScriptValue], ConstantValues<'_>),
+    (path_step, step_key): (&RunInstruction, StepKey<'_>),
+    is_storing: bool,
+) -> Option<&'item mut ItemValue> {
+    let current_array = if is_storing {
+        open_array(current_item)?
+    } else {
+        current_item.find_array_mut()?
+    };
+    let (StepKey::PlainKey(array_key) | StepKey::WrittenText(_, array_key)) = step_key else {
+        return if is_storing {
+            current_array.open_next_item().ok()
+        } else {
+            None
+        };
+    };
+    let item_place = match step_key.find_place(constant_values, current_array.find_view()) {
+        Some(item_place) => {
+            current_array.make_own().ok()?;
+            item_place
+        }
+        None if is_storing => {
+            let key_operand = find_step_operand(path_step)?;
+            let key_text = create_step_text(slot_cells, constant_values, key_operand, array_key);
+            current_array
+                .insert_item(array_key, key_text, ItemValue::NULL_VALUE)
+                .ok()?
+        }
+        None => return None,
+    };
+    Some(current_array.find_place_mut(item_place))
+}
+
+/// `++`, `--`, `.=`, `+=`, `-=`, `*=` and `/=` on a plain number or a
+/// string.
+#[inline(always)]
+fn change_item_quickly(
+    changed_item: &mut ItemValue,
+    path_action: PathAction,
+    source_view: ValueView<'_>,
+    takes_result: bool,
+) -> Option<ScriptValue> {
+    let mut gives_old = false;
+    let new_number = match path_action {
+        PathAction::ComputeNumber(arithmetic_operator) => {
+            match (changed_item.view_value(), source_view) {
+                (
+                    left_view @ (ValueView::IntegerNumber(_) | ValueView::FloatNumber(_)),
+                    ValueView::IntegerNumber(_) | ValueView::FloatNumber(_),
+                ) => compute_plain_numbers(arithmetic_operator, left_view, source_view)?,
+                _ => return None,
+            }
+        }
+        PathAction::StepValue {
+            step_direction,
+            gives_old: is_old,
+        } => {
+            let ValueView::IntegerNumber(whole_number) = changed_item.view_value() else {
+                return None;
+            };
+            gives_old = is_old;
+            NumberValue::IntegerNumber(whole_number.checked_add(match step_direction {
+                StepDirection::StepUp => 1,
+                StepDirection::StepDown => -1,
+            })?)
+        }
+        PathAction::JoinText => {
+            let ValueView::TextBytes(added_bytes) = source_view else {
+                return None;
+            };
+            if takes_result || !changed_item.append_text(added_bytes) {
+                return None;
+            }
+            return Some(ScriptValue::NullValue);
+        }
+        PathAction::StoreValue | PathAction::RemoveItem => return None,
+    };
+    let new_item = ItemValue::create_number(new_number);
+    let result_value = match (takes_result, gives_old) {
+        (false, _) => ScriptValue::NullValue,
+        (true, true) => read_item(changed_item)?,
+        (true, false) => read_item(&new_item)?,
+    };
+    *changed_item = new_item;
+    Some(result_value)
+}

@@ -172,6 +172,11 @@ pub const NAME_SHAPE_ADDRESS: u64 = DATA_ADDRESS + NAME_SHAPE_FIELD as u64;
 /// The bytes of what one place that reads or writes a variable by name
 /// keeps: the cells its last 4 names found.
 pub const NAME_SITE_SIZE: u32 = 208;
+/// The two numbers the hashes of the program's arrays start from (epic
+/// 18), 8 bytes each: 0 until the first table of a run picks them.
+pub const HASH_SEED_FIELD: u32 = MEMORY_LIMIT_FIELD + 104;
+pub const HASH_SEED_ADDRESS: u64 = DATA_ADDRESS + HASH_SEED_FIELD as u64;
+const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 pub const EXIT_STATUS_ADDRESS: u64 = DATA_ADDRESS + EXIT_STATUS_FIELD as u64;
@@ -215,9 +220,15 @@ pub const TRUE_TAG: u8 = 3;
 pub const INTEGER_TAG: u8 = 4;
 pub const FLOAT_TAG: u8 = 5;
 pub const TEXT_TAG: u8 = 6;
+/// An array (epic 18): its payload is its block ([`crate::array_blocks`]).
+/// The types whose payload is a counted block are those from [`TEXT_TAG`]
+/// to this one, so one comparison finds them.
+pub const ARRAY_TAG: u8 = 7;
+/// The first tag past those of values.
+pub const FIRST_OTHER_TAG: u8 = ARRAY_TAG + 1;
 /// Not a value: the hidden cell of a scope that has made variables by
 /// name (`$$name = ...`), whose payload is where they are kept.
-pub const STORE_TAG: u8 = 7;
+pub const STORE_TAG: u8 = 0x40;
 /// Not a value's tag: what a direct call of one of nphp's own functions
 /// gives with the length of the message of why it fails.
 #[allow(dead_code)]
