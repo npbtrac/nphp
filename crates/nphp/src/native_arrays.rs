@@ -10,8 +10,8 @@
 
 use super::*;
 use crate::array_blocks::{
-    ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, BLOCK_FORM_OFFSET, NEXT_KEY_OFFSET, ROOM_COUNT_OFFSET,
-    USED_COUNT_OFFSET,
+    ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, BLOCK_FORM_OFFSET, NEXT_KEY_BITS, NEXT_KEY_OFFSET,
+    ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
 use crate::value_rules::{OffsetReadKind, StepDirection, find_text_key};
@@ -20,7 +20,6 @@ use crate::value_rules::{OffsetReadKind, StepDirection, find_text_key};
 /// [`CodeAssembler::emit_base_operation`].
 const LOAD_WORD: &[u8] = &[0x48, 0x8B];
 const STORE_WORD: &[u8] = &[0x48, 0x89];
-const COMPARE_WORD: &[u8] = &[0x48, 0x3B];
 const LOAD_HALF: &[u8] = &[0x8B];
 const COMPARE_HALF: &[u8] = &[0x3B];
 /// With the operation in the register's place: `inc` 0, `cmp` 7.
@@ -714,14 +713,20 @@ impl NativeCompiler<'_> {
             ROOM_COUNT_OFFSET as u8,
         );
         assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, full_label);
-        // A list whose last elements were taken off may have another key.
+        // A list whose last elements were taken off may have another key;
+        // one with no element and no key yet has all but its first bit 0.
+        const _: () = assert!(NEXT_KEY_BITS == i64::MAX);
+        assembler.emit_base_operation(LOAD_WORD, RCX_REGISTER, RAX_REGISTER, NEXT_KEY_OFFSET as u8);
+        assembler.emit_bytes(&[0x48, 0x0F, 0xBA, 0xF1, 0x3F]); // btr rcx, 63
+        assembler.emit_register_operation(CMP_OPCODE, RCX_REGISTER, RDX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        // The key as a number, for the step below.
         assembler.emit_base_operation(
-            COMPARE_WORD,
-            RDX_REGISTER,
+            STORE_WORD,
+            RCX_REGISTER,
             RAX_REGISTER,
             NEXT_KEY_OFFSET as u8,
         );
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
         assembler.place_label(roomy_label);
         assembler.emit_bytes(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
         assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x10, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rdx+32]

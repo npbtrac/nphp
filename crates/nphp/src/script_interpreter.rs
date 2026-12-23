@@ -41,10 +41,11 @@ use crate::php_settings::{
 use crate::random_source::{RandomSource, measure_range};
 use crate::scope_names::{ScopeNames, find_name_key};
 use crate::script_bytecode::{
-    BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, JOINED_PART_COUNT,
-    MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, StoredOperand, ValueOperand, compile_bytecode,
-    find_character_jump, find_jump_target, find_written_slot, has_turned_sides, list_operands,
-    read_direct_program, replace_operand, view_constant,
+    BytecodeProgram, CallFailure, CodeBlock, CodeInstruction, FRAME_MEMORY_SIZE, InlineSite,
+    JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, StoredOperand, ValueOperand,
+    compile_bytecode, find_character_jump, find_jump_target, find_once_read_texts, find_whole_cast,
+    find_written_slot, has_turned_sides, list_operands, list_shown_slots, read_direct_program,
+    replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
@@ -90,7 +91,7 @@ use item_steps::{
 };
 #[path = "number_steps.rs"]
 mod number_steps;
-use number_steps::{NumberProgramList, mark_number_loops, run_number_steps};
+use number_steps::{NumberProgramList, WholeCastPlace, mark_number_loops, run_number_steps};
 
 /// Why a run stopped early.
 #[derive(Debug)]
@@ -681,6 +682,75 @@ fn prepare_program(mut script_program: ScriptProgram) -> PreparedProgram {
     prepare_bytecode(script_program, bytecode_program)
 }
 
+/// Gives each array written in the program the program's own string for
+/// each of its keys that the program also has as a string
+/// (`$pair['first']` next to `['first' => ...]`): the step that reads such
+/// a key then knows it by where it is in memory, with no bytes compared
+/// ([`KnownKey`]), and the key is in memory once.
+#[cfg(not(nphp_runtime))]
+fn share_constant_keys(mut constant_values: Vec<ScriptValue>) -> Vec<ScriptValue> {
+    let has_tables = constant_values.iter().any(|constant_value| {
+        matches!(constant_value, ScriptValue::ArrayItems(array_value) if !array_value.find_view().is_list())
+    });
+    if !has_tables {
+        return constant_values;
+    }
+    // Where each string of the program is, by its hash: a small table,
+    // half empty at least.
+    const NO_CONSTANT: u32 = u32::MAX;
+    let hash_seed = crate::array_items::find_hash_seed();
+    let table_size = (constant_values.len() * 2).next_power_of_two();
+    let mut constant_places = vec![NO_CONSTANT; table_size];
+    for (constant_index, constant_value) in constant_values.iter().enumerate() {
+        let ScriptValue::TextString(text_value) = constant_value else {
+            continue;
+        };
+        let text_key = ArrayKey::TextKey(text_value.find_bytes());
+        let mut table_place =
+            crate::array_blocks::hash_array_key(hash_seed, text_key) as usize & (table_size - 1);
+        while constant_places[table_place] != NO_CONSTANT {
+            table_place = (table_place + 1) & (table_size - 1);
+        }
+        constant_places[table_place] = constant_index as u32;
+    }
+    for array_index in 0..constant_values.len() {
+        let ScriptValue::ArrayItems(array_value) = &constant_values[array_index] else {
+            continue;
+        };
+        let place_count = array_value.find_view().count_places();
+        for place_index in 0..place_count {
+            let ScriptValue::ArrayItems(array_value) = &constant_values[array_index] else {
+                break;
+            };
+            let ArrayKey::TextKey(key_bytes) = array_value.find_view().find_place_key(place_index)
+            else {
+                continue;
+            };
+            let mut table_place =
+                crate::array_blocks::hash_array_key(hash_seed, ArrayKey::TextKey(key_bytes))
+                    as usize
+                    & (table_size - 1);
+            let shared_text = loop {
+                let Some(ScriptValue::TextString(text_value)) =
+                    constant_values.get(constant_places[table_place] as usize)
+                else {
+                    break None;
+                };
+                if text_value.find_bytes() == key_bytes {
+                    break Some(text_value.clone());
+                }
+                table_place = (table_place + 1) & (table_size - 1);
+            };
+            if let (Some(shared_text), ScriptValue::ArrayItems(array_value)) =
+                (shared_text, &mut constant_values[array_index])
+            {
+                array_value.share_place_key(place_index, shared_text);
+            }
+        }
+    }
+    constant_values
+}
+
 /// [`prepare_program`], once a program is turned into instructions.
 fn prepare_bytecode(
     script_program: ScriptProgram,
@@ -700,7 +770,10 @@ fn prepare_bytecode(
         // The last is what a value that isn't there counts as.
         .chain([ScriptValue::NullValue])
         .collect::<Vec<_>>();
+    #[cfg(not(nphp_runtime))]
+    let constant_values = share_constant_keys(constant_values);
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
+    let mut whole_cast_places = Vec::new();
     let run_block_items = bytecode_program
         .block_items
         .iter()
@@ -718,7 +791,8 @@ fn prepare_bytecode(
             let variable_count =
                 bytecode_program.frame_items[code_block.frame_index].variable_count;
             let mut run_instruction_items = create_run_block(
-                instruction_items,
+                code_block,
+                &bytecode_program.inline_site_items,
                 variable_count,
                 &direct_call_items,
                 joined_range.clone(),
@@ -743,6 +817,13 @@ fn prepare_bytecode(
                     &bytecode_program.constant_items,
                 );
                 add_known_compares(&mut run_instruction_items, &bytecode_program.constant_items);
+                list_whole_casts(
+                    &mut whole_cast_places,
+                    block_index,
+                    &bytecode_program,
+                    variable_count,
+                    &joined_range,
+                );
                 // Once each step is what it stays.
                 mark_number_loops(&mut run_instruction_items, &joined_range);
             }
@@ -767,7 +848,10 @@ fn prepare_bytecode(
     PreparedProgram {
         script_program: Rc::new(script_program),
         bytecode_program,
-        number_program_list: NumberProgramList::create_list(run_block_items.len()),
+        number_program_list: NumberProgramList::create_list(
+            run_block_items.len(),
+            whole_cast_places.into_boxed_slice(),
+        ),
         run_block_items,
         direct_call_items,
         light_program,
@@ -14338,6 +14422,14 @@ fn copy_constant_into(
     {
         return;
     }
+    // `$list = []`: a list of its own keeps its room.
+    if let (ScriptValue::ArrayItems(held_array), ScriptValue::ArrayItems(copied_array)) =
+        (&mut *target_cell, copied_value)
+        && copied_array.find_view().count_places() == 0
+        && held_array.empty_list()
+    {
+        return;
+    }
     *target_cell = copied_value.clone();
 }
 
@@ -16324,20 +16416,28 @@ fn mark_light_calls(
 
 #[inline(never)]
 fn create_run_block(
-    instruction_items: &[CodeInstruction],
+    code_block: &CodeBlock,
+    inline_site_items: &[InlineSite],
     variable_count: u32,
     direct_call_items: &[Option<DirectCall>],
     joined_range: Range<usize>,
 ) -> Box<[RunInstruction]> {
+    let instruction_items = &code_block.instruction_items;
     // A temporary value more than one instruction reads (the subject of a
-    // `switch` or a `match`) stays when a step joins the first of them.
+    // `switch` or a `match`), or one and a stack trace, stays when a step
+    // joins the first of them.
     let mut read_counts: Vec<u8> = Vec::new();
-    for &code_instruction in &instruction_items[joined_range.clone()] {
-        for value_operand in list_operands(code_instruction) {
-            if let Some(ValueOperand::SlotValue(slot_index)) = value_operand
-                && slot_index >= variable_count
-            {
-                let count_index = (slot_index - variable_count) as usize;
+    for instruction_index in joined_range.clone() {
+        let read_slots = list_operands(instruction_items[instruction_index])
+            .into_iter()
+            .filter_map(|value_operand| match value_operand {
+                Some(ValueOperand::SlotValue(slot_index)) => Some(slot_index),
+                _ => None,
+            });
+        let shown_slots = list_shown_slots(code_block, inline_site_items, instruction_index);
+        for slot_index in read_slots.chain(shown_slots) {
+            if let Some(count_index) = slot_index.checked_sub(variable_count) {
+                let count_index = count_index as usize;
                 if count_index >= read_counts.len() {
                     read_counts.resize(count_index + 1, 0);
                 }
@@ -16716,6 +16816,41 @@ fn create_run_block(
     add_loop_entries(&mut run_instruction_items, &joined_range);
     enter_loops_at_once(&mut run_instruction_items);
     run_instruction_items.into()
+}
+
+/// Adds a block's [`WholeCastPlace`]s: each `(int)` of a string made just
+/// before from a whole number, into a temporary slot that only the cast
+/// reads ([`find_once_read_texts`], [`find_whole_cast`]). The steps stay
+/// as they are for the interpreter's loop: a step of its own there laid
+/// the loop's code out anew, and `echo-values` of epics 15 and 16, which
+/// have no cast, took 4 to 6% longer.
+fn list_whole_casts(
+    whole_cast_places: &mut Vec<WholeCastPlace>,
+    block_index: usize,
+    bytecode_program: &BytecodeProgram,
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let code_block = &bytecode_program.block_items[block_index];
+    let once_read_items = find_once_read_texts(
+        code_block,
+        &bytecode_program.inline_site_items,
+        variable_count,
+    );
+    let text_range = joined_range.start..joined_range.end.saturating_sub(1);
+    for text_index in text_range {
+        if once_read_items.get(text_index) == Some(&true)
+            && let Some(whole_cast) = find_whole_cast(
+                &code_block.instruction_items,
+                &bytecode_program.constant_items,
+                text_index,
+            )
+            && let Some(whole_place) =
+                WholeCastPlace::create_place(block_index, text_index, whole_cast)
+        {
+            whole_cast_places.push(whole_place);
+        }
+    }
 }
 
 /// A string joined and then only compared with a constant string
@@ -18575,8 +18710,16 @@ mod script_interpreter_tests {
         direct_call_items: &[Option<super::DirectCall>],
     ) -> Box<[RunInstruction]> {
         let joined_range = 0..instruction_items.len();
+        let code_block = super::CodeBlock {
+            instruction_items: instruction_items.to_vec(),
+            place_items: Vec::new(),
+            file_index: 0,
+            frame_index: 0,
+            body_function: None,
+        };
         let mut run_block = create_run_block(
-            instruction_items,
+            &code_block,
+            &[],
             variable_count,
             direct_call_items,
             joined_range.clone(),

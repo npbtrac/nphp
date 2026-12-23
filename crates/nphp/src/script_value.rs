@@ -752,12 +752,6 @@ impl TextValue {
         }
     }
 
-    /// Where the string is in memory, as an array keeps it of a key.
-    #[inline(always)]
-    pub fn find_address(&self) -> u64 {
-        Rc::as_ptr(&self.0) as u64
-    }
-
     /// Whether both are the same string in memory, so that copying one
     /// over the other changes nothing.
     #[inline(always)]

@@ -1208,6 +1208,9 @@ impl OutputWriter {
         }
     }
 
+    // Called from many places: a copy of it in each took 9 KB of every
+    // compiled program.
+    #[inline(never)]
     fn write_bytes(&mut self, mut written_bytes: &[u8]) {
         while !written_bytes.is_empty() {
             if self.buffer_length == self.buffer_bytes.len() {
