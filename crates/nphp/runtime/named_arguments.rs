@@ -4,9 +4,10 @@
 //! of the runtime's piece for names (`names_runtime.rs`).
 //!
 //! nphp writes a list of the names of each such call in the constant
-//! data ([`NameList`]). The values stay in the caller's cells: a block
-//! of cells in the order of the parameters is made for the call, in
-//! which a parameter left out has no value, and is let go of after it.
+//! data ([`NameList`]). The values stay in the caller's cells: they are
+//! copied in the order of the parameters, a parameter left out with no
+//! value, on the call's stack, or in a block of their own when they are
+//! many, which is let go of after the call.
 //!
 //! The rules and the messages are those of interpreter mode
 //! (`call_named` in `script_interpreter.rs`).
@@ -19,7 +20,7 @@ use crate::native_layout::{
 };
 use crate::php_messages::{NoticeList, write_call_frame, write_lossy_path, write_named_frame};
 use crate::text_heap::TextBlock;
-use crate::named_calls::{LeftValues, NameList, NamedState, write_user_call};
+use crate::named_calls::{LeftValues, PLACE_CELL_COUNT, NameList, NamedState, write_user_call};
 use crate::value_cells::{
     BEGUN_REPORT_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, USER_CALL_MARK,
     ValueCell, allocate_uncounted, append_frame_text, find_stop_kind, keep_notices, read_tag,
@@ -140,7 +141,7 @@ pub unsafe extern "C" fn nphp_place_arguments(
     function_table: *const u8,
     switch_base: *const u8,
 ) -> u64 {
-    // Safety: the compiled code passes 64 bytes of its stack, which no one
+    // Safety: the compiled code passes the state's bytes of its stack, which no one
     // else uses during the call.
     let named_state = unsafe { &mut *named_state };
     let name_list = NameList { list_start };
@@ -184,13 +185,17 @@ pub unsafe extern "C" fn nphp_place_arguments(
             _ => rest_count += 1,
         }
     }
-    let place_block = allocate_uncounted((argument_count.max(1) * core::mem::size_of::<ValueCell>()) as u64);
-    if place_block.is_null() {
-        return write_failure(crate::script_memory::find_text_failure());
-    }
-    named_state.place_block = place_block as u64;
-    // Safety: the block gives this many bytes after its head.
-    let place_cells = unsafe { crate::text_heap::find_text_bytes(place_block) as *mut ValueCell };
+    let place_cells = if argument_count <= PLACE_CELL_COUNT {
+        named_state.place_cells.as_mut_ptr()
+    } else {
+        let place_block = allocate_uncounted((argument_count * core::mem::size_of::<ValueCell>()) as u64);
+        if place_block.is_null() {
+            return write_failure(crate::script_memory::find_text_failure());
+        }
+        named_state.place_block = place_block as u64;
+        // Safety: the block gives this many bytes after its head.
+        unsafe { crate::text_heap::find_text_bytes(place_block) as *mut ValueCell }
+    };
     // The values stay the caller's: their cells are read there, with no
     // use counted.
     // Safety: the block has a cell for each parameter up to the last one

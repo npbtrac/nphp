@@ -667,7 +667,7 @@ const HANDLER_KIND: u64 = 3;
 const NAMED_KIND: u64 = 4;
 /// The bytes a call whose last values have names keeps on the stack
 /// while its function runs (`NamedState` in `runtime/named_calls.rs`).
-const NAMED_STATE_SIZE: u32 = 64;
+const NAMED_STATE_SIZE: u32 = 192;
 /// The first byte of a message nphp writes when it compiles, after the
 /// classes PHP throws (`runtime/value_cells.rs`).
 const FATAL_KIND: u8 = 7;
@@ -4434,8 +4434,15 @@ impl NativeCompiler<'_> {
         self.emit_names_routine(NPHP_MARK_USER_CALL_ADDRESS);
         self.code_assembler.place_label(done_label);
         self.emit_names_check(block_index, line_number);
-        self.code_assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
+        // The values had a block of their own only when they are many.
+        let released_label = self.code_assembler.create_label();
+        let assembler = &mut self.code_assembler;
+        assembler.emit_stack_operation(0x8B, RAX_REGISTER, 24);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, released_label);
+        assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
         self.emit_names_routine(NPHP_RELEASE_PLACES_ADDRESS);
+        self.code_assembler.place_label(released_label);
         self.code_assembler.emit_move_stack(NAMED_STATE_SIZE, true);
         self.emit_take_return(target_slot);
     }
@@ -8363,15 +8370,15 @@ fn create_eval_site(file_name: &str, file_path: &str, line_number: u32) -> Vec<u
 }
 
 /// The table of the script's functions that have a body, for a
-/// function found by name (`runtime/function_names.rs`): how many, where
-/// the places start, then for each where its name (in lower case) is
-/// from the table's start, the name's length, the function's number, and
-/// 1 when it is on from the start; then the names' bytes; then a record
-/// for each: its bytes, the line it is declared at (for PHP's "previously
-/// declared in"), the lengths of its file's part below the site's root and
-/// of its name, how many parameters it has and how many have no default
-/// value; the part, the name as written, and each parameter's line, its
-/// name's length and its name.
+/// function found by name (`runtime/function_names.rs`): how many,
+/// then for each where its name (in lower case) is
+/// from the table's start, the name's length, the function's number (the
+/// places are in its order), 1 when it is on from the start, and where its
+/// record is; then the names' bytes; then a record for each: the line it is
+/// declared at (for PHP's "previously declared in"), the lengths of its
+/// file's part below the site's root and of its name, how many parameters
+/// it has and how many have no default value; the part, the name as
+/// written, and each parameter's line, its name's length and its name.
 fn create_function_table(
     script_program: &ScriptProgram,
     bytecode_program: &BytecodeProgram,
@@ -8382,10 +8389,8 @@ fn create_function_table(
         .collect();
     let mut table_bytes = Vec::new();
     table_bytes.extend_from_slice(&(function_index_items.len() as u32).to_le_bytes());
-    // Where the places start, written once the names are in.
-    table_bytes.extend_from_slice(&0u32.to_le_bytes());
     let mut name_bytes = Vec::new();
-    let names_start = 8 + 16 * function_index_items.len();
+    let names_start = 4 + 20 * function_index_items.len();
     for &function_index in &function_index_items {
         let lower_name = script_program.function_items[function_index as usize]
             .function_name
@@ -8395,12 +8400,14 @@ fn create_function_table(
         table_bytes.extend_from_slice(&function_index.to_le_bytes());
         let is_on = bytecode_program.function_start_items[function_index as usize];
         table_bytes.extend_from_slice(&u32::from(is_on).to_le_bytes());
+        // Where its record is, written once the names are in.
+        table_bytes.extend_from_slice(&0u32.to_le_bytes());
         name_bytes.extend_from_slice(lower_name.as_bytes());
     }
     table_bytes.extend_from_slice(&name_bytes);
-    let places_start = table_bytes.len() as u32;
-    table_bytes[4..8].copy_from_slice(&places_start.to_le_bytes());
-    for &function_index in &function_index_items {
+    for (entry_index, &function_index) in function_index_items.iter().enumerate() {
+        let record_start = table_bytes.len() as u32;
+        table_bytes[4 + 20 * entry_index + 16..][..4].copy_from_slice(&record_start.to_le_bytes());
         let (file_index, declared_line) = script_program
             .file_items
             .iter()
@@ -8426,7 +8433,6 @@ fn create_function_table(
             .function_body
             .as_ref()
             .map_or(0, |function_body| function_body.count_required());
-        let mut record_bytes = Vec::new();
         for record_field in [
             declared_line,
             site_part.len() as u32,
@@ -8434,21 +8440,19 @@ fn create_function_table(
             parameter_lines.len() as u32,
             required_count as u32,
         ] {
-            record_bytes.extend_from_slice(&record_field.to_le_bytes());
+            table_bytes.extend_from_slice(&record_field.to_le_bytes());
         }
-        record_bytes.extend_from_slice(site_part.as_bytes());
-        record_bytes.extend_from_slice(function_name.as_bytes());
+        table_bytes.extend_from_slice(site_part.as_bytes());
+        table_bytes.extend_from_slice(function_name.as_bytes());
         let parameter_names = script_function
             .function_body
             .iter()
             .flat_map(|function_body| function_body.list_parameter_names());
         for (parameter_name, parameter_line) in parameter_names.zip(parameter_lines) {
-            record_bytes.extend_from_slice(&parameter_line.to_le_bytes());
-            record_bytes.extend_from_slice(&(parameter_name.len() as u32).to_le_bytes());
-            record_bytes.extend_from_slice(parameter_name.as_bytes());
+            table_bytes.extend_from_slice(&parameter_line.to_le_bytes());
+            table_bytes.extend_from_slice(&(parameter_name.len() as u32).to_le_bytes());
+            table_bytes.extend_from_slice(parameter_name.as_bytes());
         }
-        table_bytes.extend_from_slice(&(record_bytes.len() as u32 + 4).to_le_bytes());
-        table_bytes.extend_from_slice(&record_bytes);
     }
     table_bytes
 }

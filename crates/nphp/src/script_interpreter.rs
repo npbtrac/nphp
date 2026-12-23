@@ -2577,6 +2577,10 @@ impl RunInstruction {
             RunInstruction::CopyNumber { copied_number, .. } => visit_number(copied_number),
             RunInstruction::JumpIfBelow { limit_value, .. } => visit_number(limit_value),
             RunInstruction::ReadCharacterAt { offset_value, .. } => visit_number(offset_value),
+            RunInstruction::FillSlot {
+                default_operand: ValueOperand::ConstantValue(step_number),
+                ..
+            } => visit_number(step_number),
             _ => {}
         }
     }
@@ -3396,6 +3400,26 @@ enum RunInstruction {
         callee_slot: u32,
         argument_slot: u32,
         argument_count: u32,
+    },
+    /// [`CodeInstruction::CallNamed`]: a function of the script found by
+    /// its name, called with no list of its values when they fit it; else
+    /// the long way.
+    CallNamedSlots {
+        target_slot: u32,
+        callee_slot: u32,
+        argument_slot: u32,
+        named_index: u32,
+    },
+    /// [`CodeInstruction::FillParameter`].
+    FillSlot {
+        parameter_slot: u32,
+        default_operand: ValueOperand,
+    },
+    /// [`CodeInstruction::StartDefault`].
+    FillKeptSlot {
+        parameter_slot: u32,
+        cache_index: u32,
+        target_index: u32,
     },
     /// [`CodeInstruction::CallFound`] of one of nphp's own functions
     /// named in the script (but `call_user_func`), whose number a step
@@ -4312,6 +4336,10 @@ enum ArgumentKind {
     WrittenConstant = 2,
 }
 
+/// How many names a call by name has, at most, to be made in a few steps
+/// ([`ScriptInterpreter::start_named_call`]).
+const MAX_QUICK_NAMES: usize = 8;
+
 /// How many values a [`RunInstruction::CallDirect`] passes, at most.
 const MAX_DIRECT_ARGUMENTS: usize = 4;
 
@@ -5090,6 +5118,153 @@ impl<'run> ScriptInterpreter<'run> {
         if let Some(count_slot) = direct_call.kept_count_slot {
             callee_cells[count_slot as usize] =
                 ScriptValue::IntegerNumber(i64::from(argument_count));
+        }
+        let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
+        self.call_depth += 1;
+        self.frame_slot_count = frame_slot_count;
+        self.call_record_items.push(CallRecord::create_record(
+            (direct_call.function_block, target_slot),
+            None,
+            caller_cells,
+            (return_block as u32, return_index as u32, return_items),
+        ));
+        Some(direct_call.function_block as usize)
+    }
+
+    /// A step that gives a parameter its default value, out of the way of
+    /// [`Self::run_instructions`]'s loop: the index the run goes on at.
+    #[inline(never)]
+    fn run_default_step(&mut self, run_instruction: &RunInstruction, next_index: usize) -> usize {
+        match *run_instruction {
+            RunInstruction::FillSlot {
+                parameter_slot,
+                default_operand,
+            } => self.fill_parameter(parameter_slot, default_operand),
+            RunInstruction::FillKeptSlot {
+                parameter_slot,
+                cache_index,
+                target_index,
+            } if self.fill_kept_default(parameter_slot, cache_index) => {
+                return target_index as usize;
+            }
+            _ => {}
+        }
+        next_index
+    }
+
+    /// Gives a parameter its default value, written in the script, when
+    /// the call gave it none.
+    #[inline]
+    fn fill_parameter(&mut self, parameter_slot: u32, default_operand: ValueOperand) {
+        if matches!(
+            self.slot_cells[parameter_slot as usize],
+            ScriptValue::NoValue
+        ) {
+            let default_value = self
+                .read_operand_value(default_operand)
+                .expect("a default value is written in the script");
+            self.write_slot(parameter_slot, default_value);
+        }
+    }
+
+    /// Whether a parameter has its value: the call's, or the default value
+    /// kept from an earlier call, given here. `false` leaves its default
+    /// value to be worked out.
+    #[inline]
+    fn fill_kept_default(&mut self, parameter_slot: u32, cache_index: u32) -> bool {
+        if matches!(
+            self.slot_cells[parameter_slot as usize],
+            ScriptValue::NoValue
+        ) {
+            let Some(kept_value) = &self.constant_cache_items[cache_index as usize] else {
+                return false;
+            };
+            let default_value = kept_value.clone();
+            self.write_slot(parameter_slot, default_value);
+        }
+        true
+    }
+
+    /// A call by name whose last values have names, the way of
+    /// [`Self::start_found_call`]: a function of the script, or the one
+    /// `call_user_func` calls, when each name is one of its parameters and
+    /// each parameter it needs has a value. `None`, with nothing changed,
+    /// leaves the call to the long way, which explains the others.
+    #[inline(never)]
+    fn start_named_call(
+        &mut self,
+        (target_slot, callee_slot, argument_slot, named_index): (u32, u32, u32, u32),
+        (return_block, return_items, return_index): (usize, &'run [RunInstruction], usize),
+    ) -> Option<usize> {
+        let ScriptValue::IntegerNumber(mut function_number) = self.slot_cells[callee_slot as usize]
+        else {
+            return None;
+        };
+        let named_arguments = &self.bytecode_program.named_call_items[named_index as usize];
+        let mut first_slot = argument_slot as usize;
+        let mut positional_count = named_arguments.positional_count as usize;
+        if function_number == USER_CALL_FUNCTION && positional_count > 0 {
+            let ScriptValue::TextString(name_text) = &self.slot_cells[first_slot] else {
+                return None;
+            };
+            function_number =
+                self.find_kept_function(name_text.find_bytes(), FindKind::UserCall)?;
+            first_slot += 1;
+            positional_count -= 1;
+        }
+        if !(0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
+            return None;
+        }
+        let function_index = function_number as usize;
+        let direct_call = (*self.direct_call_items.get(function_index)?)?;
+        if !self.function_switch_items[function_index]
+            || self.shown_call_place.is_some()
+            || named_arguments.argument_names.len() > MAX_QUICK_NAMES
+            || positional_count > direct_call.parameter_count as usize
+        {
+            return None;
+        }
+        let function_body = self.script_program.function_items[function_index]
+            .function_body
+            .as_ref()?;
+        // Where each value goes, those with no names first.
+        let mut parameter_indexes = [0usize; MAX_QUICK_NAMES];
+        let mut argument_count = positional_count;
+        for (parameter_index, argument_name) in parameter_indexes
+            .iter_mut()
+            .zip(&named_arguments.argument_names)
+        {
+            *parameter_index = function_body
+                .find_parameter(argument_name.as_bytes())
+                .filter(|&found_index| found_index >= positional_count)?;
+            argument_count = argument_count.max(*parameter_index + 1);
+        }
+        let named_indexes = &parameter_indexes[..named_arguments.argument_names.len()];
+        if (positional_count..direct_call.required_count as usize)
+            .any(|parameter_index| !named_indexes.contains(&parameter_index))
+        {
+            return None;
+        }
+        let frame_size = direct_call.frame_size as usize;
+        let frame_slot_count = self.frame_slot_count + frame_size;
+        if self.call_depth >= MAX_CALL_DEPTH
+            || frame_slot_count as u64 * SLOT_SIZE > FRAME_MEMORY_SIZE - 1024 * 1024
+        {
+            return None;
+        }
+        self.reserve_frame_memory(frame_size).ok()?;
+        let mut callee_cells = self.take_spare_frame(frame_size);
+        // The values are in temporary slots of their own, which nothing
+        // reads again: they are moved, with no copy.
+        let argument_cells = self.slot_cells[first_slot..].iter_mut();
+        for (parameter_index, argument_cell) in (0..positional_count)
+            .chain(named_indexes.iter().copied())
+            .zip(argument_cells)
+        {
+            core::mem::swap(&mut callee_cells[parameter_index], argument_cell);
+        }
+        if let Some(count_slot) = direct_call.kept_count_slot {
+            callee_cells[count_slot as usize] = ScriptValue::IntegerNumber(argument_count as i64);
         }
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
@@ -7609,6 +7784,24 @@ impl<'run> ScriptInterpreter<'run> {
                 RunInstruction::CallOwnSlots { .. } => {
                     go_to_found!(self.run_own_step(run_instruction, find_next_index!()))
                 }
+                RunInstruction::FillSlot { .. } | RunInstruction::FillKeptSlot { .. } => {
+                    let next_index = find_next_index!();
+                    go_to!(self.run_default_step(run_instruction, next_index))
+                }
+                RunInstruction::CallNamedSlots {
+                    target_slot,
+                    callee_slot,
+                    argument_slot,
+                    named_index,
+                } => {
+                    if let Some(function_block) = self.start_named_call(
+                        (target_slot, callee_slot, argument_slot, named_index),
+                        (block_index, run_instruction_items, find_next_index!()),
+                    ) {
+                        go_into_block!(function_block);
+                    }
+                    self.call_named(target_slot, callee_slot, argument_slot, named_index)
+                }
                 RunInstruction::GeneralStep(code_instruction) => {
                     go_to_found!(self.run_general_step(code_instruction, find_next_index!()))
                 }
@@ -8730,15 +8923,7 @@ impl<'run> ScriptInterpreter<'run> {
                 parameter_slot,
                 default_operand,
             } => {
-                if matches!(
-                    self.slot_cells[parameter_slot as usize],
-                    ScriptValue::NoValue
-                ) {
-                    let default_value = self
-                        .read_operand_value(default_operand)
-                        .expect("a default value is written in the script");
-                    self.write_slot(parameter_slot, default_value);
-                }
+                self.fill_parameter(parameter_slot, default_operand);
                 Ok(())
             }
             CodeInstruction::StartDefault {
@@ -8746,14 +8931,7 @@ impl<'run> ScriptInterpreter<'run> {
                 cache_index,
                 target_index,
             } => {
-                if !matches!(
-                    self.slot_cells[parameter_slot as usize],
-                    ScriptValue::NoValue
-                ) {
-                    *instruction_index = target_index as usize;
-                } else if let Some(kept_value) = &self.constant_cache_items[cache_index as usize] {
-                    let default_value = kept_value.clone();
-                    self.write_slot(parameter_slot, default_value);
+                if self.fill_kept_default(parameter_slot, cache_index) {
                     *instruction_index = target_index as usize;
                 }
                 Ok(())
@@ -10708,6 +10886,11 @@ impl<'run> ScriptInterpreter<'run> {
             function_number = self
                 .find_function_by_view(view_argument(&positional_values[0]), FindKind::UserCall)
                 .map_err(fail_user_call)?;
+            self.keep_found_function(
+                positional_values[0].clone(),
+                FindKind::UserCall,
+                function_number,
+            );
             // Each name is one of that function's parameters, before it is
             // called.
             for (name_index, _) in &named_values {
@@ -17857,6 +18040,33 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             callee_slot,
             argument_slot,
             argument_count,
+        },
+        CodeInstruction::CallNamed {
+            target_slot,
+            callee_slot,
+            argument_slot,
+            named_index,
+        } => RunInstruction::CallNamedSlots {
+            target_slot,
+            callee_slot,
+            argument_slot,
+            named_index,
+        },
+        CodeInstruction::FillParameter {
+            parameter_slot,
+            default_operand,
+        } => RunInstruction::FillSlot {
+            parameter_slot,
+            default_operand,
+        },
+        CodeInstruction::StartDefault {
+            parameter_slot,
+            cache_index,
+            target_index,
+        } => RunInstruction::FillKeptSlot {
+            parameter_slot,
+            cache_index,
+            target_index,
         },
         CodeInstruction::ReturnValue {
             return_operand: ValueOperand::SlotValue(return_slot),

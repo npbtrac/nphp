@@ -9,6 +9,10 @@ use core::fmt::Write;
 use crate::php_messages::write_named_frame;
 use crate::value_cells::{ValueCell, view_cell};
 
+/// How many values of a call with names, in the order of the parameters,
+/// need no block of their own.
+pub(crate) const PLACE_CELL_COUNT: usize = 8;
+
 /// A call whose last values have names, as the compiled code keeps it on
 /// its stack while the function runs.
 #[repr(C)]
@@ -19,8 +23,8 @@ pub struct NamedState {
     pub(crate) function_number: i64,
     pub(crate) argument_cells: u64,
     pub(crate) argument_count: u64,
-    /// The block of the values in the order of the parameters; 0 for
-    /// none.
+    /// The block of the values in the order of the parameters, when they
+    /// don't fit in `place_cells`; else 0.
     pub(crate) place_block: u64,
     /// For `call_user_func`, whose call a stack trace shows too: the
     /// first of its values, and the names; 0 for any other function.
@@ -30,9 +34,11 @@ pub struct NamedState {
     /// of its last value.
     pub(crate) fails_last: u64,
     pub(crate) state_padding: u64,
+    /// The values in the order of the parameters, when they fit.
+    pub(crate) place_cells: [ValueCell; PLACE_CELL_COUNT],
 }
 
-const _: () = assert!(core::mem::size_of::<NamedState>() == 64);
+const _: () = assert!(core::mem::size_of::<NamedState>() == 192);
 
 impl NamedState {
     /// Whether `call_user_func` makes the call.

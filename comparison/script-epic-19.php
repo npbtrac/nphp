@@ -1,0 +1,40 @@
+<?php
+// What epic 19 has built, in a loop of 1,000,000 turns: a function with a
+// default value, called with and without it, and arguments given by name.
+// Default values that make an array, and names given to a function found
+// by its name, are only in parts-epic-19/ until they meet the limits.
+// Every value comes from rand(), so no turn can use what another worked
+// out. Totals that must be the same are counted in two ways and printed in
+// pairs.
+$default_total = 0;
+$default_check = 0;
+$named_total = 0;
+$named_check = 0;
+$turn_count = 0;
+for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
+    $turn_count++;
+    // A default value, used and not.
+    $first_number = rand(1, 1000);
+    $second_number = rand(1, 9);
+    $default_total += add_step($first_number) + add_step($first_number, $second_number);
+    $default_check += 2 * $first_number + $second_number + 3;
+
+    // Arguments given by name: out of order, and with one left out.
+    $named_number = rand(1, 1000);
+    $named_step = rand(1, 9);
+    $named_total += add_step(step_number: $named_step, some_number: $named_number);
+    $named_label = join_label($named_number, label_end: '?');
+    $named_total += $named_label === 'n' . $named_number . '?';
+    $named_check += $named_number + $named_step + 1;
+}
+
+function add_step($some_number, $step_number = 3) {
+    return $some_number + $step_number;
+}
+function join_label($label_number, $label_start = 'n', $label_end = '!') {
+    return $label_start . $label_number . $label_end;
+}
+echo "\ntotals\n";
+echo $default_total, ' ', $default_check, "\n";
+echo $named_total, ' ', $named_check, "\n";
+echo $turn_count, ' ', $turn_index, "\n";

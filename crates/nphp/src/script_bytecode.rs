@@ -28,10 +28,10 @@ use crate::script_program::{
 use crate::value_rules::{
     ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind, ComparisonOperator,
     FindKind, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse, NumberValue,
-    OWN_FUNCTION_ITEMS, OffsetReadKind, READ_ARGUMENT_FUNCTION, SIZE_FUNCTION, StepDirection,
-    TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value,
-    combine_text_bytes, compare_values, compute_arithmetic, find_array_key, format_value,
-    is_integer_range, is_text_operation, measure_text_operation, test_condition,
+    OWN_FUNCTION_ITEMS, OffsetReadKind, ParameterPlace, READ_ARGUMENT_FUNCTION, SIZE_FUNCTION,
+    StepDirection, TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value,
+    combine_text_bytes, compare_values, compute_arithmetic, find_array_key, find_own_place,
+    format_value, is_integer_range, is_text_operation, measure_text_operation, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use alloc::boxed::Box;
@@ -977,6 +977,11 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
                     .list_parameter_names()
                     .map(String::from)
                     .collect(),
+                default_values: function_body
+                    .parameter_items
+                    .iter()
+                    .map(|function_parameter| function_parameter.default_value.clone())
+                    .collect(),
                 required_count: function_body.count_required(),
             })
         })
@@ -1079,6 +1084,30 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
     }
 }
 
+/// Whether the value `name_index` of those with names, in a call of
+/// nphp's own function `own_number` named in the script, goes to a
+/// parameter with no value yet: then nothing is left to check when it
+/// runs.
+fn is_own_name_right(
+    own_number: i64,
+    positional_count: usize,
+    name_items: &[ArgumentName],
+    name_index: usize,
+) -> bool {
+    let argument_name = &name_items[name_index].argument_name;
+    let is_free = match find_own_place(own_number, argument_name.as_bytes()) {
+        Some(ParameterPlace::KnownParameter(parameter_index)) => {
+            parameter_index as usize >= positional_count
+        }
+        Some(ParameterPlace::RestValue) => true,
+        None => false,
+    };
+    is_free
+        && name_items[..name_index]
+            .iter()
+            .all(|earlier_name| earlier_name.argument_name != *argument_name)
+}
+
 /// The number of one of nphp's own functions that a name written in the
 /// script gives (`define`, `call_user_func`), when it is one that a call
 /// by name finds as it is.
@@ -1170,6 +1199,8 @@ struct BlockCompiler {
 /// The parameters of a function that calls name.
 struct CalledFunction {
     parameter_names: Vec<String>,
+    /// The default value of each, if it has one.
+    default_values: Vec<Option<ScriptExpression>>,
     /// How many of the first ones a call must give a value.
     required_count: usize,
 }
@@ -2437,6 +2468,9 @@ impl BlockCompiler {
                 create_place(find_last_line(name_items, line_number), [0, 0]),
             );
         }
+        if argument_places.is_complete() {
+            self.pass_left_defaults(function_index, argument_places, line_number);
+        }
         self.emit_instruction(
             CodeInstruction::FinishCall {
                 function_index,
@@ -2445,6 +2479,47 @@ impl BlockCompiler {
             },
             create_place(line_number, [0, 0]),
         );
+    }
+
+    /// The default values written in the script of the parameters a call
+    /// with names leaves out before its last value: passed as the values
+    /// it gives are, so the call is like any other. The function works out
+    /// the others.
+    fn pass_left_defaults(
+        &mut self,
+        function_index: u32,
+        argument_places: &ArgumentPlaces,
+        line_number: u32,
+    ) {
+        if argument_places.argument_count as usize == argument_places.position_items.len() {
+            return;
+        }
+        let mut is_given_items = vec![false; argument_places.argument_count as usize];
+        for &parameter_index in &argument_places.position_items {
+            is_given_items[parameter_index as usize] = true;
+        }
+        for (argument_index, _) in is_given_items
+            .iter()
+            .enumerate()
+            .filter(|(_, is_given)| !**is_given)
+        {
+            let default_value = self.called_function_items[function_index as usize]
+                .as_ref()
+                .and_then(|called_function| called_function.default_values[argument_index].clone());
+            if let Some(default_value) = default_value
+                && let Some(default_operand) = self.find_written_default(&default_value)
+            {
+                self.emit_instruction(
+                    CodeInstruction::PassArgument {
+                        function_index,
+                        argument_index: argument_index as u32,
+                        argument_operand: default_operand,
+                        is_moved: false,
+                    },
+                    create_place(line_number, [0, 0]),
+                );
+            }
+        }
     }
 
     /// A call whose last values have names. The parameters of the program's
@@ -2527,6 +2602,7 @@ impl BlockCompiler {
         target_slot: u32,
     ) {
         let callee_slot = self.compile_callee(name_value, FindKind::VariableCall, line_number);
+        let own_number = find_own_number(name_value);
         let positional_count = argument_items.len() - name_items.len();
         let named_index = self.named_call_items.len() as u32;
         self.named_call_items.push(NamedArguments {
@@ -2543,7 +2619,11 @@ impl BlockCompiler {
         }
         for (argument_index, argument_value) in argument_items.iter().enumerate() {
             self.compile_into(argument_value, argument_slot + argument_index as u32);
-            if let Some(name_index) = argument_index.checked_sub(positional_count) {
+            if let Some(name_index) = argument_index.checked_sub(positional_count)
+                && !own_number.is_some_and(|own_number| {
+                    is_own_name_right(own_number, positional_count, name_items, name_index)
+                })
+            {
                 self.emit_instruction(
                     CodeInstruction::CheckName {
                         callee_slot,

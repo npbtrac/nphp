@@ -72,12 +72,11 @@ use crate::value_rules::{
 const PHP_FUNCTION_NAMES: &str = include_str!("../src/php_function_names.txt");
 /// More bytes than the longest name of PHP's functions has.
 const MAX_PHP_NAME_LENGTH: usize = 64;
-/// The bytes before a function table's entries: how many, and where the
-/// places start.
-const TABLE_HEADER_SIZE: usize = 8;
+/// The bytes before a function table's entries: how many.
+const TABLE_HEADER_SIZE: usize = 4;
 /// A function table's entry: the name's offset and length, the
-/// function's number, its flags.
-const TABLE_ENTRY_SIZE: usize = 16;
+/// function's number, its flags, its record's offset.
+const TABLE_ENTRY_SIZE: usize = 20;
 /// The flag of a function that is on from the start.
 const ALWAYS_ON_FLAG: u32 = 1;
 /// The places of a new list of a call's extra values.
@@ -2211,30 +2210,40 @@ pub(crate) unsafe fn find_function_record(
     function_table: *const u8,
     function_number: i64,
 ) -> Option<FunctionRecord> {
-    let function_count = read_table_number(function_table, 0) as usize;
-    let mut record_offset = read_table_number(function_table, 4) as usize;
-    for entry_index in 0..function_count {
+    // The entries are in the order of the functions' numbers: a search
+    // that halves them.
+    let (mut first_entry, mut end_entry) = (0, read_table_number(function_table, 0) as usize);
+    while first_entry < end_entry {
+        let entry_index = (first_entry + end_entry) / 2;
         let entry_offset = TABLE_HEADER_SIZE + entry_index * TABLE_ENTRY_SIZE;
-        let read_field = |field_index: usize| read_table_number(function_table, record_offset + 4 * field_index);
-        let record_length = read_field(0) as usize;
-        if i64::from(read_table_number(function_table, entry_offset + 8)) == function_number {
-            let part_length = read_field(2) as usize;
-            let name_length = read_field(3) as usize;
-            // Safety: the table nphp wrote has the part's bytes, the name's
-            // and the parameters' after the record's 6 numbers.
-            return Some(unsafe {
-                let part_start = function_table.add(record_offset + 24);
-                FunctionRecord {
-                    declared_line: read_field(1),
-                    site_part: core::slice::from_raw_parts(part_start, part_length),
-                    function_name: core::slice::from_raw_parts(part_start.add(part_length), name_length),
-                    parameter_count: read_field(4),
-                    required_count: read_field(5),
-                    parameter_bytes: part_start.add(part_length + name_length),
-                }
-            });
+        let entry_number = i64::from(read_table_number(function_table, entry_offset + 8));
+        if entry_number < function_number {
+            first_entry = entry_index + 1;
+            continue;
         }
-        record_offset += record_length;
+        if entry_number > function_number {
+            end_entry = entry_index;
+            continue;
+        }
+        let record_offset = read_table_number(function_table, entry_offset + 16) as usize;
+        let read_field = |field_index: usize| {
+            read_table_number(function_table, record_offset + 4 * field_index)
+        };
+        let part_length = read_field(1) as usize;
+        let name_length = read_field(2) as usize;
+        // Safety: the table nphp wrote has the part's bytes, the name's
+        // and the parameters' after the record's 5 numbers.
+        return Some(unsafe {
+            let part_start = function_table.add(record_offset + 20);
+            FunctionRecord {
+                declared_line: read_field(0),
+                site_part: core::slice::from_raw_parts(part_start, part_length),
+                function_name: core::slice::from_raw_parts(part_start.add(part_length), name_length),
+                parameter_count: read_field(3),
+                required_count: read_field(4),
+                parameter_bytes: part_start.add(part_length + name_length),
+            }
+        });
     }
     None
 }

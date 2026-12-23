@@ -19,6 +19,8 @@ $form_total = 0;
 $form_check = 0;
 $item_total = 0;
 $item_check = 0;
+$default_total = 0;
+$default_check = 0;
 set_error_handler('take_notice');
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
@@ -116,10 +118,18 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $item_total += $kept_items[$item_number]['last'] + ("$item_list[name]" === $form_text);
     $item_total += isset($item_list['none']) ? 1 : $item_list['none'] ?? 2;
     $item_check += $form_number + 3;
+    // Epic 19: a default value used and not, and arguments by name.
+    $step_number = rand(1, 9);
+    $default_total += add_step($item_number) + add_step($item_number, $step_number);
+    $default_total += add_step(step_number: $form_kind, some_number: $step_number);
+    $default_check += 2 * $item_number + 2 * $step_number + $form_kind + 3;
 }
 
 function add_numbers($first_number, $second_number) {
     return $first_number + $second_number;
+}
+function add_step($some_number, $step_number = 3) {
+    return $some_number + $step_number;
 }
 function count_down($call_number) {
     if ($call_number <= 0) {
@@ -151,6 +161,7 @@ echo $notice_total, ' ', $notice_check, "\n";
 echo $form_total, ' ', $form_check, "\n";
 echo $item_total, ' ', $item_check, "\n";
 echo count($kept_items), " 10\n";
+echo $default_total, ' ', $default_check, "\n";
 echo $turn_count;
 ?> <?php
 echo $turn_index;
