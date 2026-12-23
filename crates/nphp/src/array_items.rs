@@ -2,6 +2,7 @@
 //! values, in memory of nphp's allocator, counted as its strings are.
 
 use std::alloc::{Layout, alloc, dealloc, realloc};
+use std::sync::atomic::AtomicU32;
 
 use crate::array_blocks::{
     ARRAY_HEADER_SIZE, ArrayValue, ArrayView, TABLE_PLACE_SIZE, fill_table_index, find_block_size,
@@ -13,6 +14,18 @@ pub type ItemValue = ScriptValue;
 pub type KeyText = TextValue;
 
 pub use crate::name_hasher::find_process_seed as find_hash_seed;
+
+/// How many places [`find_number_hints`] keeps.
+const NUMBER_HINT_COUNT: usize = 64;
+
+/// Where the places whole-number keys were last found at are kept
+/// ([`crate::array_blocks::ArrayView::find_key_place`]).
+#[inline(always)]
+pub fn find_number_hints() -> &'static [AtomicU32; NUMBER_HINT_COUNT] {
+    static NUMBER_PLACE_HINTS: [AtomicU32; NUMBER_HINT_COUNT] =
+        [const { AtomicU32::new(0) }; NUMBER_HINT_COUNT];
+    &NUMBER_PLACE_HINTS
+}
 
 impl ScriptValue {
     pub const NO_VALUE: ScriptValue = ScriptValue::NoValue;

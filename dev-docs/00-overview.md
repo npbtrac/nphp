@@ -682,6 +682,8 @@ listed here, and in the pull request that changes it:
 | A block for the messages that wait, and the string of the last message a handler took (since improvement 16.2) | compiled programs with a handler (`runtime/error_handlers.rs`) | one block of 8 KiB, and one string the handler kept none of | at each message: the block is emptied, the string written again, or a new one made when it is too small or used |
 | The steps of loops of numbers in the form their own loop runs (since improvement 14.4) | interpreter mode (`NumberProgramList`) | 24 bytes a step of the block, from its first such loop to its last, made when one first turns; counted with the code of an `include` or `eval` that is kept | never: they are the block's own steps, and go when the block's steps go or a number is written into them (`eval`) |
 | The place of an element read or written by a key written in the code (`$list['name']`; since epic 18, story 2) | compiled programs (`native_arrays.rs`) | 4 bytes for each such place in the code | at each read and write: the place is used only when the array has that very key there; else the key is looked for by its hash |
+| The room of a list given `[]` (`$list = []`), and the array a variable holds when the same array written in the script is given to it again (`$pair = [$first, $second]`; since improvement 18.1) | both modes (`array_blocks.rs`: `empty_list`, `find_refilled_items`) | nothing more than the variable held: a list's room for at most 64 values (1,056 bytes) stays the variable's while it is empty, where PHP gives it back; an array written again is the same block | at each such statement: only for an array nothing else uses, and for one written again only when it has the very keys of the one written, at the same places, with none added or taken out; else a new array is made as before |
+| The place of the element last found by a whole-number key in a table (`$totals[$number]` where the array is no list; since improvement 18.1's second round) | both modes (`array_blocks.rs`: `find_table_place`, `find_number_hints`) | 64 places of 4 bytes, by the key and the array's address: 256 bytes, in a compiled program's fixed memory | at each lookup: the place is used only when it is within the array, holds an element, and that element's key is the one asked for; any other lookup searches the table and writes the place it finds. Never emptied: a place that is wrong is just not used |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
 | The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | at most 512 KiB (1.5 MiB in a compiled program until improvement 15.2's fifth round), from at most 64 places, and no text longer than 4,096 bytes; texts of one place that differ only in whole numbers share one set of instructions and keep their text and their numbers, which are written into it before it runs, so the 2,002 texts of `script-epic-15.php` take about 250 KiB as the store counts them; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code (an `eval` inside itself with other numbers is read again); its functions are declared, and its messages given, each time it runs |
 
@@ -801,6 +803,45 @@ slower for those that have none of it, by 7 to 18%, so the loop is
 compiled twice (`turn_number_steps`): a plain one, with the steps it had
 before, and a wide one with all of them. Which one runs a script's steps
 is chosen once, when they are made (`choose_loop`).
+
+Improvement 17.1 (#127) makes the steps of that loop cheaper. Each step
+ends by reading the step after it and going there, where all of them went
+back to one place before: the processor then learns, for each kind of
+step, which kind comes after it. In the wide loop more steps are one: a
+counter's step with the comparison after it (`$i++` then `< $limit`,
+`AddTwiceThenJumpBelow` for two counters), `+=` of a variable, and a
+string written in the script with the parts added to it (`$text = 'a';
+$text .= $b;`); the three casts to a number and to `true` or `false` are
+steps of the loop, where one function outside it ran them.
+
+`(int)` of a string made just before from a whole number, which nothing
+else reads (`(int) (string) $n`, `(int) ($n . ' pieces')`,
+`(int) "$n pieces"`), gives the number with no string made
+(`find_whole_cast`): in a compiled program everywhere
+(`emit_whole_cast`), in interpreter mode in the loop of numbers
+(`WholeCastPlace`, `CopyWholePast`). It is taken only when the part
+written after the number can't change it: one that starts with a digit,
+`.`, `e` or `E` (`$n . '5'`, `$n . 'e2'`) is joined and read as before,
+and so is any value that is no whole number. A compiled loop of whole
+numbers keeps `**` and `~` in its copy with no type checks
+(`gives_whole_number`): a power that doesn't fit 64 bits, or below 0,
+goes on in the ordinary copy.
+
+What was tried there and left:
+
+- that cast as a step of the interpreter's own loop too: a new kind of
+  step there lays the loop's code out anew, and the `echo-values` parts
+  of epics 15 and 16, which have no cast, took 4 to 6% longer (with the
+  step sharing another's code, `script-overall.php` took 4% longer). The
+  interpreter's loop is as it was, and the places of such casts are kept
+  beside the steps, for the loop of numbers only;
+- a string compared with a join that nothing else reads
+  (`$a === 'n' . $b`), part by part with no string made, in interpreter
+  mode: 11% fewer instructions in `string-forms`, yet 7 to 14% more time
+  (150 against 160 to 172 ms on an Intel Xeon); why was not found;
+- going back into the loop of numbers in the middle of a turn, after a
+  step it leaves for: each entry costs about what three steps do, and
+  the interpreter's own loop runs a simple step as fast.
 
 What makes the first `include` of a file fast (improvement 12.1):
 

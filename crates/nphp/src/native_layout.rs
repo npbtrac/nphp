@@ -87,7 +87,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = 640;
+pub const HEAP_STATE_SIZE: u32 = 896;
 /// The heap state's address, which the runtime uses directly.
 pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
 /// The address of the block of the settings the script changed
@@ -179,22 +179,31 @@ pub const NAME_SITE_SIZE: u32 = 208;
 /// 18), 8 bytes each: 0 until the first table of a run picks them.
 pub const HASH_SEED_FIELD: u32 = MEMORY_LIMIT_FIELD + 104;
 pub const HASH_SEED_ADDRESS: u64 = DATA_ADDRESS + HASH_SEED_FIELD as u64;
+/// The places whole-number keys of tables were last found at
+/// (`array_blocks.rs`, since improvement 18.1), 4 bytes each.
+pub const NUMBER_HINTS_FIELD: u32 = HASH_SEED_FIELD + 16;
+pub const NUMBER_HINT_COUNT: usize = 64;
+pub const NUMBER_HINTS_ADDRESS: u64 = DATA_ADDRESS + NUMBER_HINTS_FIELD as u64;
+const _: () = assert!(
+    NUMBER_HINTS_FIELD + 4 * NUMBER_HINT_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
+);
+const _: () = assert!(NUMBER_HINTS_FIELD.is_multiple_of(4));
 /// The routine of the piece for `eval` that finds a parameter of a
 /// function code from `eval` declared, by its name (epic 19): 0 until
 /// that piece starts.
-pub const EVAL_PARAMETER_FIELD: u32 = MEMORY_LIMIT_FIELD + 120;
+pub const EVAL_PARAMETER_FIELD: u32 = NUMBER_HINTS_FIELD + 4 * NUMBER_HINT_COUNT as u32;
 pub const EVAL_PARAMETER_ADDRESS: u64 = DATA_ADDRESS + EVAL_PARAMETER_FIELD as u64;
 const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The routine of the piece for `eval` that says where a function code
 /// from `eval` declared is declared; 0 until the first `eval`.
-pub const EVAL_PLACE_FIELD: u32 = MEMORY_LIMIT_FIELD + 128;
+pub const EVAL_PLACE_FIELD: u32 = EVAL_PARAMETER_FIELD + 8;
 pub const EVAL_PLACE_ADDRESS: u64 = DATA_ADDRESS + EVAL_PLACE_FIELD as u64;
 const _: () = assert!(EVAL_PLACE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// Who made the last call by name ([`crate::value_types::CallRule`]'s
 /// number), for the functions of code from `eval` and nphp's own (epic
 /// 19): a program none of whose code can have `declare(strict_types=1)`
 /// leaves it 0.
-pub const CALL_RULE_FIELD: u32 = MEMORY_LIMIT_FIELD + 136;
+pub const CALL_RULE_FIELD: u32 = EVAL_PLACE_FIELD + 8;
 pub const CALL_RULE_ADDRESS: u64 = DATA_ADDRESS + CALL_RULE_FIELD as u64;
 const _: () = assert!(CALL_RULE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);

@@ -1109,6 +1109,46 @@ pub unsafe extern "C" fn nphp_set_place(
     }
 }
 
+/// Makes the array of `kept_cell` ready to be written over as a new copy
+/// of the array written in the script at `written_block`: its block's
+/// address, when nothing else uses it and it has that array's keys at the
+/// same places and no other, with the values written in the script back
+/// in their places and `null` in those of `filled_places` (a bit each),
+/// which the program writes next. 0, with nothing done, for any other
+/// cell: the program then takes a copy of the array as it is written.
+///
+/// # Safety
+/// `kept_cell` is a cell; the address is that of a live array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_refill_array(
+    kept_cell: *mut ValueCell,
+    written_block: u64,
+    filled_places: u64,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let written_view = ArrayView::from_address(written_block);
+        let place_count = written_view.count_places();
+        if place_count > 64 || (place_count < 64 && filled_places >> place_count != 0) {
+            return 0;
+        }
+        let Some(kept_array) = (*(kept_cell as *mut ItemValue)).find_array_mut() else {
+            return 0;
+        };
+        let Some(kept_items) = kept_array.find_refilled_items(written_view) else {
+            return 0;
+        };
+        for (place_index, kept_item) in kept_items.iter_mut().enumerate() {
+            if filled_places >> place_index & 1 != 0 {
+                kept_item.write_over(ItemValue::NULL_VALUE);
+            } else if let Some(written_item) = written_view.find_place_value(place_index) {
+                kept_item.write_over(written_item.clone());
+            }
+        }
+        (*kept_cell).cell_payload
+    }
+}
+
 /// The address of the element with this key of the array at `block_address`,
 /// or 0.
 ///
@@ -1239,6 +1279,24 @@ pub unsafe extern "C" fn nphp_make_list_room(container_cell: *mut ValueCell) -> 
             .find_array_mut()
             .is_some_and(|array_value| array_value.make_next_room());
         if has_room { (*container_cell).cell_payload } else { 0 }
+    }
+}
+
+/// `$list = []` for the list of a cell, when it is the cell's own and
+/// small: 1, with its values let go of and its room kept
+/// ([`ArrayValue::empty_list`]). 0, with nothing done, for any other cell.
+///
+/// # Safety
+/// `list_cell` is a cell.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_empty_list(list_cell: *mut ValueCell) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        u64::from(
+            (*(list_cell as *mut ItemValue))
+                .find_array_mut()
+                .is_some_and(ArrayValue::empty_list),
+        )
     }
 }
 
@@ -1734,8 +1792,9 @@ unsafe fn join_any_values(
 
 /// `target = '<text>' . <number>`, written over the string the target
 /// holds when nothing else uses it and its block is the size a new one
-/// would be (since improvement 14.4; one digit alone in 15.2): 0. 1, with
-/// nothing done, otherwise: the join runs as written.
+/// would be (since improvement 14.4; one digit alone in 15.2), in a new
+/// string otherwise (since improvement 18.1): 0. 1, with nothing done,
+/// past a memory limit: the join runs as written, and says so.
 ///
 /// # Safety
 /// `target_cell` is a cell; `left_part` is the left text's length (8
@@ -1746,63 +1805,53 @@ pub unsafe extern "C" fn nphp_join_number(
     left_part: *const u64,
     right_number: i64,
 ) -> u64 {
-    if value_cells::read_tag(target_cell) != TEXT_TAG {
-        return 1;
-    }
-    // Safety: the tag says the payload is a live block; the left part is
-    // constant data, never in it.
+    // Safety: a string's tag says the payload is a live block; the left
+    // part is constant data, never in it.
     unsafe {
-        let text_block = (*target_cell).cell_payload as *mut TextBlock;
-        if (*text_block).reference_count != 1 {
-            return 1;
-        }
-        // One digit in place of another, as names made in a loop often
-        // end with: nothing but the bytes changes.
         let left_length = *left_part;
-        if right_number as u64 <= 9 && (*text_block).text_length == left_length + 1 {
-            let joined_bytes = text_heap::find_text_bytes(text_block);
-            runtime_support::copy_text_part(
-                joined_bytes,
-                left_part.add(1) as *const u8,
-                left_length as usize,
-            );
-            *joined_bytes.add(left_length as usize) = b'0' + right_number as u8;
-            return 0;
+        let left_bytes = left_part.add(1) as *const u8;
+        let mut held_block = core::ptr::null_mut();
+        if value_cells::read_tag(target_cell) == TEXT_TAG {
+            let text_block = (*target_cell).cell_payload as *mut TextBlock;
+            if (*text_block).reference_count == 1 {
+                held_block = text_block;
+                // One digit in place of another, as names made in a loop
+                // often end with: nothing but the bytes changes.
+                if right_number as u64 <= 9 && (*text_block).text_length == left_length + 1 {
+                    let joined_bytes = text_heap::find_text_bytes(text_block);
+                    runtime_support::copy_text_part(joined_bytes, left_bytes, left_length as usize);
+                    *joined_bytes.add(left_length as usize) = b'0' + right_number as u8;
+                    return 0;
+                }
+            }
         }
         let left_length = left_length as usize;
         // Up to four digits: the bytes after the last one, 0 and inside
         // the block's own room, are nobody's.
         if (right_number as u64) < 10_000 {
             let (digit_bytes, digit_count) = value_rules::pack_short_number(right_number as u32);
-            let text_block = text_heap::reuse_text(
-                find_heap_state(),
-                text_block,
-                (left_length + digit_count) as u64,
-            );
+            let text_block =
+                take_joined_block(target_cell, held_block, (left_length + digit_count) as u64);
             if text_block.is_null() {
                 return 1;
             }
             let joined_bytes = text_heap::find_text_bytes(text_block);
-            runtime_support::copy_text_part(
-                joined_bytes,
-                left_part.add(1) as *const u8,
-                left_length,
-            );
+            runtime_support::copy_text_part(joined_bytes, left_bytes, left_length);
             write_last_digits(text_block, left_length, digit_bytes, digit_count);
             return 0;
         }
         let mut integer_buffer = [0; 20];
         let number_bytes = value_rules::format_integer(right_number, &mut integer_buffer);
-        let text_block = text_heap::reuse_text(
-            find_heap_state(),
-            text_block,
+        let text_block = take_joined_block(
+            target_cell,
+            held_block,
             (left_length + number_bytes.len()) as u64,
         );
         if text_block.is_null() {
             return 1;
         }
         let joined_bytes = text_heap::find_text_bytes(text_block);
-        runtime_support::copy_text_part(joined_bytes, left_part.add(1) as *const u8, left_length);
+        runtime_support::copy_text_part(joined_bytes, left_bytes, left_length);
         runtime_support::copy_text_part(
             joined_bytes.add(left_length),
             number_bytes.as_ptr(),
@@ -1810,6 +1859,43 @@ pub unsafe extern "C" fn nphp_join_number(
         );
     }
     0
+}
+
+/// The block [`nphp_join_number`] writes a string of `joined_length`
+/// bytes in, the target's when it is done: the one it holds alone
+/// (`held_block`, or null) when that is the size a new one would be, else
+/// a new one, put in the target in place of what it held. Null, with
+/// nothing done, past a memory limit.
+///
+/// # Safety
+/// `target_cell` is a cell; `held_block` is null or the block of the
+/// string it holds, used once, whose bytes the caller no longer needs.
+#[inline(never)]
+unsafe fn take_joined_block(
+    target_cell: *mut ValueCell,
+    held_block: *mut TextBlock,
+    joined_length: u64,
+) -> *mut TextBlock {
+    let heap_state = find_heap_state();
+    // Safety: the caller's promise; a new block is the target's alone.
+    unsafe {
+        if !held_block.is_null() {
+            let reused_block = text_heap::reuse_text(heap_state, held_block, joined_length);
+            if !reused_block.is_null() {
+                return reused_block;
+            }
+        }
+        let text_block = text_heap::allocate_text(heap_state, joined_length);
+        if text_block.is_null() {
+            return text_block;
+        }
+        release_value(target_cell);
+        (*target_cell) = ValueCell {
+            cell_payload: text_block as u64,
+            cell_tag: u64::from(TEXT_TAG),
+        };
+        text_block
+    }
 }
 
 /// A part of a join as text: a string's bytes and a whole number's digits
