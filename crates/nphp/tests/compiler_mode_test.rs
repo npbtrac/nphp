@@ -876,8 +876,10 @@ fn keep_small_program() {
         // at about 160 KB. Improvement 15.2 starts each function that
         // programs use on a 64-byte line, and the first on a page: 5 KB
         // of padding. Improvement 15.3 joins and compares short texts in
-        // one pass, beside the longer way for the others (3.5 KB).
-        program_bytes.len() < 157 * 1024,
+        // one pass, beside the longer way for the others (3.5 KB). The
+        // end of epic 17 adds short ways for casts, for joins with a
+        // number below 10,000 and for the parts of a string (6 KB).
+        program_bytes.len() < 164 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -913,7 +915,8 @@ fn keep_small_program() {
         // no branch on its length (384 bytes), and improvement 16.3 prints
         // a message its handler declined without asking it again (64).
         // Improvement 15.3 adds its one pass for short joins (3.5 KB).
-        memory_total < 300 * 1024,
+        // The end of epic 17 adds its short ways, named above (6 KB).
+        memory_total < 312 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

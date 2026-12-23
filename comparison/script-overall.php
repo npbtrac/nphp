@@ -15,6 +15,8 @@ $name_check = 0;
 $call_check = 0;
 $notice_total = 0;
 $notice_check = 0;
+$form_total = 0;
+$form_check = 0;
 set_error_handler('take_notice');
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
@@ -68,6 +70,39 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     }
     $notice_total = $notice_total + @$missing_value + ($notice_number && ini_get('display_errors') === '1');
     $notice_check = $notice_check + $notice_number;
+    // Epic 17: operators on bits, giving a value in other ways, ? :, ??
+    // and <=>, a string with a variable in it and one of its characters,
+    // casts, isset, switch, match, do ... while and continue.
+    $form_number = rand(0, 0xFF);
+    $form_total += ($form_number << 2) + ($form_number & 7) + ($form_number >> 3) * 8;
+    $form_check += $form_number * 5;
+    $form_text = "f{$form_number}";
+    $form_text .= '!';
+    $form_total += (int) ($form_text[0] === 'f') + (int) ($form_number . ' of 255');
+    $form_check += 1 + $form_number;
+    $form_kind = $form_number % 4;
+    $form_part = $form_kind > 1 ? $form_kind : null;
+    $form_total += ($form_part ?? $form_kind) + isset($form_part) + ($form_kind <=> 1);
+    $form_check += $form_kind + ($form_kind > 1) * 2 - ($form_kind < 1);
+    switch ($form_kind) {
+        case 0:
+            $form_total += 5;
+            break;
+        case 1:
+            $form_total += 6;
+            // It goes on into the next case.
+        default:
+            $form_total += 7;
+    }
+    $form_total += match ($form_kind) { 0 => 8, 1, 2 => 9, default => 10 };
+    $form_check += 7 + ($form_kind == 1) * 6 - ($form_kind == 0) * 2;
+    $form_check += 8 + ($form_kind > 0) + ($form_kind > 2);
+    $form_index = 0;
+    do {
+        if (++$form_index == 2) { continue; }
+        $form_total++;
+    } while ($form_index <= $form_kind);
+    $form_check += $form_kind + ($form_kind == 0);
 }
 
 function add_numbers($first_number, $second_number) {
@@ -100,6 +135,7 @@ echo $label_count, "\n";
 echo $call_total, ' ', $call_check, "\n";
 echo $name_total, ' ', $name_check, "\n";
 echo $notice_total, ' ', $notice_check, "\n";
+echo $form_total, ' ', $form_check, "\n";
 echo $turn_count;
 ?> <?php
 echo $turn_index;

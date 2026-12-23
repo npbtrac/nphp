@@ -612,8 +612,9 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-14.php` | everything epic 14 built, in many cases: functions with no parameter up to three, a call in a call, `return` of every type, `return;`, no `return`, names in mixed case, calls above the declaration, extra values worked out and dropped, parameters that are copies, functions that call themselves and each other, `return` from inside `if`, `while` and `for` |
 | `script-epic-15.php` | everything epic 15 built but `include`, in many cases: `$$name` and `${...}`, `$name()` and `call_user_func` in any case, `func_num_args`, `func_get_arg`, `function_exists`, `is_callable`, `define`, `defined`, `constant`, `eval` with new code in each turn and its `return`, `__FILE__`, `__DIR__`, `__LINE__` |
 | `script-epic-16.php` | everything epic 16 built, in many cases: PHP's own warning (a variable with no value) read with `@` and without, `trigger_error` and `user_error` at a level from `rand()`, `display_errors` set and read, deprecations printed, `error_reporting` read and changed, `set_error_handler` with and without a mask, `get_error_handler`, `restore_error_handler`, `register_shutdown_function`, `ini_get`, `ini_set`, `ini_alter`, `ini_restore`, `ini_parse_quantity`, `set_time_limit`, `memory_limit`, `memory_get_usage` and `memory_get_peak_usage`. What it prints after its totals is the function for the end's line |
+| `script-epic-17.php` | everything epic 17 built, in many cases: numbers in hex, binary, octal and with `_`, the operators on bits, `**`, every way to give a value, `? :`, `?:`, `??`, `<=>`, `xor`, strings with variables in them, heredoc, one character of a string read and changed, casts, `isset`, `empty`, `unset`, `switch`, `match`, `do ... while`, `break 2`, `continue 2`, `goto`, the forms with a colon, `print`, `<?=`, `const` and `__FUNCTION__` |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
-| `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 16), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
+| `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 17), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
 
 Every epic since epic 12 gets its own script, one at a time, with its own
 ticket for speed ("Improvement 12.1" is epic 12's). Until improvement 12.1
@@ -718,7 +719,7 @@ gave:
 | `script-epic-16.php` | 9,746 ms, 16,884 KiB | 3,464 ms, 2,967 KiB (35.5% and 17.6%) | 1,556 ms, 491 KiB (16.0% and 2.9%) |
 | `script-overall.php` | 4,207 ms, 16,895 KiB | 1,820 ms, 3,001 KiB (43.3% and 17.8%) | 715 ms, 485 KiB (17.0% and 2.9%) |
 
-Each part of the scripts of epics 12 to 16 alone, with the time and
+Each part of the scripts of epics 12 to 17 alone, with the time and
 memory of PHP and of both modes, against the goals of each part, and
 what to look at next, is in [08-benchmarks.md](08-benchmarks.md).
 
@@ -785,6 +786,16 @@ joined with a number, strings compared, two comparisons in one `if`,
 loop goes on: before, it left for the rest of the turn. Such steps don't
 count among the 8 a turn has to start with, so a loop of strings stays in
 the interpreter's own.
+
+The end of epic 17 (#127) gives that loop the rest of what the epic built:
+`**`, `~`, `<=>`, casts, `unset`, `isset`, `??`, `?:`, a string of up to
+four parts put together or compared, one character of a string, and
+eleven pairs of steps as one (a sum added to a total, two comparisons of
+one variable in a `switch`). Each kind of step makes the loop a little
+slower for those that have none of it, by 7 to 18%, so the loop is
+compiled twice (`turn_number_steps`): a plain one, with the steps it had
+before, and a wide one with all of them. Which one runs a script's steps
+is chosen once, when they are made (`choose_loop`).
 
 What makes the first `include` of a file fast (improvement 12.1):
 
@@ -1414,6 +1425,11 @@ nphp matches.
 7. **The other statements.** *(done: [what nphp
    understands](#what-nphp-understands); [`switch`, `match` and
    jumps](02-values.md#switch-match-and-jumps))*
+
+The epic ends with its own script, `comparison/script-epic-17.php`, and
+its parts, and with `same_output/epic_17_everywhere.php`: everything it
+built, in one piece of code, run at the top of a file, in a function, in
+an included file and in `eval`.
 
 ## The same output as PHP
 

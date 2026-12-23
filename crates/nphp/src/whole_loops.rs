@@ -134,7 +134,25 @@ fn find_slot_effect(
         | CodeInstruction::RandomInto { target_slot, .. }
         | CodeInstruction::FinishCall { target_slot, .. }
         | CodeInstruction::ReadConstant { target_slot, .. }
-        | CodeInstruction::LoadPlacePath { target_slot, .. } => vec![target_slot],
+        | CodeInstruction::LoadPlacePath { target_slot, .. }
+        | CodeInstruction::ReadByName { target_slot, .. }
+        | CodeInstruction::FindFunction { target_slot, .. }
+        | CodeInstruction::CheckFunction { target_slot, .. }
+        | CodeInstruction::CountArguments { target_slot, .. }
+        | CodeInstruction::ReadArgument { target_slot, .. } => vec![target_slot],
+        // A function has a frame of its own, and no way to this one yet:
+        // `global`, a parameter by reference and `extract` would be. The
+        // values it is given are let go of.
+        CodeInstruction::CallFound {
+            target_slot,
+            argument_slot,
+            argument_count,
+            ..
+        } => {
+            let mut written_slots = vec![target_slot];
+            written_slots.extend(argument_slot..argument_slot + argument_count);
+            written_slots
+        }
         CodeInstruction::UnsetSlot { variable_slot }
         | CodeInstruction::StepSlot { variable_slot, .. } => vec![variable_slot],
         CodeInstruction::SilenceStart { saved_slot } => vec![saved_slot],

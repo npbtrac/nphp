@@ -45,7 +45,7 @@ use crate::script_reader::{
     is_php_bit_function, is_php_constant, is_php_function, is_php_lower_function,
     name_include_file, read_eval_code, read_file_bytes, read_included_code, resolve_include_path,
 };
-use crate::script_value::{ScriptValue, TextValue};
+use crate::script_value::{GatheredText, PackedText, ScriptValue, TextValue};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::value_rules::{
     ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
@@ -3399,7 +3399,7 @@ impl CompareTest {
                 Some(is_jump_taken(self.jump_mask, *left_number, *right_number))
             }
             (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) => Some(
-                compare_text_values(self.comparison_operator, left_text, right_text)
+                compare_text_values::<false>(self.comparison_operator, left_text, right_text)
                     == self.is_jump_when(),
             ),
             _ => compare_present_cells(self.comparison_operator, left_cell, right_cell)
@@ -4387,16 +4387,7 @@ impl<'run> ScriptInterpreter<'run> {
     /// below 0; `None` when there is no such byte or no string.
     #[inline(always)]
     fn read_character(&self, container_slot: u32, offset_value: i64) -> Option<u8> {
-        let ScriptValue::TextString(text_value) = &self.slot_cells[container_slot as usize] else {
-            return None;
-        };
-        let text_bytes = text_value.find_bytes();
-        let byte_offset = if offset_value < 0 {
-            offset_value.wrapping_add(text_bytes.len() as i64)
-        } else {
-            offset_value
-        };
-        text_bytes.get(usize::try_from(byte_offset).ok()?).copied()
+        read_character_of(&self.slot_cells, container_slot, offset_value)
     }
 
     /// A character's offset; `None` when the key is no whole number.
@@ -4418,25 +4409,12 @@ impl<'run> ScriptInterpreter<'run> {
         character_key: CharacterKey,
         stored_operand: StoredOperand,
     ) -> bool {
-        let stored_value = match stored_operand {
-            StoredOperand::ConstantItem(constant_index) => {
-                self.constant_values.get(constant_index as usize)
-            }
-            StoredOperand::SlotValue(slot_index) => self.slot_cells.get(slot_index as usize),
-        };
-        let Some(ScriptValue::TextString(stored_text)) = stored_value else {
-            return false;
-        };
-        let [text_byte] = *stored_text.find_bytes() else {
-            return false;
-        };
-        let Some(offset_value) = self.read_character_key(character_key) else {
-            return false;
-        };
-        match &mut self.slot_cells[container_slot as usize] {
-            ScriptValue::TextString(text_value) => text_value.change_byte(offset_value, text_byte),
-            _ => false,
-        }
+        write_known_character(
+            &mut self.slot_cells,
+            self.constant_values,
+            (container_slot, character_key),
+            stored_operand,
+        )
     }
 
     /// Puts a string of one byte in a slot: in the one it holds, when
@@ -4484,76 +4462,6 @@ impl<'run> ScriptInterpreter<'run> {
         }
         self.slot_cells[target_slot as usize] = left_value;
         is_appended
-    }
-
-    /// `target = <all parts>` ([`RunInstruction::JoinParts`]) when each
-    /// part is a string or a whole number: `false`, with nothing done, for
-    /// others and past a memory limit. The string the target holds gives
-    /// its memory to the new one, unless it is one of the parts.
-    #[inline(never)]
-    fn join_known_parts(
-        &mut self,
-        target_slot: u32,
-        part_items: &[PartOperand],
-        is_target_read: bool,
-    ) -> bool {
-        let mut target_value = if is_target_read {
-            ScriptValue::NullValue
-        } else {
-            core::mem::take(&mut self.slot_cells[target_slot as usize])
-        };
-        let mut number_buffers =
-            [const { core::mem::MaybeUninit::<[u8; 32]>::uninit() }; JOINED_PART_COUNT];
-        let mut text_items: [&[u8]; JOINED_PART_COUNT] = [b""; JOINED_PART_COUNT];
-        let mut joined_length = 0;
-        let mut is_known = true;
-        for ((part_operand, number_buffer), text_item) in part_items
-            .iter()
-            .zip(&mut number_buffers)
-            .zip(&mut text_items)
-        {
-            let part_value = match part_operand.find_slot() {
-                Some(slot_index) => self.slot_cells.get(slot_index as usize),
-                None => self.constant_values.get(part_operand.find_constant_index()),
-            };
-            *text_item = match part_value {
-                Some(ScriptValue::TextString(text_value)) => text_value.find_bytes(),
-                Some(ScriptValue::IntegerNumber(integer_value)) => {
-                    let (integer_buffer, _) = number_buffer
-                        .write([0; 32])
-                        .split_first_chunk_mut::<20>()
-                        .expect("20 bytes");
-                    format_integer(*integer_value, integer_buffer)
-                }
-                Some(ScriptValue::FloatNumber(float_value)) => {
-                    match format_float(*float_value, number_buffer.write([0; 32])) {
-                        Ok(float_text) => float_text,
-                        // NAN warns: the long way.
-                        Err(()) => {
-                            is_known = false;
-                            break;
-                        }
-                    }
-                }
-                Some(ScriptValue::BooleanValue(true)) => b"1",
-                Some(ScriptValue::BooleanValue(false) | ScriptValue::NullValue) => b"",
-                _ => {
-                    is_known = false;
-                    break;
-                }
-            };
-            joined_length += text_item.len();
-        }
-        let is_joined = is_known
-            && write_joined_text(
-                &mut target_value,
-                &text_items[..part_items.len()],
-                joined_length,
-            );
-        if is_joined || !is_target_read {
-            self.write_slot(target_slot, target_value);
-        }
-        is_joined
     }
 
     /// `target = <all parts>` ([`CodeInstruction::JoinParts`]), each read in
@@ -6725,8 +6633,11 @@ impl<'run> ScriptInterpreter<'run> {
                 ) {
                     (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) => {
                         go_to_if!(
-                            compare_text_values(comparison_operator, left_text, right_text)
-                                == jump_when,
+                            compare_text_values::<false>(
+                                comparison_operator,
+                                left_text,
+                                right_text
+                            ) == jump_when,
                             target_index
                         )
                     }
@@ -6758,8 +6669,11 @@ impl<'run> ScriptInterpreter<'run> {
                     ) =>
                     {
                         go_to_if!(
-                            compare_text_values(comparison_operator, left_text, right_text)
-                                == jump_when,
+                            compare_text_values::<false>(
+                                comparison_operator,
+                                left_text,
+                                right_text
+                            ) == jump_when,
                             target_index
                         )
                     }
@@ -7314,10 +7228,7 @@ impl<'run> ScriptInterpreter<'run> {
                     left_part,
                     right_part,
                 } => {
-                    let is_target_read = left_part.find_slot() == Some(target_slot)
-                        || right_part.find_slot() == Some(target_slot);
-                    if self.join_known_parts(target_slot, &[left_part, right_part], is_target_read)
-                    {
+                    if self.join_two_parts(target_slot, left_part, right_part) {
                         Ok(())
                     } else {
                         go_to_found!(self.run_general_step(
@@ -7775,10 +7686,15 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 ref part_items,
                 part_count,
-                is_target_read,
+                ..
             } => {
                 let used_items = &part_items[..usize::from(part_count)];
-                if self.join_known_parts(target_slot, used_items, is_target_read) {
+                if join_known_parts(
+                    &mut self.slot_cells,
+                    self.constant_values,
+                    target_slot,
+                    used_items,
+                ) {
                     Ok(())
                 } else {
                     self.join_parts(target_slot, *part_items)
@@ -8890,7 +8806,24 @@ impl<'run> ScriptInterpreter<'run> {
         )
     }
 
-    /// [`join_number_into`], for this frame. A function of its own
+    /// [`join_known_parts`] for two, for this frame, as
+    /// [`Self::join_number_quickly`] does.
+    #[inline(never)]
+    fn join_two_parts(
+        &mut self,
+        target_slot: u32,
+        left_part: PartOperand,
+        right_part: PartOperand,
+    ) -> bool {
+        join_known_parts(
+            &mut self.slot_cells,
+            self.constant_values,
+            target_slot,
+            &[left_part, right_part],
+        )
+    }
+
+    /// [`join_shown_number`], for this frame. A function of its own
     /// with little to pass: the loop of steps keeps its state in registers.
     #[inline(never)]
     fn join_number_quickly(
@@ -8899,7 +8832,7 @@ impl<'run> ScriptInterpreter<'run> {
         constant_index: u32,
         right_number: i64,
     ) -> bool {
-        join_number_into(
+        join_shown_number(
             &mut self.slot_cells,
             self.constant_values,
             (target_slot, constant_index),
@@ -10872,7 +10805,7 @@ impl<'run> ScriptInterpreter<'run> {
             &self.slot_cells[left_slot as usize],
             &self.slot_cells[right_slot as usize],
         ) {
-            return Ok(compare_text_values(
+            return Ok(compare_text_values::<false>(
                 comparison_operator,
                 left_text,
                 right_text,
@@ -12724,12 +12657,246 @@ fn create_view_value(value_view: ValueView<'_>) -> ScriptValue {
     }
 }
 
+/// `target = <all parts>` ([`RunInstruction::JoinParts`]) when no part
+/// has a message: `false`, with nothing done, for others and past a memory
+/// limit. Most strings are short: their parts are put one after the other
+/// in a buffer, then written over the string the target holds.
+#[inline(never)]
+fn join_known_parts(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    target_slot: u32,
+    part_items: &[PartOperand],
+) -> bool {
+    // Three parts or more are seldom as short as one packed.
+    if part_items.len() <= 2
+        && let Some(packed_text) = pack_known_parts(slot_cells, constant_values, part_items)
+    {
+        return slot_cells
+            .get_mut(target_slot as usize)
+            .is_some_and(|target_value| write_packed_text(target_value, packed_text));
+    }
+    let mut gathered_text = GatheredText::default();
+    for part_operand in part_items {
+        let part_value = match part_operand.find_slot() {
+            Some(slot_index) => slot_cells.get(slot_index as usize),
+            None => constant_values.get(part_operand.find_constant_index()),
+        };
+        let is_gathered = match part_value {
+            Some(ScriptValue::TextString(text_value)) => gathered_text.push_text(text_value),
+            Some(&ScriptValue::IntegerNumber(whole_number)) => {
+                gathered_text.push_number(whole_number)
+            }
+            Some(&ScriptValue::FloatNumber(float_number)) => gathered_text.push_float(float_number),
+            Some(ScriptValue::BooleanValue(false) | ScriptValue::NullValue) => true,
+            Some(ScriptValue::BooleanValue(true)) => gathered_text.push_number(1),
+            _ => false,
+        };
+        if !is_gathered {
+            return join_other_parts(slot_cells, constant_values, target_slot, part_items);
+        }
+    }
+    slot_cells
+        .get_mut(target_slot as usize)
+        .is_some_and(|target_value| write_gathered_text(target_value, &gathered_text))
+}
+
+/// All parts as one [`PackedText`]; `None` for a longer string and for
+/// parts that are no strings and no small numbers.
+#[inline(always)]
+fn pack_known_parts(
+    slot_cells: &[ScriptValue],
+    constant_values: &[ScriptValue],
+    part_items: &[PartOperand],
+) -> Option<PackedText> {
+    let mut packed_text = PackedText::default();
+    for part_operand in part_items {
+        let part_value = match part_operand.find_slot() {
+            Some(slot_index) => slot_cells.get(slot_index as usize),
+            None => constant_values.get(part_operand.find_constant_index()),
+        };
+        let is_packed = match part_value {
+            Some(ScriptValue::TextString(text_value)) => packed_text.push_text(text_value),
+            Some(&ScriptValue::IntegerNumber(whole_number)) => {
+                packed_text.push_number(whole_number)
+            }
+            _ => false,
+        };
+        if !is_packed {
+            return None;
+        }
+    }
+    Some(packed_text)
+}
+
+/// [`join_known_parts`] for parts of any length and type. The string the
+/// target holds gives its memory to the new one, unless it is one of the
+/// parts.
+#[inline(never)]
+fn join_other_parts(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    target_slot: u32,
+    part_items: &[PartOperand],
+) -> bool {
+    let is_target_read = part_items
+        .iter()
+        .any(|part_operand| part_operand.find_slot() == Some(target_slot));
+    let mut target_value = if is_target_read {
+        ScriptValue::NullValue
+    } else {
+        core::mem::take(&mut slot_cells[target_slot as usize])
+    };
+    let mut number_buffers =
+        [const { core::mem::MaybeUninit::<[u8; 32]>::uninit() }; JOINED_PART_COUNT];
+    let mut text_items: [&[u8]; JOINED_PART_COUNT] = [b""; JOINED_PART_COUNT];
+    let mut joined_length = 0;
+    let mut is_known = true;
+    for ((part_operand, number_buffer), text_item) in part_items
+        .iter()
+        .zip(&mut number_buffers)
+        .zip(&mut text_items)
+    {
+        let part_value = match part_operand.find_slot() {
+            Some(slot_index) => slot_cells.get(slot_index as usize),
+            None => constant_values.get(part_operand.find_constant_index()),
+        };
+        *text_item = match part_value {
+            Some(ScriptValue::TextString(text_value)) => text_value.find_bytes(),
+            Some(ScriptValue::IntegerNumber(integer_value)) => {
+                let (integer_buffer, _) = number_buffer
+                    .write([0; 32])
+                    .split_first_chunk_mut::<20>()
+                    .expect("20 bytes");
+                format_integer(*integer_value, integer_buffer)
+            }
+            Some(ScriptValue::FloatNumber(float_value)) => {
+                match format_float(*float_value, number_buffer.write([0; 32])) {
+                    Ok(float_text) => float_text,
+                    // NAN warns: the long way.
+                    Err(()) => {
+                        is_known = false;
+                        break;
+                    }
+                }
+            }
+            Some(ScriptValue::BooleanValue(true)) => b"1",
+            Some(ScriptValue::BooleanValue(false) | ScriptValue::NullValue) => b"",
+            _ => {
+                is_known = false;
+                break;
+            }
+        };
+        joined_length += text_item.len();
+    }
+    let is_joined = is_known
+        && write_joined_text(
+            &mut target_value,
+            &text_items[..part_items.len()],
+            joined_length,
+        );
+    if is_joined || !is_target_read {
+        slot_cells[target_slot as usize] = target_value;
+    }
+    is_joined
+}
+
+/// `$a .= <part>`: a long string that nothing else uses grows where it
+/// is. `false`, with nothing done, as [`join_known_parts`].
+#[inline(never)]
+fn append_known_part(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    target_slot: u32,
+    part_operand: PartOperand,
+) -> bool {
+    let target_cell = &mut slot_cells[target_slot as usize];
+    if matches!(target_cell, ScriptValue::TextString(target_text) if target_text.is_long_text())
+        && part_operand.find_slot() != Some(target_slot)
+    {
+        let mut target_value = core::mem::take(target_cell);
+        let part_value = match part_operand.find_slot() {
+            Some(slot_index) => slot_cells.get(slot_index as usize),
+            None => constant_values.get(part_operand.find_constant_index()),
+        };
+        let is_appended = match (&mut target_value, part_value) {
+            (ScriptValue::TextString(target_text), Some(ScriptValue::TextString(part_text))) => {
+                target_text.append_bytes(part_text.find_bytes())
+            }
+            (
+                ScriptValue::TextString(target_text),
+                Some(&ScriptValue::IntegerNumber(whole_number)),
+            ) => target_text.append_bytes(format_integer(whole_number, &mut [0; 20])),
+            _ => false,
+        };
+        slot_cells[target_slot as usize] = target_value;
+        if is_appended {
+            return true;
+        }
+    }
+    let Some(target_part) = PartOperand::create_part(ValueOperand::SlotValue(target_slot)) else {
+        return false;
+    };
+    join_known_parts(
+        slot_cells,
+        constant_values,
+        target_slot,
+        &[target_part, part_operand],
+    )
+}
+
+/// Makes `target_value` the string gathered: in the memory of the string
+/// it is, when nothing else uses it. `false`, with nothing done, past a
+/// memory limit.
+#[inline(always)]
+fn write_gathered_text(target_value: &mut ScriptValue, gathered_text: &GatheredText) -> bool {
+    if let ScriptValue::TextString(target_text) = target_value
+        && target_text.replace_gathered(gathered_text)
+    {
+        return true;
+    }
+    replace_with_gathered(target_value, gathered_text)
+}
+
+/// [`write_gathered_text`] for a [`PackedText`].
+#[inline(always)]
+fn write_packed_text(target_value: &mut ScriptValue, packed_text: PackedText) -> bool {
+    if let ScriptValue::TextString(target_text) = target_value
+        && target_text.replace_packed(packed_text)
+    {
+        return true;
+    }
+    replace_with_packed(target_value, packed_text)
+}
+
+/// Out of the way: a loop makes most of its strings once.
+#[cold]
+#[inline(never)]
+fn replace_with_packed(target_value: &mut ScriptValue, packed_text: PackedText) -> bool {
+    let Some(text_value) = packed_text.create_text() else {
+        return false;
+    };
+    *target_value = ScriptValue::TextString(text_value);
+    true
+}
+
+/// Out of the way: a loop makes most of its strings once.
+#[cold]
+#[inline(never)]
+fn replace_with_gathered(target_value: &mut ScriptValue, gathered_text: &GatheredText) -> bool {
+    let Some(text_value) = TextValue::create_joined(gathered_text.find_bytes(), b"") else {
+        return false;
+    };
+    *target_value = ScriptValue::TextString(text_value);
+    true
+}
+
 /// `target = <constant> . $number` the quick way: the target's short
 /// string, which nothing else holds, written over where it is (a loop
 /// that makes a name on each turn leaves it so). `false`, with
 /// nothing done, for any other target, for the long way.
 #[inline(always)]
-fn join_number_into(
+fn join_shown_number(
     slot_cells: &mut [ScriptValue],
     constant_values: &[ScriptValue],
     (target_slot, constant_index): (u32, u32),
@@ -12758,6 +12925,107 @@ fn join_number_into(
         &[left_bytes, right_bytes],
         left_bytes.len() + right_bytes.len(),
     )
+}
+
+/// [`join_shown_number`] for the loop of numbers, which mostly compares and
+/// joins what it makes: `false`, with nothing done, when the
+/// constant is no string or a long one, and past a memory limit.
+#[inline(always)]
+fn join_number_into(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    (target_slot, constant_index): (u32, u32),
+    right_number: i64,
+) -> bool {
+    let ScriptValue::TextString(left_text) = &constant_values[constant_index as usize] else {
+        return false;
+    };
+    let mut packed_text = PackedText::default();
+    if packed_text.push_text(left_text) && packed_text.push_number(right_number) {
+        return write_packed_text(&mut slot_cells[target_slot as usize], packed_text);
+    }
+    let mut gathered_text = GatheredText::default();
+    gathered_text.push_text(left_text)
+        && gathered_text.push_number(right_number)
+        && write_gathered_text(&mut slot_cells[target_slot as usize], &gathered_text)
+}
+
+/// The character of a string at an offset, from its end below 0; `None`
+/// when it has none there and for a value that is no string.
+#[inline(always)]
+fn read_character_of(
+    slot_cells: &[ScriptValue],
+    container_slot: u32,
+    offset_value: i64,
+) -> Option<u8> {
+    let ScriptValue::TextString(text_value) = &slot_cells[container_slot as usize] else {
+        return None;
+    };
+    let text_bytes = text_value.find_bytes();
+    let byte_offset = if offset_value < 0 {
+        offset_value.wrapping_add(text_bytes.len() as i64)
+    } else {
+        offset_value
+    };
+    text_bytes.get(usize::try_from(byte_offset).ok()?).copied()
+}
+
+/// `target = $container[<offset>]`, in the string of one byte the target
+/// holds when nothing else uses it: `false`, with nothing done, for no
+/// such character and past a memory limit.
+#[inline(never)]
+fn read_character_into(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, container_slot]: [u32; 2],
+    offset_value: i64,
+) -> bool {
+    let Some(text_byte) = read_character_of(slot_cells, container_slot, offset_value) else {
+        return false;
+    };
+    let target_value = &mut slot_cells[target_slot as usize];
+    if let ScriptValue::TextString(text_value) = target_value
+        && text_value.replace_character(text_byte)
+    {
+        return true;
+    }
+    let Some(text_value) = TextValue::create_joined(&[text_byte], b"") else {
+        return false;
+    };
+    *target_value = ScriptValue::TextString(text_value);
+    true
+}
+
+/// `$text[<key>] = <string of one byte>` in a string that has that
+/// character and that nothing else uses: `false`, with nothing done, for
+/// anything else.
+#[inline(always)]
+fn write_known_character(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    (container_slot, character_key): (u32, CharacterKey),
+    stored_operand: StoredOperand,
+) -> bool {
+    let stored_value = match stored_operand {
+        StoredOperand::ConstantItem(constant_index) => constant_values.get(constant_index as usize),
+        StoredOperand::SlotValue(slot_index) => slot_cells.get(slot_index as usize),
+    };
+    let Some(ScriptValue::TextString(stored_text)) = stored_value else {
+        return false;
+    };
+    let [text_byte] = *stored_text.find_bytes() else {
+        return false;
+    };
+    let offset_value = match character_key {
+        CharacterKey::NumberKey(offset_value) => offset_value,
+        CharacterKey::SlotKey(slot_index) => match slot_cells[slot_index as usize] {
+            ScriptValue::IntegerNumber(offset_value) => offset_value,
+            _ => return false,
+        },
+    };
+    match &mut slot_cells[container_slot as usize] {
+        ScriptValue::TextString(text_value) => text_value.change_byte(offset_value, text_byte),
+        _ => false,
+    }
 }
 
 /// A constant into a slot. A slot that holds that very string already,
@@ -13130,10 +13398,46 @@ fn compute_integers(
     }
 }
 
-/// `left <operator> right` on two strings: at once when it asks whether
-/// they are equal and one is a word.
+/// [`compute_integers`] with `**` and `~`: apart from it, for they cost
+/// the interpreter's loop a register that every step uses.
 #[inline(always)]
-fn compare_text_values(
+fn compute_all_integers(
+    arithmetic_operator: ArithmeticOperator,
+    left_number: i64,
+    right_number: i64,
+) -> Option<NumberValue> {
+    match arithmetic_operator {
+        ArithmeticOperator::BitNotOperator => Some(NumberValue::IntegerNumber(!left_number)),
+        ArithmeticOperator::PowerOperator => {
+            raise_integer(left_number, right_number).map(NumberValue::IntegerNumber)
+        }
+        _ => compute_integers(arithmetic_operator, left_number, right_number),
+    }
+}
+
+/// `left ** right` when it is a whole number of 64 bits; `None` for a
+/// power below 0, and for a product past them, which is a float.
+#[inline(never)]
+fn raise_integer(left_number: i64, right_number: i64) -> Option<i64> {
+    let mut left_power = u32::try_from(right_number).ok()?;
+    let (mut base_number, mut power_product) = (left_number, 1i64);
+    while left_power > 0 {
+        if left_power & 1 == 1 {
+            power_product = power_product.checked_mul(base_number)?;
+        }
+        left_power >>= 1;
+        if left_power > 0 {
+            base_number = base_number.checked_mul(base_number)?;
+        }
+    }
+    Some(power_product)
+}
+
+/// `left <operator> right` on two strings: at once when it asks whether
+/// they are equal and one is a word. `ARE_PACKED` is for the loop of
+/// numbers ([`TextValue::is_same_packed`]).
+#[inline(always)]
+fn compare_text_values<const ARE_PACKED: bool>(
     comparison_operator: ComparisonOperator,
     left_text: &TextValue,
     right_text: &TextValue,
@@ -13149,7 +13453,11 @@ fn compare_text_values(
         )
     {
         // The same bytes are equal, numbers or not.
-        let is_same = left_text.is_same_text(right_text);
+        let is_same = if ARE_PACKED {
+            left_text.is_same_packed(right_text)
+        } else {
+            left_text.is_same_text(right_text)
+        };
         if !is_same && !is_exact && !left_text.is_word_text() && !right_text.is_word_text() {
             return compare_texts_generally(comparison_operator, left_text, right_text);
         }

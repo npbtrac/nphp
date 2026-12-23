@@ -493,6 +493,45 @@ pub unsafe extern "C" fn nphp_read_offset(
     container_cell: *const ValueCell,
     key_cell: *const ValueCell,
 ) -> u64 {
+    // Nearly always: a character the string has, at a whole number, which
+    // counts from the end below 0.
+    if value_cells::read_tag(container_cell) == TEXT_TAG
+        && value_cells::read_tag(key_cell) == INTEGER_TAG
+    {
+        // Safety: the tags say what the payloads are; the offset is inside
+        // the block, and its byte is read before the target, which may be
+        // the container, lets go of its value.
+        unsafe {
+            let text_block = (*container_cell).cell_payload as *mut TextBlock;
+            let text_length = (*text_block).text_length;
+            let offset_value = (*key_cell).cell_payload;
+            let byte_offset = if (offset_value as i64) < 0 {
+                offset_value.wrapping_add(text_length)
+            } else {
+                offset_value
+            };
+            if byte_offset < text_length {
+                let text_byte = *text_heap::find_text_bytes(text_block).add(byte_offset as usize);
+                return write_character(target_cell, text_byte);
+            }
+        }
+    }
+    // Safety: the caller's promise.
+    unsafe { read_other_offset(target_cell, container_cell, key_cell) }
+}
+
+/// [`nphp_read_offset`] for the rest: apart from it, so that a character
+/// needs nothing saved.
+///
+/// # Safety
+/// As [`nphp_read_offset`].
+#[cold]
+#[inline(never)]
+unsafe fn read_other_offset(
+    target_cell: *mut ValueCell,
+    container_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+) -> u64 {
     // Safety: the caller's promise.
     unsafe { read_any_offset::<false>(value_rules::OffsetReadKind::PlainRead, target_cell, container_cell, key_cell) }
 }
@@ -556,10 +595,68 @@ pub unsafe extern "C" fn nphp_cast_value(
     source_cell: *const ValueCell,
     cast_number: u64,
 ) -> u64 {
-    let notice_list = NoticeList::default();
     // Safety: the caller's promise.
     let source_view = unsafe { view_cell(source_cell) };
     let cast_kind = value_rules::CastKind::find_cast(cast_number as u8);
+    // `(int) '12 pieces'` and `(string) 12`, which say nothing.
+    match source_view {
+        value_rules::ValueView::TextBytes(text_bytes)
+            if cast_kind == value_rules::CastKind::IntegerNumber
+                && let Some(whole_number) = value_rules::read_first_digits(text_bytes) =>
+        {
+            // Safety: the view is not used any more.
+            unsafe {
+                write_number(target_cell, NumberValue::IntegerNumber(whole_number));
+            }
+            return 0;
+        }
+        value_rules::ValueView::IntegerNumber(whole_number)
+            if cast_kind == value_rules::CastKind::TextBytes =>
+        {
+            // Safety: the target's own block, when nothing else uses it.
+            if let short_number @ 0..10_000 = whole_number
+                && value_cells::read_tag(target_cell) == TEXT_TAG
+            {
+                let (digit_bytes, digit_count) =
+                    value_rules::pack_short_number(short_number as u32);
+                unsafe {
+                    let text_block = text_heap::reuse_text(
+                        find_heap_state(),
+                        (*target_cell).cell_payload as *mut TextBlock,
+                        digit_count as u64,
+                    );
+                    if !text_block.is_null() {
+                        write_last_digits(text_block, 0, digit_bytes, digit_count);
+                        return 0;
+                    }
+                }
+            }
+            let mut integer_buffer = [0; 20];
+            let number_text = value_rules::format_integer(whole_number, &mut integer_buffer);
+            // Safety: the text is in the buffer, not in the target.
+            return unsafe {
+                write_joined_text(target_cell, &[number_text], number_text.len(), false)
+            };
+        }
+        _ => {}
+    }
+    // Safety: the caller's promise.
+    unsafe { cast_any_value(target_cell, source_cell, cast_kind) }
+}
+
+/// [`nphp_cast_value`] for the rest.
+///
+/// # Safety
+/// As [`nphp_cast_value`].
+#[inline(never)]
+unsafe fn cast_any_value(
+    target_cell: *mut ValueCell,
+    source_cell: *const ValueCell,
+    cast_kind: value_rules::CastKind,
+) -> u64 {
+    // Safety: the caller's promise.
+    let source_view = unsafe { view_cell(source_cell) };
+    let notice_list = NoticeList::default();
     let (cell_payload, cell_tag) =
         match value_rules::cast_value(cast_kind, source_view, &notice_list) {
             Some(value_rules::ValueView::IntegerNumber(integer_value)) => {
@@ -846,6 +943,110 @@ pub unsafe extern "C" fn nphp_join_values(
     left_cell: *const ValueCell,
     right_cell: *const ValueCell,
 ) -> u64 {
+    // Safety: the code checked that both cells have values.
+    if unsafe { join_short_number(target_cell, left_cell, right_cell) } {
+        return 0;
+    }
+    // Safety: as above.
+    unsafe { join_any_values(target_cell, left_cell, right_cell) }
+}
+
+/// `target = <string> . <number below 10,000>` or the other way round,
+/// written over the string the target holds as [`nphp_join_number`] does:
+/// `false`, with nothing done, for any other join.
+///
+/// # Safety
+/// All three are cells; left and right have values.
+#[inline(always)]
+unsafe fn join_short_number(
+    target_cell: *mut ValueCell,
+    left_cell: *const ValueCell,
+    right_cell: *const ValueCell,
+) -> bool {
+    let (left_tag, right_tag) = (value_cells::read_tag(left_cell), value_cells::read_tag(right_cell));
+    let is_number_last = right_tag == INTEGER_TAG;
+    let (text_cell, number_cell) = if is_number_last {
+        (left_cell, right_cell)
+    } else {
+        (right_cell, left_cell)
+    };
+    if !matches!((left_tag, right_tag), (TEXT_TAG, INTEGER_TAG) | (INTEGER_TAG, TEXT_TAG))
+        || value_cells::read_tag(target_cell) != TEXT_TAG
+        || core::ptr::eq(target_cell, text_cell)
+    {
+        return false;
+    }
+    // Safety: the tags say what the payloads are. The target's block is
+    // used once, so the joined string's is another.
+    unsafe {
+        let short_number = (*number_cell).cell_payload;
+        if short_number >= 10_000 {
+            return false;
+        }
+        let part_block = (*text_cell).cell_payload as *mut TextBlock;
+        let part_length = (*part_block).text_length;
+        let (digit_bytes, digit_count) = value_rules::pack_short_number(short_number as u32);
+        let text_block = text_heap::reuse_text(
+            find_heap_state(),
+            (*target_cell).cell_payload as *mut TextBlock,
+            part_length + digit_count as u64,
+        );
+        if text_block.is_null() {
+            return false;
+        }
+        // The digits first where they come first: what is past them is
+        // written over.
+        let part_offset = if is_number_last {
+            write_last_digits(text_block, part_length as usize, digit_bytes, digit_count);
+            0
+        } else {
+            write_last_digits(text_block, 0, digit_bytes, digit_count);
+            digit_count
+        };
+        runtime_support::copy_text_part(
+            text_heap::find_text_bytes(text_block).add(part_offset),
+            text_heap::find_text_bytes(part_block),
+            part_length as usize,
+        );
+    }
+    true
+}
+
+/// The digits of a short number after the first `left_length` bytes of a
+/// block: the bytes of 0 after them, inside the block, are nobody's.
+///
+/// # Safety
+/// The block has room for the digits.
+#[inline(always)]
+unsafe fn write_last_digits(
+    text_block: *mut TextBlock,
+    left_length: usize,
+    digit_bytes: [u8; 4],
+    digit_count: usize,
+) {
+    // Safety: four bytes when the block has them, else the digits alone.
+    unsafe {
+        let last_bytes = text_heap::find_text_bytes(text_block).add(left_length);
+        if text_heap::TEXT_HEADER_SIZE as usize + left_length + 4
+            <= (*text_block).block_size as usize
+        {
+            last_bytes.cast::<[u8; 4]>().write_unaligned(digit_bytes);
+        } else {
+            runtime_support::copy_text_part(last_bytes, digit_bytes.as_ptr(), digit_count);
+        }
+    }
+}
+
+/// [`nphp_join_values`] for the rest.
+///
+/// # Safety
+/// As [`nphp_join_values`].
+#[inline(never)]
+unsafe fn join_any_values(
+    target_cell: *mut ValueCell,
+    left_cell: *const ValueCell,
+    right_cell: *const ValueCell,
+) -> u64 {
     // A number's text in each half of the scratch room.
     // Safety: the two 32-byte halves of the 64-byte scratch room, which
     // don't overlap.
@@ -938,9 +1139,30 @@ pub unsafe extern "C" fn nphp_join_number(
             *joined_bytes.add(left_length as usize) = b'0' + right_number as u8;
             return 0;
         }
+        let left_length = left_length as usize;
+        // Up to four digits: the bytes after the last one, 0 and inside
+        // the block's own room, are nobody's.
+        if (right_number as u64) < 10_000 {
+            let (digit_bytes, digit_count) = value_rules::pack_short_number(right_number as u32);
+            let text_block = text_heap::reuse_text(
+                find_heap_state(),
+                text_block,
+                (left_length + digit_count) as u64,
+            );
+            if text_block.is_null() {
+                return 1;
+            }
+            let joined_bytes = text_heap::find_text_bytes(text_block);
+            runtime_support::copy_text_part(
+                joined_bytes,
+                left_part.add(1) as *const u8,
+                left_length,
+            );
+            write_last_digits(text_block, left_length, digit_bytes, digit_count);
+            return 0;
+        }
         let mut integer_buffer = [0; 20];
         let number_bytes = value_rules::format_integer(right_number, &mut integer_buffer);
-        let left_length = left_length as usize;
         let text_block = text_heap::reuse_text(
             find_heap_state(),
             text_block,
@@ -1067,6 +1289,60 @@ const GATHERED_TEXT_SIZE: usize = 256;
 /// than the text, as [`runtime_support::copy_next_part`] writes them.
 type GatheredText = core::mem::MaybeUninit<[u8; GATHERED_TEXT_SIZE + 32]>;
 
+/// Writes a number below 10,000 in decimal, with no branch on how many
+/// digits it has: that many.
+///
+/// # Safety
+/// Four bytes at `target_bytes` are the caller's.
+#[inline(always)]
+unsafe fn write_short_number(target_bytes: *mut u8, short_number: u64) -> usize {
+    let (digit_bytes, digit_count) = value_rules::pack_short_number(short_number as u32);
+    // Safety: the caller's four bytes.
+    unsafe { target_bytes.cast::<[u8; 4]>().write_unaligned(digit_bytes) };
+    digit_count
+}
+
+/// A part of [`gather_parts`] that is no string and no short number: the
+/// length of its text, or `None`, as there.
+///
+/// # Safety
+/// `value_cell` is a cell, and `gathered_bytes` has room for the longest
+/// text and 32 bytes more.
+#[inline(never)]
+unsafe fn gather_other_part(
+    value_cell: *const ValueCell,
+    gathered_bytes: *mut u8,
+    gathered_length: usize,
+) -> Option<usize> {
+    let mut number_buffer = value_rules::ValueBuffer::default();
+    // Safety: a cell.
+    let cell_payload = unsafe { (*value_cell).cell_payload };
+    let number_bytes: &[u8] = match value_cells::read_tag(value_cell) {
+        INTEGER_TAG => {
+            let (integer_buffer, _) = number_buffer.split_first_chunk_mut::<20>()?;
+            value_rules::format_integer(cell_payload as i64, integer_buffer)
+        }
+        FLOAT_TAG => {
+            value_rules::format_float(f64::from_bits(cell_payload), &mut number_buffer).ok()?
+        }
+        TRUE_TAG => b"1",
+        FALSE_TAG | NULL_TAG => b"",
+        _ => return None,
+    };
+    if number_bytes.len() > GATHERED_TEXT_SIZE - gathered_length {
+        return None;
+    }
+    // Safety: it fits.
+    unsafe {
+        runtime_support::copy_text_part(
+            gathered_bytes.add(gathered_length),
+            number_bytes.as_ptr(),
+            number_bytes.len(),
+        );
+    }
+    Some(number_bytes.len())
+}
+
 /// All parts one after the other in `gathered_text`, in one pass: their
 /// length together. `None` when a part has something PHP says about it
 /// (a variable not set, NAN, an array), or when they are longer than
@@ -1076,13 +1352,13 @@ type GatheredText = core::mem::MaybeUninit<[u8; GATHERED_TEXT_SIZE + 32]>;
 /// # Safety
 /// `first_slot` is the frame's first, and the parts are a record's, as
 /// [`nphp_join_parts`] reads it.
+#[inline(always)]
 unsafe fn gather_parts(
     first_slot: *const ValueCell,
     joined_parts: &[JoinedPart],
     gathered_text: &mut GatheredText,
 ) -> Option<usize> {
     let gathered_bytes = gathered_text.as_mut_ptr().cast::<u8>();
-    let mut number_buffer = value_rules::ValueBuffer::default();
     let mut gathered_length = 0;
     for joined_part in joined_parts {
         // Safety: a part is so many bytes in the constant data, or the
@@ -1091,37 +1367,41 @@ unsafe fn gather_parts(
         // each copy, with 32 bytes after them.
         unsafe {
             let (part_bytes, part_length) = if joined_part.is_slot == 0 {
-                (joined_part.part_place as *const u8, joined_part.text_length as usize)
+                let part_bytes = joined_part.part_place as *const u8;
+                let part_length = joined_part.text_length as usize;
+                // Most are short: 16 bytes can be read, as the record is
+                // after its parts' bytes in the constant data.
+                if part_length <= 16 && gathered_length <= GATHERED_TEXT_SIZE - 16 {
+                    gathered_bytes
+                        .add(gathered_length)
+                        .cast::<[u8; 16]>()
+                        .write_unaligned(part_bytes.cast::<[u8; 16]>().read_unaligned());
+                    gathered_length += part_length;
+                    continue;
+                }
+                (part_bytes, part_length)
             } else {
                 let value_cell =
                     first_slot.byte_add((joined_part.part_place & 0xFFFF_FFFF) as usize);
                 let cell_payload = (*value_cell).cell_payload;
-                match value_cells::read_tag(value_cell) {
-                    TEXT_TAG => {
-                        let text_block = cell_payload as *mut TextBlock;
-                        (
-                            text_heap::find_text_bytes(text_block).cast_const(),
-                            (*text_block).text_length as usize,
-                        )
-                    }
-                    INTEGER_TAG => {
-                        let integer_buffer = (&mut number_buffer as *mut value_rules::ValueBuffer)
-                            .cast::<value_rules::IntegerBuffer>();
-                        let number_bytes =
-                            value_rules::format_integer(cell_payload as i64, &mut *integer_buffer);
-                        (number_bytes.as_ptr(), number_bytes.len())
-                    }
-                    FLOAT_TAG => {
-                        let number_bytes = value_rules::format_float(
-                            f64::from_bits(cell_payload),
-                            &mut number_buffer,
-                        )
-                        .ok()?;
-                        (number_bytes.as_ptr(), number_bytes.len())
-                    }
-                    TRUE_TAG => (b"1".as_ptr(), 1),
-                    FALSE_TAG | NULL_TAG => continue,
-                    _ => return None,
+                let cell_tag = value_cells::read_tag(value_cell);
+                if cell_tag == TEXT_TAG {
+                    let text_block = cell_payload as *mut TextBlock;
+                    (
+                        text_heap::find_text_bytes(text_block).cast_const(),
+                        (*text_block).text_length as usize,
+                    )
+                } else if cell_tag == INTEGER_TAG
+                    && cell_payload < 10_000
+                    && gathered_length <= GATHERED_TEXT_SIZE - 4
+                {
+                    gathered_length +=
+                        write_short_number(gathered_bytes.add(gathered_length), cell_payload);
+                    continue;
+                } else {
+                    gathered_length +=
+                        gather_other_part(value_cell, gathered_bytes, gathered_length)?;
+                    continue;
                 }
             };
             if part_length > GATHERED_TEXT_SIZE - gathered_length {

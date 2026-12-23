@@ -8,9 +8,11 @@
 //! `include`: names, constants, `eval`, `__FILE__`),
 //! `comparison/script-epic-16.php` (everything epic 16 built: PHP's
 //! messages, the functions a script sets for them and for the end,
-//! settings, and the limits on memory and time) and
-//! `comparison/script-overall.php` (some of what each epic built), run by `php -n` and by nphp in both of its modes, in 3
-//! rounds. Each round runs PHP once, then each mode. Only the averages
+//! settings, and the limits on memory and time),
+//! `comparison/script-epic-17.php` (everything epic 17 built: the other
+//! operators, ways to give a value, strings, casts and statements) and
+//! `comparison/script-overall.php` (some of what each epic built), run
+//! by `php -n` and by nphp in both of its modes, in 3 rounds. Each round runs PHP once, then each mode. Only the averages
 //! decide: over the 3 rounds nphp takes at most 50% of PHP's time and 20%
 //! of its memory in interpreter mode, 25% and 10% in compiler mode: the
 //! standard of each part (`dev-docs/08-benchmarks.md`), for every script
@@ -506,6 +508,13 @@ fn compare_scripts_with_php() {
             ScriptPart::WholeScript,
             "",
             "script-epic-16.php",
+            TURN_COUNT,
+        ),
+        (
+            "script-epic-17.php",
+            ScriptPart::WholeScript,
+            "",
+            "script-epic-17.php",
             TURN_COUNT,
         ),
         (

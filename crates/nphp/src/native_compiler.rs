@@ -5328,6 +5328,13 @@ impl NativeCompiler<'_> {
             assembler.begin_cold_code();
         }
         self.code_assembler.place_label(general_label);
+        if !has_constant_item {
+            self.emit_float_jump(
+                (comparison_operator, left_operand, right_operand),
+                (jump_when, target_label),
+                done_label,
+            );
+        }
         let (routine_address, is_opposite) = find_compare_routine(comparison_operator);
         let takes_operator = routine_address == NPHP_COMPARE_WITH_ADDRESS;
         let (left_register, right_register) = if takes_operator {
@@ -5369,6 +5376,66 @@ impl NativeCompiler<'_> {
             assembler.end_cold_code();
         }
         assembler.place_label(done_label);
+    }
+
+    /// The jump of [`Self::emit_jump_if_compare`] for `<`, `<=`, `>` and `>=`
+    /// with a float on one side or both and a float or a whole number on
+    /// the other, as PHP compares them: both as floats, and never true
+    /// with NAN. Goes on after itself for any other type, and to
+    /// `done_label` when it doesn't jump.
+    fn emit_float_jump(
+        &mut self,
+        (comparison_operator, left_operand, right_operand): (
+            ComparisonOperator,
+            ValueOperand,
+            ValueOperand,
+        ),
+        (jump_when, target_label): (bool, CodeLabel),
+        done_label: CodeLabel,
+    ) {
+        // `a < b` is `b > a`: "above" alone is false with NAN.
+        let (upper_operand, lower_operand, true_condition) = match comparison_operator {
+            ComparisonOperator::IsLess => (right_operand, left_operand, ABOVE_CONDITION),
+            ComparisonOperator::IsLessOrEqual => {
+                (right_operand, left_operand, ABOVE_EQUAL_CONDITION)
+            }
+            ComparisonOperator::IsGreater => (left_operand, right_operand, ABOVE_CONDITION),
+            ComparisonOperator::IsGreaterOrEqual => {
+                (left_operand, right_operand, ABOVE_EQUAL_CONDITION)
+            }
+            _ => return,
+        };
+        // A boolean is compared as one, not as a number.
+        if self.is_boolean_operand(left_operand) || self.is_boolean_operand(right_operand) {
+            return;
+        }
+        let other_label = self.code_assembler.create_label();
+        self.emit_load_number(0, upper_operand, other_label);
+        self.emit_load_number(1, lower_operand, other_label);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_bytes(&[0x66, 0x0F, 0x2E, 0xC1]); // ucomisd xmm0, xmm1
+        assembler.emit_jump_if(
+            if jump_when {
+                true_condition
+            } else {
+                true_condition ^ 1
+            },
+            target_label,
+        );
+        assembler.emit_jump(done_label);
+        assembler.place_label(other_label);
+    }
+
+    /// Whether an operand is a slot that only ever holds `true` or `false`
+    /// ([`find_boolean_slots`]).
+    fn is_boolean_operand(&self, value_operand: ValueOperand) -> bool {
+        match value_operand {
+            ValueOperand::SlotValue(slot_index) => self
+                .boolean_slot_items
+                .get(slot_index as usize)
+                .is_some_and(|&is_boolean| is_boolean),
+            _ => false,
+        }
     }
 
     /// rax = 1 when the value at rdi counts as true, 0 when not; NAN stops
@@ -5545,7 +5612,8 @@ impl NativeCompiler<'_> {
     }
 
     /// `(int)` and the other casts. `(int)` of a whole number or of a float
-    /// in their range is worked out here; the runtime does the rest.
+    /// in their range is worked out here, as `(float)` and `(bool)` of a
+    /// whole number are; the runtime does the rest.
     fn emit_cast(
         &mut self,
         bytecode_program: &BytecodeProgram,
@@ -5579,6 +5647,29 @@ impl NativeCompiler<'_> {
             assembler.emit_jump_if(OVERFLOW_CONDITION, general_label);
             assembler.place_label(store_label);
             self.emit_store_slot(target_slot, RAX_REGISTER);
+            self.code_assembler.emit_jump(done_label);
+            self.code_assembler.place_label(general_label);
+        }
+        // `(float)` and `(bool)` of a whole number.
+        if let (
+            CastKind::FloatNumber | CastKind::BooleanValue,
+            ValueOperand::SlotValue(source_slot),
+        ) = (cast_kind, source_operand)
+        {
+            self.emit_value_check(source_slot, block_index, read_line);
+            let general_label = self.code_assembler.create_label();
+            self.emit_integer_check(source_operand, general_label);
+            let source_field = find_cell_field(self.slot_base, source_slot);
+            let assembler = &mut self.code_assembler;
+            if cast_kind == CastKind::FloatNumber {
+                assembler.emit_float_from_memory(0, source_field);
+                assembler.emit_float_bits(RAX_REGISTER);
+                self.emit_store_tagged(target_slot, RAX_REGISTER, FLOAT_TAG);
+            } else {
+                assembler.emit_compare_memory_constant(source_field, 0);
+                assembler.emit_set_if(NOT_EQUAL_CONDITION);
+                self.emit_store_boolean(target_slot);
+            }
             self.code_assembler.emit_jump(done_label);
             self.code_assembler.place_label(general_label);
         }
@@ -5682,7 +5773,17 @@ impl NativeCompiler<'_> {
             }
             _ => Some((value_operand, None)),
         };
-        let number_pair = find_number(left_operand).zip(find_number(right_operand));
+        // `~` takes no `true`, `false` or `null`, which count as numbers
+        // for the others.
+        let is_refused = arithmetic_operator == ArithmeticOperator::BitNotOperator
+            && matches!(left_operand, ValueOperand::ConstantItem(constant_index)
+            if !matches!(
+                bytecode_program.constant_items.get(constant_index as usize).map(view_constant),
+                Some(crate::value_rules::ValueView::IntegerNumber(_))
+            ));
+        let number_pair = find_number(left_operand)
+            .zip(find_number(right_operand))
+            .filter(|_| !is_refused);
         let mut has_boolean_first = false;
         if let Some(((fast_left, left_float), (fast_right, right_float))) = number_pair {
             let float_label = self.code_assembler.create_label();
@@ -5690,13 +5791,6 @@ impl NativeCompiler<'_> {
             // A side that only ever holds `true` or `false` (`$count + ($a <
             // $b)`): booleans are looked at before floats. Other values
             // look at floats first, which booleans then follow.
-            let is_boolean_slot = |value_operand| match value_operand {
-                ValueOperand::SlotValue(slot_index) => self
-                    .boolean_slot_items
-                    .get(slot_index as usize)
-                    .is_some_and(|&is_boolean| is_boolean),
-                _ => false,
-            };
             let has_boolean_path = has_integer_path
                 && matches!(
                     arithmetic_operator,
@@ -5704,7 +5798,7 @@ impl NativeCompiler<'_> {
                         | ArithmeticOperator::SubtractOperator
                         | ArithmeticOperator::MultiplyOperator
                 )
-                && (is_boolean_slot(fast_left) || is_boolean_slot(fast_right));
+                && (self.is_boolean_operand(fast_left) || self.is_boolean_operand(fast_right));
             has_boolean_first = has_boolean_path;
             let boolean_label = if has_boolean_path {
                 self.code_assembler.create_label()
@@ -6144,10 +6238,15 @@ impl NativeCompiler<'_> {
                 ]);
                 self.emit_store_slot(target_slot, RAX_REGISTER);
             }
-            // By squaring, in the runtime.
-            ArithmeticOperator::PowerOperator
-            | ArithmeticOperator::BitNotOperator
-            | ArithmeticOperator::LogicXorOperator => {
+            ArithmeticOperator::PowerOperator => {
+                self.emit_integer_power(right_operand, general_label);
+                self.emit_store_slot(target_slot, RAX_REGISTER);
+            }
+            ArithmeticOperator::BitNotOperator => {
+                assembler.emit_bytes(&[0x48, 0xF7, 0xD0]); // not rax
+                self.emit_store_slot(target_slot, RAX_REGISTER);
+            }
+            ArithmeticOperator::LogicXorOperator => {
                 assembler.emit_jump(general_label);
             }
             ArithmeticOperator::ModuloOperator | ArithmeticOperator::DivideOperator
@@ -6252,6 +6351,43 @@ impl NativeCompiler<'_> {
         self.code_assembler.emit_jump(done_label);
     }
 
+    /// rax = rax ** rcx, by squaring; a power below 0, and a product past
+    /// 64 bits, which are floats, go to `general_label`. A small power
+    /// written in the script is so many products, with no loop.
+    fn emit_integer_power(&mut self, right_operand: ValueOperand, general_label: CodeLabel) {
+        const MULTIPLY_BY_RDX: [u8; 4] = [0x48, 0x0F, 0xAF, 0xC2]; // imul rax, rdx
+        let assembler = &mut self.code_assembler;
+        if let ValueOperand::ConstantValue(power_number @ 1..=4) = right_operand {
+            assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
+            for _ in 1..power_number {
+                assembler.emit_bytes(&MULTIPLY_BY_RDX);
+                assembler.emit_jump_if(OVERFLOW_CONDITION, general_label);
+            }
+            return;
+        }
+        let turn_label = assembler.create_label();
+        let square_label = assembler.create_label();
+        let finished_label = assembler.create_label();
+        // rdx is squared, rax is the product.
+        assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
+        assembler.emit_load_constant(RAX_REGISTER, 1);
+        assembler.emit_register_operation(TEST_OPCODE, RCX_REGISTER, RCX_REGISTER);
+        assembler.emit_jump_if(SIGN_CONDITION, general_label);
+        assembler.emit_jump_if(EQUAL_CONDITION, finished_label);
+        assembler.place_label(turn_label);
+        assembler.emit_test_constant(RCX_REGISTER, 1);
+        assembler.emit_jump_if(EQUAL_CONDITION, square_label);
+        assembler.emit_bytes(&MULTIPLY_BY_RDX);
+        assembler.emit_jump_if(OVERFLOW_CONDITION, general_label);
+        assembler.place_label(square_label);
+        assembler.emit_shift_right(RCX_REGISTER, 1);
+        assembler.emit_jump_if(EQUAL_CONDITION, finished_label);
+        assembler.emit_bytes(&[0x48, 0x0F, 0xAF, 0xD2]); // imul rdx, rdx
+        assembler.emit_jump_if(OVERFLOW_CONDITION, general_label);
+        assembler.emit_jump(turn_label);
+        assembler.place_label(finished_label);
+    }
+
     /// `+`, `-`, `*` and `/` with a float on one side or both and a float
     /// or a whole number on the other, here, as PHP works them out. Any
     /// other type, `%`, or `/` by 0 go to `general_label`.
@@ -6303,6 +6439,7 @@ impl NativeCompiler<'_> {
         value_operand: ValueOperand,
         other_label: CodeLabel,
     ) {
+        let is_boolean = self.is_boolean_operand(value_operand);
         let assembler = &mut self.code_assembler;
         match value_operand {
             ValueOperand::ConstantValue(constant_value) => {
@@ -6310,6 +6447,12 @@ impl NativeCompiler<'_> {
                 assembler.emit_float_from_register(float_register, RAX_REGISTER);
             }
             ValueOperand::ConstantItem(_) => assembler.emit_jump(other_label),
+            // Only ever `true` or `false`: 1 or 0.
+            ValueOperand::SlotValue(slot_index) if is_boolean => {
+                assembler.emit_load_byte(RAX_REGISTER, find_tag_field(self.slot_base, slot_index));
+                assembler.emit_add_small(RAX_REGISTER, -(FALSE_TAG as i8));
+                assembler.emit_float_from_register(float_register, RAX_REGISTER);
+            }
             ValueOperand::SlotValue(slot_index) => {
                 let integer_label = assembler.create_label();
                 let loaded_label = assembler.create_label();
@@ -6828,7 +6971,8 @@ impl NativeCompiler<'_> {
     /// (its `JoinedPart`): how many, then for each 16 bytes: the address of
     /// its bytes and their length; or a slot's place after slot 0, where
     /// its variable's name is after the record's start, the name's length,
-    /// and 1.
+    /// and 1. The record is after every part's bytes, so the runtime may
+    /// read 16 from the start of each.
     fn add_parts_record(
         &mut self,
         bytecode_program: &BytecodeProgram,
