@@ -13876,34 +13876,9 @@ impl<'run> ScriptInterpreter<'run> {
         }
         fatal_report.added_level = self.nesting_level;
         let bytecode_program = self.bytecode_program;
-        let instruction_place =
-            bytecode_program.block_items[block_index].place_items[instruction_index];
-        if instruction_place.inline_site != 0 {
-            let inline_call =
-                &bytecode_program.inline_site_items[instruction_place.inline_site as usize - 1];
-            let parameter_values: Vec<ScriptValue> = inline_call
-                .parameter_operands
-                .iter()
-                .map(|&parameter_operand| {
-                    self.read_operand_value(parameter_operand)
-                        .unwrap_or(ScriptValue::NullValue)
-                })
-                .collect();
-            let block_file = bytecode_program.block_items[block_index].file_index;
-            fatal_report.frame_items.push(TraceFrame {
-                call_place: Some((
-                    self.script_program.file_items[block_file]
-                        .canonical_path
-                        .clone(),
-                    inline_call.call_line,
-                )),
-                call_text: create_call_frame(
-                    &self.script_program.function_items[inline_call.function_index as usize]
-                        .function_name,
-                    &parameter_values,
-                ),
-            });
-        }
+        fatal_report
+            .frame_items
+            .extend(self.describe_inline_frame((block_index, instruction_index), &self.slot_cells));
         let (call_base, include_base) = self.trace_base;
         let mut call_index = self.call_record_items.len();
         let mut include_index = self.include_record_items.len();
@@ -13983,18 +13958,19 @@ impl<'run> ScriptInterpreter<'run> {
             // A call made for another interpreter has no place here; one
             // made for this one (an error handler's) has the place it
             // shows.
-            let call_place = if !call_record.return_items.is_empty() {
-                Some(self.find_instruction_place(
+            let shown_item = if !call_record.return_items.is_empty() {
+                Some((
                     call_record.read_return_block(),
                     call_record.read_return_index() - 1,
                 ))
             } else {
                 call_record
                     .read_shown_place()
-                    .map(|(shown_block, shown_index)| {
-                        self.find_instruction_place(shown_block as usize, shown_index as usize)
-                    })
+                    .map(|(shown_block, shown_index)| (shown_block as usize, shown_index as usize))
             };
+            let call_place = shown_item.map(|(shown_block, shown_index)| {
+                self.find_instruction_place(shown_block, shown_index)
+            });
             // `call_user_func` with names called it: PHP shows both calls.
             let user_frame = if call_record.return_items.is_empty() {
                 None
@@ -14018,7 +13994,57 @@ impl<'run> ScriptInterpreter<'run> {
                     },
                 ],
             });
+            // An error handler may be called from a copied body.
+            fatal_report
+                .frame_items
+                .extend(shown_item.and_then(|shown_item| {
+                    self.describe_inline_frame(shown_item, &call_record.caller_cells)
+                }));
         }
+    }
+
+    /// The call whose body was copied to an instruction, as a stack trace
+    /// shows it. `frame_cells` are the slots of the frame it runs in.
+    fn describe_inline_frame(
+        &self,
+        (block_index, instruction_index): (usize, usize),
+        frame_cells: &[ScriptValue],
+    ) -> Option<TraceFrame> {
+        let code_block = &self.bytecode_program.block_items[block_index];
+        let inline_site = code_block.place_items[instruction_index].inline_site;
+        if inline_site == 0 {
+            return None;
+        }
+        let inline_call = &self.bytecode_program.inline_site_items[inline_site as usize - 1];
+        let parameter_values: Vec<ScriptValue> = inline_call
+            .parameter_operands
+            .iter()
+            .map(|&parameter_operand| {
+                let parameter_value = match parameter_operand {
+                    ValueOperand::SlotValue(slot_index) => frame_cells[slot_index as usize].clone(),
+                    _ => self
+                        .read_operand_value(parameter_operand)
+                        .unwrap_or(ScriptValue::NullValue),
+                };
+                match parameter_value {
+                    ScriptValue::NoValue => ScriptValue::NullValue,
+                    parameter_value => parameter_value,
+                }
+            })
+            .collect();
+        Some(TraceFrame {
+            call_place: Some((
+                self.script_program.file_items[code_block.file_index]
+                    .canonical_path
+                    .clone(),
+                inline_call.call_line,
+            )),
+            call_text: create_call_frame(
+                &self.script_program.function_items[inline_call.function_index as usize]
+                    .function_name,
+                &parameter_values,
+            ),
+        })
     }
 
     /// The call of `call_user_func` that `code_instruction` makes, when it
