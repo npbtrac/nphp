@@ -886,7 +886,13 @@ fn keep_small_program() {
         // number that takes a new string (4 KB; 220.9 KB in all).
         // Improvement 18.2 counts blocks against the memory limit ahead,
         // out of every place that takes or gives one (3.6 KB less).
-        program_bytes.len() < 216 * 1024,
+        // Improvement 18.2's eighth round adds routines that do in one
+        // call what took several: a list filled or added up by a loop, a
+        // table's whole-number key opened or removed in place, a key or
+        // a string that is a text joined to a number found or compared
+        // without making it, one-element tables kept (6.3 KB; 220.5 KB
+        // in all).
+        program_bytes.len() < 222 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -925,7 +931,9 @@ fn keep_small_program() {
         // The end of epic 17 adds its short ways, named above (6 KB).
         // Epic 18, story 2 adds the code of arrays named above (50 KB):
         // address space, whose pages this script never reads.
-        memory_total < 364 * 1024,
+        // Improvement 18.2's eighth round adds its routines, named above
+        // (6.3 KB), which this script never runs either.
+        memory_total < 370 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

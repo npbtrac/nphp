@@ -21,6 +21,7 @@
 
 #[path = "native_arrays.rs"]
 mod native_arrays;
+use native_arrays::{JoinedKeyRead, ListTurns};
 #[path = "native_server.rs"]
 mod native_server;
 
@@ -87,32 +88,33 @@ mod native_runtime_symbols {
     include!(concat!(env!("OUT_DIR"), "/native_runtime_symbols.rs"));
 }
 use native_runtime_symbols::{
-    NPHP_ADD_ELEMENT_ADDRESS, NPHP_CALL_ERROR_REPORTING_ADDRESS, NPHP_CALL_GET_HANDLER_ADDRESS,
+    NPHP_ADD_ELEMENT_ADDRESS, NPHP_ADD_TURNS_ADDRESS, NPHP_APPEND_TURNS_ADDRESS,
+    NPHP_CALL_ERROR_REPORTING_ADDRESS, NPHP_CALL_GET_HANDLER_ADDRESS,
     NPHP_CALL_GET_SETTING_ADDRESS, NPHP_CALL_KNOWN_ADDRESS, NPHP_CALL_LIMIT_TIME_ADDRESS,
     NPHP_CALL_PARSE_QUANTITY_ADDRESS, NPHP_CALL_RESTORE_HANDLER_ADDRESS,
     NPHP_CALL_RESTORE_SETTING_ADDRESS, NPHP_CALL_SET_HANDLER_ADDRESS,
     NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_TRIGGER_ERROR_ADDRESS, NPHP_CAST_VALUE_ADDRESS,
     NPHP_CHANGE_PATH_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS,
-    NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
-    NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_EMPTY_LIST_ADDRESS,
-    NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS,
-    NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS,
-    NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS,
-    NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
-    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
-    NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS,
-    NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
-    NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
-    NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS,
-    NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
-    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS,
-    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
-    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS,
-    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
-    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
-    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
-    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_COMPARE_NUMBER_JOIN_ADDRESS, NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS,
+    NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS,
+    NPHP_EMPTY_LIST_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS,
+    NPHP_FIND_JOINED_ITEM_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
+    NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS,
+    NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS,
+    NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
+    NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_OPEN_ITEM_ADDRESS,
+    NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
+    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS,
+    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
+    NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS,
+    NPHP_REFUSE_COUNT_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
+    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
+    NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
+    NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The most values past a function's parameters its frame keeps.
@@ -657,6 +659,9 @@ fn find_joined_compare(
 /// What `nphp_compare_parts` gives when it can't tell with no join
 /// (`runtime/native_runtime.rs`).
 const NOT_COMPARED: u64 = 2;
+/// The longest string written in the script that `nphp_compare_number_join`
+/// compares: the runtime's `MOST_COMPARED_TEXT`.
+const MOST_COMPARED_TEXT: usize = 24;
 /// The kinds of the table of call places (`runtime/stop_reports.rs`).
 const CALL_KIND: u64 = 0;
 const ENTRANCE_KIND: u64 = 1;
@@ -812,6 +817,7 @@ pub fn compile_native_program(
         return Err(create_size_error(script_program));
     }
     let mut code_assembler = CodeAssembler::default();
+    code_assembler.set_slot_windows(SLOTS_FIELD);
     let function_end_label = code_assembler.create_label();
     let mut native_compiler = NativeCompiler {
         code_assembler,
@@ -1155,6 +1161,11 @@ struct HeldValue {
     tag_register: Option<RegisterCode>,
 }
 
+/// The most places of an array written in the script whose copy the
+/// program's own code looks at before it writes over it
+/// ([`NativeCompiler::emit_refill_look`]).
+const MOST_LOOKED_PLACES: u32 = 8;
+
 struct NativeCompiler<'program> {
     code_assembler: CodeAssembler,
     /// Texts and messages, after the code in the file.
@@ -1417,6 +1428,7 @@ impl NativeCompiler<'_> {
         let reserved_label = assembler.create_label();
         assembler.place_label(entry_label);
         assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
+        assembler.emit_load_windows(DATA_ADDRESS);
         // The runtime's links: the routine that prints, the table of call
         // places.
         let print_link = self
@@ -2111,14 +2123,20 @@ impl NativeCompiler<'_> {
         assembler.place_label(routine_label);
         assembler.emit_push(RBX_REGISTER);
         assembler.emit_push(RBP_REGISTER);
+        // The runtime's own values are in the window registers: the
+        // script's code a function may run (a file it includes) finds its
+        // slots through them.
+        assembler.emit_keep_windows(false);
         assembler.emit_push(RCX_REGISTER);
         assembler.emit_bytes(&[0x4C, 0x89, 0xC5]); // mov rbp, r8
         assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
+        assembler.emit_load_windows(DATA_ADDRESS);
         assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDI_REGISTER);
         assembler.emit_call(found_label);
         self.add_trace_entry(HANDLER_KIND, 0);
         let assembler = &mut self.code_assembler;
         assembler.emit_move_stack(8, true);
+        assembler.emit_keep_windows(true);
         assembler.emit_pop(RBP_REGISTER);
         assembler.emit_pop(RBX_REGISTER);
         assembler.emit_return();
@@ -2217,6 +2235,12 @@ impl NativeCompiler<'_> {
                 self.code_assembler.begin_cold_code();
                 self.code_assembler
                     .place_label(instruction_labels[instruction_index]);
+                if !self.unjumped_items[instruction_index]
+                    && let Some(list_turns) =
+                        ListTurns::find_turns(instruction_items, instruction_index)
+                {
+                    self.emit_list_turns(list_turns, instruction_labels[list_turns.end_index]);
+                }
                 self.emit_instruction(
                     bytecode_program,
                     block_index,
@@ -2247,6 +2271,12 @@ impl NativeCompiler<'_> {
             self.current_line = instruction_place.instruction_line;
             self.next_label = instruction_labels[instruction_index + 1];
             self.instruction_index = Some(instruction_index);
+            if !self.unjumped_items[instruction_index]
+                && let Some(list_turns) =
+                    ListTurns::find_turns(instruction_items, instruction_index)
+            {
+                self.emit_list_turns(list_turns, instruction_labels[list_turns.end_index]);
+            }
             if let Some((text_byte, jumps_on_equal, target_index)) = find_character_jump(
                 instruction_items,
                 instruction_index,
@@ -2299,6 +2329,13 @@ impl NativeCompiler<'_> {
                     joined_check,
                     instruction_labels[instruction_index + 2],
                 );
+            }
+            if once_read_items[instruction_index]
+                && self.unjumped_items[instruction_index + 1]
+                && let Some(key_read) =
+                    JoinedKeyRead::find_read(bytecode_program, instruction_items, instruction_index)
+            {
+                self.emit_joined_key_read(&key_read, instruction_labels[instruction_index + 2]);
             }
             if once_read_items[instruction_index]
                 && self.unjumped_items[instruction_index + 1]
@@ -2468,6 +2505,12 @@ impl NativeCompiler<'_> {
             self.current_line = instruction_place.instruction_line;
             self.next_label = copy_labels[instruction_index + 1];
             self.instruction_index = Some(instruction_index);
+            if reached_items[instruction_index]
+                && let Some(list_turns) =
+                    ListTurns::find_turns(instruction_items, instruction_index)
+            {
+                self.emit_list_turns(list_turns, copy_labels[list_turns.end_index]);
+            }
             if has_whole_form(code_instruction, whole_slots) {
                 self.whole_slots = whole_slots.clone();
                 self.emit_whole_form(
@@ -2533,6 +2576,16 @@ impl NativeCompiler<'_> {
                         joined_check,
                         copy_labels[instruction_index + 2],
                     );
+                }
+                if once_read_items[instruction_index]
+                    && self.unjumped_items[instruction_index + 1]
+                    && let Some(key_read) = JoinedKeyRead::find_read(
+                        bytecode_program,
+                        instruction_items,
+                        instruction_index,
+                    )
+                {
+                    self.emit_joined_key_read(&key_read, copy_labels[instruction_index + 2]);
                 }
                 if let Some(place_compare) = find_place_compare(
                     instruction_items,
@@ -4639,17 +4692,21 @@ impl NativeCompiler<'_> {
         // Aligned for calls, as the program's stubs have it.
         assembler.emit_move_stack(8, false);
         assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
+        assembler.emit_load_windows(DATA_ADDRESS);
         assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RSI_REGISTER);
         assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RDI_REGISTER);
         assembler.emit_jump(report_label);
         assembler.place_label(eval_labels.call_function);
         assembler.emit_push(RBX_REGISTER);
         assembler.emit_push(RBP_REGISTER);
+        assembler.emit_keep_windows(false);
         assembler.emit_move_stack(8, false);
         assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
+        assembler.emit_load_windows(DATA_ADDRESS);
         assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDI_REGISTER);
         assembler.emit_call(eval_labels.function_dispatch);
         assembler.emit_move_stack(8, true);
+        assembler.emit_keep_windows(true);
         assembler.emit_pop(RBP_REGISTER);
         assembler.emit_pop(RBX_REGISTER);
         assembler.emit_return();
@@ -5010,9 +5067,78 @@ impl NativeCompiler<'_> {
             self.emit_compare_parts(joined_compare, record_offset, (target_label, after_label));
             return;
         };
+        self.emit_number_compare(
+            bytecode_program,
+            joined_compare,
+            other_field,
+            (target_label, after_label),
+        );
         self.code_assembler
             .emit_load_effective(RDI_REGISTER, other_field);
         self.emit_compare_parts(joined_compare, record_offset, (target_label, after_label));
+    }
+
+    /// [`Self::emit_joined_compare`] for a string of a slot compared with
+    /// a short string written in the script that no number begins with,
+    /// joined with a whole number of a slot (`$label === 'label ' . $n`):
+    /// the bytes and the digits are compared by `nphp_compare_number_join`.
+    /// The code goes on here for any other parts and values.
+    fn emit_number_compare(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        joined_compare: JoinedCompare,
+        other_field: u32,
+        (target_label, after_label): (CodeLabel, CodeLabel),
+    ) {
+        let [left_part, right_part, PartOperand::NO_PART, ..] = joined_compare.part_items else {
+            return;
+        };
+        let (Some(ValueOperand::ConstantItem(constant_index)), Some(right_slot)) =
+            (left_part.find_operand(), right_part.find_slot())
+        else {
+            return;
+        };
+        let Some(ScriptConstant::TextBytes(left_bytes)) =
+            bytecode_program.constant_items.get(constant_index as usize)
+        else {
+            return;
+        };
+        // A string that begins so is no number, whatever follows: `==`
+        // compares its bytes, as `===` does.
+        if left_bytes.len() > MOST_COMPARED_TEXT
+            || !left_bytes
+                .first()
+                .is_some_and(|first_byte| first_byte.is_ascii_alphabetic())
+        {
+            return;
+        }
+        // The left part's length, then its bytes in as many as the
+        // runtime may read.
+        self.align_constants();
+        let left_offset = self.add_constant(&(left_bytes.len() as u64).to_le_bytes());
+        let mut record_bytes = [0; MOST_COMPARED_TEXT];
+        record_bytes[..left_bytes.len()].copy_from_slice(left_bytes);
+        self.add_constant(&record_bytes);
+        let is_negated = matches!(
+            joined_compare.comparison_operator,
+            ComparisonOperator::NotEqual | ComparisonOperator::NotIdentical
+        );
+        let slot_base = self.slot_base;
+        let assembler = &mut self.code_assembler;
+        let other_label = assembler.create_label();
+        assembler.emit_compare_byte(other_field + CELL_TAG_OFFSET, TEXT_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+        assembler.emit_compare_byte(find_tag_field(slot_base, right_slot), INTEGER_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+        assembler.emit_load_memory(RDI_REGISTER, other_field);
+        assembler.emit_load_address(RSI_REGISTER, left_offset);
+        assembler.emit_load_memory(RDX_REGISTER, find_cell_field(slot_base, right_slot));
+        assembler.emit_call_address(NPHP_COMPARE_NUMBER_JOIN_ADDRESS);
+        if is_negated {
+            assembler.emit_bytes(&[0x48, 0x83, 0xF0, 0x01]); // xor rax, 1
+        }
+        self.emit_compare_end(joined_compare, (target_label, after_label));
+        self.code_assembler.place_label(other_label);
     }
 
     /// The call of `nphp_compare_parts`, with the other value's cell in rdi,
@@ -5031,13 +5157,24 @@ impl NativeCompiler<'_> {
         assembler.emit_call_address(NPHP_COMPARE_PARTS_ADDRESS);
         assembler.emit_compare_constant(RAX_REGISTER, NOT_COMPARED as i32);
         assembler.emit_jump_if(EQUAL_CONDITION, written_label);
+        self.emit_compare_end(joined_compare, (target_label, after_label));
+        self.code_assembler.place_label(written_label);
+    }
+
+    /// What follows a comparison that left 1 or 0 in rax: the value
+    /// written, or the jump taken, then on past the join and the
+    /// comparison.
+    fn emit_compare_end(
+        &mut self,
+        joined_compare: JoinedCompare,
+        (target_label, after_label): (CodeLabel, CodeLabel),
+    ) {
         if let Some(value_slot) = joined_compare.value_slot {
             self.emit_store_boolean(value_slot);
-            let assembler = &mut self.code_assembler;
-            assembler.emit_jump(after_label);
-            assembler.place_label(written_label);
+            self.code_assembler.emit_jump(after_label);
             return;
         }
+        let assembler = &mut self.code_assembler;
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(
             if joined_compare.jump_when {
@@ -5048,7 +5185,6 @@ impl NativeCompiler<'_> {
             target_label,
         );
         assembler.emit_jump(after_label);
-        assembler.place_label(written_label);
     }
 
     /// The offset of the table of names of the frames laid out as
@@ -5962,7 +6098,7 @@ impl NativeCompiler<'_> {
                     CELL_TAG_OFFSET as u8,
                 );
                 self.emit_pair_release(target_slot, (RAX_REGISTER, RCX_REGISTER));
-                self.emit_array_refill(bytecode_program, block_index);
+                self.emit_array_refill(bytecode_program, block_index, source_operand);
                 let assembler = &mut self.code_assembler;
                 assembler
                     .emit_store_memory(find_cell_field(self.slot_base, target_slot), RAX_REGISTER);
@@ -5993,7 +6129,12 @@ impl NativeCompiler<'_> {
     /// uses it (`nphp_refill_array`). The values are then written where
     /// they are, and no array is made or freed. The variable has no value
     /// until the array is moved back to it; nothing reads it before.
-    fn emit_array_refill(&mut self, bytecode_program: &BytecodeProgram, block_index: usize) {
+    fn emit_array_refill(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        block_index: usize,
+        source_operand: ValueOperand,
+    ) {
         let Some(copy_index) = self.instruction_index else {
             return;
         };
@@ -6012,9 +6153,37 @@ impl NativeCompiler<'_> {
         let kept_tag = find_tag_field(self.slot_base, array_refill.kept_slot);
         let store_label = self.code_assembler.create_label();
         let taken_label = self.code_assembler.create_label();
+        // An array of a few places is looked at here.
+        let written_shape = match source_operand {
+            ValueOperand::ConstantItem(constant_index) => {
+                match bytecode_program.constant_items.get(constant_index as usize) {
+                    Some(ScriptConstant::ArrayItems(array_value)) => {
+                        let array_view = array_value.find_view();
+                        let place_count = array_view.count_elements() as u32;
+                        (place_count <= MOST_LOOKED_PLACES)
+                            .then_some((place_count, array_view.is_list()))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let call_label = self.code_assembler.create_label();
         let assembler = &mut self.code_assembler;
         assembler.emit_compare_byte(kept_tag, ARRAY_TAG);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, store_label);
+        if let Some(written_shape) = written_shape {
+            self.code_assembler
+                .emit_load_memory(RDX_REGISTER, kept_cell);
+            self.emit_refill_look(written_shape, array_refill.filled_places, call_label);
+            let assembler = &mut self.code_assembler;
+            assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDX_REGISTER);
+            assembler.emit_load_constant(RCX_REGISTER, i64::from(ARRAY_TAG));
+            assembler.emit_store_tag(kept_tag, UNSET_TAG);
+            assembler.begin_cold_code();
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.place_label(call_label);
         // The copy's block and type, kept over the call.
         assembler.emit_bytes(&[0x50, 0x51]); // push rax; push rcx
         assembler.emit_load_effective(RDI_REGISTER, kept_cell);
@@ -6031,6 +6200,11 @@ impl NativeCompiler<'_> {
         assembler.emit_bytes(&[0x59, 0x59]); // pop rcx; pop rcx
         assembler.emit_load_memory(RCX_REGISTER, kept_tag);
         assembler.emit_store_tag(kept_tag, UNSET_TAG);
+        if written_shape.is_some() {
+            // Back from the cold code, to the store.
+            assembler.emit_jump(store_label);
+            assembler.end_cold_code();
+        }
         assembler.place_label(store_label);
     }
 
@@ -8154,13 +8328,25 @@ impl NativeCompiler<'_> {
                     // written in the script, a constant's) has no count
                     // to lower: the slot is emptied here, with no call.
                     let counted_label = assembler.create_label();
+                    let emptied_label = assembler.create_label();
+                    let shared_label = assembler.create_label();
                     assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, ARRAY_TAG);
                     assembler.emit_jump_if(ABOVE_CONDITION, counted_label);
                     assembler.emit_load_memory(RDI_REGISTER, cell_field);
                     assembler.emit_bytes(&[0x83, 0x3F, 0xFF]); // cmp dword [rdi], -1
-                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, counted_label);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, shared_label);
+                    assembler.place_label(emptied_label);
                     assembler.emit_store_tag(cell_field + CELL_TAG_OFFSET, UNSET_TAG);
                     assembler.emit_jump(return_label);
+                    // A string something else holds too is counted once
+                    // less here: only the last holder calls, to free it.
+                    assembler.place_label(shared_label);
+                    assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, TEXT_TAG);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, counted_label);
+                    assembler.emit_bytes(&[0x48, 0x83, 0x3F, 0x01]); // cmp qword [rdi], 1
+                    assembler.emit_jump_if(EQUAL_CONDITION, counted_label);
+                    assembler.emit_bytes(&[0x48, 0xFF, 0x0F]); // dec qword [rdi]
+                    assembler.emit_jump(emptied_label);
                     assembler.place_label(counted_label);
                     // Two (one may be twice), to keep the stack aligned
                     // for the call.

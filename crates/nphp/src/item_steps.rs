@@ -356,13 +356,32 @@ impl<'key> ReadKey<'key> {
             ReadKey::WholeNumber(key_number) => {
                 ArrayValue::create_with_number(key_number, item_value)
             }
-            ReadKey::KnownText(key_text, key_hash) => ArrayValue::create_with_text(
-                (key_text.find_bytes(), key_hash),
-                create_key_text(key_text)?,
-                item_value,
-            ),
+            ReadKey::KnownText(key_text, key_hash) => match take_kept_array(key_text, item_value) {
+                Ok(kept_array) => Some(kept_array),
+                Err(item_value) => ArrayValue::create_with_text(
+                    (key_text.find_bytes(), key_hash),
+                    create_key_text(key_text)?,
+                    item_value,
+                ),
+            },
         }
     }
+}
+
+/// [`ArrayValue::create_from_kept`], where a key's string is the one an
+/// array holds: in nphp itself.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn take_kept_array(key_text: &TextValue, item_value: ItemValue) -> Result<ArrayValue, ItemValue> {
+    ArrayValue::create_from_kept(key_text, item_value)
+}
+
+/// In a compiled program's runtime a key's string is of another kind
+/// than the one a step holds: none is taken.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+fn take_kept_array(_: &TextValue, item_value: ItemValue) -> Result<ArrayValue, ItemValue> {
+    Err(item_value)
 }
 
 /// `target = $container[<key>]...[<key>]` with the keys as the loop of
