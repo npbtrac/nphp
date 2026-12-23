@@ -574,7 +574,8 @@ fn carry_the_piece_only_when_needed() {
         header_counts.push(u16::from_le_bytes([program_bytes[56], program_bytes[57]]));
     }
     let _ = std::fs::remove_dir_all(&test_folder);
-    assert_eq!(header_counts, [3, 4]);
+    // And the piece for the functions on numbers, which a name may be of.
+    assert_eq!(header_counts, [3, 5]);
 }
 
 /// Compiled programs keep the functions the last 8 calls by name found:

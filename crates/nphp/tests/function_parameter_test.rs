@@ -22,7 +22,8 @@ use common::RunLimit;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// The functions of epics 16 and 17 that the scripts call, story by story.
+/// The functions of epics 16, 17 and 20 that the scripts call, story by
+/// story.
 const FUNCTION_NAMES: &[&str] = &[
     "error_reporting",
     "trigger_error",
@@ -46,11 +47,56 @@ const FUNCTION_NAMES: &[&str] = &[
     "set_time_limit",
     "exit",
     "die",
+    "abs",
+    "ceil",
+    "floor",
+    "round",
+    "sqrt",
+    "pow",
+    "fpow",
+    "intdiv",
+    "fmod",
+    "fdiv",
+    "exp",
+    "log",
+    "log10",
+    "pi",
+    "hypot",
+    "deg2rad",
+    "rad2deg",
+    "min",
+    "max",
+    "is_finite",
+    "is_infinite",
+    "is_nan",
+    "bindec",
+    "decbin",
+    "hexdec",
+    "dechex",
+    "octdec",
+    "decoct",
+    "base_convert",
+    "mt_rand",
+    "mt_srand",
+    "srand",
+    "rand",
+    "random_int",
+    "random_bytes",
+    "getrandmax",
+    "mt_getrandmax",
+    "lcg_value",
 ];
 
-/// The functions that give nphp's own number (story 5): the scripts
-/// print whether it is above 0, which PHP's is too.
-const OWN_NUMBER_NAMES: &[&str] = &["memory_get_usage", "memory_get_peak_usage"];
+/// The functions that give a number of their own, nphp's use of memory
+/// (story 5) or a random one: the scripts print whether it is above 0,
+/// which PHP's is too (a random one is 0 once in 2 billion runs).
+const OWN_NUMBER_NAMES: &[&str] = &[
+    "memory_get_usage",
+    "memory_get_peak_usage",
+    "lcg_value",
+    "mt_rand",
+    "rand",
+];
 
 /// A value that a parameter takes without a message, where the one its
 /// type gives would not do: `trigger_error`'s level must be one of the
@@ -72,6 +118,28 @@ const GOOD_VALUE_ITEMS: &[(&str, &str)] = &[
     ("ini_parse_quantity:shorthand", "'1K'"),
     ("memory_get_usage:real_usage", "true"),
     ("memory_get_peak_usage:real_usage", "true"),
+    // Epic 20, story 6: no division by 0, a base there is, the same
+    // number at both ends of a random one's range, and no bytes.
+    ("intdiv:num2", "3"),
+    ("log:num", "8"),
+    ("log:base", "2"),
+    ("log10:num", "8"),
+    ("fmod:num2", "3"),
+    ("round:mode", "1"),
+    ("bindec:binary_string", "'101'"),
+    ("hexdec:hex_string", "'1f'"),
+    ("octdec:octal_string", "'17'"),
+    ("base_convert:num", "'1f'"),
+    ("base_convert:from_base", "16"),
+    ("base_convert:to_base", "2"),
+    ("mt_rand:min", "7"),
+    ("mt_rand:max", "7"),
+    ("rand:min", "7"),
+    ("rand:max", "7"),
+    ("random_int:min", "7"),
+    ("random_int:max", "7"),
+    ("min:values", "5"),
+    ("max:values", "5"),
 ];
 
 /// One parameter, as PHP's Reflection gives it.
@@ -164,6 +232,8 @@ fn find_good_value(function_name: &str, parameter_shape: &ParameterShape) -> Str
     match parameter_shape.type_name.as_str() {
         "string" => "'text'".to_string(),
         "int" | "string|int" => "0".to_string(),
+        "float" | "int|float" => "1.5".to_string(),
+        "mixed" => "4".to_string(),
         _ => "null".to_string(),
     }
 }
@@ -173,7 +243,7 @@ fn find_good_value(function_name: &str, parameter_shape: &ParameterShape) -> Str
 fn find_wrong_value(parameter_shape: &ParameterShape) -> Option<&'static str> {
     match parameter_shape.type_name.as_str() {
         "string" | "string|int" => Some("null"),
-        "int" | "?int" => Some("'not a number'"),
+        "int" | "?int" | "float" | "int|float" => Some("'not a number'"),
         _ => None,
     }
 }

@@ -716,6 +716,121 @@ fn survive_hostile_strings() {
     ]);
 }
 
+/// Functions on numbers (epic 20, story 6) with digits without end, sizes
+/// past the memory, modes, bases and types there are none of, hundreds of
+/// values, and calls inside calls.
+#[test]
+fn survive_hostile_numbers() {
+    let long_digits = "$d = 'f7';\nfor ($i = 0; $i < 20; $i++) { $d .= $d; }\n";
+    let many_values = "7, ".repeat(20_000);
+    check_hostile_cases(vec![
+        create_case(
+            "long-hex-digits",
+            &format!("<?php\n{long_digits}echo hexdec($d), 'end';\n"),
+            (0, "INFend"),
+        ),
+        create_case(
+            "long-wrong-digits",
+            &format!("<?php\n{long_digits}echo @bindec($d), 'end';\n"),
+            (0, "0end"),
+        ),
+        create_case(
+            "long-digits-to-base",
+            &format!("<?php\n{long_digits}echo base_convert($d, 16, 2), 'end';\n"),
+            (
+                FAILURE_EXIT_CODE,
+                "An infinite value cannot be converted to base 2",
+            ),
+        ),
+        create_case(
+            "long-number-text",
+            "<?php\n$d = '9';\nfor ($i = 0; $i < 20; $i++) { $d .= $d; }\necho abs($d), round($d), max($d, 1) === $d, 'end';\n",
+            (0, "INFINF1end"),
+        ),
+        create_case(
+            "largest-bytes",
+            "<?php\n$b = random_bytes(PHP_INT_MAX);\n",
+            (FAILURE_EXIT_CODE, "Fatal error: "),
+        ),
+        create_case(
+            "bytes-past-limit",
+            "<?php\nini_set('memory_limit', '2M');\n$b = random_bytes(3000000);\n",
+            (FAILURE_EXIT_CODE, SMALL_MEMORY_TEXT),
+        ),
+        create_case(
+            "endless-bytes",
+            "<?php\nini_set('memory_limit', '2M');\n$b = '';\nwhile (true) { $b .= random_bytes(1000); }\n",
+            (FAILURE_EXIT_CODE, SMALL_MEMORY_TEXT),
+        ),
+        create_case(
+            "no-bytes",
+            "<?php\necho random_bytes(0);\n",
+            (
+                FAILURE_EXIT_CODE,
+                "random_bytes(): Argument #1 ($length) must be greater than 0",
+            ),
+        ),
+        create_case(
+            "round-places",
+            "<?php\necho round(1.5, PHP_INT_MAX), round(1.5, PHP_INT_MIN), round(1e300, -400), round(1e-300, 400), 'end';\n",
+            (0, "end"),
+        ),
+        create_case(
+            "wrong-round-mode",
+            "<?php\necho round(1.5, 0, PHP_INT_MIN);\n",
+            (
+                FAILURE_EXIT_CODE,
+                "round(): Argument #3 ($mode) must be a valid rounding mode",
+            ),
+        ),
+        create_case(
+            "wrong-base",
+            "<?php\necho base_convert('1', PHP_INT_MIN, PHP_INT_MAX);\n",
+            (
+                FAILURE_EXIT_CODE,
+                "base_convert(): Argument #2 ($from_base) must be between 2 and 36 (inclusive)",
+            ),
+        ),
+        create_case(
+            "lowest-division",
+            "<?php\necho intdiv(PHP_INT_MIN, -1);\n",
+            (
+                FAILURE_EXIT_CODE,
+                "Uncaught ArithmeticError: Division of PHP_INT_MIN by -1 is not an integer",
+            ),
+        ),
+        create_case(
+            "lowest-numbers",
+            "<?php\necho abs(PHP_INT_MIN), decbin(PHP_INT_MIN), fmod(1e308, 4.9e-324), hypot(1e308, 1e308), pow(PHP_INT_MIN, 9), 'end';\n",
+            (0, "end"),
+        ),
+        create_case(
+            "widest-seeded-range",
+            "<?php\nmt_srand(PHP_INT_MIN);\nfor ($i = 0; $i < 2000; $i++) { $n = mt_rand(PHP_INT_MIN, PHP_INT_MAX) ^ random_int(PHP_INT_MIN, PHP_INT_MAX); }\necho 'end';\n",
+            (0, "end"),
+        ),
+        create_case(
+            "many-values",
+            &format!("<?php\necho max({many_values}9), min({many_values}3), 'end';\n"),
+            (0, "93end"),
+        ),
+        create_case(
+            "deep-number-calls",
+            &format!(
+                "<?php\necho {}1{};\n",
+                "abs(".repeat(100_000),
+                ")".repeat(100_000)
+            ),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "seeds-in-eval",
+            "<?php\nfor ($i = 0; $i < 3000; $i++) { eval('mt_srand($i); $n = mt_rand();'); }\necho 'end';\n",
+            (0, "end"),
+        ),
+    ]);
+}
+
 /// Code that calls itself without end: through `eval`, an include, a
 /// function (directly, by name, by `call_user_func`) or an error handler
 /// that sets itself again.

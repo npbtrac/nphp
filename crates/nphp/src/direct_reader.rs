@@ -29,7 +29,7 @@ use crate::script_reader::{find_folder_path, is_php_constant, is_php_function};
 use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, OWN_FUNCTION_ITEMS, OffsetReadKind,
-    StepDirection, ValueView, find_number_constant,
+    StepDirection, ValueView, find_named_number, find_number_constant, is_number_function,
 };
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -2489,9 +2489,18 @@ impl DirectReader<'_> {
             }
             return self.read_call_values(callee_slot, argument_count - 1, line_number);
         }
-        let own_number = find_word_number(word_kind)?;
-        self.emit_copy((ValueOperand::ConstantValue(own_number), 0), callee_slot);
-        self.read_call_values(callee_slot, argument_count, line_number)
+        let own_number = find_named_number(find_word_number(word_kind)?, argument_count);
+        // A function on numbers is written right before the call, after its
+        // values: one step can then do all of it.
+        let is_late = is_number_function(own_number, argument_count);
+        if !is_late {
+            self.emit_copy((ValueOperand::ConstantValue(own_number), 0), callee_slot);
+        }
+        let call_value = self.read_call_values(callee_slot, argument_count, line_number)?;
+        if is_late {
+            self.emit_copy((ValueOperand::ConstantValue(own_number), 0), callee_slot);
+        }
+        Some(call_value)
     }
 
     /// At the `(` of `rand(<minimum>, <maximum>)`.

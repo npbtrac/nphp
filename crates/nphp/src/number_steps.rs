@@ -9,11 +9,11 @@ use super::{
     ArithmeticOperator, CharacterKey, CodeInstruction, ComparedValue, ComparisonOperator,
     MAX_CHAIN_SLOTS, PartOperand, RandomSource, RunInstruction, ScriptValue, SmallStep,
     StepDirection, ValueOperand, add_slot_numbers, add_to_slot, append_known_part,
-    compare_joined_text, compare_present_cells, compare_text_values, compute_all_integers,
-    compute_floats, copy_constant_into, create_jump_mask, create_number_value, divide_number,
-    format_integer, is_jump_taken, join_known_parts, join_number_into, read_character_into,
-    read_character_of, read_digit_text, read_whole_value, take_remainder, write_joined_text,
-    write_known_character,
+    call_number_cells, call_number_operands, compare_joined_text, compare_present_cells,
+    compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
+    create_jump_mask, create_number_value, divide_number, format_integer, is_jump_taken,
+    join_known_parts, join_number_into, read_character_into, read_character_of, read_digit_text,
+    read_whole_value, take_remainder, write_joined_text, write_known_character,
 };
 use crate::php_messages::NoticeList;
 use crate::script_bytecode::WholeCast;
@@ -43,6 +43,12 @@ enum NumberStep {
     /// A step of strings, constants or several comparisons, run by a
     /// function outside the loop ([`run_aside_step`]).
     RunAside,
+    /// [`RunInstruction::CallNumber`] and
+    /// [`RunInstruction::CallNumberSlots`], run by a function outside the
+    /// loop ([`call_aside`]), then on after the steps they join.
+    CallNumber {
+        next_index: u32,
+    },
     RandomFrom {
         target_slot: u16,
         low_value: i64,
@@ -788,6 +794,13 @@ fn find_number_step(
     let find_index = |target_index: u32| target_index.wrapping_sub(first_index);
     let next_index = find_index(step_index as u32 + 1);
     Some(match *step_items.get(step_index)? {
+        // On after the copies, the function's number and the call.
+        RunInstruction::CallNumber { argument_count, .. } => NumberStep::CallNumber {
+            next_index: next_index.wrapping_add(u32::from(argument_count) + 1),
+        },
+        RunInstruction::CallNumberSlots { .. } => NumberStep::CallNumber {
+            next_index: next_index.wrapping_add(1),
+        },
         // A string that the next step adds to.
         RunInstruction::CopyConstant {
             target_slot,
@@ -2467,6 +2480,7 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
             | NumberStep::CopyNumber { next_index, .. }
             | NumberStep::CopySlot { next_index, .. }
             | NumberStep::KeepConstant { next_index, .. }
+            | NumberStep::CallNumber { next_index }
             | NumberStep::GoTo { next_index } => next_index as usize,
             // On at what the `if` does, or past it.
             NumberStep::JumpEqualRemainder {
@@ -2546,6 +2560,9 @@ struct AsideSource<'run> {
     constant_values: &'run [ScriptValue],
     /// [`NumberProgram::first_index`].
     first_index: usize,
+    /// Whether random numbers come from a seed's row, which no step
+    /// changes. Here, so that the loop has no more to keep.
+    is_seeded: bool,
 }
 
 /// Runs the interpreter's own step at `step_index`, for one the loop of
@@ -2755,6 +2772,55 @@ fn run_aside_step(
     let found_index = if is_taken { taken_index } else { other_index };
     // Going back is for the loops' ends, which look at the time.
     (found_index > own_index).then(|| found_index - aside_source.first_index)
+}
+
+/// Runs the interpreter's own call of a function on numbers at
+/// `step_index`: `false`, with nothing done, for values that have to be
+/// converted, and for a random number without a seed, whose source the
+/// loop keeps to itself.
+#[inline(never)]
+fn call_aside(
+    slot_cells: &mut [ScriptValue],
+    aside_source: &AsideSource<'_>,
+    step_index: usize,
+) -> bool {
+    let is_known = |function_index: u8| {
+        aside_source.is_seeded
+            || !crate::number_functions::takes_random_number(-i64::from(function_index))
+    };
+    // Never read: a number comes from the seed's row, if any.
+    let mut unused_source = RandomSource::create_from_seed(0);
+    match aside_source
+        .step_items
+        .get(step_index + aside_source.first_index)
+    {
+        Some(&RunInstruction::CallNumber {
+            target_slot,
+            function_index,
+            argument_count,
+            value_operands,
+            ..
+        }) if is_known(function_index) => call_number_operands(
+            slot_cells,
+            aside_source.constant_values,
+            &mut unused_source,
+            (target_slot, (function_index, argument_count)),
+            value_operands,
+        ),
+        Some(&RunInstruction::CallNumberSlots {
+            target_slot,
+            argument_slot,
+            argument_count,
+            function_index,
+            ..
+        }) if is_known(function_index) => call_number_cells(
+            slot_cells,
+            &mut unused_source,
+            (target_slot, function_index),
+            (argument_slot, argument_count),
+        ),
+        _ => false,
+    }
 }
 
 /// A comparison and its jump on values that are not two whole numbers:
@@ -3106,6 +3172,7 @@ pub(super) fn run_number_steps<'run>(
             step_items,
             constant_values,
             first_index: number_program.first_index as usize,
+            is_seeded: crate::seeded_source::is_seeded(),
         },
     );
     // An index before the first step wrapped: it wraps back.
@@ -3743,12 +3810,23 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 go_on!();
             }
             NumberStep::RunAside => run_aside!(),
+            NumberStep::CallNumber { next_index } => {
+                if !call_aside(slot_cells, aside_source, step_index) {
+                    break 'step_loop;
+                }
+                step_index = next_index as usize;
+                go_on!();
+            }
             NumberStep::RandomFrom {
                 target_slot,
                 low_value,
                 range_size,
             } => {
-                let picked_number = step_source.pick_from(low_value, range_size);
+                let picked_number = if aside_source.is_seeded {
+                    crate::random_source::pick_seeded(low_value, range_size)
+                } else {
+                    step_source.pick_from(low_value, range_size)
+                };
                 write_whole!(target_slot, picked_number);
             }
             NumberStep::RandomAdd {
@@ -3758,7 +3836,11 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 low_value,
                 range_size,
             } => {
-                let picked_number = step_source.pick_from(low_value, range_size);
+                let picked_number = if aside_source.is_seeded {
+                    crate::random_source::pick_seeded(low_value, range_size)
+                } else {
+                    step_source.pick_from(low_value, range_size)
+                };
                 write_whole!(random_slot, picked_number);
                 // The number is picked once: another value goes on at the
                 // addition.

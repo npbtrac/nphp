@@ -17,6 +17,8 @@ $notice_total = 0;
 $notice_check = 0;
 $form_total = 0;
 $form_check = 0;
+$math_total = 0;
+$math_check = 0;
 set_error_handler('take_notice');
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
@@ -103,6 +105,16 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
         $form_total++;
     } while ($form_index <= $form_kind);
     $form_check += $form_kind + ($form_kind == 0);
+    // Epic 20: functions on numbers, each result worked out again with
+    // operators.
+    $math_number = rand(-1000, 1000);
+    $math_part = rand(1, 9);
+    $math_total += intdiv($math_number, $math_part) * $math_part + $math_number % $math_part;
+    $math_check += $math_number;
+    $math_total += abs($math_number) + max($math_number, $math_part) + min($math_number, $math_part);
+    $math_check += ($math_number < 0 ? -$math_number : $math_number) + $math_number + $math_part;
+    $math_total += round($math_part / 2) + sqrt($math_part * $math_part) + hexdec(dechex($math_part));
+    $math_check += ($math_part + $math_part % 2) / 2 + $math_part * 2;
 }
 
 function add_numbers($first_number, $second_number) {
@@ -136,6 +148,7 @@ echo $call_total, ' ', $call_check, "\n";
 echo $name_total, ' ', $name_check, "\n";
 echo $notice_total, ' ', $notice_check, "\n";
 echo $form_total, ' ', $form_check, "\n";
+echo $math_total, ' ', $math_check, "\n";
 echo $turn_count;
 ?> <?php
 echo $turn_index;

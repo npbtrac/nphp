@@ -2,7 +2,9 @@
 //! every program carries (`runtime/native_runtime.rs`, at
 //! `RUNTIME_ADDRESS`), the one only a program that finds variables
 //! or functions by name carries (`runtime/names_runtime.rs`, with its
-//! modules, at `NAMES_RUNTIME_ADDRESS`), and the one only a program that
+//! modules, at `NAMES_RUNTIME_ADDRESS`), the one only a program that can
+//! call a function on numbers carries (`runtime/numbers_runtime.rs`, at
+//! `NUMBERS_RUNTIME_ADDRESS`), and the one only a program that
 //! uses `eval` carries (`runtime/eval_runtime.rs`: nphp's reader and
 //! interpreter, at `EVAL_RUNTIME_ADDRESS`). Each is compiled with the
 //! Rust compiler that builds nphp, with no standard library (and
@@ -50,6 +52,9 @@ fn main() {
         "src/script_bytecode.rs",
         "src/script_value.rs",
         "src/random_source.rs",
+        "src/seeded_source.rs",
+        "src/float_functions.rs",
+        "src/number_functions.rs",
         "src/script_interpreter.rs",
         "src/number_steps.rs",
         "src/php_function_names.txt",
@@ -69,6 +74,11 @@ fn main() {
             "names_runtime",
             native_layout::NAMES_RUNTIME_ADDRESS,
             &["variable_names", "function_names", "constant_names"][..],
+        ),
+        (
+            "numbers_runtime",
+            native_layout::NUMBERS_RUNTIME_ADDRESS,
+            &[][..],
         ),
         (
             "eval_runtime",

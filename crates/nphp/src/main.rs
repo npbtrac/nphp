@@ -11,6 +11,7 @@
 extern crate alloc;
 
 mod direct_lexer;
+mod float_functions;
 mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
 mod eval_code_store;
@@ -18,6 +19,7 @@ mod included_code;
 mod name_hasher;
 #[allow(dead_code)]
 mod native_layout;
+mod number_functions;
 mod path_store;
 mod php_messages;
 mod php_settings;
@@ -36,6 +38,7 @@ mod script_server;
 mod script_allocator;
 #[allow(dead_code)]
 mod script_value;
+mod seeded_source;
 mod setting_files;
 mod small_blocks;
 // A compiled program finds paths and the time with it too.

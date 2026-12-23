@@ -10,7 +10,7 @@
 use core::fmt::Write;
 
 #[path = "float_power.rs"]
-mod float_power;
+pub mod float_power;
 
 use crate::php_messages::{
     E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, NoticeList, ThrownClass,
@@ -32,6 +32,12 @@ pub enum ValueView<'value> {
 pub enum NumberValue {
     IntegerNumber(i64),
     FloatNumber(f64),
+}
+
+impl NumberValue {
+    pub fn convert_to_float(self) -> f64 {
+        convert_to_float(self)
+    }
 }
 
 /// The arithmetic operators, by the number both modes use for them.
@@ -1147,8 +1153,30 @@ pub fn combine_text_bytes(
     }
 }
 
-/// One of PHP's own constants of numbers that nphp has (epic 17, story
-/// 2), by its name, which is written as PHP writes it.
+/// PHP's constants of mathematics (`M_PI`), as the bits of their floats.
+const MATH_CONSTANT_ITEMS: [(&[u8], u64); 17] = [
+    (b"M_E", 0x4005_bf0a_8b14_5769),
+    (b"M_LOG2E", 0x3ff7_1547_652b_82fe),
+    (b"M_LOG10E", 0x3fdb_cb7b_1526_e50e),
+    (b"M_LN2", 0x3fe6_2e42_fefa_39ef),
+    (b"M_LN10", 0x4002_6bb1_bbb5_5516),
+    (b"M_PI", 0x4009_21fb_5444_2d18),
+    (b"M_PI_2", 0x3ff9_21fb_5444_2d18),
+    (b"M_PI_4", 0x3fe9_21fb_5444_2d18),
+    (b"M_1_PI", 0x3fd4_5f30_6dc9_c883),
+    (b"M_2_PI", 0x3fe4_5f30_6dc9_c883),
+    (b"M_SQRTPI", 0x3ffc_5bf8_91b4_ef6b),
+    (b"M_2_SQRTPI", 0x3ff2_0dd7_5042_9b6d),
+    (b"M_LNPI", 0x3ff2_50d0_48e7_a1bd),
+    (b"M_EULER", 0x3fe2_788c_fc6f_b619),
+    (b"M_SQRT2", 0x3ff6_a09e_667f_3bcd),
+    (b"M_SQRT1_2", 0x3fe6_a09e_667f_3bcd),
+    (b"M_SQRT3", 0x3ffb_b67a_e858_4caa),
+];
+
+/// One of PHP's own constants of numbers that nphp has (epic 17, story 2;
+/// `M_...` and those of `round` and `mt_srand` with epic 20, story 6), by
+/// its name, which is written as PHP writes it.
 pub fn find_number_constant(constant_name: &[u8]) -> Option<ValueView<'static>> {
     Some(match constant_name {
         b"PHP_INT_MAX" => ValueView::IntegerNumber(i64::MAX),
@@ -1160,6 +1188,17 @@ pub fn find_number_constant(constant_name: &[u8]) -> Option<ValueView<'static>> 
         b"NAN" => ValueView::FloatNumber(f64::NAN),
         b"INF" => ValueView::FloatNumber(f64::INFINITY),
         b"PHP_EOL" => ValueView::TextBytes(b"\n"),
+        b"PHP_ROUND_HALF_UP" => ValueView::IntegerNumber(1),
+        b"PHP_ROUND_HALF_DOWN" => ValueView::IntegerNumber(2),
+        b"PHP_ROUND_HALF_EVEN" => ValueView::IntegerNumber(3),
+        b"PHP_ROUND_HALF_ODD" => ValueView::IntegerNumber(4),
+        b"MT_RAND_MT19937" => ValueView::IntegerNumber(0),
+        [b'M', b'_', ..] => {
+            let (_, float_bits) = MATH_CONSTANT_ITEMS
+                .iter()
+                .find(|(math_name, _)| *math_name == constant_name)?;
+            ValueView::FloatNumber(f64::from_bits(*float_bits))
+        }
         _ => return None,
     })
 }
@@ -2684,6 +2723,53 @@ pub const RESET_PEAK_FUNCTION: i64 = -30;
 pub const TIME_LIMIT_FUNCTION: i64 = -31;
 pub const EXIT_FUNCTION: i64 = -32;
 pub const DIE_FUNCTION: i64 = -33;
+
+/// The first of the number functions (`number_functions.rs`, epic 20,
+/// story 6): their numbers go down from it, in the order of its table.
+pub const FIRST_NUMBER_FUNCTION: i64 = -64;
+pub const ABSOLUTE_FUNCTION: i64 = -64;
+pub const ROUND_UP_FUNCTION: i64 = -65;
+pub const ROUND_DOWN_FUNCTION: i64 = -66;
+pub const ROUND_FUNCTION: i64 = -67;
+pub const SQUARE_ROOT_FUNCTION: i64 = -68;
+pub const RAISE_FUNCTION: i64 = -69;
+pub const RAISE_FLOAT_FUNCTION: i64 = -70;
+pub const DIVIDE_WHOLE_FUNCTION: i64 = -71;
+pub const REMAINDER_FUNCTION: i64 = -72;
+pub const DIVIDE_FLOAT_FUNCTION: i64 = -73;
+pub const EXPONENTIAL_FUNCTION: i64 = -74;
+pub const NATURAL_LOG_FUNCTION: i64 = -75;
+pub const COMMON_LOG_FUNCTION: i64 = -76;
+pub const PI_VALUE_FUNCTION: i64 = -77;
+pub const HYPOTENUSE_FUNCTION: i64 = -78;
+pub const TO_RADIANS_FUNCTION: i64 = -79;
+pub const TO_DEGREES_FUNCTION: i64 = -80;
+pub const LEAST_FUNCTION: i64 = -81;
+pub const GREATEST_FUNCTION: i64 = -82;
+pub const IS_FINITE_FUNCTION: i64 = -83;
+pub const IS_INFINITE_FUNCTION: i64 = -84;
+pub const IS_NAN_FUNCTION: i64 = -85;
+pub const READ_BINARY_FUNCTION: i64 = -86;
+pub const WRITE_BINARY_FUNCTION: i64 = -87;
+pub const READ_HEX_FUNCTION: i64 = -88;
+pub const WRITE_HEX_FUNCTION: i64 = -89;
+pub const READ_OCTAL_FUNCTION: i64 = -90;
+pub const WRITE_OCTAL_FUNCTION: i64 = -91;
+pub const CONVERT_BASE_FUNCTION: i64 = -92;
+pub const MERSENNE_RAND_FUNCTION: i64 = -93;
+pub const MERSENNE_SEED_FUNCTION: i64 = -94;
+pub const SEED_FUNCTION: i64 = -95;
+pub const SECURE_INTEGER_FUNCTION: i64 = -96;
+pub const SECURE_BYTES_FUNCTION: i64 = -97;
+pub const LARGEST_RAND_FUNCTION: i64 = -98;
+pub const LARGEST_MERSENNE_FUNCTION: i64 = -99;
+pub const COMBINED_FRACTION_FUNCTION: i64 = -100;
+/// `min(a, b)` and `max(a, b)` with exactly two values, where the script
+/// names the function itself: PHP has another way for them, which differs
+/// when one is NAN, and when both compare the same. No name finds them.
+pub const LEAST_PAIR_FUNCTION: i64 = -101;
+pub const GREATEST_PAIR_FUNCTION: i64 = -102;
+const LAST_NUMBER_FUNCTION: i64 = GREATEST_PAIR_FUNCTION;
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -2696,7 +2782,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 31] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 68] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -2728,6 +2814,43 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 31] = [
     ("set_time_limit", TIME_LIMIT_FUNCTION),
     ("exit", EXIT_FUNCTION),
     ("die", DIE_FUNCTION),
+    ("abs", ABSOLUTE_FUNCTION),
+    ("ceil", ROUND_UP_FUNCTION),
+    ("floor", ROUND_DOWN_FUNCTION),
+    ("round", ROUND_FUNCTION),
+    ("sqrt", SQUARE_ROOT_FUNCTION),
+    ("pow", RAISE_FUNCTION),
+    ("fpow", RAISE_FLOAT_FUNCTION),
+    ("intdiv", DIVIDE_WHOLE_FUNCTION),
+    ("fmod", REMAINDER_FUNCTION),
+    ("fdiv", DIVIDE_FLOAT_FUNCTION),
+    ("exp", EXPONENTIAL_FUNCTION),
+    ("log", NATURAL_LOG_FUNCTION),
+    ("log10", COMMON_LOG_FUNCTION),
+    ("pi", PI_VALUE_FUNCTION),
+    ("hypot", HYPOTENUSE_FUNCTION),
+    ("deg2rad", TO_RADIANS_FUNCTION),
+    ("rad2deg", TO_DEGREES_FUNCTION),
+    ("min", LEAST_FUNCTION),
+    ("max", GREATEST_FUNCTION),
+    ("is_finite", IS_FINITE_FUNCTION),
+    ("is_infinite", IS_INFINITE_FUNCTION),
+    ("is_nan", IS_NAN_FUNCTION),
+    ("bindec", READ_BINARY_FUNCTION),
+    ("decbin", WRITE_BINARY_FUNCTION),
+    ("hexdec", READ_HEX_FUNCTION),
+    ("dechex", WRITE_HEX_FUNCTION),
+    ("octdec", READ_OCTAL_FUNCTION),
+    ("decoct", WRITE_OCTAL_FUNCTION),
+    ("base_convert", CONVERT_BASE_FUNCTION),
+    ("mt_rand", MERSENNE_RAND_FUNCTION),
+    ("mt_srand", MERSENNE_SEED_FUNCTION),
+    ("srand", SEED_FUNCTION),
+    ("random_int", SECURE_INTEGER_FUNCTION),
+    ("random_bytes", SECURE_BYTES_FUNCTION),
+    ("getrandmax", LARGEST_RAND_FUNCTION),
+    ("mt_getrandmax", LARGEST_MERSENNE_FUNCTION),
+    ("lcg_value", COMBINED_FRACTION_FUNCTION),
 ];
 
 /// Says at once, for most names (in any case), that none of nphp's own
@@ -2736,16 +2859,46 @@ pub static OWN_NAME_FILTER: NameFilter = NameFilter::create_from_items(&OWN_FUNC
 
 /// The names of nphp's own functions, by the opposite of their number
 /// (their numbers are below 0), worked out when nphp is compiled.
-const OWN_NAME_ITEMS: [Option<&str>; 64] = {
-    let mut own_name_items = [None; 64];
+const OWN_NAME_ITEMS: [Option<&str>; 128] = {
+    let mut own_name_items = [None; 128];
     let mut item_index = 0;
     while item_index < OWN_FUNCTION_ITEMS.len() {
         let (own_name, own_number) = OWN_FUNCTION_ITEMS[item_index];
         own_name_items[(-own_number) as usize] = Some(own_name);
         item_index += 1;
     }
+    own_name_items[(-LEAST_PAIR_FUNCTION) as usize] = Some("min");
+    own_name_items[(-GREATEST_PAIR_FUNCTION) as usize] = Some("max");
     own_name_items
 };
+
+/// Whether a function is one of `number_functions.rs`, which checks how
+/// many values it gets itself: they are all after the first one, and
+/// `rand` with any number of values but two.
+#[inline]
+pub fn is_number_function(function_number: i64, argument_count: u32) -> bool {
+    (LAST_NUMBER_FUNCTION..=FIRST_NUMBER_FUNCTION).contains(&function_number)
+        || (function_number == RAND_FUNCTION && argument_count != 2)
+}
+
+/// The number of a function the script names itself where it calls it
+/// with `argument_count` values.
+#[inline]
+pub fn find_named_number(function_number: i64, argument_count: u32) -> i64 {
+    match (function_number, argument_count) {
+        (LEAST_FUNCTION, 2) => LEAST_PAIR_FUNCTION,
+        (GREATEST_FUNCTION, 2) => GREATEST_PAIR_FUNCTION,
+        _ => function_number,
+    }
+}
+
+/// Whether a name in lower case is a number function's.
+pub fn is_number_name(lower_name: &str) -> bool {
+    lower_name == "rand"
+        || OWN_FUNCTION_ITEMS.iter().any(|&(own_name, own_number)| {
+            own_name == lower_name && is_number_function(own_number, 0)
+        })
+}
 
 /// The name of one of nphp's own functions, by its number: every call of
 /// one asks, so it is one look in a table.
@@ -3097,6 +3250,16 @@ pub enum FunctionFailure<'name> {
     /// `ini_set` of a setting nphp doesn't have yet, with another value
     /// than PHP's built-in one (epic 16, story 4): the setting's name.
     FixedSetting(&'name [u8]),
+    /// A value of a type a number function's parameter doesn't take: the
+    /// parameter's type, and the value's.
+    WrongType(ArgumentSpot, &'static str, &'static str),
+    /// A value of the right type that a number function refuses: what it
+    /// must be.
+    RefusedValue(ArgumentSpot, &'static str),
+    /// `intdiv(PHP_INT_MIN, -1)`.
+    WholeOverflow,
+    /// `base_convert` of a number too large for a float: the new base.
+    InfiniteBase(i64),
     /// An operation on the value failed.
     OperationFailed(OperationFailure),
 }
@@ -3116,6 +3279,11 @@ impl FunctionFailure<'_> {
             | FunctionFailure::MissingCallback(..)
             | FunctionFailure::MissingClass(..) => Some(ThrownClass::TypeError),
             FunctionFailure::WrongCount(..) => Some(ThrownClass::ArgumentCountError),
+            FunctionFailure::WrongType(..) => Some(ThrownClass::TypeError),
+            FunctionFailure::RefusedValue(..) | FunctionFailure::InfiniteBase(_) => {
+                Some(ThrownClass::ValueError)
+            }
+            FunctionFailure::WholeOverflow => Some(ThrownClass::ArithmeticError),
             FunctionFailure::PositionBelowZero
             | FunctionFailure::PositionPastEnd
             | FunctionFailure::ClassConstantDefined
@@ -3239,6 +3407,24 @@ impl FunctionFailure<'_> {
                 message_writer
                     .write_str("\" is not supported by nphp yet: nphp has PHP's built-in value of it")
             }
+            FunctionFailure::WrongType(argument_spot, type_name, value_type) => {
+                argument_spot.write_start(message_writer)?;
+                write!(
+                    message_writer,
+                    " must be of type {type_name}, {value_type} given"
+                )
+            }
+            FunctionFailure::RefusedValue(argument_spot, rule_text) => {
+                argument_spot.write_start(message_writer)?;
+                write!(message_writer, " must be {rule_text}")
+            }
+            FunctionFailure::WholeOverflow => {
+                message_writer.write_str("Division of PHP_INT_MIN by -1 is not an integer")
+            }
+            FunctionFailure::InfiniteBase(base_number) => write!(
+                message_writer,
+                "An infinite value cannot be converted to base {base_number}"
+            ),
             FunctionFailure::OperationFailed(operation_failure) => {
                 operation_failure.write_message(message_writer)
             }
@@ -3620,14 +3806,6 @@ pub fn check_own_count(
     argument_count: u32,
 ) -> Result<(), FunctionFailure<'static>> {
     match function_number {
-        RAND_FUNCTION if argument_count == 0 => {
-            Err(FunctionFailure::MissingForm("rand() with no values"))
-        }
-        RAND_FUNCTION if argument_count != 2 => Err(FunctionFailure::WrongCount(
-            "rand",
-            "exactly 2 arguments",
-            argument_count,
-        )),
         EXISTS_FUNCTION if argument_count != 1 => Err(FunctionFailure::WrongCount(
             "function_exists",
             "exactly 1 argument",

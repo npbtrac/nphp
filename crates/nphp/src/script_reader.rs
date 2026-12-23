@@ -1729,6 +1729,7 @@ impl<'reader> FileParser<'reader> {
                     name_value: Box::new(create_text_constant("define")),
                     argument_items: vec![create_text_constant(constant_name), constant_value],
                     find_kind: FindKind::VariableCall,
+                    is_named: false,
                     line_number,
                 },
             ));
@@ -2343,6 +2344,7 @@ impl<'reader> FileParser<'reader> {
                 name_value: Box::new(inner_value),
                 argument_items,
                 find_kind: FindKind::VariableCall,
+                is_named: false,
                 line_number,
             };
             let key_items = self.parse_key_list()?;
@@ -2745,6 +2747,7 @@ impl<'reader> FileParser<'reader> {
                     name_value: Box::new(create_text_constant("exit")),
                     argument_items,
                     find_kind: FindKind::VariableCall,
+                    is_named: false,
                     line_number,
                 })
             }
@@ -2997,27 +3000,25 @@ impl<'reader> FileParser<'reader> {
         })
     }
 
-    /// After `rand`: `(min, max)`.
+    /// After `rand`: `(min, max)`. With no values, or a wrong number of
+    /// them, it is a call as any other's.
     fn parse_rand_call(&mut self, line_number: u32) -> Result<ScriptExpression, ScriptError> {
-        let refuse_count = |file_parser: &Self| {
-            file_parser.create_error(
-                ErrorKind::NotSupported,
-                "rand() with other than two values".to_string(),
-                line_number,
-            )
-        };
+        let start_offset = self.token_offset;
         self.expect_mark(mark!("("))?;
         if self.is_mark_next(mark!(")")) {
-            return Err(refuse_count(self));
+            self.token_offset = start_offset;
+            return self.parse_own_call("rand");
         }
         let minimum_value = self.parse_expression()?;
         if self.is_mark_next(mark!(")")) {
-            return Err(refuse_count(self));
+            self.token_offset = start_offset;
+            return self.parse_own_call("rand");
         }
         self.expect_mark(mark!(","))?;
         let maximum_value = self.parse_expression()?;
         if self.is_mark_next(mark!(",")) {
-            return Err(refuse_count(self));
+            self.token_offset = start_offset;
+            return self.parse_own_call("rand");
         }
         // PHP names the line where the call starts.
         self.expect_mark(mark!(")"))?;
@@ -3399,6 +3400,7 @@ impl<'reader> FileParser<'reader> {
             ))),
             argument_items,
             find_kind: FindKind::VariableCall,
+            is_named: true,
             line_number,
         };
         match (lower_name, argument_items.len()) {
@@ -3409,6 +3411,7 @@ impl<'reader> FileParser<'reader> {
                     name_value: Box::new(name_value),
                     argument_items,
                     find_kind: FindKind::UserCall,
+                    is_named: false,
                     line_number,
                 })
             }
@@ -3461,6 +3464,7 @@ impl<'reader> FileParser<'reader> {
                     line_number,
                 })
             }
+            _ if crate::value_rules::is_number_name(lower_name) => Ok(call_by_name(argument_items)),
             (_, argument_count) => Err(self.create_error(
                 ErrorKind::NotSupported,
                 format!("{lower_name}() with {argument_count} values"),

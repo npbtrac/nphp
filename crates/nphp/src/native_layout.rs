@@ -18,6 +18,10 @@ pub const DATA_ADDRESS: u64 = 0x4000_0000;
 /// (`runtime/names_runtime.rs`) is loaded, in a program that has one:
 /// the last 1 MiB below the program's memory.
 pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000;
+/// Where the runtime's piece for PHP's functions on numbers
+/// (`runtime/numbers_runtime.rs`) is loaded, in a program that can call
+/// one: the 1 MiB below the piece for names.
+pub const NUMBERS_RUNTIME_ADDRESS: u64 = NAMES_RUNTIME_ADDRESS - 0x10_0000;
 /// Where the runtime's piece for `eval` (`runtime/eval_runtime.rs`: nphp's
 /// reader and interpreter) is loaded, in a program that uses `eval`.
 pub const EVAL_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x1000_0000;
@@ -172,6 +176,16 @@ pub const NAME_SHAPE_ADDRESS: u64 = DATA_ADDRESS + NAME_SHAPE_FIELD as u64;
 /// The bytes of what one place that reads or writes a variable by name
 /// keeps: the cells its last 4 names found.
 pub const NAME_SITE_SIZE: u32 = 208;
+/// The address of the block that keeps the generator of `rand` and
+/// `mt_rand` once the script gave a seed (`src/seeded_source.rs`); 0 when
+/// it gave none.
+pub const SEEDED_STATE_FIELD: u32 = MEMORY_LIMIT_FIELD + 104;
+pub const SEEDED_STATE_ADDRESS: u64 = DATA_ADDRESS + SEEDED_STATE_FIELD as u64;
+/// The address of the routine that calls a number function found by its
+/// name (`runtime/numbers_runtime.rs`), in a program that carries it.
+pub const NUMBER_CALL_FIELD: u32 = MEMORY_LIMIT_FIELD + 112;
+pub const NUMBER_CALL_ADDRESS: u64 = DATA_ADDRESS + NUMBER_CALL_FIELD as u64;
+const _: () = assert!(NUMBER_CALL_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 pub const EXIT_STATUS_ADDRESS: u64 = DATA_ADDRESS + EXIT_STATUS_FIELD as u64;

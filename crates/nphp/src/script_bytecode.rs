@@ -27,8 +27,8 @@ use crate::value_rules::{
     INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS,
     OffsetReadKind, OffsetRefusal, READ_ARGUMENT_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION,
     USER_CALL_FUNCTION, UnsetStep, ValueBuffer, ValueView, cast_value, combine_text_bytes,
-    compare_values, compute_arithmetic, format_value, is_text_operation, measure_text_operation,
-    test_condition,
+    compare_values, compute_arithmetic, find_named_number, format_value, is_number_function,
+    is_text_operation, measure_text_operation, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use alloc::boxed::Box;
@@ -3269,6 +3269,15 @@ impl BlockCompiler {
         }
     }
 
+    /// The number of one of nphp's own functions, for the call that takes
+    /// it from `callee_slot`.
+    fn emit_own_number(&mut self, own_number: i64, callee_slot: u32) {
+        self.compile_into(
+            &ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(own_number)),
+            callee_slot,
+        );
+    }
+
     /// An expression whose value goes into `target_slot`.
     fn compile_into(&mut self, script_expression: &ScriptExpression, target_slot: u32) {
         match script_expression {
@@ -3504,6 +3513,7 @@ impl BlockCompiler {
                     )),
                     argument_items: argument_items.clone(),
                     find_kind: FindKind::VariableCall,
+                    is_named: false,
                     line_number: *line_number,
                 };
                 self.compile_into(&call_expression, target_slot);
@@ -3554,6 +3564,7 @@ impl BlockCompiler {
                 name_value,
                 argument_items,
                 find_kind,
+                is_named,
                 line_number,
             } => {
                 // The function is found first, then the values are worked
@@ -3572,13 +3583,22 @@ impl BlockCompiler {
                 }) {
                     self.may_limit_time = true;
                 }
+                // A function on numbers is written right before the call,
+                // after its values: one step can then do all of it.
+                let mut late_number = None;
                 if let Some(own_number) = own_number {
                     // One of nphp's own functions, named in the script:
                     // always there, so not looked for.
-                    self.compile_into(
-                        &ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(own_number)),
-                        callee_slot,
-                    );
+                    let own_number = if *is_named {
+                        find_named_number(own_number, argument_items.len() as u32)
+                    } else {
+                        own_number
+                    };
+                    if is_number_function(own_number, argument_items.len() as u32) {
+                        late_number = Some(own_number);
+                    } else {
+                        self.emit_own_number(own_number, callee_slot);
+                    }
                 } else {
                     let name_compiled = self.compile_value(name_value);
                     self.emit_instruction(
@@ -3596,6 +3616,9 @@ impl BlockCompiler {
                 }
                 for (argument_index, argument_value) in argument_items.iter().enumerate() {
                     self.compile_into(argument_value, argument_slot + argument_index as u32);
+                }
+                if let Some(own_number) = late_number {
+                    self.emit_own_number(own_number, callee_slot);
                 }
                 self.emit_instruction(
                     CodeInstruction::CallFound {

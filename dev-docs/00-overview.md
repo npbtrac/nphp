@@ -55,6 +55,7 @@ the file, the line and what is not supported.
 | Time | the time limit, `max_execution_time` (`0`, none, when nothing sets it): a script that works longer ends with PHP's `Maximum execution time of N seconds exceeded` error and runs its functions for the end; `set_time_limit(seconds)` ([below](#the-time-limit)) | epic 16 (#126), story 6 |
 | Memory | the memory limit, `memory_limit` (`128M` when nothing sets it, `-1` for none): a script that passes it ends with PHP's `Allowed memory size of N bytes exhausted` error and runs its functions for the end; `memory_get_usage(real)`, `memory_get_peak_usage(real)`, `memory_reset_peak_usage()` ([below](#the-memory-limit)) | epic 16 (#126), story 5 |
 | Functions for a warning and for the end | `set_error_handler(name, levels)` with a function's name (or `null`) and the levels it takes, `restore_error_handler()`, `get_error_handler()`, and `register_shutdown_function(name, values...)`, as PHP runs them: the handler gets the level, the message, the file and the line, runs with no handler set, and PHP prints the warning too when it gives `false`; `E_USER_ERROR` ends the script unless a handler takes it; functions for the end run after the script ends, also after an error ends it, in the order they were given, and one can give another; a function the script declares, code from `eval` declares, or one of nphp's own | epic 16 (#126), story 3 |
+| Functions on numbers | `abs`, `ceil`, `floor`, `round(num, precision, mode)` (the mode as a number, `PHP_ROUND_HALF_UP` and the others; `RoundingMode` comes with enums), `sqrt`, `pow`, `fpow`, `intdiv`, `fmod`, `fdiv`, `exp`, `log(num, base)`, `log10`, `pi`, `hypot`, `deg2rad`, `rad2deg`, `min` and `max` of several values (of an array's from epic 18), `is_finite`, `is_infinite`, `is_nan`; `bindec`, `decbin`, `hexdec`, `dechex`, `octdec`, `decoct`, `base_convert`; `mt_rand`, `rand`, `mt_srand`, `srand`, `random_int`, `random_bytes`, `getrandmax`, `mt_getrandmax`, `lcg_value`; the constants `M_PI`, `M_E` and the other `M_` ones ([below](#functions-on-numbers)) | epic 20 (#130), story 6 |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | epic 13 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | epic 12 |
 | Files found while the script runs | `include`, `include_once`, `require` and `require_once` of any expression, with or without parentheses; a path that is not absolute is looked for in the folder of the file that includes (subfolders and `..` too); `return value;` at a file's top level ends it and its `include` gives a copy of the value (in the script's own file it ends the script); the `_once` words run a file once, by any path to it, and give `true` after. A fixed name, or `__DIR__` (or `__FILE__`) joined with fixed texts, is read before the script runs, and compiled into the program; a worked-out path is read when its `include` runs, also by a compiled program, which looks in [the place it runs in](#what-a-compiled-program-reads-when-it-runs) | epic 15, story 6; `__DIR__ . '/name.php'` compiled in from epic 16, story 1 |
@@ -342,6 +343,36 @@ in both builds. (On AMD's processors with FMA4 and no FMA, of 2011 and
 The crate's test `match_c_library` checks 200,000 of them against the
 machine's glibc (`f64::powf`) on every run of `cargo test`.
 
+### Functions on numbers
+
+The functions on numbers (epic 20, #130, story 6) are written once, in
+`crates/nphp/src/number_functions.rs`, for both modes. A compiled program
+carries them as a runtime piece of its own (`runtime/numbers_runtime.rs`,
+about 120 KiB), only when its script can call one: by its name, or by a
+name worked out while it runs.
+
+- **To the last bit.** `exp`, `log`, `log10`, `hypot` and `fmod` give
+  glibc's bits, as PHP does by calling its C library: their steps are
+  ported as those of [`pow()`](#float-power) are, in
+  `crates/nphp/src/float_functions.rs`, with the same choice of build by
+  the processor. The crate's test `match_c_library` compares them with
+  the machine's C library on every `cargo test`.
+- **Two ways through a call.** `call_quick_function` does a call whose
+  values are numbers already (or plain digits, for `hexdec` and those
+  like it) with no conversion and no message; it gives up on any other
+  value, and `call_number_function` then converts, warns or throws as
+  PHP does. Interpreter mode joins the copies of a call's one or two
+  values, the function's number and the call into one step.
+- **Random numbers.** After `mt_srand` or `srand`, `mt_rand` and `rand`
+  give PHP's own row of numbers for the seed
+  (`crates/nphp/src/seeded_source.rs`). With no seed they take nphp's own
+  random numbers, as `rand` did before. `random_int` and `random_bytes`
+  ask the system for each number, as PHP does, and never follow a seed.
+- **Not there yet.** `sin`, `cos`, `tan`, `asin`, `acos`, `atan`,
+  `atan2`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `expm1`
+  and `log1p` are refused with `not supported`: each needs its own port
+  of glibc's steps to give PHP's last bit.
+
 ## The two modes
 
 ```bash
@@ -613,8 +644,9 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-15.php` | everything epic 15 built but `include`, in many cases: `$$name` and `${...}`, `$name()` and `call_user_func` in any case, `func_num_args`, `func_get_arg`, `function_exists`, `is_callable`, `define`, `defined`, `constant`, `eval` with new code in each turn and its `return`, `__FILE__`, `__DIR__`, `__LINE__` |
 | `script-epic-16.php` | everything epic 16 built, in many cases: PHP's own warning (a variable with no value) read with `@` and without, `trigger_error` and `user_error` at a level from `rand()`, `display_errors` set and read, deprecations printed, `error_reporting` read and changed, `set_error_handler` with and without a mask, `get_error_handler`, `restore_error_handler`, `register_shutdown_function`, `ini_get`, `ini_set`, `ini_alter`, `ini_restore`, `ini_parse_quantity`, `set_time_limit`, `memory_limit`, `memory_get_usage` and `memory_get_peak_usage`. What it prints after its totals is the function for the end's line |
 | `script-epic-17.php` | everything epic 17 built, in many cases: numbers in hex, binary, octal and with `_`, the operators on bits, `**`, every way to give a value, `? :`, `?:`, `??`, `<=>`, `xor`, strings with variables in them, heredoc, one character of a string read and changed, casts, `isset`, `empty`, `unset`, `switch`, `match`, `do ... while`, `break 2`, `continue 2`, `goto`, the forms with a colon, `print`, `<?=`, `const` and `__FUNCTION__` |
+| `script-epic-20.php` | what epic 20 built so far, the functions on numbers (story 6), in many cases: whole division, rounding, the least and the greatest value, functions on floats, numbers in other bases, and a row of numbers made twice from one seed |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
-| `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 17), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
+| `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 17 and 20), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
 
 Every epic since epic 12 gets its own script, one at a time, with its own
 ticket for speed ("Improvement 12.1" is epic 12's). Until improvement 12.1
@@ -1482,6 +1514,16 @@ Epic 18 (#128) brings arrays and `foreach`.
 5. **Taking an array apart, and `...`.**
 6. **Names and arrays.**
 
+## Roadmap: epic 20's stories
+
+Epic 20 (#130) brings PHP's built-in functions for strings, numbers and
+values. Its story 6 needs no arrays and came first, before epics 18 and
+19.
+
+6. **Numbers.** *(partly done: [functions on
+   numbers](#functions-on-numbers); 15 functions, the trigonometric ones
+   with `expm1` and `log1p`, are left)*
+
 ## The same output as PHP
 
 `comparison/same_output` holds small scripts that go over what nphp
@@ -1495,6 +1537,8 @@ choosing and the words `and`, `or` and `xor`,
 every cast of every kind of value, `isset`, `empty` and `unset` (story 6:
 `casts.php` and `variable_checks.php`), the other statements (story 7:
 `statements.php` and `jumps.php`),
+the functions on numbers with values of every type (epic 20, story 6:
+`number_functions.php` and `number_calls.php`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
@@ -1517,11 +1561,11 @@ A script added to the folder is checked from then on.
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
 the core's folders, PHP 8.5.13 passes **12,883** here, and nphp passes
-**131** of them in both modes (60 after epic 17, story 1; 68 after
+**135** of them in both modes (60 after epic 17, story 1; 68 after
 story 2; 69 after story 3; 71 after
-story 4; 83 after story 5; 88 after story 6; 131 after story 7). Most of the others it refuses (`not supported`): they use
+story 4; 83 after story 5; 88 after story 6; 131 after story 7; 135 with the functions on numbers of epic 20). Most of the others it refuses (`not supported`): they use
 arrays, classes or functions nphp doesn't have yet. Every later epic
-makes the 131 more.
+makes the 135 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.
@@ -1591,13 +1635,21 @@ crates/nphp/               the nphp program
                            (eval_runtime.rs, with eval_glue.rs: nphp's
                            reader and interpreter, built from src/ with
                            no standard library, `--cfg nphp_runtime`),
-                           which only a program that uses `eval` carries;
+                           which only a program that uses `eval` carries,
+                           and its piece for the functions on numbers
+                           (numbers_runtime.rs), for a program that calls
+                           one;
                            site_places.rs finds the site's root when a
                            program starts and puts together the texts of
                            `__FILE__` and `__DIR__`
   build.rs                 builds the runtime's pieces into bytes nphp
                            copies
   src/random_source.rs     rand(min, max)
+  src/seeded_source.rs     both modes: the row of numbers a seed gives,
+                           and the system's random bytes
+  src/number_functions.rs  both modes: PHP's functions on numbers
+  src/float_functions.rs   both modes: exp, log, fmod and others, as the
+                           C library works them out
   tests/                   tests that run the built program;
                            php_tests/ holds the runner of PHP's own
                            tests and its small tests

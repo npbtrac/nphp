@@ -450,7 +450,17 @@ const SIGN_BIAS: u64 = 0x800 << 7;
 pub fn raise_power(x: f64, y: f64) -> f64 {
     // One copy of the steps, which asks at each fused step: a compiled
     // program carries it, and memory matters most.
-    compute_power(x, y, find_power_path() == PATH_FUSED)
+    compute_power(x, y, has_fused_path())
+}
+
+/// glibc's `exp(x)`, for any `x` but NAN: `pow` ends with the same steps.
+pub fn raise_exponential(x: f64) -> f64 {
+    compute_exp(x, 0.0, 0, has_fused_path())
+}
+
+/// Whether this processor takes glibc's build with fused steps.
+pub fn has_fused_path() -> bool {
+    find_power_path() == PATH_FUSED
 }
 
 /// The build of glibc's `pow` this processor takes, found once: kept in
@@ -486,6 +496,13 @@ fn find_power_path() -> u8 {
 /// Whether the processor has FMA and AVX2 and the system keeps their
 /// registers, as glibc checks before it takes the fused build.
 fn has_fused_steps() -> bool {
+    // To check the other build on a processor with fused steps, beside
+    // `GLIBC_TUNABLES=glibc.cpu.hwcaps=-FMA,-AVX2`, which makes glibc
+    // take it.
+    #[cfg(test)]
+    if std::env::var_os("NPHP_PLAIN_FLOATS").is_some() {
+        return false;
+    }
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     // Safety: every x86-64 processor has `cpuid`.
     #[allow(unused_unsafe)]
@@ -514,7 +531,7 @@ fn has_fused_steps() -> bool {
 /// `a * b + c`, rounded once when `is_fused` (glibc's fused build),
 /// twice when not.
 #[inline(always)]
-fn fuse_steps(is_fused: bool, a: f64, b: f64, c: f64) -> f64 {
+pub fn fuse_steps(is_fused: bool, a: f64, b: f64, c: f64) -> f64 {
     if !is_fused {
         return a * b + c;
     }

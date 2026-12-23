@@ -27,10 +27,10 @@ use crate::native_layout::{
     DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD, EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS,
     EXIT_STATUS_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG, HANDLER_CALL_FIELD, HEAP_STATE_FIELD,
     HEAP_STATE_SIZE, INCLUDE_TOP_FIELD, INTEGER_TAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD,
-    NAMES_RUNTIME_ADDRESS, NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD,
-    ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE,
-    STATIC_COUNT, STORE_TAG, TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD,
-    TRUE_TAG, UNSET_TAG,
+    NAMES_RUNTIME_ADDRESS, NULL_TAG, NUMBER_CALL_FIELD, NUMBERS_RUNTIME_ADDRESS, OUTPUT_LINK_FIELD,
+    PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SEEDED_STATE_FIELD,
+    SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, STORE_TAG,
+    TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
@@ -45,12 +45,16 @@ use crate::script_bytecode::{
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::value_rules::{
-    ArithmeticOperator, CONSTANT_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind, ComparisonOperator,
-    DEFINED_FUNCTION, ERROR_REPORTING_FUNCTION, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE,
-    INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, NumberValue, PARSE_QUANTITY_FUNCTION,
-    RAND_FUNCTION, READ_ARGUMENT_FUNCTION, RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION,
-    StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
-    USER_ERROR_FUNCTION, ValueBuffer, find_own_name, format_value, read_plain_number,
+    ABSOLUTE_FUNCTION, ArithmeticOperator, CONSTANT_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind,
+    ComparisonOperator, DEFINED_FUNCTION, DIVIDE_WHOLE_FUNCTION, ERROR_REPORTING_FUNCTION,
+    FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, GREATEST_PAIR_FUNCTION, INI_GET_FUNCTION,
+    INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LEAST_PAIR_FUNCTION, MERSENNE_RAND_FUNCTION,
+    MERSENNE_SEED_FUNCTION, NumberValue, PARSE_QUANTITY_FUNCTION, RAND_FUNCTION,
+    READ_ARGUMENT_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, RESTORE_HANDLER_FUNCTION,
+    ROUND_DOWN_FUNCTION, ROUND_FUNCTION, ROUND_UP_FUNCTION, SEED_FUNCTION, SET_HANDLER_FUNCTION,
+    SQUARE_ROOT_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
+    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, find_own_name, format_value,
+    is_number_function, read_plain_number,
 };
 use crate::whole_loops::{
     SlotSet, WholeLoop, find_whole_loops, has_whole_form, list_written_slots,
@@ -72,32 +76,41 @@ const _: () = assert!(NAMES_RUNTIME_BYTES.len() as u64 <= DATA_ADDRESS - NAMES_R
 /// only a program that uses `eval` carries, at [`EVAL_RUNTIME_ADDRESS`].
 const EVAL_RUNTIME_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/eval_runtime.bin"));
 const _: () =
-    assert!(EVAL_RUNTIME_BYTES.len() as u64 <= NAMES_RUNTIME_ADDRESS - EVAL_RUNTIME_ADDRESS);
+    assert!(EVAL_RUNTIME_BYTES.len() as u64 <= NUMBERS_RUNTIME_ADDRESS - EVAL_RUNTIME_ADDRESS);
+/// The runtime's piece for PHP's functions on numbers, which only a
+/// program that can call one carries, at [`NUMBERS_RUNTIME_ADDRESS`].
+const NUMBERS_RUNTIME_BYTES: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/numbers_runtime.bin"));
+const _: () =
+    assert!(NUMBERS_RUNTIME_BYTES.len() as u64 <= NAMES_RUNTIME_ADDRESS - NUMBERS_RUNTIME_ADDRESS);
 mod native_runtime_symbols {
     #![allow(dead_code)]
     include!(concat!(env!("OUT_DIR"), "/native_runtime_symbols.rs"));
 }
 use native_runtime_symbols::{
-    NPHP_CALL_ERROR_REPORTING_ADDRESS, NPHP_CALL_GET_HANDLER_ADDRESS,
-    NPHP_CALL_GET_SETTING_ADDRESS, NPHP_CALL_KNOWN_ADDRESS, NPHP_CALL_LIMIT_TIME_ADDRESS,
-    NPHP_CALL_PARSE_QUANTITY_ADDRESS, NPHP_CALL_RESTORE_HANDLER_ADDRESS,
-    NPHP_CALL_RESTORE_SETTING_ADDRESS, NPHP_CALL_SET_HANDLER_ADDRESS,
-    NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_TRIGGER_ERROR_ADDRESS, NPHP_CAST_VALUE_ADDRESS,
-    NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS, NPHP_COMPARE_PARTS_ADDRESS,
-    NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
-    NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS,
-    NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS,
-    NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS,
-    NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
-    NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
-    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS,
-    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
-    NPHP_READ_OFFSET_ADDRESS, NPHP_REFUSE_OFFSET_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
-    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
-    NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
-    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
-    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_UNSET_OFFSET_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_CALL_ABSOLUTE_ADDRESS, NPHP_CALL_DIVIDE_WHOLE_ADDRESS, NPHP_CALL_ERROR_REPORTING_ADDRESS,
+    NPHP_CALL_GET_HANDLER_ADDRESS, NPHP_CALL_GET_SETTING_ADDRESS, NPHP_CALL_GREATEST_ADDRESS,
+    NPHP_CALL_KNOWN_ADDRESS, NPHP_CALL_LEAST_ADDRESS, NPHP_CALL_LIMIT_TIME_ADDRESS,
+    NPHP_CALL_MERSENNE_RAND_ADDRESS, NPHP_CALL_NUMBER_ADDRESS, NPHP_CALL_PARSE_QUANTITY_ADDRESS,
+    NPHP_CALL_RESTORE_HANDLER_ADDRESS, NPHP_CALL_RESTORE_SETTING_ADDRESS, NPHP_CALL_ROUND_ADDRESS,
+    NPHP_CALL_ROUND_DOWN_ADDRESS, NPHP_CALL_ROUND_UP_ADDRESS, NPHP_CALL_SET_HANDLER_ADDRESS,
+    NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_SQUARE_ROOT_ADDRESS, NPHP_CALL_TRIGGER_ERROR_ADDRESS,
+    NPHP_CAST_VALUE_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS,
+    NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
+    NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
+    NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS,
+    NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS,
+    NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
+    NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PICK_SEEDED_ADDRESS,
+    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
+    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
+    NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
+    NPHP_REFUSE_OFFSET_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
+    NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
+    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
+    NPHP_UNSET_OFFSET_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
     NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
     NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
@@ -316,13 +329,60 @@ fn find_named_constant_read(
         })
 }
 
-/// The number of nphp's own function a [`CodeInstruction::CallFound`]
-/// calls, when the script names it: the number is written into the call's
-/// own slot before its values are worked out, and nothing else writes that
-/// slot in between. `None` for the script's functions, a name worked out
-/// when the script runs, and the functions that call another or give no
-/// value of their own.
-fn find_own_callee(instruction_items: &[CodeInstruction], call_index: usize) -> Option<i64> {
+/// What a script does with PHP's functions on numbers.
+#[derive(Clone, Copy, Default)]
+struct NumberUse {
+    /// It calls one, or may: the program carries their piece.
+    calls_functions: bool,
+    /// It calls `srand` or `mt_srand`, or may: `rand` then asks whether
+    /// there is a seed.
+    may_give_seed: bool,
+}
+
+/// What a script does with the functions on numbers. A function whose
+/// name it works out when it runs may be any of them, and so may one that
+/// code from `eval` or an include the program didn't compile calls.
+fn find_number_use(bytecode_program: &BytecodeProgram) -> NumberUse {
+    let mut number_use = NumberUse::default();
+    for code_block in &bytecode_program.block_items {
+        for (instruction_index, code_instruction) in code_block.instruction_items.iter().enumerate()
+        {
+            let may_call_any = match *code_instruction {
+                CodeInstruction::EvalCode { .. } | CodeInstruction::IncludePath { .. } => true,
+                CodeInstruction::CallFound { argument_count, .. } => {
+                    match find_called_number(&code_block.instruction_items, instruction_index) {
+                        // The functions that call one by its name.
+                        None
+                        | Some(
+                            USER_CALL_FUNCTION | SET_HANDLER_FUNCTION | REGISTER_SHUTDOWN_FUNCTION,
+                        ) => true,
+                        Some(function_number) => {
+                            number_use.calls_functions |=
+                                is_number_function(function_number, argument_count);
+                            number_use.may_give_seed |=
+                                matches!(function_number, SEED_FUNCTION | MERSENNE_SEED_FUNCTION);
+                            false
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if may_call_any {
+                return NumberUse {
+                    calls_functions: true,
+                    may_give_seed: true,
+                };
+            }
+        }
+    }
+    number_use
+}
+
+/// The number of the function a [`CodeInstruction::CallFound`] calls, when
+/// the script names it: the number is written into the call's
+/// own slot before its values are worked out (after them for a function on
+/// numbers), and nothing else writes that slot in between. `None` for a name worked out when the script runs.
+fn find_called_number(instruction_items: &[CodeInstruction], call_index: usize) -> Option<i64> {
     let CodeInstruction::CallFound { callee_slot, .. } = instruction_items[call_index] else {
         return None;
     };
@@ -337,12 +397,25 @@ fn find_own_callee(instruction_items: &[CodeInstruction], call_index: usize) -> 
     else {
         return None;
     };
-    (find_own_name(function_number).is_some()
-        && !matches!(
-            function_number,
-            RAND_FUNCTION | USER_CALL_FUNCTION | COUNT_ARGUMENTS_FUNCTION | READ_ARGUMENT_FUNCTION
-        ))
-    .then_some(function_number)
+    Some(function_number)
+}
+
+/// The number of nphp's own function a [`CodeInstruction::CallFound`]
+/// calls, when the script names it ([`find_called_number`]). `None` for
+/// the script's functions too, and the functions that call another or
+/// give no value of their own.
+fn find_own_callee(instruction_items: &[CodeInstruction], call_index: usize) -> Option<i64> {
+    let function_number = find_called_number(instruction_items, call_index)?;
+    let CodeInstruction::CallFound { argument_count, .. } = instruction_items[call_index] else {
+        return None;
+    };
+    let has_value = match function_number {
+        // With two values, `rand` is the compiled code's.
+        RAND_FUNCTION => is_number_function(function_number, argument_count),
+        USER_CALL_FUNCTION | COUNT_ARGUMENTS_FUNCTION | READ_ARGUMENT_FUNCTION => false,
+        _ => find_own_name(function_number).is_some(),
+    };
+    has_value.then_some(function_number)
 }
 
 /// Whether no instruction from `start_index` on reads `slot_index` before
@@ -644,8 +717,9 @@ const ELF_HEADER_SIZE: u32 = 64;
 const PROGRAM_HEADER_SIZE: u32 = 56;
 /// The program headers: the runtime, code and constant data; the
 /// memory; the stack; in a program that finds variables by name, the
-/// runtime's piece for them; in one that uses `eval`, its piece.
-const MAX_PROGRAM_HEADERS: u32 = 5;
+/// runtime's piece for them; in one that can call a function on numbers,
+/// their piece; in one that uses `eval`, its piece.
+const LEAST_PROGRAM_HEADERS: u32 = 3;
 /// Where the runtime starts in the file; the code follows it, from
 /// [`find_code_file_offset`].
 const RUNTIME_FILE_OFFSET: u64 = RUNTIME_ADDRESS - CODE_ADDRESS;
@@ -766,6 +840,7 @@ pub fn compile_native_program(
     }
     let mut code_assembler = CodeAssembler::default();
     let function_end_label = code_assembler.create_label();
+    let number_use = find_number_use(&bytecode_program);
     let mut native_compiler = NativeCompiler {
         code_assembler,
         constant_bytes: Vec::new(),
@@ -811,6 +886,7 @@ pub fn compile_native_program(
         call_found_label: None,
         own_callee: None,
         uses_names_runtime: false,
+        number_use,
         eval_labels: None,
         include_field: include_field as u32,
         include_place_items,
@@ -955,7 +1031,15 @@ pub fn compile_native_program(
         &code_bytes,
         &constant_bytes,
         data_size,
-        (uses_names_runtime, eval_labels.is_some()),
+        [
+            uses_names_runtime.then_some((NAMES_RUNTIME_ADDRESS, NAMES_RUNTIME_BYTES)),
+            number_use
+                .calls_functions
+                .then_some((NUMBERS_RUNTIME_ADDRESS, NUMBERS_RUNTIME_BYTES)),
+            eval_labels
+                .is_some()
+                .then_some((EVAL_RUNTIME_ADDRESS, EVAL_RUNTIME_BYTES)),
+        ],
     ))
 }
 
@@ -1199,6 +1283,9 @@ struct NativeCompiler<'program> {
     /// Whether the code calls a routine of the runtime's piece for names,
     /// which the program then carries.
     uses_names_runtime: bool,
+    /// Whether the program carries the piece for numbers, and whether its
+    /// script may give `rand` a seed.
+    number_use: NumberUse,
     /// The routines for the runtime's piece for `eval`, once the code
     /// uses it (the program then carries it).
     eval_labels: Option<EvalLabels>,
@@ -1373,6 +1460,11 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_load_label_address(RAX_REGISTER, handler_label);
         assembler.emit_store_memory(HANDLER_CALL_FIELD, RAX_REGISTER);
+        if self.number_use.may_give_seed {
+            // The piece for names calls them too.
+            assembler.emit_load_constant(RAX_REGISTER, NPHP_CALL_NUMBER_ADDRESS as i64);
+            assembler.emit_store_memory(NUMBER_CALL_FIELD, RAX_REGISTER);
+        }
         // The settings it was compiled with (epic 16, story 4), when they
         // are not PHP's built-in ones.
         let start_fields = self.start_settings.take();
@@ -1872,6 +1964,14 @@ impl NativeCompiler<'_> {
         let range_label = assembler.create_label();
         let done_label = assembler.create_label();
         assembler.place_label(routine_label);
+        if self.number_use.may_give_seed {
+            let unseeded_label = assembler.create_label();
+            assembler.emit_compare_memory_constant(SEEDED_STATE_FIELD, 0);
+            assembler.emit_jump_if(EQUAL_CONDITION, unseeded_label);
+            assembler.emit_call_address(NPHP_PICK_SEEDED_ADDRESS);
+            assembler.emit_return();
+            assembler.place_label(unseeded_label);
+        }
         assembler.emit_register_operation(CMP_OPCODE, RDI_REGISTER, RSI_REGISTER);
         assembler.emit_jump_if(LESS_EQUAL_CONDITION, ordered_label);
         assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDI_REGISTER);
@@ -2752,6 +2852,33 @@ impl NativeCompiler<'_> {
             (maximum_value, minimum_value)
         };
         let range_size = crate::random_source::measure_range(low_value, high_value);
+        if self.number_use.may_give_seed {
+            // The seed's next number, when the script gave a seed.
+            let pick_label = self.find_label(self.runtime_labels.pick_number);
+            let assembler = &mut self.code_assembler;
+            let seeded_label = assembler.create_label();
+            let done_label = assembler.create_label();
+            assembler.emit_compare_memory_constant(SEEDED_STATE_FIELD, 0);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, seeded_label);
+            self.emit_unseeded_number(low_value, range_size);
+            let assembler = &mut self.code_assembler;
+            assembler.place_label(done_label);
+            assembler.begin_cold_code();
+            assembler.place_label(seeded_label);
+            assembler.emit_load_constant(RDI_REGISTER, low_value);
+            assembler.emit_load_constant(RSI_REGISTER, high_value);
+            assembler.emit_call(pick_label);
+            assembler.emit_jump(done_label);
+            assembler.end_cold_code();
+            return;
+        }
+        self.emit_unseeded_number(low_value, range_size);
+    }
+
+    /// rax = a number from `low_value` on, among `range_size` values
+    /// ([`crate::random_source::measure_range`]), of the numbers with no
+    /// seed.
+    fn emit_unseeded_number(&mut self, low_value: i64, range_size: u64) {
         if range_size == 0 {
             let bits_label = self.find_label(self.runtime_labels.produce_bits);
             self.code_assembler.emit_call(bits_label);
@@ -3891,6 +4018,10 @@ impl NativeCompiler<'_> {
         target_slot: u32,
         (argument_slot, argument_count): (u32, u32),
     ) {
+        if is_number_function(own_number, argument_count) {
+            self.emit_number_call(own_number, (argument_slot, argument_count));
+            return self.emit_own_result(block_index, line_number, target_slot);
+        }
         // An error handler or a function for the end is called through
         // the routine for calls by number.
         self.call_found_label
@@ -3932,6 +4063,37 @@ impl NativeCompiler<'_> {
             }
         }
         self.emit_names_routine(routine_address);
+        self.emit_own_result(block_index, line_number, target_slot);
+    }
+
+    /// The call of a function on numbers the script names, in the piece
+    /// of the runtime for them.
+    fn emit_number_call(&mut self, own_number: i64, (argument_slot, argument_count): (u32, u32)) {
+        debug_assert!(self.number_use.calls_functions);
+        let routine_address = match own_number {
+            ABSOLUTE_FUNCTION => NPHP_CALL_ABSOLUTE_ADDRESS,
+            ROUND_DOWN_FUNCTION => NPHP_CALL_ROUND_DOWN_ADDRESS,
+            ROUND_UP_FUNCTION => NPHP_CALL_ROUND_UP_ADDRESS,
+            SQUARE_ROOT_FUNCTION => NPHP_CALL_SQUARE_ROOT_ADDRESS,
+            ROUND_FUNCTION => NPHP_CALL_ROUND_ADDRESS,
+            DIVIDE_WHOLE_FUNCTION => NPHP_CALL_DIVIDE_WHOLE_ADDRESS,
+            LEAST_PAIR_FUNCTION => NPHP_CALL_LEAST_ADDRESS,
+            GREATEST_PAIR_FUNCTION => NPHP_CALL_GREATEST_ADDRESS,
+            MERSENNE_RAND_FUNCTION => NPHP_CALL_MERSENNE_RAND_ADDRESS,
+            _ => NPHP_CALL_NUMBER_ADDRESS,
+        };
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, argument_slot));
+        assembler.emit_load_constant(RSI_REGISTER, i64::from(argument_count));
+        if routine_address == NPHP_CALL_NUMBER_ADDRESS {
+            assembler.emit_load_constant(RDX_REGISTER, own_number);
+        }
+        assembler.emit_call_address(routine_address);
+    }
+
+    /// What one of nphp's own functions gave (rax = the value, rdx = its
+    /// tag) into `target_slot`, after its warnings; or its error.
+    fn emit_own_result(&mut self, block_index: usize, line_number: u32, target_slot: u32) {
         self.emit_notice_check(block_index);
         let stub_label = self.add_runtime_stub(block_index, line_number);
         let assembler = &mut self.code_assembler;
@@ -7854,24 +8016,28 @@ fn find_tag_field(slot_base: u32, slot_index: u32) -> u32 {
 
 /// The ELF file: its header, three program headers (the runtime, code
 /// and constant data, read and run; the memory, read and write, all
-/// zeros; a stack that can't run code), the runtime, the code, the
-/// constant data.
+/// zeros; a stack that can't run code) and one for each of the runtime's
+/// other pieces the program carries (`carried_pieces`: where in memory,
+/// and its bytes), the runtime, the code, the constant data, the pieces.
 fn write_elf_file(
     code_bytes: &[u8],
     constant_bytes: &[u8],
     data_size: u64,
-    (uses_names_runtime, uses_eval_runtime): (bool, bool),
+    carried_pieces: [Option<(u64, &'static [u8])>; 3],
 ) -> Vec<u8> {
     let code_file_offset = find_code_file_offset();
     let file_size = code_file_offset + code_bytes.len() as u64 + constant_bytes.len() as u64;
-    // The runtime's piece for names: on a page of its own after the
-    // constant data.
-    let names_file_offset = file_size.next_multiple_of(0x1000);
-    // The piece for `eval`: on a page of its own after it.
-    let eval_file_offset =
-        (names_file_offset + NAMES_RUNTIME_BYTES.len() as u64).next_multiple_of(0x1000);
-    let program_header_count =
-        MAX_PROGRAM_HEADERS - u32::from(!uses_names_runtime) - u32::from(!uses_eval_runtime);
+    // The runtime's other pieces the program carries, each on a page of
+    // its own after the constant data: where in the file, where in memory,
+    // its bytes.
+    let mut piece_items = Vec::new();
+    let mut piece_file_end = file_size;
+    for (piece_address, piece_bytes) in carried_pieces.into_iter().flatten() {
+        let piece_offset = piece_file_end.next_multiple_of(0x1000);
+        piece_items.push((piece_offset, piece_address, piece_bytes));
+        piece_file_end = piece_offset + piece_bytes.len() as u64;
+    }
+    let program_header_count = LEAST_PROGRAM_HEADERS + piece_items.len() as u32;
     let mut file_bytes = Vec::with_capacity(file_size as usize);
     // e_ident: magic, 64-bit, little-endian, version 1, System V.
     file_bytes.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -7907,24 +8073,14 @@ fn write_elf_file(
     write_program_header(LOAD_SEGMENT, 0b101, (0, CODE_ADDRESS), file_size, file_size);
     write_program_header(LOAD_SEGMENT, 0b110, (0, DATA_ADDRESS), 0, data_size);
     write_program_header(STACK_SEGMENT, 0b110, (0, 0), 0, 0);
-    if uses_names_runtime {
-        let names_length = NAMES_RUNTIME_BYTES.len() as u64;
+    for &(piece_offset, piece_address, piece_bytes) in &piece_items {
+        let piece_length = piece_bytes.len() as u64;
         write_program_header(
             LOAD_SEGMENT,
             0b101,
-            (names_file_offset, NAMES_RUNTIME_ADDRESS),
-            names_length,
-            names_length,
-        );
-    }
-    if uses_eval_runtime {
-        let eval_length = EVAL_RUNTIME_BYTES.len() as u64;
-        write_program_header(
-            LOAD_SEGMENT,
-            0b101,
-            (eval_file_offset, EVAL_RUNTIME_ADDRESS),
-            eval_length,
-            eval_length,
+            (piece_offset, piece_address),
+            piece_length,
+            piece_length,
         );
     }
     debug_assert_eq!(
@@ -7936,13 +8092,9 @@ fn write_elf_file(
     file_bytes.resize(code_file_offset as usize, 0);
     file_bytes.extend_from_slice(code_bytes);
     file_bytes.extend_from_slice(constant_bytes);
-    if uses_names_runtime {
-        file_bytes.resize(names_file_offset as usize, 0);
-        file_bytes.extend_from_slice(NAMES_RUNTIME_BYTES);
-    }
-    if uses_eval_runtime {
-        file_bytes.resize(eval_file_offset as usize, 0);
-        file_bytes.extend_from_slice(EVAL_RUNTIME_BYTES);
+    for (piece_offset, _, piece_bytes) in piece_items {
+        file_bytes.resize(piece_offset as usize, 0);
+        file_bytes.extend_from_slice(piece_bytes);
     }
     file_bytes
 }
@@ -8027,7 +8179,12 @@ mod native_compiler_tests {
     /// (dev-docs/06-memory-design.md).
     #[test]
     fn use_no_locked_instruction() {
-        for piece_name in ["native_runtime", "names_runtime", "eval_runtime"] {
+        for piece_name in [
+            "native_runtime",
+            "names_runtime",
+            "numbers_runtime",
+            "eval_runtime",
+        ] {
             let piece_path = Path::new(env!("OUT_DIR")).join(format!("{piece_name}.elf"));
             assert_eq!(
                 list_locks(&["-d"], &piece_path),

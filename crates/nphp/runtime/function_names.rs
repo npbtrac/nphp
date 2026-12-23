@@ -28,7 +28,7 @@ use crate::error_handlers::{
 use crate::native_layout::{
     ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
-    NULL_TAG, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
+    NULL_TAG, NUMBER_CALL_ADDRESS, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{
     E_ALL, E_DEPRECATED, E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, E_WARNING, NoticeList, write_log_message,
@@ -62,7 +62,7 @@ use crate::value_rules::{
     find_user_level, ValueView,
     DEFINED_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE,
     MISSING_FUNCTION, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION,
-    ValueBuffer, check_argument_position, check_own_count, is_same_function_name,
+    ValueBuffer, check_argument_position, check_own_count, is_number_function, is_same_function_name,
     convert_to_integer_argument, find_named_function, find_sorted_line, NameFilter,
 };
 
@@ -89,6 +89,10 @@ pub type EvalFindRoutine = unsafe extern "C" fn(*const u8, u64) -> i64;
 /// `eval` declared (by the number it found) with these values, and puts
 /// what it gives in the last cell: 0, or the length of a message.
 pub type EvalCallRoutine = unsafe extern "C" fn(u64, *const ValueCell, u64, *mut ValueCell) -> u64;
+
+/// The routine of the piece for numbers that calls one of its functions
+/// (`runtime/numbers_runtime.rs`).
+pub type NumberCallRoutine = unsafe extern "C" fn(*const ValueCell, u64, i64) -> NumberPair;
 
 /// Two numbers given back at once, in rax and rdx.
 #[repr(C)]
@@ -655,6 +659,23 @@ unsafe fn resolve_own_call(
     notice_list: &NoticeList,
 ) -> u64 {
     let argument_cells = call_state.argument_cells as *const ValueCell;
+    if is_number_function(call_state.function_number, call_state.argument_count as u32) {
+        // PHP's warnings of finding the function come first.
+        keep_notices(notice_list);
+        // Safety: a program that can call a function by a name the script
+        // works out carries the piece for numbers, whose routine it put in
+        // this field when it started; the cells are the call's.
+        let given_pair = unsafe {
+            let call_routine: NumberCallRoutine =
+                core::mem::transmute(*(NUMBER_CALL_ADDRESS as *const u64));
+            call_routine(argument_cells, call_state.argument_count, call_state.function_number)
+        };
+        if given_pair.second_number as u8 == FAILED_CALL_TAG {
+            return given_pair.first_number;
+        }
+        give_value(call_state, given_pair.first_number, given_pair.second_number as u8);
+        return 0;
+    }
     match call_state.function_number {
         RAND_FUNCTION => {
             let mut bound_items = [0; 2];

@@ -135,9 +135,9 @@ After epic 17, story 7 (2026-12-17):
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5264 | 69 | 92 | 5103 | 163 |
+| `Zend/tests` | 5427 | 5264 | 70 | 92 | 5102 | 163 |
 | `tests` | 895 | 756 | 53 | 13 | 690 | 139 |
-| `ext/standard/tests` | 3900 | 3238 | 2 | 5 | 3231 | 662 |
+| `ext/standard/tests` | 3900 | 3238 | 5 | 5 | 3228 | 662 |
 | `ext/spl/tests` | 801 | 791 | 0 | 0 | 791 | 10 |
 | `ext/reflection/tests` | 540 | 527 | 0 | 0 | 527 | 13 |
 | `ext/pcre/tests` | 174 | 167 | 0 | 0 | 167 | 7 |
@@ -147,7 +147,8 @@ After epic 17, story 7 (2026-12-17):
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
 | `ext/opcache/tests` | 998 | 952 | 7 | 1 | 944 | 46 |
-| **All** | 14029 | 12883 | 131 | 114 | 12638 | 1146 |
+| **All** | 14029 | 12883 | 135 | 114 | 12634 | 1146 |
 
 "PHP passes" is the tests PHP 8.5.13 passes here: passes, differs and
-refused. Hangs and crashes of nphp: none.
+refused. Hangs and crashes of nphp: none. The 4 tests that epic 20,
+story 6 made pass were found with PHP 8.5.14.

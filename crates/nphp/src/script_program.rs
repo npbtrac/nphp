@@ -416,6 +416,10 @@ pub enum ScriptExpression {
         name_value: Box<ScriptExpression>,
         argument_items: Vec<ScriptExpression>,
         find_kind: FindKind,
+        /// Whether it is a call of one of nphp's own functions as any
+        /// other's, `min(1, 2)`
+        /// ([`crate::value_rules::find_named_number`]).
+        is_named: bool,
         line_number: u32,
     },
     /// `function_exists(<value>)` or `is_callable(<value>)`: `true` or

@@ -5,13 +5,24 @@
 //!
 //! The generator is wyrand (64-bit state, one multiply per number); a
 //! number in a range uses Lemire's method, so no value is more likely
-//! than another.
+//! than another. Once `srand` or `mt_srand` gave a seed, the numbers are
+//! PHP's own for it (`seeded_source.rs`).
+
+use crate::seeded_source::{is_seeded, use_seeded};
 
 /// How many whole numbers there are from `low_value` to `high_value`
 /// (`low_value` <= `high_value`), with 0 for all 2^64 of them: what
 /// [`RandomSource::pick_from`] takes.
 pub fn measure_range(low_value: i64, high_value: i64) -> u64 {
     (high_value.wrapping_sub(low_value) as u64).wrapping_add(1)
+}
+
+/// The seed's next number in a range, as [`RandomSource::pick_random`].
+#[cold]
+#[inline(never)]
+pub fn pick_seeded(low_value: i64, range_size: u64) -> i64 {
+    use_seeded(|seeded_source| seeded_source.pick_from(low_value, range_size))
+        .expect("the script gave a seed")
 }
 
 /// The state of the generator.
@@ -26,6 +37,8 @@ impl RandomSource {
     /// (two requests in the server) differ.
     #[cfg(not(nphp_runtime))]
     pub fn create_seeded() -> RandomSource {
+        // A run starts with no seed, whatever this thread ran before.
+        crate::seeded_source::start_seeded(None, false);
         static SEEDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let clock_nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -58,11 +71,29 @@ impl RandomSource {
         } else {
             (maximum_value, minimum_value)
         };
-        self.pick_from(low_value, measure_range(low_value, high_value))
+        self.pick_random(low_value, measure_range(low_value, high_value))
+    }
+
+    /// What [`RandomSource::create_from_seed`] makes this generator from.
+    #[cfg_attr(not(nphp_runtime), allow(dead_code))]
+    pub fn find_state(&self) -> u64 {
+        self.random_state
+    }
+
+    /// The number `rand` or `mt_rand` gives, from `low_value` on, among
+    /// `range_size` values ([`measure_range`]): the seed's next one, when
+    /// the script gave a seed.
+    #[inline(always)]
+    pub fn pick_random(&mut self, low_value: i64, range_size: u64) -> i64 {
+        if is_seeded() {
+            return pick_seeded(low_value, range_size);
+        }
+        self.pick_from(low_value, range_size)
     }
 
     /// A uniform number from `low_value` on, among `range_size` values
-    /// ([`measure_range`]); 0 stands for all 2^64 of them.
+    /// ([`measure_range`]); 0 stands for all 2^64 of them. A seed changes
+    /// nothing here.
     #[inline(always)]
     pub fn pick_from(&mut self, low_value: i64, range_size: u64) -> i64 {
         if range_size == 0 {

@@ -56,6 +56,7 @@ Zend/tests/match/047.phpt
 Zend/tests/match/match_of_phi_optimization.phpt
 Zend/tests/oct_overflow_char.phpt
 Zend/tests/offset_assign.phpt
+Zend/tests/optimizer/nan_warning_switch.phpt
 Zend/tests/oss_fuzz_447521098.phpt
 Zend/tests/oss_fuzz_64209.phpt
 Zend/tests/php_tag_only.phpt
@@ -80,6 +81,9 @@ ext/opcache/tests/switch_string_free_opt.phpt
 ext/opcache/tests/switch_with_coinciding_targets.phpt
 ext/standard/tests/file/bug35740.phpt
 ext/standard/tests/math/bug30069.phpt
+ext/standard/tests/math/log.phpt
+ext/standard/tests/math/pi_basic.phpt
+ext/standard/tests/math/round_bug71201.phpt
 tests/basic/001.phpt
 tests/basic/006.phpt
 tests/basic/007.phpt

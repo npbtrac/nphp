@@ -232,6 +232,9 @@ pub enum ValueNotice {
     FalseMadeArray,
     /// `$number[0]`: the value as PHP names it.
     NonTextOffset(&'static str),
+    /// A use of a number function that PHP will not have for ever (epic
+    /// 20, story 6): PHP's whole message.
+    DeprecatedUse(&'static str),
 }
 
 impl ValueNotice {
@@ -244,6 +247,7 @@ impl ValueNotice {
             | ValueNotice::TextDecrement
             | ValueNotice::EmptyDecrement
             | ValueNotice::FalseMadeArray
+            | ValueNotice::DeprecatedUse(_)
             | ValueNotice::ZeroNegativePower => E_DEPRECATED,
             _ => E_WARNING,
         }
@@ -298,6 +302,7 @@ impl ValueNotice {
             ),
             ValueNotice::TextDecrement => message_writer
                 .write_str("Decrement on non-numeric string has no effect and is deprecated"),
+            ValueNotice::DeprecatedUse(message_text) => message_writer.write_str(message_text),
             ValueNotice::ZeroNegativePower => {
                 message_writer.write_str("Power of base 0 and negative exponent is deprecated")
             }

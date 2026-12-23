@@ -388,9 +388,9 @@ fn refuse_what_is_not_on_the_list() {
         "nphp: not supported: the function \"strlen()\" (only rand() and the functions the script declares are) in main.php on line 1",
     );
     check_refusal(
-        "rand-one",
-        &[("main.php", "<?php echo rand(1);")],
-        "nphp: not supported: rand() with other than two values in main.php on line 1",
+        "sin",
+        &[("main.php", "<?php echo sin(1);")],
+        "nphp: not supported: the function \"sin()\" (only rand() and the functions the script declares are) in main.php on line 1",
     );
     check_refusal(
         "comment-open",
