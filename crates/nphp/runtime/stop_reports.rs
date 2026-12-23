@@ -36,7 +36,7 @@
 //! it when the text is printed.
 
 use crate::error_handlers::{
-    HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_NONE, HANDLER_TAKEN, find_handler_state,
+    DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_NONE, HANDLER_TAKEN, find_handler_state,
 };
 use crate::native_layout::{
     DATA_ADDRESS, ERROR_LEVEL_ADDRESS, EXIT_STATUS_ADDRESS, FALSE_TAG, INCLUDE_TOP_FIELD, INTEGER_TAG,
@@ -735,10 +735,16 @@ unsafe fn write_notices(output_writer: &mut OutputWriter, place_record: *const u
         let notice_bytes =
             unsafe { core::slice::from_raw_parts(block_bytes.add(entry_offset + 16), notice_length) };
         entry_offset += (16 + notice_length).next_multiple_of(8);
-        // Safety: as this function's contract; the message is a live slice of
-        // the block.
-        let handler_answer = unsafe {
-            call_error_handler(output_writer, notice_level, notice_bytes, place_record, frame_pointer)
+        let is_declined = notice_level & DECLINED_LEVEL_FLAG != 0;
+        let notice_level = notice_level & !DECLINED_LEVEL_FLAG;
+        let handler_answer = if is_declined {
+            HANDLER_NONE
+        } else {
+            // Safety: as this function's contract; the message is a live
+            // slice of the block.
+            unsafe {
+                call_error_handler(output_writer, notice_level, notice_bytes, place_record, frame_pointer)
+            }
         };
         match handler_answer & HANDLER_ANSWER_MASK {
             HANDLER_TAKEN => {}

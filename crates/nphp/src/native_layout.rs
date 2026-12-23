@@ -218,6 +218,10 @@ pub const TEXT_TAG: u8 = 6;
 /// Not a value: the hidden cell of a scope that has made variables by
 /// name (`$$name = ...`), whose payload is where they are kept.
 pub const STORE_TAG: u8 = 7;
+/// Not a value's tag: what a direct call of one of nphp's own functions
+/// gives with the length of the message of why it fails.
+#[allow(dead_code)]
+pub const FAILED_CALL_TAG: u8 = 0x7F;
 
 /// The use count of a string that is never freed: one written in the
 /// script, kept in the program's constant data.
