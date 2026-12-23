@@ -3870,6 +3870,25 @@ fn compare_any_cells(
     }
 }
 
+/// [`jump_equal_step`] on two values that are not plain ones of one kind.
+#[inline(never)]
+fn jump_any_equal(
+    is_identical: bool,
+    (left_cell, right_cell): (&ScriptValue, &ScriptValue),
+    (equal_index, other_index): (u32, u32),
+) -> Option<usize> {
+    let comparison_operator = if is_identical {
+        ComparisonOperator::IsIdentical
+    } else {
+        ComparisonOperator::IsEqual
+    };
+    if compare_any_cells(comparison_operator, left_cell, right_cell)? {
+        return Some(equal_index as usize);
+    }
+    core::hint::cold_path();
+    Some(other_index as usize)
+}
+
 /// Where a [`NumberStep::JumpEqualSlot`] or a
 /// [`NumberStep::JumpEqualConstant`] goes on, on values of any kinds;
 /// `None` when one is a variable with no value, which warns. It is given
@@ -3911,19 +3930,24 @@ fn jump_equal_step(
         _ => return None,
     };
     let left_cell = slot_cells.get(usize::from(left_slot))?;
-    let is_equal =
-        if let (&ScriptValue::FloatNumber(left_float), &ScriptValue::FloatNumber(right_float)) =
-            (left_cell, right_cell)
-        {
+    // Most values compared are plain; strings and values of two kinds go to
+    // a function of their own, so that these need no register saved.
+    let is_equal = match (left_cell, right_cell) {
+        (&ScriptValue::FloatNumber(left_float), &ScriptValue::FloatNumber(right_float)) => {
             left_float == right_float
-        } else {
-            let comparison_operator = if is_identical {
-                ComparisonOperator::IsIdentical
-            } else {
-                ComparisonOperator::IsEqual
-            };
-            compare_any_cells(comparison_operator, left_cell, right_cell)?
-        };
+        }
+        (&ScriptValue::BooleanValue(is_left), &ScriptValue::BooleanValue(is_right)) => {
+            is_left == is_right
+        }
+        (ScriptValue::NullValue, ScriptValue::NullValue) => true,
+        _ => {
+            return jump_any_equal(
+                is_identical,
+                (left_cell, right_cell),
+                (equal_index, other_index),
+            );
+        }
+    };
     // A branch, not a choice of two numbers, which the processor would wait
     // for before it knows the step that comes next.
     if is_equal {
