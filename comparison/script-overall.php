@@ -24,7 +24,7 @@ $default_check = 0;
 $shifted_total = 0;
 $shifted_check = 0;
 if (!function_exists('shift_number')) {
-    function shift_number($given_number, $shift_size) {
+    function shift_number(int $given_number, int $shift_size): int {
         return $given_number + $shift_size;
     }
 }
@@ -126,7 +126,7 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $item_total += isset($item_list['none']) ? 1 : $item_list['none'] ?? 2;
     $item_check += $form_number + 3;
     // Epic 19: a default value used and not, arguments by name, and a
-    // function declared inside an if.
+    // function declared inside an if, with types.
     $step_number = rand(1, 9);
     $default_total += add_step($item_number) + add_step($item_number, $step_number);
     $default_total += add_step(step_number: $form_kind, some_number: $step_number);
@@ -139,7 +139,7 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
 function add_numbers($first_number, $second_number) {
     return $first_number + $second_number;
 }
-function add_step($some_number, $step_number = 3) {
+function add_step(int $some_number, int $step_number = 3): int {
     return $some_number + $step_number;
 }
 function count_down($call_number) {
