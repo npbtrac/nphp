@@ -4463,22 +4463,26 @@ pub fn refuse_own_argument<'value>(
     Ok(())
 }
 
-/// Whether a type as PHP writes it (`?int`, `string|int`) names the
-/// type of this value.
+/// Whether the type of a parameter in [`find_own_parameter`], as PHP
+/// writes it (`?int`, `string|int`), names the type of this value. Their
+/// types start with different letters, so the first one is enough, which
+/// keeps this small in every compiled program.
 fn is_type_named(type_name: &str, value_view: ValueView<'_>) -> bool {
-    let value_type = match value_view {
+    let first_letter = match value_view {
         ValueView::NullValue if type_name.starts_with('?') => return true,
-        ValueView::NullValue => "null",
-        ValueView::BooleanValue(_) => "bool",
-        ValueView::IntegerNumber(_) => "int",
-        ValueView::FloatNumber(_) => "float",
-        ValueView::TextBytes(_) => "string",
-        ValueView::ArrayItems(_) => "array",
+        ValueView::NullValue => b'n',
+        ValueView::BooleanValue(_) => b'b',
+        ValueView::IntegerNumber(_) => b'i',
+        ValueView::FloatNumber(_) => b'f',
+        ValueView::TextBytes(_) => b's',
+        ValueView::ArrayItems(_) => b'a',
     };
-    type_name
-        .trim_start_matches('?')
-        .split('|')
-        .any(|part_name| part_name == value_type)
+    let mut starts_name = true;
+    type_name.bytes().any(|name_byte| {
+        let is_named = starts_name && name_byte == first_letter;
+        starts_name = matches!(name_byte, b'?' | b'|');
+        is_named
+    })
 }
 
 /// `count(value, mode)` and `sizeof(value, mode)` (`function_number` says
