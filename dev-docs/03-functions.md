@@ -92,6 +92,14 @@ echo show_list(items: [1, 2], title: 'two'), "\n"; // two: 20, 2
   the call's own values: a constant can be made after the function is
   declared, and one that doesn't exist stops only the call that needs it,
   inside the function, as in PHP.
+- The parameters a call leaves out before its last value get their default
+  values first, in order, before the type of any is checked, so
+  `f(d: 3, a: 'x')` stops for a constant that `$b` needs and that doesn't
+  exist, not for `$a`'s type. Then all are checked in order, those default
+  values too. Each parameter after the last value gets its default value
+  just before its own check, after the checks of those before it. A
+  parameter that must be given and is not stops the call before any of
+  this. All as in PHP.
 - A parameter with a default value before one with none must be given a
   value all the same. PHP says so with a deprecation when it reads the
   file, and so does nphp.
@@ -113,7 +121,11 @@ of the function's block, which give it one when the call didn't.
 `FillParameter` gives a value written in the script; `StartDefault`, the
 steps that work a value out, and `KeepDefault` do it for the others, and
 keep a value made of constants, when it is no string and no array, for the
-next call. A call of a function known when the script is read puts each value at its
+next call. A function whose types would be checked too early for a call
+that leaves out parameters before its last value has a second start for
+such calls (`skipped_block_items`): the same steps for those parameters
+with no check, then `EnterBody`, which goes on in the function's block. So
+no other call costs more. A call of a function known when the script is read puts each value at its
 parameter's place then, and passes the written default values it leaves
 out, so it costs what a call with no names does. A call of a function
 found by its name checks each name once its value is worked out

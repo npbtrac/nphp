@@ -1526,7 +1526,10 @@ given by name (epic 19, story 1: `default_values.php`; of functions
 declared only in some runs: `conditional_defaults.php` and
 `chosen_functions.php`; of calls whose
 body is copied: `copied_calls.php`; of functions found by their names:
-`found_calls.php` and `named_found_calls.php`), types (epic 19, story 2: `typed_parameters.php`,
+`found_calls.php` and `named_found_calls.php`; of parameters left out
+before the last value: `skipped_defaults.php`), the sides of `*`, `&`,
+`|` and `^` in functions (`turned_sides.php`), an error handler that
+fails inside a copied body (`stopped_copies.php`), types (epic 19, story 2: `typed_parameters.php`,
 `typed_returns.php` and `strict_types.php`; in loops:
 `loop_conversions.php`; arrays written in the script and changed in
 loops and in copied bodies: `kept_lists.php`),
