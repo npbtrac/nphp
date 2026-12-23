@@ -426,6 +426,18 @@ const STOPPED_LINES: &[(&str, &str)] = &[
         "\nFatal error: Uncaught TypeError: Unsupported operand types: array * int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
     (
+        "echo 'xy' & (2 & 1.5);",
+        "\nDeprecated: Implicit conversion from float 1.5 to int loses precision in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: Unsupported operand types: int & string in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$some_value = 'xy' | (3 * [1.5][0] & 1.5);",
+        "\nDeprecated: Implicit conversion from float 4.5 to int loses precision in ROOT/main.php on line 2\n\nDeprecated: Implicit conversion from float 1.5 to int loses precision in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: Unsupported operand types: int | string in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function f() { return ('xy' ^ (2 | 1.5)) . ''; } echo f();",
+        "\nDeprecated: Implicit conversion from float 1.5 to int loses precision in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: Unsupported operand types: int ^ string in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): f()\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
         "$other_list=[1]; echo 1 ** $other_list;",
         "\nFatal error: Uncaught TypeError: Unsupported operand types: int ** array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),

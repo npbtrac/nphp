@@ -4903,6 +4903,26 @@ impl BlockCompiler {
         }
     }
 
+    /// The instruction for `target = left <operation> right`, whose sides
+    /// are compiled, in the order PHP looks at them.
+    fn emit_written_pair(
+        &mut self,
+        pair_operation: PairOperation,
+        (left_value, right_value): (&ScriptExpression, &ScriptExpression),
+        (left_compiled, right_compiled): (CompiledValue, CompiledValue),
+        (line_number, target_slot): (u32, u32),
+    ) {
+        let compiled_sides = turn_sides(
+            pair_operation,
+            (
+                find_side_rank(left_value, left_compiled),
+                find_side_rank(right_value, right_compiled),
+            ),
+            (left_compiled, right_compiled),
+        );
+        self.emit_pair(pair_operation, compiled_sides, line_number, target_slot);
+    }
+
     /// The instruction for `target = left <operation> right`, with the sides
     /// in the order PHP looks at them ([`turn_sides`]).
     fn emit_pair(
@@ -6144,18 +6164,11 @@ impl BlockCompiler {
                     );
                     return;
                 }
-                self.emit_pair(
+                self.emit_written_pair(
                     pair_operation,
-                    turn_sides(
-                        pair_operation,
-                        (
-                            find_side_rank(left_value, left_compiled),
-                            find_side_rank(right_value, right_compiled),
-                        ),
-                        (left_compiled, right_compiled),
-                    ),
-                    line_number,
-                    target_slot,
+                    (left_value, right_value),
+                    (left_compiled, right_compiled),
+                    (line_number, target_slot),
                 );
             }
             ScriptExpression::StepVariable {
@@ -6536,11 +6549,11 @@ impl BlockCompiler {
                         // The two sides are compiled: never again, as each
                         // level of a long chain would double the work.
                         let target_slot = self.allocate_temporary();
-                        self.emit_pair(
+                        self.emit_written_pair(
                             pair_operation,
+                            (left_value, right_value),
                             (left_compiled, right_compiled),
-                            line_number,
-                            target_slot,
+                            (line_number, target_slot),
                         );
                         CompiledValue {
                             value_operand: ValueOperand::SlotValue(target_slot),
