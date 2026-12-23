@@ -72,7 +72,7 @@ use crate::value_rules::{
 
 #[path = "number_steps.rs"]
 mod number_steps;
-use number_steps::{NumberProgramList, mark_number_loops, run_number_steps};
+use number_steps::{NumberProgramList, WholeCastPlace, mark_number_loops, run_number_steps};
 
 /// Why a run stopped early.
 #[derive(Debug)]
@@ -646,6 +646,7 @@ fn prepare_bytecode(
         .chain([ScriptValue::NullValue])
         .collect::<Vec<_>>();
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
+    let mut whole_cast_places = Vec::new();
     let run_block_items = bytecode_program
         .block_items
         .iter()
@@ -687,8 +688,9 @@ fn prepare_bytecode(
                     &bytecode_program.constant_items,
                 );
                 add_known_compares(&mut run_instruction_items, &bytecode_program.constant_items);
-                join_once_read_texts(
-                    &mut run_instruction_items,
+                list_whole_casts(
+                    &mut whole_cast_places,
+                    block_index,
                     instruction_items,
                     &bytecode_program.constant_items,
                     variable_count,
@@ -718,7 +720,10 @@ fn prepare_bytecode(
     PreparedProgram {
         script_program: Rc::new(script_program),
         bytecode_program,
-        number_program_list: NumberProgramList::create_list(run_block_items.len()),
+        number_program_list: NumberProgramList::create_list(
+            run_block_items.len(),
+            whole_cast_places.into_boxed_slice(),
+        ),
         run_block_items,
         direct_call_items,
         light_program,
@@ -2840,25 +2845,6 @@ enum RunInstruction {
         jump_when: bool,
         left_slot: u32,
         constant_index: u32,
-        target_index: u32,
-    },
-    /// `(int)` of a string made just before from `$whole`, which only the
-    /// cast reads (`(int) (string) $whole`, `(int) ($whole . ' pieces')`:
-    /// [`join_once_read_texts`]): with a whole number in the slot, the
-    /// number itself, with no string made, and on past the cast. With
-    /// anything else the string as written; the cast after it runs then.
-    CastWholeText { target_slot: u32, whole_slot: u32 },
-    /// A string joined of up to four parts that only the `===` or `!==`
-    /// after it reads, with another slot ([`join_once_read_texts`]): when
-    /// that slot holds a string, and the parts are strings and whole
-    /// numbers that [`GatheredText`] has room for, they are put together
-    /// on the stack and compared, and the jump after it is done too. Else
-    /// the join as written; the comparison after it runs then.
-    JumpJoinedParts {
-        /// Whether it jumps when the two strings are the same.
-        jumps_on_same: bool,
-        other_slot: u32,
-        part_items: [PartOperand; JOINED_PART_COUNT],
         target_index: u32,
     },
     /// A [`RunInstruction::JoinTextSlot`] whose string only the
@@ -6643,37 +6629,6 @@ impl<'run> ScriptInterpreter<'run> {
                         &self.constant_values[compared_index as usize],
                     ) {
                         go_to_if!(is_true == jump_when, target_index, 1)
-                    }
-                    // The join as it is, then the comparison after it.
-                    go_to_found!(self.run_first_step(block_index, find_next_index!()))
-                }
-                RunInstruction::CastWholeText {
-                    target_slot,
-                    whole_slot,
-                } => {
-                    if let ScriptValue::IntegerNumber(whole_number) =
-                        self.slot_cells[whole_slot as usize]
-                    {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(whole_number));
-                        left_items.next();
-                        go_next!()
-                    }
-                    // The string as it is written, then the cast after it.
-                    go_to_found!(self.run_first_step(block_index, find_next_index!()))
-                }
-                RunInstruction::JumpJoinedParts {
-                    jumps_on_same,
-                    other_slot,
-                    part_items,
-                    target_index,
-                } => {
-                    if let Some(is_same) = compare_joined_parts(
-                        &self.slot_cells,
-                        self.constant_values,
-                        other_slot,
-                        &part_items,
-                    ) {
-                        go_to_if!(is_same == jumps_on_same, target_index, 1)
                     }
                     // The join as it is, then the comparison after it.
                     go_to_found!(self.run_first_step(block_index, find_next_index!()))
@@ -13105,43 +13060,6 @@ fn copy_constant_into(
     *target_cell = copied_value.clone();
 }
 
-/// Whether the string in `other_slot` is all the parts one after the
-/// other, with no string made ([`RunInstruction::JumpJoinedParts`]);
-/// `None` when that slot holds no string, for a part that is no string
-/// and no whole number, and for parts longer than [`GatheredText`] holds.
-#[inline(never)]
-fn compare_joined_parts(
-    slot_cells: &[ScriptValue],
-    constant_values: &[ScriptValue],
-    other_slot: u32,
-    part_items: &[PartOperand; JOINED_PART_COUNT],
-) -> Option<bool> {
-    let Some(ScriptValue::TextString(other_text)) = slot_cells.get(other_slot as usize) else {
-        return None;
-    };
-    let mut gathered_text = GatheredText::default();
-    for part_operand in part_items {
-        if *part_operand == PartOperand::NO_PART {
-            break;
-        }
-        let part_value = match part_operand.find_slot() {
-            Some(slot_index) => slot_cells.get(slot_index as usize),
-            None => constant_values.get(part_operand.find_constant_index()),
-        };
-        let is_gathered = match part_value {
-            Some(ScriptValue::TextString(text_value)) => gathered_text.push_text(text_value),
-            Some(&ScriptValue::IntegerNumber(whole_number)) => {
-                gathered_text.push_number(whole_number)
-            }
-            _ => false,
-        };
-        if !is_gathered {
-            return None;
-        }
-    }
-    Some(gathered_text.find_bytes() == other_text.find_bytes())
-}
-
 /// `'<text>' . $number <operator> '<text>'`, with no string made; `None`
 /// for a right side that is no whole number and a prefix too long.
 #[inline(always)]
@@ -15515,88 +15433,30 @@ fn create_run_block(
     run_instruction_items.into()
 }
 
-/// A string made into a temporary slot that only the step after it reads
-/// ([`find_once_read_texts`]), with that step: `(int)` of a string made
-/// from a whole number ([`RunInstruction::CastWholeText`]), and a join
-/// compared with `===` or `!==` ([`RunInstruction::JumpJoinedParts`]).
-/// The step after stays, for the values the joined step has no way for.
-fn join_once_read_texts(
-    run_instruction_items: &mut [RunInstruction],
+/// Adds a block's [`WholeCastPlace`]s: each `(int)` of a string made just
+/// before from a whole number, into a temporary slot that only the cast
+/// reads ([`find_once_read_texts`], [`find_whole_cast`]). The steps stay
+/// as they are for the interpreter's loop: a step of its own there laid
+/// the loop's code out anew, and `echo-values` of epics 15 and 16, which
+/// have no cast, took 4 to 6% longer.
+fn list_whole_casts(
+    whole_cast_places: &mut Vec<WholeCastPlace>,
+    block_index: usize,
     instruction_items: &[CodeInstruction],
     constant_items: &[ScriptConstant],
     variable_count: u32,
     joined_range: &Range<usize>,
 ) {
     let once_read_items = find_once_read_texts(instruction_items, variable_count);
-    for text_index in joined_range.start..joined_range.end.saturating_sub(1) {
-        if !once_read_items[text_index] {
-            continue;
-        }
-        if let Some(whole_cast) = find_whole_cast(instruction_items, constant_items, text_index) {
-            run_instruction_items[text_index] = RunInstruction::CastWholeText {
-                target_slot: whole_cast.target_slot,
-                whole_slot: whole_cast.whole_slot,
-            };
-            continue;
-        }
-        let (join_slot, part_items) = match instruction_items[text_index] {
-            CodeInstruction::JoinParts {
-                target_slot,
-                part_items,
-            } => (target_slot, part_items),
-            CodeInstruction::JoinValues {
-                target_slot,
-                left_operand,
-                right_operand,
-            } => {
-                let (Some(left_part), Some(right_part)) = (
-                    PartOperand::create_part(left_operand),
-                    PartOperand::create_part(right_operand),
-                ) else {
-                    continue;
-                };
-                let mut part_items = [PartOperand::NO_PART; JOINED_PART_COUNT];
-                part_items[0] = left_part;
-                part_items[1] = right_part;
-                (target_slot, part_items)
-            }
-            _ => continue,
-        };
-        let CodeInstruction::JumpIfCompare {
-            comparison_operator:
-                comparison_operator @ (ComparisonOperator::IsIdentical
-                | ComparisonOperator::NotIdentical),
-            jump_when,
-            left_operand,
-            right_operand,
-            target_index,
-        } = instruction_items[text_index + 1]
-        else {
-            continue;
-        };
-        let join_operand = ValueOperand::SlotValue(join_slot);
-        let other_slot = match (left_operand, right_operand) {
-            (ValueOperand::SlotValue(other_slot), compared_operand)
-            | (compared_operand, ValueOperand::SlotValue(other_slot))
-                if compared_operand == join_operand && other_slot != join_slot =>
-            {
-                other_slot
-            }
-            _ => continue,
-        };
-        // A part that is the slot itself reads the value it had before.
-        if part_items
-            .iter()
-            .any(|part_operand| part_operand.find_slot() == Some(join_slot))
+    let text_range = joined_range.start..joined_range.end.saturating_sub(1);
+    for text_index in text_range {
+        if once_read_items.get(text_index) == Some(&true)
+            && let Some(whole_cast) = find_whole_cast(instruction_items, constant_items, text_index)
+            && let Some(whole_place) =
+                WholeCastPlace::create_place(block_index, text_index, whole_cast)
         {
-            continue;
+            whole_cast_places.push(whole_place);
         }
-        run_instruction_items[text_index] = RunInstruction::JumpJoinedParts {
-            jumps_on_same: (comparison_operator == ComparisonOperator::IsIdentical) == jump_when,
-            other_slot,
-            part_items,
-            target_index,
-        };
     }
 }
 

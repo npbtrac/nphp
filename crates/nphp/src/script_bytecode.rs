@@ -32,7 +32,6 @@ use crate::value_rules::{
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
@@ -5637,10 +5636,13 @@ pub fn find_once_read_texts(
     temporary_start: u32,
 ) -> Vec<bool> {
     let mut once_read_items = vec![false; instruction_items.len()];
-    let mut read_counts: BTreeMap<u32, u32> = BTreeMap::new();
+    // By slot, as long as the highest slot read so far.
+    let mut read_counts: Vec<u32> = Vec::new();
     for (instruction_index, &code_instruction) in instruction_items.iter().enumerate().rev() {
         if let Some(written_slot) = find_written_slot(code_instruction) {
-            let read_count = read_counts.remove(&written_slot).unwrap_or(0);
+            let read_count = read_counts
+                .get_mut(written_slot as usize)
+                .map_or(0, core::mem::take);
             once_read_items[instruction_index] = written_slot >= temporary_start
                 && read_count == 1
                 && matches!(
@@ -5655,7 +5657,11 @@ pub fn find_once_read_texts(
         }
         for value_operand in list_operands(code_instruction).into_iter().flatten() {
             if let ValueOperand::SlotValue(slot_index) = value_operand {
-                *read_counts.entry(slot_index).or_insert(0) += 1;
+                let slot_index = slot_index as usize;
+                if slot_index >= read_counts.len() {
+                    read_counts.resize(slot_index + 1, 0);
+                }
+                read_counts[slot_index] += 1;
             }
         }
     }

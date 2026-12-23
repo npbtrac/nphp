@@ -9,13 +9,14 @@ use super::{
     ArithmeticOperator, CharacterKey, CodeInstruction, ComparedValue, ComparisonOperator,
     MAX_CHAIN_SLOTS, PartOperand, RandomSource, RunInstruction, ScriptValue, SmallStep,
     StepDirection, ValueOperand, add_slot_numbers, add_to_slot, append_known_part,
-    compare_joined_parts, compare_joined_text, compare_present_cells, compare_text_values,
-    compute_all_integers, compute_floats, copy_constant_into, create_jump_mask,
-    create_number_value, divide_number, format_integer, is_jump_taken, join_known_parts,
-    join_number_into, read_character_into, read_character_of, read_digit_text, read_whole_value,
-    take_remainder, write_joined_text, write_known_character,
+    compare_joined_text, compare_present_cells, compare_text_values, compute_all_integers,
+    compute_floats, copy_constant_into, create_jump_mask, create_number_value, divide_number,
+    format_integer, is_jump_taken, join_known_parts, join_number_into, read_character_into,
+    read_character_of, read_digit_text, read_whole_value, take_remainder, write_joined_text,
+    write_known_character,
 };
 use crate::php_messages::NoticeList;
+use crate::script_bytecode::WholeCast;
 use crate::value_rules::{
     CastKind, NumberValue, ValueView, cast_value, is_integer_range, read_first_digits,
 };
@@ -31,9 +32,10 @@ use core::cell::OnceCell;
 enum NumberStep {
     /// Any step that is not one of these: the interpreter's loop runs it.
     LeaveLoop,
-    /// [`RunInstruction::CastWholeText`]: the slot's whole number into the
-    /// target, and on past the cast after it; out of the loop for a slot
-    /// that holds anything else.
+    /// A [`WholeCastPlace`]: the slot's whole number into the target, and
+    /// on past the cast after it; out of the loop for a slot that holds
+    /// anything else, where the interpreter's loop makes the string as it
+    /// is written. Only the wide loop's.
     CopyWholePast {
         target_slot: u16,
         source_slot: u16,
@@ -580,13 +582,52 @@ struct NumberProgram {
 #[derive(Debug)]
 pub(super) struct NumberProgramList {
     block_count: usize,
+    /// In the order of their blocks, then of their steps.
+    whole_cast_places: Box<[WholeCastPlace]>,
     program_items: OnceCell<Box<[OnceCell<NumberProgram>]>>,
 }
 
+/// Where a block has `(int)` of a string made just before from a whole
+/// number, which nothing else reads (`(int) (string) $whole`,
+/// `(int) ($whole . ' pieces')`): the step that makes the string, the
+/// slot of the number and the slot the cast after it writes. The loop of
+/// numbers gives the number itself there, with no string made
+/// ([`NumberStep::CopyWholePast`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct WholeCastPlace {
+    block_index: u32,
+    step_index: u32,
+    target_slot: u16,
+    whole_slot: u16,
+}
+
+impl WholeCastPlace {
+    /// `None` for slots or an index a step of the loop of numbers has no
+    /// room for.
+    pub(super) fn create_place(
+        block_index: usize,
+        step_index: usize,
+        whole_cast: WholeCast,
+    ) -> Option<WholeCastPlace> {
+        let [target_slot, whole_slot] =
+            find_slots([whole_cast.target_slot, whole_cast.whole_slot])?;
+        Some(WholeCastPlace {
+            block_index: u32::try_from(block_index).ok()?,
+            step_index: u32::try_from(step_index).ok()?,
+            target_slot,
+            whole_slot,
+        })
+    }
+}
+
 impl NumberProgramList {
-    pub(super) fn create_list(block_count: usize) -> NumberProgramList {
+    pub(super) fn create_list(
+        block_count: usize,
+        whole_cast_places: Box<[WholeCastPlace]>,
+    ) -> NumberProgramList {
         NumberProgramList {
             block_count,
+            whole_cast_places,
             program_items: OnceCell::new(),
         }
     }
@@ -622,9 +663,21 @@ impl NumberProgramList {
         program_items[block_index].get_or_init(|| {
             let number_range = find_number_range(step_items).unwrap_or_default();
             let first_index = number_range.start as u32;
-            let number_steps = number_range
+            let mut number_steps = number_range
                 .map(|step_index| create_number_step(step_items, step_index, first_index))
-                .collect();
+                .collect::<Box<[NumberStep]>>();
+            for whole_place in &*self.whole_cast_places {
+                // With the cast after it among the steps.
+                if whole_place.block_index as usize == block_index
+                    && let Some(place_index) = whole_place.step_index.checked_sub(first_index)
+                    && (place_index as usize) + 1 < number_steps.len()
+                {
+                    number_steps[place_index as usize] = NumberStep::CopyWholePast {
+                        target_slot: whole_place.target_slot,
+                        source_slot: whole_place.whole_slot,
+                    };
+                }
+            }
             let (is_wide, number_steps) =
                 choose_loop(number_steps, &step_items[first_index as usize..]);
             NumberProgram {
@@ -717,7 +770,6 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
             | RunInstruction::AddConstant { .. }
             | RunInstruction::ArithmeticConstant { .. }
             | RunInstruction::JumpJoinedText { .. }
-            | RunInstruction::JumpJoinedParts { .. }
             | RunInstruction::JumpTwice { .. }
             | RunInstruction::JumpLoopEnd {
                 is_turning: false,
@@ -1351,16 +1403,6 @@ fn find_number_step(
                 second_source,
             }
         }
-        RunInstruction::CastWholeText {
-            target_slot,
-            whole_slot,
-        } => {
-            let [target_slot, source_slot] = find_slots([target_slot, whole_slot])?;
-            NumberStep::CopyWholePast {
-                target_slot,
-                source_slot,
-            }
-        }
         RunInstruction::JumpAlways { target_index } => NumberStep::GoTo {
             next_index: find_index(target_index),
         },
@@ -1582,6 +1624,7 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
     matches!(
         number_step,
         NumberStep::CompareText
+            | NumberStep::CopyWholePast { .. }
             | NumberStep::NotSlot { .. }
             | NumberStep::JoinParts { .. }
             | NumberStep::AppendPart { .. }
@@ -2664,20 +2707,6 @@ fn run_aside_step(
             )?;
             (is_true == jump_when, target_index as usize, own_index + 2)
         }
-        RunInstruction::JumpJoinedParts {
-            jumps_on_same,
-            other_slot,
-            part_items,
-            target_index,
-        } => {
-            let is_same =
-                compare_joined_parts(slot_cells, constant_values, other_slot, &part_items)?;
-            (
-                is_same == jumps_on_same,
-                target_index as usize,
-                own_index + 2,
-            )
-        }
         RunInstruction::JumpTwice {
             first_test,
             second_test,
@@ -3707,7 +3736,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
             NumberStep::CopyWholePast {
                 target_slot,
                 source_slot,
-            } => {
+            } if IS_WIDE => {
                 let copied_number = read_whole!(source_slot);
                 write_whole!(target_slot, copied_number);
                 step_index += 2;
