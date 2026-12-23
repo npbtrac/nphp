@@ -916,12 +916,12 @@ fn emit_block_use(
 /// searches write); the code goes on here otherwise, with rax and rsi as
 /// they were. rcx and rdi are used.
 fn emit_hint_search(assembler: &mut CodeAssembler, found_label: CodeLabel) {
-    const _: () = assert!(NUMBER_HINT_COUNT == 64);
+    const _: () = assert!(NUMBER_HINT_COUNT == 256);
     let other_label = assembler.create_label();
     assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RAX_REGISTER);
     assembler.emit_bytes(&[0x48, 0xC1, 0xE9, 0x06]); // shr rcx, 6
     assembler.emit_bytes(&[0x48, 0x31, 0xF1]); // xor rcx, rsi
-    assembler.emit_bytes(&[0x83, 0xE1, 0x3F]); // and ecx, 63
+    assembler.emit_bytes(&[0x0F, 0xB6, 0xC9]); // movzx ecx, cl
     assembler.emit_bytes(&[0x8B, 0x8C, 0x8B]); // mov ecx, [rbx+rcx*4+disp32]
     assembler.emit_bytes(&NUMBER_HINTS_FIELD.to_le_bytes());
     assembler.emit_base_operation(

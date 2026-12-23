@@ -290,6 +290,43 @@ pub(super) fn write_known_item(
     true
 }
 
+/// `$container[<key>] = <stored>` where the key is a variable or a whole
+/// number written in the script, and the container an array: as
+/// [`write_known_item`].
+#[inline(never)]
+pub(super) fn write_keyed_item(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    (container_slot, key_operand): (u32, ValueOperand),
+    (stored_operand, is_moved): (StoredOperand, bool),
+) -> bool {
+    write_item_at(
+        slot_cells,
+        constant_values,
+        (container_slot, key_operand),
+        (stored_operand.find_operand(), is_moved),
+    )
+}
+
+/// The whole number an array has at a whole-number key written in the
+/// script (`$pair[0]`, `$totals[7]`); `None` for anything else.
+#[inline(never)]
+pub(super) fn read_keyed_number(
+    slot_cells: &[ScriptValue],
+    container_slot: u16,
+    key_number: i64,
+) -> Option<i64> {
+    let ScriptValue::ArrayItems(array_value) = slot_cells.get(usize::from(container_slot))? else {
+        return None;
+    };
+    let array_view = array_value.find_view();
+    let item_place = array_view.find_key_place(ArrayKey::WholeNumber(key_number))?;
+    match array_view.find_place_value(item_place)?.view_value() {
+        ValueView::IntegerNumber(found_number) => Some(found_number),
+        _ => None,
+    }
+}
+
 /// `target = $container[$key]`, as [`read_known_item`].
 #[inline(never)]
 pub(super) fn read_slot_item(

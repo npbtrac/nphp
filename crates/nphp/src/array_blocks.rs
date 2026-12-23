@@ -462,15 +462,43 @@ impl<'array> ArrayView<'array> {
         is_same_text: impl Fn(&KeyText) -> bool,
         find_bytes: impl Fn() -> &'key [u8],
     ) -> Option<usize> {
-        match self.find_header().block_form {
-            LIST_FORM => None,
-            WRITTEN_FORM => self.find_table_place(ArrayKey::TextKey(find_bytes())),
-            _ => self.find_hash_place(key_hash, |key_place| {
+        let block_form = self.find_header().block_form;
+        if block_form == LIST_FORM {
+            return None;
+        }
+        // Where this key was found last in this table, as a whole
+        // number's place is kept ([`Self::find_place_hint`]): used only
+        // when that place has a string key, a value, and this very key.
+        let place_hint = self.find_place_hint(i64::from(key_hash));
+        let hinted_place = place_hint.load(Ordering::Relaxed) as usize;
+        if hinted_place < self.find_header().used_count as usize {
+            // Safety: a place below the count of those used has its key,
+            // its hash and its value; a string's key, with a value, is a
+            // live string.
+            unsafe {
+                if *self.find_hashes().add(hinted_place) & TEXT_KEY_FLAG != 0
+                    && !(*self.find_items().add(hinted_place)).is_unset()
+                {
+                    let held_text = &*(self.find_keys().add(hinted_place) as *const KeyText);
+                    if is_same_text(held_text) || is_same_key(held_text, find_bytes()) {
+                        return Some(hinted_place);
+                    }
+                }
+            }
+        }
+        let found_place = if block_form == WRITTEN_FORM {
+            self.find_table_place(ArrayKey::TextKey(find_bytes()))
+        } else {
+            self.find_hash_place(key_hash, |key_place| {
                 // Safety: the place of a string key, by its hash.
                 let held_text = unsafe { &*(key_place as *const KeyText) };
                 is_same_text(held_text) || is_same_key(held_text, find_bytes())
-            }),
+            })
+        };
+        if let Some(place_index) = found_place {
+            place_hint.store(place_index as u32, Ordering::Relaxed);
         }
+        found_place
     }
 
     #[inline(always)]

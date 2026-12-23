@@ -13,9 +13,9 @@ use super::{
     compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
     count_slot_items, create_jump_mask, create_number_value, divide_number, find_slot_append,
     format_integer, is_jump_taken, join_known_parts, join_number_into, read_character_into,
-    read_character_of, read_digit_text, read_known_item, read_list_number, read_slot_item,
-    read_whole_value, run_item_quickly, take_remainder, write_joined_text, write_known_character,
-    write_known_item,
+    read_character_of, read_digit_text, read_keyed_number, read_known_item, read_list_number,
+    read_slot_item, read_whole_value, run_item_quickly, take_remainder, write_joined_text,
+    write_keyed_item, write_known_character, write_known_item,
 };
 use crate::php_messages::NoticeList;
 use crate::script_bytecode::WholeCast;
@@ -77,6 +77,21 @@ enum NumberStep {
         is_moved: bool,
         container_slot: u16,
         known_key: KnownKey,
+        stored_operand: StoredOperand,
+    },
+    /// `$container[$key] = <stored>`, of an array
+    /// ([`RunInstruction::WriteCharacter`] with a variable as its key).
+    WriteSlotItem {
+        is_moved: bool,
+        container_slot: u16,
+        key_slot: u16,
+        stored_operand: StoredOperand,
+    },
+    /// `$container[<whole number>] = <stored>`, of an array.
+    WriteNumberItem {
+        is_moved: bool,
+        container_slot: u16,
+        key_number: i32,
         stored_operand: StoredOperand,
     },
     /// `target = $container[$key]`, of an array or a string.
@@ -1099,6 +1114,28 @@ fn find_number_step(
             known_key,
             stored_operand,
         },
+        RunInstruction::WriteCharacter {
+            container_slot,
+            character_key,
+            stored_operand,
+            is_moved,
+        } => {
+            let [container_slot] = find_slots([container_slot])?;
+            match character_key {
+                CharacterKey::SlotKey(key_slot) => NumberStep::WriteSlotItem {
+                    is_moved,
+                    container_slot,
+                    key_slot: find_slots([key_slot])?[0],
+                    stored_operand,
+                },
+                CharacterKey::NumberKey(key_number) => NumberStep::WriteNumberItem {
+                    is_moved,
+                    container_slot,
+                    key_number: i32::try_from(key_number).ok()?,
+                    stored_operand,
+                },
+            }
+        }
         RunInstruction::ReadCharacterSlot {
             target_slot,
             container_slot,
@@ -1998,6 +2035,8 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
             | NumberStep::AppendSlot { .. }
             | NumberStep::ReadKnownItem { .. }
             | NumberStep::WriteKnownItem { .. }
+            | NumberStep::WriteSlotItem { .. }
+            | NumberStep::WriteNumberItem { .. }
             | NumberStep::ReadSlotItem { .. }
             | NumberStep::CountSlot { .. }
             | NumberStep::CopyWholePast { .. }
@@ -4699,7 +4738,11 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 container_slot,
                 offset_value,
             } if IS_WIDE => {
-                if !read_character_into(
+                if let Some(found_number) =
+                    read_keyed_number(slot_cells, container_slot, i64::from(offset_value))
+                {
+                    write_whole!(target_slot, found_number);
+                } else if !read_character_into(
                     slot_cells,
                     [u32::from(target_slot), u32::from(container_slot)],
                     i64::from(offset_value),
@@ -4824,6 +4867,42 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     (stored_operand, is_moved),
                 ) {
                     break;
+                }
+            }
+            NumberStep::WriteSlotItem {
+                is_moved,
+                container_slot,
+                key_slot,
+                stored_operand,
+            } if IS_WIDE => {
+                if !write_keyed_item(
+                    slot_cells,
+                    aside_source.constant_values,
+                    (
+                        u32::from(container_slot),
+                        ValueOperand::SlotValue(u32::from(key_slot)),
+                    ),
+                    (stored_operand, is_moved),
+                ) {
+                    run_aside!()
+                }
+            }
+            NumberStep::WriteNumberItem {
+                is_moved,
+                container_slot,
+                key_number,
+                stored_operand,
+            } if IS_WIDE => {
+                if !write_keyed_item(
+                    slot_cells,
+                    aside_source.constant_values,
+                    (
+                        u32::from(container_slot),
+                        ValueOperand::ConstantValue(i64::from(key_number)),
+                    ),
+                    (stored_operand, is_moved),
+                ) {
+                    run_aside!()
                 }
             }
             NumberStep::ReadSlotItem {

@@ -595,6 +595,66 @@ keys hashed once and joins written into the element (improvement 18.2's
 third and sixth points), then interpreter mode's array steps inside the
 loop of numbers, which is the larger half of what is left there.
 
+#### Improvement 18.2 (#240), second round: interpreter mode's elements by a key in its loop, and its code together again
+
+Measured on Dec 23, 2026 on the same machine (the Xeon, PHP 8.5.13 as
+`php -n`, 10 rounds, in turn). "Before" is the first round's table.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-literals.php` | 206 ms, 24,306 KiB | 131 ms (**63.4%**), 2,368 KiB | 118 ms (**57.3%**), 2,052 KiB (8.4%) | 55.8 ms (**27.1%**), 210 KiB | 55.6 ms (**27.1%**), 216 KiB (0.9%) |
+| `list-items.php` | 210 ms, 24,288 KiB | 136 ms (**64.5%**), 2,272 KiB | 136 ms (**64.5%**), 1,890 KiB (7.8%) | 59.4 ms (**28.2%**), 192 KiB | 58.7 ms (**28.0%**), 202 KiB (0.8%) |
+| `table-labels.php` | 166 ms, 24,358 KiB | 108 ms (**66.3%**), 2,366 KiB | 105 ms (**63.1%**), 2,050 KiB (8.4%) | 60.1 ms (**37.0%**), 200 KiB | 63.2 ms (**38.0%**), 208 KiB (0.9%) |
+| `nested-arrays.php` | 180 ms, 24,256 KiB | 201 ms (**110.5%**), 2,360 KiB | 195 ms (**108.6%**), 2,044 KiB (8.4%) | 74.9 ms (**41.2%**), 208 KiB | 67.6 ms (**37.6%**), 214 KiB (0.9%) |
+| `key-checks.php` | 140 ms, 24,346 KiB | 112 ms (**79.0%**), 2,372 KiB | 110 ms (**78.3%**), 1,928 KiB (7.9%) | 57.1 ms (**40.2%**), 196 KiB | 56.6 ms (**40.4%**), 198 KiB (0.8%) |
+| `text-offsets.php` | 232 ms, 24,340 KiB | 120 ms (**53.9%**), 2,412 KiB | 114 ms (**49.2%**), 2,030 KiB (8.3%) | 53.3 ms (**24.0%**), 192 KiB | 54.0 ms (**23.3%**), 200 KiB (0.8%) |
+| `item-counts.php` | 92.1 ms, 24,348 KiB | 79.4 ms (**86.0%**), 2,432 KiB | 75.9 ms (**82.5%**), 2,114 KiB (8.7%) | 34.0 ms (**36.8%**), 356 KiB | 34.5 ms (**37.4%**), 360 KiB (1.5%) |
+| `script-epic-18.php` | 1,148 ms, 24,380 KiB | 960 ms (**83.7%**), 2,592 KiB | 925 ms (**80.6%**), 2,210 KiB (9.1%) | 479 ms (**41.8%**), 516 KiB | 472 ms (**41.1%**), 516 KiB (2.1%) |
+
+**Every part and the whole script still miss their time goals**, but
+for `text-offsets.php`, which is at 49.2% and 23.3% against 50% and
+25%: gaps of the size of the runs' spread (PHP's own time for it moved
+from 222 to 232 ms between the two tables), so neither is called met.
+Every memory goal is met. `php_comparison_test` still fails on
+`script-epic-18.php`'s two times. The whole script runs 14,970
+instructions a turn interpreted and 7,290 compiled (15,900 and 7,360
+before); its goals need about 8,800 and 4,300 on this machine.
+
+What the round did:
+
+- **`$pair[0]` and `$totals[7]` are read in the interpreter's loop of
+  numbers** when the element is a whole number (51 instructions; the
+  step left the loop for the general way before, about 180), and
+  **`$items[$key] = ...` and `$items[3] = ...` are written from it**
+  (265 instructions, 320 before).
+- **The place kept for a whole-number key is kept for a key written in
+  the script too** in interpreter mode (`$item['name']`), by its hash
+  and the array's address, used only where that very key is; and the
+  places are 256, not 64 (1 KiB, 768 bytes more, in both modes, in a
+  compiled program's fixed memory): the 64 were written over by other
+  keys three times in each of this script's turns.
+- **nphp's code that scripts use stands together again**
+  (`used_functions.txt` and `used_runtime_functions.txt` written again
+  by `write_used_functions.py`): the functions added since story 2 of
+  epic 18 were not in the lists, so each held its own 64 KiB of the
+  program's file. Every part holds 310 to 440 KiB less in interpreter
+  mode than before the round, and 240 to 380 KiB less than before
+  improvement 18.1's second round. A compiled program holds what it
+  held, within 10 KiB.
+
+What is left in interpreter mode, by its profile (instructions a turn,
+of 14,970): the loop of numbers itself 4,490 for 130 steps; the four
+changes at the end of a path of keys 2,140 (534 each) and the three
+reads there 900; nine joins 1,880; the three arrays written again 650
+and the steps that finish them 900; six reads by a variable's key 820
+and six by a written key 690; the three writes by a key 800; letting
+go of the arrays made in the turn 680. A path of keys costs about 100
+instructions a key where PHP's costs about 40: the walk keeps its state
+in memory, not in registers, as it serves every kind of key and of
+change at once. That, and a join that writes straight into the element
+it is for, are the next rounds; neither brings interpreter mode to 50%
+alone, and no single piece left is more than a seventh of the whole.
+
 What story 2 of epic 18 changed elsewhere, one build against the other in
 turn (15 runs each): a value may now be an array, so every place that
 lets go of one, reads one or gives one to a function of nphp's asks for
@@ -812,8 +872,8 @@ bring to every script.
    where each of epic 17's lines costs a step: its loop is left for the
    loop of numbers only where a turn starts.
 1. **Arrays** (improvement 18.1, #231): every part of epic 18 misses its
-   time goals, and `script-epic-18.php` its two time limits (83.7%
-   interpreted and 41.8% compiled after improvement 18.2's first round,
+   time goals, and `script-epic-18.php` its two time limits (80.6%
+   interpreted and 41.1% compiled after improvement 18.2's second round,
    on the Xeon; 85.1% and 46.5% after 18.1's second).
    Its first round took the block made and freed for each
    array written again, and for each list emptied, out of both modes;

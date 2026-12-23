@@ -16,7 +16,7 @@ pub type KeyText = TextValue;
 pub use crate::name_hasher::find_process_seed as find_hash_seed;
 
 /// How many places [`find_number_hints`] keeps.
-const NUMBER_HINT_COUNT: usize = 64;
+const NUMBER_HINT_COUNT: usize = 256;
 
 /// Where the places whole-number keys were last found at are kept
 /// ([`crate::array_blocks::ArrayView::find_key_place`]).

@@ -84,7 +84,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = 896;
+pub const HEAP_STATE_SIZE: u32 = 1664;
 /// The heap state's address, which the runtime uses directly.
 pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
 /// The address of the block of the settings the script changed
@@ -179,7 +179,7 @@ pub const HASH_SEED_ADDRESS: u64 = DATA_ADDRESS + HASH_SEED_FIELD as u64;
 /// The places whole-number keys of tables were last found at
 /// (`array_blocks.rs`, since improvement 18.1), 4 bytes each.
 pub const NUMBER_HINTS_FIELD: u32 = HASH_SEED_FIELD + 16;
-pub const NUMBER_HINT_COUNT: usize = 64;
+pub const NUMBER_HINT_COUNT: usize = 256;
 pub const NUMBER_HINTS_ADDRESS: u64 = DATA_ADDRESS + NUMBER_HINTS_FIELD as u64;
 const _: () = assert!(
     NUMBER_HINTS_FIELD + 4 * NUMBER_HINT_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
