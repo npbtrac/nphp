@@ -25,8 +25,8 @@ mod native_arrays;
 mod native_server;
 
 use crate::array_blocks::{
-    ARRAY_KIND, ArrayKey, ArrayView, ELEMENT_COUNT_OFFSET, LIST_FORM, UNCOUNTED_USES, WRITTEN_FORM,
-    WRITTEN_SEED, hash_array_key, is_text_hash,
+    ARRAY_HEADER_SIZE, ARRAY_KIND, ArrayKey, ArrayView, ELEMENT_COUNT_OFFSET, LIST_FORM,
+    NEXT_KEY_OFFSET, UNCOUNTED_USES, WRITTEN_FORM, WRITTEN_SEED, hash_array_key, is_text_hash,
 };
 use crate::array_items::create_table_index;
 use crate::native_layout::{
@@ -4122,6 +4122,8 @@ impl NativeCompiler<'_> {
         let read_label = self.code_assembler.create_label();
         let ready_label = self.code_assembler.create_label();
         let text_label = self.code_assembler.create_label();
+        let plain_label = self.code_assembler.create_label();
+        let counted_label = self.code_assembler.create_label();
         let done_label = self.code_assembler.create_label();
         self.code_assembler
             .emit_compare_byte(cache_field + CELL_TAG_OFFSET, UNSET_TAG);
@@ -4132,7 +4134,9 @@ impl NativeCompiler<'_> {
             .emit_compare_byte(cache_field + CELL_TAG_OFFSET, TEXT_TAG);
         self.code_assembler
             .emit_jump_if(ABOVE_EQUAL_CONDITION, text_label);
-        // Any value but a string or an array: its 16 bytes.
+        // Any value but a string or an array, and a string or an array
+        // the program never frees: its 16 bytes.
+        self.code_assembler.place_label(plain_label);
         self.emit_release_check(target_slot, RAX_REGISTER);
         let assembler = &mut self.code_assembler;
         assembler.emit_load_memory(RAX_REGISTER, cache_field);
@@ -4140,8 +4144,16 @@ impl NativeCompiler<'_> {
         assembler.emit_store_memory(find_cell_field(self.slot_base, target_slot), RAX_REGISTER);
         assembler.emit_store_memory(find_tag_field(self.slot_base, target_slot), RCX_REGISTER);
         assembler.emit_jump(done_label);
-        // A string or an array: counted once more, by the runtime.
+        // A string or an array: counted once more, by the runtime, unless
+        // it has no count (an array written in the script, as most
+        // constants hold).
         assembler.place_label(text_label);
+        assembler.emit_compare_byte(cache_field + CELL_TAG_OFFSET, ARRAY_TAG);
+        assembler.emit_jump_if(ABOVE_CONDITION, counted_label);
+        assembler.emit_load_memory(RAX_REGISTER, cache_field);
+        assembler.emit_bytes(&[0x83, 0x38, 0xFF]); // cmp dword [rax], -1
+        assembler.emit_jump_if(EQUAL_CONDITION, plain_label);
+        assembler.place_label(counted_label);
         assembler.emit_load_effective(RSI_REGISTER, cache_field);
         assembler.emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, target_slot));
         assembler.emit_call_address(NPHP_COPY_VALUE_ADDRESS);
@@ -5741,6 +5753,7 @@ impl NativeCompiler<'_> {
         let stub_label = self.add_runtime_stub(block_index, line_number);
         let assembler = &mut self.code_assembler;
         let tested_label = assembler.create_label();
+        let array_label = assembler.create_label();
         let other_label = assembler.create_label();
         // `true` and `false`, whose tags follow each other, and a whole
         // number, here: a routine that tells every type apart would take
@@ -5751,9 +5764,18 @@ impl NativeCompiler<'_> {
         assembler.emit_bytes(&[0x83, 0xF8, 1]); // cmp eax, 1
         assembler.emit_jump_if(BELOW_EQUAL_CONDITION, tested_label);
         assembler.emit_bytes(&[0x83, 0xF8, INTEGER_TAG - FALSE_TAG]); // cmp eax, imm8
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, array_label);
         assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
         assembler.emit_bytes(&[0x48, 0x83, 0x3F, 0x00]); // cmp qword [rdi], 0
+        assembler.emit_bytes(&[0x0F, 0x95, 0xC0]); // setne al
+        assembler.emit_jump(tested_label);
+        // An array: true when it has an element.
+        assembler.place_label(array_label);
+        assembler.emit_bytes(&[0x83, 0xF8, ARRAY_TAG - FALSE_TAG]); // cmp eax, imm8
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+        assembler.emit_bytes(&[0x48, 0x8B, 0x0F]); // mov rcx, [rdi]
+        assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
+        assembler.emit_bytes(&[0x83, 0x79, ELEMENT_COUNT_OFFSET as u8, 0x00]); // cmp dword [rcx+8], 0
         assembler.emit_bytes(&[0x0F, 0x95, 0xC0]); // setne al
         assembler.emit_jump(tested_label);
         assembler.place_label(other_label);
@@ -6073,6 +6095,63 @@ impl NativeCompiler<'_> {
             }
             self.code_assembler.emit_jump(done_label);
             self.code_assembler.place_label(general_label);
+        }
+        // `(array)` of a whole number, a float or a boolean where the
+        // target holds a list of one such value that nothing else uses,
+        // as a loop that casts on each turn leaves it: that list is
+        // written again, with no block freed and none made.
+        if let (CastKind::ArrayItems, ValueOperand::SlotValue(source_slot)) =
+            (cast_kind, source_operand)
+            && source_slot != target_slot
+        {
+            self.emit_value_check(source_slot, block_index, read_line);
+            let general_label = self.code_assembler.create_label();
+            let source_field = find_cell_field(self.slot_base, source_slot);
+            let source_tag = find_tag_field(self.slot_base, source_slot);
+            let target_field = find_cell_field(self.slot_base, target_slot);
+            let assembler = &mut self.code_assembler;
+            const _: () = assert!(FALSE_TAG + 3 == FLOAT_TAG && LIST_FORM == 0);
+            assembler.emit_load_byte(RCX_REGISTER, source_tag);
+            assembler.emit_bytes(&[0x8D, 0x51, 0u8.wrapping_sub(FALSE_TAG)]); // lea edx, [rcx - FALSE_TAG]
+            assembler.emit_bytes(&[0x83, 0xFA, FLOAT_TAG - FALSE_TAG]); // cmp edx, imm8
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            assembler.emit_compare_byte(target_field + CELL_TAG_OFFSET, ARRAY_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_load_memory(RAX_REGISTER, target_field);
+            // One user, an array (not an object's block), a list.
+            let header_start = 1 | u32::from(ARRAY_KIND) << 8;
+            assembler.emit_bytes(&[0x8B, 0x10]); // mov edx, [rax]
+            assembler.emit_bytes(&[0x48, 0x8B, 0x30]); // mov rsi, [rax]
+            assembler.emit_bytes(&[0x83, 0xFA, 0x01]); // cmp edx, 1
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_bytes(&[0x48, 0xC1, 0xEE, 0x20]); // shr rsi, 32
+            assembler.emit_bytes(&[0x66, 0x81, 0xFE]); // cmp si, imm16
+            assembler.emit_bytes(&((header_start >> 8) as u16).to_le_bytes());
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            // One element, in the first place, and the next key 1.
+            assembler.emit_bytes(&[0x83, 0x78, ELEMENT_COUNT_OFFSET as u8, 0x01]); // cmp dword [rax+8], 1
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_bytes(&[0x48, 0x83, 0x78, NEXT_KEY_OFFSET as u8, 0x01]); // cmp qword [rax+0x18], 1
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            // Its element holds no string and no array to let go of.
+            assembler.emit_bytes(&[
+                0x8B,
+                0x50,
+                (ARRAY_HEADER_SIZE as u32 + CELL_TAG_OFFSET) as u8,
+            ]); // mov edx, [rax+0x28]
+            assembler.emit_bytes(&[0x83, 0xEA, FALSE_TAG]); // sub edx, imm8
+            assembler.emit_bytes(&[0x83, 0xFA, FLOAT_TAG - FALSE_TAG]); // cmp edx, imm8
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            assembler.emit_load_memory(RDX_REGISTER, source_field);
+            assembler.emit_bytes(&[0x48, 0x89, 0x50, ARRAY_HEADER_SIZE as u8]); // mov [rax+0x20], rdx
+            assembler.emit_bytes(&[
+                0x48,
+                0x89,
+                0x48,
+                (ARRAY_HEADER_SIZE as u32 + CELL_TAG_OFFSET) as u8,
+            ]); // mov [rax+0x28], rcx
+            assembler.emit_jump(done_label);
+            assembler.place_label(general_label);
         }
         // A part of a join that is a whole number or a string: itself.
         if let (CastKind::JoinedPart, ValueOperand::SlotValue(source_slot)) =
@@ -8071,6 +8150,18 @@ impl NativeCompiler<'_> {
                     kept_registers: (first_register, second_register),
                     return_label,
                 } => {
+                    // A string or an array that is never freed (one
+                    // written in the script, a constant's) has no count
+                    // to lower: the slot is emptied here, with no call.
+                    let counted_label = assembler.create_label();
+                    assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, ARRAY_TAG);
+                    assembler.emit_jump_if(ABOVE_CONDITION, counted_label);
+                    assembler.emit_load_memory(RDI_REGISTER, cell_field);
+                    assembler.emit_bytes(&[0x83, 0x3F, 0xFF]); // cmp dword [rdi], -1
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, counted_label);
+                    assembler.emit_store_tag(cell_field + CELL_TAG_OFFSET, UNSET_TAG);
+                    assembler.emit_jump(return_label);
+                    assembler.place_label(counted_label);
                     // Two (one may be twice), to keep the stack aligned
                     // for the call.
                     assembler.emit_push(first_register);

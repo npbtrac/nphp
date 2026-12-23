@@ -946,13 +946,18 @@ fn emit_block_use(
 /// searches write); the code goes on here otherwise, with rax and rsi as
 /// they were. rcx and rdi are used.
 fn emit_hint_search(assembler: &mut CodeAssembler, found_label: CodeLabel) {
-    const _: () = assert!(NUMBER_HINT_COUNT == 256);
+    const _: () = assert!(NUMBER_HINT_COUNT == 2048);
     let other_label = assembler.create_label();
     assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RAX_REGISTER);
-    assembler.emit_bytes(&[0x48, 0xC1, 0xE9, 0x06]); // shr rcx, 6
-    assembler.emit_bytes(&[0x48, 0x31, 0xF1]); // xor rcx, rsi
-    assembler.emit_bytes(&[0x0F, 0xB6, 0xC9]); // movzx ecx, cl
-    assembler.emit_bytes(&[0x8B, 0x8C, 0x8B]); // mov ecx, [rbx+rcx*4+disp32]
+    // The place of the block and the key, mixed as `find_place_hint`
+    // mixes them.
+    assembler.emit_bytes(&[0x48, 0xC1, 0xE9, 0x04]); // shr rcx, 4
+    assembler.emit_bytes(&[0x48, 0x89, 0xF7]); // mov rdi, rsi
+    assembler.emit_bytes(&[0x48, 0xC1, 0xE7, 0x05]); // shl rdi, 5
+    assembler.emit_bytes(&[0x48, 0x31, 0xF7]); // xor rdi, rsi
+    assembler.emit_bytes(&[0x48, 0x31, 0xF9]); // xor rcx, rdi
+    assembler.emit_bytes(&[0x81, 0xE1, 0xFF, 0x07, 0x00, 0x00]); // and ecx, 2047
+    assembler.emit_bytes(&[0x0F, 0xB7, 0x8C, 0x4B]); // movzx ecx, word [rbx+rcx*2+disp32]
     assembler.emit_bytes(&NUMBER_HINTS_FIELD.to_le_bytes());
     assembler.emit_base_operation(
         COMPARE_HALF,

@@ -7,16 +7,16 @@
 
 use super::{
     ArithmeticOperator, CharacterKey, CodeInstruction, ComparedValue, ComparisonOperator, KnownKey,
-    MAX_CHAIN_SLOTS, NO_RESULT_SLOT, OffsetReadKind, PartOperand, PathAction, RandomSource,
-    RunInstruction, ScriptValue, SmallStep, StepDirection, StoredOperand, ValueOperand,
-    add_slot_numbers, add_to_slot, append_known_part, append_number, change_path_at,
-    compare_joined_text, compare_present_cells, compare_text_values, compute_all_integers,
-    compute_floats, copy_constant_into, count_slot_items, create_jump_mask, create_number_value,
-    divide_number, find_slot_append, format_integer, is_jump_taken, join_known_parts,
-    join_number_into, read_character_into, read_character_of, read_digit_text, read_keyed_number,
-    read_known_item, read_list_number, read_path_at, read_slot_item, read_whole_value,
-    run_item_quickly, take_remainder, write_joined_text, write_keyed_item, write_known_character,
-    write_known_item,
+    MAX_CHAIN_SLOTS, NO_RESULT_SLOT, OffsetReadKind, PartOperand, PathAction, QuickKey,
+    RandomSource, RunInstruction, ScriptValue, SmallStep, StepDirection, StoredOperand,
+    ValueOperand, add_slot_numbers, add_to_slot, append_known_part, append_number, cast_to_list,
+    change_path_at, change_path_quickly, compare_joined_text, compare_present_cells,
+    compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
+    count_slot_items, create_jump_mask, create_number_value, divide_number, find_slot_append,
+    format_integer, is_jump_taken, join_known_parts, join_number_into, read_character_into,
+    read_character_of, read_digit_text, read_keyed_number, read_known_item, read_list_number,
+    read_path_at, read_path_quickly, read_slot_item, read_whole_value, run_item_quickly,
+    take_remainder, write_joined_text, write_keyed_item, write_known_character, write_known_item,
 };
 use crate::php_messages::NoticeList;
 use crate::script_bytecode::WholeCast;
@@ -146,6 +146,31 @@ enum NumberStep {
     CountSlot {
         target_slot: u16,
         source_slot: u16,
+    },
+    /// `target = count(<value>)` of a value made for it alone, which the
+    /// step lets go of.
+    CountMoved {
+        target_slot: u16,
+        source_slot: u16,
+    },
+    /// [`NumberStep::TakeCached`] into `source_slot`, then
+    /// [`NumberStep::CountMoved`] of it: the constant is counted where it
+    /// is kept, and the slot between them is left alone.
+    CountCached {
+        target_slot: u16,
+        source_slot: u16,
+        cache_index: u32,
+    },
+    /// `target = (array) $source`.
+    CastToList {
+        target_slot: u16,
+        source_slot: u16,
+    },
+    /// A key of the path of the [`NumberStep::ReadPathItem`] or
+    /// [`NumberStep::ChangePathItem`] before it, which reads it: never
+    /// run.
+    PathKey {
+        quick_key: QuickKey,
     },
     RandomFrom {
         target_slot: u16,
@@ -1078,6 +1103,9 @@ fn find_number_step(
     // An index before the first step wraps, to one past them all.
     let find_index = |target_index: u32| target_index.wrapping_sub(first_index);
     let next_index = find_index(step_index as u32 + 1);
+    if let Some(quick_key) = step_items.get(step_index).and_then(QuickKey::create_key) {
+        return Some(NumberStep::PathKey { quick_key });
+    }
     Some(match *step_items.get(step_index)? {
         RunInstruction::ItemStep(_) => {
             if let Some((container_slot, stored_operand, is_moved)) =
@@ -1102,6 +1130,31 @@ fn find_number_step(
                 return Some(NumberStep::FillPlace {
                     is_moved: *is_moved,
                     place_index,
+                    source_slot,
+                });
+            }
+            if let Some(RunInstruction::ItemStep(CodeInstruction::CountItems {
+                target_slot,
+                source_operand: ValueOperand::SlotValue(source_slot),
+                is_moved: true,
+                ..
+            })) = step_items.get(step_index)
+                && let Some([target_slot, source_slot]) = find_slots([*target_slot, *source_slot])
+            {
+                return Some(NumberStep::CountMoved {
+                    target_slot,
+                    source_slot,
+                });
+            }
+            if let Some(RunInstruction::ItemStep(CodeInstruction::CastValue {
+                cast_kind: CastKind::ArrayItems,
+                target_slot,
+                source_operand: ValueOperand::SlotValue(source_slot),
+            })) = step_items.get(step_index)
+                && let Some([target_slot, source_slot]) = find_slots([*target_slot, *source_slot])
+            {
+                return Some(NumberStep::CastToList {
+                    target_slot,
                     source_slot,
                 });
             }
@@ -2095,6 +2148,10 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
             | NumberStep::WriteNumberItem { .. }
             | NumberStep::ReadSlotItem { .. }
             | NumberStep::CountSlot { .. }
+            | NumberStep::CountMoved { .. }
+            | NumberStep::CountCached { .. }
+            | NumberStep::CastToList { .. }
+            | NumberStep::PathKey { .. }
             | NumberStep::CopyWholePast { .. }
             | NumberStep::NotSlot { .. }
             | NumberStep::JoinParts { .. }
@@ -2337,6 +2394,22 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                 _ => return None,
             }
         }
+        NumberStep::TakeCached {
+            target_slot: taken_slot,
+            cache_index,
+        } => match *number_steps.get(next_index)? {
+            NumberStep::CountMoved {
+                target_slot,
+                source_slot,
+            } if source_slot == taken_slot && target_slot != taken_slot => {
+                NumberStep::CountCached {
+                    target_slot,
+                    source_slot,
+                    cache_index,
+                }
+            }
+            _ => return None,
+        },
         NumberStep::ReadSlotItem {
             read_kind: OffsetReadKind::PlainRead,
             target_slot,
@@ -2993,6 +3066,79 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
     number_count >= LEAST_STEPS_TO_LEAVE
 }
 
+/// The key a step of a path is.
+#[inline(always)]
+fn find_path_key(key_step: &NumberStep) -> Option<QuickKey> {
+    match *key_step {
+        NumberStep::PathKey { quick_key } => Some(quick_key),
+        _ => None,
+    }
+}
+
+/// [`read_path_quickly`] for a [`NumberStep::ReadPathItem`], the first of
+/// `path_steps`, with the keys of the steps after it.
+#[inline(never)]
+fn read_number_path(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    path_steps: &[NumberStep],
+) -> bool {
+    let Some((
+        &NumberStep::ReadPathItem {
+            read_kind,
+            key_count,
+            target_slot,
+            container_slot,
+        },
+        later_steps,
+    )) = path_steps.split_first()
+    else {
+        return false;
+    };
+    let Some(key_steps) = later_steps.get(..usize::from(key_count)) else {
+        return false;
+    };
+    read_path_quickly(
+        slot_cells,
+        constant_values,
+        (key_steps, find_path_key),
+        (target_slot, container_slot, read_kind),
+    )
+}
+
+/// [`change_path_quickly`] for a [`NumberStep::ChangePathItem`], the first
+/// of `path_steps`, with the keys of the steps after it.
+#[inline(never)]
+fn change_number_path(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    path_steps: &[NumberStep],
+) -> bool {
+    let Some((
+        &NumberStep::ChangePathItem {
+            is_moved,
+            key_count,
+            container_slot,
+            path_action,
+            stored_operand,
+        },
+        later_steps,
+    )) = path_steps.split_first()
+    else {
+        return false;
+    };
+    let Some(key_steps) = later_steps.get(..usize::from(key_count)) else {
+        return false;
+    };
+    change_path_quickly(
+        slot_cells,
+        constant_values,
+        (key_steps, find_path_key),
+        (container_slot, path_action),
+        (stored_operand, is_moved),
+    )
+}
+
 /// Out of the loop: the old value may be a string to free.
 #[cold]
 #[inline(never)]
@@ -3473,6 +3619,14 @@ fn take_cached(
     ) else {
         return false;
     };
+    // A slot that holds that very array already, as a loop that reads the
+    // constant on each turn leaves it, stays as it is.
+    if let (ScriptValue::ArrayItems(target_array), ScriptValue::ArrayItems(cached_array)) =
+        (&*target_cell, cached_value)
+        && target_array.is_same_block(cached_array)
+    {
+        return true;
+    }
     *target_cell = cached_value.clone();
     true
 }
@@ -4936,6 +5090,12 @@ fn turn_number_steps<const IS_WIDE: bool>(
             } if IS_WIDE => {
                 let key_start = step_index + aside_source.first_index + 1;
                 let key_end = key_start + usize::from(key_count);
+                if let Some(path_steps) = number_steps.get(step_index..)
+                    && read_number_path(slot_cells, aside_source.constant_values, path_steps)
+                {
+                    step_index += 1 + usize::from(key_count);
+                    go_on!();
+                }
                 let Some(path_steps) = aside_source.step_items.get(key_start..key_end) else {
                     break 'step_loop;
                 };
@@ -4963,6 +5123,12 @@ fn turn_number_steps<const IS_WIDE: bool>(
             } if IS_WIDE => {
                 let key_start = step_index + aside_source.first_index + 1;
                 let key_end = key_start + usize::from(key_count);
+                if let Some(path_steps) = number_steps.get(step_index..)
+                    && change_number_path(slot_cells, aside_source.constant_values, path_steps)
+                {
+                    step_index += 1 + usize::from(key_count);
+                    go_on!();
+                }
                 let Some(path_steps) = aside_source.step_items.get(key_start..key_end) else {
                     break 'step_loop;
                 };
@@ -5036,8 +5202,63 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 target_slot,
                 source_slot,
             } if IS_WIDE => {
-                if !count_slot_items(slot_cells, [u32::from(target_slot), u32::from(source_slot)]) {
+                let Some(ScriptValue::ArrayItems(array_value)) =
+                    slot_cells.get(usize::from(source_slot))
+                else {
                     break;
+                };
+                write_whole!(target_slot, array_value.find_view().count_elements() as i64);
+            }
+            NumberStep::CountMoved {
+                target_slot,
+                source_slot,
+            } if IS_WIDE => {
+                let Some(source_cell @ ScriptValue::ArrayItems(_)) =
+                    slot_cells.get_mut(usize::from(source_slot))
+                else {
+                    break;
+                };
+                let ScriptValue::ArrayItems(array_value) =
+                    core::mem::replace(source_cell, ScriptValue::NoValue)
+                else {
+                    break;
+                };
+                write_whole!(target_slot, array_value.find_view().count_elements() as i64);
+            }
+            NumberStep::CountCached {
+                target_slot,
+                source_slot,
+                cache_index,
+            } if IS_WIDE => {
+                // A constant that holds an array, with a slot between that
+                // holds nothing to let go of: counted where it is.
+                if let Some(Some(ScriptValue::ArrayItems(array_value))) =
+                    aside_source.cached_items.get(cache_index as usize)
+                    && let Some(
+                        ScriptValue::NoValue
+                        | ScriptValue::IntegerNumber(_)
+                        | ScriptValue::BooleanValue(_),
+                    ) = slot_cells.get(usize::from(source_slot))
+                {
+                    write_whole!(target_slot, array_value.find_view().count_elements() as i64);
+                    step_index += 2;
+                    go_on!();
+                }
+                if !take_cached(
+                    slot_cells,
+                    aside_source.cached_items,
+                    source_slot,
+                    cache_index,
+                ) {
+                    break;
+                }
+            }
+            NumberStep::CastToList {
+                target_slot,
+                source_slot,
+            } if IS_WIDE => {
+                if !cast_to_list(slot_cells, [u32::from(target_slot), u32::from(source_slot)]) {
+                    run_item!()
                 }
             }
             NumberStep::JumpEqualCharacter {
