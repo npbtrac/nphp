@@ -63,8 +63,9 @@ pub struct ScriptFunction {
     /// What a declaration gives; `None` when no file declares it, so a
     /// call to it stops the script.
     pub function_body: Option<FunctionBody>,
-    /// Whether the code calls it by this name: code that arrives while
-    /// the script runs often only declares functions.
+    /// Whether the code calls it by this name, or may find it by a
+    /// worked-out one for a call that names a parameter of it: code that
+    /// arrives while the script runs often only declares functions.
     pub is_called: bool,
 }
 

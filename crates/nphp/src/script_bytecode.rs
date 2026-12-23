@@ -461,6 +461,12 @@ pub enum CodeInstruction {
     DeclareFunction {
         function_index: u32,
     },
+    /// Goes to `target_index` when the temporary value in `checked_slot`
+    /// isn't an array.
+    JumpUnlessArray {
+        checked_slot: u32,
+        target_index: u32,
+    },
     /// `target = $$name`: the variable of the frame `frame_index` whose
     /// name is the text of `name_operand`. One with no value gives `null`,
     /// with PHP's warning unless `is_quiet` (`$$name ??= ...`).
@@ -1323,15 +1329,8 @@ impl ArgumentPlaces {
 }
 
 impl InlineBody {
-    /// Whether the parameters from `argument_count` on all have a default
-    /// value: a call with that many values can be copied.
-    fn has_defaults_from(&self, argument_count: usize) -> bool {
-        self.default_items
-            .get(argument_count..)
-            .is_none_or(|default_items| !default_items.contains(&InlineDefault::NoValue))
-    }
-
-    /// The same, of the parameters a call with names gives no value. One
+    /// Whether the parameters a call gives no value all have a default
+    /// value: such a call can be copied. One
     /// left out before the last value given must have a written one: a
     /// stack trace shows it.
     fn has_defaults_for(&self, argument_places: &ArgumentPlaces) -> bool {
@@ -1384,6 +1383,13 @@ struct LabelPlace {
 /// How many instructions a body a call copies may have, at most.
 const MAX_INLINE_SIZE: usize = 16;
 
+/// How many functions a call by a worked-out name compares what it found
+/// with, at most.
+const MAX_LOOKED_BODIES: usize = 4;
+/// How many instructions the calls of those before the last may have, at
+/// most: the call's values are worked out in each.
+const MAX_LOOKED_STEPS: usize = 64;
+
 /// The body a call copies, for each function by index.
 fn find_inline_bodies(
     script_program: &ScriptProgram,
@@ -1414,7 +1420,9 @@ fn find_inline_bodies(
                 CodeInstruction::ReturnValue { .. } => true,
                 // An `isset` or `??` of a variable, which a copy could
                 // find set from an earlier turn, isn't copied.
-                CodeInstruction::JumpIfPresent { .. } => false,
+                CodeInstruction::JumpIfPresent { .. } | CodeInstruction::JumpUnlessArray { .. } => {
+                    false
+                }
                 _ if let Some(target_index) = find_jump_target(code_instruction) => {
                     target_index as usize <= instruction_count
                 }
@@ -1849,6 +1857,7 @@ pub fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::JumpIfLess { target_index, .. }
         | CodeInstruction::JumpIfCompare { target_index, .. }
         | CodeInstruction::JumpIfPresent { target_index, .. }
+        | CodeInstruction::JumpUnlessArray { target_index, .. }
         | CodeInstruction::StartDefault { target_index, .. }
         | CodeInstruction::JumpIfValue { target_index, .. } => Some(target_index),
         _ => None,
@@ -2758,6 +2767,46 @@ impl BlockCompiler {
         }
     }
 
+    /// A call of the program's function `function_index`, whose values may
+    /// have names: its body copied here when it can be, else the steps of a
+    /// call.
+    fn compile_known_call(
+        &mut self,
+        function_index: u32,
+        (argument_items, name_items): (&[ScriptExpression], &[ArgumentName]),
+        line_number: u32,
+        target_slot: u32,
+    ) {
+        let argument_places = match &self.called_function_items[function_index as usize] {
+            Some(called_function) if !name_items.is_empty() => {
+                called_function.place_arguments(argument_items.len(), name_items)
+            }
+            // With no names, or a function no file declares: the call stops
+            // before its values.
+            _ => ArgumentPlaces::list_in_order(argument_items.len()),
+        };
+        if self.current_file_index == 0
+            && argument_places.is_complete()
+            && let Some(Some(inline_body)) = self.inline_body_items.get(function_index as usize)
+            && inline_body.has_defaults_for(&argument_places)
+        {
+            let inline_body = inline_body.clone();
+            self.compile_inline_call(
+                &inline_body,
+                (argument_items, &argument_places),
+                line_number,
+                target_slot,
+            );
+            return;
+        }
+        self.compile_call(
+            function_index,
+            (argument_items, &argument_places, name_items),
+            line_number,
+            target_slot,
+        );
+    }
+
     /// A call whose last values have names. The parameters of the program's
     /// own function are known now; those of a function found when the call
     /// runs, or that code from `eval` may declare, then.
@@ -2785,30 +2834,9 @@ impl BlockCompiler {
                     );
                     return;
                 }
-                let argument_places = match &self.called_function_items[*function_index] {
-                    Some(called_function) => {
-                        called_function.place_arguments(argument_items.len(), name_items)
-                    }
-                    // No file declares it: the call stops before its values.
-                    None => ArgumentPlaces::list_in_order(argument_items.len()),
-                };
-                if self.current_file_index == 0
-                    && argument_places.is_complete()
-                    && let Some(Some(inline_body)) = self.inline_body_items.get(*function_index)
-                    && inline_body.has_defaults_for(&argument_places)
-                {
-                    let inline_body = inline_body.clone();
-                    self.compile_inline_call(
-                        &inline_body,
-                        (argument_items, &argument_places),
-                        *line_number,
-                        target_slot,
-                    );
-                    return;
-                }
-                self.compile_call(
+                self.compile_known_call(
                     *function_index as u32,
-                    (argument_items, &argument_places, name_items),
+                    (argument_items, name_items),
                     *line_number,
                     target_slot,
                 );
@@ -2840,6 +2868,16 @@ impl BlockCompiler {
         let callee_slot = self.compile_callee(name_value, FindKind::VariableCall, line_number);
         let own_number = find_own_number(name_value);
         let positional_count = argument_items.len() - name_items.len();
+        let known_jumps = if own_number.is_none() {
+            self.compile_likely_calls(
+                callee_slot,
+                (argument_items, name_items),
+                line_number,
+                target_slot,
+            )
+        } else {
+            Vec::new()
+        };
         let named_index = self.named_call_items.len() as u32;
         self.named_call_items.push(NamedArguments {
             positional_count: positional_count as u32,
@@ -2870,6 +2908,36 @@ impl BlockCompiler {
                 );
             }
         }
+        // An array is counted here; the call is for PHP's error, whose
+        // stack trace shows it.
+        let count_jump = (matches!(own_number, Some(COUNT_FUNCTION | SIZE_FUNCTION))
+            && argument_items.len() == 1
+            && is_own_name_right(COUNT_FUNCTION, positional_count, name_items, 0))
+        .then(|| {
+            let guard_index = self.emit_instruction(
+                CodeInstruction::JumpUnlessArray {
+                    checked_slot: argument_slot,
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            );
+            self.emit_instruction(
+                CodeInstruction::CountItems {
+                    target_slot,
+                    source_operand: ValueOperand::SlotValue(argument_slot),
+                    is_size_name: own_number == Some(SIZE_FUNCTION),
+                    is_moved: true,
+                },
+                create_place(line_number, [0, 0]),
+            );
+            let end_jump = self.emit_instruction(
+                CodeInstruction::JumpTo { target_index: 0 },
+                InstructionPlace::default(),
+            );
+            let call_index = self.instruction_items.len() as u32;
+            self.patch_jump(guard_index, call_index);
+            end_jump
+        });
         self.emit_instruction(
             CodeInstruction::CallNamed {
                 target_slot,
@@ -2880,6 +2948,73 @@ impl BlockCompiler {
             // PHP looks for a value left out once it has the last one.
             create_place(line_number, [last_line, 0]),
         );
+        let end_index = self.instruction_items.len() as u32;
+        for end_jump in known_jumps.into_iter().chain(count_jump) {
+            self.patch_jump(end_jump, end_index);
+        }
+    }
+
+    /// The calls of the functions that the call by name found in
+    /// `callee_slot` may call: those of the program with a parameter for
+    /// each of its names, when they are few. Each runs as any call of that
+    /// function when it is the one found. Gives the jumps to the call's end.
+    fn compile_likely_calls(
+        &mut self,
+        callee_slot: u32,
+        (argument_items, name_items): (&[ScriptExpression], &[ArgumentName]),
+        line_number: u32,
+        target_slot: u32,
+    ) -> Vec<usize> {
+        let mut end_jumps = Vec::new();
+        if argument_items.iter().any(is_changing_variables) {
+            return end_jumps;
+        }
+        let likely_items: Vec<u32> = (0..)
+            .zip(&self.called_function_items)
+            .filter(|(_, called_function)| {
+                called_function.as_ref().is_some_and(|called_function| {
+                    called_function
+                        .place_arguments(argument_items.len(), name_items)
+                        .is_complete()
+                })
+            })
+            .map(|(function_index, _)| function_index)
+            .take(MAX_LOOKED_BODIES + 1)
+            .collect();
+        if likely_items.len() > MAX_LOOKED_BODIES {
+            return end_jumps;
+        }
+        let start_index = self.instruction_items.len();
+        for function_index in likely_items {
+            if self.instruction_items.len() - start_index > MAX_LOOKED_STEPS {
+                break;
+            }
+            let guard_index = self.emit_instruction(
+                CodeInstruction::JumpIfCompare {
+                    comparison_operator: ComparisonOperator::IsIdentical,
+                    jump_when: false,
+                    left_operand: ValueOperand::SlotValue(callee_slot),
+                    right_operand: ValueOperand::ConstantValue(i64::from(function_index)),
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            );
+            let mut branch_start = self.enter_branch();
+            self.compile_known_call(
+                function_index,
+                (argument_items, name_items),
+                line_number,
+                target_slot,
+            );
+            self.leave_branch(&mut branch_start);
+            end_jumps.push(self.emit_instruction(
+                CodeInstruction::JumpTo { target_index: 0 },
+                InstructionPlace::default(),
+            ));
+            let next_index = self.instruction_items.len() as u32;
+            self.patch_jump(guard_index, next_index);
+        }
+        end_jumps
     }
 
     /// The function a call by name calls, found before the call's values
@@ -3636,6 +3771,10 @@ impl BlockCompiler {
                 ..
             }
             | CodeInstruction::StartDefault {
+                target_index: jump_target,
+                ..
+            }
+            | CodeInstruction::JumpUnlessArray {
                 target_index: jump_target,
                 ..
             }
@@ -4567,31 +4706,10 @@ impl BlockCompiler {
                 function_index,
                 argument_items,
                 line_number,
-            } if self.current_file_index == 0
-                && let Some(Some(inline_body)) = self.inline_body_items.get(*function_index)
-                && inline_body.has_defaults_from(argument_items.len()) =>
-            {
-                let inline_body = inline_body.clone();
-                let argument_places = ArgumentPlaces::list_in_order(argument_items.len());
-                self.compile_inline_call(
-                    &inline_body,
-                    (argument_items, &argument_places),
-                    *line_number,
-                    target_slot,
-                );
-            }
-            ScriptExpression::CallFunction {
-                function_index,
-                argument_items,
-                line_number,
             } => {
-                self.compile_call(
+                self.compile_known_call(
                     *function_index as u32,
-                    (
-                        argument_items,
-                        &ArgumentPlaces::list_in_order(argument_items.len()),
-                        &[],
-                    ),
+                    (argument_items, &[]),
                     *line_number,
                     target_slot,
                 );

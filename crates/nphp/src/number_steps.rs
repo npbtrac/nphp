@@ -1201,6 +1201,7 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
                 ..
             }
             | RunInstruction::GeneralStep(CodeInstruction::KeepDefault { .. })
+            | RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray { .. })
             | RunInstruction::JumpLoopEnd {
                 is_turning: false,
                 ..
@@ -3775,6 +3776,17 @@ fn run_aside_step(
                 cache_index,
             );
             (is_kept, target_index as usize, own_index + 1)
+        }
+        // Off when the loop's steps were made ([`find_switch_step`]).
+        RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray {
+            checked_slot,
+            target_index,
+        }) => {
+            let is_array = matches!(
+                slot_cells[checked_slot as usize],
+                ScriptValue::ArrayItems(_)
+            );
+            (!is_array, target_index as usize, own_index + 1)
         }
         // Nothing for a string or an array, which no call keeps.
         RunInstruction::GeneralStep(CodeInstruction::KeepDefault { parameter_slot, .. }) => {

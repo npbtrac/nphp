@@ -18,6 +18,7 @@
 //! or not, so no script can overflow the stack or loop while it is read.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -277,6 +278,10 @@ struct ProgramReader {
     folder_store: FolderStore,
     /// Whether a file has `eval` in it.
     uses_eval: bool,
+    /// The first name that each call by name gives a value
+    /// (`$name(size: 1)`): the functions with such a parameter may be what
+    /// it calls.
+    found_argument_names: BTreeSet<Box<str>>,
     /// Whether the program is code that arrives while the script runs
     /// (from `eval`, or an include with a worked-out path).
     is_eval_code: bool,
@@ -319,6 +324,21 @@ impl ProgramReader {
                     &call_place.file_name,
                     call_place.line_number,
                 ));
+            }
+        }
+        if !self.found_argument_names.is_empty() {
+            for script_function in &mut self.function_items {
+                script_function.is_called |=
+                    script_function
+                        .function_body
+                        .as_ref()
+                        .is_some_and(|function_body| {
+                            self.found_argument_names.iter().any(|argument_name| {
+                                function_body
+                                    .find_parameter(argument_name.as_bytes())
+                                    .is_some()
+                            })
+                        });
             }
         }
         let mut script_scope = self.scope_items.swap_remove(0);
@@ -2344,6 +2364,11 @@ impl<'reader> FileParser<'reader> {
         ) && self.is_mark_next(mark!("("))
         {
             let argument_list = self.parse_argument_list()?;
+            if let Some(first_name) = argument_list.name_items.first() {
+                self.program_reader
+                    .found_argument_names
+                    .insert(first_name.argument_name.as_str().into());
+            }
             inner_value = argument_list.create_found_call(inner_value);
             let key_items = self.parse_key_list()?;
             inner_value = self.read_key_list(inner_value, key_items)?;

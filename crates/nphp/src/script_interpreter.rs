@@ -8515,6 +8515,18 @@ impl<'run> ScriptInterpreter<'run> {
                 }
                 self.check_notices()
             }
+            CodeInstruction::JumpUnlessArray {
+                checked_slot,
+                target_index,
+            } => {
+                if !matches!(
+                    self.slot_cells[checked_slot as usize],
+                    ScriptValue::ArrayItems(_)
+                ) {
+                    *instruction_index = target_index as usize;
+                }
+                Ok(())
+            }
             CodeInstruction::JumpIfPresent {
                 checked_slot,
                 jump_when,

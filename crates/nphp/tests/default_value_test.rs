@@ -1705,3 +1705,105 @@ Stack trace:
         );
     }
 }
+
+/// Calls by name whose names only a few functions have, which are called as
+/// any other function when they are the ones found, and `count` with a name:
+/// PHP's messages, lines and stack traces.
+#[test]
+fn stop_likely_calls() {
+    for (test_name, script_text, output_text) in [
+        (
+            "likely-failing-body",
+            r#"<?php
+function f1($a, $b = 1) { return $a + $b; }
+$n = "f1"; echo $n(b: 2, a: 3), "\n";
+echo $n(b: [1], a: 3);"#,
+            r"5
+
+Fatal error: Uncaught TypeError: Unsupported operand types: int + array in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(4): f1(3, Array)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+",
+        ),
+        (
+            "likely-counted-number",
+            r#"<?php
+echo count(value: [1, 2]), "\n";
+echo count(value:
+ 5);"#,
+            r"2
+
+Fatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, int given in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(3): count(5)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+",
+        ),
+        (
+            "likely-other-name",
+            r#"<?php
+function f1($a, $b = 1) { return $a + $b; } function f2($b) { return $b; }
+$n = "f2"; echo $n(b: 2), "\n";
+echo $n(b: 1,
+ a: 3);"#,
+            r"2
+
+Fatal error: Uncaught Error: Unknown named parameter $a in ROOT/main.php:5
+Stack trace:
+#0 {main}
+  thrown in ROOT/main.php on line 5
+",
+        ),
+        (
+            "likely-left-out",
+            r#"<?php
+function f1($a, $b = 1, $c = 2) { return $a + $b; } function f2($b, $d) { return $b; }
+$n = "f1"; echo $n(1, b: 2), "\n";
+echo $n(b: 1);"#,
+            r"3
+
+Fatal error: Uncaught ArgumentCountError: f1(): Argument #1 ($a) not passed in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(4): f1(NULL, 1)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+",
+        ),
+        (
+            "likely-failing-default",
+            r#"<?php
+function f1($a, $b = 5 % 0) { return $a + $b; }
+$n = "f1"; echo $n(1, b: 2), "\n";
+echo $n(a: 1);"#,
+            r"3
+
+Fatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(4): f1(1)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+",
+        ),
+        (
+            "likely-missing",
+            r#"<?php
+$n = "missing_one"; function f1($a) { return $a; }
+echo $n(a: 1);"#,
+            r"
+Fatal error: Uncaught Error: Call to undefined function missing_one() in ROOT/main.php:3
+Stack trace:
+#0 {main}
+  thrown in ROOT/main.php on line 3
+",
+        ),
+    ] {
+        check_answer(
+            test_name,
+            &[("main.php", script_text)],
+            (FAILURE_EXIT_CODE, output_text, ""),
+        );
+    }
+}
