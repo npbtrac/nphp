@@ -887,14 +887,14 @@ fn refuse_other_forms() {
             "nphp: syntax error: unexpected end of file, expecting \";\" in main.php on line 3\n",
         ),
     );
+    // Braces alone don't make a declaration one of some runs.
     check_answer(
         "function-inside",
-        &[("main.php", "<?php\n{ function f() { } }\n")],
-        (
-            255,
-            "",
-            "nphp: not supported: a function declared inside if, while, for or another function in main.php on line 2\n",
-        ),
+        &[(
+            "main.php",
+            "<?php\necho f();\n{ function f() { return 'in braces'; } }\n",
+        )],
+        (0, "in braces", ""),
     );
     check_answer(
         "declare-exit",

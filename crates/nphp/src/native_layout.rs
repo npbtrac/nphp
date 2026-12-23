@@ -176,6 +176,11 @@ pub const NAME_SITE_SIZE: u32 = 208;
 /// 18), 8 bytes each: 0 until the first table of a run picks them.
 pub const HASH_SEED_FIELD: u32 = MEMORY_LIMIT_FIELD + 104;
 pub const HASH_SEED_ADDRESS: u64 = DATA_ADDRESS + HASH_SEED_FIELD as u64;
+/// The routine of the piece for `eval` that says where a function code
+/// from `eval` declared is declared; 0 until the first `eval`.
+pub const EVAL_PLACE_FIELD: u32 = MEMORY_LIMIT_FIELD + 120;
+pub const EVAL_PLACE_ADDRESS: u64 = DATA_ADDRESS + EVAL_PLACE_FIELD as u64;
+const _: () = assert!(EVAL_PLACE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);

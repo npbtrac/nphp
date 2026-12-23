@@ -29,7 +29,7 @@ use core::fmt::Write;
 use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
 use crate::function_names::{find_table_function, find_table_place};
 use crate::native_layout::{
-    DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_STATE_ADDRESS,
+    DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_STATE_ADDRESS,
     FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, ARRAY_TAG, TEXT_TAG, UNSET_TAG,
 };
 use crate::php_messages::{ReportHead, ThrownClass, write_fatal_report, write_lossy_path};
@@ -546,6 +546,36 @@ pub unsafe extern "C" fn nphp_find_eval_function(name_start: *const u8, name_len
     find_eval_index(lower_name)
 }
 
+/// Where the function code from `eval` declared of this name (any case)
+/// is declared, for the compiled code; nothing is written when there is
+/// none.
+///
+/// # Safety
+/// The name's bytes are readable, and `eval_place` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_find_eval_place(
+    name_start: *const u8,
+    name_length: u64,
+    eval_place: *mut crate::function_names::EvalPlace,
+) {
+    // Safety: the piece for names passes the bytes of a name it holds.
+    let lower_name =
+        unsafe { core::slice::from_raw_parts(name_start, name_length as usize) }.to_ascii_lowercase();
+    let declared_place = find_eval_state().shared_world.borrow().find_eval_place(&lower_name);
+    if let Some((declared_path, declared_line)) = declared_place {
+        // The script stops with it: it is never let go of.
+        let path_bytes = declared_path.into_bytes().leak();
+        // Safety: the caller's place is writable.
+        unsafe {
+            *eval_place = crate::function_names::EvalPlace {
+                path_start: path_bytes.as_ptr(),
+                path_length: path_bytes.len() as u64,
+                declared_line: u64::from(declared_line),
+            };
+        }
+    }
+}
+
 /// The number the compiled code calls a function code from `eval`
 /// declared by (its name in lower case), from 0.
 fn find_eval_index(lower_name: Vec<u8>) -> i64 {
@@ -785,6 +815,7 @@ fn find_eval_state() -> &'static EvalState {
             *state_field = Box::into_raw(eval_state);
             *(EVAL_FIND_ADDRESS as *mut u64) = nphp_find_eval_function as crate::function_names::EvalFindRoutine as usize as u64;
             *(EVAL_CALL_ADDRESS as *mut u64) = nphp_call_eval_function as crate::function_names::EvalCallRoutine as usize as u64;
+            *(EVAL_PLACE_ADDRESS as *mut u64) = nphp_find_eval_place as crate::function_names::EvalPlaceRoutine as usize as u64;
         }
         &**state_field
     }
