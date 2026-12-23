@@ -140,10 +140,10 @@ its name on. An included file's functions already work this way (epic
 
 | Entry | Why it blocks | The way for it | State |
 |---|---|---|---|
-| a function or a class declared inside `if` (`if (!function_exists('name')) { function name() { ... } }`) | the name has a body only in some runs | compiled ahead; the declaration switches it on when it runs | waits for classes |
-| a function or a class declared inside a function | as above | as above | waits for classes |
-| a function or a class declared in a file that is included only in some runs | as above | the `include` switches it on (epic 14 for functions) | waits for classes |
-| two files that declare the same name, of which one is included | the name has two bodies | both compiled; the one whose declaration runs is switched on | waits for classes |
+| a function or a class declared inside `if` (`if (!function_exists('name')) { function name() { ... } }`) | the name has a body only in some runs | compiled ahead; the declaration switches it on when it runs; functions: resolved in epic 19, story 6 (`conditional_functions.php`, `conditional_function_test.rs`: `stop_calls_before_declaration`, `stop_taken_names`) | waits for classes |
+| a function or a class declared inside a function | as above | as above; functions: resolved in epic 19, story 6 (`conditional_functions.php`, `conditional_function_twice.php`, `stop_taken_names`) | waits for classes |
+| a function or a class declared in a file that is included only in some runs | as above | the `include` switches it on (epic 14 for functions); functions: resolved in epic 14, and in epic 19, story 6 (`conditional_functions.php`, `stop_calls_before_declaration`: `included-call`) | waits for classes |
+| two files that declare the same name, of which one is included | the name has two bodies | both compiled; the one whose declaration runs is switched on; functions: resolved in epic 19, story 6 (`conditional_functions.php`, `run_moved_program`, `stop_taken_names`: `files-first`) | waits for classes |
 | a class that extends a class loaded later | the parent is not known when the class is read | the class is linked to its parent when its declaration runs | waits for classes |
 | a class loaded at its first use (autoloading) | the class's file is chosen while running | an include with a worked-out path ([group 1](#group-1-code-that-does-not-exist-yet-when-the-script-is-compiled)) | waits for classes |
 | a constant whose value is worked out while running | the compiler can't know the value | `define` with any value (resolved in epic 15, story 4); `const NAME = value` and class constants come with classes | waits for classes |

@@ -23,7 +23,8 @@ use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
     ArgumentName, ArrayElement, AssignTarget, CombineOperator, FixedKind, FunctionParameter,
     IncludeKind, LogicOperator, MatchArm, NameMap, NamedCall, ScriptConstant, ScriptExpression,
-    ScriptFile, ScriptProgram, ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
+    ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement, SwitchCase, TemplatePart,
+    UnsetScope,
 };
 use crate::value_rules::{
     ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind, ComparisonOperator,
@@ -456,8 +457,9 @@ pub enum CodeInstruction {
         include_kind: IncludeKind,
     },
     /// Switches on a function an included file declares, when its
-    /// `include` runs; stops the script when it is on already (the file
-    /// is included a second time).
+    /// `include` runs, or one declared inside an `if`, a loop or a
+    /// function, when its declaration does; stops the script when its
+    /// name is taken already (the file is included a second time).
     DeclareFunction {
         function_index: u32,
     },
@@ -840,8 +842,9 @@ pub struct BytecodeProgram {
     /// file declares it.
     pub function_block_items: Vec<Option<usize>>,
     /// Whether each function, by index, is on when the script starts: the
-    /// script's own file's are; an included file's are switched on by its
-    /// `include` ([`CodeInstruction::DeclareFunction`]).
+    /// script's own file's are, but for those declared inside an `if`, a
+    /// loop or a function; these, and an included file's, are switched on
+    /// when their declaration runs ([`CodeInstruction::DeclareFunction`]).
     pub function_start_items: Vec<bool>,
     /// The texts outside the tags, for [`CodeInstruction::PrintText`].
     pub text_items: Vec<Vec<u8>>,
@@ -953,18 +956,19 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
     let variable_count = script_program.variable_names.count_names() as u32;
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
     block_compiler.unset_scope = script_program.unset_scope.clone();
-    block_compiler.by_name_function_items = script_program
+    block_compiler.call_target_items = script_program
         .function_items
         .iter()
         .map(|script_function| {
-            // Not on from the start: declared by no file, or by an
-            // included file, which code that arrives can declare too.
-            let is_on_from_start = script_function
-                .function_body
-                .as_ref()
-                .is_some_and(|function_body| function_body.file_index == 0);
-            (script_program.uses_eval && !is_on_from_start)
-                .then(|| script_function.function_name.clone())
+            let call_index = script_function.call_index;
+            let is_on_from_start = script_program.function_items[call_index].is_on_from_start();
+            let is_found_by_name = !is_on_from_start
+                && (script_function.is_contested || script_function.first_name.is_some());
+            CallTarget {
+                function_index: call_index as u32,
+                is_on_from_start,
+                looked_name: is_found_by_name.then(|| script_function.find_first_name().into()),
+            }
         })
         .collect();
     block_compiler.called_function_items = script_program
@@ -1062,12 +1066,7 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
     let function_start_items = script_program
         .function_items
         .iter()
-        .map(|script_function| {
-            script_function
-                .function_body
-                .as_ref()
-                .is_some_and(|function_body| function_body.file_index == 0)
-        })
+        .map(ScriptFunction::is_on_from_start)
         .collect();
     BytecodeProgram {
         block_items,
@@ -1171,10 +1170,8 @@ struct BlockCompiler {
     /// What a call that gives values by name needs of each function, by
     /// index; `None` for one no file declares.
     called_function_items: Vec<Option<CalledFunction>>,
-    /// For each function, by index: its name, when a call to it is a
-    /// call by its name (it is not on from the start, and code that
-    /// arrives while the script runs can declare it).
-    by_name_function_items: Vec<Option<String>>,
+    /// What a call of each function runs, by the function's index.
+    call_target_items: Vec<CallTarget>,
     /// Whether the block being compiled is a function's body.
     is_compiling_body: bool,
     /// [`BytecodeProgram::may_limit_time`], so far.
@@ -1348,6 +1345,18 @@ struct LabelPlace {
     waiting_jumps: Vec<usize>,
 }
 
+/// What a call of a function runs.
+struct CallTarget {
+    /// The function, by index, when the call doesn't look for a name.
+    function_index: u32,
+    /// Whether that function exists from the script's start: whatever
+    /// else declares its name stops the script.
+    is_on_from_start: bool,
+    /// The name, as the script writes it first, when only the moment of
+    /// the call says which function has it.
+    looked_name: Option<Box<str>>,
+}
+
 /// How many instructions a body a call copies may have, at most.
 const MAX_INLINE_SIZE: usize = 16;
 
@@ -1362,7 +1371,7 @@ fn find_inline_bodies(
         .enumerate()
         .map(|(function_index, script_function)| {
             let function_body = script_function.function_body.as_ref()?;
-            if function_body.file_index != 0 || !script_function.is_called {
+            if !script_function.is_on_from_start() || !script_function.is_called {
                 return None;
             }
             let variable_count = function_body.variable_names.count_names() as u32;
@@ -2533,13 +2542,15 @@ impl BlockCompiler {
         match call_expression {
             ScriptExpression::CallFunction {
                 function_index,
+                written_name,
                 argument_items,
                 line_number,
             } => {
-                if let Some(Some(function_name)) = self.by_name_function_items.get(*function_index)
+                if let Some(function_name) =
+                    self.find_looked_name(*function_index, written_name.as_deref())
                 {
                     let name_value = ScriptExpression::ConstantValue(ScriptConstant::TextBytes(
-                        function_name.clone().into_bytes(),
+                        function_name.as_bytes().to_vec(),
                     ));
                     self.compile_found_call(
                         &name_value,
@@ -2549,7 +2560,8 @@ impl BlockCompiler {
                     );
                     return;
                 }
-                let argument_places = match &self.called_function_items[*function_index] {
+                let function_index = self.call_target_items[*function_index].function_index;
+                let argument_places = match &self.called_function_items[function_index as usize] {
                     Some(called_function) => {
                         called_function.place_arguments(argument_items.len(), name_items)
                     }
@@ -2558,7 +2570,8 @@ impl BlockCompiler {
                 };
                 if self.current_file_index == 0
                     && argument_places.is_complete()
-                    && let Some(Some(inline_body)) = self.inline_body_items.get(*function_index)
+                    && let Some(Some(inline_body)) =
+                        self.inline_body_items.get(function_index as usize)
                     && inline_body.has_defaults_for(&argument_places)
                 {
                     let inline_body = inline_body.clone();
@@ -2571,7 +2584,7 @@ impl BlockCompiler {
                     return;
                 }
                 self.compile_call(
-                    *function_index as u32,
+                    function_index,
                     (argument_items, &argument_places, name_items),
                     *line_number,
                     target_slot,
@@ -2786,7 +2799,7 @@ impl BlockCompiler {
             label_place_map: NameMap::default(),
             surely_set_slots: Vec::new(),
             unset_scope: UnsetScope::default(),
-            by_name_function_items: Vec::new(),
+            call_target_items: Vec::new(),
             is_compiling_body: false,
             may_limit_time: false,
         }
@@ -2878,6 +2891,21 @@ impl BlockCompiler {
         self.surely_set_slots.retain(|&set_slot| {
             Some(set_slot) == kept_slot || !unset_scope.may_unset(set_slot as usize)
         });
+    }
+
+    /// The name a call of the function `function_index` looks for when it
+    /// runs, as the call writes it; `None` when what it runs is known, or
+    /// that nothing has the name.
+    fn find_looked_name<'name>(
+        &'name self,
+        function_index: usize,
+        written_name: Option<&'name str>,
+    ) -> Option<&'name str> {
+        let call_target = &self.call_target_items[function_index];
+        if call_target.is_on_from_start {
+            return None;
+        }
+        written_name.or(call_target.looked_name.as_deref())
     }
 
     /// The variables that surely have a value, kept for
@@ -3585,6 +3613,17 @@ impl BlockCompiler {
                 self.find_level(*level_count)
                     .continue_jumps
                     .push(jump_index);
+            }
+            ScriptStatement::DeclareFunction {
+                function_index,
+                line_number,
+            } => {
+                self.emit_instruction(
+                    CodeInstruction::DeclareFunction {
+                        function_index: *function_index as u32,
+                    },
+                    create_place(*line_number, [0, 0]),
+                );
             }
             ScriptStatement::PlaceLabel(label_index) => {
                 // A `goto` may come from where no variable has a value.
@@ -4305,16 +4344,17 @@ impl BlockCompiler {
             }
             ScriptExpression::CallFunction {
                 function_index,
+                written_name,
                 argument_items,
                 line_number,
-            } if let Some(Some(function_name)) =
-                self.by_name_function_items.get(*function_index) =>
+            } if let Some(function_name) =
+                self.find_looked_name(*function_index, written_name.as_deref()) =>
             {
-                // A function only code from `eval` can declare: found by
-                // its name when it is called.
+                // Which function has the name is known only when it is
+                // called.
                 let call_expression = ScriptExpression::CallByName {
                     name_value: Box::new(ScriptExpression::ConstantValue(
-                        ScriptConstant::TextBytes(function_name.clone().into_bytes()),
+                        ScriptConstant::TextBytes(function_name.as_bytes().to_vec()),
                     )),
                     argument_items: argument_items.clone(),
                     find_kind: FindKind::VariableCall,
@@ -4326,8 +4366,11 @@ impl BlockCompiler {
                 function_index,
                 argument_items,
                 line_number,
+                ..
             } if self.current_file_index == 0
-                && let Some(Some(inline_body)) = self.inline_body_items.get(*function_index)
+                && let Some(Some(inline_body)) = self
+                    .inline_body_items
+                    .get(self.call_target_items[*function_index].function_index as usize)
                 && inline_body.has_defaults_from(argument_items.len()) =>
             {
                 let inline_body = inline_body.clone();
@@ -4343,9 +4386,10 @@ impl BlockCompiler {
                 function_index,
                 argument_items,
                 line_number,
+                ..
             } => {
                 self.compile_call(
-                    *function_index as u32,
+                    self.call_target_items[*function_index].function_index,
                     (
                         argument_items,
                         &ArgumentPlaces::list_in_order(argument_items.len()),

@@ -287,14 +287,20 @@ pub fn run_script_program(
     let run_result = script_interpreter
         .print_messages_unplaced()
         .and_then(|()| script_interpreter.run_block(0));
+    let function_switch_items = core::mem::take(&mut script_interpreter.function_switch_items);
     drop(script_interpreter);
     let (mut exit_status, run_result) =
         settle_run_end(run_result, EXIT_SUCCESS, &shared_world, output_sink);
     // The functions for the end run after the script, and after `exit` or
     // an error of PHP's that ended it (epic 16, story 3).
     let run_result = run_result.and_then(|()| {
-        let shutdown_result =
-            run_shutdown_calls(&prepared_program, random_source, output_sink, &shared_world);
+        let shutdown_result = run_shutdown_calls(
+            &prepared_program,
+            function_switch_items,
+            random_source,
+            output_sink,
+            &shared_world,
+        );
         let settled_end = settle_run_end(shutdown_result, exit_status, &shared_world, output_sink);
         exit_status = settled_end.0;
         settled_end.1
@@ -333,10 +339,12 @@ fn settle_run_end(
 }
 
 /// Runs the functions `register_shutdown_function` set, in order, those
-/// they set too; an error that ends one ends them all.
+/// they set too; an error that ends one ends them all. The functions the
+/// script declared (`function_switch_items`) exist in them.
 #[cfg(not(nphp_runtime))]
 fn run_shutdown_calls(
     prepared_program: &PreparedProgram,
+    function_switch_items: Vec<bool>,
     random_source: &mut RandomSource,
     output_sink: &mut dyn OutputWrite,
     shared_world: &Rc<RefCell<SharedWorld>>,
@@ -351,6 +359,7 @@ fn run_shutdown_calls(
         Rc::clone(shared_world),
         create_first_cells(prepared_program),
     );
+    script_interpreter.function_switch_items = function_switch_items;
     let mut call_index = 0;
     loop {
         let Some(shutdown_call) = shared_world.borrow_mut().take_shutdown_call(call_index) else {
@@ -719,7 +728,10 @@ fn prepare_bytecode(
                 bytecode_program.frame_items[code_block.frame_index].variable_count;
             let mut run_instruction_items = create_run_block(
                 instruction_items,
-                variable_count,
+                (
+                    variable_count,
+                    bytecode_program.frame_items[code_block.frame_index].function_index,
+                ),
                 &direct_call_items,
                 joined_range.clone(),
             );
@@ -838,9 +850,6 @@ fn add_light_program(
     light_program.found_entry_items = (0..script_program.function_items.len())
         .map(|function_index| {
             let function_block = bytecode_program.function_block_items[function_index]?;
-            if !bytecode_program.function_start_items[function_index] {
-                return None;
-            }
             let frame_layout = &bytecode_program.frame_items
                 [bytecode_program.block_items[function_block].frame_index];
             if frame_layout.argument_list_slot.is_some()
@@ -889,6 +898,7 @@ fn create_interpreter<'run>(
     let nesting_level = shared_world.borrow().nesting_depth;
     ScriptInterpreter {
         script_program: &prepared_program.script_program,
+        arrived_program: None,
         notice_list: NoticeList::default(),
         pending_message_items: Vec::new(),
         user_message_text: None,
@@ -1431,6 +1441,13 @@ impl SharedWorld {
     /// lower case).
     pub(crate) fn has_eval_function(&self, lower_name: &[u8]) -> bool {
         self.eval_function_map.contains_key(lower_name)
+    }
+
+    /// Where code from `eval` declares the function of this name (in
+    /// lower case), when it did: its path and the line.
+    pub(crate) fn find_eval_place(&self, lower_name: &[u8]) -> Option<(String, u32)> {
+        let (declaring_program, function_index) = self.eval_function_map.get(lower_name)?;
+        find_declared_place(&declaring_program.script_program, *function_index as usize)
     }
 
     /// Whether code from `eval` has declared any function.
@@ -2356,18 +2373,25 @@ pub(crate) fn describe_function_failure(
 /// ([`find_switched_function`]): a map of PHP's 700 names, built by each
 /// interpreter (each `eval`, the functions for the end), cost each one
 /// more than the call.
-fn create_function_name_map(script_program: &ScriptProgram) -> FunctionNames {
+fn create_function_name_map(
+    script_program: &ScriptProgram,
+    function_switch_items: &[bool],
+) -> FunctionNames {
     let mut function_name_map = FunctionNames::default();
     for (function_index, script_function) in script_program.function_items.iter().enumerate() {
-        if script_function.function_body.is_some() {
-            function_name_map.insert(
-                script_function
-                    .function_name
-                    .to_ascii_lowercase()
-                    .into_bytes()
-                    .into(),
-                function_index as i64,
-            );
+        if script_function.function_body.is_none() {
+            continue;
+        }
+        let lower_name = script_function.function_name.to_ascii_lowercase();
+        // One whose name PHP has can't be declared: the name is PHP's.
+        if script_function.is_contested && is_php_function(&lower_name) {
+            continue;
+        }
+        // Of several declarations of a name, the one that ran.
+        if function_switch_items[function_index]
+            || function_name_map.get(lower_name.as_bytes()).is_none()
+        {
+            function_name_map.insert(lower_name.into_bytes().into(), function_index as i64);
         }
     }
     function_name_map
@@ -3336,6 +3360,10 @@ enum RunInstruction {
     /// [`CodeInstruction::PassArgument`]s of a call a
     /// [`RunInstruction::CallDirect`] makes at its FinishCall.
     SkipStep,
+    /// The [`CodeInstruction::StartCall`] of a function that isn't on from
+    /// the script's start, before the [`RunInstruction::CallDirect`] that
+    /// makes the call: stops the script when its declaration has not run.
+    CheckDeclared { function_index: u32 },
     /// The [`CodeInstruction::PassArgument`] of a variable past the
     /// parameters of a call a [`RunInstruction::CallDirect`] makes at its
     /// FinishCall: dropped, after PHP's warning when it has no value.
@@ -4373,11 +4401,13 @@ struct DirectCall {
     /// parameters have default values; those past its
     /// parameters are kept at the frame's end.
     kept_count_slot: Option<u32>,
+    /// Whether it exists from the script's start. A call of any other
+    /// checks its switch first ([`RunInstruction::CheckDeclared`]).
+    is_on_from_start: bool,
 }
 
 /// For each function, by index, what a direct call needs: `None` for a
-/// function no file declares or an included file's, which a call must
-/// check.
+/// function no file declares.
 fn find_direct_calls(
     script_program: &ScriptProgram,
     bytecode_program: &BytecodeProgram,
@@ -4385,9 +4415,6 @@ fn find_direct_calls(
     (0..script_program.function_items.len())
         .map(|function_index| {
             let function_block = bytecode_program.function_block_items[function_index]?;
-            if !bytecode_program.function_start_items[function_index] {
-                return None;
-            }
             let frame_index = bytecode_program.block_items[function_block].frame_index;
             Some(DirectCall {
                 function_block: function_block as u32,
@@ -4397,6 +4424,7 @@ fn find_direct_calls(
                 required_count: bytecode_program
                     .find_required_count(script_program, function_index as u32),
                 kept_count_slot: bytecode_program.frame_items[frame_index].argument_list_slot,
+                is_on_from_start: bytecode_program.function_start_items[function_index],
             })
         })
         .collect()
@@ -4414,6 +4442,9 @@ struct IncludeRecord {
 
 struct ScriptInterpreter<'run> {
     script_program: &'run ScriptProgram,
+    /// The program that runs, when it is code that arrived while the
+    /// script runs: what it declares, the whole script can call.
+    arrived_program: Option<&'run Rc<PreparedProgram>>,
     /// PHP's warnings an operation gave, until they are printed with the
     /// instruction's place.
     notice_list: NoticeList,
@@ -7759,6 +7790,14 @@ impl<'run> ScriptInterpreter<'run> {
                     self.write_by_name(name_operand, source_operand, frame_index)
                 }
                 RunInstruction::SkipStep => go_next!(),
+                RunInstruction::CheckDeclared { function_index } => {
+                    if self.function_switch_items[function_index as usize] {
+                        go_next!()
+                    }
+                    Err(InstructionFailure::CallFailed(
+                        CallFailure::UndefinedFunction,
+                    ))
+                }
                 RunInstruction::CheckArgument { slot_index } => {
                     if matches!(self.slot_cells[slot_index as usize], ScriptValue::NoValue) {
                         let pass_index = find_next_index!() - 1;
@@ -9115,14 +9154,7 @@ impl<'run> ScriptInterpreter<'run> {
                 self.check_messages()
             }
             CodeInstruction::DeclareFunction { function_index } => {
-                let switch_item = &mut self.function_switch_items[function_index as usize];
-                if *switch_item {
-                    return Err(InstructionFailure::CallFailed(
-                        CallFailure::FunctionRedeclared,
-                    ));
-                }
-                *switch_item = true;
-                Ok(())
+                self.declare_function(function_index as usize)
             }
             CodeInstruction::ReturnFromFile { return_operand } => {
                 // The file's variables stay: its value is copied.
@@ -10139,10 +10171,12 @@ impl<'run> ScriptInterpreter<'run> {
         name_view: ValueView<'_>,
         find_kind: FindKind,
     ) -> Result<Option<i64>, InstructionFailure> {
-        let function_name_map = self
-            .function_name_map
-            .take()
-            .unwrap_or_else(|| Box::new(create_function_name_map(self.script_program)));
+        let function_name_map = self.function_name_map.take().unwrap_or_else(|| {
+            Box::new(create_function_name_map(
+                self.script_program,
+                &self.function_switch_items,
+            ))
+        });
         let mut value_buffer = ValueBuffer::default();
         let notice_list = NoticeList::default();
         let found_number = find_named_function(
@@ -10171,6 +10205,48 @@ impl<'run> ScriptInterpreter<'run> {
         })
     }
 
+    /// Switches on a function when its declaration runs; one whose name
+    /// is taken stops the script.
+    #[inline(never)]
+    fn declare_function(&mut self, function_index: usize) -> Result<(), InstructionFailure> {
+        let script_function = &self.script_program.function_items[function_index];
+        let function_name = &script_function.function_name;
+        let is_on = self.function_switch_items[function_index];
+        if script_function.is_contested || is_on || self.arrived_program.is_some() {
+            let lower_name = function_name.to_ascii_lowercase();
+            let shared_world = Rc::clone(&self.shared_world);
+            if let Some(earlier_place) = find_taken_name(self, &shared_world, &lower_name) {
+                return Err(describe_failure(
+                    CallFailure::FunctionRedeclared.find_stop_kind(),
+                    describe_taken_name(function_name, earlier_place),
+                    None,
+                ));
+            }
+            let lower_name: Box<[u8]> = lower_name.into_bytes().into();
+            // Of several declarations of a name, this is the one now.
+            if let Some(function_name_map) = &mut self.function_name_map {
+                function_name_map.insert(lower_name.clone(), function_index as i64);
+            }
+            if let Some(arrived_program) = self.arrived_program {
+                shared_world.borrow_mut().eval_function_map.insert(
+                    lower_name,
+                    (Rc::clone(arrived_program), function_index as u32),
+                );
+            }
+        }
+        self.function_switch_items[function_index] = true;
+        Ok(())
+    }
+
+    /// The index of a function this program declared in another run of
+    /// it, by its name in lower case: it is called as this one's own.
+    fn find_arrived_function(&self, lower_name: &[u8]) -> Option<usize> {
+        let arrived_program = self.arrived_program?;
+        let shared_world = self.shared_world.borrow();
+        let (declaring_program, function_index) = shared_world.eval_function_map.get(lower_name)?;
+        Rc::ptr_eq(declaring_program, arrived_program).then_some(*function_index as usize)
+    }
+
     /// The number of a function the program doesn't have, by its name
     /// (any case), when one can be called: declared by code from `eval`,
     /// or of the program that runs this one's `eval`.
@@ -10186,6 +10262,13 @@ impl<'run> ScriptInterpreter<'run> {
         let lower_name = create_lower_name(bare_name, &mut lower_store);
         if let Some(&function_number) = self.outside_function_map.get(&*lower_name) {
             return Some(function_number);
+        }
+        if let Some(function_index) = self.find_arrived_function(&lower_name) {
+            self.function_switch_items[function_index] = true;
+            if let Some(function_name_map) = &mut self.function_name_map {
+                function_name_map.insert((&*lower_name).into(), function_index as i64);
+            }
+            return Some(function_index as i64);
         }
         let is_found = self.shared_world.borrow().has_eval_function(&lower_name)
             || self
@@ -10433,9 +10516,12 @@ impl<'run> ScriptInterpreter<'run> {
             return None;
         }
         name_bytes.make_ascii_lowercase();
-        let function_name_map = self
-            .function_name_map
-            .get_or_insert_with(|| Box::new(create_function_name_map(self.script_program)));
+        let function_name_map = self.function_name_map.get_or_insert_with(|| {
+            Box::new(create_function_name_map(
+                self.script_program,
+                &self.function_switch_items,
+            ))
+        });
         if let Some(&function_number) = function_name_map.get(name_bytes)
             && self.function_switch_items[function_number as usize]
         {
@@ -10450,7 +10536,7 @@ impl<'run> ScriptInterpreter<'run> {
         {
             return Some(true);
         }
-        (!is_php_bit_function(name_bytes, name_bit)).then_some(false)
+        Some(is_php_bit_function(name_bytes, name_bit))
     }
 
     /// `defined(name)` or `constant(name)` of a constant the script made,
@@ -12800,9 +12886,15 @@ impl<'run> ScriptInterpreter<'run> {
             frame_items: Vec::new(),
             added_level: self.nesting_level,
         });
-        // A function declared again is an error of PHP's compiler, in
-        // the file an include reads: that include is not a frame yet.
-        if matches!(code_instruction, CodeInstruction::DeclareFunction { .. }) {
+        // A function declared again at the top level of a file is an error
+        // of PHP's compiler, in the file an include reads: that include is
+        // not a frame yet.
+        if let CodeInstruction::DeclareFunction { function_index } = code_instruction
+            && self.script_program.function_items[function_index as usize]
+                .function_body
+                .as_ref()
+                .is_some_and(|function_body| function_body.is_top_level)
+        {
             self.add_own_frames(&mut fatal_report, block_index, instruction_index);
             let is_include_frame = fatal_report.frame_items.first().is_some_and(|trace_frame| {
                 ["include(", "include_once(", "require(", "require_once("]
@@ -13073,10 +13165,9 @@ impl<'run> ScriptInterpreter<'run> {
         call_failure: CallFailure,
     ) -> InstructionFailure {
         let (CodeInstruction::StartCall { function_index }
-        | CodeInstruction::FinishCall { function_index, .. }
-        | CodeInstruction::DeclareFunction { function_index }) = code_instruction
+        | CodeInstruction::FinishCall { function_index, .. }) = code_instruction
         else {
-            unreachable!("a call fails at its start or its end, a declaration when it runs");
+            unreachable!("a call fails at its start or its end");
         };
         let script_program = self.script_program;
         let function_name = &script_program.function_items[function_index as usize].function_name;
@@ -13445,6 +13536,7 @@ pub(crate) fn run_eval_in(
             Rc::clone(shared_world),
             slot_cells,
         );
+        nested_interpreter.arrived_program = Some(&prepared_program);
         if let Some(variable_map) = named_values
             && !variable_map.is_empty()
         {
@@ -13456,11 +13548,17 @@ pub(crate) fn run_eval_in(
         let run_result = nested_interpreter.run_block(0);
         let flush_result = nested_interpreter.flush_to_host();
         shared_world.borrow_mut().nesting_depth -= 1;
+        // A run that failed in a function the code called: the code's own
+        // variables are those its first call set aside.
+        let left_cells = match nested_interpreter.call_record_items.first_mut() {
+            Some(first_record) => core::mem::take(&mut first_record.caller_cells),
+            None => core::mem::take(&mut nested_interpreter.slot_cells),
+        };
         (
             run_result,
             flush_result,
             nested_interpreter.file_return_value.take(),
-            core::mem::take(&mut nested_interpreter.slot_cells),
+            left_cells,
             nested_interpreter.named_scope_items.pop(),
         )
     };
@@ -13507,9 +13605,11 @@ pub(crate) fn run_eval_in(
             made_values.push((variable_name.as_bytes().into(), left_value));
         }
     }
-    if !prepared_program.script_program.file_items[0]
-        .declared_function_items
-        .is_empty()
+    if prepared_program
+        .script_program
+        .function_items
+        .iter()
+        .any(|script_function| script_function.function_body.is_some())
     {
         free_declared_steps(shared_world, prepared_program);
     }
@@ -13580,6 +13680,9 @@ pub(crate) fn call_eval_function(
         Rc::clone(shared_world),
         create_first_cells(&prepared_program),
     );
+    nested_interpreter.arrived_program = Some(&prepared_program);
+    // Its declaration ran, which may not be at the top level.
+    nested_interpreter.function_switch_items[function_index as usize] = true;
     let call_result = nested_interpreter.call_function_now(function_index, argument_values);
     let flush_result = nested_interpreter.flush_to_host();
     shared_world.borrow_mut().nesting_depth -= 1;
@@ -13627,35 +13730,8 @@ fn declare_eval_functions(
     for &(function_index, line_number) in &eval_program.file_items[0].declared_function_items {
         let function_name = &eval_program.function_items[function_index].function_name;
         let lower_name = function_name.to_ascii_lowercase();
-        let is_taken = shared_world
-            .borrow()
-            .eval_function_map
-            .contains_key(lower_name.as_bytes())
-            || OWN_FUNCTION_ITEMS
-                .iter()
-                .any(|&(own_name, _)| own_name == lower_name)
-            || is_php_function(&lower_name)
-            || eval_host.find_host_function(lower_name.as_bytes());
-        if is_taken {
-            // PHP's words, with the first declaration's place when it is
-            // the script's or code from `eval`'s.
-            let earlier_function = shared_world
-                .borrow()
-                .eval_function_map
-                .get(lower_name.as_bytes())
-                .cloned();
-            let earlier_place = match earlier_function {
-                Some((earlier_program, earlier_index)) => {
-                    find_declared_place(&earlier_program.script_program, earlier_index as usize)
-                }
-                None => eval_host.find_host_place(lower_name.as_bytes()),
-            };
-            let mut error_message = format!("Cannot redeclare function {function_name}()");
-            if let Some((earlier_path, earlier_line)) = earlier_place {
-                error_message.push_str(&format!(
-                    " (previously declared in {earlier_path}:{earlier_line})"
-                ));
-            }
+        if let Some(earlier_place) = find_taken_name(eval_host, shared_world, &lower_name) {
+            let error_message = describe_taken_name(function_name, earlier_place);
             // An error of PHP's compiler: no frame for this code.
             let mut fatal_report = Box::new(FatalReport::create_static(
                 error_message,
@@ -13677,6 +13753,38 @@ fn declare_eval_functions(
     Ok(())
 }
 
+/// Where the function that has `lower_name` already is declared: one of
+/// code from `eval`, or of `eval_host`'s programs (`None` inside for one
+/// of PHP's own); `None` when nothing has the name.
+fn find_taken_name(
+    eval_host: &mut dyn EvalHost,
+    shared_world: &RefCell<SharedWorld>,
+    lower_name: &str,
+) -> Option<Option<(String, u32)>> {
+    let earlier_place = shared_world.borrow().find_eval_place(lower_name.as_bytes());
+    if earlier_place.is_some() {
+        return Some(earlier_place);
+    }
+    if is_php_function(lower_name) {
+        return Some(None);
+    }
+    eval_host
+        .find_host_function(lower_name.as_bytes())
+        .then(|| eval_host.find_host_place(lower_name.as_bytes()))
+}
+
+/// PHP's words for a declaration of `function_name`, whose name is
+/// taken, with the place of the first one, when it has one.
+fn describe_taken_name(function_name: &str, earlier_place: Option<(String, u32)>) -> String {
+    CallFailure::FunctionRedeclared.create_message(
+        function_name,
+        (0, 0),
+        earlier_place
+            .as_ref()
+            .map(|(earlier_path, earlier_line)| (earlier_path.as_str(), *earlier_line)),
+    )
+}
+
 /// Frees what the functions a program declared don't need, once it ran:
 /// they keep it until the script ends. Nothing is freed when more than
 /// they keep it (its text or its file may run again).
@@ -13688,15 +13796,22 @@ fn free_declared_steps(
 ) {
     let function_map = &mut shared_world.borrow_mut().eval_function_map;
     let script_program = Rc::clone(&prepared_program.script_program);
-    let declared_items: Vec<(Box<[u8]>, u32)> = script_program.file_items[0]
-        .declared_function_items
+    let declared_items: Vec<(Box<[u8]>, u32)> = script_program
+        .function_items
         .iter()
-        .filter_map(|&(function_index, _)| {
-            let lower_name = script_program.function_items[function_index]
+        .filter(|script_function| script_function.function_body.is_some())
+        .filter_map(|script_function| {
+            let lower_name = script_function
                 .function_name
                 .to_ascii_lowercase()
                 .into_bytes()
                 .into_boxed_slice();
+            // Not one other code declared, where this declaration of the
+            // name didn't run.
+            let (declaring_program, _) = function_map.get(&lower_name)?;
+            if !Rc::ptr_eq(declaring_program, &prepared_program) {
+                return None;
+            }
             // They let go of it, so that it can be changed.
             let (_, function_index) = function_map.remove(&lower_name)?;
             Some((lower_name, function_index))
@@ -13761,18 +13876,24 @@ impl EvalHost for ScriptInterpreter<'_> {
     }
 
     fn find_host_function(&mut self, lower_name: &[u8]) -> bool {
-        let function_name_map = self
-            .function_name_map
-            .get_or_insert_with(|| Box::new(create_function_name_map(self.script_program)));
+        let function_name_map = self.function_name_map.get_or_insert_with(|| {
+            Box::new(create_function_name_map(
+                self.script_program,
+                &self.function_switch_items,
+            ))
+        });
         find_switched_function(function_name_map, &self.function_switch_items, lower_name)
             .is_some_and(|function_number| function_number >= 0)
             || self.find_outside_function(lower_name).is_some()
     }
 
     fn find_host_parameter(&mut self, lower_name: &[u8], parameter_name: &[u8]) -> Option<usize> {
-        let function_name_map = self
-            .function_name_map
-            .get_or_insert_with(|| Box::new(create_function_name_map(self.script_program)));
+        let function_name_map = self.function_name_map.get_or_insert_with(|| {
+            Box::new(create_function_name_map(
+                self.script_program,
+                &self.function_switch_items,
+            ))
+        });
         match find_switched_function(function_name_map, &self.function_switch_items, lower_name) {
             Some(function_number) if function_number >= 0 => self.script_program.function_items
                 [function_number as usize]
@@ -13784,14 +13905,17 @@ impl EvalHost for ScriptInterpreter<'_> {
     }
 
     fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)> {
-        let function_name_map = self
-            .function_name_map
-            .get_or_insert_with(|| Box::new(create_function_name_map(self.script_program)));
+        let function_name_map = self.function_name_map.get_or_insert_with(|| {
+            Box::new(create_function_name_map(
+                self.script_program,
+                &self.function_switch_items,
+            ))
+        });
         match find_switched_function(function_name_map, &self.function_switch_items, lower_name) {
             Some(function_number) if function_number >= 0 => {
                 find_declared_place(self.script_program, function_number as usize)
             }
-            _ => None,
+            _ => self.eval_host.as_mut()?.find_host_place(lower_name),
         }
     }
 
@@ -13800,9 +13924,12 @@ impl EvalHost for ScriptInterpreter<'_> {
         lower_name: &[u8],
         argument_values: Vec<ScriptValue>,
     ) -> Result<ScriptValue, InstructionFailure> {
-        let function_name_map = self
-            .function_name_map
-            .get_or_insert_with(|| Box::new(create_function_name_map(self.script_program)));
+        let function_name_map = self.function_name_map.get_or_insert_with(|| {
+            Box::new(create_function_name_map(
+                self.script_program,
+                &self.function_switch_items,
+            ))
+        });
         match find_switched_function(function_name_map, &self.function_switch_items, lower_name) {
             Some(function_number) if function_number >= 0 => {
                 self.call_function_now(function_number as u32, argument_values)
@@ -13894,13 +14021,9 @@ fn find_declared_place(
     script_program: &ScriptProgram,
     function_index: usize,
 ) -> Option<(String, u32)> {
-    script_program.file_items.iter().find_map(|script_file| {
-        script_file
-            .declared_function_items
-            .iter()
-            .find(|(declared_index, _)| *declared_index == function_index)
-            .map(|&(_, declared_line)| (script_file.canonical_path.clone(), declared_line))
-    })
+    let (file_index, declared_line) = script_program.find_declared_spot(function_index)?;
+    let declaring_file = &script_program.file_items[file_index];
+    Some((declaring_file.canonical_path.clone(), declared_line))
 }
 
 /// The parameter of a function code from `eval` declared, by the
@@ -16322,10 +16445,12 @@ fn mark_light_calls(
     }
 }
 
+/// The steps of a block whose frame has `variable_count` variables, in
+/// the body of `running_function`, if any.
 #[inline(never)]
 fn create_run_block(
     instruction_items: &[CodeInstruction],
-    variable_count: u32,
+    (variable_count, running_function): (u32, Option<usize>),
     direct_call_items: &[Option<DirectCall>],
     joined_range: Range<usize>,
 ) -> Box<[RunInstruction]> {
@@ -16413,7 +16538,8 @@ fn create_run_block(
     // they are passed one after the other, at its StartCall, and the
     // PassArgument and FinishCall stay, to explain a failure; nothing
     // jumps to them. When values are worked out between, at its
-    // FinishCall, and the StartCall and PassArguments do nothing.
+    // FinishCall, and the StartCall and PassArguments do nothing. For a
+    // function that a run may not declare, the StartCall is a check.
     let has_direct_calls = direct_call_items.iter().any(Option::is_some);
     for (finish_index, code_instruction) in instruction_items.iter().enumerate() {
         if !has_direct_calls {
@@ -16424,8 +16550,16 @@ fn create_run_block(
             && let Some(found_call) =
                 find_direct_call(instruction_items, finish_index, direct_call, variable_count)
         {
+            // A function that runs is on: its calls of itself look no more.
+            let start_step = if direct_call.is_on_from_start
+                || running_function == Some(function_index as usize)
+            {
+                RunInstruction::SkipStep
+            } else {
+                RunInstruction::CheckDeclared { function_index }
+            };
             if found_call.is_worked_out {
-                run_instruction_items[found_call.start_index] = RunInstruction::SkipStep;
+                run_instruction_items[found_call.start_index] = start_step;
                 for (argument_index, &pass_index) in found_call.pass_indexes
                     [..found_call.pass_count]
                     .iter()
@@ -16453,8 +16587,13 @@ fn create_run_block(
                 }
                 run_instruction_items[call_index] = found_call.direct_instruction;
                 run_instruction_items[finish_index] = found_call.direct_instruction;
-            } else {
+            } else if start_step == RunInstruction::SkipStep {
                 run_instruction_items[found_call.start_index] = found_call.direct_instruction;
+            } else {
+                // The step after it is of the same call, which a check
+                // that fails never reaches.
+                run_instruction_items[found_call.start_index] = start_step;
+                run_instruction_items[found_call.start_index + 1] = found_call.direct_instruction;
             }
         }
     }
@@ -18577,7 +18716,7 @@ mod script_interpreter_tests {
         let joined_range = 0..instruction_items.len();
         let mut run_block = create_run_block(
             instruction_items,
-            variable_count,
+            (variable_count, None),
             direct_call_items,
             joined_range.clone(),
         );

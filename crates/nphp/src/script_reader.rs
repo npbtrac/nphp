@@ -255,12 +255,16 @@ struct ProgramReader {
     /// Each file read so far, by path and the function whose scope
     /// includes it (`None` for the script's).
     file_index_map: NameMap<(String, Option<usize>), usize>,
-    /// Where each declared function's declaration is: its file's path and
-    /// its token, by the function's index. Several scopes that include a
-    /// file read its declarations again, and find them here.
-    /// Where each function is declared: its file, its place in the
-    /// file, and its line.
-    declaration_place_map: NameMap<usize, (String, usize, u32)>,
+    /// The function of each declaration, by its file's path and its
+    /// token: several scopes that include a file read its declarations
+    /// again, and find them here.
+    declaration_index_map: NameMap<(String, usize), usize>,
+    /// The line of each function's declaration, by the function's index;
+    /// `None` when none was read yet.
+    declared_line_items: Vec<Option<u32>>,
+    /// The functions [`ScriptFunction::is_on_from_start`] will say are, by
+    /// the index calls give their name.
+    start_index_map: NameMap<usize, usize>,
     /// The files being read, the script first: an include of one of them
     /// would never end.
     reading_path_items: Vec<String>,
@@ -306,8 +310,9 @@ impl ProgramReader {
     fn finish_program(mut self) -> Result<ScriptProgram, ScriptError> {
         for (script_function, first_call) in self.function_items.iter().zip(&self.first_call_items)
         {
-            if script_function.function_body.is_none()
-                && let Some(call_place) = first_call
+            // One the script declares too, in code that never runs, is
+            // still PHP's.
+            if let Some(call_place) = first_call
                 && is_php_function(&script_function.function_name)
             {
                 return Err(ScriptError::create_error(
@@ -321,6 +326,17 @@ impl ProgramReader {
                 ));
             }
         }
+        let uses_eval = self.uses_eval || self.is_eval_code;
+        for script_function in &mut self.function_items {
+            script_function.is_contested = script_function.is_contested
+                || uses_eval
+                || (script_function.function_body.is_some()
+                    && is_php_function(&script_function.function_name));
+        }
+        for (&name_index, &start_index) in &self.start_index_map {
+            self.function_items[name_index].call_index = start_index;
+            self.function_items[start_index].is_called |= self.function_items[name_index].is_called;
+        }
         let mut script_scope = self.scope_items.swap_remove(0);
         Ok(ScriptProgram {
             file_items: self
@@ -332,7 +348,7 @@ impl ProgramReader {
             function_items: self.function_items,
             finds_variables_by_name: script_scope.finds_variables_by_name,
             unset_scope: script_scope.unset_scope,
-            uses_eval: self.uses_eval || self.is_eval_code,
+            uses_eval,
             shared_slot_items: (self.is_eval_code && !self.reaches_any_variable).then(|| {
                 (0..self.shared_variable_count as u32)
                     .filter(|&slot_index| self.named_shared_items[slot_index as usize])
@@ -348,15 +364,52 @@ impl ProgramReader {
         if let Some(&function_index) = self.function_index_map.get(&lower_name) {
             return function_index;
         }
+        let function_index = self.add_function(function_name);
+        self.function_index_map.insert(lower_name, function_index);
+        function_index
+    }
+
+    /// One more function, with no declaration yet; gives its index.
+    fn add_function(&mut self, function_name: &str) -> usize {
         let function_index = self.function_items.len();
         self.function_items.push(ScriptFunction {
             function_name: function_name.to_string(),
+            first_name: None,
             function_body: None,
             is_called: false,
+            call_index: function_index,
+            is_contested: false,
         });
         self.first_call_items.push(None);
-        self.function_index_map.insert(lower_name, function_index);
+        self.declared_line_items.push(None);
         function_index
+    }
+
+    /// The index of the function the declaration at `declaration_token`
+    /// of the file at `file_path` makes, and whether that declaration was
+    /// read before, for another scope that includes the file. Each
+    /// declaration of one name makes a function of its own.
+    fn find_declared_index(
+        &mut self,
+        function_name: &str,
+        (file_path, declaration_token): (&str, usize),
+    ) -> (usize, bool) {
+        let declaration_key = (file_path.to_string(), declaration_token);
+        if let Some(&function_index) = self.declaration_index_map.get(&declaration_key) {
+            return (function_index, true);
+        }
+        let name_index = self.find_function_index(function_name);
+        let function_index = if self.declared_line_items[name_index].is_none() {
+            name_index
+        } else {
+            let function_index = self.add_function(function_name);
+            self.function_items[name_index].is_contested = true;
+            self.function_items[function_index].is_contested = true;
+            function_index
+        };
+        self.declaration_index_map
+            .insert(declaration_key, function_index);
+        (function_index, false)
     }
 
     /// Reads one file and the files it includes; gives its index.
@@ -390,6 +443,7 @@ impl ProgramReader {
             file_index,
             nesting_depth: self.reading_path_items.len() as u32,
             block_depth: 0,
+            brace_depth: 0,
             running_function: None,
             control_scope: ControlScope::default(),
             label_count: 0,
@@ -529,6 +583,9 @@ struct FileParser<'reader> {
     nesting_depth: u32,
     /// How deep the parser is in the blocks of `if`, `while` and `for`.
     block_depth: u32,
+    /// How many of those blocks, from the outermost, are only braces
+    /// (`{ ... }`): what they declare is still at the file's top level.
+    brace_depth: u32,
     /// The name of the function whose body the parser is in, as its
     /// declaration writes it.
     running_function: Option<String>,
@@ -800,9 +857,12 @@ impl<'reader> FileParser<'reader> {
             TokenKind::PunctuationMark(mark!("{")) => {
                 self.skip_token();
                 self.enter_nesting(source_token.line_number)?;
+                let is_only_braces = self.brace_depth == self.block_depth;
+                self.brace_depth += u32::from(is_only_braces);
                 self.block_depth += 1;
                 self.add_statements(ListEnd::CloseBrace, statement_list)?;
                 self.block_depth -= 1;
+                self.brace_depth -= u32::from(is_only_braces);
                 self.leave_nesting();
                 Ok(())
             }
@@ -840,7 +900,7 @@ impl<'reader> FileParser<'reader> {
                     && !self.peek_next_token().is_mark(mark!("(")) =>
             {
                 self.skip_token();
-                self.parse_function_declaration(source_token.line_number)?;
+                statement_list.extend(self.parse_function_declaration(source_token.line_number)?);
                 Ok(())
             }
             TokenKind::NameWord(_) if word_kind == word!("return") => {
@@ -1136,6 +1196,21 @@ impl<'reader> FileParser<'reader> {
     /// The statement after `if (...)`, `else` or a loop's head: a block in
     /// braces, or one statement without.
     fn parse_body(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
+        // A declaration is not a statement: PHP reads the start of a
+        // closure here.
+        let next_token = self.peek_next_token();
+        if self.peek_token().word_kind == word!("function")
+            && let TokenKind::NameWord(_) = &next_token.token_kind
+        {
+            return Err(self.create_error(
+                ErrorKind::SyntaxMistake,
+                format!(
+                    "unexpected {}, expecting \"(\"",
+                    describe_token(&next_token.token_kind)
+                ),
+                next_token.line_number,
+            ));
+        }
         self.block_depth += 1;
         let mut statement_list = Vec::new();
         self.parse_statement(&mut statement_list)?;
@@ -3234,12 +3309,17 @@ impl<'reader> FileParser<'reader> {
         Ok(Some(file_index))
     }
 
-    /// After `function`: `name($first, $second) { ... }`, at the top level
-    /// of a file. The script's own functions exist from its start; an
-    /// included file's, from the moment its `include` runs.
-    fn parse_function_declaration(&mut self, line_number: u32) -> Result<(), ScriptError> {
+    /// After `function`: `name($first, $second) { ... }`. At the top level
+    /// of a file, the script's own functions exist from its start, and an
+    /// included file's from the moment its `include` runs. Anywhere else
+    /// (in an `if`, a loop, a function), it gives the statement from
+    /// which the function exists.
+    fn parse_function_declaration(
+        &mut self,
+        line_number: u32,
+    ) -> Result<Option<ScriptStatement>, ScriptError> {
         let name_token = self.peek_token();
-        let declaration_place = (self.file_path.to_string(), self.token_offset, line_number);
+        let declaration_token = self.token_offset;
         let function_name = match &name_token.token_kind {
             TokenKind::PunctuationMark(mark!("&")) => {
                 return Err(self.create_error(
@@ -3263,59 +3343,23 @@ impl<'reader> FileParser<'reader> {
             }
         };
         self.skip_token();
-        if self.block_depth > 0 || self.running_function.is_some() {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                "a function declared inside if, while, for or another function".to_string(),
-                line_number,
-            ));
-        }
-        let function_index = self.program_reader.find_function_index(&function_name);
-        // The same declaration, read again for another scope that includes
-        // its file, is the same function.
-        let earlier_place = self
+        self.check_declared_name(&function_name, line_number)?;
+        let is_top_level = self.block_depth == self.brace_depth && self.running_function.is_none();
+        let is_on_from_start = is_top_level && self.file_index == 0;
+        let (function_index, is_read_again) = self
             .program_reader
-            .declaration_place_map
-            .get(&function_index);
-        let is_read_again = earlier_place.is_some_and(|(earlier_path, earlier_offset, _)| {
-            (earlier_path, *earlier_offset) == (&declaration_place.0, declaration_place.1)
-        });
-        if let Some((earlier_path, _, _)) = earlier_place
-            && !is_read_again
-            && *earlier_path != declaration_place.0
-        {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                format!("the function {function_name}() declared in two files"),
-                line_number,
-            ));
+            .find_declared_index(&function_name, (self.file_path, declaration_token));
+        if is_on_from_start {
+            self.start_function(&function_name, function_index, line_number)?;
         }
-        if (earlier_place.is_some() && !is_read_again) || is_php_function(&function_name) {
-            // PHP's words: a function of the script was declared at its
-            // first place; one of PHP's own, nowhere.
-            let earlier_text = match earlier_place {
-                Some((earlier_path, _, earlier_line)) if !is_read_again => format!(
-                    " (previously declared in {}:{earlier_line})",
-                    find_canonical_path(earlier_path)
-                ),
-                _ => String::new(),
-            };
-            return Err(self.create_error(
-                ErrorKind::DeclarationMistake,
-                format!("Cannot redeclare function {function_name}(){earlier_text}"),
-                line_number,
-            ));
+        self.program_reader.declared_line_items[function_index] = Some(line_number);
+        if is_top_level {
+            self.declared_function_items
+                .push((function_index, line_number));
         }
-        self.program_reader
-            .declaration_place_map
-            .insert(function_index, declaration_place);
-        self.declared_function_items
-            .push((function_index, line_number));
         // `__FUNCTION__` in a default value is this function's name.
-        self.running_function = Some(function_name.to_string());
-        let parameter_result = self.parse_parameter_list();
-        self.running_function = None;
-        let (parameter_names, parameter_items) = parameter_result?;
+        let outer_function = self.running_function.replace(function_name.to_string());
+        let (parameter_names, parameter_items) = self.parse_parameter_list()?;
         if self.peek_token().is_mark(mark!(":")) {
             return Err(self.create_error(
                 ErrorKind::NotSupported,
@@ -3333,13 +3377,12 @@ impl<'reader> FileParser<'reader> {
             function_scope.variable_names.add_name(parameter_name);
         }
         self.program_reader.scope_items.push(function_scope);
-        self.running_function = Some(function_name.to_string());
         let outer_scope = core::mem::take(&mut self.control_scope);
         let body_result = self
             .parse_statement_list(ListEnd::CloseBrace)
             .and_then(|statement_list| self.check_labels().map(|()| statement_list));
         self.control_scope = outer_scope;
-        self.running_function = None;
+        self.running_function = outer_function;
         let mut function_scope = self
             .program_reader
             .scope_items
@@ -3347,14 +3390,25 @@ impl<'reader> FileParser<'reader> {
             .expect("the function's scope was pushed");
         let statement_list = body_result?;
         self.leave_nesting();
+        let declare_statement = (!is_top_level).then_some(ScriptStatement::DeclareFunction {
+            function_index,
+            line_number,
+        });
         if is_read_again {
-            return Ok(());
+            return Ok(declare_statement);
         }
         let script_function = &mut self.program_reader.function_items[function_index];
         // The name as the declaration writes it.
-        script_function.function_name = function_name.into_owned();
+        if script_function.function_name != function_name {
+            script_function.first_name = Some(core::mem::replace(
+                &mut script_function.function_name,
+                function_name.into_owned(),
+            ));
+        }
         script_function.function_body = Some(FunctionBody {
             file_index: self.file_index,
+            declared_line: line_number,
+            is_top_level,
             parameter_items,
             finds_variables_by_name: function_scope.finds_variables_by_name,
             variable_names: function_scope.take_names(),
@@ -3362,7 +3416,59 @@ impl<'reader> FileParser<'reader> {
             unset_scope: function_scope.unset_scope,
             keeps_argument_list: function_scope.keeps_argument_list,
         });
-        Ok(())
+        Ok(declare_statement)
+    }
+
+    /// Two names PHP's compiler refuses to declare, wherever they are.
+    fn check_declared_name(
+        &self,
+        function_name: &str,
+        line_number: u32,
+    ) -> Result<(), ScriptError> {
+        let error_message = if function_name.eq_ignore_ascii_case("__autoload") {
+            "__autoload() is no longer supported, use spl_autoload_register() instead"
+        } else if function_name.eq_ignore_ascii_case("assert") {
+            "Defining a custom assert() function is not allowed, as the function has special semantics"
+        } else {
+            return Ok(());
+        };
+        Err(self.create_error(
+            ErrorKind::DeclarationMistake,
+            error_message.to_string(),
+            line_number,
+        ))
+    }
+
+    /// The function `function_index` exists from the script's start: a
+    /// name that does already, the script's or PHP's, stops it before
+    /// anything runs.
+    fn start_function(
+        &mut self,
+        function_name: &str,
+        function_index: usize,
+        line_number: u32,
+    ) -> Result<(), ScriptError> {
+        let name_index = self.program_reader.find_function_index(function_name);
+        let earlier_function = self
+            .program_reader
+            .start_index_map
+            .insert(name_index, function_index);
+        // PHP's words: a function of the script was declared at its first
+        // place; one of PHP's own, nowhere.
+        let earlier_text = match earlier_function {
+            Some(earlier_index) => format!(
+                " (previously declared in {}:{})",
+                self.canonical_path,
+                self.program_reader.declared_line_items[earlier_index].unwrap_or_default()
+            ),
+            None if is_php_function(function_name) => String::new(),
+            None => return Ok(()),
+        };
+        Err(self.create_error(
+            ErrorKind::DeclarationMistake,
+            format!("Cannot redeclare function {function_name}(){earlier_text}"),
+            line_number,
+        ))
     }
 
     /// `($first, $second = 2)` after a function's name: the parameters'
@@ -3686,7 +3792,10 @@ impl<'reader> FileParser<'reader> {
             line_number,
         } = self.parse_argument_list()?;
         let function_index = self.program_reader.find_function_index(function_name);
-        self.program_reader.function_items[function_index].is_called = true;
+        let script_function = &mut self.program_reader.function_items[function_index];
+        script_function.is_called = true;
+        let written_name =
+            (script_function.find_first_name() != function_name).then(|| function_name.into());
         let first_call = &mut self.program_reader.first_call_items[function_index];
         if first_call.is_none() {
             *first_call = Some(CallPlace {
@@ -3697,6 +3806,7 @@ impl<'reader> FileParser<'reader> {
         Ok(add_argument_names(
             ScriptExpression::CallFunction {
                 function_index,
+                written_name,
                 argument_items,
                 line_number,
             },

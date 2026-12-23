@@ -1,8 +1,9 @@
 <?php
 // What epic 19 has built, in a loop of 1,000,000 turns: a function with a
-// default value, called with and without it, and arguments given by name.
-// Default values that make an array, and names given to a function found
-// by its name, are only in parts-epic-19/ until they meet the limits.
+// default value, called with and without it, arguments given by name, and
+// a function declared inside an if. Default values that make an array,
+// names given to a function found by its name, and functions with a body
+// in each branch are only in parts-epic-19/ until they meet the limits.
 // Every value comes from rand(), so no turn can use what another worked
 // out. Totals that must be the same are counted in two ways and printed in
 // pairs.
@@ -10,6 +11,13 @@ $default_total = 0;
 $default_check = 0;
 $named_total = 0;
 $named_check = 0;
+$scaled_total = 0;
+$scaled_check = 0;
+if (!function_exists('scale_number')) {
+    function scale_number($given_number, $scale_factor) {
+        return $given_number * $scale_factor;
+    }
+}
 $turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $turn_count++;
@@ -26,6 +34,12 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $named_label = join_label($named_number, label_end: '?');
     $named_total += $named_label === 'n' . $named_number . '?';
     $named_check += $named_number + $named_step + 1;
+
+    // A function declared inside an if.
+    $given_number = rand(-1000, 1000);
+    $scale_factor = rand(1, 9);
+    $scaled_total += scale_number($given_number, $scale_factor);
+    $scaled_check += $given_number * $scale_factor;
 }
 
 function add_step($some_number, $step_number = 3) {
@@ -37,4 +51,5 @@ function join_label($label_number, $label_start = 'n', $label_end = '!') {
 echo "\ntotals\n";
 echo $default_total, ' ', $default_check, "\n";
 echo $named_total, ' ', $named_check, "\n";
+echo $scaled_total, ' ', $scaled_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";

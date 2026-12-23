@@ -21,6 +21,13 @@ $item_total = 0;
 $item_check = 0;
 $default_total = 0;
 $default_check = 0;
+$shifted_total = 0;
+$shifted_check = 0;
+if (!function_exists('shift_number')) {
+    function shift_number($given_number, $shift_size) {
+        return $given_number + $shift_size;
+    }
+}
 set_error_handler('take_notice');
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
@@ -118,11 +125,15 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $item_total += $kept_items[$item_number]['last'] + ("$item_list[name]" === $form_text);
     $item_total += isset($item_list['none']) ? 1 : $item_list['none'] ?? 2;
     $item_check += $form_number + 3;
-    // Epic 19: a default value used and not, and arguments by name.
+    // Epic 19: a default value used and not, arguments by name, and a
+    // function declared inside an if.
     $step_number = rand(1, 9);
     $default_total += add_step($item_number) + add_step($item_number, $step_number);
     $default_total += add_step(step_number: $form_kind, some_number: $step_number);
     $default_check += 2 * $item_number + 2 * $step_number + $form_kind + 3;
+    $given_number = rand(-1000, 1000);
+    $shifted_total += shift_number($given_number, $step_number);
+    $shifted_check += $given_number + $step_number;
 }
 
 function add_numbers($first_number, $second_number) {
@@ -162,6 +173,7 @@ echo $form_total, ' ', $form_check, "\n";
 echo $item_total, ' ', $item_check, "\n";
 echo count($kept_items), " 10\n";
 echo $default_total, ' ', $default_check, "\n";
+echo $shifted_total, ' ', $shifted_check, "\n";
 echo $turn_count;
 ?> <?php
 echo $turn_index;

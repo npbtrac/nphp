@@ -131,13 +131,14 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 19, story 1 (2026-12-23):
+After epic 19, stories 1 and 6 (2026-12-23), run in the comparison image's PHP
+(`docker/Dockerfile`):
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 80 | 111 | 5096 | 140 |
+| `Zend/tests` | 5427 | 5287 | 81 | 109 | 5097 | 140 |
 | `tests` | 895 | 757 | 55 | 12 | 690 | 138 |
-| `ext/standard/tests` | 3900 | 3208 | 3 | 5 | 3200 | 692 |
+| `ext/standard/tests` | 3900 | 3208 | 3 | 6 | 3199 | 692 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
 | `ext/reflection/tests` | 540 | 534 | 0 | 0 | 534 | 6 |
 | `ext/pcre/tests` | 174 | 166 | 0 | 0 | 166 | 8 |
@@ -147,7 +148,9 @@ After epic 19, story 1 (2026-12-23):
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
 | `ext/opcache/tests` | 998 | 952 | 11 | 1 | 940 | 46 |
-| **All** | 14029 | 12967 | 149 | 132 | 12686 | 1062 |
+| **All** | 14029 | 12967 | 150 | 131 | 12686 | 1062 |
 
 "PHP passes" is the tests PHP 8.5.13 passes here: passes, differs and
-refused. Hangs and crashes of nphp: none.
+refused; how many depends on the machine too (its PHP's extensions, its
+locales), so the counts of epic 18, taken on another one, had 12,879.
+Hangs and crashes of nphp: none.
