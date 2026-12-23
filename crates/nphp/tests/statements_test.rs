@@ -742,11 +742,11 @@ fn stop_like_php() {
 fn refuse_other_forms() {
     check_answer(
         "foreach",
-        &[("main.php", "<?php\nforeach ($a as $b) { }\n")],
+        &[("main.php", "<?php\nforeach ($a as &$b) { }\n")],
         (
             255,
             "",
-            "nphp: not supported: the keyword \"foreach\" in main.php on line 2\n",
+            "nphp: not supported: foreach by reference in main.php on line 2\n",
         ),
     );
     check_answer(

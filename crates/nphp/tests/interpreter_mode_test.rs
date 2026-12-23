@@ -379,8 +379,8 @@ fn refuse_what_is_not_on_the_list() {
     }
     check_refusal(
         "foreach",
-        &[("main.php", "<?php foreach ($a as $b) { }")],
-        "nphp: not supported: the keyword \"foreach\" in main.php on line 1",
+        &[("main.php", "<?php foreach ($a as &$b) { }")],
+        "nphp: not supported: foreach by reference in main.php on line 1",
     );
     check_refusal(
         "strlen",
