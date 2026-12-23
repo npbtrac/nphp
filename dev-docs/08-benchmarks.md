@@ -96,7 +96,11 @@ miss one: all 7 of epic 18 (arrays), 6 of epic 17, and `calls-by-name` of
 epic 15, whose compiled time went from 23.5% to 25.0% (25%) with story 2
 of epic 18. Of epic 17, interpreted, `number-forms`, `assign-forms`,
 `colon-forms`, `value-casts` and `loop-jumps` take 50 to 54% of PHP's time
-(50%); compiled, `string-forms` and `value-casts` take 26% (25%). All were
+(50%); compiled, `string-forms` and `value-casts` take 26% (25%).
+Improvement 17.1 made epic 17's parts faster since, and the first round
+of improvement 18.1 some of epic 18's, but both were measured on another
+machine: their numbers are under each epic's table, which waits for a
+run on the i5-10400. All were
 measured on Dec 23, 2026, after story 2 of epic 18, with
 nphp run from a copy outside `target/` (see below), 10 rounds each. A part no
 improvement touched used to move by up to 7%
@@ -288,6 +292,67 @@ rounds; interpreter mode, then compiled):
 | `colon-forms.php` | 113 ms, 35.8 ms | 79.0 ms, 32.2 ms |
 | `print-values.php` | 80.3 ms, 24.5 ms | 80.3 ms, 24.2 ms |
 
+What improvement 17.1 (#127) changed, on Dec 23, 2026. It was measured
+on **another machine** than every table above: a cloud machine with an
+Intel Xeon (model 167, 4 cores), against PHP 8.5.13 as `php -n`, 10
+rounds, nphp from fresh copies outside `target/`, main's build and the
+improvement's in turn. PHP is faster there against nphp than on the
+i5-10400 (`loop-jumps` takes PHP 156 ms there and 233 ms on the i5, and
+interpreter mode 132 and 136 ms), so its shares are higher and are not
+those of the table above: what counts is each part's time before and
+after. **The table above is not measured again**; it waits for a run on
+the i5-10400.
+
+| Part | PHP | Interpreter mode, before and after | Compiler mode, before and after |
+|---|---|---|---|
+| `number-forms.php` | 150 ms | 93.1 ms (62.3%), 83.9 ms (56.0%) | 33.1 ms (22.2%), 23.9 ms (15.9%) |
+| `assign-forms.php` | 193 ms | 120 ms (62.4%), 93.3 ms (48.2%) | 38.9 ms (20.2%), 39.0 ms (20.1%) |
+| `value-choices.php` | 134 ms | 78.9 ms (59.1%), 74.7 ms (55.5%) | 27.5 ms (20.6%), 27.7 ms (20.6%) |
+| `string-forms.php` | 284 ms | 158 ms (55.5%), 151 ms (53.1%) | 68.0 ms (23.9%), 68.1 ms (24.0%) |
+| `value-casts.php` | 241 ms | 142 ms (59.1%), 91.5 ms (37.8%) | 51.4 ms (21.3%), 34.0 ms (14.0%) |
+| `switch-match.php` | 109 ms | 58.3 ms (53.4%), 54.3 ms (49.7%) | 18.0 ms (16.5%), 18.0 ms (16.5%) |
+| `loop-jumps.php` | 156 ms | 132 ms (84.9%), 97.5 ms (62.5%) | 33.5 ms (21.6%), 33.5 ms (21.5%) |
+| `colon-forms.php` | 109 ms | 71.9 ms (66.1%), 59.7 ms (54.7%) | 23.4 ms (21.6%), 23.5 ms (21.6%) |
+| `print-values.php` | 463 ms | 60.2 ms (13.0%), 61.7 ms (13.3%) | 14.0 ms (3.0%), 14.1 ms (3.0%) |
+| `script-epic-17.php` | 1,988 ms | 971 ms (48.9%), 819 ms (41.3%) | 383 ms (19.3%), 345 ms (17.4%) |
+| `script-overall.php` | 1,966 ms | 1,056 ms (53.7%), 1,053 ms (53.7%) | 442 ms (22.5%), 421 ms (21.5%) |
+
+On that machine five parts are still above 50% of PHP's time
+interpreted (`loop-jumps` 62.5%, `number-forms` 56.0%, `value-choices`
+55.5%, `colon-forms` 54.7%, `string-forms` 53.1%) and two at the edge
+(`switch-match` 49.7%, `assign-forms` 48.2%); every part meets the
+compiled goal there. Each time of the i5-10400 multiplied by what the
+part gained on the Xeon gives an **estimate** for the table above, to
+check there and not to take as measured: interpreted, `number-forms` 47%
+(51.6% before), `assign-forms` 42% (53.8%), `value-choices` 46% (48.7%),
+`string-forms` 45% (47.0%), `value-casts` 36% (56.5%), `loop-jumps` 43%
+(58.2%), `colon-forms` 46% (55.3%); compiled, `number-forms` 16% (22.6%)
+and `value-casts` 17% (25.5%). Compiled `string-forms` is as it was,
+25.2% on the i5-10400, and still misses; compiled `colon-forms` (22.5%)
+is still at the edge.
+
+`script-overall.php` takes what it took interpreted: its loop runs in
+the interpreter's own loop of steps, which the improvement leaves as it
+was (see the overview for what was tried there). Compiled it gains 5%,
+and `script-epic-17.php` 16% interpreted and 10% compiled.
+
+Memory, interpreter mode: 2,288 KiB where main holds 2,216 KiB on that
+machine (9.4% of PHP's 24,300 KiB, 9.1% before), in every part; the
+whole scripts hold 72 KiB more too (`script-epic-17.php` 2,556 KiB,
+`script-overall.php` 2,424 KiB). The loops' code grew by 27 KiB, and the
+code scripts use now reaches into one more block of 64 KiB of the
+program's file. A compiled program holds what it held (416 to 420 KiB,
+484 KiB for `print-values`). The improvement keeps nothing new between
+calls: a script with such casts has 12 bytes more for each.
+
+Every part of epics 12 to 16, main's build and the improvement's in
+turn, 5 rounds: none takes over 2.1% longer in interpreter mode (epic
+16's `echo-values`, 63.6 against 62.3 ms; epic 15's, 94.6 against 93.0
+ms) and none over 1% compiled, but `plus-steps` (2.5 ms both). Faster
+interpreted: `while-loops` 51.8 against 64.1 ms, `whole-calls` 30.1
+against 35.3 ms, `call-names` 35.5 against 41.3 ms, `typed-returns` 79.4
+against 89.9 ms, `for-loops` 179 against 197 ms, `float-numbers` 58.9
+against 63.8 ms, `if-branches` 43.8 against 47.1 ms.
 ### Epic 18: arrays (`comparison/parts-epic-18/`)
 
 | Part | PHP | Interpreter mode | Compiler mode | Goals |
@@ -571,6 +636,20 @@ What improvement 16.1 changed, in the parts of epic 16 (10 rounds before,
 Ordered by how far each part is from its goal, or by how much it would
 bring to every script.
 
+0. **Epic 17's parts.** Improvement 17.1 has to be measured on the
+   i5-10400 first: by its estimate every part meets the interpreted
+   goal, four of them within 5 points (`number-forms`, `value-choices`,
+   `colon-forms`, `string-forms`). Compiled `string-forms` (25.2%) still
+   misses: half its time is in the two routines that join a string's
+   parts and compare a string with them (`nphp_join_parts`,
+   `nphp_compare_parts`), about 120 and 150 instructions a call.
+   Compiled `colon-forms`, `value-choices` and `loop-jumps` add a
+   comparison to a total (`$total + ($value > 1)`), which takes the loop out
+   of its copy with no type checks: a loop of whole numbers that knew
+   `true` and `false` too would keep them in it. In interpreter mode
+   `script-overall.php` runs in the interpreter's own loop of steps,
+   where each of epic 17's lines costs a step: its loop is left for the
+   loop of numbers only where a turn starts.
 1. **Arrays** (improvement 18.1, #231): every part of epic 18 misses its
    time goals. Its first round took the block made and freed for each
    array written again, and for each list emptied, out of both modes

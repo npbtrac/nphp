@@ -801,6 +801,45 @@ compiled twice (`turn_number_steps`): a plain one, with the steps it had
 before, and a wide one with all of them. Which one runs a script's steps
 is chosen once, when they are made (`choose_loop`).
 
+Improvement 17.1 (#127) makes the steps of that loop cheaper. Each step
+ends by reading the step after it and going there, where all of them went
+back to one place before: the processor then learns, for each kind of
+step, which kind comes after it. In the wide loop more steps are one: a
+counter's step with the comparison after it (`$i++` then `< $limit`,
+`AddTwiceThenJumpBelow` for two counters), `+=` of a variable, and a
+string written in the script with the parts added to it (`$text = 'a';
+$text .= $b;`); the three casts to a number and to `true` or `false` are
+steps of the loop, where one function outside it ran them.
+
+`(int)` of a string made just before from a whole number, which nothing
+else reads (`(int) (string) $n`, `(int) ($n . ' pieces')`,
+`(int) "$n pieces"`), gives the number with no string made
+(`find_whole_cast`): in a compiled program everywhere
+(`emit_whole_cast`), in interpreter mode in the loop of numbers
+(`WholeCastPlace`, `CopyWholePast`). It is taken only when the part
+written after the number can't change it: one that starts with a digit,
+`.`, `e` or `E` (`$n . '5'`, `$n . 'e2'`) is joined and read as before,
+and so is any value that is no whole number. A compiled loop of whole
+numbers keeps `**` and `~` in its copy with no type checks
+(`gives_whole_number`): a power that doesn't fit 64 bits, or below 0,
+goes on in the ordinary copy.
+
+What was tried there and left:
+
+- that cast as a step of the interpreter's own loop too: a new kind of
+  step there lays the loop's code out anew, and the `echo-values` parts
+  of epics 15 and 16, which have no cast, took 4 to 6% longer (with the
+  step sharing another's code, `script-overall.php` took 4% longer). The
+  interpreter's loop is as it was, and the places of such casts are kept
+  beside the steps, for the loop of numbers only;
+- a string compared with a join that nothing else reads
+  (`$a === 'n' . $b`), part by part with no string made, in interpreter
+  mode: 11% fewer instructions in `string-forms`, yet 7 to 14% more time
+  (150 against 160 to 172 ms on an Intel Xeon); why was not found;
+- going back into the loop of numbers in the middle of a turn, after a
+  step it leaves for: each entry costs about what three steps do, and
+  the interpreter's own loop runs a simple step as fast.
+
 What makes the first `include` of a file fast (improvement 12.1):
 
 - the real path of a folder is looked for once, and a file is opened by it,

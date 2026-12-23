@@ -262,14 +262,16 @@ pub fn has_whole_form(code_instruction: CodeInstruction, whole_slots: &SlotSet) 
 }
 
 /// Whether the operator gives a whole number for two whole numbers,
-/// unless the ordinary code has to do it (a sum that doesn't fit, `%` by
-/// 0).
+/// unless the ordinary code has to do it (a sum or a power that doesn't
+/// fit, `%` by 0, a power below 0).
 fn gives_whole_number(arithmetic_operator: ArithmeticOperator) -> bool {
     matches!(
         arithmetic_operator,
         ArithmeticOperator::AddOperator
             | ArithmeticOperator::SubtractOperator
             | ArithmeticOperator::MultiplyOperator
+            | ArithmeticOperator::PowerOperator
+            | ArithmeticOperator::BitNotOperator
             | ArithmeticOperator::ModuloOperator
             | ArithmeticOperator::BitAndOperator
             | ArithmeticOperator::BitOrOperator
