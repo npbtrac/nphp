@@ -38,8 +38,9 @@ use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout, InlineSite,
     InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, PlaceItem,
-    SetVariableMap, ValueOperand, compile_bytecode, find_character_jump, find_jump_target,
-    find_set_variables, find_written_slot, list_operands, replace_operand, view_constant,
+    SetVariableMap, ValueOperand, WholeCast, compile_bytecode, find_character_jump,
+    find_jump_target, find_once_read_texts, find_set_variables, find_whole_cast, find_written_slot,
+    list_operands, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
@@ -426,7 +427,7 @@ struct JoinedCheck {
 }
 
 /// The [`JoinedCheck`] at `join_index`: a join of a string written in the
-/// code and a slot, into a temporary slot that [`find_compared_joins`]
+/// code and a slot, into a temporary slot that [`find_once_read_texts`]
 /// found read only by the [`CodeInstruction::CheckFunction`] right after.
 fn find_joined_check(
     bytecode_program: &BytecodeProgram,
@@ -470,7 +471,7 @@ fn find_joined_check(
 /// The [`JoinedCheck`] of `$name = '<text>' . $right; $name(...)` or
 /// `call_user_func('<text>' . $right, ...)` at `join_index`: a join of a
 /// string written in the code and a slot, into a temporary slot that
-/// [`find_compared_joins`] found read only by the find of a function
+/// [`find_once_read_texts`] found read only by the find of a function
 /// right after (`find_kind` is then a call's).
 fn find_joined_find(
     bytecode_program: &BytecodeProgram,
@@ -513,7 +514,7 @@ fn find_joined_find(
 
 /// A join into a temporary slot that the `==`, `!=`, `===` or `!==` jump
 /// right after compares with another value, and nothing else reads
-/// ([`find_compared_joins`]): the runtime compares the parts with it,
+/// ([`find_once_read_texts`]): the runtime compares the parts with it,
 /// with no joined string.
 #[derive(Clone, Copy)]
 struct JoinedCompare {
@@ -524,7 +525,7 @@ struct JoinedCompare {
     target_index: u32,
 }
 
-/// The [`JoinedCompare`] at `join_index`, which [`find_compared_joins`]
+/// The [`JoinedCompare`] at `join_index`, which [`find_once_read_texts`]
 /// found read only by the instruction after it.
 fn find_joined_compare(
     instruction_items: &[CodeInstruction],
@@ -608,33 +609,6 @@ fn find_joined_compare(
         jump_when,
         target_index,
     })
-}
-
-/// The joins into a temporary slot (from `temporary_start`) whose value
-/// one instruction reads, by index: one pass from the end, which counts
-/// the reads of each slot up to the instruction that writes it next. An
-/// instruction whose writes aren't known counts as writing none, which
-/// counts more reads, never fewer.
-fn find_compared_joins(instruction_items: &[CodeInstruction], temporary_start: u32) -> Vec<bool> {
-    let mut compared_join_items = vec![false; instruction_items.len()];
-    let mut read_counts: HashMap<u32, u32> = HashMap::new();
-    for (instruction_index, &code_instruction) in instruction_items.iter().enumerate().rev() {
-        if let Some(written_slot) = find_written_slot(code_instruction) {
-            let read_count = read_counts.remove(&written_slot).unwrap_or(0);
-            compared_join_items[instruction_index] = written_slot >= temporary_start
-                && read_count == 1
-                && matches!(
-                    code_instruction,
-                    CodeInstruction::JoinParts { .. } | CodeInstruction::JoinValues { .. }
-                );
-        }
-        for value_operand in list_operands(code_instruction).into_iter().flatten() {
-            if let ValueOperand::SlotValue(slot_index) = value_operand {
-                *read_counts.entry(slot_index).or_insert(0) += 1;
-            }
-        }
-    }
-    compared_join_items
 }
 
 /// What `nphp_compare_parts` gives when it can't tell with no join
@@ -2151,7 +2125,7 @@ impl NativeCompiler<'_> {
                 self.unjumped_items[target_index as usize] = false;
             }
         }
-        let compared_join_items = find_compared_joins(instruction_items, self.frame_variable_count);
+        let once_read_items = find_once_read_texts(instruction_items, self.frame_variable_count);
         self.allows_held = self.slot_base == FRAME_OFFSET_FLAG;
         self.held_value = None;
         for (instruction_index, (&code_instruction, &instruction_place)) in
@@ -2222,7 +2196,7 @@ impl NativeCompiler<'_> {
                 };
                 self.emit_character_jump(code_instruction, text_byte, (equal_label, other_label));
             }
-            if compared_join_items[instruction_index]
+            if once_read_items[instruction_index]
                 && self.unjumped_items[instruction_index + 1]
                 && let Some(joined_compare) = find_joined_compare(
                     instruction_items,
@@ -2240,7 +2214,17 @@ impl NativeCompiler<'_> {
                     ),
                 );
             }
-            if compared_join_items[instruction_index]
+            if once_read_items[instruction_index]
+                && self.unjumped_items[instruction_index + 1]
+                && let Some(whole_cast) = find_whole_cast(
+                    instruction_items,
+                    &bytecode_program.constant_items,
+                    instruction_index,
+                )
+            {
+                self.emit_whole_cast(whole_cast, instruction_labels[instruction_index + 2]);
+            }
+            if once_read_items[instruction_index]
                 && self.unjumped_items[instruction_index + 1]
                 && let Some(joined_check) =
                     find_joined_check(bytecode_program, instruction_items, instruction_index)
@@ -2251,7 +2235,7 @@ impl NativeCompiler<'_> {
                     instruction_labels[instruction_index + 2],
                 );
             }
-            if compared_join_items[instruction_index]
+            if once_read_items[instruction_index]
                 && self.unjumped_items[instruction_index + 1]
                 && let Some(joined_find) =
                     find_joined_find(bytecode_program, instruction_items, instruction_index)
@@ -2393,7 +2377,7 @@ impl NativeCompiler<'_> {
                 reached_items[target_index as usize] = true;
             }
         }
-        let compared_join_items = find_compared_joins(instruction_items, self.frame_variable_count);
+        let once_read_items = find_once_read_texts(instruction_items, self.frame_variable_count);
         for instruction_index in loop_range.clone() {
             let copy_label = copy_labels[instruction_index];
             self.code_assembler.place_label(copy_label);
@@ -2446,7 +2430,7 @@ impl NativeCompiler<'_> {
                         },
                     );
                 }
-                if compared_join_items[instruction_index]
+                if once_read_items[instruction_index]
                     && self.unjumped_items[instruction_index + 1]
                     && let Some(joined_compare) = find_joined_compare(
                         instruction_items,
@@ -2464,7 +2448,17 @@ impl NativeCompiler<'_> {
                         ),
                     );
                 }
-                if compared_join_items[instruction_index]
+                if once_read_items[instruction_index]
+                    && self.unjumped_items[instruction_index + 1]
+                    && let Some(whole_cast) = find_whole_cast(
+                        instruction_items,
+                        &bytecode_program.constant_items,
+                        instruction_index,
+                    )
+                {
+                    self.emit_whole_cast(whole_cast, copy_labels[instruction_index + 2]);
+                }
+                if once_read_items[instruction_index]
                     && self.unjumped_items[instruction_index + 1]
                     && let Some(joined_check) =
                         find_joined_check(bytecode_program, instruction_items, instruction_index)
@@ -4674,6 +4668,22 @@ impl NativeCompiler<'_> {
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, written_label);
         self.emit_store_slot(joined_find.target_slot, RDX_REGISTER);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_jump(after_label);
+        assembler.place_label(written_label);
+    }
+
+    /// `(int)` of a string made from a whole number ([`WholeCast`]): on to
+    /// `after_label` past both with the number written when the slot holds
+    /// a whole number; on to the string and the cast, which run as
+    /// written, when it holds anything else.
+    fn emit_whole_cast(&mut self, whole_cast: WholeCast, after_label: CodeLabel) {
+        let written_label = self.code_assembler.create_label();
+        let whole_operand = ValueOperand::SlotValue(whole_cast.whole_slot);
+        self.emit_integer_check(whole_operand, written_label);
+        self.emit_load_integer(RAX_REGISTER, whole_operand);
+        self.emit_store_slot(whole_cast.target_slot, RAX_REGISTER);
+        self.held_slot = None;
         let assembler = &mut self.code_assembler;
         assembler.emit_jump(after_label);
         assembler.place_label(written_label);

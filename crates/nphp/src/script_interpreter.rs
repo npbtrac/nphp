@@ -36,8 +36,8 @@ use crate::scope_names::{ScopeNames, find_name_key};
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, JOINED_PART_COUNT,
     MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, StoredOperand, ValueOperand, compile_bytecode,
-    find_character_jump, find_jump_target, find_written_slot, list_operands, read_direct_program,
-    replace_operand, view_constant,
+    find_character_jump, find_jump_target, find_once_read_texts, find_whole_cast,
+    find_written_slot, list_operands, read_direct_program, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
@@ -72,7 +72,7 @@ use crate::value_rules::{
 
 #[path = "number_steps.rs"]
 mod number_steps;
-use number_steps::{NumberProgramList, mark_number_loops, run_number_steps};
+use number_steps::{NumberProgramList, WholeCastPlace, mark_number_loops, run_number_steps};
 
 /// Why a run stopped early.
 #[derive(Debug)]
@@ -646,6 +646,7 @@ fn prepare_bytecode(
         .chain([ScriptValue::NullValue])
         .collect::<Vec<_>>();
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
+    let mut whole_cast_places = Vec::new();
     let run_block_items = bytecode_program
         .block_items
         .iter()
@@ -687,6 +688,14 @@ fn prepare_bytecode(
                     &bytecode_program.constant_items,
                 );
                 add_known_compares(&mut run_instruction_items, &bytecode_program.constant_items);
+                list_whole_casts(
+                    &mut whole_cast_places,
+                    block_index,
+                    instruction_items,
+                    &bytecode_program.constant_items,
+                    variable_count,
+                    &joined_range,
+                );
                 // Once each step is what it stays.
                 mark_number_loops(&mut run_instruction_items, &joined_range);
             }
@@ -711,7 +720,10 @@ fn prepare_bytecode(
     PreparedProgram {
         script_program: Rc::new(script_program),
         bytecode_program,
-        number_program_list: NumberProgramList::create_list(run_block_items.len()),
+        number_program_list: NumberProgramList::create_list(
+            run_block_items.len(),
+            whole_cast_places.into_boxed_slice(),
+        ),
         run_block_items,
         direct_call_items,
         light_program,
@@ -15419,6 +15431,33 @@ fn create_run_block(
     add_loop_entries(&mut run_instruction_items, &joined_range);
     enter_loops_at_once(&mut run_instruction_items);
     run_instruction_items.into()
+}
+
+/// Adds a block's [`WholeCastPlace`]s: each `(int)` of a string made just
+/// before from a whole number, into a temporary slot that only the cast
+/// reads ([`find_once_read_texts`], [`find_whole_cast`]). The steps stay
+/// as they are for the interpreter's loop: a step of its own there laid
+/// the loop's code out anew, and `echo-values` of epics 15 and 16, which
+/// have no cast, took 4 to 6% longer.
+fn list_whole_casts(
+    whole_cast_places: &mut Vec<WholeCastPlace>,
+    block_index: usize,
+    instruction_items: &[CodeInstruction],
+    constant_items: &[ScriptConstant],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let once_read_items = find_once_read_texts(instruction_items, variable_count);
+    let text_range = joined_range.start..joined_range.end.saturating_sub(1);
+    for text_index in text_range {
+        if once_read_items.get(text_index) == Some(&true)
+            && let Some(whole_cast) = find_whole_cast(instruction_items, constant_items, text_index)
+            && let Some(whole_place) =
+                WholeCastPlace::create_place(block_index, text_index, whole_cast)
+        {
+            whole_cast_places.push(whole_place);
+        }
+    }
 }
 
 /// A string joined and then only compared with a constant string
