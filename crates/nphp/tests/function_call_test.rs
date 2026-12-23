@@ -441,20 +441,20 @@ fn refuse_before_running() {
         ),
         (
             "variadic",
-            "<?php function add_two(...$a) {}",
+            "<?php function add_two(&...$a) {}",
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: not supported: a parameter with \"...\" in main.php on line 1\n",
+                "nphp: not supported: a parameter by reference (\"&\") in main.php on line 1\n",
             ),
         ),
         (
-            "spread",
-            "<?php function add_two($a) {}\nadd_two(...$b);",
+            "callable",
+            "<?php function add_two($a) {}\nadd_two(...$b, );\nadd_two(...);",
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: not supported: \"...\" in a call in main.php on line 2\n",
+                "nphp: not supported: a function as a value (\"...\") in main.php on line 3\n",
             ),
         ),
         (

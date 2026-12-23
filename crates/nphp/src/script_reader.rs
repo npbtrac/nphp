@@ -28,12 +28,13 @@ use core::cell::RefCell;
 use crate::path_store::FolderStore;
 use crate::php_messages::{E_DEPRECATED, E_WARNING};
 use crate::scope_names::ScopeNames;
-use crate::script_bytecode::find_refused_key;
+use crate::script_bytecode::{find_refused_key, find_refused_spread};
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
     ArrayElement, AssignTarget, CombineOperator, ConditionBranch, FixedKind, FunctionBody,
-    IncludeKind, LogicOperator, MatchArm, NameMap, ScriptConstant, ScriptExpression, ScriptFile,
-    ScriptFunction, ScriptProgram, ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
+    IncludeKind, LogicOperator, MatchArm, NameMap, PatternElement, ScriptConstant,
+    ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement, SwitchCase,
+    TemplatePart, UnsetScope,
 };
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::source_lexer::{
@@ -352,6 +353,7 @@ impl ProgramReader {
             function_name: function_name.to_string(),
             function_body: None,
             is_called: false,
+            is_spread_called: false,
         });
         self.first_call_items.push(None);
         self.function_index_map.insert(lower_name, function_index);
@@ -943,7 +945,7 @@ impl<'reader> FileParser<'reader> {
                 }
                 AssignTarget::NamedVariable { .. } => self.program_reader.mark_any_unset(),
                 // The variable itself stays.
-                AssignTarget::TextOffset { .. } => {}
+                AssignTarget::TextOffset { .. } | AssignTarget::ElementList { .. } => {}
             }
             statement_list.push(ScriptStatement::UnsetVariable {
                 assign_target,
@@ -1332,15 +1334,19 @@ impl<'reader> FileParser<'reader> {
         self.skip_token();
         let first_line = self.peek_token().line_number;
         let is_reference = self.is_mark_next(mark!("&"));
-        let is_pattern = self.is_mark_next(mark!("[")) || self.is_word_next(word!("list"));
-        if !is_reference && !is_pattern {
+        let is_pattern = self.is_pattern_next();
+        if !is_reference {
             let first_target = self.parse_walk_target()?;
             let (value_target, key_target) = if self.is_mark_next(mark!("=>")) {
+                if is_pattern {
+                    return Err(self.create_error(
+                        ErrorKind::DeclarationMistake,
+                        "Cannot use list as key element".to_string(),
+                        first_line,
+                    ));
+                }
                 self.skip_token();
-                if self.is_mark_next(mark!("&"))
-                    || self.is_mark_next(mark!("["))
-                    || self.is_word_next(word!("list"))
-                {
+                if self.is_mark_next(mark!("&")) {
                     return Err(self.refuse_walk_target());
                 }
                 (self.parse_walk_target()?, Some(first_target))
@@ -1359,43 +1365,236 @@ impl<'reader> FileParser<'reader> {
             });
         }
         let refused_error = self.refuse_walk_target();
-        if is_reference {
-            self.skip_token();
-            self.parse_walk_target()?;
-        } else {
-            self.parse_primary()?;
-        }
+        self.skip_token();
+        self.parse_walk_target()?;
         if self.is_mark_next(mark!("=>")) {
             return Err(self.create_error(
                 ErrorKind::DeclarationMistake,
-                if is_reference {
-                    "Key element cannot be a reference".to_string()
-                } else {
-                    "Cannot use list as key element".to_string()
-                },
+                "Key element cannot be a reference".to_string(),
                 first_line,
             ));
         }
         Err(refused_error)
     }
 
-    /// `foreach (... as &$value)` and `as [$a, $b]`, which nphp hasn't yet.
+    /// `foreach (... as &$value)`, which nphp hasn't yet.
     fn refuse_walk_target(&self) -> ScriptError {
-        let target_token = self.peek_token();
-        let refused_form = if self.is_mark_next(mark!("&")) {
-            "foreach by reference"
-        } else {
-            "taking an array apart in foreach"
-        };
         self.create_error(
             ErrorKind::NotSupported,
-            refused_form.to_string(),
-            target_token.line_number,
+            "foreach by reference".to_string(),
+            self.peek_token().line_number,
         )
     }
 
-    /// The variable, or an element of one, a `foreach` writes.
+    /// Whether `[` or `list` is next: where only a target can be, the
+    /// start of a list that takes an array apart.
+    fn is_pattern_next(&self) -> bool {
+        self.is_mark_next(mark!("["))
+            || self.is_word_next(word!("list")) && self.peek_next_token().is_mark(mark!("("))
+    }
+
+    /// Whether the `[` at `open_offset` starts a list that takes an array
+    /// apart: its `]` comes just before a `=`.
+    fn is_pattern_ahead(&self, open_offset: usize) -> bool {
+        let mut open_count = 0usize;
+        for (token_index, source_token) in self.token_items.iter().enumerate().skip(open_offset) {
+            match source_token.token_kind {
+                TokenKind::PunctuationMark(mark!("[") | mark!("(") | mark!("{"))
+                | TokenKind::TemplateCurly
+                | TokenKind::TemplateDollar(_) => open_count += 1,
+                TokenKind::PunctuationMark(mark!("]") | mark!(")") | mark!("}")) => {
+                    open_count = open_count.saturating_sub(1);
+                    if open_count == 0 {
+                        return self
+                            .token_items
+                            .get(token_index + 1)
+                            .is_some_and(|next_token| next_token.is_mark(mark!("=")));
+                    }
+                }
+                // No value has a `;` between its marks.
+                TokenKind::PunctuationMark(mark!(";")) => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Whether the element at the start of a list has a key: a `=>`
+    /// before the `,` or the mark that ends it.
+    fn is_key_ahead(&self) -> bool {
+        let mut open_count = 0usize;
+        for source_token in &self.token_items[self.token_offset..] {
+            match source_token.token_kind {
+                TokenKind::PunctuationMark(mark!("=>")) if open_count == 0 => return true,
+                TokenKind::PunctuationMark(mark!(",") | mark!(";")) if open_count == 0 => {
+                    return false;
+                }
+                TokenKind::PunctuationMark(mark!("[") | mark!("(") | mark!("{"))
+                | TokenKind::TemplateCurly
+                | TokenKind::TemplateDollar(_) => open_count += 1,
+                TokenKind::PunctuationMark(mark!("]") | mark!(")") | mark!("}")) => {
+                    if open_count == 0 {
+                        return false;
+                    }
+                    open_count -= 1;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// `[$first, , 'key' => $second]` or `list(...)`: what takes the
+    /// elements of an array.
+    fn parse_pattern(&mut self) -> Result<Vec<Option<PatternElement>>, ScriptError> {
+        let start_line = self.peek_token().line_number;
+        let refuse_pattern = |file_parser: &Self, error_message: &str, line_number: u32| {
+            Err(file_parser.create_error(
+                ErrorKind::DeclarationMistake,
+                error_message.to_string(),
+                line_number,
+            ))
+        };
+        self.enter_nesting(start_line)?;
+        let is_short = self.is_mark_next(mark!("["));
+        if !is_short {
+            self.skip_token();
+        }
+        self.skip_token();
+        let close_mark = if is_short { mark!("]") } else { mark!(")") };
+        let mut pattern_items: Vec<Option<PatternElement>> = Vec::new();
+        while !self.is_mark_next(close_mark) {
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+                pattern_items.push(None);
+                continue;
+            }
+            let element_token = self.peek_token();
+            if element_token.token_kind == TokenKind::UnknownOperator("...") {
+                return refuse_pattern(
+                    self,
+                    "Spread operator is not supported in assignments",
+                    element_token.line_number,
+                );
+            }
+            let key_value = if self.is_key_ahead() {
+                let key_value = self.parse_expression()?;
+                self.expect_mark(mark!("=>"))?;
+                Some(key_value)
+            } else {
+                None
+            };
+            let line_number = self.peek_token().line_number;
+            if self.is_mark_next(mark!("&")) {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "taking an array apart by reference".to_string(),
+                    line_number,
+                ));
+            }
+            if self.is_pattern_next() && is_short != self.is_mark_next(mark!("[")) {
+                return refuse_pattern(self, "Cannot mix [] and list()", line_number);
+            }
+            if self.is_word_next(word!("array")) && self.peek_next_token().is_mark(mark!("(")) {
+                return refuse_pattern(
+                    self,
+                    "Cannot assign to array(), use [] instead",
+                    line_number,
+                );
+            }
+            let element_target = if matches!(
+                self.peek_token().token_kind,
+                TokenKind::VariableName(_)
+                    | TokenKind::NameWord(_)
+                    | TokenKind::PunctuationMark(mark!("$") | mark!("["))
+            ) {
+                self.parse_walk_target()?
+            } else {
+                // Read for its own mistakes, which PHP finds first.
+                self.parse_expression()?;
+                return refuse_pattern(
+                    self,
+                    "Assignments can only happen to writable values",
+                    line_number,
+                );
+            };
+            pattern_items.push(Some(PatternElement {
+                key_value,
+                element_target,
+                line_number,
+            }));
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+            } else if !self.is_mark_next(close_mark) {
+                // `$name . 'x'`, `$name = 5`: a value, not a place for one.
+                return match self.peek_token().token_kind {
+                    TokenKind::PunctuationMark(
+                        mark!(")") | mark!("]") | mark!("}") | mark!(";") | mark!("{"),
+                    )
+                    | TokenKind::UnknownOperator(_)
+                    | TokenKind::FileEnd => {
+                        Err(self.create_unexpected_error(self.peek_token(), "\",\" or \"]\""))
+                    }
+                    _ => refuse_pattern(
+                        self,
+                        "Assignments can only happen to writable values",
+                        line_number,
+                    ),
+                };
+            }
+        }
+        self.skip_token();
+        self.leave_nesting();
+        let mut element_items = pattern_items.iter().flatten();
+        let Some(first_element) = element_items.next() else {
+            return refuse_pattern(self, "Cannot use empty list", start_line);
+        };
+        let has_keys = first_element.key_value.is_some();
+        if let Some(mixed_element) =
+            element_items.find(|pattern_element| pattern_element.key_value.is_some() != has_keys)
+        {
+            return refuse_pattern(
+                self,
+                "Cannot mix keyed and unkeyed array entries in assignments",
+                mixed_element.line_number,
+            );
+        }
+        if has_keys && pattern_items.iter().any(Option::is_none) {
+            return refuse_pattern(
+                self,
+                "Cannot use empty array entries in keyed array assignment",
+                start_line,
+            );
+        }
+        Ok(pattern_items)
+    }
+
+    /// `[$first, $second] = <value>`, from its start.
+    fn parse_take_apart(&mut self) -> Result<ScriptExpression, ScriptError> {
+        let line_number = self.peek_token().line_number;
+        let pattern_items = self.parse_pattern()?;
+        if !self.is_mark_next(mark!("=")) {
+            return Err(self.create_unexpected_error(self.peek_token(), "\"=\""));
+        }
+        let operator_line = self.take_line();
+        self.enter_nesting(operator_line)?;
+        let source_value = Box::new(self.parse_choice()?);
+        self.leave_nesting();
+        Ok(ScriptExpression::TakeApart {
+            pattern_items,
+            source_value,
+            line_number,
+        })
+    }
+
+    /// The variable, the element of one or the list that takes an array
+    /// apart, that a `foreach` or such a list writes.
     fn parse_walk_target(&mut self) -> Result<AssignTarget, ScriptError> {
+        if self.is_pattern_next() {
+            return Ok(AssignTarget::ElementList {
+                pattern_items: self.parse_pattern()?,
+            });
+        }
         let start_token = self.peek_token();
         let refuse_target = |file_parser: &Self, error_message: &str| {
             file_parser.create_error(
@@ -2735,6 +2934,9 @@ impl<'reader> FileParser<'reader> {
                     assigned_value,
                 }
             }
+            (_, AssignTarget::ElementList { .. }) => {
+                unreachable!("what takes an array apart is read on its own")
+            }
             (AssignKind::SetAlways, AssignTarget::VariableSlot(variable_slot)) => {
                 ScriptExpression::AssignVariable {
                     variable_slot,
@@ -2824,8 +3026,18 @@ impl<'reader> FileParser<'reader> {
                 self.expect_mark(mark!(")"))?;
                 Ok(inner_value)
             }
+            TokenKind::PunctuationMark(mark!("[")) if self.is_pattern_ahead(start_offset) => {
+                self.token_offset = start_offset;
+                self.parse_take_apart()
+            }
             TokenKind::PunctuationMark(mark!("[")) => {
                 self.parse_array_literal(line_number, mark!("]"))
+            }
+            TokenKind::NameWord(_)
+                if word_kind == word!("list") && self.is_mark_next(mark!("(")) =>
+            {
+                self.token_offset = start_offset;
+                self.parse_take_apart()
             }
             TokenKind::PunctuationMark(mark!("$")) => self.parse_variable_by_name(line_number),
             TokenKind::PunctuationMark(mark!("++")) => {
@@ -3029,33 +3241,26 @@ impl<'reader> FileParser<'reader> {
         let mut element_items: Vec<ArrayElement> = Vec::new();
         while !self.is_mark_next(close_mark) {
             let element_token = self.peek_token();
-            let refused_text = match &element_token.token_kind {
-                TokenKind::PunctuationMark(mark!(",")) => {
-                    return Err(self.create_error(
-                        ErrorKind::DeclarationMistake,
-                        "Cannot use empty array elements in arrays".to_string(),
-                        // PHP's line: that of the last one before it.
-                        element_items
-                            .last()
-                            .map_or(element_token.line_number, |last_element| {
-                                last_element.line_number
-                            }),
-                    ));
-                }
-                TokenKind::UnknownOperator("...") => Some("\"...\" in an array"),
-                _ => None,
-            };
-            if let Some(refused_text) = refused_text {
+            if element_token.is_mark(mark!(",")) {
                 return Err(self.create_error(
-                    ErrorKind::NotSupported,
-                    refused_text.to_string(),
-                    element_token.line_number,
+                    ErrorKind::DeclarationMistake,
+                    "Cannot use empty array elements in arrays".to_string(),
+                    // PHP's line: that of the last one before it.
+                    element_items
+                        .last()
+                        .map_or(element_token.line_number, |last_element| {
+                            last_element.line_number
+                        }),
                 ));
             }
-            let mut element_line = element_token.line_number;
+            let is_spread = element_token.token_kind == TokenKind::UnknownOperator("...");
+            if is_spread {
+                self.skip_token();
+            }
+            let mut element_line = self.peek_token().line_number;
             let mut element_value = self.parse_expression()?;
             let mut key_value = None;
-            if self.is_mark_next(mark!("=>")) {
+            if self.is_mark_next(mark!("=>")) && !is_spread {
                 self.skip_token();
                 element_line = self.peek_token().line_number;
                 key_value = Some(core::mem::replace(
@@ -3066,6 +3271,7 @@ impl<'reader> FileParser<'reader> {
             element_items.push(ArrayElement {
                 key_value,
                 element_value,
+                is_spread,
                 line_number: element_line,
             });
             if self.is_mark_next(mark!(",")) {
@@ -3078,11 +3284,11 @@ impl<'reader> FileParser<'reader> {
         }
         self.skip_token();
         self.leave_nesting();
-        if self.is_mark_next(mark!("=")) {
+        if let Some((type_name, spread_line)) = find_refused_spread(&element_items) {
             return Err(self.create_error(
-                ErrorKind::NotSupported,
-                "taking an array apart".to_string(),
-                line_number,
+                ErrorKind::DeclarationMistake,
+                format!("Only arrays and Traversables can be unpacked, {type_name} given"),
+                spread_line,
             ));
         }
         if let Some(key_line) = find_refused_key(&element_items) {
@@ -3223,15 +3429,36 @@ impl<'reader> FileParser<'reader> {
                 line_number,
             )
         };
+        let open_offset = self.token_offset;
         self.expect_mark(mark!("("))?;
         if self.is_mark_next(mark!(")")) {
             return Err(refuse_count(self));
+        }
+        // With `...$values`, a call by its name.
+        let parse_spread_call = |file_parser: &mut Self| {
+            file_parser.token_offset = open_offset;
+            let (argument_items, line_number) = file_parser.parse_argument_list()?;
+            Ok(ScriptExpression::CallByName {
+                name_value: Box::new(create_text_constant("rand")),
+                argument_items,
+                find_kind: FindKind::VariableCall,
+                line_number,
+            })
+        };
+        let is_spread_next = |file_parser: &Self| {
+            file_parser.peek_token().token_kind == TokenKind::UnknownOperator("...")
+        };
+        if is_spread_next(self) {
+            return parse_spread_call(self);
         }
         let minimum_value = self.parse_expression()?;
         if self.is_mark_next(mark!(")")) {
             return Err(refuse_count(self));
         }
         self.expect_mark(mark!(","))?;
+        if is_spread_next(self) {
+            return parse_spread_call(self);
+        }
         let maximum_value = self.parse_expression()?;
         if self.is_mark_next(mark!(",")) {
             return Err(refuse_count(self));
@@ -3448,7 +3675,7 @@ impl<'reader> FileParser<'reader> {
             .insert(function_index, declaration_place);
         self.declared_function_items
             .push((function_index, line_number));
-        let parameter_names = self.parse_parameter_list()?;
+        let (parameter_names, rest_line) = self.parse_parameter_list()?;
         if self.peek_token().is_mark(mark!(":")) {
             return Err(self.create_error(
                 ErrorKind::NotSupported,
@@ -3460,6 +3687,8 @@ impl<'reader> FileParser<'reader> {
         self.enter_nesting(line_number)?;
         let mut function_scope = VariableScope {
             scope_function: Some(function_index),
+            // The rest is made of the values the call keeps.
+            keeps_argument_list: rest_line.is_some(),
             ..VariableScope::default()
         };
         for parameter_name in &parameter_names {
@@ -3488,27 +3717,41 @@ impl<'reader> FileParser<'reader> {
         script_function.function_name = function_name.into_owned();
         script_function.function_body = Some(FunctionBody {
             file_index: self.file_index,
-            parameter_count: parameter_names.len(),
+            parameter_count: parameter_names.len() - usize::from(rest_line.is_some()),
             finds_variables_by_name: function_scope.finds_variables_by_name,
             variable_names: function_scope.take_names(),
             statement_list,
             unset_scope: function_scope.unset_scope,
             keeps_argument_list: function_scope.keeps_argument_list,
+            rest_line,
         });
         Ok(())
     }
 
     /// `($first, $second)` after a function's name: the parameters'
-    /// names. Default values, types, `&` and `...` are not on the list.
-    fn parse_parameter_list(&mut self) -> Result<Vec<String>, ScriptError> {
+    /// names, and the line of the last when it is `...$rest`. Default
+    /// values, types and `&` are not on the list.
+    fn parse_parameter_list(&mut self) -> Result<(Vec<String>, Option<u32>), ScriptError> {
         self.expect_mark(mark!("("))?;
         let mut parameter_names: Vec<String> = Vec::new();
+        let mut rest_line = None;
         loop {
             if self.is_mark_next(mark!(")")) {
                 self.skip_token();
-                return Ok(parameter_names);
+                return Ok((parameter_names, rest_line));
             }
-            let parameter_token = self.take_token();
+            if rest_line.is_some() {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    "Only the last parameter can be variadic".to_string(),
+                    self.peek_token().line_number,
+                ));
+            }
+            let mut parameter_token = self.take_token();
+            if parameter_token.token_kind == TokenKind::UnknownOperator("...") {
+                parameter_token = self.take_token();
+                rest_line = Some(parameter_token.line_number);
+            }
             let parameter_line = parameter_token.line_number;
             let refusal_text = match &parameter_token.token_kind {
                 TokenKind::VariableName(parameter_name) => {
@@ -3526,7 +3769,6 @@ impl<'reader> FileParser<'reader> {
                     None
                 }
                 TokenKind::PunctuationMark(mark!("&")) => Some("a parameter by reference (\"&\")"),
-                TokenKind::UnknownOperator("...") => Some("a parameter with \"...\""),
                 TokenKind::PunctuationMark(mark!("?")) | TokenKind::NameWord(_) => {
                     Some("a type of a parameter")
                 }
@@ -3545,6 +3787,13 @@ impl<'reader> FileParser<'reader> {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
                     refusal_text.to_string(),
+                    parameter_line,
+                ));
+            }
+            if self.is_mark_next(mark!("=")) && rest_line.is_some() {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    "Variadic parameter cannot have a default value".to_string(),
                     parameter_line,
                 ));
             }
@@ -3570,17 +3819,33 @@ impl<'reader> FileParser<'reader> {
         let call_line = self.token_items[self.token_offset.saturating_sub(1)].line_number;
         self.expect_mark(mark!("("))?;
         let mut argument_items = Vec::new();
+        let mut has_spread = false;
         loop {
             if self.is_mark_next(mark!(")")) {
                 break;
             }
             let argument_token = self.peek_token();
             if argument_token.token_kind == TokenKind::UnknownOperator("...") {
-                return Err(self.create_error(
-                    ErrorKind::NotSupported,
-                    "\"...\" in a call".to_string(),
-                    argument_token.line_number,
-                ));
+                self.skip_token();
+                // `name(...)`: the function itself, as a value.
+                if self.is_mark_next(mark!(")")) && argument_items.is_empty() {
+                    return Err(self.create_error(
+                        ErrorKind::NotSupported,
+                        "a function as a value (\"...\")".to_string(),
+                        argument_token.line_number,
+                    ));
+                }
+                has_spread = true;
+                argument_items.push(ScriptExpression::SpreadValue {
+                    spread_value: Box::new(self.parse_expression()?),
+                    line_number: argument_token.line_number,
+                });
+                if self.is_mark_next(mark!(",")) {
+                    self.skip_token();
+                } else if !self.is_mark_next(mark!(")")) {
+                    return Err(self.create_unexpected_error(self.peek_token(), "\",\" or \")\""));
+                }
+                continue;
             }
             if matches!(argument_token.token_kind, TokenKind::NameWord(_))
                 && self.peek_next_token().is_mark(mark!(":"))
@@ -3588,6 +3853,13 @@ impl<'reader> FileParser<'reader> {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
                     "an argument given by name".to_string(),
+                    argument_token.line_number,
+                ));
+            }
+            if has_spread {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    "Cannot use positional argument after argument unpacking".to_string(),
                     argument_token.line_number,
                 ));
             }
@@ -3608,6 +3880,26 @@ impl<'reader> FileParser<'reader> {
     /// (in lower case).
     fn parse_own_call(&mut self, lower_name: &str) -> Result<ScriptExpression, ScriptError> {
         let (mut argument_items, line_number) = self.parse_argument_list()?;
+        if let Some(ScriptExpression::SpreadValue {
+            line_number: spread_line,
+            ..
+        }) = argument_items.last()
+            && matches!(
+                lower_name,
+                "func_num_args" | "func_get_arg" | "func_get_args"
+            )
+        {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                format!("\"...\" in a call of {lower_name}()"),
+                *spread_line,
+            ));
+        }
+        // How many values the call has isn't known before it runs.
+        let argument_count = match argument_items.last() {
+            Some(ScriptExpression::SpreadValue { .. }) => usize::MAX,
+            _ => argument_items.len(),
+        };
         // With a wrong number of values, the call is made by name, and
         // stops with PHP's message when it runs.
         let call_by_name = |argument_items: Vec<ScriptExpression>| ScriptExpression::CallByName {
@@ -3618,8 +3910,22 @@ impl<'reader> FileParser<'reader> {
             find_kind: FindKind::VariableCall,
             line_number,
         };
-        match (lower_name, argument_items.len()) {
+        match (lower_name, argument_count) {
             ("call_user_func", 0) => Ok(call_by_name(argument_items)),
+            // With its name among the elements of an array.
+            ("call_user_func", usize::MAX) if argument_items.len() == 1 => {
+                Ok(call_by_name(argument_items))
+            }
+            ("call_user_func_array", 2) => {
+                let name_value = argument_items.remove(0);
+                Ok(ScriptExpression::CallByName {
+                    name_value: Box::new(name_value),
+                    argument_items,
+                    find_kind: FindKind::ArrayCall,
+                    line_number,
+                })
+            }
+            ("call_user_func_array", _) => Ok(call_by_name(argument_items)),
             ("call_user_func", _) => {
                 let name_value = argument_items.remove(0);
                 Ok(ScriptExpression::CallByName {
@@ -3680,6 +3986,10 @@ impl<'reader> FileParser<'reader> {
                 self.mark_argument_list();
                 Ok(ScriptExpression::CountArguments { line_number })
             }
+            ("func_get_args", 0) => {
+                self.mark_argument_list();
+                Ok(ScriptExpression::ListArguments { line_number })
+            }
             ("func_get_arg", 1) => {
                 self.mark_argument_list();
                 Ok(ScriptExpression::ReadArgument {
@@ -3712,7 +4022,12 @@ impl<'reader> FileParser<'reader> {
     ) -> Result<ScriptExpression, ScriptError> {
         let (argument_items, line_number) = self.parse_argument_list()?;
         let function_index = self.program_reader.find_function_index(function_name);
-        self.program_reader.function_items[function_index].is_called = true;
+        let called_function = &mut self.program_reader.function_items[function_index];
+        called_function.is_called = true;
+        called_function.is_spread_called |= matches!(
+            argument_items.last(),
+            Some(ScriptExpression::SpreadValue { .. })
+        );
         let first_call = &mut self.program_reader.first_call_items[function_index];
         if first_call.is_none() {
             *first_call = Some(CallPlace {

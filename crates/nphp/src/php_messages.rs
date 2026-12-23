@@ -236,6 +236,8 @@ pub enum ValueNotice {
     FalseMadeArray,
     /// `$number[0]`: the value as PHP names it.
     NonTextOffset(&'static str),
+    /// `[$first] = <value>` of what is no array: its type.
+    NoArraySource(&'static str),
 }
 
 impl ValueNotice {
@@ -327,6 +329,9 @@ impl ValueNotice {
                     message_writer,
                     "Trying to access array offset on {value_name}"
                 )
+            }
+            ValueNotice::NoArraySource(type_name) => {
+                write!(message_writer, "Cannot use {type_name} as array")
             }
             ValueNotice::EmptyDecrement => {
                 message_writer.write_str("Decrement on empty string is deprecated as non-numeric")

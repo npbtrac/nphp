@@ -19,14 +19,16 @@ use core::cell::RefCell;
 use core::ops::Range;
 
 use crate::array_blocks::{ArrayKey, ArrayValue};
-use crate::array_items::{KeyText, create_text_key};
+#[cfg(nphp_runtime)]
+use crate::array_items::ItemValue;
 #[cfg(not(nphp_runtime))]
-use crate::array_items::{create_item, create_key_text};
+use crate::array_items::{ItemValue, create_item, create_key_text, read_item};
+use crate::array_items::{KeyText, create_text_key};
 use crate::array_paths::{PathAction, add_arrays, cast_to_array, find_read_item};
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode};
 use crate::included_code::{IncludedCode, IncludedPlace};
 #[cfg(nphp_runtime)]
-use crate::item_crossing::{create_item, create_key_text};
+use crate::item_crossing::{create_item, create_key_text, read_item};
 use crate::path_store::PathStore;
 use crate::php_messages::{
     E_DEPRECATED, E_ERROR, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, ReportHead,
@@ -59,26 +61,28 @@ use crate::slot_paths::{
 };
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::value_rules::{
-    ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
-    COUNT_FUNCTION, CastKind, ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION,
-    DIE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, EXIT_FUNCTION,
-    ExitRequest, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, INI_ALTER_FUNCTION,
-    INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse, LOADED_FILE_FUNCTION,
-    MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NameFailure,
-    NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OffsetReadKind,
+    ARRAY_CALL_FUNCTION, ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION,
+    CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, CastKind, ComparisonOperator,
+    ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION,
+    ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest, FindKind,
+    FunctionFailure, GET_HANDLER_FUNCTION, INI_ALTER_FUNCTION, INI_GET_FUNCTION,
+    INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse, LOADED_FILE_FUNCTION, MAX_HANDLER_DEPTH,
+    MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE,
+    NameFailure, NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OffsetReadKind,
     OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, PointerUse, RAND_FUNCTION,
     REGISTER_SHUTDOWN_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION,
-    SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, STACK_LIMIT_MESSAGE,
-    StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
-    USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value, check_argument_position,
-    check_own_count, check_special_name, combine_text_bytes, compare_float_pair, compare_loosely,
-    compare_number_text, compare_values, compute_arithmetic, compute_number_pair,
-    compute_plain_numbers, convert_error_level, convert_exit_argument, convert_time_limit,
-    convert_to_integer_argument, convert_to_text_argument, count_items, find_array_key,
-    find_log_target, find_named_constant, find_named_function, find_own_name, find_text_offset,
-    find_usage_value, find_user_level, format_float, format_integer, format_value, increment_text,
-    is_text_operation, measure_text_operation, read_digit_text, read_plain_number,
-    refuse_array_argument, step_value, test_condition, warn_other_container, write_walk_warning,
+    SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL,
+    STACK_LIMIT_MESSAGE, StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
+    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value,
+    check_argument_position, check_own_count, check_special_name, combine_text_bytes,
+    compare_float_pair, compare_loosely, compare_number_text, compare_values, compute_arithmetic,
+    compute_number_pair, compute_plain_numbers, convert_error_level, convert_exit_argument,
+    convert_time_limit, convert_to_integer_argument, convert_to_text_argument, count_items,
+    find_array_key, find_given_name, find_log_target, find_named_constant, find_named_function,
+    find_own_name, find_text_offset, find_usage_value, find_user_level, format_float,
+    format_integer, format_value, increment_text, is_text_operation, measure_text_operation,
+    read_digit_text, read_plain_number, refuse_array_argument, refuse_call_values, step_value,
+    test_condition, warn_other_container, warn_other_source, write_walk_warning,
 };
 
 #[path = "item_steps.rs"]
@@ -1797,6 +1801,14 @@ fn fail_function_call(
     )
 }
 
+/// The values of an array, in order.
+fn list_values(array_view: crate::array_blocks::ArrayView<'_>) -> Vec<ScriptValue> {
+    (0..array_view.count_places())
+        .filter_map(|place_index| array_view.find_place_value(place_index))
+        .filter_map(read_item)
+        .collect()
+}
+
 /// PHP's TypeError for `next` and the others of a value that is no array.
 #[cold]
 fn refuse_pointer_value(pointer_use: PointerUse, given_value: &ScriptValue) -> InstructionFailure {
@@ -3497,6 +3509,17 @@ impl CompareTest {
     }
 }
 
+/// `left <operator> right` on two strings, where that is rare enough for
+/// a call.
+#[inline(never)]
+fn compare_text_pair(
+    comparison_operator: ComparisonOperator,
+    left_text: &TextValue,
+    right_text: &TextValue,
+) -> bool {
+    compare_text_values::<false>(comparison_operator, left_text, right_text)
+}
+
 /// `left <operator> right` on two values, when both are there; `None`
 /// when one is a variable with no value, which warns. A whole number and
 /// a float, or two floats, are compared here as PHP compares them (as
@@ -3517,6 +3540,22 @@ fn compare_present_cells(
         }
         (ScriptValue::FloatNumber(left_float), ScriptValue::IntegerNumber(right_integer)) => {
             (*left_float, *right_integer as f64, false)
+        }
+        (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) => {
+            return Some(compare_text_pair(
+                comparison_operator,
+                left_text,
+                right_text,
+            ));
+        }
+        // A number is no string, whatever it is.
+        (ScriptValue::IntegerNumber(_), ScriptValue::TextString(_))
+            if matches!(
+                comparison_operator,
+                ComparisonOperator::IsIdentical | ComparisonOperator::NotIdentical
+            ) =>
+        {
+            return Some(comparison_operator == ComparisonOperator::NotIdentical);
         }
         // A whole number and a string of digits, as `5 == '5'`: two whole
         // numbers, never the same type.
@@ -4946,6 +4985,12 @@ impl<'run> ScriptInterpreter<'run> {
             return None;
         };
         if !(0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
+            if matches!(function_number, SPREAD_CALL | SPREAD_ARRAY_CALL) {
+                return self.start_spread_call(
+                    (target_slot, argument_slot),
+                    (return_block, return_items, return_index),
+                );
+            }
             return None;
         }
         let function_index = function_number as usize;
@@ -4995,6 +5040,85 @@ impl<'run> ScriptInterpreter<'run> {
         if let Some(count_slot) = direct_call.kept_count_slot {
             callee_cells[count_slot as usize] =
                 ScriptValue::IntegerNumber(i64::from(argument_count));
+        }
+        let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
+        self.call_depth += 1;
+        self.frame_slot_count = frame_slot_count;
+        self.call_record_items.push(CallRecord::create_record(
+            (direct_call.function_block, target_slot),
+            None,
+            caller_cells,
+            (return_block as u32, return_index as u32, return_items),
+        ));
+        Some(direct_call.function_block as usize)
+    }
+
+    /// [`Self::start_found_call`] of a call whose function's number is in
+    /// `number_slot`, and the array of its values, which nothing reads
+    /// again, in the slot after it: `name(...$values)`.
+    #[inline(never)]
+    fn start_spread_call(
+        &mut self,
+        (target_slot, number_slot): (u32, u32),
+        (return_block, return_items, return_index): (usize, &'run [RunInstruction], usize),
+    ) -> Option<usize> {
+        let ScriptValue::IntegerNumber(function_number) = self.slot_cells[number_slot as usize]
+        else {
+            return None;
+        };
+        // One of nphp's own or of code that arrived has none.
+        let function_index = usize::try_from(function_number).ok()?;
+        let direct_call = (*self.direct_call_items.get(function_index)?)?;
+        let ScriptValue::ArrayItems(value_array) = &self.slot_cells[number_slot as usize + 1]
+        else {
+            return None;
+        };
+        let array_view = value_array.find_view();
+        let argument_count = array_view.count_elements();
+        let parameter_count = direct_call.parameter_count as usize;
+        if !array_view.is_list()
+            || array_view.count_places() != argument_count
+            || argument_count < parameter_count
+            || !self.function_switch_items[function_index]
+            || self.shown_call_place.is_some()
+        {
+            return None;
+        }
+        // A function that doesn't keep its call's values has no use for
+        // those past its parameters.
+        let extra_count = match direct_call.kept_count_slot {
+            Some(_) => argument_count - parameter_count,
+            None => 0,
+        };
+        let frame_size = direct_call.frame_size as usize + extra_count;
+        let frame_slot_count = self.frame_slot_count + frame_size;
+        if self.call_depth >= MAX_CALL_DEPTH
+            || frame_slot_count as u64 * SLOT_SIZE > FRAME_MEMORY_SIZE - 1024 * 1024
+        {
+            return None;
+        }
+        self.reserve_frame_memory(frame_size).ok()?;
+        let mut callee_cells = self.take_spare_frame(frame_size);
+        let ScriptValue::ArrayItems(value_array) = self.take_slot(number_slot + 1) else {
+            unreachable!("the slot has the array of the call's values")
+        };
+        let array_view = value_array.find_view();
+        let (callee_parameters, callee_rest) = callee_cells.split_at_mut(parameter_count);
+        let extra_start = callee_rest.len() - extra_count;
+        for (place_index, callee_cell) in callee_parameters
+            .iter_mut()
+            .chain(&mut callee_rest[extra_start..])
+            .enumerate()
+        {
+            if let Some(argument_value) =
+                array_view.find_place_value(place_index).and_then(read_item)
+            {
+                *callee_cell = argument_value;
+            }
+        }
+        drop(value_array);
+        if let Some(count_slot) = direct_call.kept_count_slot {
+            callee_cells[count_slot as usize] = ScriptValue::IntegerNumber(argument_count as i64);
         }
         let caller_cells = core::mem::replace(&mut self.slot_cells, callee_cells);
         self.call_depth += 1;
@@ -5294,6 +5418,12 @@ impl<'run> ScriptInterpreter<'run> {
         // A number past the functions, or below 0, has none.
         let function_index = function_number as usize;
         let Some(&Some(found_entry)) = light_program.found_entry_items.get(function_index) else {
+            if matches!(function_number, SPREAD_CALL | SPREAD_ARRAY_CALL) {
+                return self.run_light_spread_call(
+                    (target_slot, argument_slot),
+                    (caller_block, caller_items, return_index),
+                );
+            }
             return LightExit::NotStarted;
         };
         if found_entry.parameter_count != argument_count
@@ -5320,6 +5450,72 @@ impl<'run> ScriptInterpreter<'run> {
             ),
             (caller_block, caller_items, return_index),
         )
+    }
+
+    /// [`Self::run_light_found_call`] of a call with the values of an
+    /// array, as [`Self::start_spread_call`]'s.
+    #[inline(never)]
+    fn run_light_spread_call(
+        &mut self,
+        (target_slot, number_slot): (u32, u32),
+        (caller_block, caller_items, return_index): (usize, &'run [RunInstruction], usize),
+    ) -> LightExit {
+        let (
+            Some(light_program),
+            &ScriptValue::IntegerNumber(function_number),
+            ScriptValue::ArrayItems(value_array),
+        ) = (
+            self.light_program,
+            &self.slot_cells[number_slot as usize],
+            &self.slot_cells[number_slot as usize + 1],
+        )
+        else {
+            return LightExit::NotStarted;
+        };
+        let function_index = function_number as usize;
+        let Some(&Some(found_entry)) = light_program.found_entry_items.get(function_index) else {
+            return LightExit::NotStarted;
+        };
+        let array_view = value_array.find_view();
+        if !array_view.is_list()
+            || found_entry.parameter_count as usize != array_view.count_places()
+            || !self.function_switch_items[function_index]
+            || self.shown_call_place.is_some()
+        {
+            return LightExit::NotStarted;
+        }
+        let mut light_cells = [LightCell::NO_VALUE; LIGHT_CALL_SLOT_COUNT];
+        for (place_index, light_cell) in light_cells
+            .iter_mut()
+            .enumerate()
+            .take(array_view.count_places())
+        {
+            let Some(argument_cell) = array_view
+                .find_place_value(place_index)
+                .filter(|item_value| !item_value.is_block())
+                .and_then(read_item)
+                .and_then(|argument_value| LightCell::find_cell(&argument_value))
+            else {
+                return LightExit::NotStarted;
+            };
+            *light_cell = argument_cell;
+        }
+        // Out of its slot first: handed back, the caller's slots are in a
+        // record.
+        let values_value = self.take_slot(number_slot + 1);
+        let light_exit = self.run_light_cells(
+            light_cells,
+            (
+                found_entry.frame_size,
+                found_entry.function_start,
+                target_slot,
+            ),
+            (caller_block, caller_items, return_index),
+        );
+        if matches!(light_exit, LightExit::NotStarted) {
+            self.write_slot(number_slot + 1, values_value);
+        }
+        light_exit
     }
 
     /// A light function run with its parameters in `light_cells`, for a
@@ -6739,6 +6935,12 @@ impl<'run> ScriptInterpreter<'run> {
                             target_index
                         )
                     }
+                    (left_value, right_value)
+                        if let Some(is_true) =
+                            compare_present_cells(comparison_operator, left_value, right_value) =>
+                    {
+                        go_to_if!(is_true == jump_when, target_index)
+                    }
                     _ => go_to_found!(self.run_first_step(block_index, find_next_index!())),
                 },
                 RunInstruction::JumpCompareSlots {
@@ -8149,6 +8351,14 @@ impl<'run> ScriptInterpreter<'run> {
                 let Some(key_view) = self.view_operand(key_operand) else {
                     return Err(InstructionFailure::UnsetOperand(1));
                 };
+                if read_kind == OffsetReadKind::ListRead
+                    && !matches!(container_view, ValueView::ArrayItems(_))
+                {
+                    warn_other_source(container_view, &self.notice_list);
+                    self.write_slot(target_slot, ScriptValue::NullValue);
+                    self.check_notices()?;
+                    return Ok(next_index);
+                }
                 let ValueView::TextBytes(text_bytes) = container_view else {
                     let ValueView::ArrayItems(array_view) = container_view else {
                         warn_other_container(
@@ -8309,6 +8519,32 @@ impl<'run> ScriptInterpreter<'run> {
                 key_operand,
                 is_moved,
             } => self.add_element(target_slot, (source_operand, is_moved), key_operand),
+            CodeInstruction::SpreadArray {
+                target_slot,
+                source_operand,
+                later_count,
+                is_call,
+            } => {
+                if self.view_operand(source_operand).is_none() {
+                    return Err(InstructionFailure::UnsetOperand(0));
+                }
+                let source_value = self.read_operand_value(source_operand)?;
+                let ScriptValue::ArrayItems(source_array) = &source_value else {
+                    return Err(OperationFailure::NotUnpacked(
+                        find_given_name(view_argument(&source_value)),
+                        is_call,
+                    )
+                    .into());
+                };
+                let ScriptValue::ArrayItems(array_value) =
+                    &mut self.slot_cells[target_slot as usize]
+                else {
+                    unreachable!("an array is being made")
+                };
+                array_value
+                    .add_spread(source_array.find_view(), later_count as usize)
+                    .map_err(|array_failure| OperationFailure::from(array_failure).into())
+            }
             CodeInstruction::MoveValue {
                 target_slot,
                 source_slot,
@@ -8722,6 +8958,11 @@ impl<'run> ScriptInterpreter<'run> {
                 self.write_slot(target_slot, argument_count);
                 Ok(())
             }
+            CodeInstruction::ListArguments {
+                target_slot,
+                frame_index,
+                first_position,
+            } => self.list_arguments(target_slot, frame_index, first_position),
             CodeInstruction::ReadArgument {
                 target_slot,
                 position_operand,
@@ -10396,6 +10637,13 @@ impl<'run> ScriptInterpreter<'run> {
         else {
             unreachable!("a call by name has found its function")
         };
+        if matches!(function_number, SPREAD_CALL | SPREAD_ARRAY_CALL) {
+            return self.call_spread(
+                target_slot,
+                argument_slot,
+                function_number == SPREAD_ARRAY_CALL,
+            );
+        }
         loop {
             if let Err(function_failure) = check_own_count(function_number, argument_count) {
                 let argument_values = &self.slot_cells
@@ -10405,6 +10653,12 @@ impl<'run> ScriptInterpreter<'run> {
                     find_own_name(function_number).unwrap_or("?"),
                     argument_values,
                 ));
+            }
+            if function_number == ARRAY_CALL_FUNCTION {
+                let argument_values = self.slot_cells
+                    [argument_slot as usize..(argument_slot + argument_count) as usize]
+                    .to_vec();
+                return self.call_value_list(target_slot, function_number, argument_values);
             }
             if function_number != USER_CALL_FUNCTION {
                 break;
@@ -10467,6 +10721,167 @@ impl<'run> ScriptInterpreter<'run> {
             self.pass_value(function_index, argument_index, argument_value);
         }
         self.finish_call(function_index, argument_count, target_slot)
+    }
+
+    /// `name(...$values)`, or `call_user_func_array(name, $values)`: the
+    /// number of the function is in `number_slot`, and the array of its
+    /// values, which nothing reads again, in the slot after it.
+    fn call_spread(
+        &mut self,
+        target_slot: u32,
+        number_slot: u32,
+        is_array_call: bool,
+    ) -> Result<(), InstructionFailure> {
+        let ScriptValue::IntegerNumber(function_number) = self.slot_cells[number_slot as usize]
+        else {
+            unreachable!("a call by name has found its function")
+        };
+        let values_value = self.take_slot(number_slot + 1);
+        let ScriptValue::ArrayItems(value_array) = &values_value else {
+            return Err(refuse_call_values(view_argument(&values_value), is_array_call).into());
+        };
+        let array_view = value_array.find_view();
+        if array_view.has_text_key() {
+            return Err(describe_function_failure(NAMED_ARGUMENT_FAILURE));
+        }
+        if !(0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
+            return self.call_value_list(target_slot, function_number, list_values(array_view));
+        }
+        let function_index = function_number as u32;
+        self.start_call(function_index)?;
+        let mut argument_count = 0;
+        for place_index in 0..array_view.count_places() {
+            if let Some(item_value) = array_view.find_place_value(place_index) {
+                let argument_value = read_item(item_value).ok_or_else(create_text_failure)?;
+                self.pass_value(function_index, argument_count, argument_value);
+                argument_count += 1;
+            }
+        }
+        self.finish_call(function_index, argument_count, target_slot)
+    }
+
+    /// Calls a function by its number with the values of a list.
+    fn call_value_list(
+        &mut self,
+        target_slot: u32,
+        function_number: i64,
+        argument_values: Vec<ScriptValue>,
+    ) -> Result<(), InstructionFailure> {
+        let (function_number, argument_values) =
+            self.find_listed_call(function_number, argument_values)?;
+        if (0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
+            let function_index = function_number as u32;
+            self.start_call(function_index)?;
+            let argument_count = argument_values.len() as u32;
+            for (argument_index, argument_value) in argument_values.into_iter().enumerate() {
+                self.pass_value(function_index, argument_index as u32, argument_value);
+            }
+            return self.finish_call(function_index, argument_count, target_slot);
+        }
+        let given_value = self.call_found_function(function_number, argument_values)?;
+        self.write_slot(target_slot, given_value);
+        self.check_messages()
+    }
+
+    /// The function that really runs, and its values, of a call by number:
+    /// `call_user_func` and `call_user_func_array` call another.
+    fn find_listed_call(
+        &mut self,
+        mut function_number: i64,
+        mut argument_values: Vec<ScriptValue>,
+    ) -> Result<(i64, Vec<ScriptValue>), InstructionFailure> {
+        while matches!(function_number, USER_CALL_FUNCTION | ARRAY_CALL_FUNCTION) {
+            if let Err(function_failure) =
+                check_own_count(function_number, argument_values.len() as u32)
+            {
+                return Err(fail_function_call(
+                    function_failure,
+                    find_own_name(function_number).unwrap_or("?"),
+                    &argument_values,
+                ));
+            }
+            if function_number == USER_CALL_FUNCTION {
+                let name_value = argument_values.remove(0);
+                function_number =
+                    self.find_function_by_view(view_argument(&name_value), FindKind::UserCall)?;
+                continue;
+            }
+            function_number = self
+                .find_function_by_view(view_argument(&argument_values[0]), FindKind::ArrayCall)
+                .map_err(|call_failure| {
+                    add_call_frame(call_failure, "call_user_func_array", &argument_values)
+                })?;
+            argument_values = match &argument_values[1] {
+                ScriptValue::ArrayItems(value_array) if value_array.find_view().has_text_key() => {
+                    return Err(describe_function_failure(NAMED_ARGUMENT_FAILURE));
+                }
+                ScriptValue::ArrayItems(value_array) => list_values(value_array.find_view()),
+                other_value => {
+                    return Err(fail_function_call(
+                        FunctionFailure::OperationFailed(refuse_call_values(
+                            view_argument(other_value),
+                            true,
+                        )),
+                        "call_user_func_array",
+                        &argument_values,
+                    ));
+                }
+            };
+        }
+        Ok((function_number, argument_values))
+    }
+
+    /// `func_get_args()`, or `...$rest` of a function's parameters: a list
+    /// of the values of the call that runs, from `first_position` on.
+    fn list_arguments(
+        &mut self,
+        target_slot: u32,
+        frame_index: u32,
+        first_position: u32,
+    ) -> Result<(), InstructionFailure> {
+        let frame_layout = self.bytecode_program.frame_items[frame_index as usize];
+        let (Some(count_slot), Some(function_index)) =
+            (frame_layout.argument_list_slot, frame_layout.function_index)
+        else {
+            return Err(fail_function_call(
+                FunctionFailure::NoFunctionContext("func_get_args"),
+                "func_get_args",
+                &[],
+            ));
+        };
+        let ScriptValue::IntegerNumber(argument_count) = self.slot_cells[count_slot as usize]
+        else {
+            unreachable!("a call keeps how many values it got")
+        };
+        let parameter_count = self
+            .bytecode_program
+            .find_parameter_count(self.script_program, function_index as u32);
+        let argument_count = argument_count as u32;
+        let value_count = argument_count.saturating_sub(first_position);
+        // Past the memory limit.
+        let mut is_short = false;
+        let value_list = ArrayValue::create_list(value_count as usize, |place_index| {
+            let argument_position = first_position + place_index as u32;
+            // A parameter gives its value now; one past them is kept at the
+            // frame's end.
+            let value_slot = if argument_position < parameter_count {
+                argument_position
+            } else {
+                frame_layout.slot_count + argument_position - parameter_count
+            };
+            match &self.slot_cells[value_slot as usize] {
+                // The function took its value away.
+                ScriptValue::NoValue => ItemValue::NULL_VALUE,
+                slot_value => create_item(slot_value.clone()).unwrap_or_else(|| {
+                    is_short = true;
+                    ItemValue::NULL_VALUE
+                }),
+            }
+        })
+        .filter(|_| !is_short)
+        .ok_or_else(create_text_failure)?;
+        self.write_slot(target_slot, ScriptValue::ArrayItems(value_list));
+        Ok(())
     }
 
     /// A call of one of nphp's own functions (but `call_user_func`):
@@ -11359,7 +11774,7 @@ impl<'run> ScriptInterpreter<'run> {
             &self.slot_cells[left_slot as usize],
             &self.slot_cells[right_slot as usize],
         ) {
-            return Ok(compare_text_values::<false>(
+            return Ok(compare_text_pair(
                 comparison_operator,
                 left_text,
                 right_text,
@@ -11714,8 +12129,36 @@ impl<'run> ScriptInterpreter<'run> {
         };
         let variable_name =
             self.find_slot_name(block_index, instruction_place.inline_site, variable_slot);
-        self.add_message(E_WARNING, format!("Undefined variable ${variable_name}"));
+        const WARNING_START: &[u8] = b"Undefined variable $";
         let file_path = self.find_place_file(block_index, instruction_place.inline_site);
+        // The same warning once more, and none waiting: the handler gets
+        // the string it was given before.
+        if let Some(kept_text) = &self.handler_message_text
+            && kept_text.find_bytes().strip_prefix(WARNING_START) == Some(variable_name.as_bytes())
+            && self.pending_message_items.is_empty()
+            && !self.notice_list.has_notices()
+        {
+            let message_text = kept_text.clone();
+            let instruction_item = (block_index, instruction_index);
+            if !self.call_error_handler(
+                (E_WARNING, "", Some(message_text.clone())),
+                (file_path, line_number),
+                instruction_item,
+            )? {
+                self.print_message(
+                    (
+                        E_WARNING,
+                        &String::from_utf8_lossy(message_text.find_bytes()),
+                    ),
+                    (file_path, line_number),
+                )?;
+            }
+            return Ok(());
+        }
+        let mut warning_text = String::with_capacity(WARNING_START.len() + variable_name.len());
+        warning_text.push_str("Undefined variable $");
+        warning_text.push_str(variable_name);
+        self.add_message(E_WARNING, warning_text);
         self.print_messages(file_path, line_number, (block_index, instruction_index))
     }
 
@@ -11916,14 +12359,11 @@ impl<'run> ScriptInterpreter<'run> {
     /// finds it) with these values, now, and gives what it gives.
     fn call_found_function(
         &mut self,
-        mut function_number: i64,
-        mut argument_values: Vec<ScriptValue>,
+        function_number: i64,
+        argument_values: Vec<ScriptValue>,
     ) -> Result<ScriptValue, InstructionFailure> {
-        while function_number == USER_CALL_FUNCTION && !argument_values.is_empty() {
-            let name_value = argument_values.remove(0);
-            function_number =
-                self.find_function_by_view(view_argument(&name_value), FindKind::UserCall)?;
-        }
+        let (function_number, argument_values) =
+            self.find_listed_call(function_number, argument_values)?;
         if function_number < 0 {
             let own_name = find_own_name(function_number).unwrap_or("?");
             check_own_count(function_number, argument_values.len() as u32).map_err(
@@ -12023,6 +12463,36 @@ impl<'run> ScriptInterpreter<'run> {
         }
     }
 
+    /// PHP's line for a message no handler took, where the settings show
+    /// it, when `error_reporting` reports its level.
+    #[cold]
+    fn print_message(
+        &mut self,
+        (message_level, error_message): (i64, &str),
+        (file_path, line_number): (&str, u32),
+    ) -> Result<(), RunStop> {
+        if message_level & self.shared_world.borrow().read_error_level() == 0 {
+            return Ok(());
+        }
+        let show_rule = self.shared_world.borrow().read_show_rule();
+        for report_head in show_rule.find_report_heads() {
+            let mut message_line = String::new();
+            let _ = write_message_line(
+                message_level,
+                error_message.as_bytes(),
+                (file_path.as_bytes(), line_number),
+                report_head,
+                &mut message_line,
+            );
+            if report_head.is_error_stream() {
+                write_error_stream(message_line.as_bytes());
+            } else {
+                self.write_output(message_line.as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Prints the warnings waiting, at this place (of the instruction
     /// `instruction_item`): each goes to the error handler first, when
     /// one is set for its level; those it doesn't take, of a level that
@@ -12072,25 +12542,7 @@ impl<'run> ScriptInterpreter<'run> {
             if let Some(message_text) = message_text {
                 error_message = String::from_utf8_lossy(message_text.find_bytes()).into_owned();
             }
-            if message_level & self.shared_world.borrow().read_error_level() == 0 {
-                continue;
-            }
-            let show_rule = self.shared_world.borrow().read_show_rule();
-            for report_head in show_rule.find_report_heads() {
-                let mut message_line = String::new();
-                let _ = write_message_line(
-                    message_level,
-                    error_message.as_bytes(),
-                    (file_path.as_bytes(), line_number),
-                    report_head,
-                    &mut message_line,
-                );
-                if report_head.is_error_stream() {
-                    write_error_stream(message_line.as_bytes());
-                } else {
-                    self.write_output(message_line.as_bytes())?;
-                }
-            }
+            self.print_message((message_level, &error_message), (file_path, line_number))?;
         }
         if self.pending_message_items.is_empty() {
             self.pending_message_items = message_items;
@@ -15707,7 +16159,10 @@ fn create_run_block(
                 ..
             } = instruction_items[written_index]
             && own_number < 0
-            && own_number != USER_CALL_FUNCTION
+            && !matches!(
+                own_number,
+                USER_CALL_FUNCTION | ARRAY_CALL_FUNCTION | SPREAD_CALL | SPREAD_ARRAY_CALL
+            )
         {
             run_instruction_items[call_index] = match (own_number, argument_count) {
                 (GET_HANDLER_FUNCTION, 0) => RunInstruction::ReadHandlerInto { target_slot },
@@ -17493,6 +17948,11 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
                 right_part,
             }
         }
+        // Only an array has what `[$first] = <value>` takes.
+        CodeInstruction::ReadOffset {
+            read_kind: OffsetReadKind::ListRead,
+            ..
+        } => RunInstruction::ItemStep(code_instruction),
         CodeInstruction::ReadOffset {
             target_slot,
             container_operand: ValueOperand::SlotValue(container_slot),
@@ -17819,13 +18279,19 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
         | CodeInstruction::ChangePath { .. }
         | CodeInstruction::StartArray { .. }
         | CodeInstruction::AddElement { .. }
+        | CodeInstruction::SpreadArray { .. }
         | CodeInstruction::SetPlace { .. }
         | CodeInstruction::MoveValue { .. }
         | CodeInstruction::CountItems { .. }
         | CodeInstruction::StartWalk { .. }
         | CodeInstruction::UsePointer { .. }
         | CodeInstruction::CastValue {
-            cast_kind: CastKind::ArrayItems,
+            cast_kind: CastKind::ArrayItems | CastKind::IntegerNumber,
+            ..
+        }
+        | CodeInstruction::CompareValues {
+            left_operand: ValueOperand::SlotValue(_),
+            right_operand: ValueOperand::ConstantItem(_),
             ..
         } => RunInstruction::ItemStep(code_instruction),
         _ => RunInstruction::GeneralStep(code_instruction),

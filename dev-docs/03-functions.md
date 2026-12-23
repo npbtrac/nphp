@@ -46,7 +46,7 @@ Refused before the script runs, with the file and the line:
 | a call to a function no file declares and that PHP has | `not supported: the function "strlen()" (only rand() and the functions the script declares are)` |
 | `return` outside a function | `not supported: "return" outside a function` |
 | one function declared in two files (PHP stops when the second file's include runs) | `not supported: the function f() declared in two files` |
-| a declaration inside `if`, a loop or a function, a function without a name (`function () {}`, `fn () =>`), default values, types, `&`, `...`, named arguments | `not supported: ...` |
+| a declaration inside `if`, a loop or a function, a function without a name (`function () {}`, `fn () =>`), default values, types, `&`, named arguments, a function as a value (`name(...)`) | `not supported: ...` |
 
 Stopped while it runs, as PHP stops, in both modes:
 

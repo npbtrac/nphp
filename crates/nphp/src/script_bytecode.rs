@@ -22,16 +22,17 @@ use crate::php_messages::{E_NOTICE, NoticeList};
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
     ArrayElement, AssignTarget, CombineOperator, FixedKind, IncludeKind, LogicOperator, MatchArm,
-    NameMap, ScriptConstant, ScriptExpression, ScriptFile, ScriptProgram, ScriptStatement,
-    SwitchCase, TemplatePart, UnsetScope,
+    NameMap, PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptProgram,
+    ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
 };
 use crate::value_rules::{
     ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind, ComparisonOperator,
-    FindKind, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse, NumberValue,
-    OWN_FUNCTION_ITEMS, OffsetReadKind, PointerUse, READ_ARGUMENT_FUNCTION, SIZE_FUNCTION,
-    StepDirection, TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value,
-    combine_text_bytes, compare_values, compute_arithmetic, find_array_key, format_value,
-    is_integer_range, is_text_operation, measure_text_operation, test_condition,
+    FindKind, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse,
+    LIST_ARGUMENTS_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, PointerUse,
+    READ_ARGUMENT_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, StepDirection,
+    TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value,
+    combine_text_bytes, compare_values, compute_arithmetic, find_array_key, find_given_name,
+    format_value, is_integer_range, is_text_operation, measure_text_operation, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use alloc::boxed::Box;
@@ -259,6 +260,16 @@ pub enum CodeInstruction {
         source_operand: ValueOperand,
         key_operand: Option<ValueOperand>,
         is_moved: bool,
+    },
+    /// `...<source>` of an array being made in the temporary value
+    /// `target_slot`: the elements of the source's. `later_count`: how
+    /// many elements are written after it; `is_call`: the array is of the
+    /// values of a call.
+    SpreadArray {
+        target_slot: u32,
+        source_operand: ValueOperand,
+        later_count: u32,
+        is_call: bool,
     },
     /// The element at a place of an array being made in the temporary value
     /// `target_slot`, a copy of a constant with every key in its place.
@@ -569,6 +580,14 @@ pub enum CodeInstruction {
         target_slot: u32,
         frame_index: u32,
     },
+    /// `target = func_get_args()`, in a frame of the layout `frame_index`,
+    /// or, at the start of a function, `...$target` of its parameters: the
+    /// values of its call from `first_position` on, as they are now.
+    ListArguments {
+        target_slot: u32,
+        frame_index: u32,
+        first_position: u32,
+    },
     /// `target = func_get_arg(<position>)`, in a frame of the layout
     /// `frame_index`; stops the script outside a function, or for a
     /// position the call didn't give.
@@ -588,6 +607,7 @@ impl CodeInstruction {
             CodeInstruction::CopyValue { source_operand, .. }
             | CodeInstruction::NotValue { source_operand, .. }
             | CodeInstruction::SetPlace { source_operand, .. }
+            | CodeInstruction::SpreadArray { source_operand, .. }
             | CodeInstruction::StartWalk { source_operand, .. }
             | CodeInstruction::UsePointer { source_operand, .. }
             | CodeInstruction::CastValue { source_operand, .. } => [Some(source_operand), None],
@@ -922,6 +942,18 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
                 .then(|| script_function.function_name.clone())
         })
         .collect();
+    block_compiler.spread_name_items = script_program
+        .function_items
+        .iter()
+        .map(|script_function| {
+            let is_on_from_start = script_function
+                .function_body
+                .as_ref()
+                .is_some_and(|function_body| function_body.file_index == 0);
+            (script_function.is_spread_called && !is_on_from_start)
+                .then(|| script_function.function_name.clone())
+        })
+        .collect();
     block_compiler.inline_body_items = find_inline_bodies(script_program, &mut block_compiler);
     block_compiler.slot_count = variable_count;
     block_compiler.unset_scope = script_program.unset_scope.clone();
@@ -958,6 +990,9 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         block_compiler.current_file_index = function_body.file_index;
         block_compiler.current_frame_index = frame_index as u32;
         block_compiler.is_compiling_body = true;
+        if let Some(rest_line) = function_body.rest_line {
+            block_compiler.collect_rest(function_body.parameter_count as u32, rest_line);
+        }
         block_compiler.compile_statement_list(&function_body.statement_list);
         block_compiler.is_compiling_body = false;
         let mut body_block = block_compiler.take_block(function_body.file_index, frame_index);
@@ -1028,6 +1063,7 @@ fn find_own_number(name_value: &ScriptExpression) -> Option<i64> {
             own_name.as_bytes().eq_ignore_ascii_case(name_bytes)
                 && *own_number != COUNT_ARGUMENTS_FUNCTION
                 && *own_number != READ_ARGUMENT_FUNCTION
+                && *own_number != LIST_ARGUMENTS_FUNCTION
         })
         .map(|(_, own_number)| *own_number)
 }
@@ -1137,6 +1173,9 @@ struct BlockCompiler {
     /// call by its name (it is not on from the start, and code that
     /// arrives while the script runs can declare it).
     by_name_function_items: Vec<Option<String>>,
+    /// The same for a call with `...<value>`, whose function is found
+    /// before its values are worked out.
+    spread_name_items: Vec<Option<String>>,
     /// Whether the block being compiled is a function's body.
     is_compiling_body: bool,
     /// [`BytecodeProgram::may_limit_time`], so far.
@@ -1237,7 +1276,10 @@ fn find_inline_bodies(
         .enumerate()
         .map(|(function_index, script_function)| {
             let function_body = script_function.function_body.as_ref()?;
-            if function_body.file_index != 0 || !script_function.is_called {
+            if function_body.file_index != 0
+                || !script_function.is_called
+                || function_body.rest_line.is_some()
+            {
                 return None;
             }
             let variable_count = function_body.variable_names.count_names() as u32;
@@ -1475,7 +1517,8 @@ pub fn find_set_variables(
             find_written_slot(code_instruction),
             match code_instruction {
                 CodeInstruction::StepInto { variable_slot, .. } => Some(variable_slot),
-                CodeInstruction::MoveValue { target_slot, .. } => Some(target_slot),
+                CodeInstruction::MoveValue { target_slot, .. }
+                | CodeInstruction::ListArguments { target_slot, .. } => Some(target_slot),
                 // What isn't `unset` makes an array of a variable with no
                 // value.
                 CodeInstruction::WriteOffset { container_slot, .. } => Some(container_slot),
@@ -1964,6 +2007,46 @@ fn move_slots(
     }
 }
 
+/// Whether the last of a call's values is `...<value>`, as it is when any
+/// is.
+fn has_spread(argument_items: &[ScriptExpression]) -> bool {
+    argument_items
+        .iter()
+        .any(|argument_value| matches!(argument_value, ScriptExpression::SpreadValue { .. }))
+}
+
+/// Whether what takes an array apart may change the variable in
+/// `source_slot` before it is done.
+fn is_pattern_changing(pattern_items: &[Option<PatternElement>], source_slot: u32) -> bool {
+    pattern_items.iter().flatten().any(|pattern_element| {
+        pattern_element
+            .key_value
+            .as_ref()
+            .is_some_and(is_changing_variables)
+            || is_target_changing(&pattern_element.element_target, source_slot)
+    })
+}
+
+/// [`is_pattern_changing`] of one target.
+fn is_target_changing(element_target: &AssignTarget, source_slot: u32) -> bool {
+    match element_target {
+        AssignTarget::VariableSlot(variable_slot) => *variable_slot as u32 == source_slot,
+        // It may name any variable.
+        AssignTarget::NamedVariable { .. } => true,
+        AssignTarget::TextOffset {
+            base_target,
+            key_items,
+            ..
+        } => {
+            is_target_changing(base_target, source_slot)
+                || key_items.iter().flatten().any(is_changing_variables)
+        }
+        AssignTarget::ElementList { pattern_items } => {
+            is_pattern_changing(pattern_items, source_slot)
+        }
+    }
+}
+
 /// Whether working out `script_expression` may change a variable: an
 /// assignment, `++` or `--`, an `include` or `eval`, whose code shares
 /// the variables, and, to be safe, anything else that is not a value
@@ -2298,6 +2381,7 @@ impl BlockCompiler {
             surely_set_slots: Vec::new(),
             unset_scope: UnsetScope::default(),
             by_name_function_items: Vec::new(),
+            spread_name_items: Vec::new(),
             is_compiling_body: false,
             may_limit_time: false,
         }
@@ -3313,7 +3397,373 @@ impl BlockCompiler {
                     NO_RESULT_SLOT,
                 );
             }
+            AssignTarget::ElementList { pattern_items } => {
+                self.take_elements(pattern_items, source_compiled);
+                self.release_temporary(source_slot);
+            }
         }
+    }
+
+    /// Lets go of a temporary value.
+    fn release_temporary(&mut self, value_slot: u32) {
+        self.emit_instruction(
+            CodeInstruction::UnsetSlot {
+                variable_slot: value_slot,
+            },
+            InstructionPlace::default(),
+        );
+    }
+
+    /// `[$first, $second] = <value>`; `target_slot` gets the value, when it
+    /// is used.
+    fn compile_take_apart(
+        &mut self,
+        pattern_items: &[Option<PatternElement>],
+        source_value: &ScriptExpression,
+        target_slot: Option<u32>,
+    ) {
+        if target_slot.is_none()
+            && let ScriptExpression::ArrayLiteral { element_items, .. } = source_value
+            && self.pass_elements(pattern_items, element_items)
+        {
+            return;
+        }
+        let mut source_compiled = self.compile_value(source_value);
+        // PHP reads a variable the list writes, or one with no value, once.
+        if let ValueOperand::SlotValue(source_slot) = source_compiled.value_operand
+            && source_compiled.read_line > 0
+            && (!self.surely_set_slots.contains(&source_slot)
+                || is_pattern_changing(pattern_items, source_slot))
+        {
+            source_compiled = self.copy_read_value(source_compiled, source_compiled.read_line);
+        }
+        self.take_elements(pattern_items, source_compiled);
+        let temporary_slot = match source_compiled.value_operand {
+            ValueOperand::SlotValue(source_slot) if source_compiled.read_line == 0 => {
+                Some(source_slot)
+            }
+            _ => None,
+        };
+        match (target_slot, temporary_slot) {
+            (Some(target_slot), Some(source_slot)) => {
+                self.emit_instruction(
+                    CodeInstruction::MoveValue {
+                        target_slot,
+                        source_slot,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+            (Some(target_slot), None) => {
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot,
+                        source_operand: source_compiled.value_operand,
+                    },
+                    create_place(source_compiled.read_line, [source_compiled.read_line, 0]),
+                );
+            }
+            (None, Some(source_slot)) => self.release_temporary(source_slot),
+            (None, None) => {}
+        }
+    }
+
+    /// `[$first, $second] = [$second, $first]`, whose array nothing else
+    /// sees: each value goes from where it is worked out to its target, with
+    /// no array made. `false`, with nothing done, when it can't.
+    fn pass_elements(
+        &mut self,
+        pattern_items: &[Option<PatternElement>],
+        element_items: &[ArrayElement],
+    ) -> bool {
+        if pattern_items.len() > element_items.len()
+            || element_items
+                .iter()
+                .any(|array_element| array_element.is_spread || array_element.key_value.is_some())
+            || pattern_items
+                .iter()
+                .flatten()
+                .any(|pattern_element| pattern_element.key_value.is_some())
+        {
+            return false;
+        }
+        let mut later_change = false;
+        let mut changed_items = vec![false; element_items.len()];
+        for (element_index, array_element) in element_items.iter().enumerate().rev() {
+            changed_items[element_index] = later_change;
+            later_change = later_change || is_changing_variables(&array_element.element_value);
+        }
+        let mut compiled_items = Vec::with_capacity(element_items.len());
+        for (element_index, array_element) in element_items.iter().enumerate() {
+            let element_compiled = self.compile_value(&array_element.element_value);
+            // A variable is read where it is only when it surely has a
+            // value, which nothing changes before its target gets it.
+            let is_steady = match element_compiled.value_operand {
+                ValueOperand::SlotValue(source_slot) if element_compiled.read_line > 0 => {
+                    self.surely_set_slots.contains(&source_slot)
+                        && !changed_items[element_index]
+                        && pattern_items.get(element_index).is_some_and(|own_element| {
+                            matches!(
+                                own_element,
+                                None | Some(PatternElement {
+                                    element_target: AssignTarget::VariableSlot(_),
+                                    ..
+                                })
+                            ) && !is_pattern_changing(&pattern_items[..element_index], source_slot)
+                        })
+                }
+                _ => true,
+            };
+            compiled_items.push(if is_steady {
+                element_compiled
+            } else {
+                self.copy_read_value(element_compiled, array_element.line_number)
+            });
+        }
+        for (pattern_element, element_compiled) in pattern_items.iter().zip(&compiled_items) {
+            let Some(pattern_element) = pattern_element else {
+                continue;
+            };
+            match (
+                &pattern_element.element_target,
+                element_compiled.value_operand,
+            ) {
+                (element_target, ValueOperand::SlotValue(source_slot))
+                    if element_compiled.read_line == 0 =>
+                {
+                    self.emit_target_store(
+                        element_target,
+                        source_slot,
+                        pattern_element.line_number,
+                    );
+                }
+                (AssignTarget::VariableSlot(variable_slot), source_operand) => {
+                    self.emit_instruction(
+                        CodeInstruction::CopyValue {
+                            target_slot: *variable_slot as u32,
+                            source_operand,
+                        },
+                        create_place(pattern_element.line_number, [element_compiled.read_line, 0]),
+                    );
+                    self.mark_slot_set(*variable_slot as u32);
+                }
+                (element_target, source_operand) => {
+                    let copy_slot = self.allocate_temporary();
+                    self.emit_instruction(
+                        CodeInstruction::CopyValue {
+                            target_slot: copy_slot,
+                            source_operand,
+                        },
+                        create_place(pattern_element.line_number, [element_compiled.read_line, 0]),
+                    );
+                    self.emit_target_store(element_target, copy_slot, pattern_element.line_number);
+                }
+            }
+        }
+        true
+    }
+
+    /// The elements of `source_compiled`, each into its target, in order.
+    fn take_elements(
+        &mut self,
+        pattern_items: &[Option<PatternElement>],
+        source_compiled: CompiledValue,
+    ) {
+        for (element_index, pattern_element) in pattern_items.iter().enumerate() {
+            let Some(pattern_element) = pattern_element else {
+                continue;
+            };
+            let line_number = pattern_element.line_number;
+            let key_compiled = match &pattern_element.key_value {
+                Some(key_value) => self.compile_value(key_value),
+                None => CompiledValue {
+                    value_operand: ValueOperand::ConstantValue(element_index as i64),
+                    read_line: 0,
+                },
+            };
+            let element_slot = match &pattern_element.element_target {
+                AssignTarget::VariableSlot(variable_slot) => *variable_slot as u32,
+                _ => self.allocate_temporary(),
+            };
+            self.emit_instruction(
+                CodeInstruction::ReadOffset {
+                    target_slot: element_slot,
+                    container_operand: source_compiled.value_operand,
+                    key_operand: key_compiled.value_operand,
+                    read_kind: OffsetReadKind::ListRead,
+                    is_compared: false,
+                },
+                create_pair_place(line_number, source_compiled, key_compiled),
+            );
+            match &pattern_element.element_target {
+                AssignTarget::VariableSlot(_) => self.mark_slot_set(element_slot),
+                element_target => self.emit_target_store(element_target, element_slot, line_number),
+            }
+        }
+    }
+
+    /// `...$rest`: the values of the call past the parameters, at the start
+    /// of a function's body.
+    fn collect_rest(&mut self, parameter_count: u32, line_number: u32) {
+        self.emit_instruction(
+            CodeInstruction::ListArguments {
+                target_slot: parameter_count,
+                frame_index: self.current_frame_index,
+                first_position: parameter_count,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        self.mark_slot_set(parameter_count);
+    }
+
+    /// An array with no element in `array_slot`, to add those written to.
+    /// The first `...<value>` makes the room itself.
+    fn emit_array_start(
+        &mut self,
+        array_slot: u32,
+        starts_with_spread: bool,
+        (element_count, has_keys): (usize, bool),
+        line_number: u32,
+    ) {
+        let start_instruction = if starts_with_spread {
+            let empty_array = ScriptConstant::ArrayItems(ArrayValue::create_empty());
+            CodeInstruction::CopyValue {
+                target_slot: array_slot,
+                source_operand: self.add_constant(empty_array),
+            }
+        } else {
+            CodeInstruction::StartArray {
+                target_slot: array_slot,
+                element_count: element_count as u32,
+                has_keys,
+            }
+        };
+        self.emit_instruction(start_instruction, create_place(line_number, [0, 0]));
+    }
+
+    /// `...<source>` into the array being made in `array_slot`.
+    fn emit_spread(
+        &mut self,
+        array_slot: u32,
+        source_compiled: CompiledValue,
+        (later_count, is_call): (usize, bool),
+        line_number: u32,
+    ) {
+        self.emit_instruction(
+            CodeInstruction::SpreadArray {
+                target_slot: array_slot,
+                source_operand: source_compiled.value_operand,
+                later_count: later_count as u32,
+                is_call,
+            },
+            create_place(line_number, [source_compiled.read_line, 0]),
+        );
+        if source_compiled.is_moved()
+            && let ValueOperand::SlotValue(source_slot) = source_compiled.value_operand
+        {
+            self.release_temporary(source_slot);
+        }
+    }
+
+    /// A call whose values are the elements of an array: `name(...$values)`
+    /// or `call_user_func_array(name, $values)`. The function is found first
+    /// (`found_name`: by a name and a kind; its number otherwise), then the
+    /// values are worked out, in one array, then it is called.
+    fn compile_spread_call(
+        &mut self,
+        found_name: Option<(&ScriptExpression, FindKind)>,
+        function_number: i64,
+        argument_items: &[ScriptExpression],
+        (line_number, target_slot): (u32, u32),
+    ) {
+        let number_slot = self.allocate_temporary();
+        // The function's number, then the array.
+        let callee_slot = self.allocate_temporary();
+        let array_slot = self.allocate_temporary();
+        let mut is_array_call = false;
+        match found_name {
+            Some((name_value, find_kind)) => {
+                is_array_call = find_kind == FindKind::ArrayCall;
+                let name_compiled = self.compile_value(name_value);
+                self.emit_instruction(
+                    CodeInstruction::FindFunction {
+                        target_slot: callee_slot,
+                        name_operand: name_compiled.value_operand,
+                        find_kind,
+                    },
+                    create_place(line_number, [name_compiled.read_line, 0]),
+                );
+            }
+            None => {
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot: callee_slot,
+                        source_operand: ValueOperand::ConstantValue(function_number),
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+        }
+        match argument_items {
+            [ScriptExpression::SpreadValue { spread_value, .. }] => {
+                self.compile_into(spread_value, array_slot);
+            }
+            [values_value] if is_array_call => self.compile_into(values_value, array_slot),
+            _ => {
+                self.emit_array_start(
+                    array_slot,
+                    matches!(argument_items[0], ScriptExpression::SpreadValue { .. }),
+                    (argument_items.len(), false),
+                    line_number,
+                );
+                for (argument_index, argument_value) in argument_items.iter().enumerate() {
+                    if let ScriptExpression::SpreadValue {
+                        spread_value,
+                        line_number: spread_line,
+                    } = argument_value
+                    {
+                        let source_compiled = self.compile_value(spread_value);
+                        self.emit_spread(
+                            array_slot,
+                            source_compiled,
+                            (argument_items.len() - 1 - argument_index, true),
+                            *spread_line,
+                        );
+                        continue;
+                    }
+                    let source_compiled = self.compile_value(argument_value);
+                    self.emit_instruction(
+                        CodeInstruction::AddElement {
+                            target_slot: array_slot,
+                            source_operand: source_compiled.value_operand,
+                            key_operand: None,
+                            is_moved: source_compiled.is_moved(),
+                        },
+                        create_place(line_number, [source_compiled.read_line, 0]),
+                    );
+                }
+            }
+        }
+        self.emit_instruction(
+            CodeInstruction::CopyValue {
+                target_slot: number_slot,
+                source_operand: ValueOperand::ConstantValue(if is_array_call {
+                    SPREAD_ARRAY_CALL
+                } else {
+                    SPREAD_CALL
+                }),
+            },
+            InstructionPlace::default(),
+        );
+        self.emit_instruction(
+            CodeInstruction::CallFound {
+                target_slot,
+                callee_slot: number_slot,
+                argument_slot: callee_slot,
+                argument_count: 2,
+            },
+            create_place(line_number, [0, 0]),
+        );
     }
 
     /// The end of a `foreach`, after its body.
@@ -3676,6 +4126,9 @@ impl BlockCompiler {
                 key_items,
                 line_number,
             } => self.compile_unset_offset(base_target, key_items, *line_number),
+            AssignTarget::ElementList { .. } => {
+                unreachable!("only `=` and `foreach` take an array apart")
+            }
         }
     }
 
@@ -3773,6 +4226,11 @@ impl BlockCompiler {
                 arm_items,
                 line_number,
             } => self.compile_match((subject_value, *line_number), arm_items, None),
+            ScriptExpression::TakeApart {
+                pattern_items,
+                source_value,
+                ..
+            } => self.compile_take_apart(pattern_items, source_value, None),
             // `$name;` alone reads nothing in PHP: no warning.
             ScriptExpression::VariableRead { .. } => {}
             _ => {
@@ -4032,6 +4490,76 @@ impl BlockCompiler {
                     line_number: *line_number,
                 };
                 self.compile_into(&call_expression, target_slot);
+            }
+            ScriptExpression::CallFunction {
+                function_index,
+                argument_items,
+                line_number,
+            } if has_spread(argument_items) => {
+                let callee_name = self
+                    .spread_name_items
+                    .get(*function_index)
+                    .and_then(Option::clone);
+                match callee_name {
+                    // Of an included file, or of none: found when it runs.
+                    Some(function_name) => {
+                        let name_value = ScriptExpression::ConstantValue(
+                            ScriptConstant::TextBytes(function_name.into_bytes()),
+                        );
+                        self.compile_spread_call(
+                            Some((&name_value, FindKind::VariableCall)),
+                            0,
+                            argument_items,
+                            (*line_number, target_slot),
+                        );
+                    }
+                    None => self.compile_spread_call(
+                        None,
+                        *function_index as i64,
+                        argument_items,
+                        (*line_number, target_slot),
+                    ),
+                }
+            }
+            ScriptExpression::CallByName {
+                name_value,
+                argument_items,
+                find_kind,
+                line_number,
+            } if has_spread(argument_items) || *find_kind == FindKind::ArrayCall => {
+                self.may_limit_time = true;
+                match find_own_number(name_value).filter(|_| *find_kind == FindKind::VariableCall) {
+                    Some(own_number) => self.compile_spread_call(
+                        None,
+                        own_number,
+                        argument_items,
+                        (*line_number, target_slot),
+                    ),
+                    None => self.compile_spread_call(
+                        Some((name_value, *find_kind)),
+                        0,
+                        argument_items,
+                        (*line_number, target_slot),
+                    ),
+                }
+            }
+            ScriptExpression::SpreadValue { .. } => {
+                unreachable!("only a call has it among its values")
+            }
+            ScriptExpression::TakeApart {
+                pattern_items,
+                source_value,
+                ..
+            } => self.compile_take_apart(pattern_items, source_value, Some(target_slot)),
+            ScriptExpression::ListArguments { line_number } => {
+                self.emit_instruction(
+                    CodeInstruction::ListArguments {
+                        target_slot,
+                        frame_index: self.current_frame_index,
+                        first_position: 0,
+                    },
+                    create_place(*line_number, [0, 0]),
+                );
             }
             ScriptExpression::CallFunction {
                 function_index,
@@ -4515,6 +5043,9 @@ impl BlockCompiler {
             | ScriptExpression::CallByName { .. }
             | ScriptExpression::CheckFunction { .. }
             | ScriptExpression::CountArguments { .. }
+            | ScriptExpression::ListArguments { .. }
+            | ScriptExpression::SpreadValue { .. }
+            | ScriptExpression::TakeApart { .. }
             | ScriptExpression::ReadConstant { .. }
             | ScriptExpression::PlacePath { .. }
             | ScriptExpression::ReadArgument { .. }
@@ -4918,23 +5449,33 @@ impl BlockCompiler {
             );
             return;
         }
-        self.emit_instruction(
-            CodeInstruction::StartArray {
-                target_slot: array_slot,
-                element_count: element_items.len() as u32,
-                has_keys: element_items
+        self.emit_array_start(
+            array_slot,
+            element_items[0].is_spread,
+            (
+                element_items.len(),
+                element_items
                     .iter()
                     .any(|array_element| array_element.key_value.is_some()),
-            },
-            create_place(line_number, [0, 0]),
+            ),
+            line_number,
         );
-        for array_element in element_items {
+        for (element_index, array_element) in element_items.iter().enumerate() {
             let key_compiled = array_element
                 .key_value
                 .as_ref()
                 .map(|key_value| self.compile_value(key_value));
             let source_compiled = self.compile_value(&array_element.element_value);
             let element_line = array_element.line_number;
+            if array_element.is_spread {
+                self.emit_spread(
+                    array_slot,
+                    source_compiled,
+                    (element_items.len() - 1 - element_index, false),
+                    element_line,
+                );
+                continue;
+            }
             self.emit_instruction(
                 CodeInstruction::AddElement {
                     target_slot: array_slot,
@@ -4963,10 +5504,11 @@ impl BlockCompiler {
     ) -> Option<(ScriptConstant, Vec<bool>)> {
         if element_items.len() > MOST_TEMPLATE_ELEMENTS
             || element_items.iter().any(|array_element| {
-                array_element
-                    .key_value
-                    .as_ref()
-                    .is_some_and(|key_value| !is_constant_expression(key_value))
+                array_element.is_spread
+                    || array_element
+                        .key_value
+                        .as_ref()
+                        .is_some_and(|key_value| !is_constant_expression(key_value))
             })
         {
             return None;
@@ -5053,6 +5595,12 @@ impl BlockCompiler {
         };
         if element_items.is_empty() {
             return Some(ScriptConstant::ArrayItems(ArrayValue::create_empty()));
+        }
+        if element_items
+            .iter()
+            .any(|array_element| array_element.is_spread)
+        {
+            return None;
         }
         // Looked at before anything is made: most arrays that aren't
         // written out say so soon.
@@ -5507,6 +6055,9 @@ impl BlockCompiler {
             return;
         }
         match &find_changed_target(pointed_value) {
+            Some(AssignTarget::ElementList { .. }) => {
+                unreachable!("only `=` and `foreach` take an array apart")
+            }
             Some(AssignTarget::VariableSlot(variable_slot)) => emit_use(
                 self,
                 CompiledValue {
@@ -5966,6 +6517,9 @@ impl BlockCompiler {
         line_number: u32,
     ) -> u32 {
         match assign_target {
+            AssignTarget::ElementList { .. } => {
+                unreachable!("only `=` and `foreach` take an array apart")
+            }
             AssignTarget::VariableSlot(variable_slot) => {
                 let variable_slot = *variable_slot as u32;
                 self.emit_instruction(
@@ -6017,6 +6571,9 @@ impl BlockCompiler {
         line_number: u32,
     ) -> u32 {
         let (value_slot, right_compiled, name_operand) = match assign_target {
+            AssignTarget::ElementList { .. } => {
+                unreachable!("only `=` and `foreach` take an array apart")
+            }
             AssignTarget::VariableSlot(variable_slot) => {
                 let value_slot = *variable_slot as u32;
                 let right_compiled = self.compile_value(right_value);
@@ -6145,6 +6702,9 @@ impl BlockCompiler {
     ) {
         let mut branch_start = self.enter_branch();
         match assign_target {
+            AssignTarget::ElementList { .. } => {
+                unreachable!("only `=` and `foreach` take an array apart")
+            }
             AssignTarget::VariableSlot(variable_slot) => {
                 let variable_slot = *variable_slot as u32;
                 let present_jump = self.emit_instruction(
@@ -6498,6 +7058,33 @@ pub fn find_refused_key(element_items: &[ArrayElement]) -> Option<u32> {
     find_array_line(&element_items[refused_index]).filter(|_| is_made_first)
 }
 
+/// The type and the line of the first `...<value>` of what is no array, in
+/// an array PHP makes when it reads the script: it refuses it there.
+pub fn find_refused_spread(element_items: &[ArrayElement]) -> Option<(&'static str, u32)> {
+    let refused_element = element_items.iter().find(|array_element| {
+        array_element.is_spread
+            && matches!(
+                array_element.element_value,
+                ScriptExpression::ConstantValue(_)
+            )
+    })?;
+    let ScriptExpression::ConstantValue(script_constant) = &refused_element.element_value else {
+        return None;
+    };
+    element_items
+        .iter()
+        .all(|array_element| {
+            array_element.key_value.iter().all(is_written_out)
+                && is_written_out(&array_element.element_value)
+        })
+        .then(|| {
+            (
+                find_given_name(view_constant(script_constant)),
+                refused_element.line_number,
+            )
+        })
+}
+
 /// Whether PHP has an expression's value when it reads the script.
 fn is_written_out(script_expression: &ScriptExpression) -> bool {
     match script_expression {
@@ -6545,6 +7132,9 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::CallByName { line_number, .. }
         | ScriptExpression::CheckFunction { line_number, .. }
         | ScriptExpression::CountArguments { line_number }
+        | ScriptExpression::ListArguments { line_number }
+        | ScriptExpression::SpreadValue { line_number, .. }
+        | ScriptExpression::TakeApart { line_number, .. }
         | ScriptExpression::ReadConstant { line_number, .. }
         | ScriptExpression::ReadArgument { line_number, .. }
         | ScriptExpression::StepVariable { line_number, .. }
@@ -6561,7 +7151,7 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         ScriptExpression::AssignOffset { assign_target, .. } => match assign_target {
             AssignTarget::TextOffset { line_number, .. }
             | AssignTarget::NamedVariable { line_number, .. } => *line_number,
-            AssignTarget::VariableSlot(_) => 0,
+            AssignTarget::VariableSlot(_) | AssignTarget::ElementList { .. } => 0,
         },
         ScriptExpression::JoinParts { part_items } => part_items
             .last()
@@ -6760,6 +7350,7 @@ pub fn list_operands(
         CodeInstruction::CountItems { source_operand, .. }
         | CodeInstruction::StartWalk { source_operand, .. }
         | CodeInstruction::UsePointer { source_operand, .. }
+        | CodeInstruction::SpreadArray { source_operand, .. }
         | CodeInstruction::SetPlace { source_operand, .. } => (Some(source_operand), None),
         CodeInstruction::WriteOffset {
             key_operand,
@@ -6877,6 +7468,7 @@ pub fn replace_operand(
         (
             CodeInstruction::AddElement { source_operand, .. }
             | CodeInstruction::SetPlace { source_operand, .. }
+            | CodeInstruction::SpreadArray { source_operand, .. }
             | CodeInstruction::StartWalk { source_operand, .. }
             | CodeInstruction::UsePointer { source_operand, .. }
             | CodeInstruction::CountItems { source_operand, .. },

@@ -66,6 +66,9 @@ pub struct ScriptFunction {
     /// Whether the code calls it by this name: code that arrives while
     /// the script runs often only declares functions.
     pub is_called: bool,
+    /// Whether a call of it by this name has `...<value>`, which finds it
+    /// when it runs.
+    pub is_spread_called: bool,
 }
 
 /// A declared function: `function name($first, $second) { ... }`.
@@ -88,6 +91,9 @@ pub struct FunctionBody {
     /// `func_get_arg`), so its frame keeps how many it got, and those
     /// past its parameters.
     pub keeps_argument_list: bool,
+    /// The line of `...$rest`, when the variable after its parameters is
+    /// that: the list of the values past them.
+    pub rest_line: Option<u32>,
 }
 
 /// One file of the program, as one scope includes it: a file included
@@ -328,6 +334,8 @@ pub enum ScriptConstant {
 pub struct ArrayElement {
     pub key_value: Option<ScriptExpression>,
     pub element_value: ScriptExpression,
+    /// `...<value>`: the value's own elements.
+    pub is_spread: bool,
     /// Where the value starts: the line PHP names.
     pub line_number: u32,
 }
@@ -381,6 +389,20 @@ pub enum AssignTarget {
         key_items: Vec<Option<ScriptExpression>>,
         line_number: u32,
     },
+    /// `[$first, , [$second]]` or `list(...)`: what takes the elements of
+    /// an array; `None` for one that is passed over.
+    ElementList {
+        pattern_items: Vec<Option<PatternElement>>,
+    },
+}
+
+/// `<key> => <target>` or `<target>` in a list that takes an array apart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatternElement {
+    /// `None` when the list has no keys: the place in it is the key.
+    pub key_value: Option<ScriptExpression>,
+    pub element_target: AssignTarget,
+    pub line_number: u32,
 }
 
 /// A string with variables in it: one of its parts, and its line.
@@ -455,6 +477,22 @@ pub enum ScriptExpression {
     },
     /// `func_num_args()`.
     CountArguments {
+        line_number: u32,
+    },
+    /// `func_get_args()`.
+    ListArguments {
+        line_number: u32,
+    },
+    /// `...<value>` among the values of a call: the value's elements.
+    SpreadValue {
+        spread_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `[$first, $second] = <value>`: the value's elements go into the
+    /// targets, in order. Gives the value.
+    TakeApart {
+        pattern_items: Vec<Option<PatternElement>>,
+        source_value: Box<ScriptExpression>,
         line_number: u32,
     },
     /// A constant read by the name written in the script (`TAX_PERCENT`),
@@ -751,6 +789,9 @@ impl ScriptExpression {
             }
             ScriptExpression::ArrayLiteral { element_items, .. } => {
                 for array_element in element_items {
+                    if array_element.is_spread {
+                        return None;
+                    }
                     if let Some(key_value) = &array_element.key_value {
                         key_value.find_fixed_kind()?;
                     }

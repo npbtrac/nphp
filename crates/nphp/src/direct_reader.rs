@@ -2410,6 +2410,7 @@ impl DirectReader<'_> {
                 function_name: function_name.to_string(),
                 function_body: None,
                 is_called: true,
+                is_spread_called: false,
             });
         }
         let name_operand = self.block_compiler.add_text(function_name.as_bytes());

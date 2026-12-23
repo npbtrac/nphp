@@ -19,6 +19,7 @@ $form_total = 0;
 $form_check = 0;
 $item_total = 0;
 $item_check = 0;
+$item_pair = [1, 2];
 set_error_handler('take_notice');
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
@@ -106,8 +107,8 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     } while ($form_index <= $form_kind);
     $form_check += $form_kind + ($form_kind == 0);
     // Epic 18: an array written out, one that grows, elements read and
-    // written by their keys, in a string and in arrays in it, count, and a
-    // function that gives back a changed copy.
+    // written by their keys, in a string and in arrays in it, count, a
+    // function that gives back a changed copy, and two values swapped.
     $item_number = rand(0, 9);
     $item_list = [$item_number, 'name' => $form_text];
     $item_list[] = $form_kind;
@@ -126,6 +127,10 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     }
     $item_total += next($item_list) === $form_text ? key($item_list) === 'name' : 5;
     $item_check += $form_number + $form_kind + 1;
+    [$form_kind, $item_number] = [$item_number, $form_kind];
+    [$item_place, $form_place] = $item_pair;
+    $item_total += $form_kind * 2 + $item_number + $item_place;
+    $item_check += $form_kind + $form_kind + $item_number + $form_place - 1;
 }
 
 function change_item($given_list, $new_number) {

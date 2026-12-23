@@ -773,10 +773,13 @@ fn refuse_like_interpreter_mode() {
         "nphp: not supported: the operator \"|>\" in main.php on line 3\n"
     );
     assert!(!test_folder.join("main").exists());
-    // Arrays taken apart, objects, classes, user functions, constants and the forms
+    // Arrays taken apart by reference, objects, classes, user functions, constants and the forms
     // the list leaves out.
     for (script_text, refusal_text) in [
-        ("<?php [$a, $b] = $c;", "taking an array apart"),
+        (
+            "<?php [&$a, $b] = $c;",
+            "taking an array apart by reference",
+        ),
         ("<?php $a = new Foo();", "the keyword \"new\""),
         ("<?php class A {}", "the keyword \"class\""),
         ("<?php $f = function () {};", "a function without a name"),
@@ -881,8 +884,9 @@ fn keep_small_program() {
         // number below 10,000 and for the parts of a string (6 KB).
         // Epic 18, story 2 adds arrays: making, reading, changing,
         // casting, comparing and letting go of them (50 KB, of which this
-        // script runs none).
-        program_bytes.len() < 216 * 1024,
+        // script runs none); story 5 the elements of one array in another
+        // and in a call (2 KB).
+        program_bytes.len() < 222 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
