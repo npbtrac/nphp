@@ -448,14 +448,34 @@ const SIGN_BIAS: u64 = 0x800 << 7;
 
 /// `x ** y` as PHP gives it.
 pub fn raise_power(x: f64, y: f64) -> f64 {
-    // One copy of the steps, which asks at each fused step: a compiled
-    // program carries it, and memory matters most.
-    compute_power(x, y, has_fused_path())
+    // The usual build's steps on their own, with nothing to ask at each.
+    if has_fused_path() {
+        compute_power(x, y, true)
+    } else {
+        compute_plain_power(x, y)
+    }
 }
 
 /// glibc's `exp(x)`, for any `x` but NAN: `pow` ends with the same steps.
 pub fn raise_exponential(x: f64) -> f64 {
-    compute_exp(x, 0.0, 0, has_fused_path())
+    if has_fused_path() {
+        compute_exp(x, 0.0, 0, true)
+    } else {
+        compute_plain_exponential(x)
+    }
+}
+
+/// The steps for a processor without fused ones, out of the usual way.
+#[cold]
+#[inline(never)]
+fn compute_plain_power(x: f64, y: f64) -> f64 {
+    compute_power(x, y, false)
+}
+
+#[cold]
+#[inline(never)]
+fn compute_plain_exponential(x: f64) -> f64 {
+    compute_exp(x, 0.0, 0, false)
 }
 
 /// Whether this processor takes glibc's build with fused steps.
@@ -738,6 +758,7 @@ fn is_zero_or_special(i: u64) -> bool {
 }
 
 /// glibc's `pow(x, y)`.
+#[inline(always)]
 fn compute_power(x: f64, y: f64, is_fused: bool) -> f64 {
     let mut sign_bias = 0;
     let mut ix = x.to_bits();

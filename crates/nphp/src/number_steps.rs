@@ -5,23 +5,34 @@
 //! size of a [`RunInstruction`], with every choice that is known before
 //! they run already made.
 
+use super::direct_calls::{MOST_OPERANDS, NumberRoutine, PackedOperand};
 use super::{
     ArithmeticOperator, CharacterKey, CodeInstruction, ComparedValue, ComparisonOperator,
     MAX_CHAIN_SLOTS, PartOperand, RandomSource, RunInstruction, ScriptValue, SmallStep,
     StepDirection, ValueOperand, add_slot_numbers, add_to_slot, append_known_part,
     call_number_cells, call_number_operands, compare_joined_text, compare_present_cells,
     compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
-    create_jump_mask, create_number_value, divide_number, format_integer, is_jump_taken,
-    join_known_parts, join_number_into, read_character_into, read_character_of, read_digit_text,
-    read_whole_value, take_remainder, write_joined_text, write_known_character,
+    create_jump_mask, create_number_value, divide_number, find_copied_value, format_integer,
+    is_jump_taken, join_known_parts, join_number_into, read_character_into, read_character_of,
+    read_digit_text, read_whole_value, take_remainder, write_joined_text, write_known_character,
 };
 use crate::php_messages::NoticeList;
+use crate::random_source::measure_range;
 use crate::script_bytecode::WholeCast;
 use crate::value_rules::{
-    CastKind, NumberValue, ValueView, cast_value, is_integer_range, read_first_digits,
+    CastKind, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION, IS_NAN_FUNCTION, MERSENNE_RAND_FUNCTION,
+    NumberValue, ValueView, cast_value, is_integer_range, read_first_digits,
 };
 use alloc::boxed::Box;
 use core::cell::OnceCell;
+
+/// What a [`NumberStep::TestFloat`] asks about a number.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FloatTest {
+    NanValue,
+    InfiniteSize,
+    FiniteNumber,
+}
 
 /// A step of [`run_number_steps`], at the index of the [`RunInstruction`]
 /// it stands for, less [`NumberProgram::first_index`]; the indexes it
@@ -49,8 +60,37 @@ enum NumberStep {
     CallNumber {
         next_index: u32,
     },
+    /// The same with the function's own routine ([`NumberRoutine`]), and
+    /// with the copies of the call's values before it.
+    CallDirect {
+        number_routine: NumberRoutine,
+        target_slot: u16,
+        operand_items: [PackedOperand; MOST_OPERANDS],
+        next_index: u32,
+    },
+    /// A [`NumberStep::CallDirect`], then `$sum += <what it gave>`. The
+    /// addition stays after it, for values that are not two floats or two
+    /// whole numbers.
+    CallThenAdd {
+        number_routine: NumberRoutine,
+        target_slot: u16,
+        operand_items: [PackedOperand; MOST_OPERANDS],
+        next_index: u32,
+        sum_slot: u16,
+    },
+    /// `is_nan($source)` and those like it, then a jump by what it gave,
+    /// which `$target` gets too.
+    TestFloat {
+        float_test: FloatTest,
+        source_slot: u16,
+        target_slot: u16,
+        true_index: u32,
+        false_index: u32,
+    },
+    /// Then on at `next_index`: past the steps of a call of `mt_rand`.
     RandomFrom {
         target_slot: u16,
+        next_index: u32,
         low_value: i64,
         range_size: u64,
     },
@@ -570,6 +610,10 @@ enum NumberStep {
 
 const _: () = assert!(size_of::<NumberStep>() == 24);
 
+/// The most steps before a [`RunInstruction::CallNumberSlots`] that copy
+/// its values.
+const MOST_COPIES: usize = MOST_OPERANDS;
+
 /// How many parts [`NumberStep::JoinParts`] has room for.
 const JOINED_STEP_PARTS: usize = 4;
 
@@ -763,6 +807,98 @@ fn create_number_step(
     }
 }
 
+/// The call of a function on numbers that starts at a step: with the first
+/// of the copies of its values, or with the step that gives it its
+/// function when the values are in their slots already. `None` for any
+/// other step, and for a function with no routine of its own.
+fn find_direct_call(
+    step_items: &[RunInstruction],
+    step_index: usize,
+    next_index: u32,
+) -> Option<NumberStep> {
+    let (copied_count, argument_slot, argument_count, function_index, target_slot) =
+        match *step_items.get(step_index)? {
+            RunInstruction::CallNumber {
+                target_slot,
+                function_index,
+                argument_count,
+                value_operands,
+                ..
+            } => {
+                // A number of `mt_rand` between two written in the script.
+                if let (
+                    MERSENNE_RAND_FUNCTION,
+                    2,
+                    [
+                        ValueOperand::ConstantValue(low_value),
+                        ValueOperand::ConstantValue(high_value),
+                    ],
+                ) = (-i64::from(function_index), argument_count, value_operands)
+                    && low_value <= high_value
+                {
+                    return Some(NumberStep::RandomFrom {
+                        target_slot: find_slots([target_slot])?[0],
+                        next_index: next_index.wrapping_add(3),
+                        low_value,
+                        range_size: measure_range(low_value, high_value),
+                    });
+                }
+                let number_routine =
+                    NumberRoutine::find_call(-i64::from(function_index), argument_count.into())?;
+                let mut operand_items = [PackedOperand::default(); MOST_OPERANDS];
+                for (packed_operand, value_operand) in operand_items
+                    .iter_mut()
+                    .zip(value_operands)
+                    .take(argument_count.into())
+                {
+                    *packed_operand = PackedOperand::pack_operand(value_operand)?;
+                }
+                return Some(NumberStep::CallDirect {
+                    number_routine,
+                    target_slot: find_slots([target_slot])?[0],
+                    operand_items,
+                    next_index: next_index.wrapping_add(u32::from(argument_count) + 1),
+                });
+            }
+            _ => (0..=MOST_COPIES).find_map(|copy_distance| {
+                match *step_items.get(step_index + copy_distance)? {
+                    RunInstruction::CallNumberSlots {
+                        target_slot,
+                        argument_slot,
+                        argument_count,
+                        function_index,
+                        copy_count,
+                        ..
+                    } if copy_distance == 0 || usize::from(copy_count) == copy_distance => Some((
+                        copy_distance as u32,
+                        argument_slot,
+                        argument_count,
+                        function_index,
+                        target_slot,
+                    )),
+                    _ => None,
+                }
+            })?,
+        };
+    let number_routine = NumberRoutine::find_call(-i64::from(function_index), argument_count)?;
+    let mut operand_items = [PackedOperand::default(); MOST_OPERANDS];
+    for argument_index in 0..argument_count {
+        let value_operand = if argument_index + copied_count < argument_count {
+            ValueOperand::SlotValue(argument_slot + argument_index)
+        } else {
+            let copy_index = argument_index + copied_count - argument_count;
+            find_copied_value(step_items, step_index + copy_index as usize)?.1
+        };
+        operand_items[argument_index as usize] = PackedOperand::pack_operand(value_operand)?;
+    }
+    Some(NumberStep::CallDirect {
+        number_routine,
+        target_slot: find_slots([target_slot])?[0],
+        operand_items,
+        next_index: next_index.wrapping_add(copied_count + 1),
+    })
+}
+
 /// Whether [`run_aside_step`] knows a step.
 fn is_aside_step(run_instruction: &RunInstruction) -> bool {
     matches!(
@@ -793,6 +929,9 @@ fn find_number_step(
     // An index before the first step wraps, to one past them all.
     let find_index = |target_index: u32| target_index.wrapping_sub(first_index);
     let next_index = find_index(step_index as u32 + 1);
+    if let Some(number_step) = find_direct_call(step_items, step_index, next_index) {
+        return Some(number_step);
+    }
     Some(match *step_items.get(step_index)? {
         // On after the copies, the function's number and the call.
         RunInstruction::CallNumber { argument_count, .. } => NumberStep::CallNumber {
@@ -1055,6 +1194,7 @@ fn find_number_step(
             let [target_slot] = find_slots([target_slot])?;
             NumberStep::RandomFrom {
                 target_slot,
+                next_index,
                 low_value,
                 range_size,
             }
@@ -1719,6 +1859,20 @@ fn skip_jumps(number_steps: &mut [NumberStep], step_index: usize) {
     number_steps[step_index] = joined_step;
 }
 
+/// What a function asks about its one number; `None` for any other one.
+fn find_float_test(number_routine: NumberRoutine) -> Option<FloatTest> {
+    [
+        (IS_NAN_FUNCTION, FloatTest::NanValue),
+        (IS_INFINITE_FUNCTION, FloatTest::InfiniteSize),
+        (IS_FINITE_FUNCTION, FloatTest::FiniteNumber),
+    ]
+    .into_iter()
+    .find(|&(function_number, _)| {
+        NumberRoutine::find_call(function_number, 1) == Some(number_routine)
+    })
+    .map(|(_, float_test)| float_test)
+}
+
 /// The step at `step_index` joined with the one it goes on at; `None`
 /// where they stay two.
 fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<NumberStep> {
@@ -1792,6 +1946,39 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         }
     };
     Some(match number_steps[step_index] {
+        NumberStep::CallDirect {
+            number_routine,
+            target_slot,
+            operand_items,
+            next_index: after_index,
+        } => {
+            if let Some((sum_slot, left_slot)) = find_addition(after_index as usize, target_slot) {
+                (sum_slot == left_slot).then_some(())?;
+                NumberStep::CallThenAdd {
+                    number_routine,
+                    target_slot,
+                    operand_items,
+                    next_index: after_index,
+                    sum_slot,
+                }
+            } else if let NumberStep::JumpTrue {
+                condition_slot,
+                true_index,
+                false_index,
+            } = *number_steps.get(after_index as usize)?
+                && condition_slot == target_slot
+            {
+                NumberStep::TestFloat {
+                    float_test: find_float_test(number_routine)?,
+                    source_slot: operand_items[0].find_slot()?,
+                    target_slot,
+                    true_index,
+                    false_index,
+                }
+            } else {
+                return None;
+            }
+        }
         NumberStep::AddSlots {
             target_slot,
             left_slot,
@@ -2481,6 +2668,8 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
             | NumberStep::CopySlot { next_index, .. }
             | NumberStep::KeepConstant { next_index, .. }
             | NumberStep::CallNumber { next_index }
+            | NumberStep::CallDirect { next_index, .. }
+            | NumberStep::RandomFrom { next_index, .. }
             | NumberStep::GoTo { next_index } => next_index as usize,
             // On at what the `if` does, or past it.
             NumberStep::JumpEqualRemainder {
@@ -2499,11 +2688,23 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
     number_count >= LEAST_STEPS_TO_LEAVE
 }
 
-/// Out of the loop: the old value may be a string to free.
+/// Gives a slot another kind of value than it has. Slots that hold now a
+/// whole number, now a float do so at once; only a string, to be let go
+/// of, is for a function out of the loop.
+#[inline(always)]
+pub(super) fn replace_value(slot_cell: &mut ScriptValue, new_value: ScriptValue) {
+    if let ScriptValue::TextString(_) = slot_cell {
+        release_text(slot_cell);
+    }
+    // No string is there now, so nothing is left to let go of: said this
+    // way, the new value is written with no look at the old one's kind.
+    core::mem::forget(core::mem::replace(slot_cell, new_value));
+}
+
 #[cold]
 #[inline(never)]
-fn replace_value(slot_cell: &mut ScriptValue, new_value: ScriptValue) {
-    *slot_cell = new_value;
+fn release_text(slot_cell: &mut ScriptValue) {
+    *slot_cell = ScriptValue::NoValue;
 }
 
 /// A whole number, or `true` and `false` as 1 and 0.
@@ -2796,16 +2997,16 @@ fn call_aside(
     {
         Some(&RunInstruction::CallNumber {
             target_slot,
+            argument_slot,
             function_index,
             argument_count,
             value_operands,
-            ..
         }) if is_known(function_index) => call_number_operands(
             slot_cells,
             aside_source.constant_values,
             &mut unused_source,
-            (target_slot, (function_index, argument_count)),
-            value_operands,
+            (target_slot, argument_slot, function_index),
+            &value_operands[..argument_count.into()],
         ),
         Some(&RunInstruction::CallNumberSlots {
             target_slot,
@@ -3817,8 +4018,83 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 step_index = next_index as usize;
                 go_on!();
             }
+            NumberStep::CallDirect {
+                number_routine,
+                target_slot,
+                operand_items,
+                next_index,
+            } => {
+                if !number_routine.run_call(
+                    slot_cells,
+                    aside_source.constant_values,
+                    target_slot,
+                    operand_items,
+                ) {
+                    break 'step_loop;
+                }
+                step_index = next_index as usize;
+                go_on!();
+            }
+            NumberStep::CallThenAdd {
+                number_routine,
+                target_slot,
+                operand_items,
+                next_index,
+                sum_slot,
+            } if IS_WIDE => {
+                if !number_routine.run_call(
+                    slot_cells,
+                    aside_source.constant_values,
+                    target_slot,
+                    operand_items,
+                ) {
+                    break 'step_loop;
+                }
+                step_index = next_index as usize;
+                match slot_cells.get(usize::from(target_slot)) {
+                    Some(&ScriptValue::FloatNumber(given_float)) => {
+                        if let Some(ScriptValue::FloatNumber(sum_float)) =
+                            slot_cells.get_mut(usize::from(sum_slot))
+                        {
+                            *sum_float += given_float;
+                            step_index += 1;
+                        }
+                    }
+                    Some(&ScriptValue::IntegerNumber(given_number)) => {
+                        if let Some(ScriptValue::IntegerNumber(sum_number)) =
+                            slot_cells.get_mut(usize::from(sum_slot))
+                            && let Some(new_number) = sum_number.checked_add(given_number)
+                        {
+                            *sum_number = new_number;
+                            step_index += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                go_on!();
+            }
+            NumberStep::TestFloat {
+                float_test,
+                source_slot,
+                target_slot,
+                true_index,
+                false_index,
+            } if IS_WIDE => {
+                let is_true = match slot_cells.get(usize::from(source_slot)) {
+                    Some(&ScriptValue::FloatNumber(tested_float)) => match float_test {
+                        FloatTest::NanValue => tested_float.is_nan(),
+                        FloatTest::InfiniteSize => tested_float.is_infinite(),
+                        FloatTest::FiniteNumber => tested_float.is_finite(),
+                    },
+                    Some(ScriptValue::IntegerNumber(_)) => float_test == FloatTest::FiniteNumber,
+                    _ => break,
+                };
+                write_truth!(target_slot, is_true);
+                go_to_either!(is_true, true_index, false_index)
+            }
             NumberStep::RandomFrom {
                 target_slot,
+                next_index,
                 low_value,
                 range_size,
             } => {
@@ -3828,6 +4104,8 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     step_source.pick_from(low_value, range_size)
                 };
                 write_whole!(target_slot, picked_number);
+                step_index = next_index as usize;
+                go_on!();
             }
             NumberStep::RandomAdd {
                 target_slot,
@@ -4648,7 +4926,18 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 limit_value,
             } => {
                 check_time!();
-                let step_number = unwrap_number!(read_whole!(step_slot).checked_add(1));
+                let Some(&ScriptValue::IntegerNumber(step_number)) =
+                    slot_cells.get(usize::from(step_slot))
+                else {
+                    // A float, on its own; the loop's end is the next step.
+                    core::hint::cold_path();
+                    if !add_to_slot(slot_cells, u32::from(step_slot), 1) {
+                        break;
+                    }
+                    step_index += 1;
+                    go_on!();
+                };
+                let step_number = unwrap_number!(step_number.checked_add(1));
                 let new_number = unwrap_number!(read_whole!(variable_slot).checked_add(1));
                 write_whole!(step_slot, step_number);
                 write_whole!(variable_slot, new_number);

@@ -243,6 +243,7 @@ fn call_quick_pair(
             DIVIDE_WHOLE_FUNCTION if second_number != 0 => {
                 first_number.checked_div(second_number)?
             }
+            RAISE_FUNCTION => raise_whole_number(first_number, second_number)?,
             LEAST_FUNCTION | LEAST_PAIR_FUNCTION => first_number.min(second_number),
             GREATEST_FUNCTION | GREATEST_PAIR_FUNCTION => first_number.max(second_number),
             MERSENNE_RAND_FUNCTION if first_number <= second_number => {
@@ -331,24 +332,14 @@ fn call_quick_list<'value>(
 ) -> Option<GivenNumber> {
     use NumberValue::IntegerNumber;
     let given_integer = match number_call.function_number {
-        function_number @ (LEAST_FUNCTION | GREATEST_FUNCTION)
-            if number_call.argument_count > 0 =>
-        {
-            let ValueView::IntegerNumber(mut found_number) = read_argument(0) else {
-                return None;
-            };
-            for argument_index in 1..number_call.argument_count {
-                let ValueView::IntegerNumber(next_number) = read_argument(argument_index) else {
-                    return None;
-                };
-                found_number = if function_number == GREATEST_FUNCTION {
-                    found_number.max(next_number)
-                } else {
-                    found_number.min(next_number)
-                };
-            }
-            found_number
-        }
+        LEAST_FUNCTION | GREATEST_FUNCTION => pick_extreme(
+            number_call.function_number,
+            number_call.argument_count,
+            |argument_index| match read_argument(argument_index) {
+                ValueView::IntegerNumber(whole_number) => Some(whole_number),
+                _ => None,
+            },
+        )?,
         RAND_FUNCTION | MERSENNE_RAND_FUNCTION if number_call.argument_count == 0 => {
             pick_plain_number(random_source)
         }
@@ -370,6 +361,32 @@ fn call_quick_list<'value>(
         _ => return None,
     };
     Some(GivenNumber::NumberValue(IntegerNumber(given_integer)))
+}
+
+/// `min` or `max` of whole numbers alone; `None` for another function, for
+/// no value, and once `read_whole` gives none.
+#[inline(always)]
+pub fn pick_extreme(
+    function_number: i64,
+    argument_count: u32,
+    read_whole: impl Fn(u32) -> Option<i64>,
+) -> Option<i64> {
+    let takes_greatest = match function_number {
+        LEAST_FUNCTION => false,
+        GREATEST_FUNCTION => true,
+        _ => return None,
+    };
+    (0..argument_count)
+        .map(read_whole)
+        .try_fold(None, |found_number: Option<i64>, next_number| {
+            let next_number = next_number?;
+            Some(Some(match found_number {
+                Some(found_number) if takes_greatest => found_number.max(next_number),
+                Some(found_number) => found_number.min(next_number),
+                None => next_number,
+            }))
+        })
+        .flatten()
 }
 
 /// The call of a number function: what it gives, or the error PHP throws.
@@ -735,30 +752,11 @@ pub fn write_digits<Made>(
 }
 
 fn write_whole_digits(mut left_number: u64, base_number: u8, digit_buffer: &mut [u8; 64]) -> &[u8] {
-    if base_number == 2 {
-        // Eight digits at a time: the multiplication puts each bit of the
-        // byte at the top of a byte of its own, the highest first.
-        let digit_count = 64 - (left_number | 1).leading_zeros() as usize;
-        let mut group_end = digit_buffer.len();
-        while group_end > digit_buffer.len() - digit_count {
-            let spread_bits = (left_number & 0xFF).wrapping_mul(0x8040_2010_0804_0201);
-            let digit_group = (spread_bits & 0x8080_8080_8080_8080) >> 7 | 0x3030_3030_3030_3030;
-            digit_buffer[group_end - 8..group_end].copy_from_slice(&digit_group.to_le_bytes());
-            left_number >>= 8;
-            group_end -= 8;
-        }
-        return &digit_buffer[digit_buffer.len() - digit_count..];
-    }
-    if base_number == 16 {
-        let digit_count = (67 - (left_number | 1).leading_zeros() as usize) / 4;
-        let mut group_end = digit_buffer.len();
-        while group_end > digit_buffer.len() - digit_count {
-            let digit_group = spread_hex_digits(left_number as u32);
-            digit_buffer[group_end - 8..group_end].copy_from_slice(&digit_group);
-            left_number >>= 32;
-            group_end -= 8;
-        }
-        return &digit_buffer[digit_buffer.len() - digit_count..];
+    match base_number {
+        2 => return write_shifted_digits::<1>(left_number, digit_buffer),
+        8 => return write_shifted_digits::<3>(left_number, digit_buffer),
+        16 => return write_shifted_digits::<4>(left_number, digit_buffer),
+        _ => {}
     }
     let mut digit_start = digit_buffer.len();
     let mut write_digit = |digit_value: u64| {
@@ -787,15 +785,70 @@ fn write_whole_digits(mut left_number: u64, base_number: u8, digit_buffer: &mut 
     &digit_buffer[digit_start..]
 }
 
-/// The eight digits of a number in base 16, all worked out at once: each
-/// 4 bits go to a byte of their own, which then gets the letter's
-/// distance when it is above 9.
+/// How many digits [`make_digit_group`] makes at once.
+pub const DIGIT_GROUP_SIZE: usize = 8;
+
+/// The digits of a number, `BASE_SHIFT` bits each: with that known, no
+/// step is a division.
 #[inline(always)]
-fn spread_hex_digits(shown_number: u32) -> [u8; 8] {
-    let mut spread_bits = u64::from(shown_number);
-    spread_bits = (spread_bits | spread_bits << 16) & 0x0000_FFFF_0000_FFFF;
-    spread_bits = (spread_bits | spread_bits << 8) & 0x00FF_00FF_00FF_00FF;
-    spread_bits = (spread_bits | spread_bits << 4) & 0x0F0F_0F0F_0F0F_0F0F;
+fn write_shifted_digits<const BASE_SHIFT: u32>(
+    shown_number: u64,
+    digit_buffer: &mut [u8; 64],
+) -> &[u8] {
+    let digit_count = count_shifted_digits::<BASE_SHIFT>(shown_number);
+    let (digit_groups, _) = digit_buffer.as_chunks_mut::<DIGIT_GROUP_SIZE>();
+    for (group_index, group_bytes) in (0..digit_count.div_ceil(DIGIT_GROUP_SIZE)).zip(digit_groups)
+    {
+        let digit_group = make_digit_group::<BASE_SHIFT>(shown_number, digit_count, group_index);
+        *group_bytes = digit_group;
+    }
+    &digit_buffer[..digit_count]
+}
+
+/// How many digits of `BASE_SHIFT` bits a number has: 1 for 0.
+#[inline(always)]
+pub fn count_shifted_digits<const BASE_SHIFT: u32>(shown_number: u64) -> usize {
+    (u64::BITS - (shown_number | 1).leading_zeros()).div_ceil(BASE_SHIFT) as usize
+}
+
+/// The digits from `8 * group_index` on, counted from the left, of a number
+/// that has `digit_count` of them of `BASE_SHIFT` bits, all eight worked
+/// out at once; past its last digit any bytes.
+#[inline(always)]
+pub fn make_digit_group<const BASE_SHIFT: u32>(
+    shown_number: u64,
+    digit_count: usize,
+    group_index: usize,
+) -> [u8; DIGIT_GROUP_SIZE] {
+    // The group's last digit to the lowest bits.
+    let after_count = digit_count as i32 - (DIGIT_GROUP_SIZE * (group_index + 1)) as i32;
+    let group_bits = if after_count >= 0 {
+        shown_number >> (after_count as u32 * BASE_SHIFT)
+    } else {
+        shown_number << (after_count.unsigned_abs() * BASE_SHIFT)
+    };
+    // Each digit's bits to a byte of their own, the first digit's last.
+    let spread_bits = match BASE_SHIFT {
+        1 => {
+            // The multiplication puts each bit at the top of its byte.
+            let spread_bits = (group_bits & 0xFF).wrapping_mul(0x8040_2010_0804_0201);
+            return ((spread_bits & 0x8080_8080_8080_8080) >> 7 | 0x3030_3030_3030_3030)
+                .to_le_bytes();
+        }
+        3 => {
+            let half_bits = group_bits & 0xFF_FFFF;
+            let half_bits = (half_bits | half_bits << 20) & 0x0000_0FFF_0000_0FFF;
+            let pair_bits = (half_bits | half_bits << 10) & 0x003F_003F_003F_003F;
+            (pair_bits | pair_bits << 5) & 0x0707_0707_0707_0707
+        }
+        _ => {
+            let half_bits = group_bits & 0xFFFF_FFFF;
+            let half_bits = (half_bits | half_bits << 16) & 0x0000_FFFF_0000_FFFF;
+            let pair_bits = (half_bits | half_bits << 8) & 0x00FF_00FF_00FF_00FF;
+            (pair_bits | pair_bits << 4) & 0x0F0F_0F0F_0F0F_0F0F
+        }
+    };
+    // A digit above 9 is a letter, so many bytes further.
     let letter_marks = (spread_bits + 0x0606_0606_0606_0606) >> 4 & 0x0101_0101_0101_0101;
     let digit_group =
         spread_bits + 0x3030_3030_3030_3030 + letter_marks * u64::from(b'a' - b'9' - 1);
@@ -840,6 +893,36 @@ fn read_plain_digits(digit_text: &[u8], base_number: u8) -> Option<i64> {
     }
     let mut whole_number = 0_u64;
     let mut greatest_digit = 0;
+    if base_number == 2 {
+        // Eight digits at a time, after those that make no eight: the
+        // multiplication puts the bit of each byte next to the others, at
+        // the top.
+        let (first_bytes, digit_groups) = digit_text.split_at(digit_text.len() % DIGIT_GROUP_SIZE);
+        let mut other_bits = 0;
+        for &text_byte in first_bytes {
+            let digit_value = text_byte ^ b'0';
+            other_bits |= u64::from(digit_value & !1);
+            whole_number = whole_number << 1 | u64::from(digit_value & 1);
+        }
+        for group_bytes in digit_groups.as_chunks::<DIGIT_GROUP_SIZE>().0 {
+            let group_bits = u64::from_le_bytes(*group_bytes) ^ 0x3030_3030_3030_3030;
+            other_bits |= group_bits & !0x0101_0101_0101_0101;
+            let gathered_bits =
+                (group_bits & 0x0101_0101_0101_0101).wrapping_mul(0x8040_2010_0804_0201) >> 56;
+            whole_number = whole_number << 8 | gathered_bits;
+        }
+        return (other_bits == 0).then_some(whole_number as i64);
+    }
+    if base_number.is_power_of_two() {
+        // A shift takes a third of a multiplication's time.
+        let base_shift = base_number.trailing_zeros();
+        for &text_byte in digit_text {
+            let digit_value = DIGIT_VALUES[usize::from(text_byte)];
+            greatest_digit = greatest_digit.max(digit_value);
+            whole_number = whole_number << base_shift | u64::from(digit_value);
+        }
+        return (greatest_digit < base_number).then_some(whole_number as i64);
+    }
     for &text_byte in digit_text {
         let digit_value = DIGIT_VALUES[usize::from(text_byte)];
         greatest_digit = greatest_digit.max(digit_value);
@@ -989,7 +1072,7 @@ pub fn takes_random_number(function_number: i64) -> bool {
 }
 
 /// `rand()` and `mt_rand()` with no values: 31 random bits.
-fn pick_plain_number(random_source: &mut RandomSource) -> i64 {
+pub fn pick_plain_number(random_source: &mut RandomSource) -> i64 {
     if is_seeded()
         && let Some(seeded_word) = use_seeded(|seeded_source| seeded_source.produce_word())
     {
@@ -1001,7 +1084,7 @@ fn pick_plain_number(random_source: &mut RandomSource) -> i64 {
 /// `PHP_ROUND_HALF_UP`, `PHP_ROUND_HALF_DOWN`, `PHP_ROUND_HALF_EVEN`,
 /// `PHP_ROUND_HALF_ODD`, then the modes PHP has only in `RoundingMode`,
 /// whose numbers `round` takes too.
-const HALF_UP_MODE: i64 = 1;
+pub const HALF_UP_MODE: i64 = 1;
 const HALF_DOWN_MODE: i64 = 2;
 const HALF_EVEN_MODE: i64 = 3;
 const HALF_ODD_MODE: i64 = 4;
@@ -1012,25 +1095,25 @@ const AWAY_FROM_ZERO_MODE: i64 = 8;
 const LAST_ROUND_MODE: i64 = 8;
 
 /// `round` of a float (`_php_math_round`).
-fn round_float(float_value: f64, place_count: i32, round_mode: i64) -> f64 {
-    if !float_value.is_finite() || float_value == 0.0 {
-        return float_value;
-    }
-    let whole_part = cut_fraction(float_value);
-    if place_count == 0 && float_value == whole_part {
-        return float_value;
-    }
+pub fn round_float(float_value: f64, place_count: i32, round_mode: i64) -> f64 {
     if place_count == 0 && round_mode == HALF_UP_MODE {
         // The usual call: what the steps below do when nothing is shifted,
         // with none of their divisions. A float with a fraction is so
-        // small that adding a half to its whole part is exact.
-        let whole_size = whole_part.abs();
-        let rounded_size = if float_value.abs() >= whole_size + 0.5 {
-            whole_size + 1.0
-        } else {
-            whole_size
-        };
+        // small that adding a half to its whole part is exact; from 2^52
+        // on there is no fraction (NAN goes that way too).
+        let value_size = float_value.abs();
+        if !is_below_fractions(value_size) {
+            return float_value;
+        }
+        let whole_size = cut_small_fraction(value_size);
+        let rounded_size = pick_float(value_size >= whole_size + 0.5, whole_size + 1.0, whole_size);
         return rounded_size.copysign(float_value);
+    }
+    if !float_value.is_finite() || float_value == 0.0 {
+        return float_value;
+    }
+    if place_count == 0 && float_value == cut_fraction(float_value) {
+        return float_value;
     }
     let place_count = place_count.max(i32::MIN + 1);
     let ten_power = find_ten_power(place_count.unsigned_abs());

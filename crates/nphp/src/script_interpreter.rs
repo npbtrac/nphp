@@ -21,8 +21,8 @@ use core::ops::Range;
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode};
 use crate::included_code::{IncludedCode, IncludedPlace};
 use crate::number_functions::{
-    GivenNumber, NumberCall, call_number_function, call_quick_function, convert_shown_value,
-    write_digits,
+    GivenNumber, NumberCall, call_number_function, convert_shown_value, pick_extreme,
+    pick_plain_number, write_digits,
 };
 use crate::path_store::PathStore;
 use crate::php_messages::{
@@ -51,6 +51,7 @@ use crate::script_reader::{
 };
 use crate::script_value::{GatheredText, PackedText, ScriptValue, TextValue};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
+use crate::value_rules::MERSENNE_RAND_FUNCTION;
 use crate::value_rules::{
     ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
     ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, DIE_FUNCTION,
@@ -70,12 +71,15 @@ use crate::value_rules::{
     convert_to_integer_argument, convert_to_text_argument, find_container_failure, find_log_target,
     find_named_constant, find_named_function, find_own_name, find_text_offset, find_usage_value,
     find_user_level, format_float, format_integer, format_value, increment_text,
-    is_number_function, is_text_operation, measure_text_operation, read_digit_text,
-    read_plain_number, step_value, test_condition, warn_other_container,
+    is_number_function, is_text_operation, measure_text_operation, raise_whole_number,
+    read_digit_text, read_plain_number, step_value, test_condition, warn_other_container,
 };
 
+#[path = "direct_calls.rs"]
+mod direct_calls;
 #[path = "number_steps.rs"]
 mod number_steps;
+use direct_calls::{MOST_OPERANDS, NumberRoutine, PackedOperand};
 use number_steps::{NumberProgramList, WholeCastPlace, mark_number_loops, run_number_steps};
 
 /// Why a run stopped early.
@@ -3269,6 +3273,10 @@ enum RunInstruction {
         argument_slot: u32,
         argument_count: u32,
         function_index: u8,
+        /// How many of the steps right before these are copies of the
+        /// call's last values, which nothing else reads: the loop of
+        /// numbers does those with the call.
+        copy_count: u8,
     },
     /// `get_error_handler()` (a [`RunInstruction::CallOwnSlots`] with no
     /// value): the handler's name, or `null`, at once.
@@ -9766,9 +9774,8 @@ impl<'run> ScriptInterpreter<'run> {
                 value_operands,
             } => {
                 if self.call_number_quickly(
-                    target_slot,
-                    (function_index, argument_count),
-                    value_operands,
+                    (target_slot, argument_slot, function_index),
+                    &value_operands[..argument_count.into()],
                 ) {
                     return Ok(next_index + usize::from(argument_count) + 1);
                 }
@@ -9786,6 +9793,7 @@ impl<'run> ScriptInterpreter<'run> {
                 argument_slot,
                 argument_count,
                 function_index,
+                ..
             } => {
                 if self.call_number_slots(
                     target_slot,
@@ -9997,15 +10005,14 @@ impl<'run> ScriptInterpreter<'run> {
     #[inline(always)]
     fn call_number_quickly(
         &mut self,
-        target_slot: u32,
-        function_use: (u8, u8),
-        value_operands: [ValueOperand; 2],
+        call_places: (u32, u32, u8),
+        value_operands: &[ValueOperand],
     ) -> bool {
         call_number_operands(
             &mut self.slot_cells,
             self.constant_values,
             self.random_source,
-            (target_slot, function_use),
+            call_places,
             value_operands,
         )
     }
@@ -12896,60 +12903,44 @@ fn give_number_value(
     Ok(given_value)
 }
 
-/// A [`RunInstruction::CallNumber`]: `false`, with nothing done, when a
-/// value has to be converted.
+/// A [`RunInstruction::CallNumber`]: `false`, with nothing done but for the
+/// call's own slots, when a value has to be converted.
 #[inline(never)]
 fn call_number_operands(
     slot_cells: &mut [ScriptValue],
     constant_values: &[ScriptValue],
     random_source: &mut RandomSource,
-    (target_slot, (function_index, argument_count)): (u32, (u8, u8)),
-    value_operands: [ValueOperand; 2],
+    (target_slot, argument_slot, function_index): (u32, u32, u8),
+    value_operands: &[ValueOperand],
 ) -> bool {
-    let view_value = |value_operand| view_operand_in(slot_cells, constant_values, value_operand);
-    let Some(first_view) = view_value(value_operands[0]) else {
-        return false;
-    };
-    let second_view = if argument_count == 2 {
-        match view_value(value_operands[1]) {
-            Some(second_view) => second_view,
-            None => return false,
-        }
-    } else {
-        ValueView::NullValue
-    };
-    let number_call = NumberCall {
-        function_number: -i64::from(function_index),
-        argument_count: argument_count.into(),
-    };
-    let read_argument = |argument_index| {
-        if argument_index == 0 {
-            first_view
-        } else {
-            second_view
-        }
-    };
-    let Some(given_number) = call_quick_function(number_call, read_argument, random_source) else {
-        return false;
-    };
-    // Only numbers are given as they are.
-    let given_number = match given_number {
-        GivenNumber::ArgumentValue(argument_index) => {
-            GivenNumber::NumberValue(match (argument_index, first_view, second_view) {
-                (0, ValueView::IntegerNumber(integer_value), _)
-                | (1, _, ValueView::IntegerNumber(integer_value)) => {
-                    NumberValue::IntegerNumber(integer_value)
-                }
-                (0, ValueView::FloatNumber(float_value), _)
-                | (1, _, ValueView::FloatNumber(float_value)) => {
-                    NumberValue::FloatNumber(float_value)
-                }
-                _ => return false,
-            })
-        }
-        _ => given_number,
-    };
-    write_given_number(slot_cells, target_slot, given_number)
+    let mut operand_items = [PackedOperand::default(); MOST_OPERANDS];
+    for (value_index, (packed_operand, &value_operand)) in
+        operand_items.iter_mut().zip(value_operands).enumerate()
+    {
+        // A number too large to be packed goes where the call has it.
+        let value_slot = argument_slot + value_index as u32;
+        let stored_operand = || {
+            let ValueOperand::ConstantValue(whole_number) = value_operand else {
+                return None;
+            };
+            let value_cell = slot_cells.get_mut(value_slot as usize)?;
+            number_steps::replace_value(value_cell, ScriptValue::IntegerNumber(whole_number));
+            PackedOperand::pack_operand(ValueOperand::SlotValue(value_slot))
+        };
+        let Some(found_operand) =
+            PackedOperand::pack_operand(value_operand).or_else(stored_operand)
+        else {
+            return false;
+        };
+        *packed_operand = found_operand;
+    }
+    call_packed_operands(
+        slot_cells,
+        constant_values,
+        random_source,
+        (target_slot, function_index),
+        &operand_items[..value_operands.len()],
+    )
 }
 
 /// A [`RunInstruction::CallNumberSlots`]: `false`, with nothing done,
@@ -12961,72 +12952,142 @@ fn call_number_cells(
     (target_slot, function_index): (u32, u8),
     (argument_slot, argument_count): (u32, u32),
 ) -> bool {
-    let argument_cells = &slot_cells[argument_slot as usize..];
-    let number_call = NumberCall {
-        function_number: -i64::from(function_index),
-        argument_count,
-    };
-    let given_number = call_quick_function(
-        number_call,
-        |argument_index| view_argument(&argument_cells[argument_index as usize]),
-        random_source,
-    );
-    match given_number {
-        Some(GivenNumber::ArgumentValue(argument_index)) => {
-            // A number, whose slot only the call reads.
-            let argument_cell = &mut slot_cells[(argument_slot + argument_index) as usize];
-            let given_value = core::mem::replace(argument_cell, ScriptValue::NoValue);
-            slot_cells[target_slot as usize] = given_value;
-            true
-        }
-        Some(given_number) => write_given_number(slot_cells, target_slot, given_number),
-        None => false,
+    if argument_count as usize > MOST_OPERANDS {
+        let argument_cells = &slot_cells[argument_slot as usize..];
+        let picked_number = pick_extreme(
+            -i64::from(function_index),
+            argument_count,
+            |argument_index| match argument_cells.get(argument_index as usize) {
+                Some(&ScriptValue::IntegerNumber(whole_number)) => Some(whole_number),
+                _ => None,
+            },
+        );
+        return picked_number.is_some_and(|picked_number| {
+            let given_number = GivenNumber::NumberValue(NumberValue::IntegerNumber(picked_number));
+            write_known_number(slot_cells, target_slot, given_number)
+        });
     }
+    let mut operand_items = [PackedOperand::default(); MOST_OPERANDS];
+    for (value_slot, packed_operand) in (argument_slot..).zip(&mut operand_items) {
+        let Some(slot_operand) = PackedOperand::pack_operand(ValueOperand::SlotValue(value_slot))
+        else {
+            return false;
+        };
+        *packed_operand = slot_operand;
+    }
+    call_packed_operands(
+        slot_cells,
+        &[],
+        random_source,
+        (target_slot, function_index),
+        &operand_items[..argument_count as usize],
+    )
+}
+
+/// A call of a function on numbers whose values need no conversion:
+/// `false`, with nothing done, for others, and for a function with no
+/// quick rules.
+#[inline(always)]
+fn call_packed_operands(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    random_source: &mut RandomSource,
+    (target_slot, function_index): (u32, u8),
+    given_operands: &[PackedOperand],
+) -> bool {
+    let function_number = -i64::from(function_index);
+    if matches!(function_number, RAND_FUNCTION | MERSENNE_RAND_FUNCTION) {
+        let read_whole = |packed_operand: PackedOperand| match packed_operand
+            .view_operand::<false>(slot_cells, constant_values)
+        {
+            Some(ValueView::IntegerNumber(whole_number)) => Some(whole_number),
+            _ => None,
+        };
+        let picked_number = match *given_operands {
+            [] => pick_plain_number(random_source),
+            [low_operand, high_operand]
+                if let Some(low_value) = read_whole(low_operand)
+                    && let Some(high_value) = read_whole(high_operand)
+                    && low_value <= high_value =>
+            {
+                random_source.pick_random(low_value, measure_range(low_value, high_value))
+            }
+            _ => return false,
+        };
+        let given_number = GivenNumber::NumberValue(NumberValue::IntegerNumber(picked_number));
+        return write_known_number(slot_cells, target_slot, given_number);
+    }
+    let Some(number_routine) =
+        NumberRoutine::find_call(function_number, given_operands.len() as u32)
+    else {
+        return false;
+    };
+    let Ok(target_slot) = u16::try_from(target_slot) else {
+        return false;
+    };
+    let mut operand_items = [PackedOperand::default(); MOST_OPERANDS];
+    operand_items[..given_operands.len()].copy_from_slice(given_operands);
+    number_routine.run_call(slot_cells, constant_values, target_slot, operand_items)
 }
 
 /// What a number function gave without a warning into `target_slot`:
 /// `false`, with nothing done, for one of its values, and for a string
 /// there is no memory for.
 #[inline(always)]
-fn write_given_number(
+fn write_known_number(
     slot_cells: &mut [ScriptValue],
     target_slot: u32,
     given_number: GivenNumber,
 ) -> bool {
-    let given_value = match given_number {
+    let Some(target_cell) = slot_cells.get_mut(target_slot as usize) else {
+        return false;
+    };
+    // Each kind is written where it goes at once: made first and copied
+    // after, its two halves would be waited for.
+    match given_number {
         GivenNumber::NumberValue(NumberValue::FloatNumber(float_value)) => {
-            // Most slots in a loop hold a float already.
-            if let ScriptValue::FloatNumber(target_float) = &mut slot_cells[target_slot as usize] {
-                *target_float = float_value;
-            } else {
-                slot_cells[target_slot as usize] = ScriptValue::FloatNumber(float_value);
-            }
-            return true;
+            number_steps::replace_value(target_cell, ScriptValue::FloatNumber(float_value));
         }
-        GivenNumber::NumberValue(NumberValue::IntegerNumber(integer_value)) => {
-            ScriptValue::IntegerNumber(integer_value)
+        GivenNumber::NumberValue(NumberValue::IntegerNumber(whole_number)) => {
+            number_steps::replace_value(target_cell, ScriptValue::IntegerNumber(whole_number));
         }
-        GivenNumber::BooleanValue(boolean_value) => ScriptValue::BooleanValue(boolean_value),
+        GivenNumber::BooleanValue(boolean_value) => {
+            number_steps::replace_value(target_cell, ScriptValue::BooleanValue(boolean_value));
+        }
         GivenNumber::NumberDigits(digit_number, base_number) => {
-            // Over the string there, when nothing else uses it.
-            if let ScriptValue::TextString(target_text) = &mut slot_cells[target_slot as usize]
-                && write_digits(digit_number, base_number, |digit_bytes| {
-                    target_text.replace_short(&[digit_bytes], digit_bytes.len())
-                })
-            {
-                return true;
-            }
-            match create_digit_text(digit_number, base_number) {
-                Some(text_value) => ScriptValue::TextString(text_value),
-                None => return false,
-            }
+            return write_digit_text(target_cell, digit_number, base_number);
         }
         GivenNumber::NullValue | GivenNumber::ArgumentValue(_) | GivenNumber::SecureBytes(_) => {
             return false;
         }
-    };
-    slot_cells[target_slot as usize] = given_value;
+    }
     true
+}
+
+/// A number written in a base into `target_cell`: `false`, with nothing
+/// done, when there is no memory for it.
+#[inline(never)]
+fn write_digit_text(
+    target_cell: &mut ScriptValue,
+    digit_number: NumberValue,
+    base_number: u8,
+) -> bool {
+    // Over the string there, when nothing else uses it.
+    if let ScriptValue::TextString(target_text) = target_cell
+        && write_digits(digit_number, base_number, |digit_bytes| {
+            target_text.replace_short(&[digit_bytes], digit_bytes.len())
+                || target_text.replace_long(&[digit_bytes], digit_bytes.len())
+        })
+    {
+        return true;
+    }
+    match create_digit_text(digit_number, base_number) {
+        Some(text_value) => {
+            *target_cell = ScriptValue::TextString(text_value);
+            true
+        }
+        None => false,
+    }
 }
 
 /// A number written in a base; `None` when there is no memory for it.
@@ -13578,39 +13639,40 @@ fn take_remainder(left_number: i64, divisor_number: u32, divisor_magic: u64) -> 
 
 /// `left_number / divisor` as [`take_remainder`] works it out: the
 /// quotient when it comes out even, else the float PHP gives.
-#[inline(always)]
+///
+/// Never part of a loop of steps: its products take registers that the
+/// loop then keeps its place in memory for, which costs every other step.
+#[inline(never)]
 fn divide_number(left_number: i64, divisor_number: u32, divisor_magic: u64) -> Option<NumberValue> {
-    if left_number < 0 {
-        // -a / d is -(a / d), whole or not: a negation is exact.
-        let size_number = i64::try_from(left_number.unsigned_abs()).ok()?;
-        return match divide_number(size_number, divisor_number, divisor_magic)? {
-            NumberValue::IntegerNumber(quotient_number) => {
-                Some(NumberValue::IntegerNumber(-quotient_number))
-            }
-            NumberValue::FloatNumber(quotient_number) => {
-                Some(NumberValue::FloatNumber(-quotient_number))
-            }
-        };
-    }
-    let left_bits = u32::try_from(left_number).ok()?;
+    // -a / d is -(a / d), whole or not: a negation is exact.
+    let left_bits = u32::try_from(left_number.unsigned_abs()).ok()?;
+    let give_sign = |quotient_number: i64| {
+        if left_number < 0 {
+            -quotient_number
+        } else {
+            quotient_number
+        }
+    };
     if divisor_number.is_power_of_two() {
         // A shift, or a product with the exact inverse (2^-k), which
         // gives the same bits as the division and is several times faster.
         let shift_count = divisor_number.trailing_zeros();
         return Some(if left_bits & (divisor_number - 1) == 0 {
-            NumberValue::IntegerNumber(i64::from(left_bits >> shift_count))
+            NumberValue::IntegerNumber(give_sign(i64::from(left_bits >> shift_count)))
         } else {
             let inverse_number = f64::from_bits(u64::from(1023 - shift_count) << 52);
-            NumberValue::FloatNumber(f64::from(left_bits) * inverse_number)
+            NumberValue::FloatNumber(left_number as f64 * inverse_number)
         });
     }
     let product_bits = u128::from(divisor_magic) * u128::from(left_bits);
     let low_bits = product_bits as u64;
     if (u128::from(low_bits) * u128::from(divisor_number)) >> 64 == 0 {
-        Some(NumberValue::IntegerNumber((product_bits >> 64) as i64))
+        Some(NumberValue::IntegerNumber(give_sign(
+            (product_bits >> 64) as i64,
+        )))
     } else {
         Some(NumberValue::FloatNumber(
-            f64::from(left_bits) / f64::from(divisor_number),
+            left_number as f64 / f64::from(divisor_number),
         ))
     }
 }
@@ -13804,28 +13866,10 @@ fn compute_all_integers(
     match arithmetic_operator {
         ArithmeticOperator::BitNotOperator => Some(NumberValue::IntegerNumber(!left_number)),
         ArithmeticOperator::PowerOperator => {
-            raise_integer(left_number, right_number).map(NumberValue::IntegerNumber)
+            raise_whole_number(left_number, right_number).map(NumberValue::IntegerNumber)
         }
         _ => compute_integers(arithmetic_operator, left_number, right_number),
     }
-}
-
-/// `left ** right` when it is a whole number of 64 bits; `None` for a
-/// power below 0, and for a product past them, which is a float.
-#[inline(never)]
-fn raise_integer(left_number: i64, right_number: i64) -> Option<i64> {
-    let mut left_power = u32::try_from(right_number).ok()?;
-    let (mut base_number, mut power_product) = (left_number, 1i64);
-    while left_power > 0 {
-        if left_power & 1 == 1 {
-            power_product = power_product.checked_mul(base_number)?;
-        }
-        left_power >>= 1;
-        if left_power > 0 {
-            base_number = base_number.checked_mul(base_number)?;
-        }
-    }
-    Some(power_product)
 }
 
 /// `left <operator> right` on two strings: at once when it asks whether
@@ -16397,39 +16441,11 @@ fn join_number_calls(
             continue;
         }
         let function_index = function_number.unsigned_abs() as u8;
-        run_instruction_items[number_index] = RunInstruction::CallNumberSlots {
-            target_slot,
-            callee_slot,
-            argument_slot,
-            argument_count,
-            function_index,
-        };
-        let copy_count = argument_count as usize;
-        if !(1..=2).contains(&copy_count) || number_index < joined_range.start + copy_count {
-            continue;
-        }
-        let first_index = number_index - copy_count;
-        let find_copied = |copy_index: usize| {
-            let (copied_slot, value_operand) = match run_instruction_items[first_index + copy_index]
-            {
-                RunInstruction::CopySlot {
-                    target_slot,
-                    source_slot,
-                } => (target_slot, ValueOperand::SlotValue(source_slot)),
-                RunInstruction::CopyConstant {
-                    target_slot,
-                    constant_index,
-                } => (target_slot, ValueOperand::ConstantItem(constant_index)),
-                RunInstruction::CopyNumber {
-                    target_slot,
-                    copied_number,
-                    next_index,
-                } if next_index as usize == first_index + copy_index + 1 => {
-                    (target_slot, ValueOperand::ConstantValue(copied_number))
-                }
-                _ => return None,
-            };
-            let value_slot = argument_slot + copy_index as u32;
+        // The value a step copies for the call, when only the call reads it.
+        let find_copied = |step_index: usize| {
+            let (copied_slot, value_operand) =
+                find_copied_value(run_instruction_items, step_index)?;
+            let value_slot = argument_slot + argument_count - (number_index - step_index) as u32;
             // A value that is itself one of the call's slots was not
             // written yet when the first copy runs.
             let is_own_slot = matches!(
@@ -16440,17 +16456,31 @@ fn join_number_calls(
             (copied_slot == value_slot && !is_own_slot && !is_read_again(value_slot))
                 .then_some(value_operand)
         };
-        let Some(first_operand) = find_copied(0) else {
+        let most_copies = (argument_count as usize)
+            .min(number_index - joined_range.start)
+            .min(MOST_OPERANDS);
+        let copy_count = (1..=most_copies)
+            .take_while(|copy_distance| find_copied(number_index - copy_distance).is_some())
+            .count();
+        let copied_operands =
+            (matches!(argument_count, 1 | 2) && copy_count == argument_count as usize).then(|| {
+                [
+                    find_copied(number_index - copy_count),
+                    find_copied(number_index - 1),
+                ]
+            });
+        run_instruction_items[number_index] = RunInstruction::CallNumberSlots {
+            target_slot,
+            callee_slot,
+            argument_slot,
+            argument_count,
+            function_index,
+            copy_count: copy_count as u8,
+        };
+        let Some([Some(first_operand), Some(second_operand)]) = copied_operands else {
             continue;
         };
-        let second_operand = if copy_count == 2 {
-            match find_copied(1) {
-                Some(second_operand) => second_operand,
-                None => continue,
-            }
-        } else {
-            ValueOperand::ConstantValue(0)
-        };
+        let first_index = number_index - copy_count;
         run_instruction_items[first_index] = RunInstruction::CallNumber {
             target_slot,
             argument_slot,
@@ -16459,6 +16489,38 @@ fn join_number_calls(
             value_operands: [first_operand, second_operand],
         };
     }
+}
+
+/// The slot a step copies a value to, and the value, when that is all the
+/// step does.
+fn find_copied_value(
+    run_instruction_items: &[RunInstruction],
+    step_index: usize,
+) -> Option<(u32, ValueOperand)> {
+    Some(match *run_instruction_items.get(step_index)? {
+        RunInstruction::CopySlot {
+            target_slot,
+            source_slot,
+        } => (target_slot, ValueOperand::SlotValue(source_slot)),
+        // The step after it is the second copy.
+        RunInstruction::CopyTwoSlots {
+            first_target,
+            first_source,
+            ..
+        } => (first_target, ValueOperand::SlotValue(first_source)),
+        RunInstruction::CopyConstant {
+            target_slot,
+            constant_index,
+        } => (target_slot, ValueOperand::ConstantItem(constant_index)),
+        RunInstruction::CopyNumber {
+            target_slot,
+            copied_number,
+            next_index,
+        } if next_index as usize == step_index + 1 => {
+            (target_slot, ValueOperand::ConstantValue(copied_number))
+        }
+        _ => return None,
+    })
 }
 
 /// `defined(<name>)` and `constant(<name>)`: the step that gives the call

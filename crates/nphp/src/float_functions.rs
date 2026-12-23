@@ -1425,14 +1425,19 @@ pub fn find_hypotenuse(x: f64, y: f64) -> f64 {
         return ax + ay;
     }
     // Squares that would overflow, or lose their last bits.
-    let (down_scale, up_scale) = if ax > two_power(511) {
-        (two_power(-600), two_power(600))
-    } else if ay < two_power(-459) {
-        (two_power(600), two_power(-600))
-    } else {
-        (1.0, 1.0)
-    };
-    let (ax, ay) = (ax * down_scale, ay * down_scale);
+    if ax > two_power(511) {
+        return find_near_hypotenuse(ax * two_power(-600), ay * two_power(-600)) * two_power(600);
+    }
+    if ay < two_power(-459) {
+        return find_near_hypotenuse(ax * two_power(600), ay * two_power(600)) * two_power(-600);
+    }
+    find_near_hypotenuse(ax, ay)
+}
+
+/// The steps of [`find_hypotenuse`] for two sides whose squares are normal
+/// floats, the longer one first.
+#[inline(always)]
+fn find_near_hypotenuse(ax: f64, ay: f64) -> f64 {
     let h = find_square_root(ax * ax + ay * ay);
     let (t1, t2) = if h <= 2.0 * ay {
         let delta = h - ay;
@@ -1444,7 +1449,7 @@ pub fn find_hypotenuse(x: f64, y: f64) -> f64 {
             (4.0 * delta - ay) * ay + delta * delta,
         )
     };
-    (h - (t1 + t2) / (2.0 * h)) * up_scale
+    h - (t1 + t2) / (2.0 * h)
 }
 
 /// The square root, by the processor.
@@ -1463,51 +1468,65 @@ pub fn find_square_root(x: f64) -> f64 {
 /// came with SSE4.1, which not every x86-64 processor has.)
 #[inline(always)]
 pub fn cut_fraction(x: f64) -> f64 {
-    // From 2^52 on a float has no fraction; NAN goes this way too.
-    if x.abs() < 4_503_599_627_370_496.0 {
-        (x as i64 as f64).copysign(x)
+    // NAN goes the other way too.
+    if is_below_fractions(x.abs()) {
+        cut_small_fraction(x).copysign(x)
     } else {
         x
     }
+}
+
+/// Whether a float from 0 on may have a fraction: none has from 2^52 on.
+#[inline(always)]
+pub fn is_below_fractions(x_size: f64) -> bool {
+    x_size < 4_503_599_627_370_496.0
+}
+
+/// [`cut_fraction`] of an `x` below 2^52, but with no sign for 0.
+#[inline(always)]
+pub fn cut_small_fraction(x: f64) -> f64 {
+    use core::arch::x86_64::{_mm_cvttsd_si64, _mm_set_sd};
+    // The processor's conversion alone, which `as` looks after for floats
+    // that fit no whole number.
+    // Safety: every x86-64 processor has SSE2.
+    #[allow(unused_unsafe)]
+    let whole_number = unsafe { _mm_cvttsd_si64(_mm_set_sd(x)) };
+    whole_number as f64
 }
 
 /// The nearest whole number that is not above `x`.
 #[inline(always)]
 pub fn round_down(x: f64) -> f64 {
     let whole_part = cut_fraction(x);
-    if whole_part > x {
-        whole_part - 1.0
-    } else {
-        whole_part
-    }
+    pick_float(whole_part > x, whole_part - 1.0, whole_part)
 }
 
 /// The nearest whole number that is not below `x`.
 #[inline(always)]
 pub fn round_up(x: f64) -> f64 {
+    // `ceil(-0.5)` is -0.0, which `cut_fraction` gives already.
     let whole_part = cut_fraction(x);
-    if whole_part < x {
-        // `ceil(-0.5)` is -0.0, which `cut_fraction` gives already.
-        whole_part + 1.0
-    } else {
-        whole_part
-    }
+    pick_float(whole_part < x, whole_part + 1.0, whole_part)
+}
+
+/// One of two floats, without a jump: whether a number has a fraction, or
+/// which half it is in, is what a processor guesses wrong every other time.
+#[inline(always)]
+pub fn pick_float(takes_first: bool, first_float: f64, second_float: f64) -> f64 {
+    let first_mask = u64::from(takes_first).wrapping_neg();
+    f64::from_bits(first_float.to_bits() & first_mask | second_float.to_bits() & !first_mask)
 }
 
 /// C's `fmod(x, y)`: what is left of `x` once `y` is taken away as often
 /// as it goes; always exact.
 pub fn find_remainder(x: f64, y: f64) -> f64 {
-    if x.is_nan() || y.is_nan() || x.is_infinite() || y == 0.0 {
-        return f64::NAN;
-    }
-    if y.is_infinite() || x.abs() < y.abs() {
-        return x;
-    }
     // While the quotient has at most 53 bits, `x - quotient * y` is exact
     // when it is rounded once. The division may have rounded the quotient
-    // up: then `y` is given back.
-    let whole_quotient = cut_fraction(x.abs() / y.abs());
-    if whole_quotient < 9_007_199_254_740_992.0 && has_fused_path() {
+    // up: then `y` is given back. A quotient from 1 on that has a fraction
+    // is of two finite numbers other than 0.
+    let float_quotient = x.abs() / y.abs();
+    if float_quotient >= 1.0 && is_below_fractions(float_quotient) && has_fused_path() {
+        let whole_quotient = cut_small_fraction(float_quotient);
         let left_value = fuse_steps(true, -whole_quotient, y.abs(), x.abs());
         let left_value = if left_value < 0.0 {
             left_value + y.abs()
@@ -1515,6 +1534,12 @@ pub fn find_remainder(x: f64, y: f64) -> f64 {
             left_value
         };
         return left_value.abs().copysign(x);
+    }
+    if x.is_nan() || y.is_nan() || x.is_infinite() || y == 0.0 {
+        return f64::NAN;
+    }
+    if y.is_infinite() || x.abs() < y.abs() {
+        return x;
     }
     // A float as a whole number of 53 bits and a power of two.
     let split_float = |float_value: f64| {

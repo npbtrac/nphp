@@ -45,16 +45,20 @@ use crate::script_bytecode::{
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
 use crate::value_rules::{
-    ABSOLUTE_FUNCTION, ArithmeticOperator, CONSTANT_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind,
-    ComparisonOperator, DEFINED_FUNCTION, DIVIDE_WHOLE_FUNCTION, ERROR_REPORTING_FUNCTION,
-    FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, GREATEST_PAIR_FUNCTION, INI_GET_FUNCTION,
-    INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LEAST_PAIR_FUNCTION, MERSENNE_RAND_FUNCTION,
-    MERSENNE_SEED_FUNCTION, NumberValue, PARSE_QUANTITY_FUNCTION, RAND_FUNCTION,
-    READ_ARGUMENT_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, RESTORE_HANDLER_FUNCTION,
-    ROUND_DOWN_FUNCTION, ROUND_FUNCTION, ROUND_UP_FUNCTION, SEED_FUNCTION, SET_HANDLER_FUNCTION,
-    SQUARE_ROOT_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
-    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, find_own_name, format_value,
-    is_number_function, read_plain_number,
+    ABSOLUTE_FUNCTION, ArithmeticOperator, COMMON_LOG_FUNCTION, CONSTANT_FUNCTION,
+    CONVERT_BASE_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind, ComparisonOperator,
+    DEFINED_FUNCTION, DIVIDE_FLOAT_FUNCTION, DIVIDE_WHOLE_FUNCTION, ERROR_REPORTING_FUNCTION,
+    EXPONENTIAL_FUNCTION, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, GREATEST_FUNCTION,
+    GREATEST_PAIR_FUNCTION, HYPOTENUSE_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION,
+    INI_SET_FUNCTION, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION, IS_NAN_FUNCTION, LEAST_FUNCTION,
+    LEAST_PAIR_FUNCTION, MERSENNE_RAND_FUNCTION, MERSENNE_SEED_FUNCTION, NATURAL_LOG_FUNCTION,
+    NumberValue, PARSE_QUANTITY_FUNCTION, RAISE_FLOAT_FUNCTION, RAISE_FUNCTION, RAND_FUNCTION,
+    READ_ARGUMENT_FUNCTION, READ_BINARY_FUNCTION, READ_HEX_FUNCTION, READ_OCTAL_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, REMAINDER_FUNCTION, RESTORE_HANDLER_FUNCTION, ROUND_DOWN_FUNCTION,
+    ROUND_FUNCTION, ROUND_UP_FUNCTION, SEED_FUNCTION, SET_HANDLER_FUNCTION, SQUARE_ROOT_FUNCTION,
+    StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
+    USER_ERROR_FUNCTION, ValueBuffer, WRITE_BINARY_FUNCTION, WRITE_HEX_FUNCTION,
+    WRITE_OCTAL_FUNCTION, find_own_name, format_value, is_number_function, read_plain_number,
 };
 use crate::whole_loops::{
     SlotSet, WholeLoop, find_whole_loops, has_whole_form, list_written_slots,
@@ -88,32 +92,40 @@ mod native_runtime_symbols {
     include!(concat!(env!("OUT_DIR"), "/native_runtime_symbols.rs"));
 }
 use native_runtime_symbols::{
-    NPHP_CALL_ABSOLUTE_ADDRESS, NPHP_CALL_DIVIDE_WHOLE_ADDRESS, NPHP_CALL_ERROR_REPORTING_ADDRESS,
+    NPHP_CALL_CONVERT_BASE_ADDRESS, NPHP_CALL_ERROR_REPORTING_ADDRESS,
     NPHP_CALL_GET_HANDLER_ADDRESS, NPHP_CALL_GET_SETTING_ADDRESS, NPHP_CALL_GREATEST_ADDRESS,
-    NPHP_CALL_KNOWN_ADDRESS, NPHP_CALL_LEAST_ADDRESS, NPHP_CALL_LIMIT_TIME_ADDRESS,
-    NPHP_CALL_MERSENNE_RAND_ADDRESS, NPHP_CALL_NUMBER_ADDRESS, NPHP_CALL_PARSE_QUANTITY_ADDRESS,
-    NPHP_CALL_RESTORE_HANDLER_ADDRESS, NPHP_CALL_RESTORE_SETTING_ADDRESS, NPHP_CALL_ROUND_ADDRESS,
-    NPHP_CALL_ROUND_DOWN_ADDRESS, NPHP_CALL_ROUND_UP_ADDRESS, NPHP_CALL_SET_HANDLER_ADDRESS,
-    NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_SQUARE_ROOT_ADDRESS, NPHP_CALL_TRIGGER_ERROR_ADDRESS,
-    NPHP_CAST_VALUE_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS,
-    NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
-    NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
-    NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS,
-    NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS,
-    NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
-    NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PICK_SEEDED_ADDRESS,
-    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
-    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
-    NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
-    NPHP_REFUSE_OFFSET_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
-    NPHP_RELEASE_STORE_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
-    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
-    NPHP_UNSET_OFFSET_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
-    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
-    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_CALL_GREATEST_LIST_ADDRESS, NPHP_CALL_KNOWN_ADDRESS, NPHP_CALL_LEAST_ADDRESS,
+    NPHP_CALL_LEAST_LIST_ADDRESS, NPHP_CALL_LIMIT_TIME_ADDRESS, NPHP_CALL_NUMBER_ADDRESS,
+    NPHP_CALL_PARSE_QUANTITY_ADDRESS, NPHP_CALL_RAISE_ADDRESS, NPHP_CALL_READ_BINARY_ADDRESS,
+    NPHP_CALL_READ_HEX_ADDRESS, NPHP_CALL_READ_OCTAL_ADDRESS, NPHP_CALL_RESTORE_HANDLER_ADDRESS,
+    NPHP_CALL_RESTORE_SETTING_ADDRESS, NPHP_CALL_ROUND_ADDRESS, NPHP_CALL_SET_HANDLER_ADDRESS,
+    NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_TRIGGER_ERROR_ADDRESS, NPHP_CALL_WRITE_BINARY_ADDRESS,
+    NPHP_CALL_WRITE_HEX_ADDRESS, NPHP_CALL_WRITE_OCTAL_ADDRESS, NPHP_CAST_VALUE_ADDRESS,
+    NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_OFFSET_ADDRESS, NPHP_COMPARE_PARTS_ADDRESS,
+    NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS,
+    NPHP_COPY_VALUE_ADDRESS, NPHP_FIND_COMMON_LOG_ADDRESS, NPHP_FIND_EXPONENTIAL_ADDRESS,
+    NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_HYPOTENUSE_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS,
+    NPHP_FIND_NATURAL_LOG_ADDRESS, NPHP_FIND_REMAINDER_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
+    NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS,
+    NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
+    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS,
+    NPHP_PICK_SEEDED_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
+    NPHP_RAISE_FLOAT_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
+    NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
+    NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS, NPHP_REFUSE_OFFSET_ADDRESS,
+    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
+    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_ROUND_DOWN_ADDRESS,
+    NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
+    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
+    NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_UNSET_OFFSET_ADDRESS,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
+
+/// The bits of an infinite float shifted left by one, which loses its
+/// sign: a NAN's are above them, those of any other float below.
+const INFINITE_BITS: u64 = f64::INFINITY.to_bits() << 1;
 
 /// The most values past a function's parameters its frame keeps.
 const MAX_EXTRA_ROOM: u32 = 64;
@@ -2854,7 +2866,6 @@ impl NativeCompiler<'_> {
         let range_size = crate::random_source::measure_range(low_value, high_value);
         if self.number_use.may_give_seed {
             // The seed's next number, when the script gave a seed.
-            let pick_label = self.find_label(self.runtime_labels.pick_number);
             let assembler = &mut self.code_assembler;
             let seeded_label = assembler.create_label();
             let done_label = assembler.create_label();
@@ -2867,7 +2878,7 @@ impl NativeCompiler<'_> {
             assembler.place_label(seeded_label);
             assembler.emit_load_constant(RDI_REGISTER, low_value);
             assembler.emit_load_constant(RSI_REGISTER, high_value);
-            assembler.emit_call(pick_label);
+            assembler.emit_call_address(NPHP_PICK_SEEDED_ADDRESS);
             assembler.emit_jump(done_label);
             assembler.end_cold_code();
             return;
@@ -4019,8 +4030,23 @@ impl NativeCompiler<'_> {
         (argument_slot, argument_count): (u32, u32),
     ) {
         if is_number_function(own_number, argument_count) {
-            self.emit_number_call(own_number, (argument_slot, argument_count));
-            return self.emit_own_result(block_index, line_number, target_slot);
+            let general_label = self.code_assembler.create_label();
+            if !self.emit_quick_number(own_number, (argument_slot, argument_count), general_label) {
+                self.code_assembler.place_label(general_label);
+                self.emit_number_call(own_number, target_slot, (argument_slot, argument_count));
+                return self.emit_own_result(block_index, line_number, target_slot);
+            }
+            // Values of other types, and errors: out of the way.
+            let ready_label = self.code_assembler.create_label();
+            self.code_assembler.place_label(ready_label);
+            self.emit_pair_store(target_slot);
+            self.code_assembler.begin_cold_code();
+            self.code_assembler.place_label(general_label);
+            self.emit_number_call(own_number, target_slot, (argument_slot, argument_count));
+            self.emit_result_checks(block_index, line_number);
+            self.code_assembler.emit_jump(ready_label);
+            self.code_assembler.end_cold_code();
+            return;
         }
         // An error handler or a function for the end is called through
         // the routine for calls by number.
@@ -4066,27 +4092,233 @@ impl NativeCompiler<'_> {
         self.emit_own_result(block_index, line_number, target_slot);
     }
 
+    /// rax = what a function on numbers gives for the types it usually
+    /// gets, rdx = its tag: worked out here, or by an entry that takes
+    /// floats in registers. Other types, and what may warn or be an error,
+    /// go to `general_label`; `false`, with nothing written, for a function
+    /// that has no such code.
+    fn emit_quick_number(
+        &mut self,
+        own_number: i64,
+        (argument_slot, argument_count): (u32, u32),
+        general_label: CodeLabel,
+    ) -> bool {
+        let first_operand = ValueOperand::SlotValue(argument_slot);
+        let second_operand = ValueOperand::SlotValue(argument_slot + 1);
+        if (0..argument_count)
+            .any(|index| self.is_boolean_operand(ValueOperand::SlotValue(argument_slot + index)))
+        {
+            return false;
+        }
+        match (own_number, argument_count) {
+            (
+                DIVIDE_WHOLE_FUNCTION
+                | LEAST_PAIR_FUNCTION
+                | GREATEST_PAIR_FUNCTION
+                | MERSENNE_RAND_FUNCTION,
+                2,
+            ) => {
+                self.emit_integer_check(first_operand, general_label);
+                self.emit_integer_check(second_operand, general_label);
+                self.emit_quick_integers(own_number, argument_slot, general_label);
+                return true;
+            }
+            (ABSOLUTE_FUNCTION, 1) => {
+                self.emit_quick_absolute(argument_slot, general_label);
+                return true;
+            }
+            _ => {}
+        }
+        let entry_address = match (own_number, argument_count) {
+            (ROUND_FUNCTION, 1) => NPHP_ROUND_FLOAT_ADDRESS,
+            (ROUND_DOWN_FUNCTION, 1) => NPHP_ROUND_DOWN_ADDRESS,
+            (ROUND_UP_FUNCTION, 1) => NPHP_ROUND_UP_ADDRESS,
+            (EXPONENTIAL_FUNCTION, 1) => NPHP_FIND_EXPONENTIAL_ADDRESS,
+            (NATURAL_LOG_FUNCTION, 1) => NPHP_FIND_NATURAL_LOG_ADDRESS,
+            (COMMON_LOG_FUNCTION, 1) => NPHP_FIND_COMMON_LOG_ADDRESS,
+            (HYPOTENUSE_FUNCTION, 2) => NPHP_FIND_HYPOTENUSE_ADDRESS,
+            (REMAINDER_FUNCTION, 2) => NPHP_FIND_REMAINDER_ADDRESS,
+            (RAISE_FUNCTION | RAISE_FLOAT_FUNCTION, 2) => NPHP_RAISE_FLOAT_ADDRESS,
+            (
+                SQUARE_ROOT_FUNCTION | IS_NAN_FUNCTION | IS_INFINITE_FUNCTION | IS_FINITE_FUNCTION,
+                1,
+            )
+            | (DIVIDE_FLOAT_FUNCTION, 2) => 0,
+            _ => return false,
+        };
+        if own_number == RAISE_FUNCTION {
+            // Two whole numbers have rules of their own, and so has 0.
+            let tag_field = find_tag_field(self.slot_base, argument_slot + 1);
+            let assembler = &mut self.code_assembler;
+            assembler.emit_compare_byte(tag_field, FLOAT_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        }
+        for (float_register, value_slot) in (0..).zip(argument_slot..argument_slot + argument_count)
+        {
+            let value_operand = ValueOperand::SlotValue(value_slot);
+            self.emit_load_number(float_register, value_operand, general_label);
+        }
+        let assembler = &mut self.code_assembler;
+        match own_number {
+            RAISE_FUNCTION => {
+                assembler.emit_float_bits(RAX_REGISTER);
+                assembler.emit_register_operation(ADD_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+                assembler.emit_call_address(entry_address);
+            }
+            SQUARE_ROOT_FUNCTION => {
+                assembler.emit_bytes(&[0xF2, 0x0F, 0x51, 0xC0]); // sqrtsd xmm0, xmm0
+            }
+            DIVIDE_FLOAT_FUNCTION => assembler.emit_float_operation(FLOAT_DIVIDE_OPCODE),
+            IS_NAN_FUNCTION | IS_INFINITE_FUNCTION | IS_FINITE_FUNCTION => {
+                // The bits with no sign: those of INF, more for NAN.
+                assembler.emit_float_bits(RAX_REGISTER);
+                assembler.emit_register_operation(ADD_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                assembler.emit_load_constant(RCX_REGISTER, INFINITE_BITS as i64);
+                assembler.emit_register_operation(CMP_OPCODE, RAX_REGISTER, RCX_REGISTER);
+                assembler.emit_set_if(match own_number {
+                    IS_NAN_FUNCTION => ABOVE_CONDITION,
+                    IS_INFINITE_FUNCTION => EQUAL_CONDITION,
+                    _ => BELOW_CONDITION,
+                });
+                assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
+                assembler.emit_add_small(RDX_REGISTER, FALSE_TAG as i8);
+                assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
+                return true;
+            }
+            _ => assembler.emit_call_address(entry_address),
+        }
+        assembler.emit_float_bits(RAX_REGISTER);
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(FLOAT_TAG));
+        true
+    }
+
+    /// [`Self::emit_quick_number`] of two whole numbers.
+    fn emit_quick_integers(
+        &mut self,
+        own_number: i64,
+        argument_slot: u32,
+        general_label: CodeLabel,
+    ) {
+        let pick_label = self.find_label(self.runtime_labels.pick_number);
+        let [first_field, second_field] =
+            [0, 1].map(|index| find_cell_field(self.slot_base, argument_slot + index));
+        let assembler = &mut self.code_assembler;
+        match own_number {
+            MERSENNE_RAND_FUNCTION => {
+                // `rand`'s own numbers; a minimum above the maximum is an
+                // error for this one.
+                assembler.emit_load_memory(RDI_REGISTER, first_field);
+                assembler.emit_load_memory(RSI_REGISTER, second_field);
+                assembler.emit_register_operation(CMP_OPCODE, RSI_REGISTER, RDI_REGISTER);
+                assembler.emit_jump_if(LESS_CONDITION, general_label);
+                assembler.emit_call(pick_label);
+            }
+            DIVIDE_WHOLE_FUNCTION => {
+                // 0 is an error, and so may be -1.
+                assembler.emit_load_memory(RCX_REGISTER, second_field);
+                assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RCX_REGISTER);
+                assembler.emit_add_small(RSI_REGISTER, 1);
+                assembler.emit_compare_constant(RSI_REGISTER, 1);
+                assembler.emit_jump_if(BELOW_EQUAL_CONDITION, general_label);
+                assembler.emit_load_memory(RAX_REGISTER, first_field);
+                assembler.emit_sign_extend();
+                assembler.emit_signed_divide(RCX_REGISTER);
+            }
+            _ => {
+                assembler.emit_load_memory(RAX_REGISTER, first_field);
+                assembler.emit_load_memory(RCX_REGISTER, second_field);
+                assembler.emit_register_operation(CMP_OPCODE, RCX_REGISTER, RAX_REGISTER);
+                // cmovl or cmovg rax, rcx
+                let move_opcode = if own_number == LEAST_PAIR_FUNCTION {
+                    0x4C
+                } else {
+                    0x4F
+                };
+                assembler.emit_bytes(&[0x48, 0x0F, move_opcode, 0xC1]);
+            }
+        }
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(INTEGER_TAG));
+    }
+
+    /// [`Self::emit_quick_number`] of `abs`: of a whole number a whole
+    /// number, of a float a float.
+    fn emit_quick_absolute(&mut self, argument_slot: u32, general_label: CodeLabel) {
+        let argument_operand = ValueOperand::SlotValue(argument_slot);
+        let float_label = self.code_assembler.create_label();
+        let done_label = self.code_assembler.create_label();
+        self.emit_integer_check(argument_operand, float_label);
+        let argument_field = find_cell_field(self.slot_base, argument_slot);
+        let tag_field = find_tag_field(self.slot_base, argument_slot);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_memory(RCX_REGISTER, argument_field);
+        assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RCX_REGISTER);
+        assembler.emit_negate(RAX_REGISTER);
+        // The smallest whole number has none above 0: a float.
+        assembler.emit_jump_if(OVERFLOW_CONDITION, general_label);
+        assembler.emit_bytes(&[0x48, 0x0F, 0x48, 0xC1]); // cmovs rax, rcx
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(INTEGER_TAG));
+        assembler.place_label(done_label);
+        assembler.begin_cold_code();
+        assembler.place_label(float_label);
+        assembler.emit_compare_byte(tag_field, FLOAT_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_load_memory(RAX_REGISTER, argument_field);
+        assembler.emit_register_operation(ADD_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_shift_right(RAX_REGISTER, 1);
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(FLOAT_TAG));
+        assembler.emit_jump(done_label);
+        assembler.end_cold_code();
+    }
+
     /// The call of a function on numbers the script names, in the piece
     /// of the runtime for them.
-    fn emit_number_call(&mut self, own_number: i64, (argument_slot, argument_count): (u32, u32)) {
+    fn emit_number_call(
+        &mut self,
+        own_number: i64,
+        target_slot: u32,
+        (argument_slot, argument_count): (u32, u32),
+    ) {
         debug_assert!(self.number_use.calls_functions);
         let routine_address = match own_number {
-            ABSOLUTE_FUNCTION => NPHP_CALL_ABSOLUTE_ADDRESS,
-            ROUND_DOWN_FUNCTION => NPHP_CALL_ROUND_DOWN_ADDRESS,
-            ROUND_UP_FUNCTION => NPHP_CALL_ROUND_UP_ADDRESS,
-            SQUARE_ROOT_FUNCTION => NPHP_CALL_SQUARE_ROOT_ADDRESS,
             ROUND_FUNCTION => NPHP_CALL_ROUND_ADDRESS,
-            DIVIDE_WHOLE_FUNCTION => NPHP_CALL_DIVIDE_WHOLE_ADDRESS,
+            RAISE_FUNCTION => NPHP_CALL_RAISE_ADDRESS,
             LEAST_PAIR_FUNCTION => NPHP_CALL_LEAST_ADDRESS,
             GREATEST_PAIR_FUNCTION => NPHP_CALL_GREATEST_ADDRESS,
-            MERSENNE_RAND_FUNCTION => NPHP_CALL_MERSENNE_RAND_ADDRESS,
+            LEAST_FUNCTION => NPHP_CALL_LEAST_LIST_ADDRESS,
+            GREATEST_FUNCTION => NPHP_CALL_GREATEST_LIST_ADDRESS,
+            READ_BINARY_FUNCTION => NPHP_CALL_READ_BINARY_ADDRESS,
+            WRITE_BINARY_FUNCTION => NPHP_CALL_WRITE_BINARY_ADDRESS,
+            READ_HEX_FUNCTION => NPHP_CALL_READ_HEX_ADDRESS,
+            WRITE_HEX_FUNCTION => NPHP_CALL_WRITE_HEX_ADDRESS,
+            READ_OCTAL_FUNCTION => NPHP_CALL_READ_OCTAL_ADDRESS,
+            WRITE_OCTAL_FUNCTION => NPHP_CALL_WRITE_OCTAL_ADDRESS,
+            CONVERT_BASE_FUNCTION => NPHP_CALL_CONVERT_BASE_ADDRESS,
             _ => NPHP_CALL_NUMBER_ADDRESS,
         };
+        let holds_no_text = self.holds_no_text(target_slot);
         let assembler = &mut self.code_assembler;
         assembler.emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, argument_slot));
         assembler.emit_load_constant(RSI_REGISTER, i64::from(argument_count));
         if routine_address == NPHP_CALL_NUMBER_ADDRESS {
             assembler.emit_load_constant(RDX_REGISTER, own_number);
+        }
+        if matches!(
+            own_number,
+            WRITE_BINARY_FUNCTION
+                | WRITE_HEX_FUNCTION
+                | WRITE_OCTAL_FUNCTION
+                | CONVERT_BASE_FUNCTION
+        ) {
+            // The string these may write over.
+            if holds_no_text {
+                assembler.emit_load_constant(RDX_REGISTER, 0);
+            } else {
+                assembler.emit_load_effective(
+                    RDX_REGISTER,
+                    find_cell_field(self.slot_base, target_slot),
+                );
+            }
         }
         assembler.emit_call_address(routine_address);
     }
@@ -4094,11 +4326,22 @@ impl NativeCompiler<'_> {
     /// What one of nphp's own functions gave (rax = the value, rdx = its
     /// tag) into `target_slot`, after its warnings; or its error.
     fn emit_own_result(&mut self, block_index: usize, line_number: u32, target_slot: u32) {
+        self.emit_result_checks(block_index, line_number);
+        self.emit_pair_store(target_slot);
+    }
+
+    /// Prints the warnings of one of nphp's own functions, or stops with
+    /// its error (rdx = [`FAILED_CALL_TAG`]).
+    fn emit_result_checks(&mut self, block_index: usize, line_number: u32) {
         self.emit_notice_check(block_index);
         let stub_label = self.add_runtime_stub(block_index, line_number);
         let assembler = &mut self.code_assembler;
         assembler.emit_bytes(&[0x83, 0xFA, FAILED_CALL_TAG]); // cmp edx, imm8
         assembler.emit_jump_if(EQUAL_CONDITION, stub_label);
+    }
+
+    /// A value (rax) and its tag (rdx) into `target_slot`.
+    fn emit_pair_store(&mut self, target_slot: u32) {
         self.emit_pair_release(target_slot, (RAX_REGISTER, RDX_REGISTER));
         let assembler = &mut self.code_assembler;
         assembler.emit_store_memory(find_cell_field(self.slot_base, target_slot), RAX_REGISTER);
@@ -5662,12 +5905,16 @@ impl NativeCompiler<'_> {
         self.emit_pair_release(slot_index, (kept_register, kept_register));
     }
 
-    /// [`Self::emit_release_check`], keeping two registers.
-    fn emit_pair_release(&mut self, slot_index: u32, kept_registers: (RegisterCode, RegisterCode)) {
-        if self.is_text_free(slot_index)
+    /// Whether a slot's cell holds no string before it is written.
+    fn holds_no_text(&self, slot_index: u32) -> bool {
+        self.is_text_free(slot_index)
             || (self.slot_base == FRAME_OFFSET_FLAG
                 && self.fresh_slot_items.get(slot_index as usize) == Some(&true))
-        {
+    }
+
+    /// [`Self::emit_release_check`], keeping two registers.
+    fn emit_pair_release(&mut self, slot_index: u32, kept_registers: (RegisterCode, RegisterCode)) {
+        if self.holds_no_text(slot_index) {
             return;
         }
         let store_label = self.code_assembler.create_label();

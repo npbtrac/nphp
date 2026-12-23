@@ -18,7 +18,6 @@ pub fn measure_range(low_value: i64, high_value: i64) -> u64 {
 }
 
 /// The seed's next number in a range, as [`RandomSource::pick_random`].
-#[cold]
 #[inline(never)]
 pub fn pick_seeded(low_value: i64, range_size: u64) -> i64 {
     use_seeded(|seeded_source| seeded_source.pick_from(low_value, range_size))

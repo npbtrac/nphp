@@ -39,12 +39,15 @@ def read_symbol_items(binary_path):
     return symbol_items
 
 
-def find_pad_items(symbol_items, listed_names):
+def find_pad_items(symbol_items, listed_names, used_pads):
     """Small functions of Rust's own crates (whose code doesn't change
     with nphp's), by the room they take: 16, 32 or 48 bytes. Only those
     that start on 16 bytes in this build: some are kept on fewer, and
     would take less room than planned. Run the script again on a build
-    with the list it wrote until hot_functions_test passes."""
+    with the list it wrote until hot_functions_test passes. The pads the
+    list has now come last, so that they are taken first: one that started
+    on 16 bytes only by chance would otherwise leave the list and come back
+    in turn, and the list would never settle."""
     pad_items = {16: [], 32: [], 48: []}
     for symbol_name, (symbol_address, symbol_size) in sorted(symbol_items.items()):
         is_rust_library = symbol_name.startswith("_R") and any(
@@ -63,6 +66,8 @@ def find_pad_items(symbol_items, listed_names):
         ):
             room_size = -(-symbol_size // FUNCTION_ALIGNMENT) * FUNCTION_ALIGNMENT
             pad_items[room_size].append(symbol_name)
+    for room_items in pad_items.values():
+        room_items.sort(key=lambda symbol_name: symbol_name in used_pads)
     return pad_items
 
 
@@ -70,16 +75,20 @@ def write_hot_functions(binary_path):
     """Writes the list again, with the pads the sizes in `binary_path` need."""
     header_lines = []
     hot_items = []
+    used_pads = set()
     for list_line in LIST_PATH.read_text().splitlines():
         if list_line.startswith("#") or not list_line.strip():
             if not hot_items:
                 header_lines.append(list_line)
             continue
         line_offset, symbol_name = list_line.split()
-        if line_offset != "pad":
+        if line_offset == "pad":
+            used_pads.add(symbol_name)
+        else:
             hot_items.append((int(line_offset), symbol_name))
     symbol_items = read_symbol_items(binary_path)
-    pad_items = find_pad_items(symbol_items, {symbol_name for _, symbol_name in hot_items})
+    listed_names = {symbol_name for _, symbol_name in hot_items}
+    pad_items = find_pad_items(symbol_items, listed_names, used_pads)
     output_lines = list(header_lines)
     code_offset = 0
     for wanted_offset, symbol_name in hot_items:

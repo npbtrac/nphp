@@ -24,11 +24,11 @@ use crate::script_program::{
 };
 use crate::value_rules::{
     ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, CastKind, ComparisonOperator, FindKind,
-    INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS,
-    OffsetReadKind, OffsetRefusal, READ_ARGUMENT_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION,
-    USER_CALL_FUNCTION, UnsetStep, ValueBuffer, ValueView, cast_value, combine_text_bytes,
-    compare_values, compute_arithmetic, find_named_number, format_value, is_number_function,
-    is_text_operation, measure_text_operation, test_condition,
+    INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, MERSENNE_RAND_FUNCTION,
+    NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, OffsetRefusal, READ_ARGUMENT_FUNCTION,
+    StepDirection, TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, UnsetStep, ValueBuffer, ValueView,
+    cast_value, combine_text_bytes, compare_values, compute_arithmetic, find_named_number,
+    format_value, is_number_function, is_text_operation, measure_text_operation, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use alloc::boxed::Box;
@@ -875,6 +875,22 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         inline_site_items: block_compiler.inline_site_items,
         may_limit_time: block_compiler.may_limit_time || script_program.uses_eval,
     }
+}
+
+/// The values of `mt_rand(<minimum>, <maximum>)` when they are two whole
+/// numbers from 0 up, written in the script in their order: then it gives
+/// what `rand` gives, with no error to report.
+fn find_written_range(argument_items: &[ScriptExpression]) -> Option<[ValueOperand; 2]> {
+    let [
+        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(minimum_value)),
+        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(maximum_value)),
+    ] = argument_items
+    else {
+        return None;
+    };
+    (0..=*maximum_value)
+        .contains(minimum_value)
+        .then_some([minimum_value, maximum_value].map(|&value| ValueOperand::ConstantValue(value)))
 }
 
 /// The number of one of nphp's own functions that a name written in the
@@ -3567,10 +3583,25 @@ impl BlockCompiler {
                 is_named,
                 line_number,
             } => {
+                let own_number = find_own_number(name_value);
+                if *is_named
+                    && own_number == Some(MERSENNE_RAND_FUNCTION)
+                    && let Some([minimum_operand, maximum_operand]) =
+                        find_written_range(argument_items)
+                {
+                    self.emit_instruction(
+                        CodeInstruction::RandomInto {
+                            target_slot,
+                            minimum_operand,
+                            maximum_operand,
+                        },
+                        create_place(*line_number, [0, 0]),
+                    );
+                    return;
+                }
                 // The function is found first, then the values are worked
                 // out, one after the other, as PHP does.
                 let callee_slot = self.allocate_temporary();
-                let own_number = find_own_number(name_value);
                 if own_number.is_none_or(|own_number| {
                     matches!(
                         own_number,

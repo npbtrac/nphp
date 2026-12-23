@@ -2436,6 +2436,9 @@ impl DirectReader<'_> {
         let line_number = name_token.line_number;
         let word_kind = name_token.word_kind;
         let argument_count = self.count_arguments();
+        if word_kind == word!("mt_rand") && self.is_written_range() {
+            return self.read_rand_call(line_number);
+        }
         self.skip_token();
         if word_kind == word!("function_exists") || word_kind == word!("is_callable") {
             if argument_count != 1 {
@@ -2501,6 +2504,25 @@ impl DirectReader<'_> {
             self.emit_copy((ValueOperand::ConstantValue(own_number), 0), callee_slot);
         }
         Some(call_value)
+    }
+
+    /// Whether `(<minimum>, <maximum>)` comes next, two whole numbers in
+    /// their order (see `find_written_range`).
+    fn is_written_range(&self) -> bool {
+        let [minimum_token, comma_token, maximum_token, close_token] = match self
+            .token_items
+            .get(self.token_offset + 1..self.token_offset + 5)
+        {
+            Some(&[first_token, second_token, third_token, fourth_token]) => {
+                [first_token, second_token, third_token, fourth_token]
+            }
+            _ => return false,
+        };
+        minimum_token.token_kind == DirectKind::IntegerLiteral
+            && comma_token.is_mark(mark!(","))
+            && maximum_token.token_kind == DirectKind::IntegerLiteral
+            && close_token.is_mark(mark!(")"))
+            && minimum_token.token_number <= maximum_token.token_number
     }
 
     /// At the `(` of `rand(<minimum>, <maximum>)`.

@@ -1280,6 +1280,24 @@ fn shift_integer(
     })
 }
 
+/// `left ** right` when it is a whole number of 64 bits; `None` for a
+/// power below 0, and for a product past them, which is a float.
+#[inline(never)]
+pub fn raise_whole_number(left_number: i64, right_number: i64) -> Option<i64> {
+    let mut left_power = u32::try_from(right_number).ok()?;
+    let (mut base_number, mut power_product) = (left_number, 1i64);
+    while left_power > 0 {
+        if left_power & 1 == 1 {
+            power_product = power_product.checked_mul(base_number)?;
+        }
+        left_power >>= 1;
+        if left_power > 0 {
+            base_number = base_number.checked_mul(base_number)?;
+        }
+    }
+    Some(power_product)
+}
+
 /// `left <operator> right` on two numbers.
 pub fn compute_numbers(
     arithmetic_operator: ArithmeticOperator,

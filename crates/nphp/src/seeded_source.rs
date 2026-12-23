@@ -70,24 +70,62 @@ impl SeededSource {
     }
 
     /// Makes the next [`STATE_LENGTH`] numbers of the state.
+    #[cold]
+    #[inline(never)]
     fn renew_state(&mut self) {
-        let state_words = &mut self.state_words;
-        for word_index in 0..STATE_LENGTH {
-            let this_word = state_words[word_index];
-            let next_word = state_words[(word_index + 1) % STATE_LENGTH];
-            let far_word = state_words[(word_index + STATE_DISTANCE) % STATE_LENGTH];
-            let mixed_word = (this_word & 0x8000_0000) | (next_word & 0x7FFF_FFFF);
-            // The old variant looks at the wrong one of the two.
-            let odd_word = if self.is_old_variant {
-                this_word
-            } else {
-                next_word
-            };
-            let twist_mask = (odd_word & 1).wrapping_neg() & 0x9908_B0DF;
-            state_words[word_index] = far_word ^ (mixed_word >> 1) ^ twist_mask;
+        if self.is_old_variant {
+            renew_words::<true>(&mut self.state_words);
+        } else {
+            renew_words::<false>(&mut self.state_words);
         }
         self.next_index = 0;
     }
+}
+
+/// Each word made from itself, the next one and the one
+/// [`STATE_DISTANCE`] after it, counted around the end. In stretches whose
+/// words don't need each other's new values, so that the processor makes
+/// four at a time.
+fn renew_words<const IS_OLD_VARIANT: bool>(state_words: &mut [u32; STATE_LENGTH]) {
+    const FIRST_COUNT: usize = STATE_LENGTH - STATE_DISTANCE;
+    const LAST_INDEX: usize = STATE_LENGTH - 1;
+    let mix_words = |this_word: u32, next_word: u32, far_word: u32| {
+        let mixed_word = (this_word & 0x8000_0000) | (next_word & 0x7FFF_FFFF);
+        // The old variant looks at the wrong one of the two.
+        let odd_word = if IS_OLD_VARIANT { this_word } else { next_word };
+        let twist_mask = (odd_word & 1).wrapping_neg() & 0x9908_B0DF;
+        far_word ^ (mixed_word >> 1) ^ twist_mask
+    };
+    // Their far words are old ones.
+    let (first_words, far_words) = state_words.split_at_mut(STATE_DISTANCE);
+    for word_index in 0..FIRST_COUNT {
+        first_words[word_index] = mix_words(
+            first_words[word_index],
+            first_words[word_index + 1],
+            far_words[word_index],
+        );
+    }
+    // Their far words are new ones, made at least one stretch before.
+    let mut stretch_start = FIRST_COUNT;
+    while stretch_start < LAST_INDEX {
+        let stretch_length = FIRST_COUNT.min(LAST_INDEX - stretch_start);
+        let (new_words, old_words) = state_words.split_at_mut(stretch_start);
+        let far_words = &new_words[stretch_start - FIRST_COUNT..][..stretch_length];
+        let old_words = &mut old_words[..=stretch_length];
+        for word_index in 0..stretch_length {
+            old_words[word_index] = mix_words(
+                old_words[word_index],
+                old_words[word_index + 1],
+                far_words[word_index],
+            );
+        }
+        stretch_start += stretch_length;
+    }
+    state_words[LAST_INDEX] = mix_words(
+        state_words[LAST_INDEX],
+        state_words[0],
+        state_words[STATE_DISTANCE - 1],
+    );
 }
 
 /// A number from 0 to `range_distance`, none more likely than another, as
@@ -105,9 +143,13 @@ pub fn pick_within(range_distance: u64, mut produce_word: impl FnMut() -> u32) -
         }
         // Numbers past the last whole range would make the first ones of
         // it more likely.
-        let word_limit = u32::MAX - (u32::MAX % range_size) - 1;
-        while picked_word > word_limit {
-            picked_word = produce_word();
+        // They are among the last `range_size` numbers: the division that
+        // finds the limit is for those alone.
+        if picked_word > u32::MAX - range_size {
+            let word_limit = u32::MAX - (u32::MAX % range_size) - 1;
+            while picked_word > word_limit {
+                picked_word = produce_word();
+            }
         }
         return u64::from(picked_word % range_size);
     }
