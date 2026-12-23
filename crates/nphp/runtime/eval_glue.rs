@@ -1172,6 +1172,9 @@ fn write_begun_report(fatal_report: &FatalReport) -> u64 {
     for trace_frame in fatal_report.frame_items.iter().take(frame_limit) {
         report_bytes.push(0);
         match &trace_frame.call_place {
+            Some((call_file, _)) if call_file.is_empty() => {
+                report_bytes.extend_from_slice(b"[internal function]: ");
+            }
             Some((call_file, call_line)) => {
                 let mut place_text = String::new();
                 let _ = write_lossy_path(call_file.as_bytes(), &mut place_text);

@@ -2536,6 +2536,7 @@ impl BlockCompiler {
                 .map(|argument_name| argument_name.argument_name.clone())
                 .collect(),
         });
+        let last_line = find_last_line(name_items, line_number);
         let argument_slot = self.slot_count;
         for _ in argument_items {
             self.allocate_temporary();
@@ -2560,7 +2561,8 @@ impl BlockCompiler {
                 argument_slot,
                 named_index,
             },
-            create_place(line_number, [0, 0]),
+            // PHP looks for a value left out once it has the last one.
+            create_place(line_number, [last_line, 0]),
         );
     }
 

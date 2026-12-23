@@ -449,15 +449,6 @@ fn refuse_before_running() {
             ),
         ),
         (
-            "named",
-            "<?php function add_two($a) {}\nadd_two(a: 1);",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: an argument given by name in main.php on line 2\n",
-            ),
-        ),
-        (
             "static",
             "<?php function add_two() { static $a; }",
             (

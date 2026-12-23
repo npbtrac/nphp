@@ -141,11 +141,22 @@ pub struct FatalReport {
 }
 
 /// A frame of a stack trace: the call's place (`None` until the
-/// interpreter that made the call fills it), and the call.
+/// interpreter that made the call fills it), and the call. One that PHP
+/// makes itself (`[internal function]`) has an empty path.
 #[derive(Debug)]
 pub struct TraceFrame {
     pub call_place: Option<(String, u32)>,
     pub call_text: String,
+}
+
+impl TraceFrame {
+    /// The frame of a call `call_user_func` makes.
+    fn create_internal(call_text: String) -> TraceFrame {
+        TraceFrame {
+            call_place: Some((String::new(), 0)),
+            call_text,
+        }
+    }
 }
 
 impl FatalReport {
@@ -168,6 +179,7 @@ impl FatalReport {
                 trace_frame
                     .call_place
                     .as_ref()
+                    .filter(|(call_file, _)| !call_file.is_empty())
                     .map(|(call_file, call_line)| (call_file.as_bytes(), *call_line)),
                 trace_frame.call_text.as_bytes(),
             )
@@ -1808,6 +1820,9 @@ pub(crate) enum InstructionFailure {
     /// `trigger_error(message, E_USER_ERROR)`: the error handler may
     /// take it, and the script goes on; otherwise it ends the script.
     UserFatal(Box<ThrownError>),
+    /// A call that gives values by name left one out: PHP finds it at the
+    /// line of its last value.
+    FailedLast(Box<InstructionFailure>),
 }
 
 impl From<OperationFailure> for InstructionFailure {
@@ -10656,6 +10671,14 @@ impl<'run> ScriptInterpreter<'run> {
             .cloned()
             .enumerate()
             .collect();
+        let is_user_call = function_number == USER_CALL_FUNCTION;
+        let fail_last = |instruction_failure| {
+            if is_user_call {
+                instruction_failure
+            } else {
+                InstructionFailure::FailedLast(Box::new(instruction_failure))
+            }
+        };
         while function_number == USER_CALL_FUNCTION {
             if positional_values.is_empty()
                 && let Some(callback_index) = named_values
@@ -10732,7 +10755,16 @@ impl<'run> ScriptInterpreter<'run> {
             for (argument_index, argument_value) in argument_values.into_iter().enumerate() {
                 self.pass_value(function_index, argument_index as u32, argument_value);
             }
-            return self.finish_call(function_index, argument_count, target_slot);
+            return self
+                .finish_call(function_index, argument_count, target_slot)
+                .map_err(|instruction_failure| match instruction_failure {
+                    InstructionFailure::TooFewArguments(few_arguments)
+                        if few_arguments.missing_parameter.is_some() =>
+                    {
+                        fail_last(InstructionFailure::TooFewArguments(few_arguments))
+                    }
+                    instruction_failure => instruction_failure,
+                });
         }
         let own_name = find_own_name(function_number).unwrap_or("?");
         // Those left out before one that is given have PHP's own values.
@@ -10748,11 +10780,11 @@ impl<'run> ScriptInterpreter<'run> {
                                 *argument_value = ScriptValue::NullValue;
                             }
                         }
-                        return Err(fail_function_call(
+                        return Err(fail_last(fail_function_call(
                             function_failure,
                             own_name,
                             &argument_values,
-                        ));
+                        )));
                     }
                 }
             }
@@ -12453,7 +12485,12 @@ impl<'run> ScriptInterpreter<'run> {
         let code_block = &self.bytecode_program.block_items[block_index];
         let instruction_place = code_block.place_items[instruction_index];
         let code_instruction = code_block.instruction_items[instruction_index];
+        let (instruction_failure, is_last) = match instruction_failure {
+            InstructionFailure::FailedLast(last_failure) => (*last_failure, true),
+            instruction_failure => (instruction_failure, false),
+        };
         let line_number = match instruction_failure {
+            _ if is_last => instruction_place.operand_lines[0],
             // A step that can't fail on its own has the lines of what it
             // reads.
             InstructionFailure::OperationFailed(OperationFailure::TimeExceeded(_)) => {
@@ -12469,10 +12506,29 @@ impl<'run> ScriptInterpreter<'run> {
                 // calls it can't place are this instruction's, and this
                 // one's own frames follow.
                 if fatal_report.added_level != self.nesting_level {
+                    // `call_user_func` with names called a function outside
+                    // the program: PHP shows both calls.
+                    let user_frame = match fatal_report.frame_items.last() {
+                        Some(trace_frame) if trace_frame.call_place.is_none() => {
+                            self.describe_user_call(code_instruction, &self.slot_cells)
+                        }
+                        _ => None,
+                    };
                     for trace_frame in &mut fatal_report.frame_items {
                         trace_frame
                             .call_place
                             .get_or_insert_with(|| (file_path.clone(), line_number));
+                    }
+                    if let Some(call_text) = user_frame {
+                        if let Some(trace_frame) = fatal_report.frame_items.pop() {
+                            fatal_report
+                                .frame_items
+                                .push(TraceFrame::create_internal(trace_frame.call_text));
+                        }
+                        fatal_report.frame_items.push(TraceFrame {
+                            call_place: Some((file_path.clone(), line_number)),
+                            call_text,
+                        });
                     }
                     self.add_own_frames(&mut fatal_report, block_index, instruction_index);
                 }
@@ -12493,8 +12549,13 @@ impl<'run> ScriptInterpreter<'run> {
             InstructionFailure::ThrownError(thrown_error)
             | InstructionFailure::UserFatal(thrown_error) => thrown_error,
             InstructionFailure::TooFewArguments(few_arguments) => {
-                let error_message =
-                    few_arguments.create_message(Some((file_path.as_str(), line_number)));
+                // `call_user_func` with names makes the call itself: PHP
+                // gives no place then.
+                let is_user_call = self
+                    .describe_user_call(code_instruction, &self.slot_cells)
+                    .is_some();
+                let call_place = (!is_user_call).then_some((file_path.as_str(), line_number));
+                let error_message = few_arguments.create_message(call_place);
                 let FewArguments {
                     declared_place,
                     call_frame,
@@ -12538,7 +12599,8 @@ impl<'run> ScriptInterpreter<'run> {
             | InstructionFailure::UnsetStep
             | InstructionFailure::WarnedPart(_)
             | InstructionFailure::Noticed(_)
-            | InstructionFailure::EnterFunction(_) => {
+            | InstructionFailure::EnterFunction(_)
+            | InstructionFailure::FailedLast(_) => {
                 unreachable!("these are not failures that stop the script")
             }
         };
@@ -12583,10 +12645,7 @@ impl<'run> ScriptInterpreter<'run> {
                     call_text,
                 }),
                 Some(user_text) => fatal_report.frame_items.extend([
-                    TraceFrame {
-                        call_place: None,
-                        call_text,
-                    },
+                    TraceFrame::create_internal(call_text),
                     TraceFrame {
                         call_place,
                         call_text: user_text,
@@ -12748,20 +12807,19 @@ impl<'run> ScriptInterpreter<'run> {
                     &call_record.caller_cells,
                 )
             };
-            fatal_report.frame_items.push(TraceFrame {
-                call_place: if user_frame.is_none() {
-                    call_place.clone()
-                } else {
-                    None
-                },
-                call_text,
-            });
-            if let Some(user_text) = user_frame {
-                fatal_report.frame_items.push(TraceFrame {
+            fatal_report.frame_items.extend(match user_frame {
+                None => vec![TraceFrame {
                     call_place,
-                    call_text: user_text,
-                });
-            }
+                    call_text,
+                }],
+                Some(user_text) => vec![
+                    TraceFrame::create_internal(call_text),
+                    TraceFrame {
+                        call_place,
+                        call_text: user_text,
+                    },
+                ],
+            });
         }
     }
 

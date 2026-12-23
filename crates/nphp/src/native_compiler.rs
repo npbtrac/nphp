@@ -667,7 +667,7 @@ const HANDLER_KIND: u64 = 3;
 const NAMED_KIND: u64 = 4;
 /// The bytes a call whose last values have names keeps on the stack
 /// while its function runs (`NamedState` in `runtime/named_calls.rs`).
-const NAMED_STATE_SIZE: u32 = 48;
+const NAMED_STATE_SIZE: u32 = 64;
 /// The first byte of a message nphp writes when it compiles, after the
 /// classes PHP throws (`runtime/value_cells.rs`).
 const FATAL_KIND: u8 = 7;
@@ -3935,7 +3935,7 @@ impl NativeCompiler<'_> {
                 named_index,
             } => self.emit_named_call(
                 bytecode_program,
-                (block_index, instruction_line),
+                (block_index, instruction_line, operand_lines[0]),
                 (target_slot, callee_slot, argument_slot),
                 named_index,
             ),
@@ -4374,7 +4374,7 @@ impl NativeCompiler<'_> {
     fn emit_named_call(
         &mut self,
         bytecode_program: &BytecodeProgram,
-        (block_index, line_number): (usize, u32),
+        (block_index, line_number, last_line): (usize, u32, u32),
         (target_slot, callee_slot, argument_slot): (u32, u32, u32),
         named_index: u32,
     ) {
@@ -4395,7 +4395,20 @@ impl NativeCompiler<'_> {
         assembler.emit_load_address(RDX_REGISTER, table_offset);
         assembler.emit_load_effective(RCX_REGISTER, self.switch_field);
         self.emit_names_routine(NPHP_PLACE_ARGUMENTS_ADDRESS);
-        self.emit_names_check(block_index, line_number);
+        // A value left out stops at the last value's line, anything else
+        // at the call's.
+        self.emit_notice_check(block_index);
+        let last_stub = self.add_runtime_stub(block_index, last_line);
+        let other_stub = self.add_runtime_stub(block_index, line_number);
+        let assembler = &mut self.code_assembler;
+        let placed_label = assembler.create_label();
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, placed_label);
+        assembler.emit_stack_operation(0x8B, RCX_REGISTER, 48);
+        assembler.emit_register_operation(TEST_OPCODE, RCX_REGISTER, RCX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, last_stub);
+        assembler.emit_jump(other_stub);
+        assembler.place_label(placed_label);
         let assembler = &mut self.code_assembler;
         assembler.emit_stack_operation(0x8B, RAX_REGISTER, 0);
         assembler.emit_stack_operation(0x8B, RSI_REGISTER, 8);

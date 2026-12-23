@@ -23,12 +23,16 @@ use crate::named_calls::{LeftValues, NameList, NamedState, write_user_call};
 use crate::value_cells::{
     BEGUN_REPORT_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, USER_CALL_MARK,
     ValueCell, allocate_uncounted, append_frame_text, find_stop_kind, keep_notices, read_tag,
-    release_uncounted, view_cell, write_failure, write_stop,
+    release_uncounted, view_cell, write_failure, write_message, write_stop,
 };
 use crate::value_rules::{
     CallFailure, EVAL_FUNCTION_BASE, FindKind, FunctionFailure, ParameterPlace, USER_CALL_FUNCTION,
     ValueView, find_own_default, find_own_name, find_own_place, write_missing_argument,
 };
+
+/// What starts a frame whose place the compiled code gives, in a report
+/// the piece for `eval` began.
+const PLACE_FRAME_MARK: u8 = 3;
 
 /// The routine of the piece for `eval` that finds a parameter of a
 /// function code from `eval` declared (by the number it found), by its
@@ -136,7 +140,7 @@ pub unsafe extern "C" fn nphp_place_arguments(
     function_table: *const u8,
     switch_base: *const u8,
 ) -> u64 {
-    // Safety: the compiled code passes 48 bytes of its stack, which no one
+    // Safety: the compiled code passes 64 bytes of its stack, which no one
     // else uses during the call.
     let named_state = unsafe { &mut *named_state };
     let name_list = NameList { list_start };
@@ -145,6 +149,7 @@ pub unsafe extern "C" fn nphp_place_arguments(
     named_state.place_block = 0;
     named_state.user_cells = 0;
     named_state.user_names = 0;
+    named_state.fails_last = 0;
     let mut left_values = LeftValues {
         positional_cells: first_cell,
         positional_count: name_list.count_positional(),
@@ -153,6 +158,7 @@ pub unsafe extern "C" fn nphp_place_arguments(
         name_list,
         taken_name: None,
     };
+    let is_user_call = function_number == USER_CALL_FUNCTION;
     while function_number == USER_CALL_FUNCTION {
         // Safety: as this function's contract.
         match unsafe { find_user_function(&mut left_values, function_table, switch_base) } {
@@ -227,6 +233,7 @@ pub unsafe extern "C" fn nphp_place_arguments(
     } else {
         0
     };
+    named_state.fails_last = u64::from(message_length != 0 && !is_user_call && rest_count == 0);
     // Safety: the state holds the call.
     unsafe { nphp_mark_user_call(named_state, message_length) }
 }
@@ -497,7 +504,8 @@ pub unsafe extern "C" fn nphp_mark_user_call(named_state: *const NamedState, mes
         core::slice::from_raw_parts(*(MESSAGE_ADDRESS as *const u64) as *const u8, message_length as usize)
     };
     if message_bytes[0] == BEGUN_REPORT_KIND {
-        return message_length;
+        // Safety: as this function's contract.
+        return unsafe { mark_begun_report(named_state, message_bytes) };
     }
     // Of too few values, the place's address ends the message.
     let tail_length = if message_bytes[0] == FEW_ARGUMENTS_KIND { 9 } else { 0 };
@@ -527,8 +535,14 @@ pub unsafe extern "C" fn nphp_mark_user_call(named_state: *const NamedState, mes
         };
         let (text_bytes, frame_bytes, tail_bytes) =
             (find_copy(text_bytes), find_copy(frame_bytes), find_copy(tail_bytes));
+        let (text_head, text_tail) = if *copy_start == FEW_ARGUMENTS_KIND {
+            split_place_words(text_bytes)
+        } else {
+            (text_bytes, &[][..])
+        };
         let marked_length = write_stop(*copy_start, |message_writer| {
-            message_writer.write_bytes(text_bytes)?;
+            message_writer.write_bytes(text_head)?;
+            message_writer.write_bytes(text_tail)?;
             message_writer.write_bytes(&[USER_CALL_MARK])?;
             message_writer.write_bytes(frame_bytes)?;
             message_writer.write_bytes(&[USER_CALL_MARK])?;
@@ -538,6 +552,79 @@ pub unsafe extern "C" fn nphp_mark_user_call(named_state: *const NamedState, mes
         release_uncounted(copied_block);
         marked_length
     }
+}
+
+/// The text of an error of too few values, without the place of the call:
+/// PHP gives none for a call it makes itself.
+fn split_place_words(text_bytes: &[u8]) -> (&[u8], &[u8]) {
+    const PLACE_WORDS: [u8; 5] = [b' ', b'i', b'n', b' ', STOP_PLACE_MARK];
+    match text_bytes
+        .windows(PLACE_WORDS.len())
+        .position(|text_window| text_window == PLACE_WORDS)
+    {
+        Some(place_offset) => (
+            &text_bytes[..place_offset],
+            &text_bytes[place_offset + PLACE_WORDS.len()..],
+        ),
+        None => (text_bytes, &[]),
+    }
+}
+
+/// As [`nphp_mark_user_call`], for a report the piece for `eval` began
+/// (`message_bytes`: its kind, its address and its length): the last
+/// frame, the one whose place the compiled code would give, is of the
+/// function `call_user_func` called.
+///
+/// # Safety
+/// As [`nphp_mark_user_call`]'s.
+unsafe fn mark_begun_report(named_state: &NamedState, message_bytes: &[u8]) -> u64 {
+    let message_length = message_bytes.len() as u64;
+    let Some((address_bytes, length_bytes)) = message_bytes[1..].split_first_chunk::<8>() else {
+        return message_length;
+    };
+    let Some(length_bytes) = length_bytes.first_chunk::<8>() else {
+        return message_length;
+    };
+    // Safety: the piece for `eval` leaked these bytes for the report.
+    let report_bytes = unsafe {
+        core::slice::from_raw_parts(
+            u64::from_le_bytes(*address_bytes) as *const u8,
+            u64::from_le_bytes(*length_bytes) as usize,
+        )
+    };
+    let Some(frame_offset) = report_bytes.iter().rposition(|&report_byte| report_byte == 0) else {
+        return message_length;
+    };
+    let Some(frame_bytes) = report_bytes[frame_offset + 1..].strip_prefix(&[PLACE_FRAME_MARK]) else {
+        return message_length;
+    };
+    let (report_head, report_tail) = split_place_words(&report_bytes[..=frame_offset]);
+    let marked_length = write_message(|message_writer| {
+        message_writer.write_bytes(report_head)?;
+        message_writer.write_bytes(report_tail)?;
+        message_writer.write_str("[internal function]: ")?;
+        message_writer.write_bytes(frame_bytes)?;
+        message_writer.write_bytes(&[0, PLACE_FRAME_MARK])?;
+        // Safety: the state keeps a call of `call_user_func`.
+        unsafe { write_user_call(named_state, message_writer) }
+    });
+    // It stays: the script ends with it.
+    let report_block = allocate_uncounted(marked_length);
+    if report_block.is_null() {
+        return message_length;
+    }
+    // Safety: the message is where its address says, and the block has as
+    // many bytes.
+    let report_start = unsafe {
+        let report_start = crate::text_heap::find_text_bytes(report_block) as *mut u8;
+        let marked_bytes = *(MESSAGE_ADDRESS as *const u64) as *const u8;
+        core::ptr::copy_nonoverlapping(marked_bytes, report_start, marked_length as usize);
+        report_start
+    };
+    write_stop(BEGUN_REPORT_KIND, |message_writer| {
+        message_writer.write_bytes(&(report_start as u64).to_le_bytes())?;
+        message_writer.write_bytes(&marked_length.to_le_bytes())
+    })
 }
 
 /// Lets go of what a call whose last values have names took, once it is

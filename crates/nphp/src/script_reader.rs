@@ -3384,6 +3384,13 @@ impl<'reader> FileParser<'reader> {
             let line_number = parameter_token.line_number;
             let refusal_text = match &parameter_token.token_kind {
                 TokenKind::VariableName(parameter_name) => {
+                    if parameter_name == "this" {
+                        return Err(self.create_error(
+                            ErrorKind::DeclarationMistake,
+                            String::from("Cannot use $this as parameter"),
+                            line_number,
+                        ));
+                    }
                     if parameter_names
                         .iter()
                         .any(|earlier_name| earlier_name == parameter_name)

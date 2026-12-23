@@ -26,9 +26,13 @@ pub struct NamedState {
     /// first of its values, and the names; 0 for any other function.
     pub(crate) user_cells: u64,
     pub(crate) user_names: u64,
+    /// 1 when a value left out stops the call, which PHP finds at the line
+    /// of its last value.
+    pub(crate) fails_last: u64,
+    pub(crate) state_padding: u64,
 }
 
-const _: () = assert!(core::mem::size_of::<NamedState>() == 48);
+const _: () = assert!(core::mem::size_of::<NamedState>() == 64);
 
 impl NamedState {
     /// Whether `call_user_func` makes the call.
