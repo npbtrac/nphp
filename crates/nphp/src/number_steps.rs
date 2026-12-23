@@ -197,6 +197,22 @@ enum NumberStep {
         target_slot: u16,
         source_slot: u16,
     },
+    /// `target = (int) $source`: at once for a number.
+    CastToWhole {
+        target_slot: u16,
+        source_slot: u16,
+    },
+    /// `target = (float) $source`: at once for a number.
+    CastToFloat {
+        target_slot: u16,
+        source_slot: u16,
+    },
+    /// `target = (bool) $source`: at once for a whole number, `true` and
+    /// `false`.
+    CastToTruth {
+        target_slot: u16,
+        source_slot: u16,
+    },
     /// `unset($name)`.
     UnsetSlot {
         variable_slot: u16,
@@ -223,9 +239,12 @@ enum NumberStep {
         true_index: u32,
         false_index: u32,
     },
-    /// `target = <all parts>`, up to four.
+    /// `target = <all parts>`, up to four. It stands for `step_count`
+    /// steps: more than one for a string written in the script that the
+    /// steps after it add to (`$text = 'a'; $text .= $b;`).
     JoinParts {
         part_count: u8,
+        step_count: u8,
         target_slot: u16,
         part_items: [PartOperand; JOINED_STEP_PARTS],
     },
@@ -2004,6 +2023,53 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                 }
             }
         }
+        NumberStep::CastSlot {
+            cast_kind,
+            target_slot,
+            source_slot,
+        } => match cast_kind {
+            CastKind::IntegerNumber => NumberStep::CastToWhole {
+                target_slot,
+                source_slot,
+            },
+            CastKind::FloatNumber => NumberStep::CastToFloat {
+                target_slot,
+                source_slot,
+            },
+            CastKind::BooleanValue => NumberStep::CastToTruth {
+                target_slot,
+                source_slot,
+            },
+            _ => return None,
+        },
+        // `$text = 'a'; $text .= $b; $text .= 'c';` is `$text = 'a' . $b .
+        // 'c'`, when no part is `$text` itself.
+        NumberStep::TakeConstant {
+            target_slot,
+            constant_index,
+        } => {
+            let mut part_items = [PartOperand::NO_PART; JOINED_STEP_PARTS];
+            part_items[0] = PartOperand::create_part(ValueOperand::ConstantItem(constant_index))?;
+            let mut part_count = 1;
+            while part_count < JOINED_STEP_PARTS
+                && let Some(&NumberStep::AppendPart {
+                    target_slot: next_target,
+                    part_operand,
+                }) = number_steps.get(step_index + part_count)
+                && next_target == target_slot
+                && part_operand.find_slot() != Some(u32::from(target_slot))
+            {
+                part_items[part_count] = part_operand;
+                part_count += 1;
+            }
+            (part_count > 1).then_some(())?;
+            NumberStep::JoinParts {
+                part_count: part_count as u8,
+                step_count: part_count as u8,
+                target_slot,
+                part_items,
+            }
+        }
         NumberStep::JumpEqualNumber {
             left_slot,
             equal_index: first_index,
@@ -2045,6 +2111,7 @@ fn create_join_step(target_slot: u32, part_items: &[PartOperand]) -> Option<Numb
         .copy_from_slice(part_items);
     Some(NumberStep::JoinParts {
         part_count: part_items.len() as u8,
+        step_count: 1,
         target_slot: find_slots([target_slot])?[0],
         part_items: step_parts,
     })
@@ -3992,6 +4059,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
             }
             NumberStep::JoinParts {
                 part_count,
+                step_count,
                 target_slot,
                 ref part_items,
             } if IS_WIDE => {
@@ -4005,6 +4073,8 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 ) {
                     break;
                 }
+                step_index += usize::from(step_count);
+                go_on!();
             }
             NumberStep::AppendPart {
                 target_slot,
@@ -4101,6 +4171,57 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 target_slot,
                 source_slot
             )),
+            NumberStep::CastToWhole {
+                target_slot,
+                source_slot,
+            } if IS_WIDE => match slot_cells.get(usize::from(source_slot)) {
+                Some(&ScriptValue::IntegerNumber(source_number)) => {
+                    write_whole!(target_slot, source_number);
+                }
+                Some(&ScriptValue::FloatNumber(source_float)) if is_integer_range(source_float) => {
+                    write_whole!(target_slot, source_float as i64);
+                }
+                _ => unwrap_number!(cast_slot_value(
+                    slot_cells,
+                    CastKind::IntegerNumber,
+                    target_slot,
+                    source_slot
+                )),
+            },
+            NumberStep::CastToFloat {
+                target_slot,
+                source_slot,
+            } if IS_WIDE => match slot_cells.get(usize::from(source_slot)) {
+                Some(&ScriptValue::IntegerNumber(source_number)) => {
+                    write_float!(target_slot, source_number as f64);
+                }
+                Some(&ScriptValue::FloatNumber(source_float)) => {
+                    write_float!(target_slot, source_float);
+                }
+                _ => unwrap_number!(cast_slot_value(
+                    slot_cells,
+                    CastKind::FloatNumber,
+                    target_slot,
+                    source_slot
+                )),
+            },
+            NumberStep::CastToTruth {
+                target_slot,
+                source_slot,
+            } if IS_WIDE => match slot_cells.get(usize::from(source_slot)) {
+                Some(&ScriptValue::IntegerNumber(source_number)) => {
+                    write_truth!(target_slot, source_number != 0);
+                }
+                Some(&ScriptValue::BooleanValue(is_true)) => {
+                    write_truth!(target_slot, is_true);
+                }
+                _ => unwrap_number!(cast_slot_value(
+                    slot_cells,
+                    CastKind::BooleanValue,
+                    target_slot,
+                    source_slot
+                )),
+            },
             NumberStep::UnsetSlot { variable_slot } if IS_WIDE => {
                 match slot_cells.get_mut(usize::from(variable_slot)) {
                     Some(ScriptValue::NoValue) => {}
