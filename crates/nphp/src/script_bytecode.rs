@@ -59,32 +59,81 @@ pub enum ValueOperand {
     SlotValue(u32),
 }
 
-/// Whether PHP looks at the right side of `left <operator> right` first:
-/// it turns `*`, `&`, `|` and `^` round when the left side is a value
-/// written in the script, or worked out, and the right one is more of a
-/// variable, which its messages show (`1 * $list` is "array * int").
-/// `null_index`: the constant that stands for a variable with no value.
-pub fn has_turned_sides(
-    arithmetic_operator: ArithmeticOperator,
-    (target_slot, left_operand, right_operand): (u32, ValueOperand, ValueOperand),
-    variable_count: u32,
-    null_index: usize,
-) -> bool {
-    let find_rank = |value_operand: ValueOperand| match value_operand {
-        ValueOperand::SlotValue(slot_index) if slot_index >= variable_count => 1,
-        ValueOperand::SlotValue(_) => 2,
-        ValueOperand::ConstantItem(constant_index) if constant_index as usize == null_index => 2,
-        ValueOperand::ConstantValue(_) | ValueOperand::ConstantItem(_) => 0,
-    };
-    matches!(
-        arithmetic_operator,
-        ArithmeticOperator::MultiplyOperator
-            | ArithmeticOperator::BitAndOperator
-            | ArithmeticOperator::BitOrOperator
-            | ArithmeticOperator::BitXorOperator
-    ) && find_rank(left_operand) < find_rank(right_operand)
-        // `$$name *= $other` changes its left side.
-        && left_operand != ValueOperand::SlotValue(target_slot)
+/// How much of a variable PHP takes a side of an operation for, the least
+/// first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SideRank {
+    /// A value written in the script.
+    WrittenValue,
+    WorkedOut,
+    /// What a call gives ([`ScriptExpression::is_call_result`]).
+    CallResult,
+    PlainVariable,
+}
+
+/// The sides of `left <operation> right` in the order PHP looks at them: it
+/// turns `*`, `&`, `|` and `^` round when the right side is more of a
+/// variable than the left one, which its messages show (`1 * $list` is
+/// "array * int"). They are turned by the scope the operation is written
+/// in: a copy of a function's body keeps them, whatever its caller passes.
+fn turn_sides(
+    pair_operation: PairOperation,
+    (left_rank, right_rank): (SideRank, SideRank),
+    (left_compiled, right_compiled): (CompiledValue, CompiledValue),
+) -> (CompiledValue, CompiledValue) {
+    if left_rank < right_rank
+        && matches!(
+            pair_operation,
+            PairOperation::ComputeArithmetic(
+                ArithmeticOperator::MultiplyOperator
+                    | ArithmeticOperator::BitAndOperator
+                    | ArithmeticOperator::BitOrOperator
+                    | ArithmeticOperator::BitXorOperator
+            )
+        )
+    {
+        (right_compiled, left_compiled)
+    } else {
+        (left_compiled, right_compiled)
+    }
+}
+
+/// What PHP takes a side of an operation for, once it is compiled.
+fn find_side_rank(script_expression: &ScriptExpression, compiled_value: CompiledValue) -> SideRank {
+    match script_expression {
+        ScriptExpression::VariableRead { .. } => SideRank::PlainVariable,
+        _ if script_expression.is_call_result() => SideRank::CallResult,
+        // They give the value a variable has now, wherever it is read.
+        ScriptExpression::AssignVariable { .. }
+        | ScriptExpression::AssignByName { .. }
+        | ScriptExpression::AssignOffset { .. }
+        | ScriptExpression::CombineAssign { .. }
+        | ScriptExpression::FillAssign { .. }
+        | ScriptExpression::StepVariable { .. } => SideRank::WorkedOut,
+        _ if !matches!(compiled_value.value_operand, ValueOperand::SlotValue(_))
+            || is_written_condition(script_expression) =>
+        {
+            SideRank::WrittenValue
+        }
+        _ => SideRank::WorkedOut,
+    }
+}
+
+/// Whether it is `!`, `&&` or `||` on values written in the script only.
+fn is_written_condition(script_expression: &ScriptExpression) -> bool {
+    match script_expression {
+        ScriptExpression::NotValue(checked_value) => {
+            is_constant_expression(checked_value) || is_written_condition(checked_value)
+        }
+        ScriptExpression::LogicValue {
+            left_value,
+            right_value,
+            ..
+        } => [left_value, right_value].into_iter().all(|side_value| {
+            is_constant_expression(side_value) || is_written_condition(side_value)
+        }),
+        _ => false,
+    }
 }
 
 /// How many parts of a string [`CodeInstruction::JoinParts`] joins.
@@ -4626,7 +4675,8 @@ impl BlockCompiler {
         }
     }
 
-    /// The instruction for `target = left <operation> right`.
+    /// The instruction for `target = left <operation> right`, with the sides
+    /// in the order PHP looks at them ([`turn_sides`]).
     fn emit_pair(
         &mut self,
         pair_operation: PairOperation,
@@ -4638,7 +4688,8 @@ impl BlockCompiler {
             (left_compiled.value_operand, right_compiled.value_operand);
         self.emit_instruction(
             match pair_operation {
-                PairOperation::ComputeArithmetic(arithmetic_operator) => {
+                PairOperation::ComputeArithmetic(arithmetic_operator)
+                | PairOperation::ComputeConstant(arithmetic_operator) => {
                     CodeInstruction::ArithmeticValue {
                         arithmetic_operator,
                         target_slot,
@@ -4681,6 +4732,7 @@ impl BlockCompiler {
         let notice_list = NoticeList::default();
         let folded_constant = match pair_operation {
             PairOperation::ComputeArithmetic(arithmetic_operator)
+            | PairOperation::ComputeConstant(arithmetic_operator)
                 if let ValueView::TextBytes(left_bytes) = left_view
                     && is_text_operation(arithmetic_operator, left_view, right_view) =>
             {
@@ -4704,7 +4756,8 @@ impl BlockCompiler {
                 );
                 ScriptConstant::TextBytes(result_bytes)
             }
-            PairOperation::ComputeArithmetic(arithmetic_operator) => {
+            PairOperation::ComputeArithmetic(arithmetic_operator)
+            | PairOperation::ComputeConstant(arithmetic_operator) => {
                 match compute_arithmetic(arithmetic_operator, left_view, right_view, &notice_list)
                     .ok()?
                 {
@@ -5865,7 +5918,14 @@ impl BlockCompiler {
                 }
                 self.emit_pair(
                     pair_operation,
-                    (left_compiled, right_compiled),
+                    turn_sides(
+                        pair_operation,
+                        (
+                            find_side_rank(left_value, left_compiled),
+                            find_side_rank(right_value, right_compiled),
+                        ),
+                        (left_compiled, right_compiled),
+                    ),
                     line_number,
                     target_slot,
                 );
@@ -8424,6 +8484,8 @@ impl From<CombineOperator> for PathAction {
 #[derive(Debug, Clone, Copy)]
 enum PairOperation {
     ComputeArithmetic(ArithmeticOperator),
+    /// One of a `const` or a default value, whose sides are never turned.
+    ComputeConstant(ArithmeticOperator),
     JoinText,
     CompareBoth(ComparisonOperator),
 }
@@ -8438,8 +8500,13 @@ fn find_pair_parts(
             left_value,
             right_value,
             line_number,
+            keeps_sides,
         } => Some((
-            PairOperation::ComputeArithmetic(*arithmetic_operator),
+            if *keeps_sides {
+                PairOperation::ComputeConstant(*arithmetic_operator)
+            } else {
+                PairOperation::ComputeArithmetic(*arithmetic_operator)
+            },
             left_value,
             right_value,
             *line_number,

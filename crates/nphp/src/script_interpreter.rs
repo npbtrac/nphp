@@ -44,8 +44,8 @@ use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeBlock, CodeInstruction, FRAME_MEMORY_SIZE, InlineSite,
     JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, RETURNED_VALUE, StoredOperand,
     ValueOperand, compile_bytecode, find_character_jump, find_jump_target, find_once_read_texts,
-    find_whole_cast, find_written_slot, has_turned_sides, list_operands, list_shown_slots,
-    read_direct_program, replace_operand, view_constant,
+    find_whole_cast, find_written_slot, list_operands, list_shown_slots, read_direct_program,
+    replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{FunctionBody, IncludeKind, NameMap, ScriptConstant, ScriptProgram};
@@ -12733,17 +12733,6 @@ impl<'run> ScriptInterpreter<'run> {
             self.write_slot(target_slot, ScriptValue::TextString(text_value));
             return Ok(());
         }
-        let block_layout = self.bytecode_program.block_items[self.running_block].frame_index;
-        let (left_view, right_view) = if has_turned_sides(
-            arithmetic_operator,
-            (target_slot, left_operand, right_operand),
-            self.bytecode_program.frame_items[block_layout].variable_count,
-            self.constant_values.len() - 1,
-        ) {
-            (right_view, left_view)
-        } else {
-            (left_view, right_view)
-        };
         let number_value = compute_arithmetic(
             arithmetic_operator,
             left_view,

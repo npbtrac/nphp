@@ -2228,6 +2228,7 @@ impl<'reader> FileParser<'reader> {
                         left_value: left_side,
                         right_value: right_side,
                         line_number,
+                        keeps_sides: false,
                     }),
                     right_value: Box::new(ScriptExpression::ConstantValue(
                         ScriptConstant::IntegerNumber(1),
@@ -2396,6 +2397,7 @@ impl<'reader> FileParser<'reader> {
                         left_value: Box::new(left_value),
                         right_value: Box::new(right_value),
                         line_number: operator_line,
+                        keeps_sides: false,
                     }
                 }
                 BinaryOperator::JoinMark => join_place_text(left_value, right_value, operator_line),
@@ -2554,6 +2556,7 @@ impl<'reader> FileParser<'reader> {
                 ScriptConstant::IntegerNumber(right_number),
             )),
             line_number: sign_line,
+            keeps_sides: false,
         })
     }
 
@@ -2576,6 +2579,7 @@ impl<'reader> FileParser<'reader> {
             left_value: Box::new(base_value),
             right_value: Box::new(exponent_value),
             line_number: power_line,
+            keeps_sides: false,
         })
     }
 
@@ -4324,7 +4328,10 @@ impl ArgumentList {
     /// no call when their values have no names: with one, a stack trace
     /// shows the call.
     fn drop_own_names(&mut self, lower_name: &str) {
-        if matches!(lower_name, "count" | "sizeof" | "call_user_func") {
+        if matches!(
+            lower_name,
+            "count" | "sizeof" | "defined" | "call_user_func"
+        ) {
             return;
         }
         let first_named = self.argument_items.len() - self.name_items.len();

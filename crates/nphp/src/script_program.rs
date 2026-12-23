@@ -637,6 +637,9 @@ pub enum ScriptExpression {
         left_value: Box<ScriptExpression>,
         right_value: Box<ScriptExpression>,
         line_number: u32,
+        /// In a `const` or a default value, PHP never looks at the right
+        /// side first ([`ScriptExpression::settle_constant_form`]).
+        keeps_sides: bool,
     },
     /// `<left> . <right>`: the two values' texts, joined.
     JoinValues {
@@ -769,6 +772,38 @@ pub struct ArgumentName {
 }
 
 impl ScriptExpression {
+    /// Whether it is what a call gives, as PHP sees it: some of PHP's own
+    /// functions are worked out with no call.
+    pub fn is_call_result(&self) -> bool {
+        match self {
+            ScriptExpression::CallFunction { .. }
+            | ScriptExpression::NamedCall(_)
+            | ScriptExpression::CheckFunction { .. }
+            | ScriptExpression::ReadArgument { .. }
+            | ScriptExpression::RandomNumber { .. }
+            | ScriptExpression::IncludeFile { .. }
+            | ScriptExpression::IncludePath { .. }
+            | ScriptExpression::EvalCode { .. } => true,
+            ScriptExpression::CallByName {
+                name_value,
+                argument_items,
+                find_kind: FindKind::VariableCall,
+                ..
+            } if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) =
+                &**name_value =>
+            {
+                !matches!(
+                    (name_bytes.as_slice(), argument_items.as_slice()),
+                    (b"count" | b"sizeof", [_])
+                        | (b"defined", [ScriptExpression::ConstantValue(_)])
+                )
+            }
+            ScriptExpression::CallByName { .. } => true,
+            ScriptExpression::SilencedValue(silenced_value) => silenced_value.is_call_result(),
+            _ => false,
+        }
+    }
+
     /// Whether the expression gives `true` or `false`, whatever its
     /// values.
     pub fn gives_boolean(&self) -> bool {
@@ -911,7 +946,8 @@ impl ScriptExpression {
 
     /// Whether PHP takes the expression as the value of a `const`: values,
     /// constants, and operations on them. Each operation is then on
-    /// `line_number`, as PHP works them out where the `const` is.
+    /// `line_number`, as PHP works them out where the `const` is, and
+    /// keeps its sides as they are written.
     pub fn settle_constant_form(&mut self, line_number: u32) -> bool {
         if let ScriptExpression::ArithmeticValue {
             line_number: value_line,
@@ -939,6 +975,9 @@ impl ScriptExpression {
         } = self
         {
             *value_line = line_number;
+        }
+        if let ScriptExpression::ArithmeticValue { keeps_sides, .. } = self {
+            *keeps_sides = true;
         }
         match self {
             ScriptExpression::ConstantValue(_)

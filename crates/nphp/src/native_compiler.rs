@@ -48,8 +48,7 @@ use crate::script_bytecode::{
     InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, PlaceItem,
     SetVariableMap, StoredOperand, ValueOperand, WholeCast, compile_bytecode, find_array_refill,
     find_character_jump, find_jump_target, find_once_read_texts, find_set_variables,
-    find_whole_cast, find_written_slot, has_turned_sides, list_operands, replace_operand,
-    view_constant,
+    find_whole_cast, find_written_slot, list_operands, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{NameMap, ScriptConstant, ScriptProgram};
@@ -7222,26 +7221,16 @@ impl NativeCompiler<'_> {
             self.code_assembler.place_label(runtime_label);
         }
         let operand_lines = instruction_place.operand_lines;
-        let [left_register, right_register] = if has_turned_sides(
-            arithmetic_operator,
-            (target_slot, left_operand, right_operand),
-            self.frame_variable_count,
-            bytecode_program.constant_items.len(),
-        ) {
-            [RCX_REGISTER, RDX_REGISTER]
-        } else {
-            [RDX_REGISTER, RCX_REGISTER]
-        };
         self.emit_operand_address(
             bytecode_program,
-            left_register,
+            RDX_REGISTER,
             left_operand,
             block_index,
             operand_lines[0],
         );
         self.emit_operand_address(
             bytecode_program,
-            right_register,
+            RCX_REGISTER,
             right_operand,
             block_index,
             operand_lines[1],
