@@ -12,6 +12,8 @@
 //! `comparison/script-epic-17.php` (everything epic 17 built: the other
 //! operators, ways to give a value, strings, casts and statements),
 //! `comparison/script-epic-18.php` (what epic 18 has built of arrays),
+//! `comparison/script-epic-19.php` (default values, and arguments given by
+//! name, to functions found by their names too),
 //! `comparison/script-epic-20.php` (what epic 20 built so far: the
 //! functions on numbers) and
 //! `comparison/script-overall.php` (some of what each epic built), run
@@ -526,6 +528,13 @@ fn compare_scripts_with_php() {
             ScriptPart::WholeScript,
             "",
             "script-epic-18.php",
+            TURN_COUNT,
+        ),
+        (
+            "script-epic-19.php",
+            ScriptPart::WholeScript,
+            "",
+            "script-epic-19.php",
             TURN_COUNT,
         ),
         (

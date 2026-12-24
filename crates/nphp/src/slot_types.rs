@@ -268,8 +268,8 @@ impl SlotTypes {
     /// to in between, and nothing reads it afterwards.
     pub fn find_sole_reader(
         &self,
-        instruction_items: &[CodeInstruction],
-        unjumped_items: &[bool],
+        bytecode_program: &BytecodeProgram,
+        (instruction_items, unjumped_items): (&[CodeInstruction], &[bool]),
         writer_index: usize,
         slot_index: u32,
     ) -> Option<usize> {
@@ -278,7 +278,7 @@ impl SlotTypes {
             if unjumped_items.get(reader_index) != Some(&true) {
                 return None;
             }
-            if reads_slot(code_instruction, slot_index) {
+            if reads_slot(bytecode_program, code_instruction, slot_index) {
                 let is_read_again = [
                     Some(reader_index + 1),
                     find_jump_target(code_instruction).map(|target_index| target_index as usize),
@@ -369,7 +369,7 @@ impl SlotTypes {
             let Some(known_facts) = &mut slot_facts else {
                 continue;
             };
-            for slot_index in list_touched_slots(code_instruction) {
+            for slot_index in list_touched_slots(bytecode_program, code_instruction) {
                 if let Some(&slot_fact) = known_facts.get(slot_index as usize) {
                     self.fact_items.push((slot_index, slot_fact));
                 }
@@ -547,6 +547,7 @@ impl SlotTypes {
         let read_fact = |value_operand| read_operand(bytecode_program, slot_facts, value_operand);
         divides_as_float(read_fact(left_operand), read_fact(right_operand))
             && self.is_wanted_float(
+                bytecode_program,
                 (instruction_items, instruction_index),
                 callee_rules,
                 target_slot,
@@ -558,6 +559,7 @@ impl SlotTypes {
     /// it is.
     fn is_wanted_float(
         &self,
+        bytecode_program: &BytecodeProgram,
         (instruction_items, instruction_index): (&[CodeInstruction], usize),
         callee_rules: &CalleeRules,
         target_slot: u32,
@@ -569,7 +571,7 @@ impl SlotTypes {
             if find_jump_target(code_instruction).is_some() {
                 return false;
             }
-            if !reads_slot(code_instruction, target_slot) {
+            if !reads_slot(bytecode_program, code_instruction, target_slot) {
                 continue;
             }
             let CodeInstruction::CallFound {
@@ -674,7 +676,7 @@ impl LiveSlots {
                 if let Some(target_slot) = find_target_slot(code_instruction) {
                     live_words[target_slot as usize / 64] &= !(1 << (target_slot % 64));
                 }
-                for read_slot in list_read_slots(code_instruction) {
+                for read_slot in list_read_slots(bytecode_program, code_instruction) {
                     live_words[read_slot as usize / 64] |= 1 << (read_slot % 64);
                 }
                 let own_words =
@@ -926,6 +928,10 @@ fn find_given_fact(
         | CodeInstruction::AddElement { .. }
         | CodeInstruction::SetPlace { .. }
         | CodeInstruction::LoadPlacePath { .. } => SlotFact::create_fact(TypeSet::COUNTED_VALUE),
+        // A small list may stay there, with no value in it.
+        CodeInstruction::UnsetSlot {
+            keeps_room: true, ..
+        } => SlotFact::create_fact(TypeSet::UNSET_SLOT.join_set(TypeSet::COUNTED_VALUE)),
         CodeInstruction::UnsetSlot { .. } => SlotFact::create_fact(TypeSet::UNSET_SLOT),
         CodeInstruction::SilenceStart { .. } => SlotFact::create_fact(TypeSet::WHOLE_NUMBER),
         CodeInstruction::CallFound {
@@ -1163,7 +1169,7 @@ fn find_target_slot(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::SilenceStart {
             saved_slot: target_slot,
         } => Some(target_slot),
-        CodeInstruction::UnsetSlot { variable_slot }
+        CodeInstruction::UnsetSlot { variable_slot, .. }
         | CodeInstruction::StepSlot { variable_slot, .. } => Some(variable_slot),
         _ => None,
     }
@@ -1213,8 +1219,11 @@ fn find_moved_slot(code_instruction: CodeInstruction) -> Option<u32> {
 }
 
 /// The slots whose facts are kept for an instruction.
-fn list_touched_slots(code_instruction: CodeInstruction) -> Vec<u32> {
-    let mut touched_slots: Vec<u32> = list_read_slots(code_instruction)
+fn list_touched_slots(
+    bytecode_program: &BytecodeProgram,
+    code_instruction: CodeInstruction,
+) -> Vec<u32> {
+    let mut touched_slots: Vec<u32> = list_read_slots(bytecode_program, code_instruction)
         .into_iter()
         .chain(find_target_slot(code_instruction))
         .collect();
@@ -1223,8 +1232,12 @@ fn list_touched_slots(code_instruction: CodeInstruction) -> Vec<u32> {
     touched_slots
 }
 
-fn reads_slot(code_instruction: CodeInstruction, slot_index: u32) -> bool {
-    list_read_slots(code_instruction).contains(&slot_index)
+fn reads_slot(
+    bytecode_program: &BytecodeProgram,
+    code_instruction: CodeInstruction,
+    slot_index: u32,
+) -> bool {
+    list_read_slots(bytecode_program, code_instruction).contains(&slot_index)
 }
 
 /// Whether the instruction after this one is never the next to run.

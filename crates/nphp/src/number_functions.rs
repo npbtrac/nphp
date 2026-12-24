@@ -478,9 +478,7 @@ pub fn call_number_function<'value>(
         &NUMBER_FUNCTION_ITEMS[(FIRST_NUMBER_FUNCTION - listed_number) as usize]
     };
     if function_number == COMBINED_FRACTION_FUNCTION {
-        notice_list.add_notice(ValueNotice::DeprecatedUse(
-            "Function lcg_value() is deprecated since 8.4, use \\Random\\Randomizer::getFloat() instead",
-        ));
+        notice_list.add_notice(ValueNotice::DeprecatedUse(COMBINED_FRACTION_NOTICE));
     }
     if matches!(function_number, RAND_FUNCTION | MERSENNE_RAND_FUNCTION) {
         if argument_count == 0 {

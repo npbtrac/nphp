@@ -399,15 +399,22 @@ impl PackedText {
         self.push_packed(u128::from_le_bytes(*first_bytes), usize::from(*text_length))
     }
 
-    /// Adds a whole number of up to four digits in decimal, as
-    /// [`PackedText::push_text`].
+    /// Adds a whole number of up to four digits in decimal, with its sign,
+    /// as [`PackedText::push_text`]. With no branch for the sign, which
+    /// numbers of both signs in turn would have guessed wrong.
     #[inline(always)]
     pub fn push_number(&mut self, whole_number: i64) -> bool {
-        let Ok(short_number @ 0..=9999) = u32::try_from(whole_number) else {
+        let Ok(number_size @ 0..=9999) = u32::try_from(whole_number.unsigned_abs()) else {
             return false;
         };
-        let (digit_bytes, digit_count) = pack_short_number(short_number);
-        self.push_packed(u128::from(u32::from_le_bytes(digit_bytes)), digit_count)
+        let (digit_bytes, digit_count) = pack_short_number(number_size);
+        let sign_count = usize::from(whole_number < 0);
+        let sign_byte = u64::from(b'-') * sign_count as u64;
+        let shown_bytes = u64::from(u32::from_le_bytes(digit_bytes)) << (8 * sign_count);
+        self.push_packed(
+            u128::from(shown_bytes | sign_byte),
+            digit_count + sign_count,
+        )
     }
 
     #[inline(always)]

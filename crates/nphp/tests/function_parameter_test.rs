@@ -4,7 +4,8 @@
 //! function in ways that show them in PHP's messages: with too few
 //! values, with one too many, with each value of a wrong type, and with
 //! only the values it needs. nphp must answer each call as PHP does, in
-//! both modes, byte for byte.
+//! both modes, byte for byte. A second test gives the values of every
+//! function nphp has by the names of their parameters (epic 19, story 1).
 //!
 //! It needs PHP, so it runs only when asked, in the comparison image (CI
 //! does this on every pull request) or on any machine with PHP 8.5:
@@ -87,6 +88,27 @@ const FUNCTION_NAMES: &[&str] = &[
     "lcg_value",
 ];
 
+/// The functions nphp has beside those.
+const OTHER_FUNCTION_NAMES: &[&str] = &[
+    "function_exists",
+    "is_callable",
+    "call_user_func",
+    "func_num_args",
+    "func_get_arg",
+    "define",
+    "defined",
+    "constant",
+    "count",
+    "sizeof",
+];
+
+/// What nphp says it doesn't have yet, whether the value has a name or
+/// not: these parameters are given no value.
+const REFUSED_PARAMETER_ITEMS: &[(&str, &str)] = &[
+    ("is_callable", "syntax_only"),
+    ("define", "case_insensitive"),
+];
+
 /// The functions that give a number of their own, nphp's use of memory
 /// (story 5) or a random one: the scripts print whether it is above 0,
 /// which PHP's is too (a random one is 0 once in 2 billion runs).
@@ -147,6 +169,8 @@ const GOOD_VALUE_ITEMS: &[(&str, &str)] = &[
 struct ParameterShape {
     parameter_name: String,
     type_name: String,
+    /// Not `...$args`, nor one the function writes to.
+    takes_value: bool,
 }
 
 /// One function: its name, how many values it needs, and its
@@ -172,10 +196,10 @@ fn run_program(program_path: &Path, argument_items: &[&str], working_folder: &Pa
 
 /// Asks PHP for the functions' parameters: one line each,
 /// `name|required|parameter:type|...`.
-fn read_function_shapes() -> Vec<FunctionShape> {
+fn read_function_shapes(function_names: &[&str]) -> Vec<FunctionShape> {
     let reflection_code = format!(
-        "foreach ([{}] as $function_name) {{ $function_view = new ReflectionFunction($function_name); echo $function_name, ';', $function_view->getNumberOfRequiredParameters(); foreach ($function_view->getParameters() as $parameter_view) {{ echo ';', $parameter_view->getName(), ':', $parameter_view->getType(); }} echo \"\\n\"; }}",
-        FUNCTION_NAMES
+        "foreach ([{}] as $function_name) {{ $function_view = new ReflectionFunction($function_name); echo $function_name, ';', $function_view->getNumberOfRequiredParameters(); foreach ($function_view->getParameters() as $parameter_view) {{ echo ';', $parameter_view->getName(), ':', (int) ($parameter_view->isVariadic() || $parameter_view->isPassedByReference()), $parameter_view->getType(); }} echo \"\\n\"; }}",
+        function_names
             .iter()
             .map(|function_name| format!("'{function_name}'"))
             .collect::<Vec<_>>()
@@ -207,7 +231,8 @@ fn read_function_shapes() -> Vec<FunctionShape> {
                         parameter_text.split_once(':').expect("name:type");
                     ParameterShape {
                         parameter_name: parameter_name.to_string(),
-                        type_name: type_name.to_string(),
+                        type_name: type_name[1..].to_string(),
+                        takes_value: type_name.starts_with('0'),
                     }
                 })
                 .collect();
@@ -300,6 +325,102 @@ fn create_probe_scripts(function_shape: &FunctionShape) -> Vec<(String, String)>
     probe_items
 }
 
+/// Calls that give values by name: all of them, the last first; each one
+/// alone, which leaves the others out; one the function doesn't have; one
+/// that has a value already; written in the script, by `$name(...)` and
+/// by `call_user_func`.
+fn create_name_scripts(function_shape: &FunctionShape) -> Vec<(String, String)> {
+    let function_name = &function_shape.function_name;
+    let named_values: Vec<(&str, String)> = function_shape
+        .parameter_items
+        .iter()
+        .filter(|parameter_shape| {
+            parameter_shape.takes_value
+                && !REFUSED_PARAMETER_ITEMS.contains(&(
+                    function_name.as_str(),
+                    parameter_shape.parameter_name.as_str(),
+                ))
+        })
+        .map(|parameter_shape| {
+            (
+                parameter_shape.parameter_name.as_str(),
+                format!(
+                    "{}: {}",
+                    parameter_shape.parameter_name,
+                    find_good_value(function_name, parameter_shape)
+                ),
+            )
+        })
+        .collect();
+    let all_values: Vec<&str> = named_values
+        .iter()
+        .rev()
+        .map(|(_, named_value)| named_value.as_str())
+        .collect();
+    // PHP has them only as calls written in the script, and nphp refuses a
+    // wrong name there when it reads the script.
+    let has_own_scope = function_name.starts_with("func_");
+    let mut value_items = vec![("all by name".to_string(), all_values.join(", "))];
+    if !has_own_scope {
+        value_items.push(("an unknown name".to_string(), "zz_unknown: 1".to_string()));
+    }
+    for (parameter_name, named_value) in &named_values {
+        // rand() with one value is a function nphp doesn't have yet.
+        if function_name == "rand" && *parameter_name == "min" {
+            continue;
+        }
+        value_items.push((format!("only ${parameter_name}"), named_value.clone()));
+    }
+    if let Some((parameter_name, named_value)) = named_values.first()
+        && !has_own_scope
+    {
+        value_items.push((
+            format!("${parameter_name} twice"),
+            format!("'error_reporting', {named_value}"),
+        ));
+    }
+    let compared_part = if OWN_NUMBER_NAMES.contains(&function_name.as_str()) {
+        " > 0"
+    } else {
+        ""
+    };
+    let call_forms: &[(&str, &str)] = if has_own_scope {
+        &[("", "NAME(VALUES)")]
+    } else {
+        &[
+            ("", "NAME(VALUES)"),
+            (" by $name()", "$function_name(VALUES)"),
+            (" by call_user_func()", "call_user_func('NAME', VALUES)"),
+        ]
+    };
+    let mut probe_items = Vec::new();
+    for (form_name, call_form) in call_forms {
+        for (value_name, value_text) in &value_items {
+            // No value to give, or call_user_func calling itself.
+            if call_form.starts_with("call_user_func")
+                && (value_text.is_empty() || function_name == "call_user_func")
+            {
+                continue;
+            }
+            let call_text = call_form
+                .replace("NAME", function_name)
+                .replace("VALUES", value_text);
+            let result_text = if function_name == "count" || function_name == "is_callable" {
+                call_text
+            } else {
+                format!("({call_text}){compared_part} === null ? 'null' : 'a value'")
+            };
+            probe_items.push((
+                format!("{value_name}{form_name}"),
+                format!(
+                    "<?php\n$function_name = '{function_name}';\necho \"start\\n\";\necho {result_text}, \"|\\n\";\necho \"end\\n\";\n"
+                ),
+            ));
+        }
+    }
+    probe_items
+}
+
 /// What a run printed and how it ended.
 fn describe_run(run_output: &Output) -> (String, String, Option<i32>) {
     (
@@ -312,22 +433,45 @@ fn describe_run(run_output: &Output) -> (String, String, Option<i32>) {
 #[test]
 #[ignore = "needs PHP 8.5; run with --ignored"]
 fn take_parameters_as_php() {
+    check_probe_scripts("values", FUNCTION_NAMES, create_probe_scripts);
+}
+
+#[test]
+#[ignore = "needs PHP 8.5; run with --ignored"]
+fn take_names_as_php() {
+    let function_names: Vec<&str> = FUNCTION_NAMES
+        .iter()
+        .chain(OTHER_FUNCTION_NAMES)
+        .copied()
+        .collect();
+    check_probe_scripts("names", &function_names, create_name_scripts);
+}
+
+/// Runs the scripts `create_scripts` makes for each function with PHP and
+/// with nphp in both modes: the answers must be the same.
+fn check_probe_scripts(
+    test_name: &str,
+    function_names: &[&str],
+    create_scripts: impl Fn(&FunctionShape) -> Vec<(String, String)>,
+) {
     let nphp_binary = Path::new(env!("CARGO_BIN_EXE_nphp"));
-    let work_folder =
-        std::env::temp_dir().join(format!("nphp-function-parameter-{}", std::process::id()));
+    let work_folder = std::env::temp_dir().join(format!(
+        "nphp-function-parameter-{test_name}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&work_folder);
     std::fs::create_dir_all(&work_folder).expect("a folder");
     let work_text = work_folder.to_string_lossy().into_owned();
-    let function_shapes = read_function_shapes();
+    let function_shapes = read_function_shapes(function_names);
     assert_eq!(
         function_shapes.len(),
-        FUNCTION_NAMES.len(),
+        function_names.len(),
         "{function_shapes:?}"
     );
     let mut failure_items = Vec::new();
     let mut probe_count = 0;
     for function_shape in &function_shapes {
-        for (probe_name, script_text) in create_probe_scripts(function_shape) {
+        for (probe_name, script_text) in create_scripts(function_shape) {
             probe_count += 1;
             std::fs::write(work_folder.join("probe.php"), &script_text).expect("a script");
             let php_answer = describe_run(&run_program(

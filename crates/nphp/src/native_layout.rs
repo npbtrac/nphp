@@ -204,11 +204,17 @@ pub const KEPT_BLOCK_COUNT: usize = 9;
 pub const KEPT_BLOCKS_ADDRESS: u64 = DATA_ADDRESS + KEPT_BLOCKS_FIELD as u64;
 const _: () =
     assert!(KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The routine of the piece for `eval` that finds a parameter of a
+/// function code from `eval` declared, by its name (epic 19): 0 until
+/// that piece starts.
+pub const EVAL_PARAMETER_FIELD: u32 = KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32;
+pub const EVAL_PARAMETER_ADDRESS: u64 = DATA_ADDRESS + EVAL_PARAMETER_FIELD as u64;
+const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The address of the block that keeps the generator of `rand` and
 /// `mt_rand` once the script gave a seed (`src/seeded_source.rs`); 0 when
 /// it gave none.
-pub const SEEDED_STATE_FIELD: u32 = KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32;
+pub const SEEDED_STATE_FIELD: u32 = EVAL_PARAMETER_FIELD + 8;
 pub const SEEDED_STATE_ADDRESS: u64 = DATA_ADDRESS + SEEDED_STATE_FIELD as u64;
 /// The address of the routine that calls a number function found by its
 /// name (`runtime/numbers_runtime.rs`), in a program that carries it.

@@ -378,6 +378,28 @@ impl NoticeList {
     }
 }
 
+/// Whether `digit_items`, of which `decimal_count` come after the point,
+/// are half a unit of their last digit above `float_value`, with an odd
+/// last digit. The digits just below are as near then, and PHP writes
+/// those, which end in an even one.
+fn is_upper_half(float_value: f64, digit_items: &[u8], decimal_count: i32) -> bool {
+    let digit_number = digit_items.iter().fold(0u64, |whole_number, digit_byte| {
+        whole_number
+            .wrapping_mul(10)
+            .wrapping_add(u64::from(digit_byte - b'0'))
+    });
+    if digit_number.is_multiple_of(2) || !(0..=27).contains(&decimal_count) {
+        return false;
+    }
+    // The value is `(2 * digits - 1) / (2 * 10^decimals)` then, which is a
+    // float only when the powers of 5 cancel out.
+    let (half_count, five_power) = (digit_number * 2 - 1, 5u64.pow(decimal_count as u32));
+    let binary_count = half_count / five_power;
+    half_count.is_multiple_of(five_power)
+        && binary_count < 1 << f64::MANTISSA_DIGITS
+        && binary_count as f64 / (1u64 << (decimal_count + 1)) as f64 == float_value
+}
+
 /// A float as PHP writes it where it must be exact (`var_dump`, the
 /// message of a conversion): the fewest digits that give it back, with
 /// `E` when the exponent is below -4 or above 17 (`%.*H` with
@@ -411,6 +433,14 @@ pub fn write_exact_float(float_value: f64, message_writer: &mut impl Write) -> c
             digit_items[digit_count] = mantissa_byte;
             digit_count += 1;
         }
+    }
+    if is_upper_half(
+        float_value.abs(),
+        &digit_items[..digit_count],
+        digit_count as i32 - 1 - exponent_value,
+    ) {
+        // An odd last digit: the even one is just below it.
+        digit_items[digit_count - 1] -= 1;
     }
     let digit_text = core::str::from_utf8(&digit_items[..digit_count]).unwrap_or("0");
     if float_value < 0.0 {
@@ -627,11 +657,33 @@ pub fn write_call_frame<'value>(
     argument_views: impl Iterator<Item = ValueView<'value>>,
     trace_writer: &mut impl Write,
 ) -> core::fmt::Result {
+    write_named_frame(
+        function_name,
+        argument_views,
+        usize::MAX,
+        |_| b"",
+        trace_writer,
+    )
+}
+
+/// The same, of a call whose values from `first_named` on have names,
+/// which `find_name` gives, counted from 0.
+pub fn write_named_frame<'value, 'name>(
+    function_name: &[u8],
+    argument_views: impl Iterator<Item = ValueView<'value>>,
+    first_named: usize,
+    find_name: impl Fn(usize) -> &'name [u8],
+    trace_writer: &mut impl Write,
+) -> core::fmt::Result {
     write_lossy_path(function_name, trace_writer)?;
     trace_writer.write_char('(')?;
     for (argument_index, argument_view) in argument_views.enumerate() {
         if argument_index > 0 {
             trace_writer.write_str(", ")?;
+        }
+        if let Some(name_index) = argument_index.checked_sub(first_named) {
+            write_lossy_path(find_name(name_index), trace_writer)?;
+            trace_writer.write_str(": ")?;
         }
         write_trace_value(argument_view, trace_writer)?;
     }
@@ -906,6 +958,9 @@ mod tests {
             (123456789012345.5, "123456789012345.5"),
             (1234567890123456.7, "1234567890123456.8"),
             (12345678901234567.0, "12345678901234568"),
+            // As near to two of them: the even digit.
+            (1_940_449.0 / 65_536.0, "29.608901977539062"),
+            (-1_940_449.0 / 65_536.0, "-29.608901977539062"),
             (1e20, "1.0E+20"),
             (-1e19, "-1.0E+19"),
             (0.0001, "0.0001"),

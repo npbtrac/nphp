@@ -78,7 +78,12 @@ fn main() {
         (
             "names_runtime",
             native_layout::NAMES_RUNTIME_ADDRESS,
-            &["variable_names", "function_names", "constant_names"][..],
+            &[
+                "variable_names",
+                "function_names",
+                "named_arguments",
+                "constant_names",
+            ][..],
         ),
         (
             "numbers_runtime",
@@ -197,8 +202,15 @@ fn create_linker_script(
     used_text: &str,
 ) -> String {
     let used_sections: String = list_used_functions(used_text)
-        // One marked cold is in a section of another name.
-        .map(|symbol_name| format!("*(.text.{symbol_name} .text.unlikely.{symbol_name}) "))
+        // One marked cold is in a section of another name. Of two with
+        // one name, the compiler numbers one, anew in each build.
+        .map(|symbol_name| {
+            let plain_name = cut_copy_number(symbol_name);
+            format!(
+                "*(.text.{plain_name} .text.{plain_name}.[0-9]* .text.unlikely.{plain_name} \
+                 .text.unlikely.{plain_name}.[0-9]*) "
+            )
+        })
         .collect();
     let used_values: String = list_used_functions(used_text)
         .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
@@ -211,14 +223,25 @@ fn create_linker_script(
         "eval_runtime" => ("*(.far_rodata.functions)", "*(.far_rodata)"),
         _ => ("", "*(.far_rodata .far_rodata.*)"),
     };
+    // Core's table for floats written with many digits, `..._128`: 10 KiB
+    // few scripts read. The linker has no way to leave a section out, so
+    // the near ones are those with another end.
+    let (plain_tables, power_table) = if piece_name == "native_runtime" {
+        (".rodata.*", "")
+    } else {
+        (
+            ".rodata.*[!8] .rodata.*[!2]8 .rodata.*[!1]28 .rodata.*[!_]128",
+            "*(.rodata.*_128)",
+        )
+    };
     format!(
         "ENTRY({entry_name})
 SECTIONS {{
   . = {piece_address:#x};
-  .rodata : {{ {used_values}*(.rodata .rodata.*) {near_tables} *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
+  .rodata : {{ {used_values}*(.rodata {plain_tables}) {near_tables} *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
   .used_text ALIGN(4096) : SUBALIGN(64) {{ {used_sections}}}
   .text : {{ *(.text .text.*) }}
-  .far_rodata : {{ {far_tables} }}
+  .far_rodata : {{ {far_tables} {power_table} }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
 "
@@ -311,6 +334,22 @@ fn order_hot_functions() {
     println!("cargo::rustc-link-arg-bins=-Wl,-z,separate-code");
     // Another C library has other functions: those it lacks are passed by.
     println!("cargo::rustc-link-arg-bins=-Wl,--no-warn-symbol-ordering");
+}
+
+/// A symbol's name without the number the compiler puts after one of two
+/// functions with the same name (`....2903`).
+fn cut_copy_number(symbol_name: &str) -> &str {
+    match symbol_name.rsplit_once('.') {
+        Some((plain_name, copy_number))
+            if !copy_number.is_empty()
+                && copy_number
+                    .bytes()
+                    .all(|name_byte| name_byte.is_ascii_digit()) =>
+        {
+            plain_name
+        }
+        _ => symbol_name,
+    }
 }
 
 /// The functions a list of used functions names, in its order.

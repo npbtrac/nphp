@@ -896,6 +896,9 @@ fn keep_small_program() {
         // join with a number over the string it replaces and for a
         // table of a few whole-number keys, each beside the longer way
         // it had (2.9 KB; 223.4 KB in all).
+        // Epic 19 adds arguments by name to stack traces (4 KB), and gives
+        // the reports one copy of the code that writes their bytes, which
+        // takes 9 KB away.
         program_bytes.len() < 225 * 1024,
         "the file is {} bytes",
         program_bytes.len()

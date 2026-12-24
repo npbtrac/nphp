@@ -43,7 +43,7 @@ use crate::program_settings::{
 };
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
-    FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_stop_kind,
+    FATAL_KIND, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_stop_kind,
     keep_message, keep_message_bytes, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
     write_failure, write_stop,
 };
@@ -69,12 +69,11 @@ use crate::value_rules::{
 
 /// More bytes than the longest name of PHP's functions has.
 const MAX_PHP_NAME_LENGTH: usize = 64;
-/// The bytes before a function table's entries: how many, and where the
-/// places start.
-const TABLE_HEADER_SIZE: usize = 8;
+/// The bytes before a function table's entries: how many.
+const TABLE_HEADER_SIZE: usize = 4;
 /// A function table's entry: the name's offset and length, the
-/// function's number, its flags.
-const TABLE_ENTRY_SIZE: usize = 16;
+/// function's number, its flags, its record's offset.
+const TABLE_ENTRY_SIZE: usize = 20;
 /// The flag of a function that is on from the start.
 const ALWAYS_ON_FLAG: u32 = 1;
 /// The places of a new list of a call's extra values.
@@ -1732,42 +1731,6 @@ pub unsafe extern "C" fn nphp_write_call_failure(
     })
 }
 
-/// Writes the message of a call by name with too few values for its
-/// function's parameters, PHP's ArgumentCountError
-/// ([`FEW_ARGUMENTS_KIND`]): the values are the `argument_count` cells
-/// at `argument_cells`, `declared_record` where the function is
-/// declared. Gives its length.
-///
-/// # Safety
-/// `name_bytes` is the function's name, `name_length` bytes; the cells
-/// have values; the record is one nphp wrote.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nphp_write_few_arguments(
-    name_bytes: *const u8,
-    name_length: u64,
-    argument_cells: *const ValueCell,
-    argument_count: u64,
-    parameter_count: u64,
-    declared_record: u64,
-) -> u64 {
-    // Safety: the emitted code passes a name of its constant data with its length.
-    let function_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
-    write_stop(FEW_ARGUMENTS_KIND, |message_writer| {
-        message_writer.write_str("Too few arguments to function ")?;
-        crate::php_messages::write_lossy_path(function_name, message_writer)?;
-        write!(message_writer, "(), {argument_count} passed in ")?;
-        message_writer.write_bytes(&[STOP_PLACE_MARK])?;
-        write!(message_writer, " and exactly {parameter_count} expected")?;
-        message_writer.write_bytes(&[0])?;
-        let argument_views = (0..argument_count as usize)
-            // Safety: the call's `argument_count` cells have values.
-            .map(|argument_index| unsafe { view_cell(argument_cells.add(argument_index)) });
-        crate::php_messages::write_call_frame(function_name, argument_views, message_writer)?;
-        message_writer.write_bytes(&[0])?;
-        message_writer.write_bytes(&declared_record.to_le_bytes())
-    })
-}
-
 /// The longest name [`nphp_check_joined_name`] puts together on the
 /// stack.
 const JOINED_NAME_SIZE: usize = 64;
@@ -2103,6 +2066,25 @@ unsafe fn find_looked_function(
     })
 }
 
+/// The number of the function a call names, or the length of the message
+/// of why it can't be called.
+///
+/// # Safety
+/// As [`find_function`]'s, for a call's `find_kind`.
+pub(crate) unsafe fn find_function_number(
+    name_view: ValueView<'_>,
+    find_kind: FindKind,
+    function_table: *const u8,
+    switch_base: *const u8,
+    notice_list: &NoticeList,
+) -> Result<i64, u64> {
+    // Safety: as this function's contract.
+    let found_result =
+        unsafe { find_function(name_view, find_kind, function_table, switch_base, notice_list) };
+    // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
+    found_result.map(|found_number| found_number.expect("a call finds a function"))
+}
+
 /// The number of a function the script can call now, by its name as
 /// written (any case): the script's own first, then those code from
 /// `eval` declared, then nphp's, then PHP's that nphp doesn't have.
@@ -2200,20 +2182,86 @@ pub(crate) unsafe fn find_table_place(
     function_table: *const u8,
     function_number: i64,
 ) -> Option<(&'static [u8], u32)> {
-    let function_count = read_table_number(function_table, 0) as usize;
-    let mut place_offset = read_table_number(function_table, 4) as usize;
-    for entry_index in 0..function_count {
-        let entry_offset = TABLE_HEADER_SIZE + entry_index * TABLE_ENTRY_SIZE;
-        let declared_line = read_table_number(function_table, place_offset);
-        let part_length = read_table_number(function_table, place_offset + 4) as usize;
-        if i64::from(read_table_number(function_table, entry_offset + 8)) == function_number {
-            // Safety: the table nphp wrote has the place's bytes after its line and length.
-            let part_bytes = unsafe {
-                core::slice::from_raw_parts(function_table.add(place_offset + 8), part_length)
+    // Safety: as this function's contract.
+    let function_record = unsafe { find_function_record(function_table, function_number)? };
+    Some((function_record.site_part, function_record.declared_line))
+}
+
+/// What a function table says of a function besides its name in lower
+/// case.
+pub(crate) struct FunctionRecord {
+    pub(crate) declared_line: u32,
+    /// Its file's part below the site's root.
+    pub(crate) site_part: &'static [u8],
+    pub(crate) function_name: &'static [u8],
+    pub(crate) parameter_count: u32,
+    /// How many of its parameters have no default value.
+    pub(crate) required_count: u32,
+    /// For each parameter, its line, its name's length and its name.
+    parameter_bytes: *const u8,
+}
+
+impl FunctionRecord {
+    /// The line and the name of each parameter.
+    pub(crate) fn list_parameters(&self) -> impl Iterator<Item = (u32, &'static [u8])> {
+        let mut parameter_offset = 0;
+        let parameter_bytes = self.parameter_bytes;
+        (0..self.parameter_count).map(move |_| {
+            let line_number = read_table_number(parameter_bytes, parameter_offset);
+            let name_length = read_table_number(parameter_bytes, parameter_offset + 4) as usize;
+            // Safety: the table nphp wrote has the name's bytes after its
+            // line and length.
+            let name_bytes = unsafe {
+                core::slice::from_raw_parts(parameter_bytes.add(parameter_offset + 8), name_length)
             };
-            return Some((part_bytes, declared_line));
+            parameter_offset += 8 + name_length;
+            (line_number, name_bytes)
+        })
+    }
+}
+
+/// The record of the function of `function_number`.
+///
+/// # Safety
+/// The table is one nphp wrote.
+pub(crate) unsafe fn find_function_record(
+    function_table: *const u8,
+    function_number: i64,
+) -> Option<FunctionRecord> {
+    // The entries are in the order of the functions' numbers: a search
+    // that halves them.
+    let (mut first_entry, mut end_entry) = (0, read_table_number(function_table, 0) as usize);
+    while first_entry < end_entry {
+        let entry_index = (first_entry + end_entry) / 2;
+        let entry_offset = TABLE_HEADER_SIZE + entry_index * TABLE_ENTRY_SIZE;
+        let entry_number = i64::from(read_table_number(function_table, entry_offset + 8));
+        if entry_number < function_number {
+            first_entry = entry_index + 1;
+            continue;
         }
-        place_offset += 8 + part_length;
+        if entry_number > function_number {
+            end_entry = entry_index;
+            continue;
+        }
+        let record_offset = read_table_number(function_table, entry_offset + 16) as usize;
+        let read_field = |field_index: usize| {
+            read_table_number(function_table, record_offset + 4 * field_index)
+        };
+        let part_length = read_field(1) as usize;
+        let name_length = read_field(2) as usize;
+        // Safety: the table nphp wrote has the part's bytes, the name's
+        // and the parameters' after the record's 5 numbers.
+        return Some(unsafe {
+            let part_start = function_table.add(record_offset + 20);
+            FunctionRecord {
+                declared_line: read_field(0),
+                site_part: core::slice::from_raw_parts(part_start, part_length),
+                function_name: core::slice::from_raw_parts(part_start.add(part_length), name_length),
+                parameter_count: read_field(3),
+                required_count: read_field(4),
+                parameter_bytes: part_start.add(part_length + name_length),
+            }
+        });
     }
     None
 }
