@@ -236,6 +236,11 @@ pub const EXTENSION_TABLE_ADDRESS: u64 = DATA_ADDRESS + EXTENSION_TABLE_FIELD as
 pub const CALLBACK_DEPTH_FIELD: u32 = EXTENSION_TABLE_FIELD + 8;
 pub const CALLBACK_DEPTH_ADDRESS: u64 = DATA_ADDRESS + CALLBACK_DEPTH_FIELD as u64;
 const _: () = assert!(CALLBACK_DEPTH_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The record of the place (`runtime/stop_reports.rs`) where code from
+/// `eval` calls a function of an extension; 0 when no such call runs.
+pub const EVAL_SPOT_FIELD: u32 = CALLBACK_DEPTH_FIELD + 8;
+pub const EVAL_SPOT_ADDRESS: u64 = DATA_ADDRESS + EVAL_SPOT_FIELD as u64;
+const _: () = assert!(EVAL_SPOT_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);

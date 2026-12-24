@@ -21,14 +21,14 @@ use crate::error_handlers::HandlerCallRoutine;
 use crate::extension_calls::{HostCall, create_raw_value, take_raw_value};
 use crate::extension_links::find_extension_table;
 use crate::native_layout::{
-    CALLBACK_DEPTH_ADDRESS, CALL_RULE_ADDRESS, CELL_SIZE, FAILED_CALL_TAG, HANDLER_CALL_ADDRESS, MESSAGE_ADDRESS, PENDING_ADDRESS,
+    CALLBACK_DEPTH_ADDRESS, CALL_RULE_ADDRESS, EVAL_SPOT_ADDRESS, CELL_SIZE, FAILED_CALL_TAG, HANDLER_CALL_ADDRESS, MESSAGE_ADDRESS, PENDING_ADDRESS,
     RETURN_CELL_ADDRESS, STORE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{ThrownClass, write_call_frame};
 use crate::program_settings::read_config_entry;
 use crate::text_heap::{TextBlock, find_text_bytes};
 use crate::value_cells::{
-    BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, USER_CALL_MARK, ValueCell, allocate_uncounted, append_frame_text,
+    BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, USER_CALL_MARK, ValueCell, allocate_uncounted, append_frame_text, split_marked_frames,
     find_stop_kind, keep_message as keep_program_message, release_uncounted, view_cell, write_failure, write_message, write_stop, MessageWriter,
 };
 use crate::value_types::CallRule;
@@ -418,7 +418,10 @@ pub unsafe fn call_function(
         call_trace.list_tag = u64::from(STORE_TAG);
         // The messages given so far come before what the function prints.
         if *(PENDING_ADDRESS as *const u64) != 0
-            && let Some(caller_place) = find_caller_place(call_trace)
+            && let Some(caller_place) = find_caller_place(call_trace).or_else(|| {
+                let eval_spot = *(EVAL_SPOT_ADDRESS as *const u64) as *const u8;
+                (!eval_spot.is_null()).then_some(eval_spot)
+            })
         {
             let message_length =
                 (find_extension_table().print_routine)(caller_place, call_trace.caller_frame);
@@ -432,6 +435,9 @@ pub unsafe fn call_function(
         // PHP itself makes the call: its rules for types are the loose ones.
         let rule_field = CALL_RULE_ADDRESS as *mut u64;
         let saved_rule = rule_field.replace(CallRule::InternalCall as u64);
+        // The calls inside have places of their own.
+        let spot_field = EVAL_SPOT_ADDRESS as *mut u64;
+        let saved_spot = spot_field.replace(0);
         *depth_field += 1;
         let message_length = call_routine(
             function_number,
@@ -443,6 +449,7 @@ pub unsafe fn call_function(
         );
         *depth_field -= 1;
         *rule_field = saved_rule;
+        *spot_field = saved_spot;
         for raw_value in argument_values {
             drop(take_raw_value(core::mem::replace(
                 raw_value,
@@ -548,10 +555,7 @@ fn add_outer_frame(message_length: u64, is_internal: bool, write_outer: WriteFra
         return message_length;
     };
     let (text_bytes, frame_bytes) = (&head_bytes[..frame_offset], &head_bytes[frame_offset + 1..]);
-    // A report shows one frame with no place before the call's.
-    if frame_bytes.first() == Some(&USER_CALL_MARK) {
-        return message_length;
-    }
+    let (marked_frames, frame_bytes) = split_marked_frames(frame_bytes);
     if is_internal && stop_kind == FATAL_KIND && check_exhausted_message(text_bytes) {
         return write_stop(stop_kind, |message_writer| {
             message_writer.write_bytes(text_bytes)?;
@@ -567,7 +571,9 @@ fn add_outer_frame(message_length: u64, is_internal: bool, write_outer: WriteFra
     write_stop(stop_kind, |message_writer| {
         message_writer.write_bytes(text_head)?;
         message_writer.write_bytes(text_tail)?;
-        message_writer.write_bytes(&[0, USER_CALL_MARK])?;
+        message_writer.write_bytes(&[0])?;
+        message_writer.write_bytes(marked_frames)?;
+        message_writer.write_bytes(&[USER_CALL_MARK])?;
         message_writer.write_bytes(frame_bytes)?;
         message_writer.write_bytes(&[USER_CALL_MARK])?;
         write_outer(message_writer)?;

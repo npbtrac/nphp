@@ -250,9 +250,8 @@ pub fn build_extension_pieces(
                 .expect("the piece has its routines")
         };
         let find_address = |routine_name: &str| find_symbol(&format!("{routine_name}_ADDRESS"));
-        let find_part = |part_name: &str| {
-            find_symbol(&format!("{part_name}_{}", piece_name.to_uppercase()))
-        };
+        let find_part =
+            |part_name: &str| find_symbol(&format!("{part_name}_{}", piece_name.to_uppercase()));
         pieces_text.push_str(&format!(
             "CompiledPiece {{
     piece_bytes: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{piece_name}.bin\")),

@@ -1111,7 +1111,6 @@ fn create_interpreter<'run>(
         interpreter_key: INTERPRETER_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         #[cfg(nphp_runtime)]
         interpreter_key: 1,
-        #[cfg(not(nphp_runtime))]
         extension_call_place: (0, 0),
         constant_cache_items: vec![None; bytecode_program.constant_site_count as usize],
         eval_host,
@@ -1198,6 +1197,10 @@ pub(crate) struct SharedWorld {
     /// What the extensions keep for the request.
     #[cfg(not(nphp_runtime))]
     extension_store: ExtensionStore,
+    /// Where code from `eval` calls the function of an extension that is
+    /// about to start.
+    #[cfg(nphp_runtime)]
+    pub(crate) noted_call_place: Option<(String, u32)>,
 }
 
 /// What the extensions keep for the request, made when a function first
@@ -1378,6 +1381,8 @@ impl SharedWorld {
             setting_store: SettingStore::create_store(),
             #[cfg(not(nphp_runtime))]
             extension_store: ExtensionStore::default(),
+            #[cfg(nphp_runtime)]
+            noted_call_place: None,
         }
     }
 
@@ -5031,7 +5036,6 @@ struct ScriptInterpreter<'run> {
     null_operand: ValueOperand,
     /// The instruction that calls a function of an extension that may call
     /// the script back: a block, and an index there.
-    #[cfg(not(nphp_runtime))]
     extension_call_place: (usize, usize),
     /// The interpreter that runs this one's code, for code from `eval`.
     eval_host: Option<&'run mut dyn EvalHost>,
@@ -8793,10 +8797,7 @@ impl<'run> ScriptInterpreter<'run> {
                         }
                         LightExit::NotStarted => {}
                     }
-                    #[cfg(not(nphp_runtime))]
-                    {
-                        self.extension_call_place = (block_index, find_next_index!() - 1);
-                    }
+                    self.extension_call_place = (block_index, find_next_index!() - 1);
                     self.call_named(target_slot, callee_slot, argument_slot, named_index)
                 }
                 RunInstruction::GeneralStep(code_instruction) => {
@@ -9266,7 +9267,6 @@ impl<'run> ScriptInterpreter<'run> {
         mut next_index: usize,
     ) -> Result<usize, InstructionFailure> {
         let code_index = next_index - 1;
-        #[cfg(not(nphp_runtime))]
         if matches!(
             code_instruction,
             CodeInstruction::CallExtensionSlots { .. }
@@ -11481,6 +11481,17 @@ impl<'run> ScriptInterpreter<'run> {
         }
         self.flush_to_host()
             .map_err(InstructionFailure::RunStopped)?;
+        // A function of an extension may give a message, then call a
+        // function of the script, which prints: the message comes first,
+        // with the place of the innermost `eval` that calls.
+        #[cfg(nphp_runtime)]
+        if crate::eval_glue::is_extension_function(lower_name)
+            && self.shared_world.borrow().noted_call_place.is_none()
+        {
+            let (block_index, instruction_index) = self.extension_call_place;
+            let call_place = self.find_instruction_place(block_index, instruction_index);
+            self.shared_world.borrow_mut().noted_call_place = Some(call_place);
+        }
         let eval_host = self
             .eval_host
             .as_mut()
@@ -14770,7 +14781,7 @@ impl<'run> ScriptInterpreter<'run> {
             // A function that an extension's function called: the compiled
             // program marks its frame (`runtime/extension_place.rs`).
             #[cfg(nphp_runtime)]
-            if let Some(marked_text) = call_text.strip_prefix('\u{1}')
+            while let Some(marked_text) = call_text.strip_prefix('\u{1}')
                 && let Some((inner_text, outer_text)) = marked_text.split_once('\u{1}')
             {
                 fatal_report

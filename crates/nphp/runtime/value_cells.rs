@@ -29,6 +29,17 @@ pub const FEW_ARGUMENTS_KIND: u8 = 10;
 /// Around the frame of a call `call_user_func` made with values given by
 /// name, in a message: its own frame follows (PHP shows both).
 pub const USER_CALL_MARK: u8 = 1;
+
+/// The frames of a failed call: those that have [`USER_CALL_MARK`] already,
+/// and the last, which has no mark yet.
+#[cold]
+pub fn split_marked_frames(frame_bytes: &[u8]) -> (&[u8], &[u8]) {
+    match frame_bytes.iter().rposition(|&frame_byte| frame_byte == USER_CALL_MARK) {
+        Some(mark_offset) => frame_bytes.split_at(mark_offset + 1),
+        None => (&[], frame_bytes),
+    }
+}
+
 /// Not a failure: `exit` ends the script. Whether it gives an exit
 /// status (1 byte), the status, then the address and the length of the
 /// text to print follow (8 bytes each).

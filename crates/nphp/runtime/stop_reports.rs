@@ -272,21 +272,20 @@ pub unsafe extern "C" fn nphp_report_stop(
         };
         if !frame_text.is_empty() {
             let stop_place = (!place_record.is_null()).then_some((stop_part, stop_line));
-            // `call_user_func` with names made the call: its frame too.
-            let frame_text = match frame_text.strip_prefix(&[USER_CALL_MARK]) {
-                Some(marked_text) => {
-                    let inner_length = marked_text
-                        .iter()
-                        .position(|&frame_byte| frame_byte == USER_CALL_MARK)
-                        .unwrap_or(marked_text.len());
-                    write_frame_head(output_writer, frame_count, None);
-                    output_writer.write_bytes(&marked_text[..inner_length]);
-                    output_writer.write_bytes(b"\n");
-                    frame_count += 1;
-                    marked_text.get(inner_length + 1..).unwrap_or_default()
-                }
-                None => frame_text,
-            };
+            let mut frame_text = frame_text;
+            // `call_user_func` with names made the call, or a function of an
+            // extension: its frame too.
+            while let Some(marked_text) = frame_text.strip_prefix(&[USER_CALL_MARK]) {
+                let inner_length = marked_text
+                    .iter()
+                    .position(|&frame_byte| frame_byte == USER_CALL_MARK)
+                    .unwrap_or(marked_text.len());
+                write_frame_head(output_writer, frame_count, None);
+                output_writer.write_bytes(&marked_text[..inner_length]);
+                output_writer.write_bytes(b"\n");
+                frame_count += 1;
+                frame_text = marked_text.get(inner_length + 1..).unwrap_or_default();
+            }
             write_frame_head(output_writer, frame_count, stop_place);
             output_writer.write_bytes(frame_text);
             output_writer.write_bytes(b"\n");

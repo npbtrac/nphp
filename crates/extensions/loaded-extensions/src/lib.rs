@@ -70,14 +70,21 @@ fn list_extension_names(function_call: &mut FunctionCall<'_, ()>) -> FunctionRes
 
 /// `extension_loaded($extension)`: in any case.
 fn check_extension_loaded(function_call: &mut FunctionCall<'_, ()>) -> FunctionResult {
-    let is_loaded = find_extension(function_call).is_some();
+    let is_loaded = find_extension(function_call, function_call.read_text(0)).is_some();
     Ok(is_loaded.into())
 }
 
 /// `get_extension_funcs($extension)`: `false` for an extension there
-/// isn't, and for one with no function.
+/// isn't, and for one with no function. The core has a second name here,
+/// `zend`, which `extension_loaded` doesn't know.
 fn list_extension_functions(function_call: &mut FunctionCall<'_, ()>) -> FunctionResult {
-    let Some(loaded_extension) = find_extension(function_call) else {
+    let given_name = function_call.read_text(0);
+    let extension_name = if given_name.eq_ignore_ascii_case(b"zend") {
+        b"Core"
+    } else {
+        given_name
+    };
+    let Some(loaded_extension) = find_extension(function_call, extension_name) else {
         return Ok(GivenValue::BooleanValue(false));
     };
     if loaded_extension.function_names.is_empty() {
@@ -91,9 +98,11 @@ fn list_extension_functions(function_call: &mut FunctionCall<'_, ()>) -> Functio
     Ok(name_list.into())
 }
 
-/// The extension the call's first value names.
-fn find_extension(function_call: &FunctionCall<'_, ()>) -> Option<&'static LoadedExtension> {
-    let extension_name = function_call.read_text(0);
+/// The extension of this name, in any case.
+fn find_extension(
+    function_call: &FunctionCall<'_, ()>,
+    extension_name: &[u8],
+) -> Option<&'static LoadedExtension> {
     function_call
         .list_extensions()
         .iter()

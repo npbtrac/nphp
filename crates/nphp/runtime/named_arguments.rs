@@ -24,7 +24,7 @@ use crate::php_messages::{NoticeList, write_call_frame, write_lossy_path, write_
 use crate::text_heap::TextBlock;
 use crate::named_calls::{LeftValues, PLACE_CELL_COUNT, NameList, NamedState, write_user_call};
 use crate::value_cells::{
-    BEGUN_REPORT_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, USER_CALL_MARK,
+    BEGUN_REPORT_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, USER_CALL_MARK, split_marked_frames,
     ValueCell, allocate_uncounted, append_frame_text, find_stop_kind, keep_notices, read_tag,
     release_uncounted, view_cell, write_failure, write_message, write_stop,
 };
@@ -669,6 +669,8 @@ pub unsafe extern "C" fn nphp_mark_user_call(named_state: *const NamedState, mes
         let marked_length = write_stop(*copy_start, |message_writer| {
             message_writer.write_bytes(text_head)?;
             message_writer.write_bytes(text_tail)?;
+            let (marked_frames, frame_bytes) = split_marked_frames(frame_bytes);
+            message_writer.write_bytes(marked_frames)?;
             message_writer.write_bytes(&[USER_CALL_MARK])?;
             message_writer.write_bytes(frame_bytes)?;
             message_writer.write_bytes(&[USER_CALL_MARK])?;

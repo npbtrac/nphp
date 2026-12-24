@@ -32,7 +32,7 @@ use crate::function_names::{find_function_record, find_table_function, find_tabl
 use crate::named_arguments::check_required_arguments;
 use crate::native_layout::{
     DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS,
-    EVAL_STATE_ADDRESS,
+    EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS,
     FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, ARRAY_TAG, TEXT_TAG, UNSET_TAG,
 };
 use crate::php_messages::{ReportHead, ThrownClass, write_fatal_report, write_lossy_path};
@@ -431,6 +431,13 @@ impl EvalHost for CompiledHost {
         // Safety: the field is in the program's memory, which this one
         // thread reads and writes.
         let saved_rule = unsafe { rule_field.replace(call_rule as u64) };
+        let noted_place = find_eval_state().shared_world.borrow_mut().noted_call_place.take();
+        let spot_record = noted_place.map(|(call_path, call_line)| create_spot_record(&call_path, call_line));
+        let spot_field = EVAL_SPOT_ADDRESS as *mut u64;
+        // Safety: as above; the record stays until the call is over.
+        let saved_spot = unsafe {
+            spot_field.replace(spot_record.as_ref().map_or(0, |record_words| record_words.as_ptr() as u64))
+        };
         // Safety: the compiled code gave its entrance for calls by name
         // in the links; the number is one of the script's functions, and
         // the cells live until after the call (no borrow of this piece's
@@ -451,7 +458,11 @@ impl EvalHost for CompiledHost {
             }
         };
         // Safety: as above.
-        unsafe { *rule_field = saved_rule };
+        unsafe {
+            *rule_field = saved_rule;
+            *spot_field = saved_spot;
+        }
+        drop(spot_record);
         release_cells(&mut argument_cells);
         // Safety: the table is the program's, and the number was found in
         // it.
@@ -489,6 +500,32 @@ impl EvalHost for CompiledHost {
         });
         message_items
     }
+}
+
+/// Whether the program's function of this name (in lower case) is one of
+/// an extension.
+pub fn is_extension_function(lower_name: &[u8]) -> bool {
+    // Safety: the table is the program's, and the number was found in it.
+    find_script_function(lower_name)
+        .and_then(|function_number| unsafe {
+            find_function_record(find_links().function_table, function_number)
+        })
+        .is_some_and(|function_record| function_record.is_extension())
+}
+
+/// The record of a place in code from `eval`, as nphp writes one for the
+/// program's own (`runtime/stop_reports.rs`): the line, the length of the
+/// path, 8 bytes for no copied call, the path.
+fn create_spot_record(call_path: &str, call_line: u32) -> Vec<u64> {
+    let mut record_words = Vec::with_capacity(2 + call_path.len().div_ceil(8));
+    record_words.push(u64::from(call_line) | (call_path.len() as u64) << 32);
+    record_words.push(0);
+    for path_part in call_path.as_bytes().chunks(8) {
+        let mut word_bytes = [0; 8];
+        word_bytes[..path_part.len()].copy_from_slice(path_part);
+        record_words.push(u64::from_le_bytes(word_bytes));
+    }
+    record_words
 }
 
 /// The error a function of an extension left at [`MESSAGE_ADDRESS`]

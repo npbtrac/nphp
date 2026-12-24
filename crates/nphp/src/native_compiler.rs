@@ -11403,7 +11403,11 @@ fn write_elf_file(
                 let (value_bytes, code_bytes) = compiled_piece.split_parts();
                 [
                     (value_bytes, compiled_piece.piece_address, READ_FLAG),
-                    (code_bytes, compiled_piece.code_address, READ_FLAG | RUN_FLAG),
+                    (
+                        code_bytes,
+                        compiled_piece.code_address,
+                        READ_FLAG | RUN_FLAG,
+                    ),
                 ]
             }),
     )
