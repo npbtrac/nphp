@@ -9499,7 +9499,7 @@ fn find_condition_code(comparison_operator: ComparisonOperator) -> u8 {
 
 /// The temporary slots of a block's frame that never hold a string or
 /// an array, by index: every instruction that writes one, in every block
-/// of that frame, gives a number or `true` or `false` (`+`, a
+/// of that frame, gives a number or `true` or `false` (`+` of a number, a
 /// comparison, `!`, `rand()`, `count()`, `(int)`), and none may write
 /// any slot.
 fn find_text_free_slots(bytecode_program: &BytecodeProgram, block_index: usize) -> Vec<bool> {
@@ -9549,7 +9549,71 @@ fn find_text_free_slots(bytecode_program: &BytecodeProgram, block_index: usize) 
             text_free_items[slot_index as usize] = false;
         }
     }
-    text_free_items
+    // What arithmetic gives depends on its values, which may be what
+    // other arithmetic gave: again until nothing changes.
+    for _ in 0..MAX_NUMBER_PASSES {
+        let mut has_change = false;
+        for code_block in bytecode_program
+            .block_items
+            .iter()
+            .filter(|code_block| code_block.frame_index == frame_index)
+        {
+            for &code_instruction in &code_block.instruction_items {
+                if let CodeInstruction::ArithmeticValue { target_slot, .. } = code_instruction
+                    && text_free_items.get(target_slot as usize) == Some(&true)
+                    && !gives_only_numbers(bytecode_program, code_instruction, &text_free_items)
+                {
+                    text_free_items[target_slot as usize] = false;
+                    has_change = true;
+                }
+            }
+        }
+        if !has_change {
+            return text_free_items;
+        }
+    }
+    Vec::new()
+}
+
+/// How many times [`find_text_free_slots`] looks at a frame's arithmetic,
+/// at most: each time for the values one more step gives.
+const MAX_NUMBER_PASSES: usize = 8;
+
+/// Whether arithmetic gives a number whatever its values are: `+` of two
+/// arrays is an array, and `&`, `|`, `^` of two strings and `~` of one a
+/// string. `text_free_items` are the slots known to hold neither.
+fn gives_only_numbers(
+    bytecode_program: &BytecodeProgram,
+    code_instruction: CodeInstruction,
+    text_free_items: &[bool],
+) -> bool {
+    let CodeInstruction::ArithmeticValue {
+        arithmetic_operator,
+        left_operand,
+        right_operand,
+        ..
+    } = code_instruction
+    else {
+        return false;
+    };
+    let is_plain = |value_operand: ValueOperand| match value_operand {
+        ValueOperand::ConstantValue(_) => true,
+        ValueOperand::SlotValue(slot_index) => {
+            text_free_items.get(slot_index as usize) == Some(&true)
+        }
+        ValueOperand::ConstantItem(constant_index) => !matches!(
+            bytecode_program.constant_items.get(constant_index as usize),
+            None | Some(ScriptConstant::TextBytes(_) | ScriptConstant::ArrayItems(_))
+        ),
+    };
+    match arithmetic_operator {
+        ArithmeticOperator::AddOperator
+        | ArithmeticOperator::BitAndOperator
+        | ArithmeticOperator::BitOrOperator
+        | ArithmeticOperator::BitXorOperator => is_plain(left_operand) || is_plain(right_operand),
+        ArithmeticOperator::BitNotOperator => is_plain(left_operand),
+        _ => true,
+    }
 }
 
 /// The temporary slots of a block's frame that every instruction writing

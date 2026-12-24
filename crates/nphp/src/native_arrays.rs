@@ -48,7 +48,7 @@ const SWAPPED_BLOCK_SIZE: u8 = 64;
 /// The most values of a list that [`NativeCompiler::emit_list_refill`]
 /// writes itself, and the most it looks at to let go of them.
 const MOST_WRITTEN_VALUES: usize = 4;
-const MOST_SCANNED_VALUES: u8 = 8;
+const MOST_SCANNED_VALUES: u8 = 16;
 
 /// A loop whose turn is one step on a list, as
 /// `for (...; $key < <limit>; $key++) { $list[] = $other + $key; }` or
