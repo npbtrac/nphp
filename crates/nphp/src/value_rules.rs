@@ -4485,7 +4485,11 @@ pub fn count_items(
             OperationFailure::UnsupportedArgument(
                 create_spot(1, "value"),
                 "Countable|array",
-                find_type_name(counted_view),
+                match counted_view {
+                    ValueView::BooleanValue(true) => "true",
+                    ValueView::BooleanValue(false) => "false",
+                    _ => find_type_name(counted_view),
+                },
             ),
         ));
     };

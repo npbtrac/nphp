@@ -2060,3 +2060,62 @@ Stack trace:
         );
     }
 }
+
+/// Values that a loop keeps in the processor's registers, and steps it does
+/// two at a time, still show in the stack trace of a call it copied.
+#[test]
+fn show_values_of_loops() {
+    for (test_name, script_text, output_text) in [
+        (
+            "loop-list",
+            r#"<?php
+const BASE_NUMBER = 7;
+function grow_sum($some_number, $base_number = BASE_NUMBER * 2, $number_pair = [1, 2]) {
+    $number_pair[] = $some_number;
+    return $some_number % (3 - $base_number + $number_pair[0] + 2 * count($number_pair)) + $base_number;
+}
+$total_sum = 0;
+for ($turn_index = 0; $turn_index < 9; $turn_index++) {
+    $total_sum += grow_sum($turn_index * 3) + grow_sum($turn_index + 1, $turn_index + 5);
+    echo $total_sum, "\n";
+}"#,
+            r#"20
+45
+68
+91
+114
+
+Fatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:5
+Stack trace:
+#0 ROOT/main.php(9): grow_sum(6, 10)
+#1 {main}
+  thrown in ROOT/main.php on line 5
+"#,
+        ),
+        (
+            "loop-registers",
+            r#"<?php
+function divide_step($left_number, $right_number, $added_number = 1) {
+    return $left_number % ($right_number - 4) + $added_number;
+}
+$total_sum = 0;
+for ($turn_index = 0; $turn_index < 9; $turn_index++) {
+    $total_sum += divide_step($turn_index * 5 + 2, $turn_index + 1, added_number: $turn_index - 7);
+}
+echo $total_sum;"#,
+            r#"
+Fatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(7): divide_step(17, 4, -4)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+"#,
+        ),
+    ] {
+        check_answer(
+            test_name,
+            &[("main.php", script_text)],
+            (FAILURE_EXIT_CODE, output_text, ""),
+        );
+    }
+}
