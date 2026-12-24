@@ -71,11 +71,11 @@ other programs running (a browser, an editor), against PHP 8.5.14 run as
 | `script-overall.php` | 4,990 ms, 17,208 KiB | 2,098 ms (42.0%), 2,675 KiB (15.5%) | 918 ms (18.4%), 531 KiB (3.1%) |
 
 `script-epic-19.php` is not in the table: it was measured in a cloud
-container, not on the i5-10400. With PHP 8.5.13 there it takes 273 ms
-interpreted, 39.1% of PHP's 699 ms, and 106 ms compiled (15.1%), with
-2,484 KiB (10.6%) and 393 KiB (1.7%) of memory: below every limit
-(`php_comparison_test`, 3 rounds, Dec 24, 2026, after story 1 of epic
-19). The table's row of `script-overall.php` is from before epic 19's
+container, not on the i5-10400. With PHP 8.5.13 there it takes 358 ms
+interpreted, 38.4% of PHP's 932 ms, and 154 ms compiled (16.5%), with
+2,544 KiB (10.9%) and 429 KiB (1.8%) of memory: below every limit
+(`php_comparison_test`, 3 rounds, Dec 24, 2026, after stories 1 and 6 of
+epic 19). The table's row of `script-overall.php` is from before epic 19's
 lines were in it. In that container the script met every limit too, but
 PHP needs four times as long there for the scripts that print in each
 turn, so their shares there say little.
@@ -1561,37 +1561,43 @@ and reading a character saved registers that only an element needs
 
 ### Epic 19: functions (`comparison/parts-epic-19/`)
 
-Measured on Dec 23, 2026, after stories 1 and 6 of epic 19 (#129), in a
+Measured on Dec 24, 2026, after stories 1 and 6 of epic 19 (#129), in a
 cloud container of 4 processors against PHP 8.5.13 of the pinned image
 (`php -n`), 10 rounds each: PHP holds more memory there than on the
-machine of the other tables, so compare the shares, not the times.
+machine of the other tables, so compare the shares, not the times. Every
+part meets every goal; the nearest is `worked-defaults.php` interpreted.
 
-| Part | PHP | Interpreter mode | Compiler mode | Goals |
-|---|---|---|---|---|
-| default values written in the script (`default-values.php`) | 85.5 ms, 23,364 KiB | 25.4 ms (29.7%), 2,650 KiB (11.3%) | 4.2 ms (4.9%), 116 KiB (0.5%) | met |
-| values given by name (`named-arguments.php`) | 207 ms, 23,356 KiB | 63.7 ms (30.8%), 2,790 KiB (11.9%) | 34.4 ms (16.7%), 124 KiB (0.5%) | met |
-| functions declared in some runs (`conditional-functions.php`) | 86.0 ms, 23,242 KiB | 25.8 ms (30.0%), 2,780 KiB (12.0%) | 4.9 ms (5.7%), 276 KiB (1.2%) | met |
-| functions with a body in each branch (`chosen-functions.php`) | 122 ms, 23,232 KiB | 63.7 ms (**52.3%**), 2,876 KiB (12.4%) | 28.9 ms (23.7%), 320 KiB (1.4%) | interpreted time missed, compiled at the edge |
-| values given by name in calls by name (`found-names.php`) | 257 ms, 23,242 KiB | 179 ms (**69.7%**), 3,098 KiB (13.3%) | 119 ms (**46.2%**), 452 KiB (1.9%) | interpreted time missed, compiled time missed |
-| default values that are worked out (`worked-defaults.php`) | 138 ms, 23,306 KiB | 159 ms (**115.4%**), 2,826 KiB (12.1%) | 68.5 ms (**49.7%**), 406 KiB (1.7%) | interpreted time missed, compiled time missed |
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| default values written in the script (`default-values.php`) | 90.5 ms, 23,320 KiB | 19.4 ms (21.5%), 2,016 KiB (8.6%) | 4.5 ms (5.0%), 124 KiB (0.5%) |
+| values given by name (`named-arguments.php`) | 207.8 ms, 23,380 KiB | 54.7 ms (26.3%), 2,160 KiB (9.2%) | 29.7 ms (14.3%), 132 KiB (0.6%) |
+| values given by name in calls by name (`found-names.php`) | 266.2 ms, 23,358 KiB | 103.4 ms (38.8%), 2,212 KiB (9.5%) | 44.4 ms (16.7%), 344 KiB (1.5%) |
+| default values that are worked out (`worked-defaults.php`) | 138.1 ms, 23,440 KiB | 57.3 ms (41.5%), 2,160 KiB (9.2%) | 23.3 ms (16.9%), 348 KiB (1.5%) |
+| functions declared in some runs (`conditional-functions.php`) | 91.5 ms, 23,368 KiB | 22.9 ms (25.0%), 2,096 KiB (9.0%) | 5.2 ms (5.7%), 280 KiB (1.2%) |
+| functions with a body in each branch (`chosen-functions.php`) | 125.1 ms, 23,364 KiB | 42.0 ms (33.6%), 2,100 KiB (9.0%) | 22.2 ms (17.7%), 268 KiB (1.1%) |
 
-A second run of `chosen-functions` gave 52.6% and 25.7%. What is left of
-`worked-defaults` is the arrays it makes, fills and frees in every turn
-(#231): the same calls without them take 58% and 13%. `found-names` also
-counts a new array in every turn, and its `call_user_func` with a named
-value is a call that is not copied into its caller.
+Before their own speed work, `found-names.php` took 95.6% interpreted
+and 64.7% compiled, `worked-defaults.php` 138.9% and 56.8%, and
+`chosen-functions.php` 52.3% and 23.7%. What did it:
 
-`script-epic-19.php` has all of these but the last two, which are only
-measured alone until they meet their goals: 363 ms in PHP, 180 ms
-interpreted (49.7%, at the edge), 62.7 ms compiled (17.3%).
+- the body of a function that a call finds by its name, or that
+  `call_user_func` names, is copied where the call is;
+- a default value worked out once is kept while it can't change;
+- a small list is filled, added to and emptied where it is, with no call;
+- a compiled program joins and compares a number of up to four digits one
+  way whatever its sign: half of `chosen-functions`' numbers are below 0
+  and took the long way, after a branch no processor can guess (compiled,
+  from 23.3% to 17.5%).
 
-Against the build before epic 19, in turn, 25 rounds each: interpreted,
-`typed-returns` takes 5% longer (107 against 102 ms), with as many
-instructions; `recursive-calls`, `inner-returns` and `calls-by-name` take
-as long as before in both modes. Compiled, `recursive-calls` took 6%
-longer for a while, as a larger runtime moved the start of the code: a
-compiled program's code now starts on a multiple of 256 bytes, whatever
-the runtime's size.
+What it cost, against the build before epic 19, in turn, 21 to 25 rounds
+each: interpreted, `numeric-strings`, epic 16's `echo-values` and
+`script-messages` take 3 to 12% longer from one run to the next, with 1
+to 3% more instructions: the compiler keeps the place of the next step of
+the interpreter's own loop on the stack, where it was in a register. All
+still meet their goals. The other parts are level, within what runs vary
+by. The code between two steps of that loop, and of the loop of numbers,
+had also moved across the end of a 64-byte line, which cost `whole-calls`
+5%: `hot_functions.txt` starts both where it doesn't.
 
 The cost of nphp before a script does anything:
 
