@@ -8773,6 +8773,21 @@ impl<'run> ScriptInterpreter<'run> {
                     self.find_script_cells()[global_slot as usize] = source_value;
                     go_next!()
                 }
+                // `$GLOBALS[$name]` of a variable the script names, by a
+                // name worked out: its slot is found by the place kept
+                // for the name.
+                RunInstruction::GeneralStep(CodeInstruction::ReadByName {
+                    target_slot,
+                    name_operand: ValueOperand::SlotValue(name_slot),
+                    frame_index: GLOBAL_FRAME,
+                    is_taken,
+                    ..
+                }) if self.read_global_quickly(target_slot, name_slot, is_taken) => go_next!(),
+                RunInstruction::GeneralStep(CodeInstruction::WriteByName {
+                    name_operand: ValueOperand::SlotValue(name_slot),
+                    source_operand: ValueOperand::SlotValue(source_slot),
+                    frame_index: GLOBAL_FRAME,
+                }) if self.write_global_quickly(name_slot, source_slot) => go_next!(),
                 RunInstruction::GeneralStep(CodeInstruction::UnsetSlot {
                     variable_slot,
                     keeps_room,
@@ -11191,6 +11206,77 @@ impl<'run> ScriptInterpreter<'run> {
         };
         self.write_slot(target_slot, found_value);
         self.check_messages()
+    }
+
+    /// The slot of the script's own variable with the plain name
+    /// `name_bytes`, when this interpreter holds the script's variables
+    /// and all of them are its own: `None` for any other name or scope,
+    /// which the long way finds. The slot found for a name is kept among
+    /// the places of the arrays' own hints (`find_number_hints`), by the
+    /// name's key; a kept slot is only tried, its name compared.
+    #[inline(always)]
+    fn find_global_slot(&self, name_bytes: &[u8]) -> Option<usize> {
+        let script_program = self.script_program;
+        if !self.is_script_scope || script_program.shared_slot_items.is_some() {
+            return None;
+        }
+        let variable_names = &script_program.variable_names;
+        let place_hints = crate::array_items::find_number_hints();
+        let mixed_word = (crate::scope_names::find_text_key(name_bytes)
+            ^ (Rc::as_ptr(variable_names) as u64).rotate_left(29))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let place_hint =
+            &place_hints[(mixed_word >> (64 - place_hints.len().trailing_zeros())) as usize];
+        let hinted_slot = usize::from(place_hint.load(core::sync::atomic::Ordering::Relaxed));
+        if variable_names.has_plain_name(hinted_slot, [&[], &[], name_bytes]) {
+            return Some(hinted_slot);
+        }
+        let variable_slot = variable_names.find_slot_by_bytes(name_bytes)? as usize;
+        if !variable_names.has_plain_name(variable_slot, [&[], &[], name_bytes]) {
+            return None;
+        }
+        place_hint.store(
+            variable_slot.min(usize::from(u16::MAX)) as u16,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        Some(variable_slot)
+    }
+
+    /// `$GLOBALS[$name]` read the quick way, the name a string in
+    /// `name_slot` of a variable with a value: `false`, with nothing
+    /// done, for the long way, which gives PHP's messages.
+    #[inline(never)]
+    fn read_global_quickly(&mut self, target_slot: u32, name_slot: u32, is_taken: bool) -> bool {
+        let ScriptValue::TextString(name_text) = &self.slot_cells[name_slot as usize] else {
+            return false;
+        };
+        let Some(global_slot) = self.find_global_slot(name_text.find_bytes()) else {
+            return false;
+        };
+        let Some(found_value) = copy_or_take(&mut self.find_script_cells()[global_slot], is_taken)
+        else {
+            return false;
+        };
+        self.write_slot(target_slot, found_value);
+        true
+    }
+
+    /// `$GLOBALS[$name] = $value` the quick way, as
+    /// [`Self::read_global_quickly`].
+    #[inline(never)]
+    fn write_global_quickly(&mut self, name_slot: u32, source_slot: u32) -> bool {
+        let ScriptValue::TextString(name_text) = &self.slot_cells[name_slot as usize] else {
+            return false;
+        };
+        let Some(global_slot) = self.find_global_slot(name_text.find_bytes()) else {
+            return false;
+        };
+        let source_value = match &self.slot_cells[source_slot as usize] {
+            ScriptValue::NoValue => return false,
+            source_value => source_value.clone(),
+        };
+        self.find_script_cells()[global_slot] = source_value;
+        true
     }
 
     /// Where the script's own variable named `name_bytes` is, as this
