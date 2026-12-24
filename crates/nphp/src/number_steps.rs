@@ -583,7 +583,6 @@ enum NumberStep {
         second_left: u16,
     },
     AddNumberThenAdd {
-        skips_check: bool,
         first_target: u16,
         left_slot: u16,
         second_target: u16,
@@ -591,7 +590,6 @@ enum NumberStep {
         right_number: i64,
     },
     MultiplyNumberThenAdd {
-        skips_check: bool,
         first_target: u16,
         left_slot: u16,
         second_target: u16,
@@ -599,7 +597,18 @@ enum NumberStep {
         right_number: i64,
     },
     ComputeNumberThenAdd {
-        skips_check: bool,
+        arithmetic_operator: ArithmeticOperator,
+        first_target: u16,
+        left_slot: u16,
+        second_target: u16,
+        second_left: u16,
+        right_number: i64,
+    },
+    /// The three above, with a check between the two steps that what the
+    /// first gives is a whole number ([`NumberStep::CheckSlot`] in place):
+    /// it is one, where this step does both. On its own, so that no other
+    /// step reads how many steps it is.
+    CheckedThenAdd {
         arithmetic_operator: ArithmeticOperator,
         first_target: u16,
         left_slot: u16,
@@ -3032,10 +3041,12 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         _ => None,
     };
     let next_index = step_index + 1;
-    // The same addition, or the one past a check that the result is a
-    // whole number, which it is where the joined step does both.
-    let find_checked_addition = |first_target: u16| {
-        let skips_check = matches!(
+    // An operation with a number, then a check that what it gives is a
+    // whole number, then its addition.
+    let find_checked = |arithmetic_operator: ArithmeticOperator,
+                        [first_target, left_slot]: [u16; 2],
+                        right_number: i64| {
+        let has_check = matches!(
             number_steps.get(next_index),
             Some(&NumberStep::CheckSlot { becomes_float: false, kind_mask, target_slot, source_slot, .. })
                 if kind_mask & WHOLE_KIND_BIT != 0
@@ -3043,8 +3054,15 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                     && source_slot == first_target
         );
         let (second_target, second_left) =
-            find_addition(next_index + usize::from(skips_check), first_target)?;
-        Some((second_target, second_left, skips_check))
+            find_addition(next_index + 1, first_target).filter(|_| has_check)?;
+        Some(NumberStep::CheckedThenAdd {
+            arithmetic_operator,
+            first_target,
+            left_slot,
+            second_target,
+            second_left,
+            right_number,
+        })
     };
     // Where a jump further on goes.
     let find_jump = |jump_index: usize| match *number_steps.get(jump_index)? {
@@ -3395,11 +3413,16 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             left_slot,
             right_number,
         } => {
-            if let Some((second_target, second_left, skips_check)) =
-                find_checked_addition(target_slot)
+            if let Some(checked_step) = find_checked(
+                ArithmeticOperator::AddOperator,
+                [target_slot, left_slot],
+                right_number,
+            ) {
+                checked_step
+            } else if let Some((second_target, second_left)) =
+                find_addition(next_index, target_slot)
             {
                 NumberStep::AddNumberThenAdd {
-                    skips_check,
                     first_target: target_slot,
                     left_slot,
                     second_target,
@@ -3416,9 +3439,15 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             left_slot,
             right_number,
         } => {
-            let (second_target, second_left, skips_check) = find_checked_addition(target_slot)?;
+            if let Some(checked_step) = find_checked(
+                ArithmeticOperator::MultiplyOperator,
+                [target_slot, left_slot],
+                right_number,
+            ) {
+                return Some(checked_step);
+            }
+            let (second_target, second_left) = find_addition(next_index, target_slot)?;
             NumberStep::MultiplyNumberThenAdd {
-                skips_check,
                 first_target: target_slot,
                 left_slot,
                 second_target,
@@ -3432,9 +3461,13 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             left_slot,
             right_number,
         } => {
-            let (second_target, second_left, skips_check) = find_checked_addition(target_slot)?;
+            if let Some(checked_step) =
+                find_checked(arithmetic_operator, [target_slot, left_slot], right_number)
+            {
+                return Some(checked_step);
+            }
+            let (second_target, second_left) = find_addition(next_index, target_slot)?;
             NumberStep::ComputeNumberThenAdd {
-                skips_check,
                 arithmetic_operator,
                 first_target: target_slot,
                 left_slot,
@@ -5401,7 +5434,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
         }
         /// Two joined steps whose first is on a variable and a number.
         macro_rules! number_then_add {
-            ($operator:expr, $slots:expr, $second:expr, $right_number:expr, $compute:expr, $skips_check:expr) => {{
+            ($operator:expr, $slots:expr, $second:expr, $right_number:expr, $compute:expr) => {{
                 let slot_items: [u16; 2] = $slots;
                 let second_slots: [u16; 2] = $second;
                 let right_number: i64 = $right_number;
@@ -5410,8 +5443,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     && let Some(new_number) = $compute(left_number, right_number)
                 {
                     write_whole!(slot_items[0], new_number);
-                    let add_index = step_index + 1 + usize::from($skips_check);
-                    add_then!(new_number, second_slots[0], second_slots[1], add_index);
+                    add_then!(new_number, second_slots[0], second_slots[1], step_index + 1);
                 }
                 unwrap_number!(compute_aside(
                     slot_cells,
@@ -5537,7 +5569,6 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 }
             }
             NumberStep::AddNumberThenAdd {
-                skips_check,
                 first_target,
                 left_slot,
                 second_target,
@@ -5548,11 +5579,9 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 [first_target, left_slot],
                 [second_target, second_left],
                 right_number,
-                i64::checked_add,
-                skips_check
+                i64::checked_add
             ),
             NumberStep::MultiplyNumberThenAdd {
-                skips_check,
                 first_target,
                 left_slot,
                 second_target,
@@ -5563,11 +5592,9 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 [first_target, left_slot],
                 [second_target, second_left],
                 right_number,
-                i64::checked_mul,
-                skips_check
+                i64::checked_mul
             ),
             NumberStep::ComputeNumberThenAdd {
-                skips_check,
                 arithmetic_operator,
                 first_target,
                 left_slot,
@@ -5583,13 +5610,44 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 )) {
                     NumberValue::IntegerNumber(new_number) => {
                         write_whole!(first_target, new_number);
-                        add_then!(
-                            new_number,
-                            second_target,
-                            second_left,
-                            step_index + 1 + usize::from(skips_check)
-                        );
+                        add_then!(new_number, second_target, second_left, step_index + 1);
                     }
+                    NumberValue::FloatNumber(new_float) => write_float!(first_target, new_float),
+                }
+            }
+            NumberStep::CheckedThenAdd {
+                arithmetic_operator,
+                first_target,
+                left_slot,
+                second_target,
+                second_left,
+                right_number,
+            } if IS_WIDE => {
+                let left_number = read_whole!(left_slot);
+                // Most typed functions add or multiply.
+                let new_value = match arithmetic_operator {
+                    ArithmeticOperator::AddOperator => left_number
+                        .checked_add(right_number)
+                        .map(NumberValue::IntegerNumber),
+                    ArithmeticOperator::MultiplyOperator => left_number
+                        .checked_mul(right_number)
+                        .map(NumberValue::IntegerNumber),
+                    _ => None,
+                };
+                let new_value = match new_value {
+                    Some(new_value) => new_value,
+                    None => unwrap_number!(compute_all_integers(
+                        arithmetic_operator,
+                        left_number,
+                        right_number
+                    )),
+                };
+                match new_value {
+                    NumberValue::IntegerNumber(new_number) => {
+                        write_whole!(first_target, new_number);
+                        add_then!(new_number, second_target, second_left, step_index + 2);
+                    }
+                    // On at the check, which refuses it or doesn't.
                     NumberValue::FloatNumber(new_float) => write_float!(first_target, new_float),
                 }
             }
