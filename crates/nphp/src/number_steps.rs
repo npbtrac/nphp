@@ -979,18 +979,28 @@ impl NumberProgramList {
     }
 
     #[inline(always)]
-    fn find_program(&self, block_index: usize, step_items: &[RunInstruction]) -> &NumberProgram {
+    fn find_program(
+        &self,
+        block_index: usize,
+        step_items: &[RunInstruction],
+        switch_items: &[bool],
+    ) -> &NumberProgram {
         if let Some(program_items) = self.program_items.get()
             && let Some(number_program) = program_items.get(block_index).and_then(OnceCell::get)
         {
             return number_program;
         }
-        self.add_program(block_index, step_items)
+        self.add_program(block_index, step_items, switch_items)
     }
 
     #[cold]
     #[inline(never)]
-    fn add_program(&self, block_index: usize, step_items: &[RunInstruction]) -> &NumberProgram {
+    fn add_program(
+        &self,
+        block_index: usize,
+        step_items: &[RunInstruction],
+        switch_items: &[bool],
+    ) -> &NumberProgram {
         let program_items = self
             .program_items
             .get_or_init(|| (0..self.block_count).map(|_| OnceCell::new()).collect());
@@ -998,7 +1008,10 @@ impl NumberProgramList {
             let number_range = find_number_range(step_items).unwrap_or_default();
             let first_index = number_range.start as u32;
             let mut number_steps = number_range
-                .map(|step_index| create_number_step(step_items, step_index, first_index))
+                .map(|step_index| {
+                    find_switch_step(step_items, step_index, first_index, switch_items)
+                        .unwrap_or_else(|| create_number_step(step_items, step_index, first_index))
+                })
                 .collect::<Box<[NumberStep]>>();
             for whole_place in &*self.whole_cast_places {
                 // With the cast after it among the steps.
@@ -1114,6 +1127,42 @@ fn find_slots<const SLOT_COUNT: usize>(slot_items: [u32; SLOT_COUNT]) -> Option<
         *small_slot = u16::try_from(slot_index).ok()?;
     }
     Some(small_slots)
+}
+
+/// Where a look at a function's switch goes, when that can't change any
+/// more: a function that is on stays on, and no other of its name can be
+/// switched on then.
+fn find_switch_step(
+    step_items: &[RunInstruction],
+    step_index: usize,
+    first_index: u32,
+    switch_items: &[bool],
+) -> Option<NumberStep> {
+    let mut look_index = step_index;
+    let on_index = loop {
+        match *step_items.get(look_index)? {
+            RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared {
+                function_index,
+                ..
+            })
+            | RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { function_index })
+                if *switch_items.get(function_index as usize)? =>
+            {
+                break look_index as u32 + 1;
+            }
+            // On to the look at the next function of the name.
+            RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared {
+                target_index,
+                ..
+            }) => {
+                look_index = target_index as usize;
+            }
+            _ => return None,
+        }
+    };
+    Some(NumberStep::GoTo {
+        next_index: on_index.wrapping_sub(first_index),
+    })
 }
 
 /// The [`NumberStep`] of the step at `step_index`, whose indexes are less
@@ -1563,6 +1612,8 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
             | RunInstruction::JumpJoinedText { .. }
             | RunInstruction::JumpTwice { .. }
             | RunInstruction::GeneralStep(CodeInstruction::KeepDefault { .. })
+            | RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared { .. })
+            | RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { .. })
             | RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray { .. })
             | RunInstruction::JumpLoopEnd {
                 is_turning: false,
@@ -4093,8 +4144,16 @@ fn starts_with_numbers(
         }
         has_slow_steps |=
             is_wide_step(&number_step) && !step_items.get(step_index).is_some_and(is_either_step);
+        // A look at a switch is gone once the function is on.
+        let is_look = matches!(
+            step_items.get(step_index),
+            Some(
+                RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared { .. })
+                    | RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { .. })
+            )
+        );
         if number_step == NumberStep::RunAside {
-            aside_count += 1;
+            aside_count += usize::from(!is_look);
         } else {
             number_count += 1;
         }
@@ -4321,6 +4380,8 @@ struct AsideSource<'run> {
     constant_values: &'run [ScriptValue],
     /// The constants the script read before, by their place.
     cached_items: &'run [Option<ScriptValue>],
+    /// Whether each function is switched on.
+    switch_items: &'run [bool],
     /// [`NumberProgram::first_index`].
     first_index: usize,
     /// Whether random numbers come from a seed's row, which no step
@@ -4356,6 +4417,18 @@ fn run_aside_step(
         } => {
             copy_constant_into(slot_cells, constant_values, target_slot, constant_index);
             return (next_index as usize).checked_sub(aside_source.first_index);
+        }
+        // Off when the loop's steps were made ([`find_switch_step`]).
+        RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared {
+            function_index,
+            target_index,
+        }) => {
+            let is_on = *aside_source.switch_items.get(function_index as usize)?;
+            (!is_on, target_index as usize, own_index + 1)
+        }
+        RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { function_index }) => {
+            let is_on = *aside_source.switch_items.get(function_index as usize)?;
+            return is_on.then_some(step_index + 1);
         }
         RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray {
             checked_slot,
@@ -5225,9 +5298,10 @@ pub(super) fn run_number_steps<'run>(
         &[ScriptValue],
         &[Option<ScriptValue>],
     ),
+    switch_items: &[bool],
     start_index: u32,
 ) -> &'run [RunInstruction] {
-    let number_program = program_list.find_program(block_index, step_items);
+    let number_program = program_list.find_program(block_index, step_items, switch_items);
     let turn_steps = if number_program.is_wide {
         turn_number_steps::<true>
     } else {
@@ -5242,6 +5316,7 @@ pub(super) fn run_number_steps<'run>(
             step_items,
             constant_values,
             cached_items,
+            switch_items,
             first_index: number_program.first_index as usize,
             is_seeded: crate::seeded_source::is_seeded(),
         },

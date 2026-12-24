@@ -276,11 +276,8 @@ fn stop_where_php_stops() {
         (
             "exists-php",
             "<?php\necho function_exists('strlen');",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: error: the function strlen() is not supported by nphp yet in main.php on line 2\n",
-            ),
+            // PHP has it: a script that asks must not declare its own.
+            (0, "1", ""),
         ),
         (
             "method",

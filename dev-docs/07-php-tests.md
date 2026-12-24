@@ -135,9 +135,9 @@ After epic 20, story 6 (2026-12-24), with PHP 8.5.14:
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5264 | 81 | 109 | 5074 | 163 |
+| `Zend/tests` | 5427 | 5264 | 82 | 109 | 5073 | 163 |
 | `tests` | 895 | 756 | 55 | 12 | 689 | 139 |
-| `ext/standard/tests` | 3900 | 3236 | 7 | 5 | 3224 | 664 |
+| `ext/standard/tests` | 3900 | 3236 | 7 | 6 | 3223 | 664 |
 | `ext/spl/tests` | 801 | 791 | 0 | 0 | 791 | 10 |
 | `ext/reflection/tests` | 540 | 527 | 0 | 0 | 527 | 13 |
 | `ext/pcre/tests` | 174 | 167 | 0 | 0 | 167 | 7 |
@@ -147,8 +147,10 @@ After epic 20, story 6 (2026-12-24), with PHP 8.5.14:
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
 | `ext/opcache/tests` | 998 | 952 | 11 | 1 | 940 | 46 |
-| **All** | 14029 | 12879 | 154 | 130 | 12595 | 1150 |
+| **All** | 14029 | 12879 | 155 | 131 | 12593 | 1150 |
 
 "PHP passes" is the tests PHP 8.5.14 passes here: passes, differs and
-refused. Hangs and crashes of nphp: none. Before, with PHP 8.5.13, PHP
-passed 12,967 and nphp 149; epic 20, story 6 made 5 more pass.
+refused; how many depends on the machine too (its PHP's extensions, its
+locales): the comparison image's PHP 8.5.13 passed 12,967 before epic 20,
+and nphp 150; epic 20, story 6 made 5 more pass. Hangs and crashes of
+nphp: none.

@@ -146,7 +146,13 @@ fn build_runtime_piece(
     let script_path = output_folder.join(format!("{piece_name}.ld"));
     std::fs::write(
         &script_path,
-        create_linker_script(piece_name, &exported_names[0], piece_address, &used_text),
+        create_linker_script(
+            piece_name,
+            &exported_names[0],
+            piece_address,
+            &used_text,
+            &list_section_names(&library_path),
+        ),
     )
     .expect("OUT_DIR is writable");
     let linked_path = output_folder.join(format!("{piece_name}.elf"));
@@ -189,9 +195,10 @@ fn build_runtime_piece(
 ///
 /// Large tables that few programs read (`link_section = ".far_rodata"`)
 /// come after all the code: before it, they would push the used functions
-/// into another 64 KiB that Linux maps.
+/// into another 64 KiB that Linux maps. So do the tables the compiler made
+/// for functions the list doesn't have ([`list_plain_tables`]).
 ///
-/// They start on a page of 4096 bytes, each on a 64-byte line, the
+/// The used functions start on a page of 4096 bytes, each on a 64-byte line, the
 /// processor's unit of code: otherwise where each starts, and with it its
 /// time, changes with the constants and the functions before it (compiled
 /// `string-joins` took 1% more). Those of the piece for `eval` start on 32
@@ -202,6 +209,7 @@ fn create_linker_script(
     entry_name: &str,
     piece_address: u64,
     used_text: &str,
+    section_names: &[String],
 ) -> String {
     let used_sections: String = list_used_functions(used_text)
         // One marked cold is in a section of another name. Of two with
@@ -225,16 +233,10 @@ fn create_linker_script(
         "eval_runtime" => ("*(.far_rodata.functions)", "*(.far_rodata)"),
         _ => ("", "*(.far_rodata .far_rodata.*)"),
     };
-    // Core's table for floats written with many digits, `..._128`: 10 KiB
-    // few scripts read. The linker has no way to leave a section out, so
-    // the near ones are those with another end.
-    let (plain_tables, power_table) = if piece_name == "native_runtime" {
-        (".rodata.*", "")
+    let (plain_tables, idle_tables) = if piece_name == "native_runtime" {
+        (".rodata.*".to_string(), "")
     } else {
-        (
-            ".rodata.*[!8] .rodata.*[!2]8 .rodata.*[!1]28 .rodata.*[!_]128",
-            "*(.rodata.*_128)",
-        )
+        (list_plain_tables(section_names, used_text), "*(.rodata.*)")
     };
     // The piece for `eval` has many functions, whose ends would leave
     // 9 KiB empty among those an included file takes.
@@ -250,11 +252,62 @@ SECTIONS {{
   .rodata : {{ {used_values}*(.rodata {plain_tables}) {near_tables} *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
   .used_text ALIGN({start_unit}) : SUBALIGN({function_unit}) {{ {used_sections}}}
   .text : {{ *(.text .text.*) }}
-  .far_rodata : {{ {far_tables} {power_table} }}
+  .far_rodata : {{ {far_tables} {idle_tables} }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
 "
     )
+}
+
+/// The names of the sections of a library's object files, each once.
+fn list_section_names(library_path: &Path) -> Vec<String> {
+    let section_output = Command::new("readelf")
+        .args(["--section-headers", "--wide"])
+        .arg(library_path)
+        .output()
+        .expect("readelf runs");
+    let mut found_names = std::collections::HashSet::new();
+    String::from_utf8_lossy(&section_output.stdout)
+        .lines()
+        // `  [ 5] .text.name PROGBITS ...`
+        .filter_map(|section_line| section_line.split_once("] ")?.1.split_whitespace().next())
+        .filter(|section_name| found_names.insert(section_name.to_string()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The sections of the tables that stand before the code: all but those of
+/// functions `used_text` doesn't list, whose code is behind too, and core's
+/// table for floats written with many digits, `..._128`: 10 KiB few scripts
+/// read.
+fn list_plain_tables(section_names: &[String], used_text: &str) -> String {
+    let used_names: std::collections::HashSet<&str> = list_used_functions(used_text)
+        .map(cut_copy_number)
+        .collect();
+    let function_names: std::collections::HashSet<&str> = section_names
+        .iter()
+        .filter_map(|section_name| section_name.strip_prefix(".text."))
+        .map(cut_cold_mark)
+        .collect();
+    section_names
+        .iter()
+        .filter(|section_name| {
+            section_name
+                .strip_prefix(".rodata.")
+                .map(cut_cold_mark)
+                .is_some_and(|table_name| {
+                    let is_idle = function_names.contains(table_name)
+                        && !used_names.contains(cut_copy_number(table_name));
+                    !is_idle && !table_name.ends_with("_128")
+                })
+        })
+        .map(|section_name| format!("{section_name} "))
+        .collect()
+}
+
+/// A section's name without the mark of one for code that seldom runs.
+fn cut_cold_mark(symbol_name: &str) -> &str {
+    symbol_name.strip_prefix("unlikely.").unwrap_or(symbol_name)
 }
 
 /// The names of the routines a piece of the runtime exports.

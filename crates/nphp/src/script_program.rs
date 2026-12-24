@@ -58,8 +58,13 @@ pub struct ScriptProgram {
 /// A function a call or a declaration names.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptFunction {
-    /// The name as the first declaration, or the first call, writes it.
+    /// The name as the declaration writes it, or the first call when no
+    /// file declares it.
     pub function_name: String,
+    /// The name as the script writes it first, when the declaration
+    /// writes it in another way: that of the calls that don't keep their
+    /// own ([`ScriptExpression::CallFunction`]).
+    pub first_name: Option<String>,
     /// What a declaration gives; `None` when no file declares it, so a
     /// call to it stops the script.
     pub function_body: Option<FunctionBody>,
@@ -67,6 +72,32 @@ pub struct ScriptFunction {
     /// worked-out one for a call that names a parameter of it: code that
     /// arrives while the script runs often only declares functions.
     pub is_called: bool,
+    /// The function its calls run, by index: itself, but for a name that
+    /// the script's own file declares at its top level beside other
+    /// declarations, whose calls all run that one.
+    pub call_index: usize,
+    /// Whether something else can take its name before its declaration
+    /// runs: another declaration, code that arrives while the script
+    /// runs, or PHP, whose function has it. Its declaration then looks
+    /// for the name, and a call finds it by its name, when it is not on
+    /// from the start.
+    pub is_contested: bool,
+}
+
+impl ScriptFunction {
+    /// The name as the script writes it first.
+    pub fn find_first_name(&self) -> &str {
+        self.first_name.as_deref().unwrap_or(&self.function_name)
+    }
+
+    /// Whether it exists from the script's start: the script's own file
+    /// declares it, at its top level. Any other exists once its
+    /// declaration has run.
+    pub fn is_on_from_start(&self) -> bool {
+        self.function_body.as_ref().is_some_and(|function_body| {
+            function_body.is_top_level && function_body.file_index == 0
+        })
+    }
 }
 
 /// A declared function: `function name($first, $second) { ... }`.
@@ -75,6 +106,12 @@ pub struct FunctionBody {
     /// The file that declares it, by its index in `file_items` (the
     /// first, when several scopes include that file).
     pub file_index: usize,
+    /// The line of its `function`, which PHP names for it.
+    pub declared_line: u32,
+    /// Whether its declaration is at the top level of its file, outside
+    /// any `if`, loop and function: PHP declares it before the file's
+    /// first statement runs.
+    pub is_top_level: bool,
     /// Its parameters, in order: they are its first variables.
     pub parameter_items: Vec<FunctionParameter>,
     /// Its variables' names, by slot in its own scope.
@@ -148,9 +185,10 @@ pub struct ScriptFile {
     /// The function whose variables the file's are, when an `include`
     /// inside that function includes it; `None` for the script's.
     pub frame_function: Option<usize>,
-    /// The functions the file declares, with their lines: they exist from
-    /// the moment the file's `include` runs (the script's own file's, from
-    /// the start).
+    /// The functions the file declares at its top level, with their lines:
+    /// they exist from the moment the file's `include` runs (the script's
+    /// own file's, from the start). One inside an `if`, a loop or a
+    /// function is a [`ScriptStatement::DeclareFunction`].
     pub declared_function_items: Vec<(usize, u32)>,
     /// What PHP warns about in how the file is written: given each time
     /// the file runs, before its first statement.
@@ -162,6 +200,13 @@ pub struct ScriptFile {
 }
 
 impl ScriptProgram {
+    /// Where a function is declared: its file, by index, and the line;
+    /// `None` when no file declares it.
+    pub fn find_declared_spot(&self, function_index: usize) -> Option<(usize, u32)> {
+        let function_body = self.function_items[function_index].function_body.as_ref()?;
+        Some((function_body.file_index, function_body.declared_line))
+    }
+
     /// Which variables of a scope can lose their values: a function's, or
     /// the script's own.
     #[cfg_attr(nphp_runtime, allow(dead_code))]
@@ -325,6 +370,13 @@ pub enum ScriptStatement {
     /// `continue <levels>;`: goes on with the next turn of the loop that
     /// many levels up.
     ContinueLoop { level_count: u32 },
+    /// `function name() { ... }` inside an `if`, a loop, a `switch` or
+    /// another function: the function exists from the moment this runs.
+    DeclareFunction {
+        function_index: usize,
+        /// The line of `function`.
+        line_number: u32,
+    },
     /// `<label>:`, by the label's number in its file.
     PlaceLabel(usize),
     /// `goto <label>;`.
@@ -668,6 +720,10 @@ pub enum ScriptExpression {
     /// `function_index`, with the values worked out from left to right.
     CallFunction {
         function_index: usize,
+        /// The name as this call writes it, when that is not how the
+        /// script writes it first: PHP names a function that doesn't
+        /// exist as its call does.
+        written_name: Option<Box<str>>,
         argument_items: Vec<ScriptExpression>,
         /// The line of the call's start, where PHP names a failed call.
         line_number: u32,

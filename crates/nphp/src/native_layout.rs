@@ -210,11 +210,16 @@ const _: () =
 pub const EVAL_PARAMETER_FIELD: u32 = KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32;
 pub const EVAL_PARAMETER_ADDRESS: u64 = DATA_ADDRESS + EVAL_PARAMETER_FIELD as u64;
 const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The routine of the piece for `eval` that says where a function code
+/// from `eval` declared is declared; 0 until the first `eval`.
+pub const EVAL_PLACE_FIELD: u32 = EVAL_PARAMETER_FIELD + 8;
+pub const EVAL_PLACE_ADDRESS: u64 = DATA_ADDRESS + EVAL_PLACE_FIELD as u64;
+const _: () = assert!(EVAL_PLACE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The address of the block that keeps the generator of `rand` and
 /// `mt_rand` once the script gave a seed (`src/seeded_source.rs`); 0 when
 /// it gave none.
-pub const SEEDED_STATE_FIELD: u32 = EVAL_PARAMETER_FIELD + 8;
+pub const SEEDED_STATE_FIELD: u32 = EVAL_PLACE_FIELD + 8;
 pub const SEEDED_STATE_ADDRESS: u64 = DATA_ADDRESS + SEEDED_STATE_FIELD as u64;
 /// The address of the routine that calls a number function found by its
 /// name (`runtime/numbers_runtime.rs`), in a program that carries it.

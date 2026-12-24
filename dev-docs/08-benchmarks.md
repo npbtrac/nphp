@@ -59,34 +59,33 @@ other programs running (a browser, an editor), against PHP 8.5.14 run as
 
 | Script | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `script-epic-12.php`, only numbers and loops | 1,038 ms, 16,903 KiB | 286 ms (27.5%), 2,320 KiB (13.7%) | 99.5 ms (9.6%), 157 KiB (0.9%) |
-| `script-epic-12.php` | 2,455 ms, 16,864 KiB | 376 ms (15.3%), 2,423 KiB (14.4%) | 125 ms (5.1%), 227 KiB (1.3%) |
-| `script-epic-12-include.php` (100 files, each included once) | 11.6 ms, 17,131 KiB | 4.00 ms (34.5%), 3,087 KiB (18.0%) | 2.44 ms (21.0%), 1,592 KiB (9.3%) |
-| `script-epic-13.php` | 5,787 ms, 17,031 KiB | 994 ms (17.2%), 2,752 KiB (16.2%) | 532 ms (9.2%), 316 KiB (1.9%) |
-| `script-epic-14.php` | 3,218 ms, 16,977 KiB | 591 ms (18.4%), 2,704 KiB (15.9%) | 239 ms (7.4%), 313 KiB (1.8%) |
-| `script-epic-15.php` | 7,089 ms, 16,985 KiB | 1,187 ms (16.7%), 3,035 KiB (17.9%) | 1,131 ms (16.0%), 1,333 KiB (7.8%) |
-| `script-epic-16.php` | 9,823 ms, 16,971 KiB | 1,630 ms (16.6%), 2,777 KiB (16.4%) | 879 ms (8.9%), 453 KiB (2.7%) |
-| `script-epic-17.php` | 4,274 ms, 17,081 KiB | 1,168 ms (27.3%), 2,861 KiB (16.8%) | 439 ms (10.3%), 488 KiB (2.9%) |
-| `script-epic-18.php` | 2,249 ms, 17,017 KiB | 1,011 ms (45.0%), 2,816 KiB (16.5%) | 476 ms (21.1%), 463 KiB (2.7%) |
-| `script-epic-19.php` | 1,037 ms, 17,072 KiB | 379 ms (36.6%), 2,676 KiB (15.7%) | 160 ms (15.4%), 385 KiB (2.3%) |
-| `script-epic-20.php` | 1,626 ms, 17,121 KiB | 678 ms (41.7%), 2,660 KiB (15.5%) | 302 ms (18.6%), 337 KiB (2.0%) |
-| `script-overall.php` | 6,449 ms, 17,112 KiB | 2,075 ms (32.2%), 2,937 KiB (17.2%) | 1,125 ms (17.4%), 812 KiB (4.7%) |
+| `script-epic-12.php`, only numbers and loops | 1,038 ms, 16,880 KiB | 282 ms (27.2%), 2,319 KiB (13.7%) | 100 ms (9.7%), 157 KiB (0.9%) |
+| `script-epic-12.php` | 2,422 ms, 16,887 KiB | 364 ms (15.0%), 2,440 KiB (14.4%) | 125 ms (5.2%), 228 KiB (1.4%) |
+| `script-epic-12-include.php` (100 files, each included once) | 11.2 ms, 17,119 KiB | 4.06 ms (36.1%), 3,128 KiB (18.3%) | 2.43 ms (21.6%), 1,613 KiB (9.4%) |
+| `script-epic-13.php` | 5,810 ms, 17,035 KiB | 974 ms (16.8%), 2,704 KiB (15.9%) | 531 ms (9.1%), 317 KiB (1.9%) |
+| `script-epic-14.php` | 3,160 ms, 16,983 KiB | 579 ms (18.3%), 2,835 KiB (16.7%) | 223 ms (7.1%), 312 KiB (1.8%) |
+| `script-epic-15.php` | 7,062 ms, 16,917 KiB | 1,219 ms (17.3%), 2,987 KiB (17.7%) | 1,179 ms (16.7%), 1,337 KiB (7.9%) |
+| `script-epic-16.php` | 9,628 ms, 16,907 KiB | 1,604 ms (16.7%), 2,797 KiB (16.5%) | 884 ms (9.2%), 455 KiB (2.7%) |
+| `script-epic-17.php` | 4,288 ms, 17,063 KiB | 1,162 ms (27.1%), 2,880 KiB (16.9%) | 425 ms (9.9%), 488 KiB (2.9%) |
+| `script-epic-18.php` | 2,280 ms, 16,979 KiB | 999 ms (43.8%), 2,711 KiB (16.0%) | 457 ms (20.1%), 445 KiB (2.6%) |
+| `script-epic-19.php` | 1,286 ms, 17,055 KiB | 440 ms (34.2%), 2,665 KiB (15.6%) | 222 ms (17.2%), 445 KiB (2.6%) |
+| `script-epic-20.php` | 1,645 ms, 17,060 KiB | 670 ms (40.7%), 2,617 KiB (15.3%) | 309 ms (18.8%), 340 KiB (2.0%) |
+| `script-overall.php` | 6,614 ms, 17,076 KiB | 2,070 ms (31.3%), 2,900 KiB (17.0%) | 1,140 ms (17.2%), 821 KiB (4.8%) |
 
 Measured by `php_comparison_test` (3 rounds) on the i5-10400 on Dec 24,
-2026, against PHP 8.5.14, after epic 18's story 3, epic 19's story 1 and
-epic 20's story 6: every script meets its four limits. The nearest are
-`script-epic-18.php` (45.0% of PHP's time against 50% interpreted, 21.1%
-against 25% compiled) and the memory of `include`, compiled (9.3%
-against 10%).
+2026, against PHP 8.5.14, after epic 18's story 3, epic 19's stories 1
+and 6 and epic 20's story 6: every script meets its four limits. The
+nearest are `script-epic-18.php` (43.8% of PHP's time against 50%
+interpreted, 20.1% against 25% compiled) and the memory of `include`,
+compiled (9.4% against 10%).
 
 Epics 18 and 19 were also measured on other machines, whose shares differ
 (their rounds are below): `script-epic-18.php` takes 43.7% and 20.8% on
-the Xeon after story 3, and `script-epic-19.php` 39.1% and 15.1% in a
-cloud container. In CI's image PHP holds more memory (about 24,700 KiB),
+the Xeon after story 3, and `script-epic-19.php` 38.4% and 16.5% in a
+cloud container after stories 1 and 6. In CI's image PHP holds more memory (about 24,700 KiB),
 so every memory limit has more room there.
 
-Before
-improvement 16.1, `script-epic-16.php` took 5,341 ms in interpreter
+Before improvement 16.1, `script-epic-16.php` took 5,341 ms in interpreter
 mode against PHP's 6,354 ms (84.0%), over its limit, and 2,918 ms
 compiled (45.9%); its lines in `script-overall.php` took it from 2,017
 to 2,894 ms in PHP.
@@ -1569,6 +1568,50 @@ by one for an array before anything else (`error_reporting` 10% slower),
 and reading a character saved registers that only an element needs
 (`string-forms` 13% slower compiled, now 5%).
 
+### Epic 19: functions (`comparison/parts-epic-19/`)
+
+Measured on Dec 24, 2026, after stories 1 and 6 of epic 19 (#129), in a
+cloud container of 4 processors against PHP 8.5.13 of the pinned image
+(`php -n`), 10 rounds each: PHP holds more memory there than on the
+machine of the other tables, so compare the shares, not the times. Every
+part meets every goal; the nearest is `worked-defaults.php` interpreted.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| default values written in the script (`default-values.php`) | 90.5 ms, 23,320 KiB | 19.4 ms (21.5%), 2,016 KiB (8.6%) | 4.5 ms (5.0%), 124 KiB (0.5%) |
+| values given by name (`named-arguments.php`) | 207.8 ms, 23,380 KiB | 54.7 ms (26.3%), 2,160 KiB (9.2%) | 29.7 ms (14.3%), 132 KiB (0.6%) |
+| values given by name in calls by name (`found-names.php`) | 266.2 ms, 23,358 KiB | 103.4 ms (38.8%), 2,212 KiB (9.5%) | 44.4 ms (16.7%), 344 KiB (1.5%) |
+| default values that are worked out (`worked-defaults.php`) | 138.1 ms, 23,440 KiB | 57.3 ms (41.5%), 2,160 KiB (9.2%) | 23.3 ms (16.9%), 348 KiB (1.5%) |
+| functions declared in some runs (`conditional-functions.php`) | 91.5 ms, 23,368 KiB | 22.9 ms (25.0%), 2,096 KiB (9.0%) | 5.2 ms (5.7%), 280 KiB (1.2%) |
+| functions with a body in each branch (`chosen-functions.php`) | 125.1 ms, 23,364 KiB | 42.0 ms (33.6%), 2,100 KiB (9.0%) | 22.2 ms (17.7%), 268 KiB (1.1%) |
+
+Before their own speed work, `found-names.php` took 95.6% interpreted
+and 64.7% compiled, `worked-defaults.php` 138.9% and 56.8%, and
+`chosen-functions.php` 52.3% and 23.7%. What did it:
+
+- the body of a function that a call finds by its name, or that
+  `call_user_func` names, is copied where the call is;
+- a default value worked out once is kept while it can't change;
+- a small list is filled, added to and emptied where it is, with no call;
+- a compiled program joins and compares a number of up to four digits one
+  way whatever its sign: half of `chosen-functions`' numbers are below 0
+  and took the long way, after a branch no processor can guess (compiled,
+  from 23.3% to 17.5%).
+
+What it cost, against the build before epic 19, in turn, 21 to 41 rounds
+each: interpreted, `numeric-strings`, epic 16's `echo-values` and
+`script-messages` take 3 to 12% longer from one run to the next, with 1
+to 3% more instructions: the compiler keeps the place of the next step of
+the interpreter's own loop on the stack, where it was in a register. All
+still meet their goals. Three things were tried and dropped, as they
+didn't take less time: the build profile from before story 6, moving the
+code that shows messages to other cache lines (28 times fewer misses in
+`script-messages`, the same time), and a loop that keeps only the place
+of the step that runs (`numeric-strings` 14% slower). The other parts are level, within what runs vary
+by. The code between two steps of that loop, and of the loop of numbers,
+had also moved across the end of a 64-byte line, which cost `whole-calls`
+5%: `hot_functions.txt` starts both where it doesn't.
+
 The cost of nphp before a script does anything:
 
 | Script | PHP | Interpreter mode | Compiler mode |
@@ -1888,48 +1931,47 @@ on this machine move by, so it is to be watched. `script-overall.php` is
 over 50% and 25% on this machine as before (56.8% and 26.5% before the
 merge); its limits are checked in CI.
 
-### Epic 19: functions (`comparison/parts-epic-19/`)
+#### Epic 19, stories 1 and 6, with story 3 of epic 18
 
-Measured in a cloud container with PHP 8.5.13 on Dec 24, 2026, after
-story 1, 10 rounds each. Every part meets every goal; the nearest is
-`worked-defaults.php` interpreted.
+Story 6 with main merged into it once story 3 of epic 18 (#233) was
+there. Measured on Dec 24, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10
+rounds, in turn.
 
 | Part | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `default-values.php` | 90.6 ms, 23,350 KiB | 19.5 ms (21.5%), 1,992 KiB (8.5%) | 4.3 ms (4.8%), 122 KiB (0.5%) |
-| `named-arguments.php` | 205.6 ms, 23,400 KiB | 53.1 ms (25.8%), 2,136 KiB (9.1%) | 25.9 ms (12.6%), 132 KiB (0.6%) |
-| `found-names.php` | 263.5 ms, 23,316 KiB | 90.2 ms (34.2%), 2,188 KiB (9.4%) | 40.3 ms (15.3%), 348 KiB (1.5%) |
-| `worked-defaults.php` | 145.6 ms, 23,486 KiB | 60.5 ms (41.5%), 2,200 KiB (9.4%) | 21.8 ms (15.0%), 348 KiB (1.5%) |
+| `conditional-functions.php` | 75.9 ms, 24,232 KiB | 19.8 ms (26.0%), 2,032 KiB (8.4%) | 4.0 ms (5.3%), 292 KiB (1.2%) |
+| `chosen-functions.php` | 104 ms, 24,198 KiB | 34.7 ms (33.3%), 1,980 KiB (8.2%) | 18.6 ms (17.9%), 284 KiB (1.2%) |
+| `default-values.php` | 77.8 ms, 24,238 KiB | 16.9 ms (21.8%), 1,896 KiB (7.8%) | 3.7 ms (4.7%), 144 KiB (0.6%) |
+| `named-arguments.php` | 174 ms, 24,312 KiB | 46.5 ms (26.7%), 2,104 KiB (8.7%) | 23.4 ms (13.5%), 148 KiB (0.6%) |
+| `found-names.php` | 223 ms, 24,278 KiB | 90.9 ms (40.8%), 2,096 KiB (8.6%) | 37.0 ms (16.6%), 360 KiB (1.5%) |
+| `worked-defaults.php` | 114 ms, 24,322 KiB | 50.8 ms (44.8%), 2,156 KiB (8.9%) | 18.2 ms (16.1%), 360 KiB (1.5%) |
+| `script-epic-19.php` | 759 ms, 24,392 KiB | 296 ms (39.0%), 2,236 KiB (9.2%) | 118 ms (15.6%), 444 KiB (1.8%) |
+| `script-epic-18.php` | 1,316 ms, 24,314 KiB | 583 ms (44.3%), 2,284 KiB (9.4%) | 273 ms (20.8%), 568 KiB (2.3%) |
+| `script-overall.php` | 2,562 ms, 24,392 KiB | 1,414 ms (55.2%), 2,448 KiB (10.0%) | 650 ms (25.4%), 628 KiB (2.6%) |
 
-Before the last two were made faster, `found-names.php` took 95.6%
-interpreted and 64.7% compiled, and `worked-defaults.php` 138.9% and
-56.8%. What did it: the body of a function that a call finds by its name,
-or that `call_user_func` names, is copied where the call is; a default
-value worked out once is kept while it can't change; and a small list is
-filled, added to and emptied where it is, with no call.
-
-What it cost: against main's build, `table-labels.php` runs 4% more
-instructions interpreted, with times that are level within what runs
-vary by.
+Every part of epic 19 is below its goals, and so is each of epic 18's
+eight with this build: the nearest are `table-labels.php` (48.1%) and
+`nested-arrays.php` (46.9%) interpreted, and `nested-arrays.php` (22.6%)
+compiled, where story 3 alone had 48.6%, 46.5% and 22.7%.
+`script-overall.php` is over 50% and 25% on this machine, as it is on
+main (56.7% and 25.8%); its limits are checked in CI, whose PHP takes
+four times as long for that script.
 
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
 Measured on Dec 24, 2026 with `compare_parts.py`, 5 rounds, on the
-i5-10400, against PHP 8.5.14, after the merge of epic 19's story 1 and
-epic 18's story 3. Every part and all scripts meet the four goals.
+i5-10400, against PHP 8.5.14, after the merge of epic 19's stories 1 and
+6 and epic 18's story 3. Every part meets the four goals, and so do the
+scripts ("Whole scripts" above).
 
 | Part | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `intdiv`, `abs` (`whole-division.php`) | 142 ms, 16,984 KiB | 53.9 ms (37.9%), 2,052 KiB (12.1%) | 17.7 ms (12.4%), 132 KiB (0.8%) |
-| `round`, `floor`, `ceil`, `sqrt` (`number-rounding.php`) | 371 ms, 16,976 KiB | 122 ms (33.0%), 2,180 KiB (12.8%) | 51.0 ms (13.7%), 264 KiB (1.6%) |
-| `min`, `max` (`least-greatest.php`) | 222 ms, 16,884 KiB | 103 ms (46.3%), 2,124 KiB (12.6%) | 39.6 ms (17.9%), 260 KiB (1.5%) |
-| `exp`, `log`, `pow`, `fmod`, `hypot` (`float-functions.php`) | 337 ms, 17,128 KiB | 157 ms (46.7%), 2,232 KiB (13.0%) | 78.6 ms (23.3%), 284 KiB (1.7%) |
-| `dechex`, `hexdec`, `base_convert` (`number-bases.php`) | 402 ms, 16,960 KiB | 132 ms (32.8%), 2,176 KiB (12.8%) | 87.0 ms (21.6%), 204 KiB (1.2%) |
-| `mt_srand`, `mt_rand`, `rand` (`seeded-numbers.php`) | 126 ms, 16,812 KiB | 44.1 ms (35.0%), 2,276 KiB (13.5%) | 13.9 ms (11.0%), 268 KiB (1.6%) |
-| `script-epic-20.php` | 1,646 ms, 17,140 KiB | 668 ms (40.6%), 2,332 KiB (13.6%) | 308 ms (18.7%), 332 KiB (1.9%) |
-| `script-overall.php` | 5,166 ms, 17,124 KiB | 2,069 ms (40.1%), 2,668 KiB (15.6%) | 1,086 ms (21.0%), 812 KiB (4.7%) |
-| `script-epic-18.php` | 2,292 ms, 16,964 KiB | 1,010 ms (44.1%), 2,544 KiB (15.0%) | 461 ms (20.1%), 416 KiB (2.5%) |
-| `script-epic-19.php` | 1,018 ms, 17,024 KiB | 361 ms (35.5%), 2,384 KiB (14.0%) | 158 ms (15.6%), 376 KiB (2.2%) |
+| `intdiv`, `abs` (`whole-division.php`) | 140 ms, 16,916 KiB | 53.1 ms (37.9%), 2,092 KiB (12.4%) | 17.1 ms (12.2%), 136 KiB (0.8%) |
+| `round`, `floor`, `ceil`, `sqrt` (`number-rounding.php`) | 389 ms, 16,944 KiB | 118 ms (30.2%), 2,196 KiB (13.0%) | 49.1 ms (12.6%), 292 KiB (1.7%) |
+| `min`, `max` (`least-greatest.php`) | 223 ms, 16,872 KiB | 99.6 ms (44.8%), 2,084 KiB (12.4%) | 41.0 ms (18.4%), 292 KiB (1.7%) |
+| `exp`, `log`, `pow`, `fmod`, `hypot` (`float-functions.php`) | 345 ms, 17,076 KiB | 158 ms (46.0%), 2,232 KiB (13.1%) | 78.9 ms (22.9%), 288 KiB (1.7%) |
+| `dechex`, `hexdec`, `base_convert` (`number-bases.php`) | 397 ms, 16,920 KiB | 132 ms (33.1%), 2,156 KiB (12.7%) | 84.5 ms (21.3%), 204 KiB (1.2%) |
+| `mt_srand`, `mt_rand`, `rand` (`seeded-numbers.php`) | 124 ms, 16,856 KiB | 43.9 ms (35.3%), 2,196 KiB (13.0%) | 12.3 ms (9.8%), 296 KiB (1.8%) |
 
 What brought them there, with no cache:
 
@@ -1946,12 +1988,15 @@ What brought them there, with no cache:
   (`mark_number_loops`).
 
 **Memory of a compiled program that includes files**
-(`script-epic-12-include.php`): 1,600 KiB, 9.4% of PHP's. Linux maps a
+(`script-epic-12-include.php`): 1,613 KiB, 9.4% of PHP's. Linux maps a
 program's file 64 KiB at a time around each page it touches, so what
 counts is how many such pieces hold something the program needs:
 
 - tables few programs read stand behind the code (`.far_rodata`, and
-  core's table for floats of many digits);
+  core's table for floats of many digits), and so do the tables the
+  compiler makes for functions whose code is there;
+- a function an included file declares is looked for among PHP's names
+  only when the compiler found that PHP has one of that name;
 - a function the compiler numbers (`....2903`) is found in
   `used_runtime_functions.txt` whatever its number;
 - the functions of the piece for `eval` start on 32 bytes, not 64;
@@ -1963,7 +2008,7 @@ Measure it as the comparison test does (`VmHWM`, `compare_parts.py`'s
 counts pages there in batches.
 
 Of the older parts, interpreted, against main's build in turn for 15
-rounds: `random-numbers` takes 22% longer (24.5 for 20.1 ms, 15.0% of
+rounds (before the merge of epic 19's story 6): `random-numbers` takes 22% longer (24.5 for 20.1 ms, 15.0% of
 PHP's time), `for-loops` 4%, `if-branches` the same, and
 `typed-returns` 16% less.
 
@@ -1973,9 +2018,9 @@ Ordered by how far each part is from its goal, or by how much it would
 bring to every script.
 
 0. **Epic 20's functions on numbers.** All goals are met. The nearest
-   are compiled `float-functions` (23.3%; the functions themselves,
+   are compiled `float-functions` (22.9%; the functions themselves,
    which follow glibc's steps for PHP's last bit, take most of it) and,
-   interpreted, `float-functions` (46.7%) and `least-greatest` (46.3%).
+   interpreted, `float-functions` (46.0%) and `least-greatest` (44.8%).
 0. **Epic 17's parts.** Improvement 17.1 has to be measured on the
    i5-10400 first: by its estimate every part meets the interpreted
    goal, four of them within 5 points (`number-forms`, `value-choices`,
