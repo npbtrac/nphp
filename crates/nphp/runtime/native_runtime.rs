@@ -1400,20 +1400,29 @@ unsafe fn open_text_slowly(container_cell: *mut ValueCell, key_payload: u64) -> 
         if let Some(&first_byte) = key_bytes.first()
             && !first_byte.is_ascii_digit()
             && first_byte != b'-'
-            && let Some(found_item) = array_value.find_own_text(key_bytes)
+            && let Some(found_item) = array_value.search_own_text(key_bytes)
         {
             let item_address = match found_item {
-                Some(item_address) => item_address.as_ptr(),
-                None => {
-                    let Ok(place_index) = array_value.insert_item(
-                        ArrayKey::TextKey(key_bytes),
-                        Some(KeyText::share_block(text_block)),
-                        ItemValue::NULL_VALUE,
-                    ) else {
-                        return 0;
-                    };
-                    array_value.find_place_mut(place_index) as *mut ItemValue
-                }
+                Ok(item_address) => item_address.as_ptr(),
+                // With what the search knows of the key: no second hash
+                // and no second walk.
+                Err(missed_key) => match array_value.add_missed_text(
+                    missed_key,
+                    KeyText::share_block(text_block),
+                    ItemValue::NULL_VALUE,
+                ) {
+                    Ok(item_address) => item_address.as_ptr(),
+                    Err((key_text, item_value)) => {
+                        let Ok(place_index) = array_value.insert_item(
+                            ArrayKey::TextKey(key_bytes),
+                            Some(key_text),
+                            item_value,
+                        ) else {
+                            return 0;
+                        };
+                        array_value.find_place_mut(place_index) as *mut ItemValue
+                    }
+                },
             };
             return (*item_address).find_cell_mut() as u64;
         }
@@ -1765,10 +1774,13 @@ pub unsafe extern "C" fn nphp_remove_own_item(block_address: u64, key_payload: u
             ArrayKey::WholeNumber(key_payload as i64)
         } else {
             let text_block = key_payload as *mut TextBlock;
-            value_rules::find_text_key(core::slice::from_raw_parts(
+            match value_rules::find_text_key(core::slice::from_raw_parts(
                 text_heap::find_text_bytes(text_block),
                 (*text_block).text_length as usize,
-            ))
+            )) {
+                ArrayKey::TextKey(key_bytes) if array_value.remove_text_item(key_bytes) => return,
+                array_key => array_key,
+            }
         };
         let _ = array_value.remove_item(array_key);
     }

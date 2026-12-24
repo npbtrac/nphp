@@ -2,7 +2,7 @@
 //! values, in memory of nphp's allocator, counted as its strings are.
 
 use std::alloc::{Layout, alloc, dealloc, realloc};
-use std::sync::atomic::AtomicU16;
+use std::sync::atomic::{AtomicU16, AtomicU64};
 
 use crate::array_blocks::{
     ARRAY_HEADER_SIZE, ArrayValue, ArrayView, TABLE_PLACE_SIZE, fill_table_index, find_block_size,
@@ -17,6 +17,9 @@ pub use crate::name_hasher::find_process_seed as find_hash_seed;
 
 /// How many places [`find_number_hints`] keeps, of two bytes each.
 const NUMBER_HINT_COUNT: usize = 2048;
+
+/// How many places [`find_recent_places`] keeps, of eight bytes each.
+const RECENT_PLACE_COUNT: usize = 32;
 
 /// How many freed arrays of one element a thread keeps
 /// ([`crate::array_blocks::ArrayValue::create_with_text`]).
@@ -50,6 +53,15 @@ pub fn find_number_hints() -> &'static [AtomicU16; NUMBER_HINT_COUNT] {
     static NUMBER_PLACE_HINTS: [AtomicU16; NUMBER_HINT_COUNT] =
         [const { AtomicU16::new(0) }; NUMBER_HINT_COUNT];
     &NUMBER_PLACE_HINTS
+}
+
+/// Where the places the keys of large tables were last found at are
+/// kept ([`crate::array_blocks::ArrayView::read_recent_place`]).
+#[inline(always)]
+pub fn find_recent_places() -> &'static [AtomicU64; RECENT_PLACE_COUNT] {
+    static RECENT_KEY_PLACES: [AtomicU64; RECENT_PLACE_COUNT] =
+        [const { AtomicU64::new(0) }; RECENT_PLACE_COUNT];
+    &RECENT_KEY_PLACES
 }
 
 impl ScriptValue {

@@ -1684,6 +1684,10 @@ pub(crate) struct ConstantStore {
 
 #[cfg(not(nphp_runtime))]
 impl ConstantStore {
+    // A function of its own, where `hot_functions.txt` has it: copying a
+    // string is short enough since improvement 18.3 that the build put
+    // this in its callers.
+    #[inline(never)]
     fn find_value(&self, name_bytes: &[u8]) -> Option<ScriptValue> {
         self.constant_map.get(name_bytes).cloned()
     }

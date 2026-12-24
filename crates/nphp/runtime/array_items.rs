@@ -2,12 +2,13 @@
 //! (`src/array_blocks.rs`): the program's cells, and the blocks of its
 //! heap. Code from `eval` in the program works on the same arrays.
 
-use core::sync::atomic::AtomicU16;
+use core::sync::atomic::{AtomicU16, AtomicU64};
 
 use crate::array_blocks::{ArrayValue, ArrayView};
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG,
-    KEPT_BLOCKS_ADDRESS, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, TEXT_TAG, UNSET_TAG,
+    KEPT_BLOCKS_ADDRESS, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
+    RECENT_PLACES_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 pub use crate::native_layout::KEPT_BLOCK_COUNT;
 use crate::text_heap::{self, TextBlock};
@@ -440,6 +441,14 @@ pub fn find_number_hints() -> &'static [AtomicU16; NUMBER_HINT_COUNT] {
     // Safety: the field is the program's own, always mapped; all zeros
     // is a valid state.
     unsafe { &*(NUMBER_HINTS_ADDRESS as *const [AtomicU16; NUMBER_HINT_COUNT]) }
+}
+
+/// Where the places the keys of large tables were last found at are
+/// kept ([`crate::array_blocks::ArrayView::read_recent_place`]).
+#[inline(always)]
+pub fn find_recent_places() -> &'static [AtomicU64; RECENT_PLACE_COUNT] {
+    // Safety: as [`find_number_hints`].
+    unsafe { &*(RECENT_PLACES_ADDRESS as *const [AtomicU64; RECENT_PLACE_COUNT]) }
 }
 
 /// The block kept at a place, which stays there

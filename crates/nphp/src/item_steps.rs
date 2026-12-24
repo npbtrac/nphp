@@ -1176,8 +1176,9 @@ pub(super) fn store_keyed_number(
 }
 
 /// `unset($container[<whole number>])` where the table does it in place
-/// ([`ArrayValue::remove_number_item`]): `false`, with nothing done, for
-/// any other key and any other container.
+/// ([`ArrayValue::remove_number_item`]), and `unset($container[$key])`
+/// for a string in a variable ([`remove_keyed_text`]): `false`, with
+/// nothing done, for any other key and any other container.
 #[inline(never)]
 pub(super) fn remove_quick_number(
     slot_cells: &mut [ScriptValue],
@@ -1187,7 +1188,7 @@ pub(super) fn remove_quick_number(
 ) -> bool {
     let Some(ReadKey::WholeNumber(key_number)) = quick_key.read_key(slot_cells, constant_values)
     else {
-        return false;
+        return remove_keyed_text(slot_cells, container_slot, quick_key);
     };
     let Some(ScriptValue::ArrayItems(array_value)) =
         slot_cells.get_mut(usize::from(container_slot))
@@ -1195,6 +1196,36 @@ pub(super) fn remove_quick_number(
         return false;
     };
     array_value.remove_number_item(key_number)
+}
+
+/// `unset($container[$key])` for a string in a variable and an array in
+/// another: the array takes the element out itself, with none of what a
+/// path of several keys needs (improvement 18.3). `false`, with nothing
+/// done, for any other key and any other container.
+#[inline(never)]
+fn remove_keyed_text(
+    slot_cells: &mut [ScriptValue],
+    container_slot: u16,
+    quick_key: QuickKey,
+) -> bool {
+    if quick_key.key_kind != QuickKind::WholeNumber || quick_key.key_slot == NO_KEY_SLOT {
+        return false;
+    }
+    // Never the same slot: one has an array, the other a string.
+    let Ok([container_value, key_value]) =
+        slot_cells.get_disjoint_mut([usize::from(container_slot), usize::from(quick_key.key_slot)])
+    else {
+        return false;
+    };
+    let (ScriptValue::ArrayItems(array_value), ScriptValue::TextString(key_text)) =
+        (container_value, &*key_value)
+    else {
+        return false;
+    };
+    match find_text_key(key_text.find_bytes()) {
+        ArrayKey::TextKey(key_bytes) if array_value.remove_text_item(key_bytes) => true,
+        array_key => array_value.remove_item(array_key).is_ok(),
+    }
 }
 
 /// `target = $container[$key]`, as [`read_known_item`].

@@ -8,7 +8,6 @@
 //! error instead of running out of memory.
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use alloc::vec::Vec;
 #[cfg(not(nphp_runtime))]
 use core::cell::Cell;
@@ -66,7 +65,113 @@ const _: () = {
 
 /// A string: its bytes, shared by every place that uses it.
 #[derive(Debug, Clone)]
-pub struct TextValue(Rc<TextBlock>);
+pub struct TextValue(SharedBlock);
+
+/// A [`TextBlock`] and how many places use it, in one piece of memory
+/// of 32 bytes: PHP's own is 32 bytes for a string of up to 7 bytes and
+/// 40 for one of up to 15. (It was the library's own shared pointer,
+/// which also counts the places that only watch the block, though a
+/// string has none: 48 bytes with it, until improvement 18.3.)
+struct SharedBlock(core::ptr::NonNull<CountedBlock>);
+
+struct CountedBlock {
+    use_count: core::cell::Cell<usize>,
+    text_block: TextBlock,
+}
+
+const _: () = assert!(core::mem::size_of::<CountedBlock>() == 32);
+
+impl SharedBlock {
+    /// A block used by one place.
+    #[inline(always)]
+    fn create_shared(text_block: TextBlock) -> SharedBlock {
+        let counted_block = Box::new(CountedBlock {
+            use_count: core::cell::Cell::new(1),
+            text_block,
+        });
+        SharedBlock(core::ptr::NonNull::from(Box::leak(counted_block)))
+    }
+
+    /// The block to change, when this is the only place that uses it.
+    #[inline(always)]
+    fn find_own_block(&mut self) -> Option<&mut TextBlock> {
+        if self.count_block_uses() != 1 {
+            return None;
+        }
+        // Safety: the block is live while this uses it, and nothing else
+        // does: no other place can read it while it is changed.
+        Some(unsafe { &mut (*self.0.as_ptr()).text_block })
+    }
+
+    /// How many places use the block.
+    #[inline(always)]
+    fn count_block_uses(&self) -> usize {
+        // Safety: the block is live while this uses it.
+        unsafe { self.0.as_ref() }.use_count.get()
+    }
+
+    /// Whether both are one block in memory.
+    #[inline(always)]
+    fn is_shared_with(&self, other_block: &SharedBlock) -> bool {
+        self.0 == other_block.0
+    }
+
+    /// Frees the block its last use let go of. A function of its own:
+    /// in the code of every place that lets go of a value, it made the
+    /// interpreter's loops longer and slower.
+    ///
+    /// # Safety
+    /// Nothing uses the block, which is freed once.
+    #[inline(never)]
+    unsafe fn free_counted_block(counted_block: core::ptr::NonNull<CountedBlock>) {
+        // Safety: the caller's promise; the block was made in a box.
+        drop(unsafe { Box::from_raw(counted_block.as_ptr()) });
+    }
+}
+
+impl core::ops::Deref for SharedBlock {
+    type Target = TextBlock;
+
+    #[inline(always)]
+    fn deref(&self) -> &TextBlock {
+        // Safety: the block is live while this uses it.
+        unsafe { &self.0.as_ref().text_block }
+    }
+}
+
+impl Clone for SharedBlock {
+    #[inline(always)]
+    fn clone(&self) -> SharedBlock {
+        // Safety: the block is live while this uses it.
+        let use_count = unsafe { &self.0.as_ref().use_count };
+        // Each use is 8 bytes of memory at least, so the count of them
+        // can't pass what 8 bytes hold.
+        use_count.set(use_count.get() + 1);
+        SharedBlock(self.0)
+    }
+}
+
+impl Drop for SharedBlock {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // Safety: the block is live while this uses it; the last use
+        // frees it.
+        unsafe {
+            let use_count = &self.0.as_ref().use_count;
+            let left_count = use_count.get() - 1;
+            use_count.set(left_count);
+            if left_count == 0 {
+                SharedBlock::free_counted_block(self.0);
+            }
+        }
+    }
+}
+
+impl core::fmt::Debug for SharedBlock {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        (**self).fmt(formatter)
+    }
+}
 
 /// The bytes of a string: a short one inside the same memory as its
 /// count of users (one allocation), a longer one in memory of its own.
@@ -200,8 +305,8 @@ const SPARE_BATCH_SIZE: u64 = crate::script_memory::SPARE_MEMORY_SIZE;
 #[cfg(not(nphp_runtime))]
 thread_local! {
     /// The bytes this thread has counted in [`LIVE_TEXT_BYTES`] but not
-    /// used yet. A string is freed on the thread that made it (`Rc` does
-    /// not cross threads), so its bytes come back here.
+    /// used yet. A string is freed on the thread that made it (its
+    /// block does not cross threads), so its bytes come back here.
     static SPARE_TEXT_BYTES: SpareBytes = const { SpareBytes(Cell::new(0)) };
 }
 
@@ -560,7 +665,7 @@ impl TextValue {
             joined_bytes.extend_from_slice(right_bytes);
             TextBlock::LongText(joined_bytes.into_boxed_slice())
         };
-        Some(TextValue(Rc::new(text_block)))
+        Some(TextValue(SharedBlock::create_shared(text_block)))
     }
 
     /// The string of all `text_items`, `joined_length` bytes: built at once.
@@ -585,7 +690,7 @@ impl TextValue {
             }
             TextBlock::LongText(joined_bytes.into_boxed_slice())
         };
-        Some(TextValue(Rc::new(text_block)))
+        Some(TextValue(SharedBlock::create_shared(text_block)))
     }
 
     /// Makes a short string, which nothing else uses, the string of all
@@ -599,7 +704,7 @@ impl TextValue {
         let Some(TextBlock::ShortText {
             text_length,
             inline_bytes,
-        }) = Rc::get_mut(&mut self.0)
+        }) = self.0.find_own_block()
         else {
             return false;
         };
@@ -622,7 +727,7 @@ impl TextValue {
         if joined_length <= SHORT_TEXT_SIZE {
             return false;
         }
-        let Some(TextBlock::LongText(text_bytes)) = Rc::get_mut(&mut self.0) else {
+        let Some(TextBlock::LongText(text_bytes)) = self.0.find_own_block() else {
             return false;
         };
         let old_length = text_bytes.len();
@@ -657,7 +762,7 @@ impl TextValue {
     /// one that nothing else uses.
     #[inline(always)]
     pub fn is_replaceable(&self) -> bool {
-        Rc::strong_count(&self.0) == 1 && matches!(*self.0, TextBlock::ShortText { .. })
+        self.0.count_block_uses() == 1 && matches!(*self.0, TextBlock::ShortText { .. })
     }
 
     /// Makes a short string that nothing else uses the one packed:
@@ -667,7 +772,7 @@ impl TextValue {
         let Some(TextBlock::ShortText {
             text_length,
             inline_bytes,
-        }) = Rc::get_mut(&mut self.0)
+        }) = self.0.find_own_block()
         else {
             return false;
         };
@@ -693,7 +798,7 @@ impl TextValue {
     #[inline(always)]
     pub fn replace_gathered(&mut self, gathered_text: &GatheredText) -> bool {
         let new_length = gathered_text.text_length;
-        match Rc::get_mut(&mut self.0) {
+        match self.0.find_own_block() {
             Some(TextBlock::ShortText {
                 text_length,
                 inline_bytes,
@@ -737,7 +842,7 @@ impl TextValue {
     /// when it can be, so a string that grows bit by bit (`.=`) is not
     /// copied each time.
     pub fn append_bytes(&mut self, added_bytes: &[u8]) -> bool {
-        let Some(text_block) = Rc::get_mut(&mut self.0) else {
+        let Some(text_block) = self.0.find_own_block() else {
             return false;
         };
         let last_length = text_block.find_bytes().len();
@@ -779,7 +884,7 @@ impl TextValue {
     /// `text_byte`: `false`, with nothing done, for any other string.
     #[inline(always)]
     pub fn replace_character(&mut self, text_byte: u8) -> bool {
-        match Rc::get_mut(&mut self.0) {
+        match self.0.find_own_block() {
             Some(TextBlock::ShortText {
                 text_length: 1,
                 inline_bytes,
@@ -795,7 +900,7 @@ impl TextValue {
     /// over the other changes nothing.
     #[inline(always)]
     pub fn is_same_block(&self, other_text: &TextValue) -> bool {
-        Rc::ptr_eq(&self.0, &other_text.0)
+        self.0.is_shared_with(&other_text.0)
     }
 
     /// Whether both hold the same bytes. Two short strings are compared
@@ -833,7 +938,7 @@ impl TextValue {
             }
             (TextBlock::LongText(left_bytes), TextBlock::LongText(right_bytes)) => {
                 left_bytes.len() == right_bytes.len()
-                    && (Rc::ptr_eq(&self.0, &other_text.0) || left_bytes == right_bytes)
+                    && (self.0.is_shared_with(&other_text.0) || left_bytes == right_bytes)
             }
             // A short string and a long one: never as many bytes.
             _ => false,
@@ -889,7 +994,7 @@ impl TextValue {
     /// for any other.
     #[inline(always)]
     pub fn change_byte(&mut self, offset_value: i64, text_byte: u8) -> bool {
-        let text_bytes = match Rc::get_mut(&mut self.0) {
+        let text_bytes = match self.0.find_own_block() {
             Some(TextBlock::ShortText {
                 text_length,
                 inline_bytes,
@@ -929,13 +1034,13 @@ impl TextValue {
             };
             return is_grown || self.write_past_end(byte_offset, text_byte);
         }
-        if Rc::get_mut(&mut self.0).is_none() {
+        if self.0.find_own_block().is_none() {
             let Some(copied_text) = TextValue::create_joined(self.find_bytes(), b"") else {
                 return false;
             };
             *self = copied_text;
         }
-        match Rc::get_mut(&mut self.0) {
+        match self.0.find_own_block() {
             Some(TextBlock::ShortText { inline_bytes, .. }) => {
                 inline_bytes[byte_offset] = text_byte
             }
@@ -973,7 +1078,7 @@ impl TextValue {
             padded_bytes.push(text_byte);
             TextBlock::LongText(padded_bytes.into_boxed_slice())
         };
-        *self = TextValue(Rc::new(text_block));
+        *self = TextValue(SharedBlock::create_shared(text_block));
         true
     }
 

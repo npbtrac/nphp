@@ -10,8 +10,8 @@
 
 use super::*;
 use crate::array_blocks::{
-    ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, BLOCK_FORM_OFFSET, ELEMENT_COUNT_OFFSET, NEXT_KEY_BITS,
-    NEXT_KEY_OFFSET, ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
+    ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, BLOCK_FORM_OFFSET, ELEMENT_COUNT_OFFSET,
+    MOST_HINTED_PLACES, NEXT_KEY_BITS, NEXT_KEY_OFFSET, ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
 use crate::native_layout::{NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_SIZE_OFFSET};
@@ -1496,6 +1496,12 @@ fn emit_block_use(
 fn emit_hint_search(assembler: &mut CodeAssembler, found_label: CodeLabel) {
     const _: () = assert!(NUMBER_HINT_COUNT == 2048);
     let other_label = assembler.create_label();
+    // A table that uses more places than the kept places are looked at
+    // for (`MOST_HINTED_PLACES`) is searched by the runtime.
+    // cmp dword [rax+disp8], imm32
+    assembler.emit_bytes(&[0x81, 0x78, USED_COUNT_OFFSET as u8]);
+    assembler.emit_bytes(&(MOST_HINTED_PLACES + 1).to_le_bytes());
+    assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, other_label);
     assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RAX_REGISTER);
     // The place of the block and the key, mixed as `find_place_hint`
     // mixes them.

@@ -81,12 +81,14 @@ pub const ROOT_LENGTH_ADDRESS: u64 = DATA_ADDRESS + ROOT_LENGTH_FIELD as u64;
 pub const RETURN_CELL_FIELD: u32 = 104;
 pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 
-/// The strings' heap state ([`crate::text_heap::HeapState`]), at this
-/// offset of the program's memory.
+/// The fields of the heap and of what the runtime keeps beside it, at
+/// this offset of the program's memory. Its first 152 bytes were the
+/// heap's state until improvement 18.3, and are used for nothing.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = 4864;
-/// The heap state's address, which the runtime uses directly.
-pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
+pub const HEAP_STATE_SIZE: u32 = 5632;
+/// The heap state's address ([`crate::text_heap::HeapState`], at
+/// [`HEAP_BLOCKS_FIELD`]), which the runtime uses directly.
+pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_BLOCKS_FIELD as u64;
 /// The address of the block of the settings the script changed
 /// (`runtime/program_settings.rs`), 0 until `ini_set` changes one (epic
 /// 16, story 4); in the heap state's 512 bytes, after the state itself.
@@ -198,6 +200,24 @@ const _: () = assert!(CHECKED_BYTES_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_S
 pub const KEPT_BLOCKS_FIELD: u32 = CHECKED_BYTES_FIELD + 8;
 pub const KEPT_BLOCK_COUNT: usize = 9;
 pub const KEPT_BLOCKS_ADDRESS: u64 = DATA_ADDRESS + KEPT_BLOCKS_FIELD as u64;
+/// The places the keys of large tables were last found at
+/// (`array_blocks.rs`, since improvement 18.3), 8 bytes each: the place,
+/// under a number worked out of the table's address and the key.
+pub const RECENT_PLACES_FIELD: u32 = KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32;
+pub const RECENT_PLACE_COUNT: usize = 32;
+pub const RECENT_PLACES_ADDRESS: u64 = DATA_ADDRESS + RECENT_PLACES_FIELD as u64;
+const _: () = assert!(
+    RECENT_PLACES_FIELD + 8 * RECENT_PLACE_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
+);
+const _: () = assert!(RECENT_PLACES_FIELD.is_multiple_of(8));
+/// The heap's state (`text_heap.rs`): a list of freed blocks for each of
+/// its [`HEAP_CLASS_COUNT`] sizes (the address of the first block of
+/// each, 0 for none), then three numbers of 8 bytes. All zeros is an
+/// empty heap.
+pub const HEAP_BLOCKS_FIELD: u32 = RECENT_PLACES_FIELD + 8 * RECENT_PLACE_COUNT as u32;
+pub const HEAP_CLASS_COUNT: usize = 68;
+pub const HEAP_BLOCKS_SIZE: u32 = 8 * HEAP_CLASS_COUNT as u32 + 24;
+const _: () = assert!(HEAP_BLOCKS_FIELD + HEAP_BLOCKS_SIZE <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () =
     assert!(KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
