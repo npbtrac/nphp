@@ -21,29 +21,10 @@ use std::process::Command;
 
 mod build_extensions;
 mod extension_checks;
+mod library_builds;
 #[path = "src/native_layout.rs"]
 #[allow(dead_code)]
 mod native_layout;
-
-/// How every library of the runtime is compiled.
-const RUNTIME_OPTIONS: [&str; 16] = [
-    "--target",
-    "x86_64-unknown-linux-gnu",
-    "--cfg",
-    "nphp_runtime",
-    "-C",
-    "panic=abort",
-    "-C",
-    "opt-level=3",
-    "-C",
-    "relocation-model=static",
-    "-C",
-    "code-model=small",
-    "-C",
-    "codegen-units=1",
-    "-C",
-    "debuginfo=0",
-];
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_runtime)");
@@ -170,7 +151,7 @@ fn build_runtime_piece(
     library_command
         .args(["--edition", "2024", "--crate-type", "staticlib"])
         .args(["--crate-name", piece_name])
-        .args(RUNTIME_OPTIONS)
+        .args(library_builds::RUNTIME_OPTIONS)
         .args(["-C", "lto=fat"])
         .args(if borrows_lists {
             &["--cfg", "nphp_borrows_lists"][..]
@@ -180,7 +161,7 @@ fn build_runtime_piece(
         .arg(format!("runtime/{source_name}.rs"))
         .arg("-o")
         .arg(&library_path);
-    build_extensions::add_linked_libraries(&mut library_command, linked_items);
+    library_builds::add_linked_libraries(&mut library_command, linked_items);
     run_tool(&mut library_command);
     let exported_names: Vec<String> = std::iter::once(source_name)
         .chain(module_names.iter().copied())

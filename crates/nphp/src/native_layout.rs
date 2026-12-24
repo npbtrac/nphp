@@ -337,6 +337,10 @@ pub const EXTENSION_PLACE_SIZE: u32 = 16;
 #[allow(dead_code)]
 pub const CALL_TRACE_SIZE: u32 = 48;
 
+/// The number of a declared function whose name an extension of nphp has:
+/// its declaration fails.
+pub const EXTENSION_NAME_INDEX: u32 = u32::MAX;
+
 /// With the count of a call's values that an extension's piece gets:
 /// `call_user_func`, found by its name, makes the call. The function's
 /// name is in the cell before the first value's.

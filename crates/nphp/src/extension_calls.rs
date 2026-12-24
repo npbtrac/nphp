@@ -1267,7 +1267,6 @@ unsafe fn nphp_host_set_item(
 }
 
 #[unsafe(no_mangle)]
-#[inline(always)]
 unsafe fn nphp_host_count_given(call_host: CallHost) -> usize {
     // Safety: the call runs.
     unsafe { find_call(call_host) }.count_given()

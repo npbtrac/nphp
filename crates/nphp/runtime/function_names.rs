@@ -30,7 +30,7 @@ use crate::error_handlers::{
 };
 use crate::value_types::CallRule;
 use crate::name_lists;
-use crate::native_layout::EXTENSION_RECORD_LINE;
+use crate::native_layout::{EXTENSION_NAME_INDEX, EXTENSION_RECORD_LINE};
 use crate::native_layout::{CALL_RULE_ADDRESS, 
     ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_PLACE_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
@@ -191,7 +191,9 @@ pub unsafe extern "C" fn nphp_find_function(
 
 /// Runs a declaration of a function whose name something else can have:
 /// switches the function `function_index` on and gives 0, or gives the
-/// length of PHP's message when the name is taken.
+/// length of PHP's message when the name is taken. `function_index` is
+/// [`EXTENSION_NAME_INDEX`] when an extension has the name: the program
+/// needn't carry one for this.
 ///
 /// # Safety
 /// `name_start` is the function's name, `name_length` bytes, as its
@@ -209,6 +211,8 @@ pub unsafe extern "C" fn nphp_declare_function(
     let function_name = unsafe { core::slice::from_raw_parts(name_start, name_length as usize) };
     // Safety: the table and switches are the program's, as the caller promises.
     let found_number = unsafe { find_switched_function(function_name, function_table, switch_base) };
+    let is_extension_name = function_index == u64::from(EXTENSION_NAME_INDEX);
+    let found_number = found_number.or(is_extension_name.then_some(MISSING_FUNCTION));
     let Some(found_number) = found_number else {
         // Safety: the program has a switch for each of its functions.
         unsafe { *switch_base.add(function_index as usize) = 1 };

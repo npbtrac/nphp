@@ -126,6 +126,13 @@ jobs:
         run: >
           docker run --rm -v "$PWD:/work" nphp-comparison
           cargo test --test same_output_test -- --ignored --nocapture
+      # PHP gives the kept answers to the calls of extensions' functions, and
+      # the checks of every extension find what an extension made to break
+      # them does (epic 34, story 1).
+      - name: Extensions (extension_test)
+        run: >
+          docker run --rm -v "$PWD:/work" nphp-comparison
+          cargo test --test extension_test -- --ignored --nocapture --skip write_
       # The parameters of epic 16's functions, as PHP's Reflection gives
       # them (epic 16, story 2).
       - name: Parameters as PHP has them (function_parameter_test)

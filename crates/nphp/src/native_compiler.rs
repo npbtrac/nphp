@@ -32,18 +32,18 @@ use crate::array_blocks::{
 };
 use crate::array_items::create_table_index;
 use crate::extension_pieces::{CarriedExtension, CarriedExtensions};
-use crate::extension_registry::FunctionIndex;
+use crate::extension_registry::{FunctionIndex, find_lower_function};
 use crate::native_layout::{
     ARRAY_TAG, BUILT_IN_MEMORY_LIMIT, CALL_RULE_FIELD, CALL_TRACE_SIZE, CELL_SIZE, CELL_TAG_OFFSET,
     CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD,
-    EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, EXTENSION_RECORD_LINE,
-    EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG, GIVEN_COUNT_SLOT,
-    HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD, INTEGER_TAG,
-    INTERNAL_PLACE_FLAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG,
-    OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS,
-    SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, STORE_TAG,
-    STRICT_PLACE_FLAG, TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG,
-    TYPES_RUNTIME_ADDRESS, UNSET_TAG,
+    EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, EXTENSION_NAME_INDEX,
+    EXTENSION_RECORD_LINE, EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG,
+    GIVEN_COUNT_SLOT, HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD,
+    INTEGER_TAG, INTERNAL_PLACE_FLAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS,
+    NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE,
+    RUNTIME_ADDRESS, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT,
+    STORE_TAG, STRICT_PLACE_FLAG, TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD,
+    TRACE_TABLE_FIELD, TRUE_TAG, TYPES_RUNTIME_ADDRESS, UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
@@ -4792,7 +4792,13 @@ impl NativeCompiler<'_> {
         assembler.emit_load_constant(RSI_REGISTER, function_name.len() as i64);
         assembler.emit_load_address(RDX_REGISTER, table_offset);
         assembler.emit_load_effective(RCX_REGISTER, self.switch_field);
-        assembler.emit_load_extended_constant(0, function_index);
+        let is_extension_name = find_lower_function(&function_name.to_ascii_lowercase()).is_some();
+        let declared_index = if is_extension_name {
+            EXTENSION_NAME_INDEX
+        } else {
+            function_index
+        };
+        assembler.emit_load_extended_constant(0, declared_index);
         self.emit_names_routine(NPHP_DECLARE_FUNCTION_ADDRESS);
         let place_offset = self.add_place_record(block_index, declared_line);
         let stub_label = self.add_error_stub(StubKind::StopReport {

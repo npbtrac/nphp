@@ -1,0 +1,1000 @@
+# Calls of the functions of extensions, run by crates/nphp/tests/extension_test.rs
+# in both modes (epic 34, story 1; dev-docs/10-extensions.md). Each case: a
+# script; the files it includes (`--- file <name>`); what PHP runs in its
+# place (`--- php`), when that isn't the script itself; PHP 8.5.13's exit
+# status and output (`--- answer`). PHP doesn't have the extensions of the
+# tests: it runs the script with the function each `twin_` one is written
+# after. The answers are PHP's own, written by the test's
+# `write_php_answers`; an ignored test compares them with PHP again.
+##### values, names and callbacks
+<?php
+echo twin_pad("ab", 5), "|", twin_pad("ab", 6, "xy", 2), "|", twin_pad(12, "7", "-", 0), "|\n";
+$x = "q"; echo twin_pad($x, 4), "|", twin_pad($x . "r", 4), "|\n";
+echo twin_pad(length: 4, string: "z"), "|", twin_pad("z", 4, pad_type: 0), "|\n";
+$f = "twin_pad"; echo $f("ab", 5, "*"), $f(string: "ab", length: 5, pad_type: 2, pad_string: "#"), "|\n";
+echo call_user_func("twin_pad", "ab", 5, "*"), call_user_func($f, "ab", 5, "*"), "\n";
+$c = "call_user_func"; echo $c("twin_pad", "ab", 5, "."), "\n";
+echo $c($f, length: 7, string: "ab", pad_string: "."), "\n";
+echo function_exists("Twin_Pad") ? 1:0, is_callable("twin_pad") ? 1:0, is_callable($f)?1:0, "\n";
+echo twin_abs(-5), " ", twin_abs(-5.5), " ", twin_abs("-7"), " ", twin_abs("-7.25"), " ", twin_abs(true), " ", twin_abs(PHP_INT_MIN), "\n";
+echo twin_fdiv(1, 4), " ", twin_fdiv("3", 0), " ", twin_fdiv(0, 0.0), "\n";
+echo twin_abs(null), twin_pad(null, 3), "|\n";
+echo twin_pad("a", 3.7), "|\n";
+echo twin_pad("a", "3.0"), "|\n";
+echo twin_clear() === null ? "null" : "x", "\n";
+echo twin_implode(",", [1, "b", true, null, "c"]), twin_implode(["x", "y"]), "\n";
+$a = twin_merge([1, 2], ["k" => 3], [4]); foreach ($a as $k => $v) echo "$k=$v ";
+echo count(twin_merge()), "\n";
+$a = twin_filter([1, 0, 2, null, "", "a" => "x"]); foreach ($a as $k => $v) echo "$k=$v ";
+function odd($n) { return $n % 2; }
+$a = twin_filter([1, 2, 3, 4, 5], "odd"); foreach ($a as $k => $v) echo "$k=$v ";
+$a = twin_filter([1, 2, 3, 4, 5], "odd", 2); foreach ($a as $k => $v) echo "$k=$v ";
+$a = twin_filter([1, 2, 3, 4, 5], mode: 2); foreach ($a as $k => $v) echo "$k=$v ";
+$a = twin_map("twin_abs", [-1, -2.5]); foreach ($a as $k => $v) echo "$k=$v ";
+$a = twin_keys(["a" => 1, "b" => 2, 5 => 1]); foreach ($a as $k => $v) echo "$k=$v ";
+echo twin_is_scalar(5) ? "y" : "n", twin_is_scalar([]) ? "y" : "n", twin_is_scalar(null) ? "y" : "n", "\n";
+--- answer 0
+ab   |xyabxy|-----12|
+q   |qr  |
+z   |   z|
+ab***#ab##|
+ab***ab***
+ab...
+ab.....
+111
+5 5.5 7 7.25 1 9.2233720368548E+18
+0.25 INF 
+Warning: unexpected NAN value was coerced to string in ROOT/main.php on line 11
+NAN
+
+Deprecated: abs(): Passing null to parameter #1 ($num) of type int|float is deprecated in ROOT/main.php on line 12
+0
+Deprecated: str_pad(): Passing null to parameter #1 ($string) of type string is deprecated in ROOT/main.php on line 12
+   |
+
+Deprecated: Implicit conversion from float 3.7 to int loses precision in ROOT/main.php on line 13
+a  |
+a  |
+null
+1,b,1,,cxy
+0=1 1=2 k=3 2=4 0
+0=1 2=2 a=x 0=1 2=3 4=5 1=2 3=4 0=1 1=2 2=3 3=4 4=5 0=1 1=2.5 0=a 1=b 2=5 ynn
+
+##### too few values
+<?php
+twin_pad("a");
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at least 2 arguments, 1 given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad('a')
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### no value
+<?php
+twin_pad();
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at least 2 arguments, 0 given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad()
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### too many values
+<?php
+twin_pad("a", 1, 2, 3, 4);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at most 4 arguments, 5 given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad('a', 1, 2, 3, 4)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### an array for a string
+<?php
+echo "x"; twin_pad([], 1);
+--- answer 255
+x
+Fatal error: Uncaught TypeError: str_pad(): Argument #1 ($string) must be of type string, array given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad(Array, 1)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a string that is no number
+<?php
+$u = twin_pad("abc", "1x");
+--- answer 255
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #2 ($length) must be of type int, string given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad('abc', '1x')
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### an empty string refused
+<?php
+$u = twin_pad("abc", 10, "");
+--- answer 255
+
+Fatal error: Uncaught ValueError: str_pad(): Argument #3 ($pad_string) must not be empty in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad('abc', 10, '')
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a number refused
+<?php
+$u = twin_pad("abc", 10, pad_type: 9);
+--- answer 255
+
+Fatal error: Uncaught ValueError: str_pad(): Argument #4 ($pad_type) must be STR_PAD_LEFT, STR_PAD_RIGHT, or STR_PAD_BOTH in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad('abc', 10, ' ', 9)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### an unknown name
+<?php
+$u = twin_pad("abc", 10, zork: 9);
+--- answer 255
+
+Fatal error: Uncaught Error: Unknown named parameter $zork in ROOT/main.php:2
+Stack trace:
+#0 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a name given twice
+<?php
+$u = twin_pad("abc", 10, string: 9);
+--- answer 255
+
+Fatal error: Uncaught Error: Named parameter $string overwrites previous argument in ROOT/main.php:2
+Stack trace:
+#0 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a required value left out
+<?php
+$u = twin_pad("abc", pad_string: "k");
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad(): Argument #2 ($length) not passed in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad('abc', NULL, 'k')
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a required value left out, called by its name
+<?php
+$f = "twin_pad"; $u = $f("abc", pad_string: "k");
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad(): Argument #2 ($length) not passed in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad('abc', NULL, 'k')
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### an unknown name, called by its name
+<?php
+$f = "twin_pad"; $u = $f("abc", 5, zork: "k");
+--- answer 255
+
+Fatal error: Uncaught Error: Unknown named parameter $zork in ROOT/main.php:2
+Stack trace:
+#0 {main}
+  thrown in ROOT/main.php on line 2
+
+##### names of a variadic function
+<?php
+$u = twin_merge([1], a: [2]);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: array_merge() does not accept unknown named parameters in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): array_merge(Array, a: Array)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### names of a variadic function, called by its name
+<?php
+$f = "twin_merge"; $u = $f([1], a: [2]);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: array_merge() does not accept unknown named parameters in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): array_merge(Array, a: Array)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a value of rest of a wrong type
+<?php
+twin_merge([1], 5);
+--- answer 255
+
+Fatal error: Uncaught TypeError: array_merge(): Argument #2 must be of type array, int given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): array_merge(Array, 5)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a value of rest that is null
+<?php
+$f = "twin_merge"; $f([1], [2], null);
+--- answer 255
+
+Fatal error: Uncaught TypeError: array_merge(): Argument #3 must be of type array, null given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): array_merge(Array, Array, NULL)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a callback that is no function
+<?php
+twin_filter([1], "nope");
+--- answer 255
+
+Fatal error: Uncaught TypeError: array_filter(): Argument #2 ($callback) must be a valid callback or null, function "nope" not found or invalid function name in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): array_filter(Array, 'nope')
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a callback that is a number
+<?php
+twin_filter([1], 5);
+--- answer 255
+
+Fatal error: Uncaught TypeError: array_filter(): Argument #2 ($callback) must be a valid callback or null, no array or string given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): array_filter(Array, 5)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a callback that is an array
+<?php
+twin_filter([1], ["a"]);
+--- answer 255
+
+Fatal error: Uncaught TypeError: array_filter(): Argument #2 ($callback) must be a valid callback or null, array callback must have exactly two members in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): array_filter(Array, Array)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a callback with too few values
+<?php
+function two($a, $b) { return 1; }
+function run($x) { return twin_filter($x, "two"); }
+run([1, 2]);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: Too few arguments to function two(), 1 passed and exactly 2 expected in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: two(1)
+#1 ROOT/main.php(3): array_filter(Array, 'two')
+#2 ROOT/main.php(4): run(Array)
+#3 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a callback of a wrong type, called by its name
+<?php
+function two(array $a) { return 1; }
+function run($x) { $f = "twin_filter"; return $f($x, "two"); }
+run([1, 2]);
+--- answer 255
+
+Fatal error: Uncaught TypeError: two(): Argument #1 ($a) must be of type array, int given in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: two(1)
+#1 ROOT/main.php(3): array_filter(Array, 'two')
+#2 ROOT/main.php(4): run(Array)
+#3 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a callback with too few values, called by its name
+<?php
+function two($a, $b) { return 1; }
+function run($x) { $f = "twin_filter"; return $f($x, "two"); }
+run([1, 2]);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: Too few arguments to function two(), 1 passed and exactly 2 expected in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: two(1)
+#1 ROOT/main.php(3): array_filter(Array, 'two')
+#2 ROOT/main.php(4): run(Array)
+#3 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a callback that calls no function
+<?php
+function bad($a) { echo "in $a\n"; return zork($a); }
+function run($x) { return twin_filter($x, "bad"); }
+run([7, 2]);
+--- answer 255
+in 7
+
+Fatal error: Uncaught Error: Call to undefined function zork() in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: bad(7)
+#1 ROOT/main.php(3): array_filter(Array, 'bad')
+#2 ROOT/main.php(4): run(Array)
+#3 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a callback that warns
+<?php
+function bad($a) { echo "in $a\n"; trigger_error("w$a", E_USER_WARNING); echo $nope; return 1; }
+function run($x) { return twin_filter($x, "bad"); }
+echo count(run([7, 2])), twin_pad(null, 1), "\n";
+--- answer 0
+in 7
+
+Warning: w7 in ROOT/main.php on line 2
+
+Warning: Undefined variable $nope in ROOT/main.php on line 2
+in 2
+
+Warning: w2 in ROOT/main.php on line 2
+
+Warning: Undefined variable $nope in ROOT/main.php on line 2
+2
+Deprecated: str_pad(): Passing null to parameter #1 ($string) of type string is deprecated in ROOT/main.php on line 4
+ 
+
+##### an error handler
+<?php
+function h($l, $m) { echo "[$l $m]\n"; return true; }
+set_error_handler("h");
+echo twin_pad(null, 2.5), "|\n";
+echo twin_pad($nope, 2.5), "|\n";
+$f = "twin_pad"; echo $f(null, 2.5), "|\n";
+echo $f(null, []), "|\n";
+--- answer 255
+[8192 str_pad(): Passing null to parameter #1 ($string) of type string is deprecated]
+[8192 Implicit conversion from float 2.5 to int loses precision]
+  |
+[2 Undefined variable $nope]
+[8192 str_pad(): Passing null to parameter #1 ($string) of type string is deprecated]
+[8192 Implicit conversion from float 2.5 to int loses precision]
+  |
+[8192 str_pad(): Passing null to parameter #1 ($string) of type string is deprecated]
+[8192 Implicit conversion from float 2.5 to int loses precision]
+  |
+[8192 str_pad(): Passing null to parameter #1 ($string) of type string is deprecated]
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #2 ($length) must be of type int, array given in ROOT/main.php:7
+Stack trace:
+#0 ROOT/main.php(7): str_pad('', Array)
+#1 {main}
+  thrown in ROOT/main.php on line 7
+
+##### strict types
+<?php
+declare(strict_types=1);
+echo twin_fdiv(1, 2), "\n";
+echo twin_pad("a", 3), "\n";
+$f = "twin_pad";
+echo $f("a", "3");
+--- answer 255
+0.5
+a  
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #2 ($length) must be of type int, string given in ROOT/main.php:6
+Stack trace:
+#0 ROOT/main.php(6): str_pad('a', '3')
+#1 {main}
+  thrown in ROOT/main.php on line 6
+
+##### strict types, a string for a number
+<?php
+declare(strict_types=1);
+twin_pad("a", "3");
+--- answer 255
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #2 ($length) must be of type int, string given in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(3): str_pad('a', '3')
+#1 {main}
+  thrown in ROOT/main.php on line 3
+
+##### strict types, null
+<?php
+declare(strict_types=1);
+twin_pad(null, 3);
+--- answer 255
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #1 ($string) must be of type string, null given in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(3): str_pad(NULL, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+
+##### strict types, call_user_func
+<?php
+declare(strict_types=1);
+$c = "call_user_func"; echo $c("twin_pad", 5, "3"), "|\n";
+echo call_user_func("twin_pad", 5, 3);
+--- answer 255
+5  |
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #1 ($string) must be of type string, int given in ROOT/main.php:4
+Stack trace:
+#0 ROOT/main.php(4): str_pad(5, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 4
+
+##### strict types, call_user_func with a variable
+<?php
+declare(strict_types=1);
+$f = "twin_pad"; echo call_user_func($f, 5, 3);
+--- answer 255
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #1 ($string) must be of type string, int given in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(3): str_pad(5, 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+
+##### an unknown default left out
+<?php
+twin_keys(["a" => 1], strict: true);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: array_keys(): Argument #2 ($filter_value) must be passed explicitly, because the default value is not known in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): array_keys(Array, NULL, true)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### an unknown default left out, called by its name
+<?php
+$f = "twin_keys"; $f(["a" => 1], strict: true);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: array_keys(): Argument #2 ($filter_value) must be passed explicitly, because the default value is not known in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): array_keys(Array, NULL, true)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### join with one string
+<?php
+twin_implode("x");
+--- answer 255
+
+Fatal error: Uncaught TypeError: implode(): If argument #1 ($separator) is of type string, argument #2 ($array) must be of type array, null given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): implode('x')
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### eval, messages and a callback
+<?php
+eval('echo twin_pad("a", 4), "|\n"; echo twin_pad(null, 4.5), "|\n"; echo twin_filter([1,2], "nope");');
+--- answer 255
+a   |
+
+Deprecated: str_pad(): Passing null to parameter #1 ($string) of type string is deprecated in ROOT/main.php(2) : eval()'d code on line 1
+
+Deprecated: Implicit conversion from float 4.5 to int loses precision in ROOT/main.php(2) : eval()'d code on line 1
+    |
+
+Fatal error: Uncaught TypeError: array_filter(): Argument #2 ($callback) must be a valid callback or null, function "nope" not found or invalid function name in ROOT/main.php(2) : eval()'d code:1
+Stack trace:
+#0 ROOT/main.php(2) : eval()'d code(1): array_filter(Array, 'nope')
+#1 ROOT/main.php(2): eval()
+#2 {main}
+  thrown in ROOT/main.php(2) : eval()'d code on line 1
+
+##### eval, a callback of its own
+<?php
+eval('function two($a, $b) { return 1; } 
+twin_filter([1,2], "two");');
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: Too few arguments to function two(), 1 passed and exactly 2 expected in ROOT/main.php(2) : eval()'d code:1
+Stack trace:
+#0 [internal function]: two(1)
+#1 ROOT/main.php(2) : eval()'d code(2): array_filter(Array, 'two')
+#2 ROOT/main.php(2): eval()
+#3 {main}
+  thrown in ROOT/main.php(2) : eval()'d code on line 1
+
+##### eval, a callback of the script
+<?php
+function two($a, $b) { return 1; }
+eval('echo count(twin_filter([1,0,2]));
+twin_filter([1,2], "two");');
+--- answer 255
+2
+Fatal error: Uncaught ArgumentCountError: Too few arguments to function two(), 1 passed and exactly 2 expected in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: two(1)
+#1 ROOT/main.php(3) : eval()'d code(2): array_filter(Array, 'two')
+#2 ROOT/main.php(3): eval()
+#3 {main}
+  thrown in ROOT/main.php on line 2
+
+##### eval, names of a variadic function
+<?php
+eval('$f = "twin_merge"; $f([1], a: [2]);');
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: array_merge() does not accept unknown named parameters in ROOT/main.php(2) : eval()'d code:1
+Stack trace:
+#0 ROOT/main.php(2) : eval()'d code(1): array_merge(Array, a: Array)
+#1 ROOT/main.php(2): eval()
+#2 {main}
+  thrown in ROOT/main.php(2) : eval()'d code on line 1
+
+##### eval, an unknown name
+<?php
+eval('twin_pad("a", 1, zork: 5);');
+--- answer 255
+
+Fatal error: Uncaught Error: Unknown named parameter $zork in ROOT/main.php(2) : eval()'d code:1
+Stack trace:
+#0 ROOT/main.php(2): eval()
+#1 {main}
+  thrown in ROOT/main.php(2) : eval()'d code on line 1
+
+##### eval, a required value left out
+<?php
+eval('twin_pad("a", pad_string: 5);');
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad(): Argument #2 ($length) not passed in ROOT/main.php(2) : eval()'d code:1
+Stack trace:
+#0 ROOT/main.php(2) : eval()'d code(1): str_pad('a', NULL, 5)
+#1 ROOT/main.php(2): eval()
+#2 {main}
+  thrown in ROOT/main.php(2) : eval()'d code on line 1
+
+##### call_user_func, a wrong type
+<?php
+$c = "call_user_func"; $c("twin_pad", []);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at least 2 arguments, 1 given in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: str_pad(Array)
+#1 ROOT/main.php(2): call_user_func('str_pad', Array)
+#2 {main}
+  thrown in ROOT/main.php on line 2
+
+##### call_user_func, a wrong type and names
+<?php
+$c = "call_user_func"; $c("twin_pad", [], length: 5);
+--- answer 255
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #1 ($string) must be of type string, array given in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: str_pad(Array, 5)
+#1 ROOT/main.php(2): call_user_func('str_pad', Array, length: 5)
+#2 {main}
+  thrown in ROOT/main.php on line 2
+
+##### call_user_func, an unknown name
+<?php
+$c = "call_user_func"; $c("twin_pad", zork: 5);
+--- answer 255
+
+Fatal error: Uncaught Error: Unknown named parameter $zork in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): call_user_func('str_pad', zork: 5)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a string that is no number for int or float
+<?php
+echo twin_abs("abc");
+--- answer 255
+
+Fatal error: Uncaught TypeError: abs(): Argument #1 ($num) must be of type int|float, string given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): abs('abc')
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### an array for int or float
+<?php
+echo twin_abs([]);
+--- answer 255
+
+Fatal error: Uncaught TypeError: abs(): Argument #1 ($num) must be of type int|float, array given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): abs(Array)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### numbers in strings
+<?php
+echo twin_fdiv("1e400", "0x1"), "\n";
+--- answer 255
+
+Fatal error: Uncaught TypeError: fdiv(): Argument #2 ($num2) must be of type float, string given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): fdiv('1e400', '0x1')
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a function for the end
+<?php
+register_shutdown_function("twin_pad", "a");
+echo "end\n";
+--- answer 255
+end
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at least 2 arguments, 1 given in [no active file]:0
+Stack trace:
+#0 [internal function]: str_pad('a')
+#1 {main}
+  thrown in [no active file] on line 0
+
+##### an error handler that is the function
+<?php
+set_error_handler("twin_pad");
+echo $u;
+echo "after\n";
+--- answer 255
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #2 ($length) must be of type int, string given in ROOT/main.php:3
+Stack trace:
+#0 ROOT/main.php(3): str_pad('2', 'Undefined varia...', '/tmp/nphp-calls...', 3)
+#1 {main}
+  thrown in ROOT/main.php on line 3
+
+##### jumps on what a function gives
+<?php
+function f($a, $b, $n) {
+  $r = "";
+  for ($i = 0; $i < $n; $i++) {
+    $r .= twin_is_scalar($a) ? "y" : "n";
+    $r .= !twin_is_scalar($b) ? "y" : "n";
+    if (twin_is_scalar($a) && !twin_is_scalar($b)) { $r .= "1"; } else { $r .= "2"; }
+    if (twin_is_scalar($a) || twin_is_scalar($b)) { $r .= "1"; } else { $r .= "2"; }
+    $x = twin_is_scalar($a) && twin_is_scalar($b);
+    $r .= $x ? "T" : "F";
+    while (twin_is_scalar($b)) { $r .= "w"; if ($i > 1) break; $b = []; }
+    $v = twin_is_scalar($a); $r .= $v ? 1 : 0;
+    $k = 0; do { $k++; } while (twin_is_scalar($a) && $k < 3); $r .= $k;
+  }
+  return $r;
+}
+echo f(1, [], 3), "\n", f([], "s", 4), "\n", f("a", 2.5, 4), "\n", f(null, null, 2), "\n";
+if (twin_is_scalar($nope)) echo "never"; else echo "no\n";
+if (twin_abs("5")) echo "yes\n";
+if (twin_abs(0)) echo "never"; else echo "zero\n";
+for ($i = 0, $c = 0; twin_is_scalar($i) && $i < 5; $i++) { if (twin_is_scalar($i)) $c++; if (!twin_is_scalar([$i])) $c += 10; }
+echo $c, "\n";
+if (twin_is_scalar(1.5)) echo "const\n";
+--- answer 0
+yy11F13yy11F13yy11F13
+nn21Fw01ny22F01ny22F01ny22F01
+yn21Tw13yy11F13yy11F13yy11F13
+ny22F01ny22F01
+
+Warning: Undefined variable $nope in ROOT/main.php on line 18
+no
+yes
+zero
+55
+const
+
+##### a script function of the same name
+<?php
+function twin_pad() { return 1; }
+echo "never";
+--- answer 255
+
+Fatal error: Cannot redeclare function str_pad() in ROOT/main.php on line 2
+Stack trace:
+#0 {main}
+
+##### the same name in other letters
+<?php
+echo "x\n";
+if (true) { function Twin_Pad() { return 1; } }
+echo "never";
+--- answer 255
+x
+
+Fatal error: Cannot redeclare function Str_Pad() in ROOT/main.php on line 3
+Stack trace:
+#0 {main}
+
+##### eval, a function of the same name
+<?php
+echo "x\n";
+eval("function twin_abs() {}");
+echo "never";
+--- answer 255
+x
+
+Fatal error: Cannot redeclare function abs() in ROOT/main.php(3) : eval()'d code on line 1
+Stack trace:
+#0 {main}
+
+##### three frames of functions of PHP
+<?php
+function two($a, $b) { return 1; }
+function run($x) { $c = "call_user_func"; return $c("twin_map", "two", array: $x); }
+run([1, 2]);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: Too few arguments to function two(), 1 passed and exactly 2 expected in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: two(1)
+#1 [internal function]: array_map('two', Array)
+#2 ROOT/main.php(3): call_user_func('array_map', 'two', array: Array)
+#3 ROOT/main.php(4): run(Array)
+#4 {main}
+  thrown in ROOT/main.php on line 2
+
+##### two maps, one in the other
+<?php
+function inner($a) { return twin_pad($a, []); }
+function outer($a) { return twin_map("inner", [$a, 2]); }
+twin_map("outer", [1]);
+--- answer 255
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #2 ($length) must be of type int, array given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad('1', Array)
+#1 [internal function]: inner(1)
+#2 ROOT/main.php(3): array_map('inner', Array)
+#3 [internal function]: outer(1)
+#4 ROOT/main.php(4): array_map('outer', Array)
+#5 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a message before a callback in eval
+<?php
+function odd($n) { return $n % 2; }
+eval('
+$f = "twin_filter";
+echo twin_abs(null), "\n";
+echo count(twin_filter([1, 2, 3], "odd")), "\n";
+echo twin_abs(null), "\n";
+');
+--- answer 0
+
+Deprecated: abs(): Passing null to parameter #1 ($num) of type int|float is deprecated in ROOT/main.php(3) : eval()'d code on line 3
+0
+2
+
+Deprecated: abs(): Passing null to parameter #1 ($num) of type int|float is deprecated in ROOT/main.php(3) : eval()'d code on line 5
+0
+
+##### an included file with strict types
+<?php
+echo twin_pad(5, 3), "|\n";
+include "strict.php";
+echo "never";
+--- file strict.php
+<?php
+declare(strict_types=1);
+echo twin_pad("5", 3), "|\n";
+$f = "twin_pad";
+echo $f(5, 3), "|\n";
+--- answer 255
+5  |
+5  |
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #1 ($string) must be of type string, int given in ROOT/strict.php:5
+Stack trace:
+#0 ROOT/strict.php(5): str_pad(5, 3)
+#1 ROOT/main.php(3): include('/tmp/nphp-calls...')
+#2 {main}
+  thrown in ROOT/strict.php on line 5
+
+##### an included file whose name is worked out
+<?php
+$name = "plain" . ".php";
+function run($name) { $x = "q"; include $name; return $x; }
+echo run($name), "\n";
+--- file plain.php
+<?php
+$x = twin_pad($x, 4, "-");
+echo $f = "twin_abs", $f("-3"), function_exists("TWIN_MAP") ? "yes" : "no", "\n";
+echo twin_pad(null, 2), "|\n";
+--- answer 0
+abs3yes
+
+Deprecated: str_pad(): Passing null to parameter #1 ($string) of type string is deprecated in ROOT/plain.php on line 4
+  |
+q---
+
+##### memory passed by one string
+<?php
+echo "start\n";
+echo twin_pad("a", 200000000);
+echo "never";
+--- answer 255
+start
+
+Fatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate N bytes) in ROOT/main.php on line 3
+Stack trace:
+#0 ROOT/main.php(3): str_pad('a', 200000000)
+#1 {main}
+
+##### memory passed by many strings
+<?php
+$kept = [];
+while (true) { $kept[] = twin_pad("a", 1000000); }
+--- answer 255
+
+Fatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate N bytes) in ROOT/main.php on line 3
+Stack trace:
+#0 ROOT/main.php(3): str_pad('a', 1000000)
+#1 {main}
+
+##### memory passed in a callback
+<?php
+function keep($n) { global_less($n); return true; }
+function global_less($n) { $s = twin_pad("a", 300000000); }
+twin_filter([1], "keep");
+--- answer 255
+
+Fatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate N bytes) in ROOT/main.php on line 3
+Stack trace:
+#0 ROOT/main.php(3): str_pad('a', 300000000)
+#1 {main}
+
+##### the largest length
+<?php
+try_it();
+function try_it() { echo "a"; twin_pad("a", PHP_INT_MAX); }
+--- answer 255
+a
+Fatal error: Allowed memory size of 134217728 bytes exhausted (tried to allocate N bytes) in ROOT/main.php on line 3
+Stack trace:
+#0 ROOT/main.php(3): str_pad('a', 9223372036854775807)
+#1 {main}
+
+##### names of extensions
+<?php
+foreach (["core", "CORE", "standard", "Standard", "random", "zend", "nothing", "", " core", "core\n"] as $name) {
+    echo $name, ": ", extension_loaded($name) ? "yes" : "no", " ", get_extension_funcs($name) === false ? "none" : "some", "\n";
+}
+echo get_loaded_extensions(true) === get_loaded_extensions(zend_extensions: 1) ? "same" : "other", "\n";
+echo get_loaded_extensions()[0], "\n";
+echo get_extension_funcs("zend") === get_extension_funcs("Core") ? "same" : "other", "\n";
+echo extension_loaded(null) ? "yes" : "no", "\n";
+echo extension_loaded(5) ? "yes" : "no", "\n";
+get_extension_funcs();
+--- answer 255
+core: yes some
+CORE: yes some
+standard: yes some
+Standard: yes some
+random: yes some
+zend: no some
+nothing: no none
+: no none
+ core: no none
+core
+: no none
+same
+Core
+same
+
+Deprecated: extension_loaded(): Passing null to parameter #1 ($extension) of type string is deprecated in ROOT/main.php on line 8
+no
+no
+
+Fatal error: Uncaught ArgumentCountError: get_extension_funcs() expects exactly 1 argument, 0 given in ROOT/main.php:10
+Stack trace:
+#0 ROOT/main.php(10): get_extension_funcs()
+#1 {main}
+  thrown in ROOT/main.php on line 10
+
+##### names of extensions, too many values
+<?php
+get_loaded_extensions(false, 1);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: get_loaded_extensions() expects at most 1 argument, 2 given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): get_loaded_extensions(false, 1)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### names of extensions, an array
+<?php
+extension_loaded([]);
+--- answer 255
+
+Fatal error: Uncaught TypeError: extension_loaded(): Argument #1 ($extension) must be of type string, array given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): extension_loaded(Array)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a setting and a constant of an extension
+<?php
+echo probe_repeat("ab"), " ", probe_repeat("ab", 3), " ", probe_repeat("ab", 1), " [", probe_repeat("ab", 0), "]\n";
+echo PROBE_MOST_TIMES, " ", defined("PROBE_MOST_TIMES") ? "yes" : "no", " ", constant("PROBE_MOST_TIMES"), " ", defined("probe_most_times") ? "yes" : "no", "\n";
+echo ini_get("probe.separator"), " ", ini_set("probe.separator", "+"), " ", ini_get("probe.separator"), " ", probe_repeat("ab"), "\n";
+echo ini_set("probe.separator", "123456789") === false ? "refused" : "taken", " ", ini_get("probe.separator"), "\n";
+echo ini_set("probe.separator", ""), " ", probe_repeat(times: 4, text: "x"), "\n";
+ini_restore("probe.separator");
+$f = "probe_repeat"; echo $f("ab"), " ", call_user_func($f, 5, "3"), "\n";
+eval('ini_set("probe.separator", "/"); echo probe_repeat("e", 3), "\n";');
+$n = "PROBE_" . "MOST_TIMES"; echo constant($n), "\n";
+$s = "probe." . "separator"; echo ini_get($s), "\n";
+--- php
+<?php
+// The same with what PHP has: a setting of any text (its default from -d), and
+// for the refused value one PHP checks.
+function probe_repeat(string $text, int $times = 2): string { return implode(ini_get("user_agent"), $times ? array_fill(0, $times, $text) : []); }
+define("PROBE_MOST_TIMES", 1000000);
+echo probe_repeat("ab"), " ", probe_repeat("ab", 3), " ", probe_repeat("ab", 1), " [", probe_repeat("ab", 0), "]\n";
+echo PROBE_MOST_TIMES, " ", defined("PROBE_MOST_TIMES") ? "yes" : "no", " ", constant("PROBE_MOST_TIMES"), " ", defined("probe_most_times") ? "yes" : "no", "\n";
+echo ini_get("user_agent"), " ", ini_set("user_agent", "+"), " ", ini_get("user_agent"), " ", probe_repeat("ab"), "\n";
+echo ini_set("precision", "-5") === false ? "refused" : "taken", " ", ini_get("user_agent"), "\n";
+echo ini_set("user_agent", ""), " ", probe_repeat(times: 4, text: "x"), "\n";
+ini_restore("user_agent");
+$f = "probe_repeat"; echo $f("ab"), " ", call_user_func($f, 5, "3"), "\n";
+eval('ini_set("user_agent", "/"); echo probe_repeat("e", 3), "\n";');
+$n = "PROBE_" . "MOST_TIMES"; echo constant($n), "\n";
+$s = "user_" . "agent"; echo ini_get($s), "\n";
+--- answer 0
+ab-ab ab-ab-ab ab []
+1000000 yes 1000000 no
+- - + ab+ab
+refused +
++ xxxx
+ab-ab 5-5-5
+e/e/e
+1000000
+/
+
+##### what an extension keeps for the request
+<?php
+function show($list) { echo count($list); foreach ($list as $text) { echo " ", $text; } echo "\n"; }
+show(probe_history());
+$text = "a"; probe_repeat($text . "b"); probe_repeat("c"); $text = "z";
+$first = probe_history(); show($first);
+eval('probe_repeat("from eval"); show(probe_history());');
+$first[] = "own"; show(probe_history()); show($first);
+register_shutdown_function("show", probe_history());
+--- php
+<?php
+function probe_repeat(string $text, int $times = 2) { global $kept; $kept[] = $text; }
+function probe_history() { global $kept; return $kept ?? []; }
+function show($list) { echo count($list); foreach ($list as $text) { echo " ", $text; } echo "\n"; }
+show(probe_history());
+$text = "a"; probe_repeat($text . "b"); probe_repeat("c"); $text = "z";
+$first = probe_history(); show($first);
+eval('probe_repeat("from eval"); show(probe_history());');
+$first[] = "own"; show(probe_history()); show($first);
+register_shutdown_function("show", probe_history());
+--- answer 0
+0
+2 ab c
+3 ab c from eval
+3 ab c from eval
+3 ab c own
+3 ab c from eval
+
+##### a value an extension refuses
+<?php
+probe_repeat("a", -1);
+--- php
+<?php ob_start(function ($text) { return str_replace(["str_repeat", "must be greater than or equal to 0"], ["probe_repeat", "must be between 0 and 1000000"], $text); });
+str_repeat("a", -1);
+--- answer 255
+
+Fatal error: Uncaught ValueError: probe_repeat(): Argument #2 ($times) must be between 0 and 1000000 in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): probe_repeat('a', -1)
+#1 {main}
+  thrown in ROOT/main.php on line 2
+

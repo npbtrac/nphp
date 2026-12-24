@@ -3,8 +3,8 @@
 //! writes the lists of them that nphp includes.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
+use super::library_builds::create_library_command;
 use super::{extension_checks, native_layout, run_tool};
 
 /// A line of `extensions.txt`.
@@ -112,12 +112,12 @@ pub fn build_extension_libraries(
     let interface_folder = Path::new("../nphp-extension");
     println!("cargo::rerun-if-changed={}", interface_folder.display());
     let interface_path = output_folder.join("libnphp_extension.rlib");
-    build_library(
+    run_tool(&mut create_library_command(
         "nphp_extension",
         &interface_folder.join("src/lib.rs"),
         &interface_path,
         &[],
-    );
+    ));
     let mut library_items = vec![("nphp_extension".to_string(), interface_path)];
     for listed_extension in extension_items {
         let source_folder = Path::new("../extensions").join(&listed_extension.folder_name);
@@ -126,12 +126,12 @@ pub fn build_extension_libraries(
         let dependency_path = library_path.with_extension("d");
         // The interface alone: an extension that names anything else
         // doesn't build.
-        build_library(
+        run_tool(&mut create_library_command(
             &listed_extension.library_name,
             &source_folder.join("src/lib.rs"),
             &library_path,
             &library_items[..1],
-        );
+        ));
         let found_lines = extension_checks::check_extension(
             &listed_extension.library_name,
             &source_folder,
@@ -165,39 +165,6 @@ fn refuse_unlisted_lines(php_name: &str, found_lines: &[String]) {
         "the extension {php_name} reaches outside the interface \
          (dev-docs/10-extensions.md): {unlisted_lines:#?}"
     );
-}
-
-fn build_library(
-    library_name: &str,
-    source_path: &Path,
-    library_path: &Path,
-    linked_items: &[(String, PathBuf)],
-) {
-    let rust_compiler = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
-    let mut library_command = Command::new(rust_compiler);
-    library_command
-        .args(["--edition", "2024", "--crate-type", "rlib"])
-        .args(["--crate-name", library_name])
-        .args(super::RUNTIME_OPTIONS)
-        .arg(source_path)
-        .arg("-o")
-        .arg(library_path)
-        // The files it read, for the checks.
-        .arg(format!(
-            "--emit=link,dep-info={}",
-            library_path.with_extension("d").display()
-        ));
-    add_linked_libraries(&mut library_command, linked_items);
-    run_tool(&mut library_command);
-}
-
-/// `--extern` for each library.
-pub fn add_linked_libraries(rust_command: &mut Command, linked_items: &[(String, PathBuf)]) {
-    for (library_name, library_path) in linked_items {
-        rust_command
-            .arg("--extern")
-            .arg(format!("{library_name}={}", library_path.display()));
-    }
 }
 
 fn write_output(output_path: &Path, output_text: &str) {
