@@ -1775,6 +1775,8 @@ crates/nphp/               the nphp program
   src/script_program.rs    the ScriptProgram both modes take
   src/scope_names.rs       both modes: the names of a scope's variables
   src/name_hasher.rs       the hash of nphp's maps by name
+  src/name_lists.rs        both modes: the names of PHP's functions,
+                           constants and settings
   src/path_store.rs        both modes: the real paths of included files
   src/included_code.rs     both modes: the code of files included again
   src/small_blocks.rs      small pieces of memory, kept in lists; in nphp
@@ -1831,9 +1833,8 @@ crates/nphp/               the nphp program
                            program starts and puts together the texts of
                            `__FILE__` and `__DIR__`. Each piece but the
                            one every program carries is in two parts,
-                           mapped apart: what the measured scripts run,
-                           and the rest, which takes no memory until a
-                           script runs some of it
+                           mapped apart: its constant data, only to be
+                           read, and its code
   build.rs                 builds the runtime's pieces into bytes nphp
                            copies
   src/random_source.rs     rand(min, max)

@@ -840,45 +840,41 @@ fn refuse_like_interpreter_mode() {
     let _ = std::fs::remove_dir_all(&test_folder);
 }
 
-/// How much of its file a running program holds, by the maps of it that
-/// it has used some of: the whole of each, as the machines count that run
-/// the comparison with PHP in CI. With the maps it has used none of.
-fn read_held_maps(process_id: u32, program_path: &Path) -> (u64, Vec<u64>) {
-    let map_text = std::fs::read_to_string(format!("/proc/{process_id}/smaps")).unwrap_or_default();
-    let program_name = program_path.to_str().expect("utf-8");
-    let mut held_size = 0;
-    let mut unused_sizes = Vec::new();
-    let mut map_size = None;
-    for map_line in map_text.lines() {
-        let mut line_words = map_line.split_whitespace();
-        match (line_words.next(), line_words.next()) {
-            (Some("Size:"), Some(size_text)) if map_size == Some(0) => {
-                map_size = Some(size_text.parse().expect("a size in KiB"));
-            }
-            (Some("Rss:"), Some(size_text)) => match map_size.take() {
-                Some(file_size) if size_text == "0" => unused_sizes.push(file_size),
-                Some(file_size) => held_size += file_size,
-                None => {}
-            },
-            (Some(first_word), _) if !first_word.ends_with(':') => {
-                map_size = map_line.ends_with(program_name).then_some(0);
-            }
+/// How many bytes of its file a program maps to run, and how many only to
+/// read, by the program headers of its ELF file.
+fn read_map_sizes(program_bytes: &[u8]) -> (u64, u64) {
+    let read_number = |number_offset: usize, number_size: usize| {
+        let mut number_bytes = [0; 8];
+        number_bytes[..number_size]
+            .copy_from_slice(&program_bytes[number_offset..number_offset + number_size]);
+        u64::from_le_bytes(number_bytes)
+    };
+    let (mut run_size, mut read_size) = (0, 0);
+    // e_phnum headers of 56 bytes, from e_phoff.
+    for header_index in 0..read_number(56, 2) as usize {
+        let header_offset = read_number(32, 8) as usize + 56 * header_index;
+        let (segment_type, segment_flags) = (
+            read_number(header_offset, 4),
+            read_number(header_offset + 4, 4),
+        );
+        let file_length = read_number(header_offset + 32, 8);
+        // PT_LOAD; the flags are 1 to run, 2 to write and 4 to read.
+        match (segment_type, segment_flags) {
+            (1, 5) => run_size += file_length,
+            (1, 4) => read_size += file_length,
             _ => {}
         }
     }
-    (held_size, unused_sizes)
+    (run_size, read_size)
 }
 
 /// A compiled program with `eval` carries the piece of the runtime that
-/// reads and runs code, and holds as little of it as it does: where the
-/// comparison with PHP runs in CI, everything a program maps of its file
-/// counts as memory it holds once it has used some of it. So a piece is in
-/// two parts, mapped apart, and what no measured script runs is in the
-/// second (`create_linker_script` in build.rs), which this program must
-/// not use. Before that, `script-epic-15.php`'s program had 21 KiB of room
-/// below its limit there (10% of PHP's memory) after epic 18, story 4,
-/// which took 30.9 KiB of sorting out of the piece (maps filled by
-/// `collect`), and none with story 2 of epic 19.
+/// reads and runs code. It maps to run only the code, not the piece's
+/// constant data. In CI that is memory too: GitHub's machines read all of
+/// what a new program maps to run, just after it starts, and what they
+/// read counts as held by the program (dev-docs/08-benchmarks.md, epic 19,
+/// story 2). There `script-epic-15.php`'s program, which has more of the
+/// pieces than this one, is the nearest to its limit, 10% of PHP's memory.
 #[test]
 fn keep_eval_program() {
     let test_folder = create_test_folder("eval-size");
@@ -903,52 +899,17 @@ fn keep_eval_program() {
         .output()
         .expect("the program runs");
     assert_eq!(String::from_utf8_lossy(&run_output.stdout), "ok");
-    // The same, and then a loop that never ends, to look at it.
-    std::fs::write(
-        test_folder.join("eval_loop.php"),
-        "<?php\n$sum = rand(1, 10);\neval('$sum = $sum + 2;');\nwhile ($sum > 2) { }\n",
-    )
-    .expect("a script");
-    let loop_path = test_folder.join("eval_loop");
-    let compile_output = run_nphp_in(
-        &test_folder,
-        &[
-            "compile",
-            "eval_loop.php",
-            "-o",
-            loop_path.to_str().expect("utf-8"),
-        ],
-    );
-    assert_eq!(compile_output.status.code(), Some(0));
-    let mut loop_process = Command::new(&loop_path)
-        .current_dir(&test_folder)
-        .spawn()
-        .expect("the program runs");
-    // It is in its loop once it holds no more from one look to the next.
-    let mut held_maps = (0, Vec::new());
-    for _ in 0..100 {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        let next_maps = read_held_maps(loop_process.id(), &loop_path);
-        let is_settled = next_maps == held_maps && next_maps.0 > 1024;
-        held_maps = next_maps;
-        if is_settled {
-            break;
-        }
-    }
-    loop_process.kill().expect("the program is stopped");
-    loop_process.wait().expect("the program ends");
+    let program_bytes = std::fs::read(&program_path).expect("the program");
     let _ = std::fs::remove_dir_all(&test_folder);
-    let (held_size, unused_sizes) = held_maps;
-    println!("{held_size} KiB held, not used: {unused_sizes:?}");
+    let (run_size, read_size) = read_map_sizes(&program_bytes);
+    println!("{run_size} bytes mapped to run, {read_size} only to read");
     assert!(
-        // 1,036 KiB with story 2 of epic 19: 788 KiB of the piece for
-        // `eval`, where the whole of it, 1,492 KiB, counted before.
-        held_size > 0 && held_size < 1_100,
-        "the program holds {held_size} KiB of its file"
+        run_size < 1_900 * 1024,
+        "the program maps {run_size} bytes to run"
     );
     assert!(
-        unused_sizes.iter().any(|&unused_size| unused_size > 512),
-        "the piece's other part is used, or not apart: {unused_sizes:?}"
+        read_size > 200 * 1024,
+        "the constant data of the pieces isn't apart: {read_size} bytes"
     );
 }
 

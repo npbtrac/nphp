@@ -9,6 +9,9 @@
 #[path = "../src/native_layout.rs"]
 #[allow(dead_code)]
 mod native_layout;
+#[path = "../src/name_lists.rs"]
+#[allow(dead_code)]
+mod name_lists;
 #[path = "text_heap.rs"]
 #[allow(dead_code)]
 mod text_heap;

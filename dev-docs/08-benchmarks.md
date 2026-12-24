@@ -2075,12 +2075,12 @@ interpreted, `item-counts.php` 2,016 and 1,944 KiB).
 
 CI's comparison check found what this machine does not show:
 `script-epic-15.php` compiled held 2,487 KiB there, 10.1% of PHP's
-(main: 2,445 KiB, 9.9%). CI's machines count everything a compiled
-program maps of its file as held: its three pieces and the 408 KiB of
-its own memory are 2,444 KiB for main's program and 2,488 KiB for story
-4's, and CI measured 2,445 and 2,487. This machine counts only the
-pages near those the program ran (1,284 to 1,732 KiB for the same
-programs, by where the code it runs lies). So in CI a program with
+(main: 2,445 KiB, 9.9%). In CI everything a compiled program maps to run
+counts as held (why is below, with story 2 of epic 19): its three pieces
+and the 408 KiB of its own memory are 2,444 KiB for main's program and
+2,488 KiB for story 4's, and CI measured 2,445 and 2,487. This machine
+counts only the pages near those the program ran (1,284 to 1,732 KiB for
+the same programs, by where the code it runs lies). So in CI a program with
 `eval` holds the whole piece with the interpreter, and each KiB a story
 adds to that piece is a KiB of memory; story 4 added 37.7 KiB. The
 piece carried 30.9 KiB of sorting that nothing needed: three maps were
@@ -2100,23 +2100,36 @@ less, but code from `eval` 9% slower: `script-epic-15.php` compiled
 vectorized or fewer unrolled (5 to 20 KiB less).
 
 Story 2 of epic 19 did need it: its piece was 1,580 KiB, and
-`script-epic-15.php` compiled held 2,530 KiB in CI, 10.2%. So the pieces
-for names, for types and for `eval` are now in two parts each, mapped
-apart: the functions the measured scripts run, with the data, and then,
-after a page that is mapped to nothing, the functions none of them runs
-(`create_linker_script` in `build.rs`; the line `# rare` in
-`used_runtime_functions.txt`). A script that needs a function of the
-second part finds it where it is, and holds that part from then on.
-`script-epic-15.php`'s program leaves the second parts unread (788 KiB
-for `eval`, 88 KiB for names: 0 KiB held, by `/proc/PID/smaps`), and the
-maps of its file that it does use are 1,248 KiB, where they were 2,128:
-with the 408 KiB of its own memory about 1,660 KiB by CI's count, or 7%
-of PHP's. That is worked out from the maps' sizes; this machine counts
-pages, about 1,240 KiB. A script that reads both parts would count as before.
-`keep_eval_program` holds a small program to less than 1,100 KiB of used
-maps, and to an unused second part. `eval-code.php` compiled takes the
-time it took (31 rounds in turn: 443 ms, 440 with whole pieces, 426 on
-main; the shortest runs 366, 365 and 374).
+`script-epic-15.php` compiled held 2,530 KiB in CI, 10.2%.
+
+**Why CI counts more.** It isn't Linux: with the kernel of CI's machines
+(7.0.0-1020-azure) in a virtual machine, that program holds 1,200 KiB, as
+here. On GitHub's machines another program reads the memory of each
+program that was just built, within 20 ms of its start: all that it maps
+to run, and only that. The maps fill from the first to the last, also
+those of pieces the program runs nothing of, while its own page faults
+stay at 24; `sleep` isn't read, nphp is. What was read counts as held by
+the program (`VmHWM`). A program in the virtual machine that reads the
+same way gives 2,524 KiB, where CI measured 2,536. So CI's memory for a
+compiled program is its code, whole, with what it holds of the rest.
+
+What the story did about it:
+
+- The constant data of the pieces for names, for types and for `eval` is
+  mapped apart from their code, only to be read, not to be run
+  (`create_linker_script` in `build.rs`): 262 KiB of a program with
+  `eval`. `keep_eval_program` checks it, and holds the code to less than
+  1,900 KiB. `script-epic-15.php` uses nearly all of that data, so it
+  gains little; a program that uses less of it holds less.
+- A text `eval` keeps takes 24 bytes and one block for its characters and
+  numbers, where it took 40 bytes and two blocks: 130 KiB less for the
+  2,002 texts of `script-epic-15.php`, on every machine.
+- The lists of PHP's names (39 KiB) are once in a program, not in the
+  piece for names and in the one for `eval` (`src/name_lists.rs`).
+
+`script-epic-15.php` compiled holds 1,240 KiB here (1,312 before these),
+and 2,400 KiB when it is read as in CI (2,556 before): 69 KiB of room
+below the limit there.
 
 What changed, by instructions a turn (PHP: 2,157 for
 `foreach-tables.php`, 2,944 for `array-pointers.php`, 20,654 for

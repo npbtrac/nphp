@@ -12,6 +12,10 @@ use crate::native_layout::EXTENSION_PLACE_SIZE;
 pub struct CompiledPiece {
     pub piece_bytes: &'static [u8],
     pub piece_address: u64,
+    /// Where its constant data ends, and where its code starts: a program
+    /// maps the two apart, and can't run the first.
+    values_end: u64,
+    pub code_address: u64,
     /// The addresses of its functions' short entries, 0 for none.
     entries_address: u64,
     /// `nphp_call_extension_slots` and `nphp_ask_extension` of the piece.
@@ -24,6 +28,14 @@ static COMPILED_PIECES: &[CompiledPiece] =
     include!(concat!(env!("OUT_DIR"), "/extension_pieces.rs"));
 
 impl CompiledPiece {
+    /// Its constant data, and its code.
+    pub fn split_parts(&self) -> (&'static [u8], &'static [u8]) {
+        (
+            &self.piece_bytes[..(self.values_end - self.piece_address) as usize],
+            &self.piece_bytes[(self.code_address - self.piece_address) as usize..],
+        )
+    }
+
     /// The address of the short entry of the function `function_index`.
     fn find_short_entry(&self, function_index: u32) -> Option<u64> {
         let entry_offset =

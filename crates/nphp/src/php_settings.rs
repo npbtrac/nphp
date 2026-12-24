@@ -20,15 +20,10 @@
 
 use core::fmt::Write;
 
+use crate::name_lists::{self, SETTING_ITEMS};
 use crate::native_layout::BUILT_IN_MEMORY_LIMIT;
 use crate::php_messages::{DISPLAY_ERRORS, DISPLAY_OFF, DISPLAY_OUTPUT};
 use crate::script_memory::{find_memory_usage, find_real_size};
-
-/// PHP 8.5.13's settings (`php -n`), one a line, sorted: the name, a
-/// tab, who may change it (the bits of [`USER_ACCESS`], 2 for a folder's
-/// file, 4 for the system), and, after another tab, the built-in value
-/// (none: `null`).
-pub const PHP_SETTING_ITEMS: &str = include_str!("php_setting_items.txt");
 
 /// The bit of a setting a script may change with `ini_set`.
 pub const USER_ACCESS: u8 = 1;
@@ -127,19 +122,19 @@ pub fn find_php_setting(setting_name: &[u8]) -> Option<PhpSetting> {
     })
 }
 
-/// How many settings [`PHP_SETTING_ITEMS`] has: one a line, each ended
+/// How many settings [`SETTING_ITEMS`] has: one a line, each ended
 /// by a newline.
-const SETTING_COUNT: usize = count_setting_lines(PHP_SETTING_ITEMS.as_bytes());
+const SETTING_COUNT: usize = count_setting_lines(SETTING_ITEMS.as_bytes());
 
-/// Where each line of [`PHP_SETTING_ITEMS`] starts, found when nphp is
+/// Where each line of [`SETTING_ITEMS`] starts, found when nphp is
 /// built: the search goes straight to a line, with no bytes read to find
 /// its edges.
-static SETTING_STARTS: [u16; SETTING_COUNT] = find_setting_starts(PHP_SETTING_ITEMS.as_bytes());
+static SETTING_STARTS: [u16; SETTING_COUNT] = find_setting_starts(SETTING_ITEMS.as_bytes());
 
 /// For each first byte, the first line whose name starts with that byte
 /// or a later one (the last entry is [`SETTING_COUNT`]): the search
 /// looks only at the lines of the name's first byte.
-static FIRST_BYTE_LINES: [u8; 257] = find_first_byte_lines(PHP_SETTING_ITEMS.as_bytes());
+static FIRST_BYTE_LINES: [u8; 257] = find_first_byte_lines(SETTING_ITEMS.as_bytes());
 
 // A line's number fits in a byte.
 const _: () = assert!(SETTING_COUNT < 256);
@@ -191,7 +186,7 @@ const fn find_setting_starts(item_bytes: &[u8]) -> [u16; SETTING_COUNT] {
     start_items
 }
 
-/// How the name a line of [`PHP_SETTING_ITEMS`] starts with (up to its
+/// How the name a line of [`SETTING_ITEMS`] starts with (up to its
 /// tab or newline) compares with `setting_name`, byte by byte, in one
 /// pass.
 fn compare_line_name(line_bytes: &[u8], setting_name: &[u8]) -> core::cmp::Ordering {
@@ -216,11 +211,11 @@ fn compare_line_name(line_bytes: &[u8], setting_name: &[u8]) -> core::cmp::Order
     }
 }
 
-/// The line of [`PHP_SETTING_ITEMS`] for this name, without its newline:
+/// The line of [`SETTING_ITEMS`] for this name, without its newline:
 /// the lines are sorted by name, byte by byte (a test below checks it),
 /// so the search halves the lines left at each look.
 fn find_setting_line(setting_name: &[u8]) -> Option<&'static [u8]> {
-    let item_bytes = PHP_SETTING_ITEMS.as_bytes();
+    let item_bytes = name_lists::view_setting_items();
     let first_byte = *setting_name.first()? as usize;
     let first_line = FIRST_BYTE_LINES[first_byte] as usize;
     let end_line = FIRST_BYTE_LINES[first_byte + 1] as usize;
@@ -875,15 +870,14 @@ pub fn write_settings_record(record_value: Option<&[u8]>, mut add_bytes: impl Fn
 
 #[cfg(test)]
 mod php_settings_tests {
-    use super::{
-        PHP_SETTING_ITEMS, find_php_setting, find_setting_line, read_long_quantity, read_quantity,
-    };
+    use super::{find_php_setting, find_setting_line, read_long_quantity, read_quantity};
+    use crate::name_lists::SETTING_ITEMS;
 
     /// The search halves the list, so the list must be sorted by name,
     /// byte by byte, with one line for each name.
     #[test]
     fn keeps_settings_sorted() {
-        let name_items: Vec<&str> = PHP_SETTING_ITEMS
+        let name_items: Vec<&str> = SETTING_ITEMS
             .lines()
             .map(|setting_line| setting_line.split('\t').next().unwrap_or_default())
             .collect();
@@ -897,7 +891,7 @@ mod php_settings_tests {
     /// Every setting is found by its name, and no other name is.
     #[test]
     fn finds_every_setting() {
-        for setting_line in PHP_SETTING_ITEMS.lines() {
+        for setting_line in SETTING_ITEMS.lines() {
             let setting_name = setting_line.split('\t').next().unwrap_or_default();
             assert_eq!(
                 find_setting_line(setting_name.as_bytes()),
@@ -910,7 +904,7 @@ mod php_settings_tests {
                 setting_name[..setting_name.len() - 1].to_string(),
                 setting_name.to_uppercase(),
             ] {
-                if !PHP_SETTING_ITEMS
+                if !SETTING_ITEMS
                     .lines()
                     .any(|other_line| other_line.split('\t').next() == Some(other_name.as_str()))
                 {

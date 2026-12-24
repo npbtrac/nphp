@@ -107,7 +107,8 @@ use native_runtime_symbols::{
     NPHP_CALL_RESTORE_SETTING_ADDRESS, NPHP_CALL_SET_HANDLER_ADDRESS,
     NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_TRIGGER_ERROR_ADDRESS, NPHP_CAST_VALUE_ADDRESS,
     NPHP_CHANGE_PATH_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_NAME_ADDRESS,
-    NPHP_CHECK_OFFSET_ADDRESS, NPHP_CHECK_TYPE_ADDRESS, NPHP_COMPARE_NUMBER_JOIN_ADDRESS,
+    NPHP_CHECK_OFFSET_ADDRESS, NPHP_CHECK_TYPE_ADDRESS, NPHP_CODE_START_EVAL_RUNTIME,
+    NPHP_CODE_START_NAMES_RUNTIME, NPHP_CODE_START_TYPES_RUNTIME, NPHP_COMPARE_NUMBER_JOIN_ADDRESS,
     NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
     NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_DECLARE_FUNCTION_ADDRESS,
     NPHP_EMPTY_LIST_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS,
@@ -117,8 +118,7 @@ use native_runtime_symbols::{
     NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
     NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_MARK_USER_CALL_ADDRESS,
     NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS,
-    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_RARE_START_EVAL_RUNTIME,
-    NPHP_RARE_START_NAMES_RUNTIME, NPHP_RARE_START_TYPES_RUNTIME, NPHP_READ_ARGUMENT_ADDRESS,
+    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
     NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
     NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
     NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS,
@@ -129,7 +129,7 @@ use native_runtime_symbols::{
     NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS,
     NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
     NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS,
-    NPHP_USED_END_EVAL_RUNTIME, NPHP_USED_END_NAMES_RUNTIME, NPHP_USED_END_TYPES_RUNTIME,
+    NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME,
     NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_TURNS_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
     NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
     NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
@@ -723,12 +723,12 @@ const ELF_HEADER_SIZE: u32 = 64;
 const PROGRAM_HEADER_SIZE: u32 = 56;
 /// The program headers: the runtime, code and constant data; the
 /// memory; the stack; then the two parts of each piece of the runtime the
-/// program uses, and each extension it carries.
+/// program uses, and of each extension it carries.
 const FIRST_HEADER_COUNT: u32 = 3;
 const _: () = assert!(
     (ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE * (FIRST_HEADER_COUNT + 2 * RUNTIME_PIECE_COUNT as u32))
         as u64
-        + PROGRAM_HEADER_SIZE as u64 * crate::native_layout::MOST_EXTENSIONS
+        + 2 * PROGRAM_HEADER_SIZE as u64 * crate::native_layout::MOST_EXTENSIONS
         <= RUNTIME_FILE_OFFSET
 );
 /// The pieces of the runtime that only some programs carry: for names,
@@ -11347,59 +11347,70 @@ fn write_elf_file(
     is_piece_used: [bool; RUNTIME_PIECE_COUNT],
     carried_extensions: &CarriedExtensions,
 ) -> Vec<u8> {
+    const RUN_FLAG: u32 = 1;
+    const WRITE_FLAG: u32 = 2;
+    const READ_FLAG: u32 = 4;
     let code_file_offset = find_code_file_offset();
     let file_size = code_file_offset + code_bytes.len() as u64 + constant_bytes.len() as u64;
-    // Each piece of the runtime it uses: on a page of its own after the
-    // constant data. Then the piece's other part, which no measured script
-    // runs: mapped apart, it takes memory only once the program runs some
-    // of it, on a machine that holds the whole of what is mapped too.
+    // Each piece of the runtime it uses, on a page of its own after the
+    // constant data: the piece's constant data, which can't be run, and
+    // then its code.
     let mut piece_file_offset = file_size;
-    let piece_items: Vec<(u64, &[u8], u64)> = [
+    let piece_items: Vec<(u64, &[u8], u64, u32)> = [
         (
             NAMES_RUNTIME_BYTES,
             NAMES_RUNTIME_ADDRESS,
-            [NPHP_USED_END_NAMES_RUNTIME, NPHP_RARE_START_NAMES_RUNTIME],
+            [NPHP_VALUES_END_NAMES_RUNTIME, NPHP_CODE_START_NAMES_RUNTIME],
         ),
         (
             TYPES_RUNTIME_BYTES,
             TYPES_RUNTIME_ADDRESS,
-            [NPHP_USED_END_TYPES_RUNTIME, NPHP_RARE_START_TYPES_RUNTIME],
+            [NPHP_VALUES_END_TYPES_RUNTIME, NPHP_CODE_START_TYPES_RUNTIME],
         ),
         (
             EVAL_RUNTIME_BYTES,
             EVAL_RUNTIME_ADDRESS,
-            [NPHP_USED_END_EVAL_RUNTIME, NPHP_RARE_START_EVAL_RUNTIME],
+            [NPHP_VALUES_END_EVAL_RUNTIME, NPHP_CODE_START_EVAL_RUNTIME],
         ),
     ]
     .into_iter()
     .zip(is_piece_used)
     .filter(|&(_, is_used)| is_used)
     .flat_map(
-        |((piece_bytes, piece_address, [used_end, rare_start]), _)| {
-            let rare_offset = (rare_start - piece_address) as usize;
+        |((piece_bytes, piece_address, [values_end, code_start]), _)| {
+            let code_offset = (code_start - piece_address) as usize;
             [
                 (
-                    &piece_bytes[..(used_end - piece_address) as usize],
+                    &piece_bytes[..(values_end - piece_address) as usize],
                     piece_address,
+                    READ_FLAG,
                 ),
-                (&piece_bytes[rare_offset..], rare_start),
+                (
+                    &piece_bytes[code_offset..],
+                    code_start,
+                    READ_FLAG | RUN_FLAG,
+                ),
             ]
         },
     )
-    // Those of the extensions, each mapped apart too.
+    // Those of the extensions, each mapped apart in the same way.
     .chain(
         carried_extensions
             .carried_items
             .iter()
-            .map(|carried_extension| {
+            .flat_map(|carried_extension| {
                 let compiled_piece = carried_extension.compiled_piece;
-                (compiled_piece.piece_bytes, compiled_piece.piece_address)
+                let (value_bytes, code_bytes) = compiled_piece.split_parts();
+                [
+                    (value_bytes, compiled_piece.piece_address, READ_FLAG),
+                    (code_bytes, compiled_piece.code_address, READ_FLAG | RUN_FLAG),
+                ]
             }),
     )
-    .map(|(piece_bytes, piece_address)| {
+    .map(|(piece_bytes, piece_address, segment_flags)| {
         let start_offset = piece_file_offset.next_multiple_of(0x1000);
         piece_file_offset = start_offset + piece_bytes.len() as u64;
-        (start_offset, piece_bytes, piece_address)
+        (start_offset, piece_bytes, piece_address, segment_flags)
     })
     .collect();
     let program_header_count = FIRST_HEADER_COUNT + piece_items.len() as u32;
@@ -11435,14 +11446,26 @@ fn write_elf_file(
     };
     const LOAD_SEGMENT: u32 = 1;
     const STACK_SEGMENT: u32 = 0x6474_E551;
-    write_program_header(LOAD_SEGMENT, 0b101, (0, CODE_ADDRESS), file_size, file_size);
-    write_program_header(LOAD_SEGMENT, 0b110, (0, DATA_ADDRESS), 0, data_size);
-    write_program_header(STACK_SEGMENT, 0b110, (0, 0), 0, 0);
-    for &(start_offset, piece_bytes, piece_address) in &piece_items {
+    write_program_header(
+        LOAD_SEGMENT,
+        READ_FLAG | RUN_FLAG,
+        (0, CODE_ADDRESS),
+        file_size,
+        file_size,
+    );
+    write_program_header(
+        LOAD_SEGMENT,
+        READ_FLAG | WRITE_FLAG,
+        (0, DATA_ADDRESS),
+        0,
+        data_size,
+    );
+    write_program_header(STACK_SEGMENT, READ_FLAG | WRITE_FLAG, (0, 0), 0, 0);
+    for &(start_offset, piece_bytes, piece_address, segment_flags) in &piece_items {
         let piece_length = piece_bytes.len() as u64;
         write_program_header(
             LOAD_SEGMENT,
-            0b101,
+            segment_flags,
             (start_offset, piece_address),
             piece_length,
             piece_length,
@@ -11457,7 +11480,7 @@ fn write_elf_file(
     file_bytes.resize(code_file_offset as usize, 0);
     file_bytes.extend_from_slice(code_bytes);
     file_bytes.extend_from_slice(constant_bytes);
-    for (start_offset, piece_bytes, _) in piece_items {
+    for (start_offset, piece_bytes, ..) in piece_items {
         file_bytes.resize(start_offset as usize, 0);
         file_bytes.extend_from_slice(piece_bytes);
     }

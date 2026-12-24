@@ -236,27 +236,35 @@ pub fn build_extension_pieces(
         linked_items.push(("piece_extension".to_string(), own_library.1.clone()));
         let mut symbol_text = String::new();
         super::build_runtime_piece(
-            (&piece_name, piece_address, &[], false),
+            (&piece_name, piece_address, &[], true),
             &linked_items,
             output_folder,
             &mut symbol_text,
         );
-        let find_address = |symbol_name: &str| {
-            let line_start = format!("pub const {symbol_name}_ADDRESS: u64 = ");
+        let find_symbol = |symbol_name: &str| {
+            let line_start = format!("pub const {symbol_name}: u64 = ");
             symbol_text
                 .lines()
                 .find_map(|symbol_line| symbol_line.strip_prefix(line_start.as_str()))
                 .and_then(|address_text| address_text.strip_suffix(';'))
                 .expect("the piece has its routines")
         };
+        let find_address = |routine_name: &str| find_symbol(&format!("{routine_name}_ADDRESS"));
+        let find_part = |part_name: &str| {
+            find_symbol(&format!("{part_name}_{}", piece_name.to_uppercase()))
+        };
         pieces_text.push_str(&format!(
             "CompiledPiece {{
     piece_bytes: include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{piece_name}.bin\")),
     piece_address: {piece_address:#x},
+    values_end: {},
+    code_address: {},
     entries_address: {},
     slots_address: {},
     ask_address: {},
 }},\n",
+            find_part("NPHP_VALUES_END"),
+            find_part("NPHP_CODE_START"),
             find_address(SHORT_ENTRIES_NAME),
             find_address("NPHP_CALL_EXTENSION_SLOTS"),
             find_address("NPHP_ASK_EXTENSION"),
