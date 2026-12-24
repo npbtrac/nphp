@@ -879,9 +879,12 @@ fn keep_eval_program() {
     let _ = std::fs::remove_dir_all(&test_folder);
     assert_eq!(String::from_utf8_lossy(&run_output.stdout), "ok");
     assert!(
-        // 1,976 KiB after epic 18, story 4: the piece for `eval` is
-        // 1,492 KiB of it.
-        program_size < 1_992 * 1024,
+        // 1,976 KiB after epic 18, story 4: the piece for `eval` was
+        // 1,492 KiB of it. 1,949 KiB after story 5, whose piece is
+        // 1,453 KiB: the story's code adds 57 KiB to it, the maps of
+        // names kept as sorted lists take 69 KiB away, and failures
+        // that are no longer printed with `{:?}` 17 KiB.
+        program_size < 1_960 * 1024,
         "the file is {program_size} bytes"
     );
 }
@@ -954,8 +957,11 @@ fn keep_small_program() {
         // takes 9 KB away. Epic 18, story 4 adds `foreach` and the array's
         // own pointer, with the loop over a list of whole numbers run in
         // one call and the pointer's quick way (4.8 KB; 230.2 KB in all),
-        // of which this script runs none.
-        program_bytes.len() < 231 * 1024,
+        // of which this script runs none. Story 5 adds the elements of
+        // one array in another and in a call (`...`), and what PHP says
+        // of a list taken apart from a value that is no array (5 KB;
+        // 235.2 KB in all), of which this script runs none either.
+        program_bytes.len() < 236 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -1000,8 +1006,9 @@ fn keep_small_program() {
         // Epic 18, story 3 adds its code named above (371.6 KB with
         // the rounds before it, then 2.8 KB; 374.4 KB in all): address
         // space again, of pages this script never reads. Epic 18, story
-        // 4 adds its code named above (377.4 KB in all), the same way.
-        memory_total < 378 * 1024,
+        // 4 adds its code named above (377.4 KB in all), the same way,
+        // and so does story 5 (5 KB; 382.4 KB in all).
+        memory_total < 383 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

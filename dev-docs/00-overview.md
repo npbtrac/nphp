@@ -970,6 +970,46 @@ What makes calls cheaper since improvement 14.2:
   copied too (since epic 19) when the body changes none of the values it
   gets: its `InlineSite` keeps what a stack trace shows of the call of
   `call_user_func` (`UserCall`);
+- since story 5 of epic 18, the instructions both modes share know what
+  an array holds right after the script writes it (`KnownArray`). After
+  `$pair = [$left, 2];`, a statement of its own whose elements are
+  values written in the script, variables that surely have a value, or
+  such arrays again (up to 16 elements, with no keys or with keys that
+  stay strings), `$pair[0]` is read from `$left`, `count($pair)` is 2,
+  `[...$pair, 3]` is `[$left, 2, 3]` (a later key takes the place of the
+  same one before it, as PHP's `...` does), `add_pair(...$pair)` is
+  `add_pair($left, 2)`, whose body can then be copied, and
+  `[$first, $second] = $pair` gives each variable its value with no
+  array read. `$pair` itself is made as written: the script may read it
+  later. This holds only from one statement to the next ones that work
+  a value out, echo it or give it to a variable, for at most 96
+  instructions, and only while none of them changes `$pair`, changes a
+  variable an element came from, jumps, is jumped to, calls a function
+  that is not copied, or runs an `include`, an `eval` or a write by a
+  name: the first of these, and every `if`, loop, `switch` and label,
+  forgets every such array (`find_known_array`). An element read this
+  way is copied where the script reads it when the same statement
+  changes a variable after it. Nothing is kept while the program runs:
+  this is known when its code is compiled;
+- a body that makes an array and gives it back
+  (`return [$left - 1, $left + 1];`) is copied too, and the array it
+  made is moved to where the call's value goes. Where the call is the
+  value of a list (`[$tens, $ones] = split_number($number)`,
+  `['low' => $low] = find_range($number)`), the body has one way
+  through, each target is a variable the body's copy doesn't touch and
+  each key is written in the script, no array is made at all: each
+  value is written into its variable as it is worked out
+  (`pass_built_elements`). A list inside a list, written with an array
+  in its place (`[$a, [$b, $c]] = [1, [2, 3]]`), is taken apart the
+  same way, as the swap `[$a, $b] = [$b, $a]` was;
+- a body with `...$rest` or `func_get_args()` is copied when it only
+  reads the list's elements by numbers written in the script and counts
+  them, has one way through and leaves the parameters as the call gave
+  them, for a call that gives at least the values the body reads
+  (`ListedArguments`): each read takes the value from where the call
+  has it, `count` is a number, and no list is made. A body that does
+  more with the list (a loop over it, a key worked out, a write,
+  `isset`, giving it back) stays a call;
 - in compiled programs, a list of up to 4 plain values written in the
   script goes into the room of the list a slot holds, and a copied body's
   list is emptied at its end, with no call of the runtime

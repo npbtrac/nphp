@@ -292,6 +292,19 @@ Since epic 19 a body may also change arrays (`$list[] = $value`): those its
 variables hold go at the copy's end, as they do when a call ends. And
 `func_num_args()` in a copy is a number.
 
+Since story 5 of epic 18 a body may make an array and give it back
+(`return [$tens, $ones];`): the copy moves it to where the call's value
+goes, or, when a list takes it apart at once
+(`[$tens, $ones] = split_number($number)`), writes each value into its
+variable and makes no array. A body with `...$rest` or
+`func_get_args()` is copied when it only reads the list's elements by
+numbers written in the script and counts them: each read takes the
+value from where the call has it. And `name(...$list)` is a call with
+each value written out when the script has just given `$list` an array
+it wrote (`$list = [$left, $right];`), or writes one there
+(`name($left, ...[$right])`), so its body can be copied too. The rules
+for all three are in the overview, under "What makes calls cheaper".
+
 A parameter the body never changes reads the value passed where it is,
 when nothing can change that value before the body runs (a constant, a
 temporary value, or a variable no later value of the call changes); a
