@@ -300,11 +300,17 @@ pub fn is_same_bytes(left_bytes: &[u8], right_bytes: &[u8]) -> bool {
         return u32::from_ne_bytes(*left_start) == u32::from_ne_bytes(*right_start)
             && u32::from_ne_bytes(*left_end) == u32::from_ne_bytes(*right_end);
     }
-    // At most three bytes.
-    left_bytes
-        .iter()
-        .zip(right_bytes)
-        .all(|(left_byte, right_byte)| left_byte == right_byte)
+    // At most three bytes: the first, the middle one and the last are
+    // all of them.
+    match (left_bytes, right_bytes) {
+        ([left_first, .., left_last], [right_first, .., right_last]) => {
+            left_first == right_first
+                && left_last == right_last
+                && left_bytes[text_length / 2] == right_bytes[text_length / 2]
+        }
+        ([left_byte], [right_byte]) => left_byte == right_byte,
+        _ => true,
+    }
 }
 
 /// The order of two strings' bytes: short ones with no call.
