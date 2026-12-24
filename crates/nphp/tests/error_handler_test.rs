@@ -232,6 +232,18 @@ fn handle_as_php_does() {
             ),
         ),
         (
+            "handler-of-a-copy",
+            &[(
+                "main.php",
+                "<?php\nfunction inner_fail($n, $s, $f, $l) { return 1 % 0; }\nset_error_handler('inner_fail');\n$kept_value = 5;\n\n$kept_value = $missing;\n",
+            )],
+            (
+                255,
+                "\nFatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(6): inner_fail(2, 'Undefined varia...', 'ROOT...', 6)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+                "",
+            ),
+        ),
+        (
             "handler-inside-handler",
             &[(
                 "main.php",

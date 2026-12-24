@@ -70,6 +70,16 @@ other programs running (a browser, an editor), against PHP 8.5.14 run as
 | `script-epic-18.php` | 1,937 ms, 17,044 KiB | 1,932 ms (**99.7%**), 2,507 KiB (14.7%) | 1,014 ms (**52.4%**), 460 KiB (2.7%) |
 | `script-overall.php` | 4,990 ms, 17,208 KiB | 2,098 ms (42.0%), 2,675 KiB (15.5%) | 918 ms (18.4%), 531 KiB (3.1%) |
 
+`script-epic-19.php` is not in the table: it was measured in a cloud
+container, not on the i5-10400. With PHP 8.5.13 there it takes 273 ms
+interpreted, 39.1% of PHP's 699 ms, and 106 ms compiled (15.1%), with
+2,484 KiB (10.6%) and 393 KiB (1.7%) of memory: below every limit
+(`php_comparison_test`, 3 rounds, Dec 24, 2026, after story 1 of epic
+19). The table's row of `script-overall.php` is from before epic 19's
+lines were in it. In that container the script met every limit too, but
+PHP needs four times as long there for the scripts that print in each
+turn, so their shares there say little.
+
 The table's row of `script-epic-18.php` is as story 2 of epic 18 left
 it, on the i5-10400: over both its time limits. Improvements 18.1
 (#231) and 18.2 (#240) were measured on another machine (the Xeon, see
@@ -1733,6 +1743,30 @@ What improvement 16.1 changed, in the parts of epic 16 (10 rounds before,
 | `error-reporting.php` | 72.5%, 31.6% | 70.2%, 33.5% |
 | `own-warnings.php` | 55.5%, 17.1% | 56.1%, 16.8% |
 | `script-messages.php` | 58.9%, 24.8% | 52.9%, 24.7% |
+
+### Epic 19: functions (`comparison/parts-epic-19/`)
+
+Measured in a cloud container with PHP 8.5.13 on Dec 24, 2026, after
+story 1, 10 rounds each. Every part meets every goal; the nearest is
+`worked-defaults.php` interpreted.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `default-values.php` | 90.6 ms, 23,350 KiB | 19.5 ms (21.5%), 1,992 KiB (8.5%) | 4.3 ms (4.8%), 122 KiB (0.5%) |
+| `named-arguments.php` | 205.6 ms, 23,400 KiB | 53.1 ms (25.8%), 2,136 KiB (9.1%) | 25.9 ms (12.6%), 132 KiB (0.6%) |
+| `found-names.php` | 263.5 ms, 23,316 KiB | 90.2 ms (34.2%), 2,188 KiB (9.4%) | 40.3 ms (15.3%), 348 KiB (1.5%) |
+| `worked-defaults.php` | 145.6 ms, 23,486 KiB | 60.5 ms (41.5%), 2,200 KiB (9.4%) | 21.8 ms (15.0%), 348 KiB (1.5%) |
+
+Before the last two were made faster, `found-names.php` took 95.6%
+interpreted and 64.7% compiled, and `worked-defaults.php` 138.9% and
+56.8%. What did it: the body of a function that a call finds by its name,
+or that `call_user_func` names, is copied where the call is; a default
+value worked out once is kept while it can't change; and a small list is
+filled, added to and emptied where it is, with no call.
+
+What it cost: against main's build, `table-labels.php` runs 4% more
+instructions interpreted, with times that are level within what runs
+vary by.
 
 ## What to look at next
 

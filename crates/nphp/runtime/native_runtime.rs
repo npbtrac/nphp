@@ -51,6 +51,9 @@ mod array_items;
 #[path = "../src/name_hasher.rs"]
 #[allow(dead_code)]
 mod name_hasher;
+#[path = "named_calls.rs"]
+#[allow(dead_code)]
+mod named_calls;
 #[path = "value_cells.rs"]
 #[allow(dead_code)]
 mod value_cells;
@@ -1736,6 +1739,27 @@ pub unsafe extern "C" fn nphp_empty_list(list_cell: *mut ValueCell) -> u64 {
             (*(list_cell as *mut ItemValue))
                 .find_array_mut()
                 .is_some_and(ArrayValue::empty_list),
+        )
+    }
+}
+
+/// `$list = [1, 2]`, an array written in the script, for the list of a
+/// cell ([`ArrayValue::refill_list`]): 1, or 0 with nothing done.
+///
+/// # Safety
+/// Both are cells, the second one of an array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_refill_list(
+    list_cell: *mut ValueCell,
+    written_cell: *const ValueCell,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let written_view = ArrayView::from_address((*written_cell).cell_payload);
+        u64::from(
+            (*(list_cell as *mut ItemValue))
+                .find_array_mut()
+                .is_some_and(|array_value| array_value.refill_list(written_view)),
         )
     }
 }
