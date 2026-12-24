@@ -1011,6 +1011,7 @@ pub fn compile_native_program(
         unstored_slot: None,
         current_block: 0,
         whole_range_items: Vec::new(),
+        repeated_items: Vec::new(),
         passed_labels: Vec::new(),
         element_read_index: None,
         writes_ordinary_form: false,
@@ -1459,6 +1460,11 @@ struct NativeCompiler<'program> {
     /// second copy ([`crate::whole_loops`]): the look before the copy
     /// reads the types the slots hold, so every value is stored there.
     whole_range_items: Vec<(usize, usize)>,
+    /// For each instruction of the block being written, whether it may run
+    /// many times: in a loop, or in a function. Another runs once each time
+    /// its file does, and less code is worth more there than a faster way
+    /// for types it seldom sees.
+    repeated_items: Vec<bool>,
     /// The labels of the instructions that emit nothing, passed with a
     /// value held: placed with the ordinary form of the one that takes
     /// it.
@@ -2442,6 +2448,18 @@ impl NativeCompiler<'_> {
                 {
                     loop_head_items[target_index as usize] = true;
                 }
+            }
+        }
+        let frame_index = bytecode_program.block_items[block_index].frame_index;
+        let is_function = bytecode_program.frame_items[frame_index]
+            .function_index
+            .is_some();
+        self.repeated_items = vec![is_function; instruction_items.len()];
+        for (instruction_index, &code_instruction) in instruction_items.iter().enumerate() {
+            if let Some(target_index) = find_jump_target(code_instruction)
+                && target_index as usize <= instruction_index
+            {
+                self.repeated_items[target_index as usize..=instruction_index].fill(true);
             }
         }
         for whole_loop in &whole_loops {
@@ -8266,6 +8284,9 @@ impl NativeCompiler<'_> {
             } else {
                 float_label
             };
+            // Where it runs once, floats and booleans go the general way,
+            // which gives the same.
+            let is_short = has_integer_path && !is_exact && !self.is_repeated();
             // One side that only ever holds `true` or `false`, a
             // temporary value, and another that may be a whole number
             // (`$total += isset($items[$key])`): the sum is worked out
@@ -8339,11 +8360,13 @@ impl NativeCompiler<'_> {
                 // the way.
                 self.code_assembler.begin_cold_code();
                 self.code_assembler.place_label(boolean_label);
-                self.emit_boolean_arithmetic(
-                    arithmetic_operator,
-                    (target_slot, fast_left, fast_right),
-                    (float_label, done_label),
-                );
+                if !is_short {
+                    self.emit_boolean_arithmetic(
+                        arithmetic_operator,
+                        (target_slot, fast_left, fast_right),
+                        (float_label, done_label),
+                    );
+                }
             } else if has_integer_path {
                 self.emit_integer_check(fast_left, boolean_label);
                 self.emit_integer_check(fast_right, boolean_label);
@@ -8385,11 +8408,13 @@ impl NativeCompiler<'_> {
                 self.code_assembler.begin_cold_code();
                 if has_boolean_path {
                     self.code_assembler.place_label(boolean_label);
-                    self.emit_boolean_arithmetic(
-                        arithmetic_operator,
-                        (target_slot, fast_left, fast_right),
-                        (float_label, done_label),
-                    );
+                    if !is_short {
+                        self.emit_boolean_arithmetic(
+                            arithmetic_operator,
+                            (target_slot, fast_left, fast_right),
+                            (float_label, done_label),
+                        );
+                    }
                 }
             }
             self.code_assembler.place_label(float_label);
@@ -8399,7 +8424,7 @@ impl NativeCompiler<'_> {
                 == Some(&Some(INTEGER_TAG))
                 && has_integer_path
                 && is_exact;
-            if !is_always_whole {
+            if !is_always_whole && !is_short {
                 self.emit_float_arithmetic(
                     arithmetic_operator,
                     (target_slot, fast_left, fast_right),
@@ -8407,7 +8432,9 @@ impl NativeCompiler<'_> {
                     general_label,
                 );
             }
-            self.code_assembler.emit_jump(done_label);
+            if !is_short {
+                self.code_assembler.emit_jump(done_label);
+            }
             if !has_integer_path {
                 // Any other type: out of the way.
                 self.code_assembler.begin_cold_code();
@@ -8425,6 +8452,7 @@ impl NativeCompiler<'_> {
                     | ArithmeticOperator::MultiplyOperator
             )
             && !has_boolean_first
+            && self.is_repeated()
         {
             let runtime_label = self.code_assembler.create_label();
             self.emit_boolean_arithmetic(
@@ -8459,6 +8487,14 @@ impl NativeCompiler<'_> {
         } else {
             self.code_assembler.place_label(done_label);
         }
+    }
+
+    /// Whether the instruction being written may run many times
+    /// (`repeated_items`).
+    fn is_repeated(&self) -> bool {
+        self.instruction_index
+            .and_then(|instruction_index| self.repeated_items.get(instruction_index))
+            .is_none_or(|&is_repeated| is_repeated)
     }
 
     /// The value the instruction being written leaves in rax (and its
