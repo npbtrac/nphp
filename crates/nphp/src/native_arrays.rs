@@ -352,15 +352,33 @@ impl NativeCompiler<'_> {
                 general_label,
             );
         }
-        self.emit_found_read(target_slot, read_kind, (missing_label, general_label));
+        // A plain read's value stays in rax and rcx for an instruction
+        // that takes it from there.
+        let held_value = (read_kind == OffsetReadKind::PlainRead)
+            .then(|| {
+                self.plan_held_value(
+                    bytecode_program,
+                    self.current_block,
+                    target_slot,
+                    Some(RCX_REGISTER),
+                )
+            })
+            .flatten();
+        self.emit_found_read(
+            (target_slot, held_value),
+            read_kind,
+            (missing_label, general_label),
+        );
         Some(general_label)
     }
 
     /// `target =` the element at rdx, as a read of this kind gives it; a
     /// quiet read's `missing_label` is placed, where `null` is given.
+    /// `held_value` is what the next instruction takes from rax and rcx
+    /// ([`NativeCompiler::plan_held_value`]).
     fn emit_found_read(
         &mut self,
-        target_slot: u32,
+        (target_slot, held_value): (u32, Option<HeldValue>),
         read_kind: OffsetReadKind,
         (missing_label, general_label): (CodeLabel, CodeLabel),
     ) {
@@ -381,11 +399,49 @@ impl NativeCompiler<'_> {
             assembler.emit_jump(ready_label);
             assembler.end_cold_code();
         }
-        self.emit_pair_release(target_slot, (RAX_REGISTER, RCX_REGISTER));
-        let slot_base = self.slot_base;
-        let assembler = &mut self.code_assembler;
-        assembler.emit_store_memory(find_cell_field(slot_base, target_slot), RAX_REGISTER);
-        assembler.emit_store_memory(find_tag_field(slot_base, target_slot), RCX_REGISTER);
+        if held_value.is_none_or(|held_value| held_value.is_stored) {
+            self.emit_pair_release(target_slot, (RAX_REGISTER, RCX_REGISTER));
+            let slot_base = self.slot_base;
+            let assembler = &mut self.code_assembler;
+            assembler.emit_store_memory(find_cell_field(slot_base, target_slot), RAX_REGISTER);
+            assembler.emit_store_memory(find_tag_field(slot_base, target_slot), RCX_REGISTER);
+        }
+        if held_value.is_some() {
+            self.held_value = held_value;
+        }
+    }
+
+    /// `target =` the element whose address the instruction before left
+    /// in rdx ([`NativeCompiler::plan_held_element`]), which has a value:
+    /// nothing is looked for. What the read does itself otherwise is at
+    /// `ordinary_label`.
+    pub(super) fn emit_held_read(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        target_slot: u32,
+        read_kind: OffsetReadKind,
+        ordinary_label: CodeLabel,
+    ) {
+        let missing_label = if read_kind.is_quiet() {
+            self.code_assembler.create_label()
+        } else {
+            ordinary_label
+        };
+        let held_value = (read_kind == OffsetReadKind::PlainRead)
+            .then(|| {
+                self.plan_held_value(
+                    bytecode_program,
+                    self.current_block,
+                    target_slot,
+                    Some(RCX_REGISTER),
+                )
+            })
+            .flatten();
+        self.emit_found_read(
+            (target_slot, held_value),
+            read_kind,
+            (missing_label, ordinary_label),
+        );
     }
 
     /// `target = $container['<text>' . $right]` when the key is joined
@@ -435,7 +491,7 @@ impl NativeCompiler<'_> {
         assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
         assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
         self.emit_found_read(
-            key_read.target_slot,
+            (key_read.target_slot, None),
             read_kind,
             (missing_label, general_label),
         );
@@ -533,6 +589,9 @@ impl NativeCompiler<'_> {
                 );
                 self.emit_source_load(bytecode_program, source_operand, is_moved, general_label);
                 self.emit_item_store(checked_slot.filter(|_| is_moved));
+                // The element's address stays in rdx for a read of it.
+                self.held_value =
+                    self.plan_held_element(bytecode_program, container_slot, key_items);
             }
             (_, Some(item_key)) => {
                 self.emit_item_search(

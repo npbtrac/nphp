@@ -1191,6 +1191,29 @@ pub unsafe extern "C" fn nphp_find_text_item(block_address: u64, text_block: *mu
             text_heap::find_text_bytes(text_block),
             (*text_block).text_length as usize,
         );
+        // A key found where one like it was found last: no table has a
+        // whole number's string as a key, so nothing else is looked at.
+        if let Some(item_value) = ArrayView::from_address(block_address).find_hinted_text(key_bytes)
+        {
+            return item_value.find_cell() as u64;
+        }
+        find_text_item_slowly(block_address, text_block)
+    }
+}
+
+/// [`nphp_find_text_item`] by the key's hash, or as the whole number the
+/// string is.
+///
+/// # Safety
+/// As [`nphp_find_text_item`].
+#[inline(never)]
+unsafe fn find_text_item_slowly(block_address: u64, text_block: *mut TextBlock) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        let key_bytes = core::slice::from_raw_parts(
+            text_heap::find_text_bytes(text_block),
+            (*text_block).text_length as usize,
+        );
         let array_view = ArrayView::from_address(block_address);
         match value_rules::find_text_key(key_bytes) {
             ArrayKey::TextKey(key_bytes) => array_view
@@ -1247,6 +1270,18 @@ pub unsafe extern "C" fn nphp_open_item(
     // Safety: the caller's promise.
     unsafe {
         let container_tag = value_cells::read_tag(container_cell);
+        // A whole number in a table of the cell's own: one walk, or none
+        // in a table of a few places.
+        if is_text == 0
+            && container_tag == ARRAY_TAG
+            && let Some(item_address) = (*(container_cell as *mut ArrayValue))
+                .open_number_item(key_payload as i64)
+        {
+            return (*item_address.as_ptr()).find_cell_mut() as u64;
+        }
+        if is_text != 0 && container_tag == ARRAY_TAG {
+            return open_text_item(container_cell, key_payload);
+        }
         // An array of this key alone, made and freed before: taken as it
         // was kept, when the key is the very string. The cell holds
         // nothing to let go of.
@@ -1265,6 +1300,70 @@ pub unsafe extern "C" fn nphp_open_item(
             }
         }
         open_item_slowly(container_cell, key_payload, is_text)
+    }
+}
+
+/// [`nphp_open_item`] for a string in a cell that holds an array. A
+/// string that is no whole number (none starts with any other byte than
+/// a digit or `-`) in a table of the cell's own is found where it was
+/// found last, or by its hash once, and added when it isn't there.
+///
+/// # Safety
+/// As [`nphp_open_item`]; the cell holds an array and the key is a string.
+#[inline(never)]
+unsafe fn open_text_item(container_cell: *mut ValueCell, key_payload: u64) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let text_block = key_payload as *mut TextBlock;
+        let key_bytes = core::slice::from_raw_parts(
+            text_heap::find_text_bytes(text_block),
+            (*text_block).text_length as usize,
+        );
+        let array_value = &mut *(container_cell as *mut ArrayValue);
+        if array_value.is_unshared()
+            && let Some(item_value) = array_value.find_view().find_hinted_text(key_bytes)
+        {
+            return item_value.find_cell() as u64;
+        }
+        open_text_slowly(container_cell, key_payload)
+    }
+}
+
+/// [`open_text_item`] by the key's hash.
+///
+/// # Safety
+/// As [`open_text_item`].
+#[inline(never)]
+unsafe fn open_text_slowly(container_cell: *mut ValueCell, key_payload: u64) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let text_block = key_payload as *mut TextBlock;
+        let key_bytes = core::slice::from_raw_parts(
+            text_heap::find_text_bytes(text_block),
+            (*text_block).text_length as usize,
+        );
+        let array_value = &mut *(container_cell as *mut ArrayValue);
+        if let Some(&first_byte) = key_bytes.first()
+            && !first_byte.is_ascii_digit()
+            && first_byte != b'-'
+            && let Some(found_item) = array_value.find_own_text(key_bytes)
+        {
+            let item_address = match found_item {
+                Some(item_address) => item_address.as_ptr(),
+                None => {
+                    let Ok(place_index) = array_value.insert_item(
+                        ArrayKey::TextKey(key_bytes),
+                        Some(KeyText::share_block(text_block)),
+                        ItemValue::NULL_VALUE,
+                    ) else {
+                        return 0;
+                    };
+                    array_value.find_place_mut(place_index) as *mut ItemValue
+                }
+            };
+            return (*item_address).find_cell_mut() as u64;
+        }
+        open_item_slowly(container_cell, key_payload, 1)
     }
 }
 
@@ -2097,6 +2196,43 @@ pub unsafe extern "C" fn nphp_join_number(
 ) -> u64 {
     // Safety: a string's tag says the payload is a live block; the left
     // part is constant data, never in it.
+    unsafe {
+        // A number of four digits at most over a string of the same
+        // length the target holds alone: the bytes change, nothing else,
+        // and nothing is called (most numbers of a loop have as many
+        // digits as the one before).
+        if (right_number as u64) < 10_000 && value_cells::read_tag(target_cell) == TEXT_TAG {
+            let text_block = (*target_cell).cell_payload as *mut TextBlock;
+            if (*text_block).reference_count == 1 {
+                let left_length = *left_part;
+                let (digit_bytes, digit_count) =
+                    value_rules::pack_short_number(right_number as u32);
+                if (*text_block).text_length == left_length + digit_count as u64 {
+                    runtime_support::copy_text_part(
+                        text_heap::find_text_bytes(text_block),
+                        left_part.add(1) as *const u8,
+                        left_length as usize,
+                    );
+                    write_last_digits(text_block, left_length as usize, digit_bytes, digit_count);
+                    return 0;
+                }
+            }
+        }
+        join_number_slowly(target_cell, left_part, right_number)
+    }
+}
+
+/// [`nphp_join_number`] for a string of another length, or a new one.
+///
+/// # Safety
+/// As [`nphp_join_number`].
+#[inline(never)]
+unsafe fn join_number_slowly(
+    target_cell: *mut ValueCell,
+    left_part: *const u64,
+    right_number: i64,
+) -> u64 {
+    // Safety: as [`nphp_join_number`].
     unsafe {
         let left_length = *left_part;
         let left_bytes = left_part.add(1) as *const u8;

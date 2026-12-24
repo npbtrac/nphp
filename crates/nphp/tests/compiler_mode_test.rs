@@ -891,8 +891,12 @@ fn keep_small_program() {
         // table's whole-number key opened or removed in place, a key or
         // a string that is a text joined to a number found or compared
         // without making it, one-element tables kept (6.3 KB; 220.5 KB
-        // in all).
-        program_bytes.len() < 222 * 1024,
+        // in all). Its ninth round adds the ways with no call for a
+        // string's key found where one like it was last found, for a
+        // join with a number over the string it replaces and for a
+        // table of a few whole-number keys, each beside the longer way
+        // it had (2.9 KB; 223.4 KB in all).
+        program_bytes.len() < 225 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -932,8 +936,9 @@ fn keep_small_program() {
         // Epic 18, story 2 adds the code of arrays named above (50 KB):
         // address space, whose pages this script never reads.
         // Improvement 18.2's eighth round adds its routines, named above
-        // (6.3 KB), which this script never runs either.
-        memory_total < 370 * 1024,
+        // (6.3 KB), which this script never runs either; its ninth
+        // round adds those named above too (2.9 KB; 370.6 KB in all).
+        memory_total < 373 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

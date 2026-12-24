@@ -1138,6 +1138,106 @@ brought back into the loop. Interpreted: a read joined with the jump
 that tests it, a key that is not there looked for once, and the paths
 of `nested-arrays.php`.
 
+#### Improvement 18.2 (#240), ninth round: an element read where it was just written, values kept in a register, and keys found with no call
+
+Measured on Dec 24, 2026 on the same machine (the Xeon, PHP 8.5.13 as
+`php -n`, 10 rounds, in turn). "Before" is the eighth round's table.
+The round is about compiled programs again; interpreter mode gains only
+from the arrays' code both modes share.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-literals.php` | 206 ms, 24,324 KiB | 97.6 ms (48.0%), 2,022 KiB | 98.2 ms (47.6%), 2,042 KiB (8.4%) | 38.8 ms (19.1%), 230 KiB | 37.4 ms (18.1%), 224 KiB (0.9%) |
+| `list-items.php` | 211 ms, 24,274 KiB | 42.9 ms (20.7%), 1,852 KiB | 44.3 ms (21.0%), 1,876 KiB (7.7%) | 22.7 ms (10.9%), 214 KiB | 22.8 ms (10.8%), 208 KiB (0.9%) |
+| `table-labels.php` | 161 ms, 24,348 KiB | 86.3 ms (**54.3%**), 2,020 KiB | 85.8 ms (**53.4%**), 2,028 KiB (8.3%) | 47.4 ms (**29.8%**), 216 KiB | 38.6 ms (24.0%), 220 KiB (0.9%) |
+| `nested-arrays.php` | 181 ms, 24,198 KiB | 103 ms (**57.3%**), 2,016 KiB | 103 ms (**56.8%**), 1,966 KiB (8.1%) | 45.9 ms (**25.5%**), 220 KiB | 40.4 ms (22.3%), 220 KiB (0.9%) |
+| `key-checks.php` | 142 ms, 24,334 KiB | 79.4 ms (**57.2%**), 2,022 KiB | 76.9 ms (**54.2%**), 2,044 KiB (8.4%) | 31.9 ms (23.0%), 212 KiB | 24.5 ms (17.3%), 212 KiB (0.9%) |
+| `text-offsets.php` | 224 ms, 24,356 KiB | 90.4 ms (40.8%), 1,998 KiB | 90.7 ms (40.5%), 2,020 KiB (8.3%) | 45.5 ms (20.5%), 206 KiB | 41.7 ms (18.6%), 208 KiB (0.9%) |
+| `item-counts.php` | 92.9 ms, 24,330 KiB | 42.0 ms (46.7%), 2,018 KiB | 43.0 ms (46.3%), 2,032 KiB (8.4%) | 19.5 ms (21.7%), 424 KiB | 16.5 ms (17.8%), 426 KiB (1.8%) |
+| `script-epic-18.php` | 1,148 ms, 24,444 KiB | 588 ms (**51.4%**), 2,172 KiB | 582 ms (**50.7%**), 2,196 KiB (9.0%) | 315 ms (**27.6%**), 558 KiB | 266 ms (23.2%), 534 KiB (2.2%) |
+
+Compiled, **every part and the whole script are below 25% here**, and
+`key-checks.php` meets its goal now (17.3%, 23.0% before).
+`table-labels.php` (24.0%), `script-epic-18.php` (23.2%) and
+`nested-arrays.php` (22.3%) are below it by 1 to 3 points, which is
+what two runs of ten move by on this machine, so **they are not counted
+as met** until CI's own run says so. **Still missed, interpreted**:
+`table-labels.php` (53.4%), `nested-arrays.php` (56.8%),
+`key-checks.php` (54.2%) and `script-epic-18.php` (50.7%, within the
+runs' spread of 50%); `array-literals.php` and `item-counts.php` stay
+within that spread too. `php_comparison_test` still fails on
+`script-epic-18.php` in interpreter mode. Every memory goal is met. The
+round keeps nothing new; a compiled program's file is 2.9 KB longer
+(223.4 KB for the smallest one, whose test's limits went from 222 to
+225 KB of file and from 370 to 373 KB of address space: code that
+program never runs, so the memory it holds is the same).
+
+What CI measured for the eighth round: **51.5% interpreted and 28.5%
+compiled**, against 51.4% and 27.6% here. The estimate written above,
+that the compiled script would take about 37% on CI's machines, was
+wrong: with the shorter code of that round the two machines agree, and
+the time follows the count of instructions (28.2% of PHP's then, 23.9%
+now).
+
+What the round did, in a compiled program:
+
+- **An element read right after it was written, by the same keys, is
+  taken where the write left it** (`$labels[$key] = $text;` then
+  `$labels[$key]`; `$groups[$a]['last'][$b] = $turn;` then
+  `$groups[$a]['last'][$b]`): the write leaves the element's address
+  in a register, and the read looks for nothing. A write that went the
+  general way (a string's character, a variable with no value, a key
+  that warns) is followed by the read as it was, which asks the
+  runtime. `table-labels.php` reads two elements this way in each
+  turn, `nested-arrays.php` and `key-checks.php` one each.
+- **A value stays in a register from the step that makes it to the
+  step that reads it**: an element just read, a sum, a difference, a
+  product or `count()` goes straight into the `+` or `-` after it, or
+  into the string it is a part of. A temporary value nothing else reads
+  is not written to its slot at all, outside the loops that have a copy
+  with no type checks (which read the types from the slots). The
+  functions' code has had the first half of this since improvement
+  14.3.
+- **A comparison is added to a total in the loop's own code** (`$total
+  + ($value > 0)`, `$total += isset(...)`): `true` and `false` count as
+  1 and 0 with no call.
+- **A temporary value that only numbers are written to is not looked
+  at for a string to let go of**, in the script's own code as in a
+  function's since epic 14.
+- **A string key worked out when the script runs is found, to read or
+  to write, with no call inside the runtime's routine** when it is
+  where a key like it was last found; one that isn't there is looked
+  for once, then added (it was looked for twice).
+- **A text joined to a number over the string it replaces calls
+  nothing** when the new string is as long as the old one.
+
+And in both modes:
+
+- **A table of up to four whole-number keys is looked through with no
+  hash**, and the one key of a table that is emptied each time
+  (`$items[$number] = ...; unset($items[$number]);`) is put in and
+  taken out by writing a few fields.
+
+Instructions a turn, as above, after the round:
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `array-literals.php` | 4,264 | 2,147 (50.4%) | 829 (19.4%) |
+| `item-counts.php` | 2,079 | 839 (40.4%) | 266 (12.8%) |
+| `key-checks.php` | 2,742 | 1,550 (56.5%) | 529 (19.3%) |
+| `list-items.php` | 4,056 | 954 (23.5%) | 521 (12.8%) |
+| `nested-arrays.php` | 3,582 | 2,351 (65.6%) | 789 (22.0%) |
+| `table-labels.php` | 3,256 | 1,613 (49.5%) | 726 (22.3%) |
+| `text-offsets.php` | 4,526 | 1,976 (43.7%) | 933 (20.6%) |
+| `script-epic-18.php` | 17,717 | 10,558 (59.6%) | 4,232 (23.9%) |
+
+The next rounds are interpreter mode's: an element read where the step
+before wrote it, as compiled programs have now (one read less in each
+turn of `table-labels.php`, `key-checks.php` and `nested-arrays.php`);
+`??=` then `+=` on one path walked once; the three arrays
+`nested-arrays.php` makes and lets go of in each turn; and a key that
+is not there looked for once.
+
 What story 2 of epic 18 changed elsewhere, one build against the other in
 turn (15 runs each): a value may now be an array, so every place that
 lets go of one, reads one or gives one to a function of nphp's asks for
@@ -1356,12 +1456,13 @@ bring to every script.
    loop of numbers only where a turn starts.
 1. **Arrays** (improvement 18.1, #231): interpreted, `table-labels.php`,
    `nested-arrays.php` and `key-checks.php` miss their time goal; compiled,
-   `table-labels.php` and `nested-arrays.php` (and `key-checks.php` is
-   within the runs' spread of it); and
-   `script-epic-18.php` its two time limits (51.4% interpreted and
-   27.6% compiled after improvement 18.2's eighth round, on the Xeon,
-   and about 37% compiled on the machines CI runs on, where the length
-   of the code run in a turn counts; 53.4% and
+   every part is below its goal since improvement 18.2's ninth round
+   (`table-labels.php` and `nested-arrays.php` within the runs' spread
+   of it); and
+   `script-epic-18.php` its interpreted time limit (50.7% interpreted
+   and 23.2% compiled after improvement 18.2's ninth round, on the
+   Xeon; 51.4% and 27.6% after its eighth, which CI measured at 51.5%
+   and 28.5%; 53.4% and
    37.2% after its seventh round, 57.0% and
    36.8% after its sixth, 63.0% and
    37.1% after its fifth, 73.9% and 39.4%
