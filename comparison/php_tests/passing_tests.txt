@@ -93,6 +93,7 @@ ext/opcache/tests/range_inference_hang.phpt
 ext/opcache/tests/switch_string_free_opt.phpt
 ext/opcache/tests/switch_with_coinciding_targets.phpt
 ext/standard/tests/file/bug35740.phpt
+ext/standard/tests/math/base_convert_basic.phpt
 ext/standard/tests/math/bug30069.phpt
 ext/standard/tests/math/log.phpt
 ext/standard/tests/math/pi_basic.phpt

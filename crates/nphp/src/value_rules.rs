@@ -3331,6 +3331,53 @@ pub fn find_own_name(function_number: i64) -> Option<&'static str> {
     })
 }
 
+/// The names of PHP 8.5.13's own constants (`PHP_EOL`, `E_ALL`), one a
+/// line, sorted: what `php -n` lists with `get_defined_constants()`. They
+/// exist, so `define` can't make them, and nphp doesn't have all their
+/// values yet.
+pub const PHP_CONSTANT_NAMES: &str = include_str!("php_constant_names.txt");
+/// The same bytes where [`is_php_constant`] reads them. Few scripts need
+/// them: a piece of the runtime has them after its code (`build.rs`), out
+/// of the pages every program reads.
+#[cfg_attr(nphp_runtime, unsafe(link_section = ".far_rodata"))]
+static PHP_CONSTANT_BYTES: [u8; PHP_CONSTANT_NAMES.len()] =
+    *include_bytes!("php_constant_names.txt");
+
+/// Whether PHP 8.5.13 has a constant of its own of this name.
+#[allow(dead_code)]
+pub fn is_php_constant(constant_name: &[u8]) -> bool {
+    static NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_CONSTANT_NAMES);
+    NAME_FILTER.may_have(constant_name)
+        // Safety: the bytes of a string.
+        && find_sorted_line(
+            unsafe { core::str::from_utf8_unchecked(&PHP_CONSTANT_BYTES) },
+            constant_name,
+        )
+}
+
+/// The names of PHP 8.5.13's built-in functions, in lower case, sorted:
+/// what `php -n` lists with `get_defined_functions()`. A call to one of
+/// them that nphp doesn't have is refused before the script runs, where a
+/// call to a function no file declares stops the script when it is
+/// reached, as in PHP; a script can't declare a function of the same name.
+pub const PHP_FUNCTION_NAMES: &str = include_str!("php_function_names.txt");
+/// The same bytes where [`has_php_function`] reads them, as
+/// [`PHP_CONSTANT_BYTES`].
+#[cfg_attr(nphp_runtime, unsafe(link_section = ".far_rodata.functions"))]
+static PHP_FUNCTION_BYTES: [u8; PHP_FUNCTION_NAMES.len()] =
+    *include_bytes!("php_function_names.txt");
+
+/// Whether PHP 8.5.13 has a built-in function of this name, in lower case:
+/// a search of the whole list, for a name a [`NameFilter`] let through.
+#[allow(dead_code)]
+pub fn has_php_function(lower_name: &[u8]) -> bool {
+    find_sorted_line(
+        // Safety: the bytes of a string.
+        unsafe { core::str::from_utf8_unchecked(&PHP_FUNCTION_BYTES) },
+        lower_name,
+    )
+}
+
 /// Whether `sorted_text`, lines sorted by their bytes (each ending with a
 /// newline), has the line `wanted_line`: a search that halves the text,
 /// with no memory taken.

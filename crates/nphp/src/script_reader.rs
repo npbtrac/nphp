@@ -41,8 +41,8 @@ use crate::source_lexer::{
 };
 use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, NameFilter, StepDirection,
-    ValueView, find_sorted_line,
+    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, NameFilter, PHP_FUNCTION_NAMES,
+    StepDirection, ValueView, has_php_function, is_php_constant,
 };
 
 /// How deep expressions, loops and includes may nest.
@@ -52,16 +52,6 @@ pub const MAX_NESTING_DEPTH: u32 = 1000;
 /// [`MAX_NESTING_DEPTH`]).
 pub const MAX_INCLUDE_DEPTH: usize = 64;
 
-/// The names of PHP 8.5.13's built-in functions, in lower case, sorted:
-/// what `php -n` lists with `get_defined_functions()`. A call to one of
-/// them that nphp doesn't have is refused before the script runs, where a
-/// call to a function no file declares stops the script when it is
-/// reached, as in PHP; a script can't declare a function of the same name.
-const PHP_FUNCTION_NAMES: &str = include_str!("php_function_names.txt");
-/// The names of PHP 8.5.13's own constants (`PHP_EOL`, `E_ALL`), sorted:
-/// what `php -n` lists with `get_defined_constants()`. They exist, so
-/// `define` can't make them, and nphp doesn't have their values yet.
-const PHP_CONSTANT_NAMES: &str = include_str!("php_constant_names.txt");
 /// When the files a script includes by a fixed name are read.
 #[cfg(not(nphp_runtime))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,29 +168,21 @@ fn read_arriving_code(
 }
 
 /// Whether PHP 8.5.13 has a built-in function of this name, in any case.
-pub fn is_php_constant(constant_name: &[u8]) -> bool {
-    static NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_CONSTANT_NAMES);
-    NAME_FILTER.may_have(constant_name) && find_sorted_line(PHP_CONSTANT_NAMES, constant_name)
-}
-
 pub fn is_php_function(function_name: &str) -> bool {
     PHP_FUNCTION_FILTER.may_have(function_name.as_bytes())
-        && find_sorted_line(
-            PHP_FUNCTION_NAMES,
-            function_name.to_ascii_lowercase().as_bytes(),
-        )
+        && has_php_function(function_name.to_ascii_lowercase().as_bytes())
 }
 
 /// [`is_php_function`] of a name already in lower case: no memory taken.
 pub fn is_php_lower_function(lower_name: &[u8]) -> bool {
-    PHP_FUNCTION_FILTER.may_have(lower_name) && find_sorted_line(PHP_FUNCTION_NAMES, lower_name)
+    PHP_FUNCTION_FILTER.may_have(lower_name) && has_php_function(lower_name)
 }
 
 /// [`is_php_lower_function`], with the bit
 /// [`NameFilter::find_name_bit`] gave for the name: a name looked for in
 /// several filters is hashed once.
 pub fn is_php_bit_function(lower_name: &[u8], name_bit: usize) -> bool {
-    PHP_FUNCTION_FILTER.has_bit(name_bit) && find_sorted_line(PHP_FUNCTION_NAMES, lower_name)
+    PHP_FUNCTION_FILTER.has_bit(name_bit) && has_php_function(lower_name)
 }
 
 /// Says at once, for most names, that PHP has no function of that name.
@@ -3874,10 +3856,7 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod script_reader_tests {
-    use super::{
-        PHP_CONSTANT_NAMES, PHP_FUNCTION_NAMES, is_php_constant, is_php_function,
-        read_script_source,
-    };
+    use super::{PHP_FUNCTION_NAMES, is_php_constant, is_php_function, read_script_source};
 
     /// The lists of PHP's names are sorted, so each of their names is
     /// found by halving them, and only those.
@@ -3890,7 +3869,7 @@ mod script_reader_tests {
                 "{function_name}"
             );
         }
-        for constant_name in PHP_CONSTANT_NAMES.lines() {
+        for constant_name in crate::value_rules::PHP_CONSTANT_NAMES.lines() {
             assert!(is_php_constant(constant_name.as_bytes()), "{constant_name}");
         }
         assert!(!is_php_function("add_tax") && !is_php_constant(b"TAX_PERCENT"));

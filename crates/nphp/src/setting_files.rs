@@ -23,9 +23,6 @@ use crate::php_settings::{
     find_php_setting, read_int_number, write_settings_record,
 };
 
-/// The names of PHP 8.5.13's constants, one a line, sorted.
-const PHP_CONSTANT_NAMES: &str = include_str!("php_constant_names.txt");
-
 /// The options of the command line about settings: `-n`, `-c <path>`,
 /// `-d name=value`, in the order given.
 #[derive(Debug, Default, Clone)]
@@ -695,7 +692,7 @@ fn read_constant(word_bytes: &[u8]) -> Option<Option<i64>> {
     if let Some(level_number) = find_level_constant(word_bytes) {
         return Some(Some(level_number));
     }
-    if crate::value_rules::find_sorted_line(PHP_CONSTANT_NAMES, word_bytes) {
+    if crate::value_rules::is_php_constant(word_bytes) {
         return None;
     }
     Some(None)

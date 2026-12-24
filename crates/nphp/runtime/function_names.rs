@@ -64,12 +64,9 @@ use crate::value_rules::{
     DEFINED_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE,
     MISSING_FUNCTION, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION,
     ValueBuffer, check_argument_position, check_own_count, is_number_function, is_same_function_name,
-    convert_to_integer_argument, find_named_function, find_sorted_line, NameFilter,
+    convert_to_integer_argument, find_named_function, has_php_function, NameFilter, PHP_FUNCTION_NAMES,
 };
 
-/// The names of PHP 8.5.13's built-in functions, in lower case, one a
-/// line: those nphp doesn't have say so when they are called.
-const PHP_FUNCTION_NAMES: &str = include_str!("../src/php_function_names.txt");
 /// More bytes than the longest name of PHP's functions has.
 const MAX_PHP_NAME_LENGTH: usize = 64;
 /// The bytes before a function table's entries: how many, and where the
@@ -2153,7 +2150,7 @@ unsafe fn find_switched_function(
     let lower_name = lower_bytes.get_mut(..bare_name.len())?;
     lower_name.copy_from_slice(bare_name);
     lower_name.make_ascii_lowercase();
-    find_sorted_line(PHP_FUNCTION_NAMES, lower_name).then_some(MISSING_FUNCTION)
+    has_php_function(lower_name).then_some(MISSING_FUNCTION)
 }
 
 /// The number of a function of the script that can be called now, by

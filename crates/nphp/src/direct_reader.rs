@@ -25,8 +25,9 @@ use crate::script_program::{
     CombineOperator, IncludeKind, LogicOperator, ScriptConstant, ScriptFile, ScriptFunction,
     ScriptProgram, UnsetScope,
 };
-use crate::script_reader::{find_folder_path, is_php_constant, is_php_function};
+use crate::script_reader::{find_folder_path, is_php_function};
 use crate::source_words::{MarkKind, WordKind, mark, word};
+use crate::value_rules::is_php_constant;
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, OWN_FUNCTION_ITEMS, OffsetReadKind,
     StepDirection, ValueView, find_named_number, find_number_constant, is_number_function,

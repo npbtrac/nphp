@@ -141,7 +141,7 @@ fn build_runtime_piece(
     let script_path = output_folder.join(format!("{piece_name}.ld"));
     std::fs::write(
         &script_path,
-        create_linker_script(&exported_names[0], piece_address, &used_text),
+        create_linker_script(piece_name, &exported_names[0], piece_address, &used_text),
     )
     .expect("OUT_DIR is writable");
     let linked_path = output_folder.join(format!("{piece_name}.elf"));
@@ -182,11 +182,20 @@ fn build_runtime_piece(
 /// as few pages of the piece as it can. Each function is in a section of
 /// its own, and one the piece doesn't have is passed by.
 ///
+/// Large tables that few programs read (`link_section = ".far_rodata"`)
+/// come after all the code: before it, they would push the used functions
+/// into another 64 KiB that Linux maps.
+///
 /// They start on a page of 4096 bytes, each on a 64-byte line, the
 /// processor's unit of code: otherwise where each starts, and with it its
 /// time, changes with the constants and the functions before it (compiled
 /// `string-joins` took 1% more).
-fn create_linker_script(entry_name: &str, piece_address: u64, used_text: &str) -> String {
+fn create_linker_script(
+    piece_name: &str,
+    entry_name: &str,
+    piece_address: u64,
+    used_text: &str,
+) -> String {
     let used_sections: String = list_used_functions(used_text)
         // One marked cold is in a section of another name.
         .map(|symbol_name| format!("*(.text.{symbol_name} .text.unlikely.{symbol_name}) "))
@@ -194,13 +203,22 @@ fn create_linker_script(entry_name: &str, piece_address: u64, used_text: &str) -
     let used_values: String = list_used_functions(used_text)
         .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
         .collect();
+    let (near_tables, far_tables) = match piece_name {
+        // Every program has it, and its other tables end just before a
+        // page does: nothing is won there.
+        "native_runtime" => ("*(.far_rodata .far_rodata.*)", ""),
+        // Code from `eval` looks for its functions among PHP's.
+        "eval_runtime" => ("*(.far_rodata.functions)", "*(.far_rodata)"),
+        _ => ("", "*(.far_rodata .far_rodata.*)"),
+    };
     format!(
         "ENTRY({entry_name})
 SECTIONS {{
   . = {piece_address:#x};
-  .rodata : {{ {used_values}*(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
+  .rodata : {{ {used_values}*(.rodata .rodata.*) {near_tables} *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
   .used_text ALIGN(4096) : SUBALIGN(64) {{ {used_sections}}}
   .text : {{ *(.text .text.*) }}
+  .far_rodata : {{ {far_tables} }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
 "

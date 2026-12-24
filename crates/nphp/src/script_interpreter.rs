@@ -54,8 +54,8 @@ use crate::script_bytecode::{
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
 use crate::script_reader::{
-    is_php_bit_function, is_php_constant, is_php_function, is_php_lower_function,
-    name_include_file, read_eval_code, read_file_bytes, read_included_code, resolve_include_path,
+    is_php_bit_function, is_php_function, is_php_lower_function, name_include_file, read_eval_code,
+    read_file_bytes, read_included_code, resolve_include_path,
 };
 use crate::script_value::{GatheredText, PackedText, ScriptValue, TextValue};
 use crate::slot_paths::{
@@ -65,6 +65,7 @@ use crate::slot_paths::{
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::value_rules::MERSENNE_RAND_FUNCTION;
 use crate::value_rules::float_power::convert_whole;
+use crate::value_rules::is_php_constant;
 use crate::value_rules::{
     ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
     COUNT_FUNCTION, CastKind, ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION,

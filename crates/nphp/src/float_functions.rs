@@ -54,7 +54,8 @@ const NEAR_ONE_START: u64 = 0x3fee_0000_0000_0000;
 const NEAR_ONE_END: u64 = 0x3ff1_0900_0000_0000;
 /// `__log_data.tab` and `tab2`: for each interval, 1/c and log(c), then c
 /// in two parts (for the build without fused steps), as bits.
-const NATURAL_TABLE_BITS: [[u64; 4]; 128] = [
+#[cfg_attr(nphp_runtime, unsafe(link_section = ".far_rodata"))]
+static NATURAL_TABLE_BITS: [[u64; 4]; 128] = [
     [
         0x3ff734f0c3e0de9f,
         0xbfd7cc7f79e69000,
@@ -847,7 +848,8 @@ const BINARY_HEAD_BITS: [u64; 18] = [
     0x3fc0b32f285aee66,
 ];
 /// `__log2_data.tab` and `tab2`, as [`NATURAL_TABLE_BITS`].
-const BINARY_TABLE_BITS: [[u64; 4]; 64] = [
+#[cfg_attr(nphp_runtime, unsafe(link_section = ".far_rodata"))]
+static BINARY_TABLE_BITS: [[u64; 4]; 64] = [
     [
         0x3ff724286bb1acf8,
         0xbfe1095feecdb000,

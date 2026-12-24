@@ -36,7 +36,8 @@ const LOG_HEAD_BITS: [u64; 9] = [
 ];
 /// `__pow_log_data.tab`: for each of the 128 intervals, 1/c, log(c) and
 /// its tail, as bits.
-const LOG_TABLE_BITS: [[u64; 3]; 128] = [
+#[cfg_attr(nphp_runtime, unsafe(link_section = ".far_rodata"))]
+static LOG_TABLE_BITS: [[u64; 3]; 128] = [
     [0x3ff6a00000000000, 0xbfd62c82f2b9c800, 0x3cfab42428375680],
     [0x3ff6800000000000, 0xbfd5d1bdbf580800, 0xbd1ca508d8e0f720],
     [0x3ff6600000000000, 0xbfd5767717455800, 0xbd2362a4d5b6506d],
@@ -180,7 +181,8 @@ const EXP_HEAD_BITS: [u64; 8] = [
 ];
 /// `__exp_data.tab`: for each k from 0 to 127, the tail of 2^(k/128)
 /// and its bits less k << 45.
-const EXP_TABLE_BITS: [u64; 256] = [
+#[cfg_attr(nphp_runtime, unsafe(link_section = ".far_rodata"))]
+static EXP_TABLE_BITS: [u64; 256] = [
     0x0000000000000000,
     0x3ff0000000000000,
     0x3c9b3b4f1a88bf6e,
