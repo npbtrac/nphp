@@ -771,7 +771,7 @@ impl CodeInstruction {
             | CodeInstruction::CheckFunction { target_slot, .. }
             | CodeInstruction::ReadConstant { target_slot, .. }
             | CodeInstruction::LoadPlacePath { target_slot, .. } => *target_slot = wanted_slot,
-            other_instruction => unreachable!("gives no value: {other_instruction:?}"),
+            _ => unreachable!("the instruction gives no value"),
         }
     }
 }
@@ -3419,7 +3419,7 @@ impl BlockCompiler {
                 *line_number,
                 target_slot,
             ),
-            other_expression => unreachable!("not a call: {other_expression:?}"),
+            _ => unreachable!("the expression is not a call"),
         }
     }
 
@@ -4535,7 +4535,7 @@ impl BlockCompiler {
                 target_index: jump_target,
                 ..
             } => *jump_target = target_index,
-            other_instruction => unreachable!("not a jump: {other_instruction:?}"),
+            _ => unreachable!("the instruction is not a jump"),
         }
     }
 

@@ -28,7 +28,294 @@ use crate::value_rules::{
 pub type NameMap<Key, Value> =
     std::collections::HashMap<Key, Value, crate::name_hasher::NameHashBuilder>;
 #[cfg(nphp_runtime)]
-pub type NameMap<Key, Value> = alloc::collections::BTreeMap<Key, Value>;
+pub type NameMap<Key, Value> = sorted_map::SortedMap<Key, Value>;
+
+/// The runtime's map by name: its entries in one list, in the order of
+/// their keys. Each kind of key and value a tree map is made for brings
+/// some 4 KiB of code into every program with `eval`; a list brings a
+/// few hundred bytes, and the maps of code from `eval` are small.
+#[cfg(nphp_runtime)]
+pub mod sorted_map {
+    use alloc::vec::Vec;
+    use core::borrow::Borrow;
+
+    /// A map whose entries are kept in the order of their keys, as a tree
+    /// map's are, with the part of its methods the runtime uses.
+    #[derive(Clone, PartialEq)]
+    pub struct SortedMap<Key, Value> {
+        entry_items: Vec<(Key, Value)>,
+    }
+
+    /// A place in a [`SortedMap`] for a key: with a value or without.
+    pub enum Entry<'map, Key, Value> {
+        Occupied(OccupiedEntry<'map, Key, Value>),
+        Vacant(VacantEntry<'map, Key, Value>),
+    }
+
+    /// The place of a key that is in the map.
+    pub struct OccupiedEntry<'map, Key, Value> {
+        sorted_map: &'map mut SortedMap<Key, Value>,
+        entry_index: usize,
+    }
+
+    /// The place of a key that is not in the map.
+    pub struct VacantEntry<'map, Key, Value> {
+        sorted_map: &'map mut SortedMap<Key, Value>,
+        entry_index: usize,
+        entry_key: Key,
+    }
+
+    impl<Key, Value> Default for SortedMap<Key, Value> {
+        fn default() -> Self {
+            SortedMap {
+                entry_items: Vec::new(),
+            }
+        }
+    }
+
+    impl<Key, Value> core::fmt::Debug for SortedMap<Key, Value> {
+        fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("SortedMap")
+        }
+    }
+
+    impl<Key: Ord, Value> SortedMap<Key, Value> {
+        pub fn new() -> Self {
+            SortedMap::default()
+        }
+
+        pub fn len(&self) -> usize {
+            self.entry_items.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.entry_items.is_empty()
+        }
+
+        pub fn clear(&mut self) {
+            self.entry_items.clear();
+        }
+
+        /// Where a key is (`Ok`), or where it would go (`Err`).
+        fn find_place<Asked>(&self, asked_key: &Asked) -> Result<usize, usize>
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            self.entry_items
+                .binary_search_by(|(entry_key, _)| entry_key.borrow().cmp(asked_key))
+        }
+
+        pub fn get<Asked>(&self, asked_key: &Asked) -> Option<&Value>
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            let entry_index = self.find_place(asked_key).ok()?;
+            Some(&self.entry_items[entry_index].1)
+        }
+
+        pub fn get_mut<Asked>(&mut self, asked_key: &Asked) -> Option<&mut Value>
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            let entry_index = self.find_place(asked_key).ok()?;
+            Some(&mut self.entry_items[entry_index].1)
+        }
+
+        pub fn get_key_value<Asked>(&self, asked_key: &Asked) -> Option<(&Key, &Value)>
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            let entry_index = self.find_place(asked_key).ok()?;
+            let (entry_key, entry_value) = &self.entry_items[entry_index];
+            Some((entry_key, entry_value))
+        }
+
+        pub fn contains_key<Asked>(&self, asked_key: &Asked) -> bool
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            self.find_place(asked_key).is_ok()
+        }
+
+        pub fn insert(&mut self, entry_key: Key, entry_value: Value) -> Option<Value> {
+            match self.find_place(&entry_key) {
+                Ok(entry_index) => Some(core::mem::replace(
+                    &mut self.entry_items[entry_index].1,
+                    entry_value,
+                )),
+                Err(entry_index) => {
+                    self.entry_items
+                        .insert(entry_index, (entry_key, entry_value));
+                    None
+                }
+            }
+        }
+
+        pub fn remove<Asked>(&mut self, asked_key: &Asked) -> Option<Value>
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            let entry_index = self.find_place(asked_key).ok()?;
+            Some(self.entry_items.remove(entry_index).1)
+        }
+
+        pub fn entry(&mut self, entry_key: Key) -> Entry<'_, Key, Value> {
+            match self.find_place(&entry_key) {
+                Ok(entry_index) => Entry::Occupied(OccupiedEntry {
+                    sorted_map: self,
+                    entry_index,
+                }),
+                Err(entry_index) => Entry::Vacant(VacantEntry {
+                    sorted_map: self,
+                    entry_index,
+                    entry_key,
+                }),
+            }
+        }
+
+        pub fn iter(&self) -> <&Self as IntoIterator>::IntoIter {
+            self.into_iter()
+        }
+
+        pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Key, &mut Value)> {
+            self.entry_items
+                .iter_mut()
+                .map(|(entry_key, entry_value)| (&*entry_key, entry_value))
+        }
+
+        pub fn keys(&self) -> impl Iterator<Item = &Key> {
+            self.entry_items.iter().map(|(entry_key, _)| entry_key)
+        }
+
+        pub fn values(&self) -> impl Iterator<Item = &Value> {
+            self.entry_items.iter().map(|(_, entry_value)| entry_value)
+        }
+
+        pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+            self.entry_items
+                .iter_mut()
+                .map(|(_, entry_value)| entry_value)
+        }
+
+        pub fn retain(&mut self, mut keep_entry: impl FnMut(&Key, &mut Value) -> bool) {
+            self.entry_items
+                .retain_mut(|(entry_key, entry_value)| keep_entry(entry_key, entry_value));
+        }
+    }
+
+    impl<'map, Key: Ord, Value> Entry<'map, Key, Value> {
+        pub fn or_insert(self, default_value: Value) -> &'map mut Value {
+            self.or_insert_with(|| default_value)
+        }
+
+        pub fn or_insert_with(self, make_value: impl FnOnce() -> Value) -> &'map mut Value {
+            match self {
+                Entry::Occupied(occupied_entry) => occupied_entry.into_mut(),
+                Entry::Vacant(vacant_entry) => vacant_entry.insert(make_value()),
+            }
+        }
+
+        pub fn or_default(self) -> &'map mut Value
+        where
+            Value: Default,
+        {
+            self.or_insert_with(Value::default)
+        }
+    }
+
+    impl<'map, Key: Ord, Value> OccupiedEntry<'map, Key, Value> {
+        pub fn get(&self) -> &Value {
+            &self.sorted_map.entry_items[self.entry_index].1
+        }
+
+        pub fn get_mut(&mut self) -> &mut Value {
+            &mut self.sorted_map.entry_items[self.entry_index].1
+        }
+
+        pub fn into_mut(self) -> &'map mut Value {
+            &mut self.sorted_map.entry_items[self.entry_index].1
+        }
+
+        pub fn insert(&mut self, entry_value: Value) -> Value {
+            core::mem::replace(self.get_mut(), entry_value)
+        }
+
+        pub fn remove(self) -> Value {
+            self.sorted_map.entry_items.remove(self.entry_index).1
+        }
+    }
+
+    impl<'map, Key: Ord, Value> VacantEntry<'map, Key, Value> {
+        pub fn key(&self) -> &Key {
+            &self.entry_key
+        }
+
+        pub fn insert(self, entry_value: Value) -> &'map mut Value {
+            self.sorted_map
+                .entry_items
+                .insert(self.entry_index, (self.entry_key, entry_value));
+            &mut self.sorted_map.entry_items[self.entry_index].1
+        }
+    }
+
+    impl<Key: Ord, Value> Extend<(Key, Value)> for SortedMap<Key, Value> {
+        fn extend<Source: IntoIterator<Item = (Key, Value)>>(&mut self, entry_source: Source) {
+            for (entry_key, entry_value) in entry_source {
+                self.insert(entry_key, entry_value);
+            }
+        }
+    }
+
+    impl<Key: Ord, Value> FromIterator<(Key, Value)> for SortedMap<Key, Value> {
+        fn from_iter<Source: IntoIterator<Item = (Key, Value)>>(entry_source: Source) -> Self {
+            let mut sorted_map = SortedMap::default();
+            sorted_map.extend(entry_source);
+            sorted_map
+        }
+    }
+
+    impl<Key, Value> IntoIterator for SortedMap<Key, Value> {
+        type Item = (Key, Value);
+        type IntoIter = alloc::vec::IntoIter<(Key, Value)>;
+
+        fn into_iter(self) -> Self::IntoIter {
+            self.entry_items.into_iter()
+        }
+    }
+
+    impl<'map, Key, Value> IntoIterator for &'map SortedMap<Key, Value> {
+        type Item = (&'map Key, &'map Value);
+        type IntoIter = core::iter::Map<
+            core::slice::Iter<'map, (Key, Value)>,
+            fn(&'map (Key, Value)) -> (&'map Key, &'map Value),
+        >;
+
+        fn into_iter(self) -> Self::IntoIter {
+            fn split_entry<Key, Value>(map_entry: &(Key, Value)) -> (&Key, &Value) {
+                (&map_entry.0, &map_entry.1)
+            }
+            self.entry_items.iter().map(split_entry)
+        }
+    }
+
+    impl<Key: Ord, Value, Asked> core::ops::Index<&Asked> for SortedMap<Key, Value>
+    where
+        Key: Borrow<Asked>,
+        Asked: Ord + ?Sized,
+    {
+        type Output = Value;
+
+        fn index(&self, asked_key: &Asked) -> &Value {
+            self.get(asked_key).expect("the key is in the map")
+        }
+    }
+}
 
 /// The script and every file it includes.
 #[derive(Debug, Clone, PartialEq)]
