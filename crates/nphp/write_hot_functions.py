@@ -15,9 +15,12 @@ keeps every function's offset, works out the pads again from the sizes
 in that build, and writes the file. hot_functions_test checks a release
 build against the file.
 
-A pad of the list that is not on 16 bytes in the build takes less room
-than planned: a comment `# no pad: <symbol>` keeps it out from then on,
-as it may be on 16 bytes in the next build by chance.
+A few functions are kept on fewer than 16 bytes: as a pad, one takes
+less room than its size says, though it starts on 16 bytes by chance
+where the build has it now. A pad of the list that the build starts
+elsewhere than on 16 bytes, or has outside the listed code, is one: the
+script writes `# avoid <symbol>` for it at the end of the file and never
+takes it again, so that writing the list a few times settles.
 """
 
 import pathlib
@@ -27,7 +30,6 @@ import sys
 LINE_SIZE = 64
 PAGE_SIZE = 4096
 FUNCTION_ALIGNMENT = 16
-UNFIT_MARK = "# no pad: "
 # The room a pad takes: what is left of a line, or that and one line more.
 SMALL_ROOMS = (16, 32, 48)
 LARGE_ROOMS = (80, 96, 112)
@@ -45,6 +47,34 @@ def read_symbol_items(binary_path):
         if len(line_parts) == 4 and line_parts[2] in "tTwW":
             symbol_items[line_parts[3]] = (int(line_parts[0], 16), int(line_parts[1], 16))
     return symbol_items
+
+
+AVOID_MARK = "# avoid "
+
+
+def find_stray_pads(symbol_items, list_lines):
+    """The pads of the list that the build has outside the listed code
+    (before its first function or after its last), or starts elsewhere
+    than on 16 bytes."""
+    listed_addresses = [
+        symbol_items[line_parts[1]][0]
+        for line_parts in map(str.split, list_lines)
+        if line_parts[0] != "pad" and line_parts[1] in symbol_items
+    ]
+    if not listed_addresses:
+        return set()
+    return {
+        line_parts[1]
+        for line_parts in map(str.split, list_lines)
+        if line_parts[0] == "pad"
+        and line_parts[1] in symbol_items
+        and (
+            symbol_items[line_parts[1]][0] % FUNCTION_ALIGNMENT != 0
+            or not min(listed_addresses) - PAGE_SIZE
+            <= symbol_items[line_parts[1]][0]
+            <= max(listed_addresses)
+        )
+    }
 
 
 def find_pad_items(symbol_items, listed_names):
@@ -81,28 +111,25 @@ def write_hot_functions(binary_path):
     """Writes the list again, with the pads the sizes in `binary_path` need."""
     header_lines = []
     hot_items = []
-    listed_pads = []
+    list_lines = []
+    avoided_names = set()
     for list_line in LIST_PATH.read_text().splitlines():
+        if list_line.startswith(AVOID_MARK):
+            avoided_names.add(list_line[len(AVOID_MARK):].strip())
+            continue
         if list_line.startswith("#") or not list_line.strip():
             if not hot_items:
                 header_lines.append(list_line)
             continue
+        list_lines.append(list_line)
         line_offset, symbol_name = list_line.split()
-        if line_offset == "pad":
-            listed_pads.append(symbol_name)
-        else:
+        if line_offset != "pad":
             hot_items.append((int(line_offset), symbol_name))
     symbol_items = read_symbol_items(binary_path)
-    for symbol_name in listed_pads:
-        if symbol_items.get(symbol_name, (0, 0))[0] % FUNCTION_ALIGNMENT:
-            header_lines.append(UNFIT_MARK + symbol_name)
-    unfit_names = {
-        header_line.removeprefix(UNFIT_MARK)
-        for header_line in header_lines
-        if header_line.startswith(UNFIT_MARK)
-    }
-    listed_names = {symbol_name for _, symbol_name in hot_items} | unfit_names
-    pad_items = find_pad_items(symbol_items, listed_names)
+    avoided_names |= find_stray_pads(symbol_items, list_lines)
+    pad_items = find_pad_items(
+        symbol_items, {symbol_name for _, symbol_name in hot_items} | avoided_names
+    )
     output_lines = list(header_lines)
     code_offset = 0
     for wanted_offset, symbol_name in hot_items:
@@ -131,14 +158,6 @@ def write_hot_functions(binary_path):
             ):
                 pad_size = gap_size + LINE_SIZE
                 gap_size += LINE_SIZE
-            if (
-                pad_size is None
-                and wanted_offset < LINE_SIZE
-                and any(pad_items[room_size] for room_size in SMALL_ROOMS)
-            ):
-                # A whole line more: 48 and 32 bytes move by 16 as well.
-                gap_size += LINE_SIZE
-                continue
             if pad_size is None:
                 sys.exit(f"no pad of {gap_size} bytes or fewer left in {binary_path}")
             output_lines.append(f"pad {pad_items[pad_size].pop()}")
@@ -147,6 +166,7 @@ def write_hot_functions(binary_path):
         output_lines.append(f"{wanted_offset} {symbol_name}")
         symbol_size = symbol_items[symbol_name][1]
         code_offset = -(-(code_offset + symbol_size) // FUNCTION_ALIGNMENT) * FUNCTION_ALIGNMENT
+    output_lines.extend(AVOID_MARK + symbol_name for symbol_name in sorted(avoided_names))
     LIST_PATH.write_text("\n".join(output_lines) + "\n")
 
 
