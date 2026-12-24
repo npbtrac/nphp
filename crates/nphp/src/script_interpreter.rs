@@ -4625,6 +4625,17 @@ enum ArgumentKind {
     WrittenNumber = 1,
     /// A value written in the script, by its constant index.
     WrittenConstant = 2,
+    /// The value of a temporary slot, read for the last time: an array or
+    /// a string is moved, not shared, so that the caller's variable that
+    /// holds it too is written with no copy once the call ends.
+    MovedSlot = 3,
+}
+
+impl ArgumentKind {
+    /// Whether the two bits of a value are a slot's.
+    const fn is_slot(kind_number: u8) -> bool {
+        kind_number == ArgumentKind::FromSlot as u8 || kind_number == ArgumentKind::MovedSlot as u8
+    }
 }
 
 /// How many names a call by name has, at most, to be made in a few steps
@@ -5201,6 +5212,7 @@ impl<'run> ScriptInterpreter<'run> {
         (return_block, return_items, return_index): (usize, &'run [RunInstruction], usize),
     ) -> bool {
         const SLOT_KIND: u8 = ArgumentKind::FromSlot as u8;
+        const MOVED_KIND: u8 = ArgumentKind::MovedSlot as u8;
         const NUMBER_KIND: u8 = ArgumentKind::WrittenNumber as u8;
         let frame_size = frame_size as usize;
         let frame_slot_count = self.frame_slot_count + frame_size;
@@ -5214,7 +5226,7 @@ impl<'run> ScriptInterpreter<'run> {
                 .iter()
                 .enumerate()
                 .any(|(argument_index, &argument_slot)| {
-                    (argument_kinds >> (2 * argument_index)) & 3 == SLOT_KIND
+                    ArgumentKind::is_slot((argument_kinds >> (2 * argument_index)) & 3)
                         && matches!(
                             self.slot_cells[argument_slot as usize],
                             ScriptValue::NoValue
@@ -5236,12 +5248,17 @@ impl<'run> ScriptInterpreter<'run> {
             callee_cells.iter_mut().zip(passed_slots).enumerate()
         {
             match (argument_kinds >> (2 * argument_index)) & 3 {
-                SLOT_KIND => match self.slot_cells[argument_number as usize] {
-                    ScriptValue::IntegerNumber(integer_value) => {
-                        *callee_cell = ScriptValue::IntegerNumber(integer_value);
+                kind_number @ (SLOT_KIND | MOVED_KIND) => {
+                    match self.slot_cells[argument_number as usize] {
+                        ScriptValue::IntegerNumber(integer_value) => {
+                            *callee_cell = ScriptValue::IntegerNumber(integer_value);
+                        }
+                        ref mut moved_value if kind_number == MOVED_KIND => {
+                            *callee_cell = core::mem::replace(moved_value, ScriptValue::NoValue);
+                        }
+                        ref other_value => *callee_cell = other_value.clone(),
                     }
-                    ref other_value => *callee_cell = other_value.clone(),
-                },
+                }
                 NUMBER_KIND => {
                     *callee_cell = ScriptValue::IntegerNumber(i64::from(argument_number as i32));
                 }
@@ -5324,9 +5341,12 @@ impl<'run> ScriptInterpreter<'run> {
                 extra_start + argument_index - usize::from(parameter_count)
             };
             const SLOT_KIND: u8 = ArgumentKind::FromSlot as u8;
+            const MOVED_KIND: u8 = ArgumentKind::MovedSlot as u8;
             const NUMBER_KIND: u8 = ArgumentKind::WrittenNumber as u8;
+            let mut is_moved = false;
             match (argument_kinds >> (2 * argument_index)) & 3 {
                 SLOT_KIND => {}
+                MOVED_KIND => is_moved = true,
                 NUMBER_KIND => {
                     callee_cells[cell_index] =
                         ScriptValue::IntegerNumber(i64::from(argument_number as i32));
@@ -5338,7 +5358,7 @@ impl<'run> ScriptInterpreter<'run> {
                     continue;
                 }
             }
-            match &self.slot_cells[argument_number as usize] {
+            match &mut self.slot_cells[argument_number as usize] {
                 // PHP warns, and passes `null`.
                 ScriptValue::NoValue => {
                     let pass_index = find_pass_index(
@@ -5351,6 +5371,10 @@ impl<'run> ScriptInterpreter<'run> {
                         return Err((InstructionFailure::RunStopped(run_stop), pass_index));
                     }
                     callee_cells[cell_index] = ScriptValue::NullValue;
+                }
+                moved_value if is_moved => {
+                    callee_cells[cell_index] =
+                        core::mem::replace(moved_value, ScriptValue::NoValue);
                 }
                 argument_value => callee_cells[cell_index] = argument_value.clone(),
             }
@@ -6052,6 +6076,7 @@ impl<'run> ScriptInterpreter<'run> {
         (caller_block, caller_items, return_index): (usize, &'run [RunInstruction], usize),
     ) -> LightExit {
         const SLOT_KIND: u8 = ArgumentKind::FromSlot as u8;
+        const MOVED_KIND: u8 = ArgumentKind::MovedSlot as u8;
         const NUMBER_KIND: u8 = ArgumentKind::WrittenNumber as u8;
         let &RunInstruction::CallLight {
             frame_size,
@@ -6071,7 +6096,9 @@ impl<'run> ScriptInterpreter<'run> {
         for argument_index in 0..usize::from(argument_count) {
             let argument_number = argument_slots[argument_index];
             let argument_cell = match (argument_kinds >> (2 * argument_index)) & 3 {
-                SLOT_KIND => LightCell::find_cell(&self.slot_cells[argument_number as usize]),
+                SLOT_KIND | MOVED_KIND => {
+                    LightCell::find_cell(&self.slot_cells[argument_number as usize])
+                }
                 NUMBER_KIND => Some(LightCell::create_whole(i64::from(argument_number as i32))),
                 _ => self
                     .constant_values
@@ -17686,7 +17713,7 @@ fn create_light_steps(
                 && (finish_index as usize) + 1 < step_count
                 && (0..usize::from(argument_count)).all(|argument_index| {
                     match (argument_kinds >> (2 * argument_index)) & 3 {
-                        kind_number if kind_number == ArgumentKind::FromSlot as u8 => {
+                        kind_number if ArgumentKind::is_slot(kind_number) => {
                             is_slot(argument_slots[argument_index])
                         }
                         kind_number => kind_number == ArgumentKind::WrittenNumber as u8,
@@ -19826,7 +19853,9 @@ fn find_direct_call(
     let mut checked_mask = 0u8;
     for (argument_index, &pass_index) in pass_indexes[..pass_count].iter().enumerate() {
         let CodeInstruction::PassArgument {
-            argument_operand, ..
+            argument_operand,
+            is_moved,
+            ..
         } = instruction_items[pass_index]
         else {
             return None;
@@ -19846,6 +19875,9 @@ fn find_direct_call(
                 if slot_index >= variable_count || is_kept_after(pass_index) =>
             {
                 argument_slots[argument_index] = slot_index;
+                if is_moved && slot_index >= variable_count {
+                    argument_kinds |= (ArgumentKind::MovedSlot as u8) << (2 * argument_index);
+                }
             }
             ValueOperand::ConstantValue(_) | ValueOperand::ConstantItem(_)
                 if !keeps_values && argument_index >= parameter_count => {}

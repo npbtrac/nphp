@@ -317,9 +317,20 @@ pub struct UnsetScope {
     /// Whether the scope has labels, which `goto` reaches from places
     /// where fewer variables have a value.
     pub has_labels: bool,
+    /// Whether the scope changes an array or a string where it is: writes
+    /// or takes out an element, moves an array's pointer, or `.=`. That
+    /// copies one that something else holds too, so in such a scope what a
+    /// call was given goes as soon as the call ends.
+    pub changes_in_place: bool,
 }
 
 impl UnsetScope {
+    /// Whether what calls hold must go when they end: also when code that
+    /// arrives while the scope runs may change its variables.
+    pub fn may_change_in_place(&self) -> bool {
+        self.changes_in_place || self.reaches_any_variable
+    }
+
     /// Whether any variable can lose its value.
     pub fn may_unset_any(&self) -> bool {
         self.reaches_any_variable || !self.slot_items.is_empty()

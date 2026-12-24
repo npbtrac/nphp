@@ -1210,6 +1210,20 @@ impl<'reader> FileParser<'reader> {
         }
     }
 
+    /// [`create_assign_target`], which notes that the scope changes an
+    /// array or a string in place.
+    fn create_changed_target(
+        &mut self,
+        primary_value: ScriptExpression,
+        key_items: Vec<OffsetKey>,
+    ) -> Result<(AssignTarget, u32), (ScriptExpression, Vec<OffsetKey>)> {
+        let changed_target = create_assign_target(primary_value, key_items);
+        if let Ok((AssignTarget::TextOffset { .. }, _)) = changed_target {
+            self.program_reader.find_unset_scope().changes_in_place = true;
+        }
+        changed_target
+    }
+
     /// After `unset`: `(<variable>, <variable>)`, as one statement each.
     fn parse_unset(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
         self.expect_mark(mark!("("))?;
@@ -1293,28 +1307,29 @@ impl<'reader> FileParser<'reader> {
         {
             return Err(refuse_target(self, "Cannot unset $this"));
         }
-        create_assign_target(primary_value, key_items).map_err(|(written_value, key_items)| {
-            let is_call = matches!(
-                written_value,
-                ScriptExpression::CallFunction { .. }
-                    | ScriptExpression::CallByName { .. }
-                    | ScriptExpression::NamedCall(_)
-            );
-            match (is_call, key_items.is_empty()) {
-                (true, true) => {
-                    refuse_target(self, "Can't use function return value in write context")
+        self.create_changed_target(primary_value, key_items)
+            .map_err(|(written_value, key_items)| {
+                let is_call = matches!(
+                    written_value,
+                    ScriptExpression::CallFunction { .. }
+                        | ScriptExpression::CallByName { .. }
+                        | ScriptExpression::NamedCall(_)
+                );
+                match (is_call, key_items.is_empty()) {
+                    (true, true) => {
+                        refuse_target(self, "Can't use function return value in write context")
+                    }
+                    (true, false) => self.create_error(
+                        ErrorKind::NotSupported,
+                        "unset of an offset of what a call gives".to_string(),
+                        start_token.line_number,
+                    ),
+                    (false, true) => self.create_unexpected_error(start_token, "a variable"),
+                    (false, false) => {
+                        refuse_target(self, "Cannot use temporary expression in write context")
+                    }
                 }
-                (true, false) => self.create_error(
-                    ErrorKind::NotSupported,
-                    "unset of an offset of what a call gives".to_string(),
-                    start_token.line_number,
-                ),
-                (false, true) => self.create_unexpected_error(start_token, "a variable"),
-                (false, false) => {
-                    refuse_target(self, "Cannot use temporary expression in write context")
-                }
-            }
-        })
+            })
     }
 
     /// After `isset`: `(<variable>, <variable>)`.
@@ -1763,7 +1778,7 @@ impl<'reader> FileParser<'reader> {
                 "Can't use function return value in write context",
             ));
         }
-        match create_assign_target(primary_value, key_items) {
+        match self.create_changed_target(primary_value, key_items) {
             Ok((assign_target, _)) => Ok(assign_target),
             Err((
                 ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. },
@@ -2734,7 +2749,7 @@ impl<'reader> FileParser<'reader> {
         let (primary_value, key_items) =
             if let Some(assign_kind) = self.peek_assign_kind().filter(|_| can_change) {
                 let operator_line = self.peek_token().line_number;
-                match create_assign_target(primary_value, key_items) {
+                match self.create_changed_target(primary_value, key_items) {
                     Ok((assign_target, line_number)) => {
                         return self.parse_assignment(assign_target, assign_kind, line_number);
                     }
@@ -2777,7 +2792,7 @@ impl<'reader> FileParser<'reader> {
         };
         let step_token = self.take_token();
         let target_parts = if can_change {
-            create_assign_target(primary_value, key_items).ok()
+            self.create_changed_target(primary_value, key_items).ok()
         } else {
             None
         };
@@ -3101,6 +3116,9 @@ impl<'reader> FileParser<'reader> {
                 line_number,
             },
             (AssignKind::CombineWith(combine_operator), assign_target) => {
+                if combine_operator == CombineOperator::JoinText {
+                    self.program_reader.find_unset_scope().changes_in_place = true;
+                }
                 ScriptExpression::CombineAssign {
                     assign_target,
                     combine_operator,
@@ -3134,7 +3152,7 @@ impl<'reader> FileParser<'reader> {
         }
         let primary_value = self.parse_primary()?;
         let key_items = self.parse_key_list()?;
-        let Ok((assign_target, line_number)) = create_assign_target(primary_value, key_items)
+        let Ok((assign_target, line_number)) = self.create_changed_target(primary_value, key_items)
         else {
             unreachable!("the token starts a variable");
         };
@@ -4278,6 +4296,10 @@ impl<'reader> FileParser<'reader> {
     fn parse_own_call(&mut self, lower_name: &str) -> Result<ScriptExpression, ScriptError> {
         let mut argument_list = self.parse_argument_list()?;
         argument_list.drop_own_names(lower_name);
+        // Moving an array's own pointer changes the array.
+        if matches!(lower_name, "next" | "prev" | "reset" | "end") {
+            self.program_reader.find_unset_scope().changes_in_place = true;
+        }
         if !argument_list.name_items.is_empty() {
             // `func_num_args` and `func_get_arg` can't be called by name.
             if matches!(lower_name, "func_num_args" | "func_get_arg") {

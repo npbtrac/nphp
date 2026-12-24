@@ -113,6 +113,19 @@ impl TypeSet {
         self.0 == 0
     }
 
+    /// Whether a value of another type may be converted to one of these:
+    /// not when they are only arrays and `null`.
+    pub const fn can_convert(self) -> bool {
+        const SCALAR_TYPES: u16 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5);
+        self.0 & SCALAR_TYPES != 0
+    }
+
+    /// Whether a value of these types may be an array or a string, which
+    /// are blocks of memory that several slots can hold.
+    pub const fn can_hold_block(self) -> bool {
+        self.0 & (TypeSet::ARRAY_TYPE.0 | TypeSet::TEXT_TYPE.0) != 0
+    }
+
     /// Whether each type of `other_set` is in this one.
     #[inline(always)]
     pub const fn has_types(self, other_set: TypeSet) -> bool {

@@ -1731,6 +1731,9 @@ struct InlineBody {
     /// The variables that hold an array the body made or changed, when it
     /// ends: a copy lets go of them there, as the end of a call does.
     released_slots: Vec<u32>,
+    /// The others that may hold an array or a string that its caller's
+    /// variables hold too, when it ends.
+    copied_slots: Vec<u32>,
     /// Whether the body jumps, or has a `return` before its end: then
     /// each `return` is a copy and a jump to the copy's end.
     has_paths: bool,
@@ -1987,6 +1990,13 @@ fn find_inline_bodies(
     script_program: &ScriptProgram,
     block_compiler: &mut BlockCompiler,
 ) -> Vec<Option<InlineBody>> {
+    let may_change_in_place = script_program.unset_scope.may_change_in_place()
+        || script_program.function_items.iter().any(|script_function| {
+            script_function
+                .function_body
+                .as_ref()
+                .is_some_and(|function_body| function_body.unset_scope.may_change_in_place())
+        });
     let mut looked_body_items = vec![false; script_program.function_items.len()];
     for call_target in &block_compiler.call_target_items {
         for &body_index in &call_target.body_items {
@@ -2010,6 +2020,8 @@ fn find_inline_bodies(
             let variable_count = function_body.variable_names.count_names() as u32;
             block_compiler.slot_count = variable_count;
             block_compiler.unset_scope = function_body.unset_scope.clone();
+            // The body runs in its callers' scopes too.
+            block_compiler.unset_scope.changes_in_place = may_change_in_place;
             block_compiler.compile_body((function_index as u32, function_body), true);
             let code_block = block_compiler.take_block(0, 0);
             let instruction_count = code_block.instruction_items.len();
@@ -2078,7 +2090,33 @@ fn find_inline_bodies(
             );
             let mut written_parameter_items = vec![false; parameter_count];
             let mut released_slots = Vec::new();
+            let mut copied_slots = Vec::new();
             for &code_instruction in &code_block.instruction_items {
+                // An element, and a cast that gives the array itself, may
+                // be an array others hold too.
+                let shared_slot = match code_instruction {
+                    CodeInstruction::CopyValue {
+                        target_slot,
+                        source_operand: ValueOperand::SlotValue(_),
+                    }
+                    | CodeInstruction::ReadOffset { target_slot, .. }
+                    | CodeInstruction::ReadPath { target_slot, .. }
+                        if target_slot < variable_count =>
+                    {
+                        Some(target_slot)
+                    }
+                    CodeInstruction::CastValue {
+                        cast_kind: CastKind::ArrayItems,
+                        target_slot,
+                        ..
+                    } => Some(target_slot),
+                    _ => None,
+                };
+                if let Some(target_slot) = shared_slot
+                    && !copied_slots.contains(&target_slot)
+                {
+                    copied_slots.push(target_slot);
+                }
                 let (step_slot, result_slot) = match code_instruction {
                     CodeInstruction::StepInto { variable_slot, .. } => (Some(variable_slot), None),
                     CodeInstruction::WriteOffset {
@@ -2142,6 +2180,7 @@ fn find_inline_bodies(
                 default_items,
                 written_parameter_items,
                 released_slots,
+                copied_slots,
                 has_paths,
             })
         })
@@ -3101,6 +3140,8 @@ impl BlockCompiler {
         // Those whose types their values may not have.
         let mut checked_items = vec![false; parameter_count];
         let mut extra_operands: Vec<ValueOperand> = Vec::new();
+        // The slots made for this call that hold a value it gives.
+        let mut held_slots: Vec<u32> = Vec::new();
         for (written_index, (argument_value, &argument_index)) in argument_items
             .iter()
             .zip(&argument_places.position_items)
@@ -3153,8 +3194,14 @@ impl BlockCompiler {
             // A check copies the value too.
             if is_steady && (has_check || !inline_body.written_parameter_items[argument_index]) {
                 given_operands[argument_index] = Some(compiled_value.value_operand);
+                if let ValueOperand::SlotValue(given_slot) = compiled_value.value_operand
+                    && given_slot >= slot_offset
+                {
+                    held_slots.push(given_slot);
+                }
                 continue;
             }
+            held_slots.push(parameter_slot);
             self.emit_instruction(
                 CodeInstruction::CopyValue {
                     target_slot: parameter_slot,
@@ -3224,6 +3271,17 @@ impl BlockCompiler {
                 let type_set = self
                     .find_checked_type(checked_place)
                     .expect("a parameter that is checked has a type");
+                // A type no value is converted to: the value is checked
+                // where it is, and the body reads it there.
+                let is_kept = !type_set.can_convert()
+                    && !inline_body.written_parameter_items[parameter_index];
+                let checked_slot = match given_operand {
+                    ValueOperand::SlotValue(given_slot) if is_kept => given_slot,
+                    _ => {
+                        held_slots.push(parameter_slot);
+                        parameter_slot
+                    }
+                };
                 if let ValueOperand::ConstantValue(integer_value) = given_operand
                     && type_set.has_types(TypeSet::FLOAT_TYPE)
                     && !inline_body.written_parameter_items[parameter_index]
@@ -3253,11 +3311,11 @@ impl BlockCompiler {
                 });
                 let check_site = self.inline_site_items.len() as u32;
                 self.check_copied_type(
-                    (given_operand, parameter_slot),
+                    (given_operand, checked_slot),
                     (type_set, strict_rule),
                     (checked_place, check_site),
                 );
-                parameter_operands.push(ValueOperand::SlotValue(parameter_slot));
+                parameter_operands.push(ValueOperand::SlotValue(checked_slot));
                 continue;
             }
             let parameter_operand = match inline_body.default_items[parameter_index] {
@@ -3357,9 +3415,13 @@ impl BlockCompiler {
             parameter_operands,
             stored_operands,
         };
+        // What the call's own slots hold goes too when the call ends: the
+        // caller's variable is then the only one to hold its array or its
+        // string, which it writes with no copy.
+        let released_slots = self.list_released_slots(inline_body, slot_offset, held_slots);
         if inline_body.has_paths {
             self.copy_body_paths(inline_body, &copied_call, inline_site, target_slot);
-            self.release_body_arrays(inline_body, slot_offset, None);
+            self.release_body_values(&released_slots, None);
             return;
         }
         for (&code_instruction, &instruction_place) in inline_body
@@ -3412,7 +3474,7 @@ impl BlockCompiler {
             if self.known_types.is_watching {
                 self.note_types(self.instruction_items[last_index]);
             }
-            self.release_body_arrays(inline_body, slot_offset, None);
+            self.release_body_values(&released_slots, None);
             return;
         }
         // The body's own slot that it wrote an element of, which nothing
@@ -3422,9 +3484,7 @@ impl BlockCompiler {
         if let ValueOperand::SlotValue(return_slot) = return_operand
             && return_slot >= slot_offset
             && return_slot != target_slot
-            && inline_body
-                .released_slots
-                .contains(&(return_slot - slot_offset))
+            && released_slots.contains(&return_slot)
         {
             self.emit_instruction(
                 CodeInstruction::MoveValue {
@@ -3433,7 +3493,7 @@ impl BlockCompiler {
                 },
                 InstructionPlace::default(),
             );
-            self.release_body_arrays(inline_body, slot_offset, Some(return_slot));
+            self.release_body_values(&released_slots, Some(return_slot));
             return;
         }
         let copy_index = self.emit_instruction(
@@ -3443,10 +3503,10 @@ impl BlockCompiler {
             },
             InstructionPlace::default(),
         );
-        self.release_body_arrays(inline_body, slot_offset, None);
+        self.release_body_values(&released_slots, None);
         if let ValueOperand::SlotValue(return_slot) = return_operand
             && return_slot >= slot_offset
-            && inline_body.released_slots.is_empty()
+            && released_slots.is_empty()
         {
             self.given_variable = Some((copy_index, return_slot));
         }
@@ -3554,22 +3614,48 @@ impl BlockCompiler {
             })
     }
 
-    /// The end of a copied body: the arrays its variables hold go, as they
-    /// do when a call ends.
-    fn release_body_arrays(
-        &mut self,
+    /// The slots whose values go at the end of a copied body: those of the
+    /// arrays it writes, and those of `held_slots`, made for the call,
+    /// that may hold an array or a string.
+    fn list_released_slots(
+        &self,
         inline_body: &InlineBody,
         slot_offset: u32,
-        moved_slot: Option<u32>,
-    ) {
-        for &released_slot in &inline_body.released_slots {
-            // One whose array was moved to the caller holds nothing.
-            if moved_slot == Some(released_slot + slot_offset) {
+        held_slots: Vec<u32>,
+    ) -> Vec<u32> {
+        let mut released_slots: Vec<u32> = inline_body
+            .released_slots
+            .iter()
+            .map(|released_slot| released_slot + slot_offset)
+            .collect();
+        let copied_slots = inline_body
+            .copied_slots
+            .iter()
+            .map(|copied_slot| copied_slot + slot_offset);
+        if !self.unset_scope.may_change_in_place() {
+            return released_slots;
+        }
+        for held_slot in held_slots.into_iter().chain(copied_slots) {
+            if self.known_types.find_slot_types(held_slot).can_hold_block()
+                && !released_slots.contains(&held_slot)
+            {
+                released_slots.push(held_slot);
+            }
+        }
+        released_slots
+    }
+
+    /// The end of a copied body: what its slots hold goes, as it does when
+    /// a call ends.
+    fn release_body_values(&mut self, released_slots: &[u32], moved_slot: Option<u32>) {
+        for &released_slot in released_slots {
+            // One whose value was moved to the caller holds nothing.
+            if moved_slot == Some(released_slot) {
                 continue;
             }
             self.emit_instruction(
                 CodeInstruction::UnsetSlot {
-                    variable_slot: released_slot + slot_offset,
+                    variable_slot: released_slot,
                     keeps_room: true,
                 },
                 InstructionPlace::default(),
