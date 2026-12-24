@@ -199,7 +199,7 @@ mod php_name_catalogue_tests {
     use std::rc::Rc;
 
     use super::{LONGEST_NAME_LENGTH, NameCatalogue, OWN_CLASS_ITEMS, PhpNameKind, PhpNameNumber};
-    use crate::php_settings::PHP_SETTING_ITEMS;
+    use crate::name_lists::SETTING_ITEMS;
     use crate::scope_names::ScopeNames;
     use crate::script_reader::read_eval_code;
     use crate::value_rules::OWN_FUNCTION_ITEMS;
@@ -241,7 +241,7 @@ mod php_name_catalogue_tests {
                 .unwrap_or_else(|| panic!("{own_name} is not in the catalogue"));
             assert!(name_catalogue.is_name_present(name_number), "{own_name}");
         }
-        for setting_line in PHP_SETTING_ITEMS.lines() {
+        for setting_line in SETTING_ITEMS.lines() {
             let setting_name = setting_line.split('\t').next().expect("a name");
             assert!(
                 name_catalogue

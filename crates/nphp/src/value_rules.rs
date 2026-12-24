@@ -3621,11 +3621,10 @@ pub fn find_own_name(function_number: i64) -> Option<&'static str> {
     *OWN_NAME_ITEMS.get(name_index)?
 }
 
-/// Whether `sorted_text`, lines sorted by their bytes (each ending with a
+/// Whether `text_bytes`, lines sorted by their bytes (each ending with a
 /// newline), has the line `wanted_line`: a search that halves the text,
 /// with no memory taken.
-pub fn find_sorted_line(sorted_text: &str, wanted_line: &[u8]) -> bool {
-    let text_bytes = sorted_text.as_bytes();
+pub fn find_sorted_line(text_bytes: &[u8], wanted_line: &[u8]) -> bool {
     let (mut low_offset, mut high_offset) = (0, text_bytes.len());
     while low_offset < high_offset {
         // The line the middle byte is in.
@@ -5483,7 +5482,7 @@ mod value_rules_tests {
     /// Every line of a sorted list is found, and nothing between them.
     #[test]
     fn finds_sorted_lines() {
-        let sorted_text = "b\nbd\nf\nzz\n";
+        let sorted_text = b"b\nbd\nf\nzz\n";
         for wanted_line in ["b", "bd", "f", "zz"] {
             assert!(
                 find_sorted_line(sorted_text, wanted_line.as_bytes()),
@@ -5496,7 +5495,7 @@ mod value_rules_tests {
                 "{missing_line}"
             );
         }
-        assert!(!find_sorted_line("", b"a"));
+        assert!(!find_sorted_line(b"", b"a"));
     }
 
     fn format_text(float_value: f64) -> String {

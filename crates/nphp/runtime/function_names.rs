@@ -29,6 +29,7 @@ use crate::error_handlers::{
     call_level_handler, create_handler_state, find_handler_state, find_level_handler,
 };
 use crate::value_types::CallRule;
+use crate::name_lists;
 use crate::native_layout::{CALL_RULE_ADDRESS, 
     ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_PLACE_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
@@ -68,9 +69,6 @@ use crate::value_rules::{
     find_user_level, format_integer, format_value, is_same_function_name, refuse_own_argument,
 };
 
-/// The names of PHP 8.5.13's built-in functions, in lower case, one a
-/// line: those nphp doesn't have say so when they are called.
-const PHP_FUNCTION_NAMES: &str = include_str!("../src/php_function_names.txt");
 /// More bytes than the longest name of PHP's functions has.
 const MAX_PHP_NAME_LENGTH: usize = 64;
 /// The bytes before a function table's entries: how many.
@@ -2251,7 +2249,7 @@ unsafe fn find_switched_function(
     }
     // Most names a script asks about are none of PHP's: the filter says so
     // without a search.
-    static PHP_NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_FUNCTION_NAMES);
+    static PHP_NAME_FILTER: NameFilter = NameFilter::create_filter(name_lists::FUNCTION_NAMES);
     if !PHP_NAME_FILTER.has_bit(name_bit) {
         return None;
     }
@@ -2260,7 +2258,8 @@ unsafe fn find_switched_function(
     let lower_name = lower_bytes.get_mut(..bare_name.len())?;
     lower_name.copy_from_slice(bare_name);
     lower_name.make_ascii_lowercase();
-    find_sorted_line(PHP_FUNCTION_NAMES, lower_name).then_some(MISSING_FUNCTION)
+    // Those nphp doesn't have say so when they are called.
+    find_sorted_line(name_lists::view_function_names(), lower_name).then_some(MISSING_FUNCTION)
 }
 
 /// The number of a function of the script that can be called now, by

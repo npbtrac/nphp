@@ -21,6 +21,7 @@ mod native_compiler;
 mod eval_code_store;
 mod included_code;
 mod name_hasher;
+mod name_lists;
 #[allow(dead_code)]
 mod native_layout;
 mod path_store;

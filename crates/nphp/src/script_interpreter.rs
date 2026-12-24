@@ -23,7 +23,7 @@ use crate::array_items::{KeyText, create_text_key};
 #[cfg(not(nphp_runtime))]
 use crate::array_items::{create_item, create_key_text};
 use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
-use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode};
+use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode, StepNumbers};
 use crate::included_code::{IncludedCode, IncludedPlace};
 #[cfg(nphp_runtime)]
 use crate::item_crossing::{create_item, create_key_text};
@@ -624,11 +624,10 @@ impl KeptCode for PreparedProgram {
         step_numbers.into_boxed_slice()
     }
 
-    fn put_step_numbers(&mut self, step_numbers: &[i64]) {
+    fn put_step_numbers(&mut self, mut step_numbers: StepNumbers<'_>) {
         self.number_program_list.clear_programs();
-        let mut number_items = step_numbers.iter();
         let mut put_number = |step_number: &mut i64| {
-            if let Some(&next_number) = number_items.next() {
+            if let Some(next_number) = step_numbers.next() {
                 *step_number = next_number;
             }
         };

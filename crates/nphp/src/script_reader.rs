@@ -26,6 +26,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use crate::name_lists;
 use crate::path_store::FolderStore;
 use crate::php_messages::NoticeList;
 use crate::php_messages::{E_DEPRECATED, E_WARNING};
@@ -57,16 +58,6 @@ pub const MAX_NESTING_DEPTH: u32 = 1000;
 /// [`MAX_NESTING_DEPTH`]).
 pub const MAX_INCLUDE_DEPTH: usize = 64;
 
-/// The names of PHP 8.5.13's built-in functions, in lower case, sorted:
-/// what `php -n` lists with `get_defined_functions()`. A call to one of
-/// them that nphp doesn't have is refused before the script runs, where a
-/// call to a function no file declares stops the script when it is
-/// reached, as in PHP; a script can't declare a function of the same name.
-const PHP_FUNCTION_NAMES: &str = include_str!("php_function_names.txt");
-/// The names of PHP 8.5.13's own constants (`PHP_EOL`, `E_ALL`), sorted:
-/// what `php -n` lists with `get_defined_constants()`. They exist, so
-/// `define` can't make them, and nphp doesn't have their values yet.
-const PHP_CONSTANT_NAMES: &str = include_str!("php_constant_names.txt");
 /// When the files a script includes by a fixed name are read.
 #[cfg(not(nphp_runtime))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,34 +173,43 @@ fn read_arriving_code(
     program_reader.finish_program()
 }
 
-/// Whether PHP 8.5.13 has a built-in function of this name, in any case.
+/// Whether PHP 8.5.13 has a constant of its own of this name. They exist,
+/// so `define` can't make them, and nphp doesn't have their values yet.
 pub fn is_php_constant(constant_name: &[u8]) -> bool {
-    static NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_CONSTANT_NAMES);
-    NAME_FILTER.may_have(constant_name) && find_sorted_line(PHP_CONSTANT_NAMES, constant_name)
+    static NAME_FILTER: NameFilter = NameFilter::create_filter(name_lists::CONSTANT_NAMES);
+    NAME_FILTER.may_have(constant_name)
+        && find_sorted_line(name_lists::view_constant_names(), constant_name)
 }
 
+/// Whether PHP 8.5.13 has a built-in function of this name, in any case. A
+/// call to one of them that nphp doesn't have is refused before the script
+/// runs, where a call to a function no file declares stops the script when
+/// it is reached, as in PHP; a script can't declare a function of the same
+/// name.
 pub fn is_php_function(function_name: &str) -> bool {
     PHP_FUNCTION_FILTER.may_have(function_name.as_bytes())
         && find_sorted_line(
-            PHP_FUNCTION_NAMES,
+            name_lists::view_function_names(),
             function_name.to_ascii_lowercase().as_bytes(),
         )
 }
 
 /// [`is_php_function`] of a name already in lower case: no memory taken.
 pub fn is_php_lower_function(lower_name: &[u8]) -> bool {
-    PHP_FUNCTION_FILTER.may_have(lower_name) && find_sorted_line(PHP_FUNCTION_NAMES, lower_name)
+    PHP_FUNCTION_FILTER.may_have(lower_name)
+        && find_sorted_line(name_lists::view_function_names(), lower_name)
 }
 
 /// [`is_php_lower_function`], with the bit
 /// [`NameFilter::find_name_bit`] gave for the name: a name looked for in
 /// several filters is hashed once.
 pub fn is_php_bit_function(lower_name: &[u8], name_bit: usize) -> bool {
-    PHP_FUNCTION_FILTER.has_bit(name_bit) && find_sorted_line(PHP_FUNCTION_NAMES, lower_name)
+    PHP_FUNCTION_FILTER.has_bit(name_bit)
+        && find_sorted_line(name_lists::view_function_names(), lower_name)
 }
 
 /// Says at once, for most names, that PHP has no function of that name.
-static PHP_FUNCTION_FILTER: NameFilter = NameFilter::create_filter(PHP_FUNCTION_NAMES);
+static PHP_FUNCTION_FILTER: NameFilter = NameFilter::create_filter(name_lists::FUNCTION_NAMES);
 
 /// The variables of one scope: the script's own, or a function's.
 #[derive(Default)]
@@ -4817,23 +4817,20 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod script_reader_tests {
-    use super::{
-        PHP_CONSTANT_NAMES, PHP_FUNCTION_NAMES, is_php_constant, is_php_function,
-        read_script_source,
-    };
+    use super::{is_php_constant, is_php_function, read_script_source};
 
     /// The lists of PHP's names are sorted, so each of their names is
     /// found by halving them, and only those.
     #[test]
     fn find_every_php_name() {
-        for function_name in PHP_FUNCTION_NAMES.lines() {
+        for function_name in crate::name_lists::FUNCTION_NAMES.lines() {
             assert!(is_php_function(function_name), "{function_name}");
             assert!(
                 is_php_function(&function_name.to_ascii_uppercase()),
                 "{function_name}"
             );
         }
-        for constant_name in PHP_CONSTANT_NAMES.lines() {
+        for constant_name in crate::name_lists::CONSTANT_NAMES.lines() {
             assert!(is_php_constant(constant_name.as_bytes()), "{constant_name}");
         }
         assert!(!is_php_function("add_tax") && !is_php_constant(b"TAX_PERCENT"));
