@@ -3380,7 +3380,7 @@ impl NativeCompiler<'_> {
                 const _: () = assert!(UNSET_TAG == 0);
                 let done_label = self.code_assembler.create_label();
                 if keeps_room {
-                    self.emit_list_refill(variable_slot, NPHP_EMPTY_LIST_ADDRESS, done_label);
+                    self.emit_list_refill(variable_slot, None, done_label);
                 }
                 self.code_assembler.emit_load_constant(RAX_REGISTER, 0);
                 self.emit_release_check(variable_slot, RAX_REGISTER);
@@ -6521,17 +6521,19 @@ impl NativeCompiler<'_> {
                 // `$list = []` and `$list = [1, 2]`: a list of the
                 // variable's own keeps its room.
                 let done_label = self.code_assembler.create_label();
-                if Self::is_refilled_list(bytecode_program, source_operand)
+                if let ValueOperand::ConstantItem(constant_index) = source_operand
+                    && let Some(script_constant @ ScriptConstant::ArrayItems(array_value)) =
+                        bytecode_program.constant_items.get(constant_index as usize)
+                    && array_value.find_view().is_list()
+                    && array_value.find_view().count_places() <= MOST_REFILLED_VALUES as usize
                     && !self.is_text_free(target_slot)
                 {
-                    self.emit_operand_address(
-                        bytecode_program,
-                        RSI_REGISTER,
-                        source_operand,
-                        block_index,
-                        0,
+                    let written_cell = self.find_constant_cell(script_constant);
+                    self.emit_list_refill(
+                        target_slot,
+                        Some((array_value, written_cell)),
+                        done_label,
                     );
-                    self.emit_list_refill(target_slot, NPHP_REFILL_LIST_ADDRESS, done_label);
                 }
                 // A string or an array the program never frees.
                 self.emit_operand_address(
@@ -6559,36 +6561,6 @@ impl NativeCompiler<'_> {
                 assembler.place_label(done_label);
             }
         }
-    }
-
-    /// Whether an operand is a list written in the script that
-    /// [`ArrayValue::refill_list`] may copy.
-    fn is_refilled_list(bytecode_program: &BytecodeProgram, value_operand: ValueOperand) -> bool {
-        let ValueOperand::ConstantItem(constant_index) = value_operand else {
-            return false;
-        };
-        matches!(
-            bytecode_program.constant_items.get(constant_index as usize),
-            Some(ScriptConstant::ArrayItems(array_value))
-                if array_value.find_view().is_list()
-                    && array_value.find_view().count_places() <= MOST_REFILLED_VALUES as usize
-        )
-    }
-
-    /// The array a slot holds given to a routine of the runtime
-    /// (`nphp_empty_list`, `nphp_refill_list` with its other value in rsi),
-    /// which may leave a list of the slot's own there: on to `done_label`
-    /// then, else to what follows.
-    fn emit_list_refill(&mut self, list_slot: u32, routine_address: u64, done_label: CodeLabel) {
-        let other_label = self.code_assembler.create_label();
-        let assembler = &mut self.code_assembler;
-        assembler.emit_compare_byte(find_tag_field(self.slot_base, list_slot), ARRAY_TAG);
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
-        assembler.emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
-        assembler.emit_call_address(routine_address);
-        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
-        assembler.place_label(other_label);
     }
 
     /// Before the copy of an array written in the script (rax its block,

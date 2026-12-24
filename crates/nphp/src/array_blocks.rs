@@ -68,7 +68,7 @@ const MOST_BYTE_ROOM: u32 = 128;
 /// by its index.
 const MOST_SCANNED_PLACES: u32 = 4;
 /// What an array with no key has as its next one.
-const NO_NEXT_KEY: i64 = i64::MIN;
+pub const NO_NEXT_KEY: i64 = i64::MIN;
 /// The bits of a list's next key that are its next place when `[] = ...`
 /// writes there: all but the first, so that [`NO_NEXT_KEY`] is the place
 /// 0 of a list with no element. (A list's next key is never below 0
@@ -77,7 +77,7 @@ pub const NEXT_KEY_BITS: i64 = i64::MAX;
 
 /// The most room of a list that [`ArrayValue::empty_list`] keeps: 1,056
 /// bytes with its header.
-const MOST_KEPT_ROOM: u32 = 64;
+pub const MOST_KEPT_ROOM: u32 = 64;
 /// The most values [`ArrayValue::refill_list`] copies: past them, sharing
 /// the array until it is changed costs less.
 pub const MOST_REFILLED_VALUES: u32 = 8;
@@ -93,6 +93,7 @@ pub const USED_COUNT_OFFSET: usize = 12;
 /// Where the rest of what the compiled code reads is.
 pub const BLOCK_FORM_OFFSET: usize = 5;
 pub const ROOM_COUNT_OFFSET: usize = 16;
+pub const POINTER_PLACE_OFFSET: usize = 20;
 pub const NEXT_KEY_OFFSET: usize = 24;
 
 /// How an array's block starts.
@@ -129,6 +130,7 @@ const _: () = {
     assert!(core::mem::offset_of!(ArrayHeader, used_count) == USED_COUNT_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, block_form) == BLOCK_FORM_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, room_count) == ROOM_COUNT_OFFSET);
+    assert!(core::mem::offset_of!(ArrayHeader, pointer_place) == POINTER_PLACE_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, next_key) == NEXT_KEY_OFFSET);
 };
 
@@ -434,6 +436,18 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn is_list(self) -> bool {
         self.find_header().block_form == LIST_FORM
+    }
+
+    /// Whether it is a list as `[1, 2]` makes one: every place has its
+    /// element, `[] = ...` writes after the last, and the array's own
+    /// pointer is at the first.
+    #[inline(always)]
+    pub fn is_plain_list(self) -> bool {
+        let array_header = self.find_header();
+        array_header.block_form == LIST_FORM
+            && array_header.element_count == array_header.used_count
+            && array_header.pointer_place == 0
+            && array_header.next_key & NEXT_KEY_BITS == i64::from(array_header.used_count)
     }
 
     /// The whole number at a list's place; `None` for anything else.
@@ -1722,10 +1736,7 @@ impl ArrayValue {
         let written_header = written_view.find_header();
         let written_count = written_header.used_count;
         if written_count > MOST_REFILLED_VALUES
-            || written_header.block_form != LIST_FORM
-            || written_header.element_count != written_count
-            || written_header.pointer_place != 0
-            || written_header.next_key & NEXT_KEY_BITS != i64::from(written_count)
+            || !written_view.is_plain_list()
             || self.find_view().find_header().room_count < written_count
             || !self.empty_list()
         {

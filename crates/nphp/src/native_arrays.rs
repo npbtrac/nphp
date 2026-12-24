@@ -10,8 +10,9 @@
 
 use super::*;
 use crate::array_blocks::{
-    ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, BLOCK_FORM_OFFSET, ELEMENT_COUNT_OFFSET, NEXT_KEY_BITS,
-    NEXT_KEY_OFFSET, ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
+    ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, ArrayValue, BLOCK_FORM_OFFSET, ELEMENT_COUNT_OFFSET,
+    MOST_KEPT_ROOM, NEXT_KEY_BITS, NEXT_KEY_OFFSET, NO_NEXT_KEY, POINTER_PLACE_OFFSET,
+    ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
 use crate::native_layout::{NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_SIZE_OFFSET};
@@ -44,6 +45,10 @@ const MOST_WRITTEN_PLACE: i64 = 1 << 24;
 /// next one made there ([`NativeCompiler::emit_item_store`]): the two
 /// smallest sizes of blocks.
 const SWAPPED_BLOCK_SIZE: u8 = 64;
+/// The most values of a list that [`NativeCompiler::emit_list_refill`]
+/// writes itself, and the most it looks at to let go of them.
+const MOST_WRITTEN_VALUES: usize = 4;
+const MOST_SCANNED_VALUES: u8 = 8;
 
 /// A loop whose turn is one step on a list, as
 /// `for (...; $key < <limit>; $key++) { $list[] = $other + $key; }` or
@@ -1295,6 +1300,114 @@ impl NativeCompiler<'_> {
         }
     }
 
+    /// An array written in the script copied into a slot, or a slot
+    /// emptied (`None`), when the slot holds a list of its own: the list
+    /// keeps its room ([`ArrayValue::refill_list`],
+    /// [`ArrayValue::empty_list`]). Done here for a list of few plain
+    /// values; the runtime does the others (rdi the slot's cell, rsi that
+    /// of the array written in the script). On to `done_label` then, else
+    /// to what follows.
+    ///
+    /// [`ArrayValue::refill_list`]: crate::array_blocks::ArrayValue::refill_list
+    /// [`ArrayValue::empty_list`]: crate::array_blocks::ArrayValue::empty_list
+    pub(super) fn emit_list_refill(
+        &mut self,
+        list_slot: u32,
+        written_list: Option<(&ArrayValue, u32)>,
+        done_label: CodeLabel,
+    ) {
+        let cell_field = find_cell_field(self.slot_base, list_slot);
+        let tag_field = find_tag_field(self.slot_base, list_slot);
+        let assembler = &mut self.code_assembler;
+        let other_label = assembler.create_label();
+        let call_label = assembler.create_label();
+        assembler.begin_cold_code();
+        assembler.place_label(call_label);
+        assembler.emit_load_effective(RDI_REGISTER, cell_field);
+        let routine_address = match written_list {
+            Some((_, written_cell)) => {
+                assembler.emit_load_address(RSI_REGISTER, written_cell);
+                NPHP_REFILL_LIST_ADDRESS
+            }
+            None => NPHP_EMPTY_LIST_ADDRESS,
+        };
+        assembler.emit_call_address(routine_address);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
+        assembler.emit_jump(other_label);
+        assembler.end_cold_code();
+        assembler.emit_compare_byte(tag_field, ARRAY_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+        let written_values = match written_list {
+            Some((array_value, _)) => list_plain_values(array_value),
+            None => Some(Vec::new()),
+        };
+        let Some(written_values) = written_values else {
+            assembler.emit_jump(call_label);
+            assembler.place_label(other_label);
+            return;
+        };
+        let written_count = written_values.len() as u32;
+        assembler.emit_load_memory(RAX_REGISTER, cell_field);
+        emit_own_check(assembler, call_label);
+        emit_form_compare(assembler);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+        // Room for the values, and no more than is kept.
+        let room_offset = ROOM_COUNT_OFFSET as u8;
+        assembler.emit_base_operation(LOAD_HALF, RCX_REGISTER, RAX_REGISTER, room_offset);
+        assembler.emit_bytes(&[0x83, 0xE9, written_count as u8]); // sub ecx, imm8
+        assembler.emit_bytes(&[0x83, 0xF9, (MOST_KEPT_ROOM - written_count) as u8]); // cmp ecx, imm8
+        assembler.emit_jump_if(ABOVE_CONDITION, call_label);
+        if written_count == 0 {
+            // The values it has are let go of: plain ones need nothing.
+            let value_label = assembler.create_label();
+            let emptied_label = assembler.create_label();
+            let used_offset = USED_COUNT_OFFSET as u8;
+            assembler.emit_base_operation(LOAD_HALF, RCX_REGISTER, RAX_REGISTER, used_offset);
+            assembler.emit_bytes(&[0x83, 0xF9, MOST_SCANNED_VALUES]); // cmp ecx, imm8
+            assembler.emit_jump_if(ABOVE_CONDITION, call_label);
+            assembler.emit_bytes(&[0xC1, 0xE1, 0x04]); // shl ecx, 4
+            assembler.place_label(value_label);
+            assembler.emit_bytes(&[0x83, 0xE9, ARRAY_ITEM_SIZE as u8]); // sub ecx, 16
+            assembler.emit_jump_if(BELOW_CONDITION, emptied_label);
+            // cmp byte [rax + rcx + 40], imm8
+            const FIRST_TAG_OFFSET: u8 = ARRAY_HEADER_SIZE as u8 + TAG_OFFSET;
+            assembler.emit_bytes(&[0x80, 0x7C, 0x08, FIRST_TAG_OFFSET, TEXT_TAG]);
+            assembler.emit_jump_if(BELOW_CONDITION, value_label);
+            assembler.emit_jump(call_label);
+            assembler.place_label(emptied_label);
+        } else {
+            assembler.emit_base_operation(
+                CONSTANT_HALF,
+                COMPARE_NUMBER,
+                RAX_REGISTER,
+                USED_COUNT_OFFSET as u8,
+            );
+            assembler.emit_bytes(&[0]);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+            for (place_index, &(value_tag, cell_payload)) in written_values.iter().enumerate() {
+                let item_offset = (ARRAY_HEADER_SIZE + ARRAY_ITEM_SIZE * place_index) as u8;
+                emit_word_store(assembler, item_offset, cell_payload as i64);
+                emit_word_store(assembler, item_offset + TAG_OFFSET, i64::from(value_tag));
+            }
+        }
+        // Both counts, the array's own pointer, the next key.
+        const _: () = assert!(USED_COUNT_OFFSET == ELEMENT_COUNT_OFFSET + 4);
+        emit_word_store(
+            assembler,
+            ELEMENT_COUNT_OFFSET as u8,
+            i64::from(written_count) << 32 | i64::from(written_count),
+        );
+        assembler.emit_bytes(&[0xC7, 0x40, POINTER_PLACE_OFFSET as u8, 0, 0, 0, 0]); // mov dword [rax+20], 0
+        let next_key = match written_count {
+            0 => NO_NEXT_KEY,
+            _ => i64::from(written_count),
+        };
+        emit_word_store(assembler, NEXT_KEY_OFFSET as u8, next_key);
+        assembler.emit_jump(done_label);
+        assembler.place_label(other_label);
+    }
+
     /// At the head of a loop of one step on a list: the runtime does its
     /// usual turns at once, and the loop's own code the others, one at a
     /// time (the first one of a list with no room, which makes it). To
@@ -1396,6 +1509,41 @@ impl NativeCompiler<'_> {
         let payload_start = cell_offset as usize;
         let payload_bytes = &self.constant_bytes[payload_start..payload_start + 4];
         u32::from_le_bytes(payload_bytes.try_into().expect("4 bytes"))
+    }
+}
+
+/// The types and the values of a list written in the script that
+/// [`NativeCompiler::emit_list_refill`] writes itself: few and plain.
+fn list_plain_values(array_value: &ArrayValue) -> Option<Vec<(u8, u64)>> {
+    let array_view = array_value.find_view();
+    let value_count = array_view.count_places();
+    if value_count > MOST_WRITTEN_VALUES || !array_view.is_plain_list() {
+        return None;
+    }
+    (0..value_count)
+        .map(|place_index| {
+            Some(
+                match array_view.find_place_value(place_index)?.view_value() {
+                    ValueView::NullValue => (NULL_TAG, 0),
+                    ValueView::BooleanValue(false) => (FALSE_TAG, 0),
+                    ValueView::BooleanValue(true) => (TRUE_TAG, 0),
+                    ValueView::IntegerNumber(whole_number) => (INTEGER_TAG, whole_number as u64),
+                    ValueView::FloatNumber(float_number) => (FLOAT_TAG, float_number.to_bits()),
+                    ValueView::TextBytes(_) | ValueView::ArrayItems(_) => return None,
+                },
+            )
+        })
+        .collect()
+}
+
+/// `mov qword [rax + offset], number`, by rcx when it is a long one.
+fn emit_word_store(assembler: &mut CodeAssembler, block_offset: u8, word_value: i64) {
+    if let Ok(short_value) = i32::try_from(word_value) {
+        assembler.emit_base_operation(CONSTANT_STORE, 0, RAX_REGISTER, block_offset);
+        assembler.emit_bytes(&short_value.to_le_bytes());
+    } else {
+        assembler.emit_load_constant(RCX_REGISTER, word_value);
+        assembler.emit_base_operation(STORE_WORD, RCX_REGISTER, RAX_REGISTER, block_offset);
     }
 }
 

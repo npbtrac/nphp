@@ -934,6 +934,10 @@ What makes calls cheaper since improvement 14.2:
   copied too (since epic 19) when the body changes none of the values it
   gets: its `InlineSite` keeps what a stack trace shows of the call of
   `call_user_func` (`UserCall`);
+- in compiled programs, a list of up to 4 plain values written in the
+  script goes into the room of the list a slot holds, and a copied body's
+  list is emptied at its end, with no call of the runtime
+  (`emit_list_refill`, since epic 19);
 - in interpreter mode, the usual call that is not copied (a function
   that calls itself) takes a frame kept from an earlier call and enters
   it in a few steps (`start_slot_call`), with values from slots or
