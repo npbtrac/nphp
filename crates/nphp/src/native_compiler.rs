@@ -108,13 +108,14 @@ use native_runtime_symbols::{
     NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
     NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS,
     NPHP_REFUSE_COUNT_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
-    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
-    NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
-    NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
-    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
-    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
-    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
-    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
+    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
+    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS,
+    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
+    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
+    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The most values past a function's parameters its frame keeps.
@@ -6249,6 +6250,20 @@ impl NativeCompiler<'_> {
             }
             _ => None,
         };
+        // The places a string made for them is moved to: the string
+        // such a place holds changes places with it there.
+        let swapped_places = instruction_items[copy_index + 1..=move_index].iter().fold(
+            0u64,
+            |swapped_places, fill_step| match *fill_step {
+                CodeInstruction::SetPlace {
+                    source_operand: ValueOperand::SlotValue(_),
+                    place_index,
+                    is_moved: true,
+                    ..
+                } if place_index < 64 => swapped_places | 1 << place_index,
+                _ => swapped_places,
+            },
+        );
         let call_label = self.code_assembler.create_label();
         let assembler = &mut self.code_assembler;
         assembler.emit_compare_byte(kept_tag, ARRAY_TAG);
@@ -6256,7 +6271,11 @@ impl NativeCompiler<'_> {
         if let Some(written_shape) = written_shape {
             self.code_assembler
                 .emit_load_memory(RDX_REGISTER, kept_cell);
-            self.emit_refill_look(written_shape, array_refill.filled_places, call_label);
+            self.emit_refill_look(
+                written_shape,
+                (array_refill.filled_places, swapped_places),
+                call_label,
+            );
             let assembler = &mut self.code_assembler;
             assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDX_REGISTER);
             assembler.emit_load_constant(RCX_REGISTER, i64::from(ARRAY_TAG));

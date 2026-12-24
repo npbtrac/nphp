@@ -642,13 +642,15 @@ impl NativeCompiler<'_> {
     /// ready to be written over (as `nphp_refill_array` leaves it) when
     /// nothing else uses it and it has the written array's header and
     /// keys: the values written in the script are back in their places,
-    /// and the places the program writes next hold no string and no
-    /// array. On to `call_label`, where the runtime looks, for any other
-    /// array. rsi and rdi are used; rax and rdx are as they were.
+    /// and the places the program writes next hold no array, and no
+    /// string but in those of `swapped_places`, where
+    /// [`Self::emit_place_store`] gives the string a place to wait. On to
+    /// `call_label`, where the runtime looks, for any other array. rsi
+    /// and rdi are used; rax and rdx are as they were.
     pub(super) fn emit_refill_look(
         &mut self,
         (place_count, is_list): (u32, bool),
-        filled_places: u64,
+        (filled_places, swapped_places): (u64, u64),
         call_label: CodeLabel,
     ) {
         let assembler = &mut self.code_assembler;
@@ -717,7 +719,16 @@ impl NativeCompiler<'_> {
                 tag_field,
             );
             assembler.emit_bytes(&[TEXT_TAG]);
-            assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, release_label);
+            // A string stays where one is moved to next.
+            let is_swapped = is_filled && swapped_places >> place_index & 1 != 0;
+            assembler.emit_jump_if(
+                if is_swapped {
+                    ABOVE_CONDITION
+                } else {
+                    ABOVE_EQUAL_CONDITION
+                },
+                release_label,
+            );
             assembler.place_label(ready_label);
             assembler.begin_cold_code();
             assembler.place_label(release_label);
@@ -761,7 +772,10 @@ impl NativeCompiler<'_> {
     }
 
     /// The element at a place of an array being made from a template
-    /// ([`CodeInstruction::SetPlace`]), whose value is `null` until then.
+    /// ([`CodeInstruction::SetPlace`]), whose value is `null` until then,
+    /// or the string an earlier turn put there when the array is written
+    /// again ([`Self::emit_refill_look`]): that one changes places with
+    /// the string moved in ([`Self::emit_item_store`]).
     pub(super) fn emit_place_store(
         &mut self,
         bytecode_program: &BytecodeProgram,
@@ -775,7 +789,12 @@ impl NativeCompiler<'_> {
         emit_own_check(&mut self.code_assembler, general_label);
         emit_place_address(&mut self.code_assembler, i64::from(place_index));
         self.emit_source_load(bytecode_program, source_operand, is_moved, general_label);
-        emit_value_store(&mut self.code_assembler);
+        match source_operand {
+            ValueOperand::SlotValue(source_slot) if is_moved => {
+                self.emit_item_store(Some(source_slot));
+            }
+            _ => emit_value_store(&mut self.code_assembler),
+        }
         general_label
     }
 
@@ -1131,18 +1150,43 @@ impl NativeCompiler<'_> {
     /// two smallest blocks: the old one waits in the slot, where the next
     /// string made is written in its block when nothing else uses it, so
     /// a loop that names an element again on each turn asks for no
-    /// memory. A longer string is let go of at once, as it was.
+    /// memory. A longer string is let go of at once, as it was. A string
+    /// that is not moved, over a string, is the runtime's to store or to
+    /// write into the element's block (`nphp_replace_text`).
     fn emit_item_store(&mut self, moved_slot: Option<u32>) {
         let slot_base = self.slot_base;
         let assembler = &mut self.code_assembler;
         let release_label = assembler.create_label();
         let store_label = assembler.create_label();
+        let done_label = assembler.create_label();
         emit_tag_compare(assembler, RDX_REGISTER, TEXT_TAG);
         assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, release_label);
         assembler.place_label(store_label);
         emit_value_store(assembler);
+        assembler.place_label(done_label);
         assembler.begin_cold_code();
         assembler.place_label(release_label);
+        if moved_slot.is_none() {
+            let plain_label = assembler.create_label();
+            assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, imm8
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, plain_label);
+            emit_tag_compare(assembler, RDX_REGISTER, TEXT_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, plain_label);
+            for register_code in [RAX_REGISTER, RCX_REGISTER, RDX_REGISTER, RDX_REGISTER] {
+                assembler.emit_push(register_code);
+            }
+            assembler.emit_register_operation(MOV_OPCODE, RDI_REGISTER, RDX_REGISTER);
+            assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
+            assembler.emit_call_address(NPHP_REPLACE_TEXT_ADDRESS);
+            // The pops leave the flags as they are.
+            assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+            for register_code in [RDX_REGISTER, RDX_REGISTER, RCX_REGISTER, RAX_REGISTER] {
+                assembler.emit_pop(register_code);
+            }
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
+            assembler.emit_jump(store_label);
+            assembler.place_label(plain_label);
+        }
         if let Some(moved_slot) = moved_slot {
             let plain_label = assembler.create_label();
             assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, imm8

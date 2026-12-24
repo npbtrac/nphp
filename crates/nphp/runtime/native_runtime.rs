@@ -118,6 +118,64 @@ unsafe fn write_item(target_cell: *mut ValueCell, item_value: ItemValue) {
     }
 }
 
+/// The largest block of an element's string that the string of a
+/// variable is written into ([`nphp_replace_text`]): the two smallest
+/// sizes of blocks.
+const MOST_WRITTEN_OVER: u64 = 64;
+
+/// Before the string at `new_block`, which the program has just counted
+/// one use more of, is stored in the element at `element_cell`, which
+/// holds a string: 1 when the element is done, 0 when it holds nothing
+/// any more and the program stores the string.
+///
+/// A short string that the variable alone holds is written into the
+/// block of the element's string, when nothing else uses that and it is
+/// the size a new one would be: the use just counted is taken back, so
+/// the variable's string stays its own, and the next string made for the
+/// variable is written where this one is. A loop that keeps what it
+/// makes in a variable and in an element then asks for no memory, where
+/// sharing the string frees a block and takes another on each turn. The
+/// element's block is not given back, as it would be if the string were
+/// shared: no more memory than before the statement, but not less.
+///
+/// It stands with [`nphp_release_cell`] in the program's file, whose
+/// place it takes: few scripts reach it, and code that is used far from
+/// the rest has Linux map 64 KiB more of the file.
+///
+/// # Safety
+/// `element_cell` is a cell with a string, and `new_block` a live block.
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.nphp_release_cell")]
+pub unsafe extern "C" fn nphp_replace_text(
+    element_cell: *mut ValueCell,
+    new_block: *mut TextBlock,
+) -> u64 {
+    // Safety: the caller's promise; a block used once is the element's
+    // alone, and never the new one, which has two uses.
+    unsafe {
+        let old_block = (*element_cell).cell_payload as *mut TextBlock;
+        if (*new_block).reference_count == 2
+            && (*old_block).reference_count == 1
+            && (*old_block).block_size <= MOST_WRITTEN_OVER
+        {
+            let new_length = (*new_block).text_length;
+            let reused_block = text_heap::reuse_text(find_heap_state(), old_block, new_length);
+            if !reused_block.is_null() {
+                runtime_support::copy_text_part(
+                    text_heap::find_text_bytes(reused_block),
+                    text_heap::find_text_bytes(new_block),
+                    new_length as usize,
+                );
+                (*new_block).reference_count = 1;
+                return 1;
+            }
+        }
+        release_value(element_cell);
+        (*element_cell).cell_tag = u64::from(UNSET_TAG);
+        0
+    }
+}
+
 /// Lets go of the value in a cell (a string may be freed) and leaves the
 /// cell with no value.
 ///
@@ -1243,6 +1301,10 @@ pub unsafe extern "C" fn nphp_find_written_item(
             (*text_block).text_length as usize,
         );
         let array_view = ArrayView::from_address(block_address);
+        // No string is a key of a list, or of a table of whole numbers.
+        if array_view.lacks_text_keys() {
+            return 0;
+        }
         let Some(place_index) = array_view.find_key_place(ArrayKey::TextKey(key_bytes)) else {
             return 0;
         };

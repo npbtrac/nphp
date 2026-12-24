@@ -1169,7 +1169,20 @@ What makes finding by name fast (improvement 15.1):
   element again on each turn asks for no memory for it. The old
   string, 22 bytes at most in interpreter mode and in a block of 64
   bytes at most in a compiled program, is held until then, where it
-  was freed at once; a longer one is freed at once as before;
+  was freed at once; a longer one is freed at once as before. The
+  same happens in an array that is written again (`$form = ['name' =>
+  'n' . $number]`; `refill_slot_array`, and `emit_place_store` in
+  compiled programs; since improvement 18.2's eleventh round);
+- in compiled programs, a short string that a variable alone holds,
+  stored in an element whose own string is in a block of the same size
+  (64 bytes at most) that nothing else uses, is written into that
+  block and not shared (`nphp_replace_text`; since improvement 18.2's
+  eleventh round): the variable's string stays its own, so the next
+  one made for it is written where it is, and a loop that keeps what
+  it makes in a variable and in an element asks for no memory. The
+  element's block is not given back, as it is when the string is
+  shared: the program holds what it held before the statement, never
+  more, where PHP holds one block less;
 - in compiled programs, `__FILE__` and `__DIR__` are not copied into a
   variable that holds them already, and `===` or `!==` of one with a
   variable is one call (`emit_place_compare`);

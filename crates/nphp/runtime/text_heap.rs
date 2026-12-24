@@ -295,19 +295,22 @@ pub unsafe fn reuse_text(
             return text_block;
         }
         // Longer or shorter than the string it replaces: hard for the
-        // processor to guess in a loop, so both are one way.
+        // processor to guess in a loop, so both are one way. The bytes
+        // are counted as a block's are when it is taken and given back:
+        // with one comparison each while the heap holds no more than
+        // was counted ahead.
         let added_length = text_length.saturating_sub(old_length);
         if added_length > MAX_TEXT_TOTAL - heap_state.live_bytes {
             return core::ptr::null_mut();
         }
         #[cfg(nphp_runtime)]
-        if !crate::script_memory::check_memory(added_length) && added_length > 0 {
+        if !crate::script_memory::check_block_memory(added_length) {
             return core::ptr::null_mut();
         }
         (*text_block).text_length = text_length;
         heap_state.live_bytes = heap_state.live_bytes - old_length + text_length;
         #[cfg(nphp_runtime)]
-        crate::script_memory::update_stack_limit();
+        crate::script_memory::lower_block_memory();
         text_block
     }
 }

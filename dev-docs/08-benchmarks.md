@@ -75,7 +75,8 @@ it, on the i5-10400: over both its time limits. Improvements 18.1
 (#231) and 18.2 (#240) were measured on another machine (the Xeon, see
 their rounds below): after 18.2's tenth round the script takes 543 ms
 interpreted (47.5% of PHP's 1,143 ms there) and 266 ms compiled
-(23.2%), below both limits; this table's row waits for a run on the
+(23.2%), and after its eleventh 533 ms (46.6%) and 252 ms (22.0%),
+below both limits; this table's row waits for a run on the
 i5-10400. The nearest of the others is `include` compiled, at 9.8%
 of PHP's memory against 10%; in CI's image PHP holds more (about 24,700
 KiB), so there every limit has more room. Measured by
@@ -1320,14 +1321,119 @@ and nphp's loop has one place where it chooses the next step. A build
 that gives each step its own (`-tail-dup-pred-size`) was tried, and
 moved no part by more than the runs' spread: it is not in.
 
-Next: room for the four that are within the runs' spread
-(`array-literals.php` and `item-counts.php` interpreted,
-`table-labels.php` compiled, the whole script compiled). Interpreted
-`array-literals.php` spends a third of its turn filling the three
-arrays it writes (`refill_slot_array`, 663 instructions); compiled
-`table-labels.php` a quarter of its turn taking and giving back the
-block of the string it makes (`take_joined_block`, `allocate_block`,
-`nphp_release_cell`: 130 of 726).
+What CI measured for the tenth round: **43.3% interpreted and 23.6%
+compiled, all four checks passing** for the first time. PHP took 1,446
+ms there in that run (965 to 1,533 ms in the four runs before), and one
+of the three compiled rounds was at 24.8%: the eleventh round is for
+that room.
+
+#### Improvement 18.2 (#240), eleventh round: a string takes the place of the one an element held, with no memory asked for
+
+Measured on Dec 24, 2026 on the same machine (the Xeon, PHP 8.5.13 as
+`php -n`, 10 rounds, in turn). "Before" is the tenth round's table.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-literals.php` | 203 ms, 24,306 KiB | 99.5 ms (49.1%), 2,042 KiB | 92.9 ms (45.8%), 2,046 KiB (8.4%) | 37.0 ms (18.3%), 224 KiB | 31.7 ms (15.7%), 224 KiB (0.9%) |
+| `list-items.php` | 208 ms, 24,308 KiB | 43.2 ms (20.8%), 1,944 KiB | 43.0 ms (20.7%), 1,948 KiB (8.0%) | 22.5 ms (10.8%), 208 KiB | 22.8 ms (11.0%), 218 KiB (0.9%) |
+| `table-labels.php` | 159 ms, 24,390 KiB | 73.9 ms (46.7%), 2,104 KiB | 74.4 ms (46.7%), 2,110 KiB (8.7%) | 38.5 ms (24.3%), 214 KiB | 36.7 ms (23.0%), 218 KiB (0.9%) |
+| `nested-arrays.php` | 179 ms, 24,308 KiB | 83.4 ms (46.6%), 1,968 KiB | 82.6 ms (46.1%), 1,982 KiB (8.2%) | 40.2 ms (22.5%), 222 KiB | 40.0 ms (22.3%), 230 KiB (0.9%) |
+| `key-checks.php` | 139 ms, 24,374 KiB | 62.0 ms (44.5%), 1,974 KiB | 62.1 ms (44.6%), 1,984 KiB (8.1%) | 24.2 ms (17.3%), 210 KiB | 23.0 ms (16.5%), 212 KiB (0.9%) |
+| `text-offsets.php` | 222 ms, 24,338 KiB | 91.1 ms (41.5%), 2,016 KiB | 91.4 ms (41.2%), 2,092 KiB (8.6%) | 41.1 ms (18.8%), 208 KiB | 40.8 ms (18.4%), 210 KiB (0.9%) |
+| `item-counts.php` | 90.6 ms, 24,368 KiB | 43.0 ms (47.6%), 1,968 KiB | 43.1 ms (47.6%), 1,980 KiB (8.1%) | 16.3 ms (18.0%), 424 KiB | 16.3 ms (18.0%), 424 KiB (1.7%) |
+| `script-epic-18.php` | 1,144 ms, 24,480 KiB | 543 ms (47.5%), 2,202 KiB | 533 ms (46.6%), 2,204 KiB (9.0%) | 266 ms (23.2%), 492 KiB | 252 ms (22.0%), 500 KiB (2.0%) |
+
+**Every part and the whole script are below their goals, in both
+modes.** Runs of ten move a part by 1 to 2 points, so three are **not
+counted as met** yet: interpreted `item-counts.php` (47.4% to 47.8% in
+five runs; this round did not change it), compiled `table-labels.php`
+(22.8% to 23.3% in six runs, 24.1% to 24.4% before), and compiled
+`nested-arrays.php` (22.3% to 22.7%). The others have 3 points or more:
+interpreted, the whole script (46.6%), `array-literals.php` (45.8%),
+`nested-arrays.php`, `table-labels.php`, `key-checks.php`,
+`text-offsets.php` and `list-items.php`; compiled, the whole script
+(22.0%), and every part but the two named. Every memory goal is met.
+The memory of each part moved by 14 KiB at most, less than two runs of
+one build differ by, but for interpreted `text-offsets.php`, which
+reads 76 KiB more (2,092 KiB, 8.6% of PHP's): where nphp's own code
+lies in its file changes with each build, and Linux maps 64 KiB of the
+file around each page that is used (`list-items.php` read 68 KiB more
+and `key-checks.php` 70 KiB less after the tenth round, the same way).
+
+What the round did:
+
+- **An array written again changes its string for the new one**
+  (`$form = array($number, 'name' => 'n' . $number)`, both modes): the
+  short string the place held from the turn before waits in the
+  temporary slot the new one was made in, and the next string made
+  there is written over it. It was freed, and a block taken for the
+  next one, on every turn. The same as an element written by its key
+  does since the third round (`swap_moved_text`, `emit_item_store`).
+  A longer string (above 22 bytes interpreted, a block above 64 bytes
+  compiled) is freed at once, as before.
+- **A short string kept in a variable and stored in an element is
+  written into the element's own block** (`$text = 'label ' .
+  $number; $labels[$key] = $text;`, compiled programs,
+  `nphp_replace_text`): when the variable alone holds the string, and
+  the element holds a string of its own in a block of the same size
+  (64 bytes at most). The variable's string stays its own, so the next
+  one made for it is written where it is. Sharing the string, as
+  before and as PHP does, freed the element's block and took another
+  for the variable on each turn. **The price is memory in one case:**
+  the element keeps its block, where sharing gave it back; a program
+  that stores one string in many elements that each held a short
+  string of their own holds those blocks after, as it did before the
+  statement, and never more. A string written in the script, a string
+  something else holds, and a longer one are shared as before.
+- **A string made again with another length in the block it has is
+  counted as a block is** (compiled programs, `reuse_text`): one
+  comparison against the bytes counted ahead, where it looked at the
+  whole limit and worked the stack's limit out again each time.
+- **A string written in the script is not looked for in an array with
+  no string for a key** (`$numbers['none'] ?? ...`, compiled programs),
+  as interpreter mode does since the tenth round.
+
+`nphp_replace_text` stands next to `nphp_release_cell` in a compiled
+program's file (`link_section`). Few scripts reach it, so the list of
+used functions put it far from the rest, and Linux maps 64 KiB of a
+file around each page that is used: `table-labels.php` read 280 KiB
+with it there, 218 KiB where it is now.
+
+Instructions a turn, as above, after the round:
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-literals.php` | 4,264 | 2,076 (48.7%) | 1,984 (46.5%) | 829 (19.4%) | 694 (16.3%) |
+| `item-counts.php` | 2,079 | 843 (40.6%) | 843 (40.6%) | 266 (12.8%) | 266 (12.8%) |
+| `key-checks.php` | 2,742 | 1,270 (46.3%) | 1,270 (46.3%) | 529 (19.3%) | 506 (18.4%) |
+| `list-items.php` | 4,056 | 950 (23.4%) | 950 (23.4%) | 521 (12.8%) | 521 (12.8%) |
+| `nested-arrays.php` | 3,582 | 1,849 (51.6%) | 1,848 (51.6%) | 789 (22.0%) | 789 (22.0%) |
+| `table-labels.php` | 3,256 | 1,348 (41.4%) | 1,386 (42.6%) | 726 (22.3%) | 670 (20.6%) |
+| `text-offsets.php` | 4,526 | 1,990 (44.0%) | 1,992 (44.0%) | 934 (20.6%) | 918 (20.3%) |
+| `script-epic-18.php` | 17,717 | 9,630 (54.4%) | 9,504 (53.6%) | 4,233 (23.9%) | 4,064 (22.9%) |
+
+Interpreted `table-labels.php` runs 38 instructions more a turn with
+no change to its code: the profile nphp is built with was written
+again, with this round's test script in it, and the build made other
+choices. Its time did not move (73.9 and 74.4 ms).
+
+Tried and left out: `if ($list) { $total++; }` as one step with no
+jump, and the place a key was last found at for tables written in the
+script, both in interpreter mode. Neither took time off
+`item-counts.php` or `array-literals.php` (the first added 1.7 ms to
+`item-counts.php`).
+
+Next: compiled `table-labels.php` and `nested-arrays.php`, and
+interpreted `item-counts.php`, are the three within the runs' spread
+of their goals. Compiled `table-labels.php` spends a third of its turn
+making its two strings (`nphp_join_number` and what it calls, 237
+instructions of 670: a number with another count of digits than the
+one before goes the long way, 0.6 times a turn); compiled
+`nested-arrays.php` a fifth freeing the three arrays it makes on each
+turn (`release_block`, 154 of 789). Interpreted `item-counts.php`
+takes 47.6% of PHP's time for 40.6% of its instructions: its turn
+chooses one of three arrays by a random number, and the choice is hard
+for the processor to guess.
 
 What story 2 of epic 18 changed elsewhere, one build against the other in
 turn (15 runs each): a value may now be an array, so every place that
@@ -1546,14 +1652,15 @@ bring to every script.
    where each of epic 17's lines costs a step: its loop is left for the
    loop of numbers only where a turn starts.
 1. **Arrays** (improvement 18.1, #231): every part is below its time
-   goal in both modes since improvement 18.2's tenth round, four of
-   them by less than the runs' spread (interpreted `array-literals.php`
-   and `item-counts.php`, compiled `table-labels.php`, and the whole
-   script compiled); and
-   `script-epic-18.php` (47.5% interpreted and 23.2% compiled after
-   improvement 18.2's tenth round, on the Xeon: below both limits, by
-   less than three points; 50.7% and 23.2% after its ninth, which CI
-   measured at 51.3% and 23.6%; 51.4% and 27.6% after its eighth, which
+   goal in both modes since improvement 18.2's tenth round, three of
+   them by less than the runs' spread after its eleventh (interpreted
+   `item-counts.php`, compiled `table-labels.php` and
+   `nested-arrays.php`); and
+   `script-epic-18.php` (46.6% interpreted and 22.0% compiled after
+   improvement 18.2's eleventh round, on the Xeon: below both limits by
+   three points or more; 47.5% and 23.2% after its tenth, which CI
+   measured at 43.3% and 23.6%, with every check passing; 50.7% and
+   23.2% after its ninth, which CI measured at 51.3% and 23.6%; 51.4% and 27.6% after its eighth, which
    CI measured at 51.5% and 28.5%; 53.4% and
    37.2% after its seventh round, 57.0% and
    36.8% after its sixth, 63.0% and

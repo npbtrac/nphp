@@ -1106,7 +1106,19 @@ fn refill_slot_array(
                 let source_cell = &mut slot_cells[usize::from(source_slot)];
                 let filled_item = &mut kept_items[usize::from(place_index)];
                 if is_moved && !matches!(source_cell, ScriptValue::IntegerNumber(_)) {
-                    *filled_item = core::mem::replace(source_cell, ScriptValue::NoValue);
+                    // A string made for the place changes places with
+                    // the short one an earlier turn left there, which
+                    // waits in the temporary slot for the next string
+                    // made there, as where an element is written
+                    // (`swap_moved_text`).
+                    if let (ScriptValue::TextString(held_text), ScriptValue::TextString(_)) =
+                        (&*filled_item, &*source_cell)
+                        && held_text.is_short_text()
+                    {
+                        core::mem::swap(filled_item, source_cell);
+                    } else {
+                        *filled_item = core::mem::replace(source_cell, ScriptValue::NoValue);
+                    }
                 } else {
                     write_value_over(filled_item, source_cell);
                 }
