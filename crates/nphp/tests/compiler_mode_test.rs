@@ -895,11 +895,18 @@ fn keep_small_program() {
         // string's key found where one like it was last found, for a
         // join with a number over the string it replaces and for a
         // table of a few whole-number keys, each beside the longer way
-        // it had (2.9 KB; 223.4 KB in all).
+        // it had (2.9 KB; 223.4 KB in all). The rounds after it and
+        // epic 18, story 3 bring it to 224.5 KB; the story's changed
+        // copy written over the array a variable holds, and its lists
+        // of whole numbers compared eight places at a time, add 2.8 KB
+        // (227.3 KB in all), of which this script runs none. PHP's rules
+        // for when an array is a list, by which `$list[] = ...` takes
+        // PHP's key after elements were taken out, add 1.4 KB (228.7 KB
+        // in all).
         // Epic 19 adds arguments by name to stack traces (4 KB), and gives
         // the reports one copy of the code that writes their bytes, which
         // takes 9 KB away.
-        program_bytes.len() < 225 * 1024,
+        program_bytes.len() < 229 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -941,7 +948,10 @@ fn keep_small_program() {
         // Improvement 18.2's eighth round adds its routines, named above
         // (6.3 KB), which this script never runs either; its ninth
         // round adds those named above too (2.9 KB; 370.6 KB in all).
-        memory_total < 373 * 1024,
+        // Epic 18, story 3 adds its code named above (371.6 KB with
+        // the rounds before it, then 2.8 KB; 374.4 KB in all): address
+        // space again, of pages this script never reads.
+        memory_total < 376 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

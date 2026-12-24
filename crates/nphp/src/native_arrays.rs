@@ -11,8 +11,8 @@
 use super::*;
 use crate::array_blocks::{
     ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, ArrayValue, BLOCK_FORM_OFFSET, ELEMENT_COUNT_OFFSET,
-    MOST_KEPT_ROOM, NEXT_KEY_BITS, NEXT_KEY_OFFSET, NO_NEXT_KEY, POINTER_PLACE_OFFSET,
-    ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
+    KEY_MARKS_OFFSET, MOST_KEPT_ROOM, NEXT_KEY_BITS, NEXT_KEY_OFFSET, NO_NEXT_KEY,
+    POINTER_PLACE_OFFSET, ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
 use crate::native_layout::{NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_SIZE_OFFSET};
@@ -654,10 +654,11 @@ impl NativeCompiler<'_> {
     /// and rdi are used; rax and rdx are as they were.
     pub(super) fn emit_refill_look(
         &mut self,
-        (place_count, is_list): (u32, bool),
+        (place_count, list_marks): (u32, Option<u8>),
         (filled_places, swapped_places): (u64, u64),
         call_label: CodeLabel,
     ) {
+        let is_list = list_marks.is_some();
         let assembler = &mut self.code_assembler;
         let item_field =
             |place_index: u32| ARRAY_HEADER_SIZE as u32 + ARRAY_ITEM_SIZE as u32 * place_index;
@@ -667,14 +668,22 @@ impl NativeCompiler<'_> {
         emit_block_operation(assembler, CONSTANT_HALF, COMPARE_NUMBER, RDX_REGISTER, 0);
         assembler.emit_bytes(&[1]);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
-        emit_block_operation(
-            assembler,
-            CONSTANT_BYTE,
-            COMPARE_NUMBER,
-            RDX_REGISTER,
-            BLOCK_FORM_OFFSET as u32,
-        );
-        assembler.emit_bytes(&[if is_list { LIST_FORM } else { WRITTEN_FORM }]);
+        if let Some(list_marks) = list_marks {
+            // A list's kind, form and marks, which hold the room PHP has
+            // for it: those of the written one.
+            const _: () = assert!(BLOCK_FORM_OFFSET == 5);
+            // cmp dword [rdx+4], imm32
+            assembler.emit_bytes(&[0x81, 0x7A, 0x04, ARRAY_KIND, LIST_FORM, list_marks, 0]);
+        } else {
+            emit_block_operation(
+                assembler,
+                CONSTANT_BYTE,
+                COMPARE_NUMBER,
+                RDX_REGISTER,
+                BLOCK_FORM_OFFSET as u32,
+            );
+            assembler.emit_bytes(&[WRITTEN_FORM]);
+        }
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
         // Its counts, its room and pointer, its next key; a table's keys
         // and their hashes, two at a time.
@@ -1391,7 +1400,9 @@ impl NativeCompiler<'_> {
                 emit_word_store(assembler, item_offset + TAG_OFFSET, i64::from(value_tag));
             }
         }
-        // Both counts, the array's own pointer, the next key.
+        // Both counts, the array's own pointer, the next key, and the room
+        // PHP has for a new array (no more kept of the old one's).
+        assembler.emit_bytes(&[0xC6, 0x40, KEY_MARKS_OFFSET as u8, 0]); // mov byte [rax+6], 0
         const _: () = assert!(USED_COUNT_OFFSET == ELEMENT_COUNT_OFFSET + 4);
         emit_word_store(
             assembler,
@@ -1429,6 +1440,10 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_register_operation(MOV_OPCODE, RDI_REGISTER, RAX_REGISTER);
         assembler.emit_call_address(NPHP_REMOVE_OWN_ITEM_ADDRESS);
+        // Not done where the array may move: the runtime does it then,
+        // with the place that holds the array.
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
     }
 
     /// `++`, `--`, `+=` and `-=` where the element at rdx and the source are
