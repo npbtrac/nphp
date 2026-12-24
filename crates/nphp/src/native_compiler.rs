@@ -6334,8 +6334,11 @@ impl NativeCompiler<'_> {
                     Some(ScriptConstant::ArrayItems(array_value)) => {
                         let array_view = array_value.find_view();
                         let place_count = array_view.count_elements() as u32;
-                        (place_count <= MOST_LOOKED_PLACES)
-                            .then_some((place_count, array_view.is_list()))
+                        (place_count <= MOST_LOOKED_PLACES && array_view.is_filled_whole())
+                            .then_some((
+                                place_count,
+                                array_view.is_list().then(|| array_view.find_key_marks()),
+                            ))
                     }
                     _ => None,
                 }
@@ -8006,15 +8009,18 @@ impl NativeCompiler<'_> {
     /// or changes (its use count is [`UNCOUNTED_USES`]); gives its offset.
     fn add_static_array(&mut self, array_view: ArrayView<'_>) -> u32 {
         let element_count = array_view.count_elements() as u32;
+        // A list written with keys past its next place (`[2 => 'a']`)
+        // has places with no element before them, as PHP's has.
+        let place_count = array_view.count_places() as u32;
         // (tag, payload) of each value; those of a block are offsets.
         let mut cell_items: Vec<(u8, u64)> = Vec::new();
         let mut key_items: Vec<(u32, u64)> = Vec::new();
-        let mut place_index = 0;
-        while let Some(found_index) = array_view.find_next_place(place_index) {
-            place_index = found_index + 1;
-            let item_value = array_view
-                .find_place_value(found_index)
-                .map_or(ValueView::NullValue, |item_value| item_value.view_value());
+        for found_index in 0..place_count as usize {
+            let Some(item_value) = array_view.find_place_value(found_index) else {
+                cell_items.push((UNSET_TAG, 0));
+                continue;
+            };
+            let item_value = item_value.view_value();
             cell_items.push(match item_value {
                 ValueView::NullValue => (NULL_TAG, 0),
                 ValueView::BooleanValue(false) => (FALSE_TAG, 0),
@@ -8046,8 +8052,13 @@ impl NativeCompiler<'_> {
         } else {
             WRITTEN_FORM
         };
-        self.add_constant(&[ARRAY_KIND, block_form, 0, 0]);
-        for header_number in [element_count, element_count, element_count, 0] {
+        let key_marks = if array_view.is_list() {
+            array_view.find_key_marks()
+        } else {
+            0
+        };
+        self.add_constant(&[ARRAY_KIND, block_form, key_marks, 0]);
+        for header_number in [element_count, place_count, place_count, 0] {
             self.add_constant(&header_number.to_le_bytes());
         }
         self.add_constant(&array_view.find_next_key().to_le_bytes());

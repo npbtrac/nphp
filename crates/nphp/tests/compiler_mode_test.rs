@@ -899,8 +899,11 @@ fn keep_small_program() {
         // epic 18, story 3 bring it to 224.5 KB; the story's changed
         // copy written over the array a variable holds, and its lists
         // of whole numbers compared eight places at a time, add 2.8 KB
-        // (227.3 KB in all), of which this script runs none.
-        program_bytes.len() < 228 * 1024,
+        // (227.3 KB in all), of which this script runs none. PHP's rules
+        // for when an array is a list, by which `$list[] = ...` takes
+        // PHP's key after elements were taken out, add 1.4 KB (228.7 KB
+        // in all).
+        program_bytes.len() < 229 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );

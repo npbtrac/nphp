@@ -244,9 +244,10 @@ pub enum CodeInstruction {
     PathKey {
         key_operand: Option<ValueOperand>,
     },
-    /// `target = []`, with room for `element_count` elements, by keys of
-    /// their own when `has_keys`: what [`CodeInstruction::AddElement`]
-    /// adds to.
+    /// `target = []`, with room for `element_count` elements: a table
+    /// when `has_keys` (one of the keys written is a string that is no
+    /// whole number), a list to start with otherwise, as PHP's array is.
+    /// What [`CodeInstruction::AddElement`] adds to.
     StartArray {
         target_slot: u32,
         element_count: u32,
@@ -4689,13 +4690,12 @@ impl BlockCompiler {
             );
             return;
         }
+        let has_keys = self.has_text_key(element_items);
         self.emit_instruction(
             CodeInstruction::StartArray {
                 target_slot: array_slot,
                 element_count: element_items.len() as u32,
-                has_keys: element_items
-                    .iter()
-                    .any(|array_element| array_element.key_value.is_some()),
+                has_keys,
             },
             create_place(line_number, [0, 0]),
         );
@@ -4742,9 +4742,7 @@ impl BlockCompiler {
         {
             return None;
         }
-        let has_keys = element_items
-            .iter()
-            .any(|array_element| array_element.key_value.is_some());
+        let has_keys = self.has_text_key(element_items);
         let mut array_value = ArrayValue::create_with_room(has_keys, element_items.len())?;
         let mut written_places = Vec::with_capacity(element_items.len());
         for (element_index, array_element) in element_items.iter().enumerate() {
@@ -4761,6 +4759,11 @@ impl BlockCompiler {
             if array_value.find_view().count_elements() != element_index + 1 {
                 return None;
             }
+        }
+        // The values go to the places in the order they are written in:
+        // not so in a list with a key past its next place.
+        if !array_value.find_view().is_filled_whole() {
+            return None;
         }
         Some((ScriptConstant::ArrayItems(array_value), written_places))
     }
@@ -4836,6 +4839,31 @@ impl BlockCompiler {
         }
     }
 
+    /// Whether a key written in an array literal is a string that is no
+    /// whole number: the array is then a table from its first element,
+    /// as PHP's is. With no such key it starts as a list, and stays one
+    /// while its keys keep it one (`[0 => 'a', 1 => 'b']`, `[5 => 'a']`),
+    /// which is what PHP's array is too: what `$list[] = ...` takes as its
+    /// key after elements were taken out depends on it.
+    fn has_text_key(&mut self, element_items: &[ArrayElement]) -> bool {
+        element_items.iter().any(|array_element| {
+            let Some(key_value) = &array_element.key_value else {
+                return false;
+            };
+            let Some(key_constant) = self.fold_array(key_value) else {
+                return false;
+            };
+            matches!(
+                find_array_key(
+                    view_constant(&key_constant),
+                    KeyUse::PlainKey,
+                    &NoticeList::default()
+                ),
+                Ok(ArrayKey::TextKey(_))
+            )
+        })
+    }
+
     /// An array whose keys and values are all written in the script, made
     /// now; `None` when one isn't, or gives a warning or an error where it
     /// runs.
@@ -4876,9 +4904,7 @@ impl BlockCompiler {
         }) {
             return None;
         }
-        let has_keys = element_items
-            .iter()
-            .any(|array_element| array_element.key_value.is_some());
+        let has_keys = self.has_text_key(element_items);
         let mut array_value = ArrayValue::create_with_room(has_keys, element_items.len())?;
         for array_element in element_items {
             let key_constant = match &array_element.key_value {

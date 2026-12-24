@@ -75,6 +75,17 @@ const NO_NEXT_KEY: i64 = i64::MIN;
 /// otherwise.)
 pub const NEXT_KEY_BITS: i64 = i64::MAX;
 
+/// Where a list's [`ArrayHeader::key_marks`] keep the room PHP's own
+/// array had when the list was last made shorter, as a power of two
+/// ([`find_php_room`]); 0 for a list that never was, and for one that
+/// never had more than the room of PHP's smallest array.
+const KEPT_ROOM_SHIFT: u8 = 1;
+/// The room of PHP's smallest array.
+const FIRST_PHP_ROOM: u64 = 8;
+/// The first whole-number key that makes a table of an array with no
+/// element: the keys below it have a place in PHP's smallest array.
+const FIRST_PHP_KEY: i64 = FIRST_PHP_ROOM as i64;
+
 /// The most room of a list that [`ArrayValue::empty_list`] keeps: 1,056
 /// bytes with its header.
 const MOST_KEPT_ROOM: u32 = 64;
@@ -421,6 +432,56 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn count_places(self) -> usize {
         self.find_header().used_count as usize
+    }
+
+    /// Whether the array is a list with an element in each of its places,
+    /// whose next key is its next place, and for which PHP has no more
+    /// room than such a list takes: what adding its elements one by one
+    /// to a new array makes.
+    pub fn is_plain_list(self) -> bool {
+        let array_header = self.find_header();
+        let used_count = array_header.used_count;
+        array_header.block_form == LIST_FORM
+            && used_count != 0
+            && array_header.element_count == used_count
+            && array_header.next_key == i64::from(used_count)
+            && find_php_room(array_header)
+                == u64::from(used_count)
+                    .next_power_of_two()
+                    .max(FIRST_PHP_ROOM)
+    }
+
+    /// What a list's header keeps of the room PHP has for it
+    /// ([`find_php_room`]): a compiled program writes it in the block of
+    /// an array written in the script.
+    pub fn find_key_marks(self) -> u8 {
+        self.find_header().key_marks
+    }
+
+    /// Whether each place of the array holds an element: none was taken
+    /// out, and no key of a list is past its next place.
+    pub fn is_filled_whole(self) -> bool {
+        let array_header = self.find_header();
+        array_header.element_count == array_header.used_count
+    }
+
+    /// Whether the array has no element and is as a new one but for its
+    /// next key: a list for which PHP has the room of a new array.
+    pub fn is_new_empty(self) -> bool {
+        let array_header = self.find_header();
+        array_header.element_count == 0
+            && array_header.block_form == LIST_FORM
+            && array_header.key_marks == 0
+    }
+
+    /// A new array with no element that keeps this one's next key: PHP's
+    /// copy of an array with no element (`zend_array_dup`). `None` past a
+    /// memory limit.
+    pub fn renew_empty(self) -> Option<ArrayValue> {
+        let new_array = ArrayValue::create_first_room(false)?;
+        // Safety: the header of an array of ours.
+        unsafe { (*new_array.header_address.as_ptr()).next_key = self.find_header().next_key };
+        Some(new_array)
     }
 
     /// The key `$list[] = ...` takes, as an array's header has it.
@@ -1626,13 +1687,20 @@ impl ArrayValue {
         let room_count = room_count as u32;
         let block_size = find_block_size(is_table, room_count);
         let header_address = NonNull::new(allocate_bytes(block_size) as *mut ArrayHeader)?;
+        // PHP's array for a list written with this many elements has
+        // room for them from the start ([`find_php_room`]).
+        let key_marks = if is_table || u64::from(room_count) <= FIRST_PHP_ROOM {
+            0
+        } else {
+            (room_count.next_power_of_two().trailing_zeros() as u8) << KEPT_ROOM_SHIFT
+        };
         // Safety: the block is ours, and as large as asked.
         unsafe {
             header_address.write(ArrayHeader {
                 use_count: 1,
                 block_kind: ARRAY_KIND,
                 block_form: if is_table { TABLE_FORM } else { LIST_FORM },
-                key_marks: 0,
+                key_marks,
                 collector_marks: 0,
                 element_count: 0,
                 used_count: 0,
@@ -1706,6 +1774,8 @@ impl ArrayValue {
             (*array_header).used_count = 0;
             (*array_header).pointer_place = 0;
             (*array_header).next_key = NO_NEXT_KEY;
+            // A new array, to PHP: with the room of one.
+            (*array_header).key_marks = 0;
             let item_start = self.find_view().find_items();
             for place_index in 0..used_count {
                 let item_address = item_start.add(place_index);
@@ -1781,6 +1851,9 @@ impl ArrayValue {
         let used_count = own_header.used_count as usize;
         if own_header.use_count != 1
             || own_header.block_form != other_header.block_form
+            // A list's room in PHP, which a copy has too.
+            || (own_header.block_form == LIST_FORM
+                && own_header.key_marks != other_header.key_marks)
             || own_header.element_count != own_header.used_count
             || own_header.element_count != other_header.element_count
             || own_header.used_count != other_header.used_count
@@ -2369,7 +2442,7 @@ impl ArrayValue {
     /// `unset($list[<key>])`: nothing happens when it isn't there.
     pub fn remove_item(&mut self, array_key: ArrayKey<'_>) -> Result<(), ArrayFailure> {
         let Some(place_index) = self.find_view().find_key_place(array_key) else {
-            return Ok(());
+            return self.renew_old_empty();
         };
         self.make_own()?;
         // Safety: the place holds a value, and the array is ours.
@@ -2387,15 +2460,96 @@ impl ArrayValue {
             // The last place is free again, so that a script that adds and
             // takes out by turns stays where it is.
             let last_place = (*array_header).used_count as usize - 1;
-            if place_index == last_place
-                && ((*array_header).block_form == LIST_FORM || self.clear_index_place(place_index))
-            {
+            if (*array_header).block_form == LIST_FORM {
+                if place_index == last_place {
+                    // As PHP: a list ends at its last element, so the
+                    // places before this one that hold nothing go with
+                    // it. The next key stays, and so does the room PHP
+                    // had for the list.
+                    let old_count = (*array_header).used_count;
+                    // The room of PHP's smallest array is not kept: a
+                    // list that never had more has the marks of a new
+                    // one, and takes the place of one written in the
+                    // script ([`Self::find_refilled_items`]).
+                    if u64::from(old_count) > FIRST_PHP_ROOM {
+                        let kept_exponent = old_count.next_power_of_two().trailing_zeros() as u8;
+                        (*array_header).key_marks = (*array_header)
+                            .key_marks
+                            .max(kept_exponent << KEPT_ROOM_SHIFT);
+                    }
+                    let item_start = self.find_view().find_items();
+                    let mut new_count = last_place;
+                    while new_count > 0 && (*item_start.add(new_count - 1)).is_unset() {
+                        new_count -= 1;
+                    }
+                    (*array_header).used_count = new_count as u32;
+                    (*array_header).pointer_place =
+                        (*array_header).pointer_place.min(new_count as u32);
+                } else {
+                    self.fit_holed_room();
+                }
+            } else if place_index == last_place && self.clear_index_place(place_index) {
                 (*array_header).used_count = last_place as u32;
                 (*array_header).pointer_place =
                     (*array_header).pointer_place.min(last_place as u32);
             }
             drop(old_item);
         }
+        Ok(())
+    }
+
+    /// Leaves a list of the caller's own that has a place with no element
+    /// no more room than PHP has for it ([`find_php_room`]). `$list[] =
+    /// ...` then finds room only where PHP's array stays a list: with all
+    /// its room in use, PHP makes a table of a list that is half empty,
+    /// and a list with every element in its place is never that. Only a
+    /// list that was emptied with its room kept
+    /// ([`Self::empty_list`]) has more.
+    fn fit_holed_room(&mut self) {
+        let array_header = self.find_view().find_header();
+        let php_room = find_php_room(array_header);
+        if u64::from(array_header.room_count) > php_room {
+            // A smaller block: with no memory for the move, it stays.
+            let _ = self.resize_list(php_room as u32);
+        }
+    }
+
+    /// Whether the array is a list of the caller's own with more room
+    /// than PHP has for it, so that taking an element out of it may move
+    /// it ([`Self::fit_holed_room`]).
+    pub fn exceeds_php_room(&self) -> bool {
+        let array_header = self.find_view().find_header();
+        array_header.block_form == LIST_FORM
+            && u64::from(array_header.room_count) > find_php_room(array_header)
+    }
+
+    /// For `unset` of a key that isn't there, and `+=` that adds nothing:
+    /// PHP makes the array the variable's own before it looks, and its
+    /// copy of an array with no element is a new array
+    /// ([`Self::renew_shared_empty`]). Seen only where the array was a
+    /// table, or a list PHP had more room for, before it was emptied.
+    #[cold]
+    #[inline(never)]
+    pub fn renew_old_empty(&mut self) -> Result<(), ArrayFailure> {
+        if self.find_view().is_new_empty() {
+            return Ok(());
+        }
+        self.renew_shared_empty()
+    }
+
+    /// Before an element is added to an array with no element that
+    /// something else holds too: PHP's copy of such an array is a new
+    /// one, which keeps the next key and nothing else (`zend_array_dup`).
+    /// A table is a list again, with the room of a new one.
+    fn renew_shared_empty(&mut self) -> Result<(), ArrayFailure> {
+        let array_header = self.find_view().find_header();
+        if array_header.element_count != 0 || self.is_unshared() {
+            return Ok(());
+        }
+        *self = self
+            .find_view()
+            .renew_empty()
+            .ok_or(ArrayFailure::MemoryShortage)?;
         Ok(())
     }
 
@@ -2452,6 +2606,9 @@ impl ArrayValue {
     #[cold]
     #[inline(never)]
     fn append_slowly(&mut self, item_value: ItemValue) -> Result<usize, ArrayFailure> {
+        if self.find_view().find_header().room_count != 0 {
+            self.renew_shared_empty()?;
+        }
         let next_key = match self.find_view().find_header().next_key {
             NO_NEXT_KEY => 0,
             next_key => next_key,
@@ -2487,7 +2644,13 @@ impl ArrayValue {
         let key_hash = hash_array_key(find_hash_seed(), array_key);
         let array_header = self.find_view().find_header();
         if array_header.room_count == 0 && array_header.block_form == LIST_FORM {
-            return self.insert_first((array_key, key_hash), key_text, item_value);
+            // The keys 1 to 7 make a list too, with places before them
+            // that hold nothing: the long way makes it.
+            if !matches!(array_key, ArrayKey::WholeNumber(1..FIRST_PHP_KEY)) {
+                return self.insert_first((array_key, key_hash), key_text, item_value);
+            }
+        } else {
+            self.renew_shared_empty()?;
         }
         let place_index = if self.find_view().is_list() {
             match self.open_list_place(array_key)? {
@@ -2558,6 +2721,8 @@ impl ArrayValue {
         let old_key = self.find_view().find_header().next_key;
         let is_table = !matches!(array_key, ArrayKey::WholeNumber(0));
         let next_key = match array_key {
+            // A list's next key is the one after its last place.
+            ArrayKey::WholeNumber(0) => 1,
             ArrayKey::WholeNumber(key_number) if key_number >= old_key => {
                 key_number.saturating_add(1)
             }
@@ -2651,27 +2816,32 @@ impl ArrayValue {
 
     /// Room for a new key in a list; `None` when it is made a table with
     /// room for it. The array is the caller's own after it.
+    ///
+    /// A list stays one where PHP's array stays packed: for a whole number
+    /// past its last place that is below the room PHP has for it
+    /// ([`find_php_room`]), or below twice that room when more than half
+    /// of it holds elements. Any other key makes a table of it: a string,
+    /// a number below 0, the place of an element taken out (the order of
+    /// the keys would change), and a key too far past the end.
     fn open_list_place(&mut self, array_key: ArrayKey<'_>) -> Result<Option<usize>, ArrayFailure> {
+        self.renew_shared_empty()?;
         let array_header = self.find_view().find_header();
         let (used_count, room_count) = (array_header.used_count, array_header.room_count);
+        let element_count = array_header.element_count;
+        let php_room = find_php_room(array_header);
         let list_place = match array_key {
-            ArrayKey::WholeNumber(key_number) => u32::try_from(key_number)
-                .ok()
-                // The place of an element taken out would change the order.
-                .filter(|&place_index| place_index >= used_count),
+            ArrayKey::WholeNumber(key_number) => {
+                u32::try_from(key_number).ok().filter(|&place_index| {
+                    let place_number = u64::from(place_index);
+                    place_index >= used_count
+                        && (place_number < php_room
+                            || (place_number / 2 < php_room
+                                && php_room / 2 < u64::from(element_count)))
+                })
+            }
             ArrayKey::TextKey(_) => None,
         };
-        let element_count = array_header.element_count;
-        let wanted_room = list_place.and_then(|place_index| {
-            if place_index < room_count {
-                return Some(room_count);
-            }
-            // As PHP: a list that would be half empty is a table.
-            (place_index == used_count || place_index / 2 < room_count)
-                .then(|| (place_index + 1).next_power_of_two().max(FIRST_ROOM))
-                .filter(|_| element_count > room_count / 2 || element_count == used_count)
-        });
-        let Some(wanted_room) = wanted_room else {
+        let Some(place_index) = list_place else {
             let table_room = find_grown_room(element_count, room_count.min(2 * element_count));
             if used_count == 0 {
                 let next_key = array_header.next_key;
@@ -2685,19 +2855,25 @@ impl ArrayValue {
             self.rebuild_block(true, table_room)?;
             return Ok(None);
         };
-        if used_count == 0 && !self.is_unshared() {
-            let next_key = array_header.next_key;
-            let new_array = ArrayValue::create_with_room(false, wanted_room as usize)
-                .ok_or(ArrayFailure::MemoryShortage)?;
-            // Safety: the header of an array of ours.
-            unsafe { (*new_array.header_address.as_ptr()).next_key = next_key };
-            *self = new_array;
-        } else if !self.is_unshared() {
+        // In 64 bits: the place may be the last one a `u32` counts.
+        let place_room = (u64::from(place_index) + 1).next_power_of_two();
+        let mut wanted_room = if place_index < room_count {
+            u64::from(room_count)
+        } else {
+            place_room.max(u64::from(FIRST_ROOM))
+        };
+        // A list with a place that holds nothing has no more room than
+        // PHP has for it ([`Self::fit_holed_room`]).
+        if place_index > used_count || element_count != used_count {
+            wanted_room = wanted_room.min(php_room.max(place_room));
+        }
+        let wanted_room = u32::try_from(wanted_room).map_err(|_| ArrayFailure::MemoryShortage)?;
+        if !self.is_unshared() {
             self.copy_block(wanted_room)?;
         } else if wanted_room != room_count {
             self.resize_list(wanted_room)?;
         }
-        Ok(list_place.map(|place_index| place_index as usize))
+        Ok(Some(place_index as usize))
     }
 
     /// Room for one more place in a table.
@@ -2740,12 +2916,12 @@ impl ArrayValue {
             item_start.add(place_index).write(item_value);
             (*array_header).used_count = place_index as u32 + 1;
             (*array_header).element_count += 1;
-            (*array_header).next_key = (*array_header).next_key.max(place_index as i64 + 1);
+            // As PHP: the key after this one, also when the list had a
+            // later one before its last elements were taken out.
+            (*array_header).next_key = place_index as i64 + 1;
         }
     }
 
-    /// Makes the array the caller's own: a copy when something else uses it.
-    #[inline(always)]
     /// After `+` added nothing to an array something else holds too: a
     /// block of its own when a value in it is NAN. PHP's sum is always a
     /// new array, and one with a NAN is not equal to the array it was
@@ -2769,6 +2945,8 @@ impl ArrayValue {
         self.copy_block(used_count)
     }
 
+    /// Makes the array the caller's own: a copy when something else uses it.
+    #[inline(always)]
     pub fn make_own(&mut self) -> Result<(), ArrayFailure> {
         if self.is_unshared() {
             return Ok(());
@@ -2999,6 +3177,22 @@ impl ArrayValue {
 
 /// The room for one element more than `element_count`: the next power of
 /// two, [`FIRST_ROOM`] at least, and never less than there was.
+/// The room PHP's own array has for a list (its `nTableSize`): 8 places
+/// at least, and twice as many each time the list outgrew it, however
+/// short it was made since. nphp's blocks have the room they need, but
+/// what PHP makes of a new key past a list's end depends on this number:
+/// the array stays a list (PHP's packed array) for a key below it, and
+/// for one below twice it when more than half of it is in use
+/// (`_zend_hash_index_add_or_update_i` in PHP's `Zend/zend_hash.c`).
+#[inline(always)]
+fn find_php_room(array_header: &ArrayHeader) -> u64 {
+    let kept_room = 1u64 << (array_header.key_marks >> KEPT_ROOM_SHIFT).min(31);
+    u64::from(array_header.used_count)
+        .next_power_of_two()
+        .max(kept_room)
+        .max(FIRST_PHP_ROOM)
+}
+
 fn find_grown_room(element_count: u32, room_count: u32) -> u32 {
     (element_count + 1)
         .next_power_of_two()

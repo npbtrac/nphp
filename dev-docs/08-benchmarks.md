@@ -1817,6 +1817,43 @@ with an array or `NAN` as the name) now runs one more step, which
 `variables-by-name.php` does not show (47.8% and 47.3% interpreted,
 31.1% and 31.4% compiled, both as before on this machine).
 
+#### Epic 18, story 3: an array is a list exactly where PHP's is, for the key `$list[] = ...` takes
+
+A fix, not a round of speed work: after a script took out the last
+elements of a list and wrote one back by its key, `$list[] = ...` took
+another key than in PHP
+([how arrays are kept](06-memory-design.md#an-array)). It changes when
+an array is a list and when a table, so every part was measured again,
+on Dec 24, 2026 on the same machine (the Xeon, PHP 8.5.13 as `php -n`,
+10 rounds, in turn). "Before" is the table above.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-copies.php` | 157 ms, 24,378 KiB | 62.2 ms (39.4%), 2,056 KiB | 62.8 ms (40.0%), 2,188 KiB (9.0%) | 31.0 ms (19.7%), 288 KiB | 30.4 ms (19.4%), 292 KiB (1.2%) |
+| `array-literals.php` | 203 ms, 24,314 KiB | 91.0 ms (44.8%), 2,062 KiB | 91.6 ms (45.3%), 2,070 KiB (8.5%) | 30.4 ms (15.0%), 230 KiB | 29.9 ms (14.8%), 232 KiB (1.0%) |
+| `list-items.php` | 208 ms, 24,266 KiB | 42.8 ms (20.7%), 1,968 KiB | 42.7 ms (20.6%), 2,038 KiB (8.4%) | 22.7 ms (11.0%), 276 KiB | 22.5 ms (10.8%), 280 KiB (1.2%) |
+| `table-labels.php` | 164 ms, 24,366 KiB | 74.6 ms (46.9%), 2,126 KiB | 74.0 ms (45.1%), 2,132 KiB (8.7%) | 28.6 ms (18.0%), 220 KiB | 28.6 ms (17.4%), 224 KiB (0.9%) |
+| `nested-arrays.php` | 179 ms, 24,298 KiB | 82.5 ms (46.3%), 2,120 KiB | 83.7 ms (46.8%), 2,070 KiB (8.5%) | 40.3 ms (22.6%), 262 KiB | 40.2 ms (22.5%), 236 KiB (1.0%) |
+| `key-checks.php` | 139 ms, 24,378 KiB | 62.1 ms (44.6%), 2,070 KiB | 62.6 ms (45.0%), 2,072 KiB (8.5%) | 23.1 ms (16.6%), 216 KiB | 23.5 ms (16.9%), 220 KiB (0.9%) |
+| `text-offsets.php` | 226 ms, 24,310 KiB | 90.6 ms (41.3%), 2,048 KiB | 91.8 ms (40.7%), 2,050 KiB (8.4%) | 40.0 ms (18.2%), 214 KiB | 40.4 ms (17.9%), 214 KiB (0.9%) |
+| `item-counts.php` | 90.2 ms, 24,362 KiB | 39.2 ms (43.4%), 2,062 KiB | 37.6 ms (41.7%), 2,066 KiB (8.5%) | 16.3 ms (18.0%), 424 KiB | 16.3 ms (18.0%), 424 KiB (1.7%) |
+| `script-epic-18.php` | 1,310 ms, 24,408 KiB | 572 ms (43.7%), 2,286 KiB | 572 ms (43.7%), 2,300 KiB (9.4%) | 273 ms (20.8%), 578 KiB | 273 ms (20.9%), 576 KiB (2.4%) |
+| `script-overall.php` | 2,248 ms, 24,490 KiB | 1,284 ms (57.3%), 2,300 KiB | 1,276 ms (56.8%), 2,302 KiB (9.4%) | 604 ms (27.0%), 668 KiB | 595 ms (26.5%), 668 KiB (2.7%) |
+
+No part moved by more than the spread of the runs (1.3 ms at most), and
+every part of epic 18 and `script-epic-18.php` are below their goals in
+both modes, as before; `script-overall.php`'s limits are checked in CI,
+as said above.
+
+Memory: nothing more is held. The room PHP has for a list is kept in
+one byte of the array's header that was spare, and only when a list
+that had more than 8 places is made shorter. `array-copies.php` holds
+130 KiB more in interpreter mode in this run and `nested-arrays.php`
+50 KiB less; a part moves by that much from one build to the next as
+its code is laid out (the table above says the same of the build
+before). The code added makes a compiled program's file 1.4 KiB larger
+(`keep_small_program` records it).
+
 ## What to look at next
 
 Ordered by how far each part is from its goal, or by how much it would

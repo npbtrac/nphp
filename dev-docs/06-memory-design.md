@@ -87,20 +87,44 @@ One block:
 
 - **A list** has the keys 0, 1, 2, ... in order: an element's place is its
   key. A place whose element was taken out keeps no value (its type says
-  so), and the array stays a list, as in PHP.
+  so), and the array stays a list, as in PHP. A list is what PHP calls a
+  packed array, and nphp's arrays are lists exactly where PHP's are
+  packed, because a script can tell the two apart by the key
+  `$list[] = ...` takes:
+  - a list ends at its last element: when that one is taken out, the
+    places before it that hold nothing go with it, and the next key
+    stays;
+  - a value written by a key past the end makes the next key the one
+    after it, also when the list had a later key before
+    (`$t = [1, 2, 3]; unset($t[2]); unset($t[1]); $t[1] = 5; $t[] = 6;`
+    gives the keys 0, 1 and 2). A table keeps its largest key.
 - **A table** keeps the elements in the order they came. Its index gives a
   key's place: the hash picks where to look first, then the next ones in
   turn.
-- **A list becomes a table** when it gets a key that is a string, below 0,
-  or one so far past its next one that more than half of the places would
-  have no element. The values don't move
-  within the block, only the block grows.
+- **A list becomes a table** when it gets a key that is a string or below
+  0, the key of an element that was taken out of its middle (the order of
+  the keys would change), or a key too far past its end, by PHP's rule:
+  the list stays one for a key below the room PHP's own array has for it
+  (8 places, and twice as many each time the list outgrew it), and for
+  one below twice that room when more than half of it holds elements.
+  nphp's blocks have the room they need, not PHP's, so the room PHP has
+  is worked out: the next power of two from the places used, 8 at least.
+  When a list is made shorter, that number is kept in one byte of the
+  header that was spare (`key_marks`, as a power of two), for PHP's
+  array never gets smaller. A table never becomes a list again, but for
+  one with no element that is copied: PHP's copy of an array with no
+  element is a new array that keeps only the next key, and so is nphp's.
+  The values don't move within the block, only the block grows.
 - **Room** doubles when it runs out (4, 8, 16, ...). An array written in
   the code, or a copy, has just the room it needs. A block over 1 MiB
   grows where it is or is moved by Linux without a copy (`mremap`), as a
   long string does today. When half of the places used have no element,
   they are closed up, and the room is not made larger.
 - **An empty array** is one block that all share and nobody counts.
+- An array written in the code is a list when its keys make one in PHP
+  (`[0 => 'a', 1 => 'b']`, and `[5 => 'a']`, with five places that hold
+  nothing), and a table from its first element when one of its written
+  keys is a string that is no whole number.
 - An array written in the code, whose values are all written too, is a
   block in the program's constant data that is never counted. When its
   keys are all written and different and some values are not, up to 256

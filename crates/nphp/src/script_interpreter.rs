@@ -22,7 +22,7 @@ use crate::array_blocks::{ArrayKey, ArrayValue};
 use crate::array_items::{KeyText, create_text_key};
 #[cfg(not(nphp_runtime))]
 use crate::array_items::{create_item, create_key_text};
-use crate::array_paths::{PathAction, add_arrays, cast_to_array, find_read_item};
+use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode};
 use crate::included_code::{IncludedCode, IncludedPlace};
 #[cfg(nphp_runtime)]
@@ -11438,9 +11438,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let ScriptValue::ArrayItems(mut left_array) = self.take_slot(target_slot) else {
                     unreachable!("the left side is an array")
                 };
-                let add_result = left_array
-                    .add_missing(right_array.find_view())
-                    .and_then(|()| left_array.split_unequal_copy());
+                let add_result = add_to_array(&mut left_array, right_array.find_view());
                 self.write_slot(target_slot, ScriptValue::ArrayItems(left_array));
                 add_result.map_err(OperationFailure::from)?;
                 return Ok(());

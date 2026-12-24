@@ -261,6 +261,16 @@ What differs from PHP, in both modes, until a later story or epic:
   blocks are counted, and such a circle would never be freed): the
   element is a copy of the array as it was before, as `$list[] = $list`
   gives in PHP too;
+- `$list = $list + $other` where `$list` is an array emptied with
+  `unset` that nothing else holds: PHP's sum is a copy of the left
+  array, and its copy of an array with no element is a new array, which
+  keeps the next key only. nphp adds to the array the variable holds, as
+  PHP and nphp both do for `$list += $other`: the two are the same
+  instruction, and telling them apart would cost every `$sum = $sum + 1`.
+  It shows only in the key a later `$list[] = ...` takes, and only when
+  the emptied array was a table, or a list longer than 8 elements once
+  ([the rules](06-memory-design.md#an-array)). With any other variable
+  on the left (`$sum = $list + $other`) the sum is PHP's;
 - a syntax error is in nphp's words: PHP's parser names the tokens it
   expects from its own grammar;
 - a function declared twice in an included file is refused before
@@ -1585,7 +1595,10 @@ every cast of every kind of value, `isset`, `empty` and `unset` (story 6:
 `array_copies.php`, under a memory limit no needless copy fits in,
 `changed_copies.php` for the copies written over the array a variable
 holds, `nan_arrays.php` for arrays with `NAN` in them and
-`named_warnings.php` for a name that warns, once, where it is used),
+`named_warnings.php` for a name that warns, once, where it is used,
+`next_keys.php` for the key `$list[] = ...` takes after elements were
+taken out and written back, in lists, lists with holes, arrays with
+string keys, arrays written with keys, copies and sums),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's

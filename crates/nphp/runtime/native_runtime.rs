@@ -306,8 +306,27 @@ pub unsafe extern "C" fn nphp_compute_arithmetic(
     {
         // `$list += $list`: nothing to add, and the list stays the one
         // it is.
-        if core::ptr::eq(target_cell.cast_const(), left_cell) && left_array == right_array {
+        let is_combined = core::ptr::eq(target_cell.cast_const(), left_cell);
+        if is_combined && left_array == right_array {
             return 0;
+        }
+        // To an array with no element, where it is: it stays the table
+        // or the list it was, as PHP's does for `+=`.
+        if is_combined && left_array.count_elements() == 0 {
+            // Safety: the cell holds the left array, which is taken out
+            // of it and put back; the right one is another array.
+            unsafe {
+                let mut left_item = ItemValue::take_cell(core::ptr::read(target_cell));
+                let add_result = match left_item.find_array_mut() {
+                    Some(changed_array) => array_paths::add_to_array(changed_array, right_array),
+                    None => Ok(()),
+                };
+                core::ptr::write(target_cell, left_item.into_cell());
+                return match add_result {
+                    Ok(()) => 0,
+                    Err(array_failure) => write_failure(array_failure.into()),
+                };
+            }
         }
         // Safety: a cell; the views are not used any more once the sum
         // is made.
@@ -1090,8 +1109,8 @@ pub unsafe extern "C" fn nphp_read_path(
 }
 
 /// `target = [...]`: an empty array, with room for as many elements as
-/// are written in it (`has_keys`: with keys of their own). 0, or the length
-/// of the message of why it fails.
+/// are written in it (`has_keys`: a table, for a key that is a string). 0,
+/// or the length of the message of why it fails.
 ///
 /// # Safety
 /// `target_cell` is a cell of the program's memory.
@@ -1853,14 +1872,22 @@ fn find_item_address(array_view: ArrayView<'_>, array_key: ArrayKey<'_>) -> u64 
 /// The addresses are those of a live array and, for a string, of a live
 /// block.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nphp_remove_own_item(block_address: u64, key_payload: u64, is_text: u64) {
+pub unsafe extern "C" fn nphp_remove_own_item(
+    block_address: u64,
+    key_payload: u64,
+    is_text: u64,
+) -> u64 {
     // Safety: the caller's promise. The use of the array stays the
     // cell's, and an array of its own is changed where it is.
     unsafe {
         let mut array_value = core::mem::ManuallyDrop::new(ArrayValue::from_address(block_address));
+        // A list with more room than PHP has for it may move.
+        if array_value.exceeds_php_room() {
+            return 1;
+        }
         let array_key = if is_text == 0 {
             if array_value.remove_number_item(key_payload as i64) {
-                return;
+                return 0;
             }
             ArrayKey::WholeNumber(key_payload as i64)
         } else {
@@ -1872,6 +1899,7 @@ pub unsafe extern "C" fn nphp_remove_own_item(block_address: u64, key_payload: u
         };
         let _ = array_value.remove_item(array_key);
     }
+    0
 }
 
 /// `count(source)` of a value that is no array (`is_size_name`: called as
