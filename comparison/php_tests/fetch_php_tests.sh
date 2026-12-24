@@ -10,8 +10,10 @@
 # included), the files come from it and nothing is downloaded. Without
 # one, the tag's commit is fetched from GitHub. Either way the tag must be
 # the pinned commit, and the files the pinned checksum: a SHA-256 of every
-# file's SHA-256 and path, in byte order. Exits with 1 at the first wrong
-# thing; does nothing when the folder is already there and right.
+# file's SHA-256 and path, in byte order. The tests of the extensions named
+# in comparison/php_tests/extension_tests.txt come after, each with a
+# checksum of its own there. Exits with 1 at the first wrong thing; does
+# nothing for a folder that is already there and right.
 set -eu
 
 PHP_TAG_NAME=php-8.5.13
@@ -36,13 +38,22 @@ count_checksum() {
     (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d ' ' -f 1)
 }
 
-if [ -f "$target_folder/.checked" ]; then
+# The lines "<name> <checksum>" of the extensions whose tests aren't there.
+list_missing_extensions() {
+    while read -r extension_name extension_checksum; do
+        case $extension_name in '' | '#'*) continue ;; esac
+        grep -qsx "$extension_checksum" "$target_folder/.checked-$extension_name" ||
+            echo "$extension_name $extension_checksum"
+    done < comparison/php_tests/extension_tests.txt
+}
+
+if [ -f "$target_folder/.checked" ] && [ -z "$(list_missing_extensions)" ]; then
     echo "PHP's tests are in $target_folder"
     exit 0
 fi
 
 work_folder=target/php-tests/fetching
-rm -rf "$work_folder" "$target_folder"
+rm -rf "$work_folder"
 mkdir -p "$work_folder/files"
 
 if [ $# -ge 1 ]; then
@@ -59,15 +70,31 @@ tag_commit=$(git -C "$source_clone" rev-parse "$PHP_TAG_NAME^{commit}") ||
 [ "$tag_commit" = "$PHP_TAG_COMMIT" ] ||
     fail_fetch "$PHP_TAG_NAME is commit $tag_commit, not $PHP_TAG_COMMIT"
 
-# shellcheck disable=SC2086 # the folders are words
-git -C "$source_clone" archive --format=tar "$PHP_TAG_COMMIT" -- $TEST_FOLDER_ITEMS |
-    tar -x -C "$work_folder/files"
+if [ ! -f "$target_folder/.checked" ]; then
+    rm -rf "$target_folder"
+    # shellcheck disable=SC2086 # the folders are words
+    git -C "$source_clone" archive --format=tar "$PHP_TAG_COMMIT" -- $TEST_FOLDER_ITEMS |
+        tar -x -C "$work_folder/files"
+    files_checksum=$(count_checksum "$work_folder/files")
+    [ "$files_checksum" = "$TEST_FILES_CHECKSUM" ] ||
+        fail_fetch "the files' checksum is $files_checksum, not $TEST_FILES_CHECKSUM"
+    mv "$work_folder/files" "$target_folder"
+    echo "$TEST_FILES_CHECKSUM" > "$target_folder/.checked"
+fi
 
-files_checksum=$(count_checksum "$work_folder/files")
-[ "$files_checksum" = "$TEST_FILES_CHECKSUM" ] ||
-    fail_fetch "the files' checksum is $files_checksum, not $TEST_FILES_CHECKSUM"
+list_missing_extensions > "$work_folder/missing"
+while read -r extension_name extension_checksum; do
+    extension_folder=$work_folder/$extension_name
+    mkdir -p "$extension_folder"
+    git -C "$source_clone" archive --format=tar "$PHP_TAG_COMMIT" -- "ext/$extension_name/tests" < /dev/null |
+        tar -x -C "$extension_folder"
+    files_checksum=$(count_checksum "$extension_folder")
+    [ "$files_checksum" = "$extension_checksum" ] ||
+        fail_fetch "the checksum of ext/$extension_name/tests is $files_checksum, not $extension_checksum"
+    rm -rf "$target_folder/ext/$extension_name"
+    mv "$extension_folder/ext/$extension_name" "$target_folder/ext/$extension_name"
+    echo "$extension_checksum" > "$target_folder/.checked-$extension_name"
+done < "$work_folder/missing"
 
-mv "$work_folder/files" "$target_folder"
 rm -rf "$work_folder"
-echo "$TEST_FILES_CHECKSUM" > "$target_folder/.checked"
 echo "PHP's tests are in $target_folder ($(find "$target_folder" -name '*.phpt' | wc -l) tests)"

@@ -164,6 +164,29 @@ pub struct FatalReport {
 /// in a compiled program (`STOP_PLACE_MARK` of `runtime/value_cells.rs`).
 const CALL_PLACE_MARK: u8 = 4;
 
+/// The report of a function for the end of the script that failed: its call
+/// has no place, nor has what fails in a function of PHP it calls with no
+/// function of the script between them (`is_own_call`: in itself).
+#[cfg(not(nphp_runtime))]
+fn remove_shutdown_places(run_stop: RunStop, is_own_call: bool) -> RunStop {
+    let RunStop::PhpFatal(mut fatal_report) = run_stop else {
+        return run_stop;
+    };
+    for trace_frame in &mut fatal_report.frame_items {
+        if trace_frame
+            .call_place
+            .as_ref()
+            .is_some_and(|place| place.1 == 0)
+        {
+            trace_frame.call_place = None;
+        }
+    }
+    if is_own_call || fatal_report.error_place.1 == 0 {
+        fatal_report.error_place = ("[no active file]".to_string(), 0);
+    }
+    RunStop::PhpFatal(fatal_report)
+}
+
 /// A frame of a stack trace: the call's place (`None` until the
 /// interpreter that made the call fills it), and the call. One that PHP
 /// makes itself (`[internal function]`) has an empty path.
@@ -14565,7 +14588,9 @@ impl<'run> ScriptInterpreter<'run> {
             });
         match call_result {
             Ok(_) => self.print_messages_unplaced(),
-            Err(InstructionFailure::RunStopped(run_stop)) => Err(run_stop),
+            Err(InstructionFailure::RunStopped(run_stop)) => {
+                Err(remove_shutdown_places(run_stop, false))
+            }
             // Too few values: the call has no place to name.
             Err(InstructionFailure::TooFewArguments(few_arguments)) => {
                 let error_message = few_arguments.create_message(None);
@@ -14590,21 +14615,10 @@ impl<'run> ScriptInterpreter<'run> {
                 self.print_messages_unplaced()?;
                 Err(self.create_failure(0, 0, exit_failure))
             }
-            Err(instruction_failure) => match self.create_failure(0, 0, instruction_failure) {
-                RunStop::PhpFatal(mut fatal_report) => {
-                    // The call has no place: `[internal function]`.
-                    if let Some(first_frame) = fatal_report.frame_items.first_mut() {
-                        first_frame.call_place = None;
-                    }
-                    // Thrown by nphp's own function itself: no file runs.
-                    if is_own_call || fatal_report.error_place.1 == 0 {
-                        fatal_report.error_place.0 = "[no active file]".to_string();
-                        fatal_report.error_place.1 = 0;
-                    }
-                    Err(RunStop::PhpFatal(fatal_report))
-                }
-                run_stop => Err(run_stop),
-            },
+            Err(instruction_failure) => {
+                let run_stop = self.create_failure(0, 0, instruction_failure);
+                Err(remove_shutdown_places(run_stop, is_own_call))
+            }
         }
     }
 

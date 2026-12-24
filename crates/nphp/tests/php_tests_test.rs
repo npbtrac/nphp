@@ -26,6 +26,10 @@
 //! cargo test --release --test php_tests_test -- --ignored --nocapture run_all_tests
 //! ```
 //!
+//! With `PHP_TEST_FOLDER=ext/ctype/tests` before it, only those of a folder,
+//! as an extension's (`comparison/php_tests/extension_tests.txt` lists the
+//! extensions whose tests are fetched).
+//!
 //! Both need PHP 8.5.13 (`PHP_BINARY` names another than the `php` in
 //! PATH). The runner's own tests run with every `cargo test`, and with
 //! `--ignored` those that need PHP.
@@ -40,9 +44,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use test_runner::{PhpTest, TEST_TAG_NAME, TestOutcome, TestReport, TestRunner};
 
-/// The folders of tests, as `fetch_php_tests.sh` fetches them: the
-/// counts are given for each.
-const TEST_FOLDER_ITEMS: &[&str] = &[
+/// The core's folders of tests, as `fetch_php_tests.sh` fetches them.
+const CORE_FOLDER_ITEMS: &[&str] = &[
     "Zend/tests",
     "tests",
     "ext/standard/tests",
@@ -350,8 +353,17 @@ fn pass_listed_tests() {
 fn run_all_tests() {
     let test_root = find_test_root();
     let mut path_items = Vec::new();
-    for folder_name in TEST_FOLDER_ITEMS {
-        collect_test_paths(&test_root.join(folder_name), &mut path_items);
+    // `PHP_TEST_FOLDER=ext/ctype/tests`: only the tests of a folder.
+    let asked_folder = std::env::var("PHP_TEST_FOLDER").ok();
+    let is_asked = |test_name: &str| {
+        asked_folder
+            .as_ref()
+            .is_none_or(|asked_folder| Path::new(test_name).starts_with(asked_folder))
+    };
+    for folder_name in list_test_folders() {
+        if is_asked(&folder_name) {
+            collect_test_paths(&test_root.join(folder_name), &mut path_items);
+        }
     }
     path_items.sort();
     let start_time = Instant::now();
@@ -397,7 +409,8 @@ fn run_all_tests() {
         println!("  {finding_line}");
     }
 
-    let listed_items = read_passing_list();
+    let mut listed_items = read_passing_list();
+    listed_items.retain(|test_name| is_asked(test_name));
     let passing_items: BTreeSet<String> = report_items
         .iter()
         .filter(|test_report| test_report.test_outcome == TestOutcome::BothPass)
@@ -405,8 +418,11 @@ fn run_all_tests() {
         .collect();
     let new_items: Vec<&String> = passing_items.difference(&listed_items).collect();
     let lost_items: Vec<&String> = listed_items.difference(&passing_items).collect();
+    // Those of the folders that weren't asked for stay as they are.
+    let mut kept_items = read_passing_list();
+    kept_items.retain(|test_name| !is_asked(test_name));
     let mut list_text = read_list_header();
-    for test_name in &passing_items {
+    for test_name in kept_items.union(&passing_items) {
         list_text.push_str(test_name);
         list_text.push('\n');
     }
@@ -448,6 +464,24 @@ fn find_test_root() -> PathBuf {
         test_root.display()
     );
     test_root
+}
+
+/// The folders of tests, the core's and those of the extensions of
+/// `comparison/php_tests/extension_tests.txt`: the counts are given for
+/// each.
+fn list_test_folders() -> Vec<String> {
+    let list_path = find_list_path().with_file_name("extension_tests.txt");
+    let list_text = std::fs::read_to_string(list_path).expect("extension_tests.txt");
+    let extension_folders = list_text
+        .lines()
+        .filter(|list_line| !list_line.starts_with('#'))
+        .filter_map(|list_line| list_line.split_whitespace().next())
+        .map(|extension_name| format!("ext/{extension_name}/tests"));
+    CORE_FOLDER_ITEMS
+        .iter()
+        .map(|folder_name| folder_name.to_string())
+        .chain(extension_folders)
+        .collect()
 }
 
 fn find_list_path() -> PathBuf {
@@ -581,17 +615,18 @@ fn describe_report(test_report: &TestReport) -> String {
 /// The counts for each folder, as a Markdown table for
 /// `dev-docs/07-php-tests.md`.
 fn write_count_table(report_items: &[TestReport]) -> String {
+    let folder_items = list_test_folders();
     let mut count_map: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
     for test_report in report_items {
-        let folder_name = TEST_FOLDER_ITEMS
+        let folder_name = folder_items
             .iter()
+            .map(String::as_str)
             .filter(|folder_name| {
                 test_report
                     .test_name
                     .starts_with(&format!("{folder_name}/"))
             })
             .max_by_key(|folder_name| folder_name.len())
-            .copied()
             .unwrap_or("other");
         count_map.entry(folder_name).or_default()[test_report.test_outcome as usize] += 1;
     }
@@ -607,7 +642,7 @@ fn write_count_table(report_items: &[TestReport]) -> String {
             pass_count + differ_count + refuse_count,
         ));
     };
-    for folder_name in TEST_FOLDER_ITEMS.iter().copied().chain(["other"]) {
+    for folder_name in folder_items.iter().map(String::as_str).chain(["other"]) {
         if let Some(&outcome_counts) = count_map.get(folder_name) {
             write_row(&format!("`{folder_name}`"), outcome_counts);
             for (total_count, outcome_count) in total_counts.iter_mut().zip(outcome_counts) {

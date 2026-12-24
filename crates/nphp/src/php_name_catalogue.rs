@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use crate::extension_registry::{find_constant, find_function_name, find_setting};
 use crate::php_messages::find_level_constant;
 use crate::php_settings::{OwnSetting, find_php_setting};
 use crate::value_rules::{OWN_FUNCTION_ITEMS, find_number_constant};
@@ -162,15 +163,22 @@ impl NameCatalogue {
         let catalogue_name = self.get_name(name_number);
         let name_bytes = catalogue_name.php_name.as_bytes();
         match catalogue_name.name_kind {
-            PhpNameKind::FunctionName => OWN_FUNCTION_ITEMS
-                .iter()
-                .any(|(own_name, _)| own_name.as_bytes().eq_ignore_ascii_case(name_bytes)),
+            PhpNameKind::FunctionName => {
+                OWN_FUNCTION_ITEMS
+                    .iter()
+                    .any(|(own_name, _)| own_name.as_bytes().eq_ignore_ascii_case(name_bytes))
+                    || find_function_name(catalogue_name.php_name).is_some()
+            }
             PhpNameKind::ClassName => OWN_CLASS_ITEMS.contains(&catalogue_name.php_name),
             PhpNameKind::ConstantName => {
                 find_level_constant(name_bytes).is_some()
                     || find_number_constant(name_bytes).is_some()
+                    || find_constant(name_bytes).is_some()
             }
-            PhpNameKind::IniSetting => OwnSetting::find_own_setting(name_bytes).is_some(),
+            PhpNameKind::IniSetting => {
+                OwnSetting::find_own_setting(name_bytes).is_some()
+                    || find_setting(name_bytes).is_some()
+            }
         }
     }
 
@@ -241,6 +249,8 @@ mod php_name_catalogue_tests {
                 .unwrap_or_else(|| panic!("{own_name} is not in the catalogue"));
             assert!(name_catalogue.is_name_present(name_number), "{own_name}");
         }
+        let name_number = name_catalogue.find_name(PhpNameKind::FunctionName, b"extension_loaded");
+        assert!(name_number.is_some_and(|name_number| name_catalogue.is_name_present(name_number)));
         for setting_line in SETTING_ITEMS.lines() {
             let setting_name = setting_line.split('\t').next().expect("a name");
             assert!(

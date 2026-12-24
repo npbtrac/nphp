@@ -646,7 +646,7 @@ echo "after\n";
 
 Fatal error: Uncaught TypeError: str_pad(): Argument #2 ($length) must be of type int, string given in ROOT/main.php:3
 Stack trace:
-#0 ROOT/main.php(3): str_pad('2', 'Undefined varia...', '/tmp/nphp-calls...', 3)
+#0 ROOT/main.php(3): str_pad('2', 'Undefined varia...', 'ROOT...', 3)
 #1 {main}
   thrown in ROOT/main.php on line 3
 
@@ -790,7 +790,7 @@ echo $f(5, 3), "|\n";
 Fatal error: Uncaught TypeError: str_pad(): Argument #1 ($string) must be of type string, int given in ROOT/strict.php:5
 Stack trace:
 #0 ROOT/strict.php(5): str_pad(5, 3)
-#1 ROOT/main.php(3): include('/tmp/nphp-calls...')
+#1 ROOT/main.php(3): include('ROOT...')
 #2 {main}
   thrown in ROOT/strict.php on line 5
 
@@ -997,4 +997,84 @@ Stack trace:
 #0 ROOT/main.php(2): probe_repeat('a', -1)
 #1 {main}
   thrown in ROOT/main.php on line 2
+
+##### at the end of the script, a wrong value
+<?php
+register_shutdown_function('twin_pad', []); echo "a\n";
+--- answer 255
+a
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at least 2 arguments, 1 given in [no active file]:0
+Stack trace:
+#0 [internal function]: str_pad(Array)
+#1 {main}
+  thrown in [no active file] on line 0
+
+##### at the end of the script, too few values
+<?php
+register_shutdown_function('twin_pad', "x"); echo "a\n";
+--- answer 255
+a
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at least 2 arguments, 1 given in [no active file]:0
+Stack trace:
+#0 [internal function]: str_pad('x')
+#1 {main}
+  thrown in [no active file] on line 0
+
+##### at the end of the script, a callback that fails
+<?php
+function bad($x) { return twin_pad([], 1); }
+register_shutdown_function('twin_map', "bad", [1]); echo "a\n";
+--- answer 255
+a
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #1 ($string) must be of type string, array given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad(Array, 1)
+#1 [internal function]: bad(1)
+#2 [internal function]: array_map('bad', Array)
+#3 {main}
+  thrown in ROOT/main.php on line 2
+
+##### at the end of the script, a callback with too few values
+<?php
+function bad($x, $y) { return 1; }
+register_shutdown_function('twin_map', "bad", [1]); echo "a\n";
+--- answer 255
+a
+
+Fatal error: Uncaught ArgumentCountError: Too few arguments to function bad(), 1 passed and exactly 2 expected in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: bad(1)
+#1 [internal function]: array_map('bad', Array)
+#2 {main}
+  thrown in ROOT/main.php on line 2
+
+##### at the end of the script, a warning and an error
+<?php
+register_shutdown_function('twin_abs', null); register_shutdown_function('twin_abs', "q"); echo "a\n";
+--- answer 255
+a
+
+Deprecated: abs(): Passing null to parameter #1 ($num) of type int|float is deprecated in Unknown on line 0
+
+Fatal error: Uncaught TypeError: abs(): Argument #1 ($num) must be of type int|float, string given in [no active file]:0
+Stack trace:
+#0 [internal function]: abs('q')
+#1 {main}
+  thrown in [no active file] on line 0
+
+##### at the end of the script, a function of PHP as callback
+<?php
+register_shutdown_function('twin_map', "twin_pad", [1]); echo "a\n";
+--- answer 255
+a
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at least 2 arguments, 1 given in [no active file]:0
+Stack trace:
+#0 [internal function]: str_pad(1)
+#1 [internal function]: array_map('str_pad', Array)
+#2 {main}
+  thrown in [no active file] on line 0
 

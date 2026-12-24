@@ -139,8 +139,11 @@ impl TestFolder {
 
     fn read_answer(&self, script_output: &Output) -> ScriptAnswer {
         let folder_text = self.folder_path.to_string_lossy();
-        let output_text =
-            String::from_utf8_lossy(&script_output.stdout).replace(folder_text.as_ref(), "ROOT");
+        // A stack trace shows the first 15 bytes of a string.
+        let cut_text = format!("'{}...'", &folder_text[..15]);
+        let output_text = String::from_utf8_lossy(&script_output.stdout)
+            .replace(folder_text.as_ref(), "ROOT")
+            .replace(&cut_text, "'ROOT...'");
         ScriptAnswer {
             exit_code: script_output.status.code(),
             output_text: hide_byte_counts(&output_text),

@@ -11658,8 +11658,24 @@ mod native_compiler_tests {
     /// (dev-docs/06-memory-design.md).
     #[test]
     fn use_no_locked_instruction() {
-        for piece_name in ["native_runtime", "names_runtime", "eval_runtime"] {
-            let piece_path = Path::new(env!("OUT_DIR")).join(format!("{piece_name}.elf"));
+        let piece_folder = Path::new(env!("OUT_DIR"));
+        let is_extension_piece = |file_name: &str| {
+            file_name.starts_with("extension_runtime_") && file_name.ends_with(".elf")
+        };
+        let extension_pieces: Vec<String> = std::fs::read_dir(piece_folder)
+            .expect("the pieces")
+            .filter_map(|folder_entry| folder_entry.ok()?.file_name().into_string().ok())
+            .filter(|file_name| is_extension_piece(file_name))
+            .collect();
+        assert!(!extension_pieces.is_empty());
+        let own_pieces = [
+            "native_runtime.elf",
+            "names_runtime.elf",
+            "eval_runtime.elf",
+        ];
+        let extension_pieces = extension_pieces.iter().map(String::as_str);
+        for piece_name in own_pieces.into_iter().chain(extension_pieces) {
+            let piece_path = piece_folder.join(piece_name);
             assert_eq!(
                 list_locks(&["-d"], &piece_path),
                 Vec::<String>::new(),
@@ -11679,7 +11695,8 @@ mod native_compiler_tests {
                 "/",
                 crate::find_start_settings(),
             )
-            .unwrap_or_else(|script_error| panic!("{path_text}: {script_error:?}"));
+            .unwrap_or_else(|script_error| panic!("{path_text}: {script_error:?}"))
+            .program_bytes;
             let code_offset = super::find_code_file_offset() as usize;
             std::fs::write(
                 &code_path,
