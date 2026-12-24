@@ -1056,14 +1056,20 @@ fn find_switch_step(
     let mut look_index = step_index;
     let on_index = loop {
         match *step_items.get(look_index)? {
-            RunInstruction::JumpUnlessDeclared { function_index, .. }
-            | RunInstruction::CheckDeclared { function_index }
+            RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared {
+                function_index,
+                ..
+            })
+            | RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { function_index })
                 if *switch_items.get(function_index as usize)? =>
             {
                 break look_index as u32 + 1;
             }
             // On to the look at the next function of the name.
-            RunInstruction::JumpUnlessDeclared { target_index, .. } => {
+            RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared {
+                target_index,
+                ..
+            }) => {
                 look_index = target_index as usize;
             }
             _ => return None,
@@ -1297,8 +1303,8 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
             | RunInstruction::JumpJoinedText { .. }
             | RunInstruction::JumpTwice { .. }
             | RunInstruction::GeneralStep(CodeInstruction::KeepDefault { .. })
-            | RunInstruction::JumpUnlessDeclared { .. }
-            | RunInstruction::CheckDeclared { .. }
+            | RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared { .. })
+            | RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { .. })
             | RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray { .. })
             | RunInstruction::JumpLoopEnd {
                 is_turning: false,
@@ -3743,7 +3749,10 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
         // A look at a switch is gone once the function is on.
         let is_look = matches!(
             step_items.get(step_index),
-            Some(RunInstruction::JumpUnlessDeclared { .. } | RunInstruction::CheckDeclared { .. })
+            Some(
+                RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared { .. })
+                    | RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { .. })
+            )
         );
         if number_step == NumberStep::RunAside {
             aside_count += usize::from(!is_look);
@@ -3989,14 +3998,14 @@ fn run_aside_step(
             return (next_index as usize).checked_sub(aside_source.first_index);
         }
         // Off when the loop's steps were made ([`find_switch_step`]).
-        RunInstruction::JumpUnlessDeclared {
+        RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared {
             function_index,
             target_index,
-        } => {
+        }) => {
             let is_on = *aside_source.switch_items.get(function_index as usize)?;
             (!is_on, target_index as usize, own_index + 1)
         }
-        RunInstruction::CheckDeclared { function_index } => {
+        RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { function_index }) => {
             let is_on = *aside_source.switch_items.get(function_index as usize)?;
             return is_on.then_some(step_index + 1);
         }

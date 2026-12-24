@@ -3483,15 +3483,6 @@ enum RunInstruction {
     /// [`CodeInstruction::PassArgument`]s of a call a
     /// [`RunInstruction::CallDirect`] makes at its FinishCall.
     SkipStep,
-    /// The [`CodeInstruction::StartCall`] of a function that isn't on from
-    /// the script's start, before the [`RunInstruction::CallDirect`] that
-    /// makes the call: stops the script when its declaration has not run.
-    CheckDeclared { function_index: u32 },
-    /// [`CodeInstruction::JumpUnlessDeclared`].
-    JumpUnlessDeclared {
-        function_index: u32,
-        target_index: u32,
-    },
     /// The [`CodeInstruction::PassArgument`] of a variable past the
     /// parameters of a call a [`RunInstruction::CallDirect`] makes at its
     /// FinishCall: dropped, after PHP's warning when it has no value.
@@ -4628,7 +4619,7 @@ struct DirectCall {
     /// parameters are kept at the frame's end.
     kept_count_slot: Option<u32>,
     /// Whether it exists from the script's start. A call of any other
-    /// checks its switch first ([`RunInstruction::CheckDeclared`]).
+    /// checks its switch first ([`CodeInstruction::CheckDeclared`]).
     is_on_from_start: bool,
 }
 
@@ -8142,21 +8133,6 @@ impl<'run> ScriptInterpreter<'run> {
                     self.write_by_name(name_operand, source_operand, frame_index)
                 }
                 RunInstruction::SkipStep => go_next!(),
-                RunInstruction::CheckDeclared { function_index } => {
-                    if self.function_switch_items[function_index as usize] {
-                        go_next!()
-                    }
-                    Err(InstructionFailure::CallFailed(
-                        CallFailure::UndefinedFunction,
-                    ))
-                }
-                RunInstruction::JumpUnlessDeclared {
-                    function_index,
-                    target_index,
-                } => go_to_if!(
-                    !self.function_switch_items[function_index as usize],
-                    target_index
-                ),
                 RunInstruction::CheckArgument { slot_index } => {
                     if matches!(self.slot_cells[slot_index as usize], ScriptValue::NoValue) {
                         let pass_index = find_next_index!() - 1;
@@ -17232,7 +17208,7 @@ fn create_run_block(
             {
                 RunInstruction::SkipStep
             } else {
-                RunInstruction::CheckDeclared { function_index }
+                RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { function_index })
             };
             if found_call.is_worked_out {
                 run_instruction_items[found_call.start_index] = start_step;
@@ -19320,16 +19296,6 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_index,
         ),
         CodeInstruction::JumpTo { target_index } => RunInstruction::JumpAlways { target_index },
-        CodeInstruction::JumpUnlessDeclared {
-            function_index,
-            target_index,
-        } => RunInstruction::JumpUnlessDeclared {
-            function_index,
-            target_index,
-        },
-        CodeInstruction::CheckDeclared { function_index } => {
-            RunInstruction::CheckDeclared { function_index }
-        }
         CodeInstruction::JumpIfPresent {
             checked_slot,
             jump_when,
