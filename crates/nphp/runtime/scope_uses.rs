@@ -14,7 +14,7 @@ use crate::scope_rules::{
 };
 use crate::value_cells::{
     ValueCell, copy_cell, keep_message, keep_notices, read_tag, release_value, view_cell,
-    write_failure,
+    write_failure, read_cell_words,
 };
 use crate::value_rules::{MAX_NAMED_VARIABLES, NameFailure, ScopeUse, ValueView, find_text_key};
 use crate::variable_names::{
@@ -149,7 +149,7 @@ impl ScopeVariables for FrameScope {
             let variable_cell = self.frame_base.add(variable_place);
             let source_cell = item_value.find_cell();
             if read_tag(variable_cell) < TEXT_TAG && read_tag(source_cell) < TEXT_TAG {
-                variable_cell.write(source_cell.read());
+                variable_cell.write(read_cell_words(source_cell));
             } else {
                 copy_cell(variable_cell, source_cell);
             }
@@ -365,7 +365,7 @@ unsafe fn fill_name_template(
             let variable_cell = frame_scope.frame_base.add(variable_slot);
             // A value with no block is its two words.
             let item_value = if read_tag(variable_cell) < TEXT_TAG {
-                ItemValue::take_cell(variable_cell.read())
+                ItemValue::take_cell(read_cell_words(variable_cell))
             } else {
                 ItemValue::copy_from(variable_cell)
             };

@@ -5329,22 +5329,8 @@ impl NativeCompiler<'_> {
         assembler.emit_move_stack(frame_size, false);
         assembler.emit_compare_memory(RSP_REGISTER, STACK_LIMIT_FIELD);
         assembler.emit_jump_if(BELOW_CONDITION, large_label);
-        // As a call written in the script: a small frame gets its tags
-        // written one by one, which is faster than `rep stosq` starts.
-        let slot_count = frame_size / CELL_SIZE;
-        if slot_count <= 16 {
-            for slot_index in 0..slot_count {
-                // Read as a byte only, until a value is written whole.
-                assembler
-                    .emit_store_stack_byte(CELL_SIZE * slot_index + CELL_TAG_OFFSET, UNSET_TAG);
-            }
-        } else {
-            const _: () = assert!(UNSET_TAG == 0);
-            assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
-            assembler.emit_load_constant(RCX_REGISTER, i64::from(frame_size / 8));
-            assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
-            assembler.emit_bytes(&[0xF3, 0x48, 0xAB]); // rep stosq
-        }
+        // As a call written in the script.
+        emit_unset_frame(assembler, frame_size);
         assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
         assembler.emit_load_constant(RCX_REGISTER, i64::from(parameter_count));
         assembler.emit_load_extended_constant(0, count_slot);
@@ -6210,20 +6196,7 @@ impl NativeCompiler<'_> {
         // Calls that would take the stack too low stop.
         assembler.emit_compare_memory(RSP_REGISTER, STACK_LIMIT_FIELD);
         assembler.emit_jump_if(BELOW_CONDITION, large_label);
-        let slot_count = frame_size / CELL_SIZE;
-        if slot_count <= 16 {
-            for slot_index in 0..slot_count {
-                // Read as a byte only, until a value is written whole.
-                assembler
-                    .emit_store_stack_byte(CELL_SIZE * slot_index + CELL_TAG_OFFSET, UNSET_TAG);
-            }
-        } else {
-            const _: () = assert!(UNSET_TAG == 0);
-            assembler.emit_bytes(&[0x48, 0x89, 0xE7]); // mov rdi, rsp
-            assembler.emit_load_constant(RCX_REGISTER, i64::from(frame_size / 8));
-            assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
-            assembler.emit_bytes(&[0xF3, 0x48, 0xAB]); // rep stosq
-        }
+        emit_unset_frame(assembler, frame_size);
     }
 
     /// A value for the call started last, whose frame is at rsp: the
@@ -10723,6 +10696,40 @@ fn find_fresh_slots(bytecode_program: &BytecodeProgram, block_index: usize) -> V
         }
     }
     fresh_slot_items
+}
+
+/// The cells of a new frame of `frame_size` bytes at rsp, all with no
+/// value: only their types are written, each read as a byte until a
+/// value is written whole. A small frame gets them one by one; a larger
+/// one in a loop of four, which uses rdi and rcx. Never `rep stosq`: for
+/// the 300 bytes of a frame of 18 cells the processor takes about 150
+/// cycles over it, as long as the rest of a call with its function.
+fn emit_unset_frame(assembler: &mut CodeAssembler, frame_size: u32) {
+    const _: () = assert!(UNSET_TAG == 0 && CELL_SIZE == 16 && CELL_TAG_OFFSET == 8);
+    let slot_count = frame_size / CELL_SIZE;
+    let alone_count = if slot_count <= 16 {
+        slot_count
+    } else {
+        slot_count % 4
+    };
+    for slot_index in 0..alone_count {
+        assembler.emit_store_stack_byte(CELL_SIZE * slot_index + CELL_TAG_OFFSET, UNSET_TAG);
+    }
+    if alone_count == slot_count {
+        return;
+    }
+    assembler.emit_bytes(&[0x48, 0x8D, 0xBC, 0x24]); // lea rdi, [rsp + disp]
+    assembler.emit_bytes(&(CELL_SIZE * alone_count).to_le_bytes());
+    assembler.emit_load_constant(RCX_REGISTER, i64::from((slot_count - alone_count) / 4));
+    assembler.emit_bytes(&[
+        0xC6, 0x47, 0x08, 0x00, // mov byte [rdi + 0x08], 0
+        0xC6, 0x47, 0x18, 0x00, // mov byte [rdi + 0x18], 0
+        0xC6, 0x47, 0x28, 0x00, // mov byte [rdi + 0x28], 0
+        0xC6, 0x47, 0x38, 0x00, // mov byte [rdi + 0x38], 0
+        0x48, 0x83, 0xC7, 0x40, // add rdi, 64
+        0xFF, 0xC9, // dec ecx
+        0x75, 0xE8, // jnz the first of them
+    ]);
 }
 
 /// Where a slot's 16-byte cell is: from `slot_base`, [`SLOTS_FIELD`] in

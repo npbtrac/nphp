@@ -8700,6 +8700,37 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                     self.call_named(target_slot, callee_slot, argument_slot, named_index)
                 }
+                // `$GLOBALS['name']` of a variable with a value, a value
+                // put in one, and a temporary value let go of: done here,
+                // with none of the general step's work.
+                RunInstruction::GeneralStep(CodeInstruction::ReadGlobal {
+                    target_slot,
+                    global_slot,
+                    is_taken,
+                    ..
+                }) if let Some(found_value) = copy_or_take(
+                    &mut self.find_script_cells()[global_slot as usize],
+                    is_taken,
+                ) =>
+                {
+                    self.write_slot(target_slot, found_value);
+                    go_next!()
+                }
+                RunInstruction::GeneralStep(CodeInstruction::WriteGlobal {
+                    global_slot,
+                    source_operand: ValueOperand::SlotValue(source_slot),
+                }) if !matches!(self.slot_cells[source_slot as usize], ScriptValue::NoValue) => {
+                    let source_value = self.slot_cells[source_slot as usize].clone();
+                    self.find_script_cells()[global_slot as usize] = source_value;
+                    go_next!()
+                }
+                RunInstruction::GeneralStep(CodeInstruction::UnsetSlot {
+                    variable_slot,
+                    keeps_room,
+                }) => {
+                    unset_slot_value(&mut self.slot_cells[variable_slot as usize], keeps_room);
+                    go_next!()
+                }
                 RunInstruction::GeneralStep(code_instruction) => {
                     go_to_found!(self.run_general_step(code_instruction, find_next_index!()))
                 }

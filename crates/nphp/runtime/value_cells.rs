@@ -169,6 +169,25 @@ unsafe fn release_array(value_cell: *mut ValueCell) {
     unsafe { drop(ArrayValue::from_address((*value_cell).cell_payload)) };
 }
 
+/// The two words of a cell, each loaded alone. The program's own code
+/// writes a cell as two words, and one load of both right after would
+/// wait until both are in the cache: the processor hands a load the
+/// bytes of one write that is on its way, never of two.
+///
+/// # Safety
+/// It is a cell.
+#[inline(always)]
+pub unsafe fn read_cell_words(value_cell: *const ValueCell) -> ValueCell {
+    // Safety: the caller's promise. Volatile only so that the compiler
+    // keeps them two loads.
+    unsafe {
+        ValueCell {
+            cell_payload: core::ptr::read_volatile(&raw const (*value_cell).cell_payload),
+            cell_tag: core::ptr::read_volatile(&raw const (*value_cell).cell_tag),
+        }
+    }
+}
+
 /// `target = source`: a string is shared, and counted once more.
 ///
 /// # Safety
@@ -183,12 +202,9 @@ pub unsafe fn copy_cell(target_cell: *mut ValueCell, source_cell: *const ValueCe
             let array_view = ArrayView::from_address((*source_cell).cell_payload);
             core::mem::forget(array_view.share_array());
         }
-        let (cell_payload, cell_tag) = ((*source_cell).cell_payload, (*source_cell).cell_tag);
+        let source_words = read_cell_words(source_cell);
         release_value(target_cell);
-        (*target_cell) = ValueCell {
-            cell_payload,
-            cell_tag,
-        };
+        (*target_cell) = source_words;
     }
 }
 
