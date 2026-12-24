@@ -571,7 +571,8 @@ fn carry_the_piece_only_when_needed() {
         header_counts.push(u16::from_le_bytes([program_bytes[56], program_bytes[57]]));
     }
     let _ = std::fs::remove_dir_all(&test_folder);
-    assert_eq!(header_counts, [3, 4]);
+    // The piece is mapped in two parts, each with a header of its own.
+    assert_eq!(header_counts, [3, 5]);
 }
 
 /// Compiled programs keep the functions the last 8 calls by name found:

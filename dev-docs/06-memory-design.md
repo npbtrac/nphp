@@ -198,7 +198,10 @@ an array inside, which nphp doesn't copy: a pointer past the end, or on
 an element that was taken out, of an array with numbers for keys that
 has gaps (`[1 => 5, 7 => 6]`), or that a copy of closes up. PHP may then
 find another element, or none, than nphp, which finds the next one there
-is. (The key `$list[] = ...` takes after the last elements of a list
+is. And nphp may hold an array a call gave to another call (`g(f($list))`)
+until the same place runs again, where PHP has let go of it: `next($list)`
+with the pointer past the end then copies the array and starts again,
+where PHP moves nothing. (The key `$list[] = ...` takes after the last elements of a list
 were taken out and a smaller key was written was a second one: it is
 PHP's since story 3.)
 
