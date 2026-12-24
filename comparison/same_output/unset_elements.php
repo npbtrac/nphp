@@ -28,7 +28,7 @@ function keep_given($some_list)
 
 for ($turn_index = 0; $turn_index < 4; $turn_index++) {
     $first_result = keep_next($turn_index);
-    var_dump($first_result);
+    echo $first_result === null ? "null" : $first_result, "\n";
     $second_result = keep_first($turn_index);
     echo $second_result, "\n";
     $third_result = keep_given([$turn_index, 5]);
