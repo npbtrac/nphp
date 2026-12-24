@@ -644,6 +644,41 @@ pub unsafe extern "C" fn nphp_call_known(
     }
 }
 
+/// `get_included_files()` or `get_required_files()`, called directly:
+/// with no value, the kept list at once.
+///
+/// # Safety
+/// As [`nphp_call_known`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_list_files(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+    function_number: i64,
+) -> NumberPair {
+    if argument_count == 0
+        && let Ok(path_list) = crate::included_files::list_included_files()
+    {
+        return NumberPair {
+            first_number: path_list.into_address(),
+            second_number: u64::from(ARRAY_TAG),
+        };
+    }
+    // Safety: as this function's contract.
+    unsafe {
+        nphp_call_known(
+            argument_cells,
+            argument_count,
+            function_table,
+            switch_base,
+            constant_cell,
+            function_number,
+        )
+    }
+}
+
 /// `get_error_handler(...)`, called directly.
 ///
 /// # Safety

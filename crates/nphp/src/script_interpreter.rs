@@ -1138,6 +1138,10 @@ pub(crate) struct SharedWorld {
     constant_store: ConstantStore,
     /// The files that were included, for `include_once`.
     included_store: IncludedStore,
+    /// The array `get_included_files` gave last, with how many files
+    /// were included then: the next call is given it again, until one
+    /// more file is included.
+    kept_file_list: Option<(usize, ArrayValue)>,
     /// The real paths of those that code worked out.
     path_store: PathStore,
     /// The code of those that were included again.
@@ -1291,6 +1295,7 @@ impl SharedWorld {
             reaches_globals,
             constant_store,
             included_store,
+            kept_file_list: None,
             path_store: PathStore::default(),
             included_code: IncludedCode::default(),
             eval_code: EvalCodeStore::default(),
@@ -1589,6 +1594,28 @@ impl SharedWorld {
         self.included_store.list_paths()
     }
 
+    /// `get_included_files()`: the paths of the files included, in
+    /// order. `None` when there is no memory for the list.
+    ///
+    /// What is kept of it: the array given last, with the paths in it,
+    /// until one more file is included; a script that changes the array
+    /// it is given copies it first.
+    pub(crate) fn list_file_array(&mut self) -> Option<ArrayValue> {
+        let path_count = self.included_store.count_paths();
+        if let Some((kept_count, kept_list)) = &self.kept_file_list
+            && *kept_count == path_count
+        {
+            return Some(kept_list.clone());
+        }
+        let path_items = self.included_store.list_paths();
+        let mut path_list = ArrayValue::create_with_room(false, path_items.len())?;
+        for path_bytes in path_items {
+            add_listed_text(&mut path_list, &path_bytes).ok()?;
+        }
+        self.kept_file_list = Some((path_count, path_list.clone()));
+        Some(path_list)
+    }
+
     /// The names of these functions, in lower case, in the order they were
     /// declared.
     pub(crate) fn list_eval_functions(&self) -> Vec<Box<[u8]>> {
@@ -1834,6 +1861,11 @@ impl IncludedStore {
         self.included_paths
             .insert(canonical_path.to_string(), path_order);
         false
+    }
+
+    /// How many files were included.
+    pub(crate) fn count_paths(&self) -> usize {
+        self.included_paths.len()
     }
 
     /// The files, in the order they were first included, the script first.
@@ -12219,6 +12251,20 @@ impl<'run> ScriptInterpreter<'run> {
                 | MEMORY_USAGE_FUNCTION
                 | PEAK_USAGE_FUNCTION,
             ) => self.run_handler_call(call_slots),
+            // The list of the files is kept: a call with no value is
+            // given it at once.
+            ScriptValue::IntegerNumber(INCLUDED_FILES_FUNCTION | REQUIRED_FILES_FUNCTION)
+                if argument_count == 0 =>
+            {
+                let kept_list = self.shared_world.borrow_mut().list_file_array();
+                match kept_list {
+                    Some(path_list) => {
+                        self.write_slot(target_slot, ScriptValue::ArrayItems(path_list));
+                        true
+                    }
+                    None => false,
+                }
+            }
             _ => false,
         };
         let call_result = if is_done {
@@ -12906,13 +12952,11 @@ impl<'run> ScriptInterpreter<'run> {
         }
         match function_number {
             INCLUDED_FILES_FUNCTION | REQUIRED_FILES_FUNCTION => {
-                let path_items = self.shared_world.borrow().list_included_files();
-                let mut path_list = ArrayValue::create_with_room(false, path_items.len())
+                let path_list = self
+                    .shared_world
+                    .borrow_mut()
+                    .list_file_array()
                     .ok_or_else(create_text_failure)?;
-                for path_bytes in path_items {
-                    add_listed_text(&mut path_list, &path_bytes)
-                        .map_err(|_| create_text_failure())?;
-                }
                 Ok(ScriptValue::ArrayItems(path_list))
             }
             DEFINED_FUNCTIONS_FUNCTION => {

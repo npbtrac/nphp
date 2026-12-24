@@ -318,6 +318,12 @@ impl IncludedStore {
         }
     }
 
+    /// How many files were included.
+    pub(crate) fn count_paths(&self) -> usize {
+        // Safety: the field is in the program's memory, always mapped.
+        (unsafe { *(crate::native_layout::INCLUDE_COUNT_ADDRESS as *const u64) }) as usize
+    }
+
     /// The files, in the order they were first included, the script first.
     pub(crate) fn list_paths(&self) -> Vec<Box<[u8]>> {
         let mut path_items: Vec<(u32, Box<[u8]>)> = self

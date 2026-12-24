@@ -246,6 +246,12 @@ pub const INCLUDE_MARKS_ADDRESS: u64 = DATA_ADDRESS + INCLUDE_MARKS_FIELD as u64
 pub const EVAL_LIST_FIELD: u32 = EVAL_PLACE_FIELD + 56;
 pub const EVAL_LIST_ADDRESS: u64 = DATA_ADDRESS + EVAL_LIST_FIELD as u64;
 const _: () = assert!(EVAL_LIST_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The list `get_included_files` gave last (`runtime/included_files.rs`):
+/// the address of its array, 0 for none, then how many files were
+/// included when it was made, 8 bytes each.
+pub const FILE_LIST_FIELD: u32 = EVAL_PLACE_FIELD + 64;
+pub const FILE_LIST_ADDRESS: u64 = DATA_ADDRESS + FILE_LIST_FIELD as u64;
+const _: () = assert!(FILE_LIST_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 pub const EXIT_STATUS_ADDRESS: u64 = DATA_ADDRESS + EXIT_STATUS_FIELD as u64;

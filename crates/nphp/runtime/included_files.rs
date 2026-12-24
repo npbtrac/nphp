@@ -73,6 +73,32 @@ pub fn visit_program_files(mut visit_file: impl FnMut(u32, &'static [u8])) {
 /// `get_included_files()`.
 #[allow(dead_code)]
 pub fn list_included_files() -> Result<ArrayValue, ArrayFailure> {
+    let kept_field = crate::native_layout::FILE_LIST_ADDRESS as *mut u64;
+    // Safety: the fields are in the program's memory, always mapped; the
+    // first is 0 or the address of the array kept, one use of which is
+    // the field's own.
+    unsafe {
+        let file_count = *(INCLUDE_COUNT_ADDRESS as *const u64);
+        if *kept_field != 0 && *kept_field.add(1) == file_count {
+            return Ok(crate::array_blocks::ArrayView::from_address(*kept_field).share_array());
+        }
+        let path_list = list_files_anew()?;
+        if *kept_field != 0 {
+            drop(ArrayValue::from_address(*kept_field));
+        }
+        *kept_field = path_list.clone().into_address();
+        *kept_field.add(1) = file_count;
+        Ok(path_list)
+    }
+}
+
+/// The list of the files included, made of them one by one.
+///
+/// What is kept of it: the array [`list_included_files`] gave last, with
+/// the paths in it, until one more file is included; the next call is
+/// given the same array, which a script that changes it copies first.
+#[allow(dead_code)]
+fn list_files_anew() -> Result<ArrayValue, ArrayFailure> {
     let mut path_list = ArrayValue::create_empty();
     if add_eval_texts(&mut path_list, FILE_LIST_KIND)? {
         return Ok(path_list);
