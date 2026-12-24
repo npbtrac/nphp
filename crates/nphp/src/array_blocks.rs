@@ -624,6 +624,15 @@ impl<'array> ArrayView<'array> {
         }
     }
 
+    /// The values of every place there is to look at, in their places,
+    /// those taken out among them, of a list or a table.
+    #[inline(always)]
+    pub fn read_place_items(self) -> &'array [ItemValue] {
+        // Safety: the places below the count of those used hold values,
+        // for as long as the view is one.
+        unsafe { core::slice::from_raw_parts(self.find_items(), self.count_places()) }
+    }
+
     /// [`Self::find_nearby_number`] for the string of a key.
     #[inline(always)]
     pub fn find_nearby_text(self, key_hash: u32, known_key: &KeyText) -> Option<&'array ItemValue> {
@@ -2737,6 +2746,29 @@ impl ArrayValue {
 
     /// Makes the array the caller's own: a copy when something else uses it.
     #[inline(always)]
+    /// After `+` added nothing to an array something else holds too: a
+    /// block of its own when a value in it is NAN. PHP's sum is always a
+    /// new array, and one with a NAN is not equal to the array it was
+    /// made from, as NAN is not equal to itself; any other is equal to a
+    /// copy of itself, and stays shared, with no memory taken.
+    pub fn split_unequal_copy(&mut self) -> Result<(), ArrayFailure> {
+        if self.is_unshared() {
+            return Ok(());
+        }
+        let array_view = self.find_view();
+        let has_unequal = (0..array_view.count_places()).any(|place_index| {
+            matches!(
+                array_view.find_place_value(place_index).map(|item_value| item_value.view_value()),
+                Some(ValueView::FloatNumber(float_value)) if float_value.is_nan()
+            )
+        });
+        if !has_unequal {
+            return Ok(());
+        }
+        let used_count = array_view.find_header().used_count;
+        self.copy_block(used_count)
+    }
+
     pub fn make_own(&mut self) -> Result<(), ArrayFailure> {
         if self.is_unshared() {
             return Ok(());

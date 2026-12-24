@@ -366,6 +366,24 @@ doesn't):
   gets it back after the change. An error in between stops the script
   today; when `try` comes, what catches it must find the array back in
   the variable.
+- A short function that changes one element of its parameter and gives
+  it back (`$changed = change_copy($kept, $place, $value)`) has its body
+  copied where it is called, and what it gives back is **moved** to
+  `$changed`. From the second turn on, `$changed` holds the copy the
+  turn before made: when nothing else uses it and it has the keys of
+  `$kept` at the same places, the values of `$kept` and the new one are
+  written over its own, and no block is asked for or given back. A
+  string or an array among the values is shared and counted as in any
+  copy. What shares the earlier copy (`$seen[] = $changed`) keeps it:
+  the block is then not `$changed`'s alone, and a new one is made
+  (`changed_copies.php`).
+- `+` of two arrays gives the left one itself when the right one adds
+  nothing, with no copy, but for an array that holds `NAN` at its top:
+  PHP's sum is always a new array, and one with `NAN` in it is not equal
+  to the array it was made from, so nphp makes that copy
+  (`split_unequal_copy`, `nan_arrays.php`). An array written in the
+  script with `NAN` in it is never shared with another written the same
+  way, for the same reason.
 - Code from `eval` in a compiled program gets the arrays of the
   variables it can reach moved to it, and gives them back when it ends,
   also when it stops.

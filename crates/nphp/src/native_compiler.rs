@@ -44,12 +44,12 @@ use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
 use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
-    BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout, InlineSite,
-    InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, PlaceItem,
-    SetVariableMap, StoredOperand, ValueOperand, WholeCast, compile_bytecode, find_array_refill,
-    find_character_jump, find_jump_target, find_once_read_texts, find_set_variables,
-    find_whole_cast, find_written_slot, has_turned_sides, list_operands, replace_operand,
-    view_constant,
+    BytecodeProgram, CallFailure, ChangedCopy, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout,
+    InlineSite, InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand,
+    PlaceItem, SetVariableMap, StoredOperand, ValueOperand, WholeCast, compile_bytecode,
+    find_array_refill, find_changed_copy, find_character_jump, find_jump_target,
+    find_once_read_texts, find_set_variables, find_whole_cast, find_written_slot, has_turned_sides,
+    list_operands, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
@@ -113,7 +113,8 @@ use native_runtime_symbols::{
     NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS,
     NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
     NPHP_UNSET_BY_NAME_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
-    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
+    NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
     NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
     NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
@@ -2376,6 +2377,12 @@ impl NativeCompiler<'_> {
                     ),
                 );
             }
+            if self.unjumped_items[instruction_index + 1]
+                && self.unjumped_items.get(instruction_index + 2) == Some(&true)
+                && let Some(changed_copy) = find_changed_copy(instruction_items, instruction_index)
+            {
+                self.emit_changed_copy(changed_copy, instruction_labels[instruction_index + 3]);
+            }
             if once_read_items[instruction_index]
                 && self.unjumped_items[instruction_index + 1]
                 && let Some(whole_cast) = find_whole_cast(
@@ -2622,6 +2629,14 @@ impl NativeCompiler<'_> {
                             copy_labels[instruction_index + 2],
                         ),
                     );
+                }
+                if self.unjumped_items[instruction_index + 1]
+                    && self.unjumped_items.get(instruction_index + 2) == Some(&true)
+                    && let Some(&after_label) = copy_labels.get(instruction_index + 3)
+                    && let Some(changed_copy) =
+                        find_changed_copy(instruction_items, instruction_index)
+                {
+                    self.emit_changed_copy(changed_copy, after_label);
                 }
                 if once_read_items[instruction_index]
                     && self.unjumped_items[instruction_index + 1]
@@ -5141,6 +5156,52 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_jump(after_label);
         assembler.place_label(written_label);
+    }
+
+    /// A copy of an array that is changed at one key and moved to a
+    /// variable ([`ChangedCopy`]): on to `after_label` past the three
+    /// with the changed copy written over the array the variable holds,
+    /// where the runtime can (`nphp_write_changed_copy`); on to the copy,
+    /// the write and the move, which run as written, where it can't.
+    fn emit_changed_copy(&mut self, changed_copy: ChangedCopy, after_label: CodeLabel) {
+        let slot_base = self.slot_base;
+        let written_label = self.code_assembler.create_label();
+        let assembler = &mut self.code_assembler;
+        // Two arrays, or the runtime is not asked.
+        assembler.emit_compare_byte(find_tag_field(slot_base, changed_copy.kept_slot), ARRAY_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, written_label);
+        assembler.emit_compare_byte(
+            find_tag_field(slot_base, changed_copy.source_slot),
+            ARRAY_TAG,
+        );
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, written_label);
+        assembler.emit_load_effective(
+            RDI_REGISTER,
+            find_cell_field(slot_base, changed_copy.kept_slot),
+        );
+        assembler.emit_load_effective(
+            RSI_REGISTER,
+            find_cell_field(slot_base, changed_copy.source_slot),
+        );
+        assembler.emit_load_effective(
+            RDX_REGISTER,
+            find_cell_field(slot_base, changed_copy.stored_slot),
+        );
+        match changed_copy.key_operand {
+            ValueOperand::SlotValue(key_slot) => {
+                assembler.emit_load_effective(RCX_REGISTER, find_cell_field(slot_base, key_slot));
+                assembler.emit_call_address(NPHP_WRITE_CHANGED_COPY_ADDRESS);
+            }
+            ValueOperand::ConstantValue(key_number) => {
+                assembler.emit_load_constant(RCX_REGISTER, key_number);
+                assembler.emit_call_address(NPHP_WRITE_CHANGED_NUMBER_ADDRESS);
+            }
+            ValueOperand::ConstantItem(_) => unreachable!("a slot or a whole number"),
+        }
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, after_label);
+        assembler.place_label(written_label);
+        self.held_slot = None;
     }
 
     /// A join that only a comparison right after reads, compared with no

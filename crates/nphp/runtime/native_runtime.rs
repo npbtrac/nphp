@@ -304,6 +304,11 @@ pub unsafe extern "C" fn nphp_compute_arithmetic(
     if let (ArithmeticOperator::AddOperator, value_rules::ValueView::ArrayItems(left_array), value_rules::ValueView::ArrayItems(right_array)) =
         (arithmetic_operator, left_view, right_view)
     {
+        // `$list += $list`: nothing to add, and the list stays the one
+        // it is.
+        if core::ptr::eq(target_cell.cast_const(), left_cell) && left_array == right_array {
+            return 0;
+        }
         // Safety: a cell; the views are not used any more once the sum
         // is made.
         return match array_paths::add_arrays(left_array, right_array) {
@@ -1214,6 +1219,101 @@ pub unsafe extern "C" fn nphp_refill_array(
             }
         }
         (*kept_cell).cell_payload
+    }
+}
+
+/// `$kept = <$source with $stored at $key>`, written over the array
+/// `kept_cell` holds: 1 when nothing else uses that array and it has the
+/// keys of the source at the same places and no other (as after an
+/// earlier turn of the same statement), and the key is one of them. No
+/// block is asked for and none given back. 0, with nothing done, for
+/// anything else: the program then copies, writes and moves as written.
+///
+/// # Safety
+/// All are cells.
+#[inline(never)]
+unsafe fn write_changed_copy(
+    kept_cell: *mut ValueCell,
+    source_cell: *const ValueCell,
+    stored_cell: *const ValueCell,
+    array_key: ArrayKey<'_>,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        // A variable with no value gives PHP's warning.
+        if value_cells::read_tag(source_cell) != ARRAY_TAG
+            || value_cells::read_tag(stored_cell) == UNSET_TAG
+        {
+            return 0;
+        }
+        let source_view = ArrayView::from_address((*source_cell).cell_payload);
+        // A key the array has not is a new element.
+        let Some(changed_place) = source_view.find_key_place(array_key) else {
+            return 0;
+        };
+        let Some(kept_array) = (*(kept_cell as *mut ItemValue)).find_array_mut() else {
+            return 0;
+        };
+        let Some(kept_items) = kept_array.find_refilled_items(source_view) else {
+            return 0;
+        };
+        // As many places in both, each with a value.
+        for (kept_item, source_item) in kept_items.iter_mut().zip(source_view.read_place_items()) {
+            if kept_item.is_block() || source_item.is_block() {
+                copy_cell(
+                    core::ptr::from_mut(kept_item).cast(),
+                    core::ptr::from_ref(source_item).cast(),
+                );
+            } else {
+                // Neither is counted: the bytes, as they are.
+                core::ptr::copy_nonoverlapping(source_item, kept_item, 1);
+            }
+        }
+        if let Some(changed_item) = kept_items.get_mut(changed_place) {
+            copy_cell(core::ptr::from_mut(changed_item).cast(), stored_cell);
+        }
+        1
+    }
+}
+
+/// [`write_changed_copy`] with the key in a cell: a whole number or a
+/// string, as any other key may give a message.
+///
+/// # Safety
+/// All are cells.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_write_changed_copy(
+    kept_cell: *mut ValueCell,
+    source_cell: *const ValueCell,
+    stored_cell: *const ValueCell,
+    key_cell: *const ValueCell,
+) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        let array_key = match view_cell(key_cell) {
+            value_rules::ValueView::IntegerNumber(key_number) => ArrayKey::WholeNumber(key_number),
+            value_rules::ValueView::TextBytes(key_bytes) => value_rules::find_text_key(key_bytes),
+            _ => return 0,
+        };
+        write_changed_copy(kept_cell, source_cell, stored_cell, array_key)
+    }
+}
+
+/// [`write_changed_copy`] with a whole number written in the script as
+/// the key.
+///
+/// # Safety
+/// The first three are cells.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_write_changed_number(
+    kept_cell: *mut ValueCell,
+    source_cell: *const ValueCell,
+    stored_cell: *const ValueCell,
+    key_number: i64,
+) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        write_changed_copy(kept_cell, source_cell, stored_cell, ArrayKey::WholeNumber(key_number))
     }
 }
 

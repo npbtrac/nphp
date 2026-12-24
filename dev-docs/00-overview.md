@@ -254,6 +254,13 @@ include runs, as any worked-out path, up to that same limit.
 
 What differs from PHP, in both modes, until a later story or epic:
 
+- an array stored in itself through its name (`$$name[] = $list` where
+  `$name` holds `'list'`): PHP writes the array into its own new place,
+  so the element is the array itself, with that place, without end
+  (`$list[2][2][2] === $list`). An array of nphp can't hold itself (its
+  blocks are counted, and such a circle would never be freed): the
+  element is a copy of the array as it was before, as `$list[] = $list`
+  gives in PHP too;
 - a syntax error is in nphp's words: PHP's parser names the tokens it
   expects from its own grammar;
 - a function declared twice in an included file is refused before
@@ -686,7 +693,7 @@ listed here, and in the pull request that changes it:
 | A block for the messages that wait, and the string of the last message a handler took (since improvement 16.2) | compiled programs with a handler (`runtime/error_handlers.rs`) | one block of 8 KiB, and one string the handler kept none of | at each message: the block is emptied, the string written again, or a new one made when it is too small or used |
 | The steps of loops of numbers in the form their own loop runs (since improvement 14.4) | interpreter mode (`NumberProgramList`) | 24 bytes a step of the block, from its first such loop to its last, made when one first turns; counted with the code of an `include` or `eval` that is kept | never: they are the block's own steps, and go when the block's steps go or a number is written into them (`eval`) |
 | The place of an element read or written by a key written in the code (`$list['name']`; since epic 18, story 2) | compiled programs (`native_arrays.rs`) | 4 bytes for each such place in the code | at each read and write: the place is used only when the array has that very key there; else the key is looked for by its hash |
-| The room of a list given `[]` (`$list = []`), and the array a variable holds when the same array written in the script is given to it again (`$pair = [$first, $second]`; since improvement 18.1) | both modes (`array_blocks.rs`: `empty_list`, `find_refilled_items`) | nothing more than the variable held: a list's room for at most 64 values (1,056 bytes) stays the variable's while it is empty, where PHP gives it back; an array written again is the same block | at each such statement: only for an array nothing else uses, and for one written again only when it has the very keys of the one written, at the same places, with none added or taken out; else a new array is made as before |
+| The room of a list given `[]` (`$list = []`), and the array a variable holds when the same array written in the script is given to it again (`$pair = [$first, $second]`; since improvement 18.1), or when a copy of another array changed at one key is (`$changed = change_copy($kept, $place, $value)` with a short function that writes one element of its parameter and gives it back, or the same three steps written out; since story 3 of epic 18) | both modes (`array_blocks.rs`: `empty_list`, `find_refilled_items`; `number_steps.rs`: `write_changed_copy`; `nphp_write_changed_copy` in the runtime) | nothing more than the variable held: a list's room for at most 64 values (1,056 bytes) stays the variable's while it is empty, where PHP gives it back; an array written again is the same block | at each such statement: only for an array nothing else uses, and for one written again only when it has the very keys of the one written (or of the array copied), at the same places, with none added or taken out, and for a changed copy only when the key changed is one of them; else a new array is made as before |
 | The place of the element last found by a key in a table: a whole number (`$totals[$number]` where the array is no list; since improvement 18.1's second round), in interpreter mode a string written in the script (`$item['name']`; since improvement 18.2), or a string worked out when the script runs (`$labels['k' . $number]`; since improvement 18.2's eighth round) | both modes (`array_blocks.rs`: `find_table_place`, `find_known_place`, `find_text_hint`, `find_number_hints`; a compiled program's own code tries a whole number's before any call, `native_arrays.rs`: `emit_hint_search`, since improvement 18.2, and its runtime a string's with no call inside, `find_hinted_text`, since improvement 18.2's ninth round) | 2,048 places of 2 bytes (256 of 4 bytes until improvement 18.2's fifth round, 64 until its second), by the key (a string's length and its first or last bytes, or its hash) and the array's address: 4 KiB, in a compiled program's fixed memory; the three kinds of keys share the places | at each lookup: the place is used only when it is within the array, holds an element, and that element's key is the one asked for; any other lookup searches the table and writes the place it finds, as a key put in the table does. Never emptied: a place that is wrong is just not used |
 | The first block of an array of one element that was let go of, for the next array made with one element (`$new['a']['b'][] = $item`; since improvement 18.2's fifth round) | both modes (`array_blocks.rs`: `keep_first_block`, `insert_first`, `take_kept_table`; since improvement 18.2's eighth round also where an array is written with its one key, `['name' => $value]`, and in the arrays a compiled program makes on the way to an element) | 9 blocks at most: one list's (96 bytes) and eight tables' by their key's hash (152 bytes each), 1.3 KiB for a thread or a program, counted in the script's memory; a table whose key is a string longer than 32 bytes is not kept | at each array made with one element: the block is taken only when its key is the one asked for (the same number, or a string of the same bytes), and is written again as a new array; a block is given back when another takes its place |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
@@ -923,6 +930,24 @@ What makes calls cheaper since improvement 14.2:
   there (`find_set_variables`): a copy in a loop would find a variable
   of an earlier turn set where PHP warns. `isset` and `??` in a body,
   and calls in it, keep it a call;
+- since story 3 of epic 18, a body that writes an element of a
+  variable (`$given_list[$place] = $value; return $given_list;`) is
+  copied too, when it has no `if` or loop and the variable surely has a
+  value. The array it gives back is then moved to the caller's variable,
+  not copied and let go of. Where the three steps left are a copy of an
+  array, one element written and the move, and the variable that takes
+  the result holds an array nothing else uses, with the keys of the
+  array copied at the same places (the changed copy an earlier turn
+  made), the values are written over that array's and no array is made
+  or freed (`CopyChanged` in interpreter mode's loop of numbers,
+  `emit_changed_copy` and `nphp_write_changed_copy` in compiled
+  programs). Anything else (a key the array has not, a variable with no
+  value, a shared array) runs the three steps as written;
+- two lists of as many elements, none taken out, are compared place by
+  place with no key looked for, and their whole numbers eight places at
+  a time with no jump on what they hold (`compare_whole_lists`): where
+  two lists first differ is for the data to say, and a wrong guess of it
+  costs more than the few places read for nothing;
 - a call with more values than its function has parameters is copied
   too: the extra values are worked out in order and dropped, and a
   variable among them is copied into a slot of its own, for PHP's
@@ -1557,7 +1582,10 @@ every cast of every kind of value, `isset`, `empty` and `unset` (story 6:
 `casts.php` and `variable_checks.php`), the other statements (story 7:
 `statements.php` and `jumps.php`), arrays (epic 18, story 2:
 `array_values.php` and `array_loops.php`; story 3: `array_compare.php`,
-and `array_copies.php`, under a memory limit no needless copy fits in),
+`array_copies.php`, under a memory limit no needless copy fits in,
+`changed_copies.php` for the copies written over the array a variable
+holds, `nan_arrays.php` for arrays with `NAN` in them and
+`named_warnings.php` for a name that warns, once, where it is used),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's

@@ -159,6 +159,7 @@ pub fn add_arrays(
     if left_view.count_elements() != 0 {
         sum_array.add_missing(right_view)?;
     }
+    sum_array.split_unequal_copy()?;
     Ok(sum_array)
 }
 
@@ -457,7 +458,10 @@ pub fn compute_item(
         let ValueView::ArrayItems(source_array) = source_view else {
             return Ok(());
         };
-        changed_array.add_missing(source_array)?;
+        if changed_array.find_view() != source_array {
+            changed_array.add_missing(source_array)?;
+            changed_array.split_unequal_copy()?;
+        }
         return Ok(());
     } else {
         let left_view = changed_item.view_value();

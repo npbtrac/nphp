@@ -87,10 +87,10 @@ mod item_steps;
 use item_steps::{
     KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number, append_number,
     append_number_turns, cast_to_list, change_path_at, change_path_quickly, count_slot_items,
-    find_slot_append, give_written_item, read_joined_item, read_known_item, read_nearby_keyed,
-    read_nearby_known, read_path_at, read_path_quickly, read_slot_item, remove_quick_number,
-    run_item_quickly, store_keyed_number, write_keyed_item, write_known_item, write_nearby_keyed,
-    write_nearby_known,
+    find_plain_key, find_slot_append, give_written_item, read_joined_item, read_known_item,
+    read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly, read_slot_item,
+    remove_quick_number, run_item_quickly, store_keyed_number, write_keyed_item, write_known_item,
+    write_nearby_keyed, write_nearby_known,
 };
 #[path = "number_steps.rs"]
 mod number_steps;
@@ -11428,12 +11428,19 @@ impl<'run> ScriptInterpreter<'run> {
         {
             // `$list += $other`: the list isn't copied when nothing else
             // holds it.
-            if left_operand == ValueOperand::SlotValue(target_slot) && left_array != right_array {
+            if left_operand == ValueOperand::SlotValue(target_slot) {
+                // `$list += $list`: nothing to add, and the list stays
+                // the one it is.
+                if left_array == right_array {
+                    return Ok(());
+                }
                 let right_array = right_array.share_array();
                 let ScriptValue::ArrayItems(mut left_array) = self.take_slot(target_slot) else {
                     unreachable!("the left side is an array")
                 };
-                let add_result = left_array.add_missing(right_array.find_view());
+                let add_result = left_array
+                    .add_missing(right_array.find_view())
+                    .and_then(|()| left_array.split_unequal_copy());
                 self.write_slot(target_slot, ScriptValue::ArrayItems(left_array));
                 add_result.map_err(OperationFailure::from)?;
                 return Ok(());

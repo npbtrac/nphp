@@ -1714,7 +1714,7 @@ fn make_array(
 
 /// The key a value is, when it is one with no message.
 #[inline(always)]
-fn find_plain_key(key_value: &ScriptValue) -> Option<ArrayKey<'_>> {
+pub(super) fn find_plain_key(key_value: &ScriptValue) -> Option<ArrayKey<'_>> {
     match key_value {
         ScriptValue::IntegerNumber(key_number) => Some(ArrayKey::WholeNumber(*key_number)),
         ScriptValue::TextString(key_text) => Some(find_text_key(key_text.find_bytes())),
