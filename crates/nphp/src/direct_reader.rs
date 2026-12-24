@@ -286,6 +286,17 @@ impl PendingValue {
         PendingValue::create_pending(PendingKind::WrittenValue(value_operand), 0)
     }
 
+    /// It is only looked at as a condition
+    /// ([`BlockCompiler::compile_condition`]).
+    fn mark_condition(&mut self) {
+        if self.is_bare()
+            && let PendingKind::LastInstruction(CodeInstruction::ReadOffset { read_kind, .. }, _) =
+                &mut self.pending_kind
+        {
+            *read_kind = OffsetReadKind::ConditionTest;
+        }
+    }
+
     fn is_bare(&self) -> bool {
         self.negation_count == 0 && self.silence_slot.is_none()
     }
@@ -604,6 +615,7 @@ impl DirectReader<'_> {
         if pending_value.negation_count > 0 {
             let expression_line = pending_value.expression_line;
             pending_value.negation_count -= 1;
+            pending_value.mark_condition();
             let inner_compiled = self.finish_value(pending_value)?;
             let source_operand = inner_compiled.value_operand;
             if let Some(script_constant) = self.block_compiler.find_constant(source_operand) {
@@ -748,6 +760,7 @@ impl DirectReader<'_> {
                 _ => {}
             }
         }
+        pending_value.mark_condition();
         let compiled_value = self.finish_value(pending_value)?;
         let condition_operand = compiled_value.value_operand;
         if let Some(script_constant) = self.block_compiler.find_constant(condition_operand) {
@@ -2068,6 +2081,10 @@ impl DirectReader<'_> {
             let key_value = self.read_expression(None)?;
             let line_number = self.find_value_end_line();
             self.expect_mark(mark!("]"))?;
+            // Two keys or more are a path, which the other reader makes.
+            if self.is_mark_next(mark!("[")) {
+                return None;
+            }
             let key_compiled = self.finish_value(key_value)?;
             container_value = PendingValue::create_pending(
                 PendingKind::LastInstruction(
@@ -2496,6 +2513,24 @@ impl DirectReader<'_> {
         if word_kind == word!("func_num_args") || word_kind == word!("func_get_arg") {
             return None;
         }
+        let is_size_name = word_kind == word!("sizeof");
+        if argument_count == 1 && (is_size_name || word_kind == word!("count")) {
+            let counted_value = self.read_expression(None)?;
+            let counted_compiled = self.finish_value(counted_value)?;
+            self.expect_mark(mark!(")"))?;
+            return Some(PendingValue::create_pending(
+                PendingKind::LastInstruction(
+                    CodeInstruction::CountItems {
+                        target_slot: 0,
+                        source_operand: counted_compiled.value_operand,
+                        is_size_name,
+                        is_moved: counted_compiled.is_moved(),
+                    },
+                    create_place(line_number, [counted_compiled.read_line, 0]),
+                ),
+                line_number,
+            ));
+        }
         let callee_slot = self.block_compiler.allocate_temporary();
         if word_kind == word!("call_user_func") {
             if argument_count == 0 {
@@ -2619,15 +2654,16 @@ impl DirectReader<'_> {
         let line_number = self.find_value_end_line();
         self.expect_mark(mark!("]"))?;
         let key_compiled = self.finish_value(key_value)?;
-        let checked_operand = self.block_compiler.emit_quiet_offset(
-            ValueOperand::SlotValue(variable_slot),
-            key_compiled,
-            OffsetReadKind::PresentTest,
-            line_number,
+        let checked_slot = self.block_compiler.allocate_temporary();
+        self.block_compiler.emit_offset_read(
+            CompiledValue {
+                value_operand: ValueOperand::SlotValue(variable_slot),
+                read_line: 0,
+            },
+            &[Some(key_compiled)],
+            (OffsetReadKind::PresentTest, line_number),
+            checked_slot,
         );
-        let ValueOperand::SlotValue(checked_slot) = checked_operand else {
-            return None;
-        };
         Some((checked_slot, false, line_number))
     }
 

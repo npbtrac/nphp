@@ -5,7 +5,7 @@
 //! `random_source.rs`'s, which are faster, and which no script can tell
 //! from PHP's.
 //!
-//! The generator is there only from the seed on (2.5 KiB), and is one for
+//! The generator is there only from the seed on (5 KiB), and is one for
 //! a whole run: code from `eval` and included files share it. nphp keeps
 //! it for the thread that runs the script; a compiled program keeps it on
 //! its string heap, at the address in `SEEDED_STATE_FIELD`.
@@ -17,9 +17,28 @@ const STATE_DISTANCE: usize = 397;
 /// The largest number `mt_rand()` and `rand()` give with no values.
 pub const LARGEST_NUMBER: i64 = 0x7FFF_FFFF;
 
+/// Added to the next number's index in the old variant, so that a compiled
+/// program's own code, which knows only the usual one, leaves it to
+/// [`SeededSource::pick_from`].
+const OLD_VARIANT_MARK: u32 = 1 << 16;
+/// Where a compiled program's own code finds the numbers ready, the index
+/// of the next one, and how many there are.
+#[cfg(not(nphp_runtime))]
+pub const READY_WORDS_OFFSET: u32 = core::mem::offset_of!(SeededSource, ready_words) as u32;
+#[cfg(not(nphp_runtime))]
+pub const NEXT_INDEX_OFFSET: u32 = core::mem::offset_of!(SeededSource, next_index) as u32;
+#[cfg(not(nphp_runtime))]
+pub const READY_WORD_COUNT: u32 = STATE_LENGTH as u32;
+
 /// The state of the generator.
+#[repr(C)]
 pub struct SeededSource {
     state_words: [u32; STATE_LENGTH],
+    /// What the generator gives for each number of its state, all worked
+    /// out when the state is renewed.
+    ready_words: [u32; STATE_LENGTH],
+    /// The next of `ready_words`, with [`OLD_VARIANT_MARK`] in the old
+    /// variant.
     next_index: u32,
     /// `MT_RAND_PHP`: the generator as PHP had it before 7.1, with its
     /// two mistakes.
@@ -44,15 +63,13 @@ impl SeededSource {
     /// The next number of the row, of 32 bits.
     #[inline]
     pub fn produce_word(&mut self) -> u32 {
-        if self.next_index as usize >= STATE_LENGTH {
+        let mut word_index = self.next_index & !OLD_VARIANT_MARK;
+        if word_index as usize >= STATE_LENGTH {
             self.renew_state();
+            word_index = 0;
         }
-        let mut state_word = self.state_words[self.next_index as usize];
         self.next_index += 1;
-        state_word ^= state_word >> 11;
-        state_word ^= (state_word << 7) & 0x9D2C_5680;
-        state_word ^= (state_word << 15) & 0xEFC6_0000;
-        state_word ^ (state_word >> 18)
+        self.ready_words[word_index as usize]
     }
 
     /// The number `mt_rand(low, high)` gives: from `low_value` on, among
@@ -78,8 +95,24 @@ impl SeededSource {
         } else {
             renew_words::<false>(&mut self.state_words);
         }
-        self.next_index = 0;
+        for (ready_word, &state_word) in self.ready_words.iter_mut().zip(&self.state_words) {
+            *ready_word = temper_word(state_word);
+        }
+        self.next_index = if self.is_old_variant {
+            OLD_VARIANT_MARK
+        } else {
+            0
+        };
     }
+}
+
+/// The number the generator gives for a number of its state.
+#[inline(always)]
+fn temper_word(mut state_word: u32) -> u32 {
+    state_word ^= state_word >> 11;
+    state_word ^= (state_word << 7) & 0x9D2C_5680;
+    state_word ^= (state_word << 15) & 0xEFC6_0000;
+    state_word ^ (state_word >> 18)
 }
 
 /// Each word made from itself, the next one and the one
@@ -254,6 +287,7 @@ mod state_place {
                 .get_or_insert_with(|| {
                     Box::new(SeededSource {
                         state_words: [0; STATE_LENGTH],
+                        ready_words: [0; STATE_LENGTH],
                         next_index: 0,
                         is_old_variant,
                     })

@@ -18,8 +18,15 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::Range;
 
+use crate::array_blocks::{ArrayKey, ArrayValue};
+use crate::array_items::{KeyText, create_text_key};
+#[cfg(not(nphp_runtime))]
+use crate::array_items::{create_item, create_key_text, read_item};
+use crate::array_paths::{PathAction, add_arrays, cast_to_array, find_read_item};
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode};
 use crate::included_code::{IncludedCode, IncludedPlace};
+#[cfg(nphp_runtime)]
+use crate::item_crossing::{create_item, create_key_text, read_item};
 use crate::number_functions::{
     GivenNumber, NumberCall, call_number_function, convert_shown_value, pick_extreme,
     pick_plain_number, write_digits,
@@ -41,7 +48,8 @@ use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, JOINED_PART_COUNT,
     MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, StoredOperand, ValueOperand, compile_bytecode,
     find_character_jump, find_jump_target, find_once_read_texts, find_whole_cast,
-    find_written_slot, list_operands, read_direct_program, replace_operand, view_constant,
+    find_written_slot, has_turned_sides, list_operands, read_direct_program, replace_operand,
+    view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
@@ -50,34 +58,50 @@ use crate::script_reader::{
     name_include_file, read_eval_code, read_file_bytes, read_included_code, resolve_include_path,
 };
 use crate::script_value::{GatheredText, PackedText, ScriptValue, TextValue};
+use crate::slot_paths::{
+    SlotChange, SlotSource, change_slot_path, describe_illegal_key, describe_missing_key,
+    find_unset_slot, give_read_value, read_slot_path,
+};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::value_rules::MERSENNE_RAND_FUNCTION;
 use crate::value_rules::float_power::convert_whole;
 use crate::value_rules::{
     ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
-    ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, DIE_FUNCTION,
-    ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest,
-    FindKind, FunctionFailure, GET_HANDLER_FUNCTION, ILLEGAL_KEY_PARTS, INI_ALTER_FUNCTION,
-    INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LOADED_FILE_FUNCTION,
+    COUNT_FUNCTION, CastKind, ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION,
+    DIE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EXISTS_FUNCTION, EXIT_FUNCTION,
+    ExitRequest, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, INI_ALTER_FUNCTION,
+    INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse, LOADED_FILE_FUNCTION,
     MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NameFailure,
     NamedConstant, NumberValue, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OffsetReadKind,
     OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, RAND_FUNCTION,
     REGISTER_SHUTDOWN_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION,
-    SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, STACK_LIMIT_MESSAGE, StepDirection, StepOutcome,
-    TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
-    ValueBuffer, ValueView, cast_value, check_argument_position, check_own_count,
-    check_special_name, check_unset_offset, combine_text_bytes, compare_float_pair,
-    compare_loosely, compare_number_text, compare_values, compute_arithmetic, compute_number_pair,
+    SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, STACK_LIMIT_MESSAGE,
+    StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
+    USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value, check_argument_position,
+    check_own_count, check_special_name, combine_text_bytes, compare_float_pair, compare_loosely,
+    compare_number_text, compare_values, compute_arithmetic, compute_number_pair,
     compute_plain_numbers, convert_error_level, convert_exit_argument, convert_time_limit,
-    convert_to_integer_argument, convert_to_text_argument, find_container_failure, find_log_target,
-    find_named_constant, find_named_function, find_own_name, find_text_offset, find_usage_value,
-    find_user_level, format_float, format_integer, format_value, increment_text,
+    convert_to_integer_argument, convert_to_text_argument, count_items, find_array_key,
+    find_log_target, find_named_constant, find_named_function, find_own_name, find_text_offset,
+    find_usage_value, find_user_level, format_float, format_integer, format_value, increment_text,
     is_number_function, is_text_operation, measure_text_operation, raise_whole_number,
-    read_digit_text, read_plain_number, step_value, test_condition, warn_other_container,
+    read_digit_text, read_plain_number, refuse_array_argument, step_value, test_condition,
+    warn_other_container,
 };
 
 #[path = "direct_calls.rs"]
 mod direct_calls;
+
+#[path = "item_steps.rs"]
+mod item_steps;
+use item_steps::{
+    KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number, append_number,
+    append_number_turns, cast_to_list, change_path_at, change_path_quickly, count_slot_items,
+    find_slot_append, give_written_item, read_joined_item, read_known_item, read_nearby_keyed,
+    read_nearby_known, read_path_at, read_path_quickly, read_slot_item, remove_quick_number,
+    run_item_quickly, store_keyed_number, write_keyed_item, write_known_item, write_nearby_keyed,
+    write_nearby_known,
+};
 #[path = "number_steps.rs"]
 mod number_steps;
 use direct_calls::{CallPlace, MOST_OPERANDS, NumberRoutine, PackedOperand};
@@ -110,16 +134,6 @@ pub enum RunStop {
 const EXIT_SUCCESS: u8 = 0;
 #[cfg(not(nphp_runtime))]
 const FAILURE_EXIT_CODE: u8 = 255;
-
-/// PHP's warning for a key that only starts with a whole number.
-#[cold]
-fn describe_illegal_key(key_bytes: &[u8]) -> String {
-    let (start_text, end_text) = ILLEGAL_KEY_PARTS;
-    format!(
-        "{start_text}{}{end_text}",
-        String::from_utf8_lossy(key_bytes)
-    )
-}
 
 /// The [`FatalReport::added_level`] of an error that has none of its
 /// frames yet, not even the code's that failed: the interpreter around
@@ -489,6 +503,11 @@ impl PreparedProgram {
                 .sum::<usize>()
             + self.direct_call_items.len() * size_of::<Option<DirectCall>>()
             + self.constant_values.capacity() * size_of::<ScriptValue>()
+            + self
+                .constant_values
+                .iter()
+                .map(|constant_value| count_array_bytes(constant_value.view_value()))
+                .sum::<usize>()
             + program_bytes
     }
 
@@ -503,6 +522,33 @@ impl PreparedProgram {
             _ => (&[], &[]),
         }
     }
+}
+
+/// About how many bytes a constant's array and those in it hold: 0 for any
+/// other value.
+fn count_array_bytes(constant_view: ValueView<'_>) -> usize {
+    let ValueView::ArrayItems(array_view) = constant_view else {
+        return 0;
+    };
+    let mut waiting_views = vec![array_view];
+    let mut kept_bytes = 0;
+    while let Some(array_view) = waiting_views.pop() {
+        kept_bytes += array_view.count_block_bytes();
+        for place_index in 0..array_view.count_places() {
+            let Some(item_value) = array_view.find_place_value(place_index) else {
+                continue;
+            };
+            if let ArrayKey::TextKey(key_bytes) = array_view.find_place_key(place_index) {
+                kept_bytes += key_bytes.len();
+            }
+            match item_value.view_value() {
+                ValueView::TextBytes(text_bytes) => kept_bytes += text_bytes.len(),
+                ValueView::ArrayItems(inner_view) => waiting_views.push(inner_view),
+                _ => {}
+            }
+        }
+    }
+    kept_bytes
 }
 
 impl KeptCode for PreparedProgram {
@@ -619,6 +665,9 @@ fn is_same_constant(left_value: &ScriptValue, right_value: &ScriptValue) -> bool
         (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) => {
             left_text.find_bytes() == right_text.find_bytes()
         }
+        (ScriptValue::ArrayItems(left_array), ScriptValue::ArrayItems(right_array)) => {
+            left_array == right_array
+        }
         _ => false,
     }
 }
@@ -633,6 +682,75 @@ fn prepare_program(mut script_program: ScriptProgram) -> PreparedProgram {
         }
     }
     prepare_bytecode(script_program, bytecode_program)
+}
+
+/// Gives each array written in the program the program's own string for
+/// each of its keys that the program also has as a string
+/// (`$pair['first']` next to `['first' => ...]`): the step that reads such
+/// a key then knows it by where it is in memory, with no bytes compared
+/// ([`KnownKey`]), and the key is in memory once.
+#[cfg(not(nphp_runtime))]
+fn share_constant_keys(mut constant_values: Vec<ScriptValue>) -> Vec<ScriptValue> {
+    let has_tables = constant_values.iter().any(|constant_value| {
+        matches!(constant_value, ScriptValue::ArrayItems(array_value) if !array_value.find_view().is_list())
+    });
+    if !has_tables {
+        return constant_values;
+    }
+    // Where each string of the program is, by its hash: a small table,
+    // half empty at least.
+    const NO_CONSTANT: u32 = u32::MAX;
+    let hash_seed = crate::array_items::find_hash_seed();
+    let table_size = (constant_values.len() * 2).next_power_of_two();
+    let mut constant_places = vec![NO_CONSTANT; table_size];
+    for (constant_index, constant_value) in constant_values.iter().enumerate() {
+        let ScriptValue::TextString(text_value) = constant_value else {
+            continue;
+        };
+        let text_key = ArrayKey::TextKey(text_value.find_bytes());
+        let mut table_place =
+            crate::array_blocks::hash_array_key(hash_seed, text_key) as usize & (table_size - 1);
+        while constant_places[table_place] != NO_CONSTANT {
+            table_place = (table_place + 1) & (table_size - 1);
+        }
+        constant_places[table_place] = constant_index as u32;
+    }
+    for array_index in 0..constant_values.len() {
+        let ScriptValue::ArrayItems(array_value) = &constant_values[array_index] else {
+            continue;
+        };
+        let place_count = array_value.find_view().count_places();
+        for place_index in 0..place_count {
+            let ScriptValue::ArrayItems(array_value) = &constant_values[array_index] else {
+                break;
+            };
+            let ArrayKey::TextKey(key_bytes) = array_value.find_view().find_place_key(place_index)
+            else {
+                continue;
+            };
+            let mut table_place =
+                crate::array_blocks::hash_array_key(hash_seed, ArrayKey::TextKey(key_bytes))
+                    as usize
+                    & (table_size - 1);
+            let shared_text = loop {
+                let Some(ScriptValue::TextString(text_value)) =
+                    constant_values.get(constant_places[table_place] as usize)
+                else {
+                    break None;
+                };
+                if text_value.find_bytes() == key_bytes {
+                    break Some(text_value.clone());
+                }
+                table_place = (table_place + 1) & (table_size - 1);
+            };
+            if let (Some(shared_text), ScriptValue::ArrayItems(array_value)) =
+                (shared_text, &mut constant_values[array_index])
+            {
+                array_value.share_place_key(place_index, shared_text);
+            }
+        }
+    }
+    constant_values
 }
 
 /// [`prepare_program`], once a program is turned into instructions.
@@ -654,6 +772,8 @@ fn prepare_bytecode(
         // The last is what a value that isn't there counts as.
         .chain([ScriptValue::NullValue])
         .collect::<Vec<_>>();
+    #[cfg(not(nphp_runtime))]
+    let constant_values = share_constant_keys(constant_values);
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
     let mut whole_cast_places = Vec::new();
     let run_block_items = bytecode_program
@@ -691,6 +811,19 @@ fn prepare_bytecode(
                     variable_count,
                     &joined_range,
                 );
+                mark_moved_keys(
+                    &mut run_instruction_items,
+                    instruction_items,
+                    variable_count,
+                    &joined_range,
+                );
+                mark_joined_compares(
+                    &mut run_instruction_items,
+                    instruction_items,
+                    variable_count,
+                    &joined_range,
+                );
+                add_known_keys(&mut run_instruction_items, &bytecode_program.constant_items);
                 add_character_jumps(
                     &mut run_instruction_items,
                     instruction_items,
@@ -1700,11 +1833,8 @@ pub(crate) enum InstructionFailure {
     UnsetOperand(usize),
     /// The variable of `++` or `--` has no value.
     UnsetStep,
-    /// The value written at a string's offset is a variable with no value,
-    /// which PHP reads once the key is known: it is this number.
-    UnsetSource(i64),
     /// This part of a string is NAN, which PHP warns about.
-    NanPart(usize),
+    WarnedPart(usize),
     /// PHP would stop, or warn and go on.
     OperationFailed(OperationFailure),
     /// The output failed, or an included file or a called function
@@ -2437,7 +2567,8 @@ impl RunInstruction {
     /// is ([`KeptCode`]).
     fn visit_numbers(&mut self, visit_number: &mut dyn FnMut(&mut i64)) {
         match self {
-            RunInstruction::GeneralStep(code_instruction) => {
+            RunInstruction::GeneralStep(code_instruction)
+            | RunInstruction::ItemStep(code_instruction) => {
                 code_instruction.visit_numbers(visit_number);
             }
             RunInstruction::ArithmeticConstant { right_number, .. }
@@ -2479,6 +2610,29 @@ impl CharacterKey {
 enum RunInstruction {
     /// Any [`CodeInstruction`] with no faster form.
     GeneralStep(CodeInstruction),
+    /// A [`CodeInstruction`] that makes, reads or writes an array: its
+    /// usual cases are done with no other step's work
+    /// ([`run_item_quickly`]).
+    ItemStep(CodeInstruction),
+    /// A key of the path of the step before it, a string written in the
+    /// script.
+    KnownPathKey(KnownKey),
+    /// `target = $container['key']`, with a string that is no number.
+    ReadKnownItem {
+        target_slot: u32,
+        container_slot: u32,
+        known_key: KnownKey,
+        read_kind: OffsetReadKind,
+    },
+    /// `$container['key'] = <stored>`, with no use for the result.
+    WriteKnownItem {
+        container_slot: u32,
+        known_key: KnownKey,
+        stored_operand: StoredOperand,
+        is_moved: bool,
+    },
+    /// `target = count($source)`.
+    CountSlot { target_slot: u32, source_slot: u32 },
     /// `echo $variable`.
     EchoSlot { slot_index: u32 },
     /// Text outside the tags, or `echo` of a string written in the script:
@@ -2695,11 +2849,15 @@ enum RunInstruction {
         read_kind: OffsetReadKind,
     },
     /// `target = $text[$offset]`, as [`RunInstruction::ReadCharacterAt`].
+    /// `is_key_moved`: the offset is a temporary value that the step just
+    /// before joined from its parts and that nothing else reads
+    /// ([`mark_moved_keys`]).
     ReadCharacterSlot {
         target_slot: u32,
         container_slot: u32,
         offset_slot: u32,
         read_kind: OffsetReadKind,
+        is_key_moved: bool,
     },
     /// `if ($text[<key>] === '<byte>')`: the character is compared where it
     /// is ([`find_character_jump`]). When there is no such character, the
@@ -2719,6 +2877,7 @@ enum RunInstruction {
         container_slot: u32,
         character_key: CharacterKey,
         stored_operand: StoredOperand,
+        is_moved: bool,
     },
     /// [`CodeInstruction::JoinParts`] with `part_count` parts, at once when
     /// each is a string or a whole number. `is_target_read`: the target is
@@ -2954,6 +3113,8 @@ enum RunInstruction {
     CompareSlotsInto {
         comparison_operator: ComparisonOperator,
         true_mask: u8,
+        /// See [`mark_joined_compares`].
+        is_side_joined: bool,
         target_slot: u32,
         left_slot: u32,
         right_slot: u32,
@@ -4542,15 +4703,23 @@ impl<'run> ScriptInterpreter<'run> {
             {
                 &self.constant_values[constant_index as usize]
             } else {
-                text_items[part_count] = b"NAN";
+                let known_text: &[u8] = if part_operand == PartOperand::NAN_TEXT {
+                    b"NAN"
+                } else {
+                    b"Array"
+                };
+                text_items[part_count] = known_text;
                 part_count += 1;
-                joined_length += 3;
+                joined_length += known_text.len();
                 continue;
             };
             let text_bytes = match part_value {
                 ScriptValue::TextString(text_value) => text_value.find_bytes(),
                 ScriptValue::FloatNumber(float_value) if float_value.is_nan() => {
-                    return Err(InstructionFailure::NanPart(part_count));
+                    return Err(InstructionFailure::WarnedPart(part_count));
+                }
+                ScriptValue::ArrayItems(_) => {
+                    return Err(InstructionFailure::WarnedPart(part_count));
                 }
                 _ => format_value(
                     view_value(part_value).ok_or(InstructionFailure::UnsetOperand(part_count))?,
@@ -5453,7 +5622,7 @@ impl<'run> ScriptInterpreter<'run> {
             &mut self.slot_cells,
             self.random_source,
             (self.number_program_list, block_index),
-            (step_items, self.constant_values),
+            (step_items, self.constant_values, &self.constant_cache_items),
             start_index,
         )
     }
@@ -5936,7 +6105,7 @@ impl<'run> ScriptInterpreter<'run> {
                 } => {
                     let right_number = match self.slot_cells[right_slot as usize] {
                         ScriptValue::IntegerNumber(right_number) => Some(right_number),
-                        // `8 <=> true` asks whether both count as true.
+                        // `<=>` compares with one as `true` and `false` do.
                         ScriptValue::BooleanValue(is_true)
                             if arithmetic_operator != ArithmeticOperator::OrderOperator =>
                         {
@@ -6774,6 +6943,7 @@ impl<'run> ScriptInterpreter<'run> {
                     target_slot,
                     left_slot,
                     right_slot,
+                    ..
                 } => match read_number_pair(
                     &self.slot_cells[left_slot as usize],
                     &self.slot_cells[right_slot as usize],
@@ -7278,6 +7448,106 @@ impl<'run> ScriptInterpreter<'run> {
                 {
                     go_next!()
                 }
+                // Arrays: at once in the usual cases (`item_steps.rs`).
+                RunInstruction::ReadCharacterSlot {
+                    target_slot,
+                    container_slot,
+                    offset_slot,
+                    read_kind,
+                    ..
+                } if matches!(
+                    self.slot_cells[container_slot as usize],
+                    ScriptValue::ArrayItems(_)
+                ) && read_slot_item(
+                    &mut self.slot_cells,
+                    [target_slot, container_slot, offset_slot],
+                    read_kind,
+                ) =>
+                {
+                    go_next!()
+                }
+                RunInstruction::ReadCharacterAt { container_slot, .. }
+                | RunInstruction::WriteCharacter { container_slot, .. }
+                    if matches!(
+                        self.slot_cells[container_slot as usize],
+                        ScriptValue::ArrayItems(_)
+                    ) && run_item_quickly(
+                        &mut self.slot_cells,
+                        self.constant_values,
+                        run_instruction_items,
+                        find_next_index!() - 1,
+                    )
+                    .is_some() =>
+                {
+                    go_next!()
+                }
+                RunInstruction::ReadKnownItem {
+                    target_slot,
+                    container_slot,
+                    known_key,
+                    read_kind,
+                } => {
+                    if read_known_item(
+                        &mut self.slot_cells,
+                        self.constant_values,
+                        [target_slot, container_slot],
+                        (known_key, read_kind),
+                    ) {
+                        go_next!()
+                    }
+                    go_to_found!(self.run_general_step(
+                        known_key.create_read(target_slot, container_slot, read_kind),
+                        find_next_index!(),
+                    ))
+                }
+                RunInstruction::WriteKnownItem {
+                    container_slot,
+                    known_key,
+                    stored_operand,
+                    is_moved,
+                } => {
+                    if write_known_item(
+                        &mut self.slot_cells,
+                        self.constant_values,
+                        (container_slot, known_key),
+                        (stored_operand, is_moved),
+                    ) {
+                        go_next!()
+                    }
+                    go_to_found!(self.run_general_step(
+                        known_key.create_write(container_slot, stored_operand, is_moved),
+                        find_next_index!(),
+                    ))
+                }
+                // The step before it reads it, and goes past it.
+                RunInstruction::KnownPathKey(_) => Ok(()),
+                RunInstruction::CountSlot {
+                    target_slot,
+                    source_slot,
+                } => {
+                    if count_slot_items(&mut self.slot_cells, [target_slot, source_slot]) {
+                        go_next!()
+                    }
+                    go_to_found!(self.run_general_step(
+                        self.find_code_step(find_next_index!() - 1),
+                        find_next_index!(),
+                    ))
+                }
+                RunInstruction::ItemStep(code_instruction) => {
+                    let next_index = find_next_index!();
+                    match run_item_quickly(
+                        &mut self.slot_cells,
+                        self.constant_values,
+                        run_instruction_items,
+                        next_index - 1,
+                    ) {
+                        Some(found_index) if found_index == next_index => go_next!(),
+                        Some(found_index) => go_to!(found_index),
+                        None => {
+                            go_to_found!(self.run_general_step(code_instruction, next_index))
+                        }
+                    }
+                }
                 RunInstruction::JoinTextSlot { .. }
                 | RunInstruction::ReadCharacterAt { .. }
                 | RunInstruction::ReadCharacterSlot { .. }
@@ -7682,6 +7952,7 @@ impl<'run> ScriptInterpreter<'run> {
                 container_slot,
                 offset_slot,
                 read_kind,
+                ..
             } => match self
                 .read_integer(offset_slot)
                 .and_then(|offset_value| self.read_character(container_slot, offset_value))
@@ -7737,6 +8008,7 @@ impl<'run> ScriptInterpreter<'run> {
                 container_slot,
                 character_key,
                 stored_operand,
+                is_moved,
             } => {
                 if self.write_known_character(container_slot, character_key, stored_operand) {
                     Ok(())
@@ -7747,6 +8019,7 @@ impl<'run> ScriptInterpreter<'run> {
                             container_slot,
                             key_operand: character_key.find_operand(),
                             stored_operand,
+                            is_moved,
                         },
                         instruction_index,
                     )
@@ -7902,6 +8175,24 @@ impl<'run> ScriptInterpreter<'run> {
                     Some(ValueView::BooleanValue(boolean_value)) => {
                         ScriptValue::BooleanValue(boolean_value)
                     }
+                    _ if cast_kind == CastKind::ArrayItems => {
+                        match self.read_operand_value(source_operand)? {
+                            array_value @ ScriptValue::ArrayItems(_) => array_value,
+                            other_value => ScriptValue::ArrayItems(
+                                create_item(other_value)
+                                    .and_then(cast_to_array)
+                                    .ok_or_else(create_text_failure)?,
+                            ),
+                        }
+                    }
+                    _ if cast_kind == CastKind::OwnKey => {
+                        match self.read_operand_value(source_operand)? {
+                            ScriptValue::BooleanValue(false) => {
+                                ScriptValue::ArrayItems(ArrayValue::create_empty())
+                            }
+                            other_value => other_value,
+                        }
+                    }
                     // `(string)`: a string is shared, as it is.
                     _ => match self.read_operand_value(source_operand)? {
                         text_value @ ScriptValue::TextString(_) => text_value,
@@ -7933,16 +8224,6 @@ impl<'run> ScriptInterpreter<'run> {
                 name_operand,
                 frame_index,
             } => self.unset_by_name(name_operand, frame_index),
-            CodeInstruction::UnsetOffset {
-                unset_step,
-                container_operand,
-                key_operand,
-            } => {
-                let (container_view, key_view) =
-                    self.view_operand_pair(container_operand, key_operand)?;
-                check_unset_offset(unset_step, container_view, key_view, &self.notice_list)?;
-                self.check_notices()
-            }
             CodeInstruction::StopUnmatched { subject_operand } => {
                 Err(self.describe_unmatched(subject_operand))
             }
@@ -8003,9 +8284,29 @@ impl<'run> ScriptInterpreter<'run> {
                     return Err(InstructionFailure::UnsetOperand(1));
                 };
                 let ValueView::TextBytes(text_bytes) = container_view else {
-                    warn_other_container(container_view, read_kind.is_quiet(), &self.notice_list);
-                    self.write_slot(target_slot, ScriptValue::NullValue);
-                    self.check_notices()?;
+                    let ValueView::ArrayItems(array_view) = container_view else {
+                        warn_other_container(
+                            container_view,
+                            read_kind.is_quiet(),
+                            &self.notice_list,
+                        );
+                        self.write_slot(target_slot, ScriptValue::NullValue);
+                        self.check_notices()?;
+                        return Ok(next_index);
+                    };
+                    let (array_key, found_item) =
+                        find_read_item(array_view, key_view, read_kind, &self.notice_list)?;
+                    let missing_message = (found_item.is_none() && !read_kind.is_quiet())
+                        .then(|| describe_missing_key(array_key));
+                    let found_view = found_item
+                        .map_or(ValueView::NullValue, |found_item| found_item.view_value());
+                    let found_value = give_read_value(found_view, found_item, read_kind)
+                        .ok_or_else(create_text_failure)?;
+                    if let Some(missing_message) = missing_message {
+                        self.add_message(E_WARNING, missing_message);
+                    }
+                    self.write_slot(target_slot, found_value);
+                    self.check_messages()?;
                     return Ok(next_index);
                 };
                 let Some(text_offset) = find_text_offset(key_view, read_kind, &self.notice_list)?
@@ -8042,83 +8343,145 @@ impl<'run> ScriptInterpreter<'run> {
                 container_slot,
                 key_operand,
                 stored_operand,
+                is_moved,
             } => {
-                let source_operand = stored_operand.find_operand();
-                let text_length = match &self.slot_cells[container_slot as usize] {
-                    ScriptValue::TextString(text_value) => text_value.find_bytes().len(),
-                    other_value => {
-                        return Err(find_container_failure(view_value(other_value)).into());
-                    }
-                };
-                // The key first, then the value, as PHP reads them.
-                let Some(key_view) = self.view_operand(key_operand) else {
-                    return Err(InstructionFailure::UnsetOperand(0));
-                };
-                let text_offset =
-                    find_text_offset(key_view, OffsetReadKind::PlainRead, &self.notice_list)?
-                        .expect("a key that can't be one fails when it isn't read quietly");
-                let offset_value = text_offset.offset_value;
-                let byte_offset = text_offset.find_position(text_length);
-                if let Some(illegal_message) = text_offset.illegal_key.map(describe_illegal_key) {
-                    self.add_message(E_WARNING, illegal_message);
-                }
-                let mut source_buffer = ValueBuffer::default();
-                let source_byte = if byte_offset.is_some() {
-                    let Some(source_view) = self.view_operand(source_operand) else {
-                        return Err(InstructionFailure::UnsetSource(offset_value));
-                    };
-                    let source_text =
-                        format_value(source_view, &mut source_buffer, &self.notice_list);
-                    if source_text.len() > 1 {
-                        self.notice_list.add_notice(ValueNotice::FirstByteOnly);
-                    }
-                    source_text.first().copied()
-                } else {
-                    self.notice_list
-                        .add_notice(ValueNotice::IllegalOffset(offset_value));
-                    None
-                };
-                let Some(byte_offset) = byte_offset else {
-                    if result_slot != NO_RESULT_SLOT {
-                        self.write_slot(result_slot, ScriptValue::NullValue);
-                    }
-                    self.check_messages()?;
-                    return Ok(next_index);
-                };
-                let Some(text_byte) = source_byte else {
-                    return Err(OperationFailure::EmptyOffsetText.into());
-                };
-                if let ScriptValue::TextString(text_value) =
-                    &mut self.slot_cells[container_slot as usize]
-                    && !text_value.write_byte(byte_offset, text_byte)
-                {
-                    return Err(crate::script_memory::find_text_failure().into());
-                }
-                if result_slot != NO_RESULT_SLOT {
-                    self.write_character(result_slot, text_byte)?;
-                }
+                let key_items = [CodeInstruction::PathKey {
+                    key_operand: Some(key_operand),
+                }];
+                self.change_path(
+                    &SlotChange {
+                        container_slot,
+                        path_action: PathAction::StoreValue,
+                        stored_operand: Some(stored_operand.find_operand()),
+                        takes_result: result_slot != NO_RESULT_SLOT,
+                    },
+                    &key_items,
+                    (result_slot, is_moved),
+                )
+            }
+            CodeInstruction::ChangePath {
+                result_slot,
+                container_slot,
+                stored_operand,
+                path_action,
+                key_count,
+                is_moved,
+            } => {
+                let key_items = self.find_path_keys(*instruction_index, key_count);
+                *instruction_index += key_count as usize;
+                self.change_path(
+                    &SlotChange {
+                        container_slot,
+                        path_action,
+                        stored_operand: (stored_operand != StoredOperand::NO_VALUE)
+                            .then(|| stored_operand.find_operand()),
+                        takes_result: result_slot != NO_RESULT_SLOT,
+                    },
+                    key_items,
+                    (result_slot, is_moved),
+                )
+            }
+            CodeInstruction::ReadPath {
+                target_slot,
+                container_operand,
+                read_kind,
+                key_count,
+            } => {
+                let key_items = self.find_path_keys(*instruction_index, key_count);
+                *instruction_index += key_count as usize;
+                let read_result = read_slot_path(
+                    SlotSource {
+                        slot_cells: &self.slot_cells,
+                        constant_values: self.constant_values,
+                        key_items,
+                    },
+                    container_operand,
+                    read_kind,
+                    (&self.notice_list, &mut self.pending_message_items),
+                );
+                self.write_slot(target_slot, read_result?);
                 self.check_messages()
             }
-            CodeInstruction::RefuseOffset {
-                container_slot,
-                key_operand,
-                offset_refusal,
+            // The step before it reads it, and goes past it.
+            CodeInstruction::PathKey { .. } => Ok(()),
+            CodeInstruction::StartArray {
+                target_slot,
+                element_count,
+                has_keys,
             } => {
-                let container_value = &self.slot_cells[container_slot as usize];
-                if !matches!(container_value, ScriptValue::TextString(_)) {
-                    return Err(find_container_failure(view_value(container_value)).into());
-                }
-                let Some(key_view) = self.view_operand(key_operand) else {
+                let array_value = ArrayValue::create_with_room(has_keys, element_count as usize)
+                    .ok_or_else(create_text_failure)?;
+                self.write_slot(target_slot, ScriptValue::ArrayItems(array_value));
+                Ok(())
+            }
+            CodeInstruction::SetPlace {
+                target_slot,
+                source_operand,
+                place_index,
+                is_moved,
+            } => {
+                if self.view_operand(source_operand).is_none() {
                     return Err(InstructionFailure::UnsetOperand(0));
-                };
-                if let Some(illegal_key) =
-                    find_text_offset(key_view, OffsetReadKind::PlainRead, &self.notice_list)?
-                        .and_then(|text_offset| text_offset.illegal_key)
-                {
-                    let illegal_message = describe_illegal_key(illegal_key);
-                    self.add_message(E_WARNING, illegal_message);
                 }
-                Err(OperationFailure::RefusedOffset(offset_refusal).into())
+                let element_item = create_item(self.read_operand_value(source_operand)?)
+                    .ok_or_else(create_text_failure)?;
+                if is_moved {
+                    self.release_operand(source_operand);
+                }
+                let ScriptValue::ArrayItems(array_value) =
+                    &mut self.slot_cells[target_slot as usize]
+                else {
+                    unreachable!("an array is being made")
+                };
+                array_value
+                    .replace_item(place_index as usize, element_item)
+                    .map_err(|array_failure| OperationFailure::from(array_failure).into())
+            }
+            CodeInstruction::AddElement {
+                target_slot,
+                source_operand,
+                key_operand,
+                is_moved,
+            } => self.add_element(target_slot, (source_operand, is_moved), key_operand),
+            CodeInstruction::MoveValue {
+                target_slot,
+                source_slot,
+            } => {
+                let moved_value = self.take_slot(source_slot);
+                self.write_slot(target_slot, moved_value);
+                Ok(())
+            }
+            CodeInstruction::CountItems {
+                target_slot,
+                source_operand,
+                is_size_name,
+                is_moved,
+            } => {
+                let count_value = match self.view_operand(source_operand) {
+                    Some(ValueView::ArrayItems(array_view)) => {
+                        ScriptValue::IntegerNumber(array_view.count_elements() as i64)
+                    }
+                    Some(other_view) => {
+                        let function_number = if is_size_name {
+                            SIZE_FUNCTION
+                        } else {
+                            COUNT_FUNCTION
+                        };
+                        // PHP runs it with no call, so no trace shows one.
+                        match count_items(function_number, other_view, None, &self.notice_list) {
+                            Err(FunctionFailure::OperationFailed(operation_failure)) => {
+                                return Err(operation_failure.into());
+                            }
+                            _ => unreachable!("only an array has a count"),
+                        }
+                    }
+                    None => return Err(InstructionFailure::UnsetOperand(0)),
+                };
+                if is_moved {
+                    self.release_operand(source_operand);
+                }
+                self.write_slot(target_slot, count_value);
+                self.check_messages()
             }
             CodeInstruction::GiveNotice {
                 error_level,
@@ -8340,7 +8703,8 @@ impl<'run> ScriptInterpreter<'run> {
                 function_index,
                 argument_index,
                 argument_operand,
-            } => self.pass_argument(function_index, argument_index, argument_operand),
+                is_moved,
+            } => self.pass_argument(function_index, argument_index, (argument_operand, is_moved)),
             CodeInstruction::FinishCall {
                 function_index,
                 argument_count,
@@ -8594,6 +8958,134 @@ impl<'run> ScriptInterpreter<'run> {
             return Err(InstructionFailure::Noticed(usize::MAX));
         }
         self.check_notices()
+    }
+
+    /// The instruction the step at an index of the block that runs is.
+    fn find_code_step(&self, step_index: usize) -> CodeInstruction {
+        self.bytecode_program.block_items[self.running_block].instruction_items[step_index]
+    }
+
+    /// The keys of a path whose first is at `key_index` in the block that
+    /// runs.
+    fn find_path_keys(&self, key_index: usize, key_count: u32) -> &'run [CodeInstruction] {
+        let bytecode_program = self.bytecode_program;
+        let instruction_items = &bytecode_program.block_items[self.running_block].instruction_items;
+        &instruction_items[key_index..key_index + key_count as usize]
+    }
+
+    /// Changes what is at the end of a path, and puts the value it has in
+    /// `result_slot`, when it is asked for.
+    fn change_path(
+        &mut self,
+        slot_change: &SlotChange,
+        key_items: &[CodeInstruction],
+        (result_slot, is_moved): (u32, bool),
+    ) -> Result<(), InstructionFailure> {
+        self.take_notices();
+        let result_value = change_slot_path(
+            &mut self.slot_cells,
+            (self.constant_values, key_items),
+            slot_change,
+            (&self.notice_list, &mut self.pending_message_items),
+        )?;
+        if is_moved && let Some(stored_operand) = slot_change.stored_operand {
+            self.release_operand(stored_operand);
+        }
+        if let Some(result_value) = result_value {
+            self.write_slot(result_slot, result_value);
+        }
+        self.check_messages()
+    }
+
+    /// `[..., <key> => <source>]`: one more element.
+    fn add_element(
+        &mut self,
+        target_slot: u32,
+        (source_operand, is_moved): (ValueOperand, bool),
+        key_operand: Option<ValueOperand>,
+    ) -> Result<(), InstructionFailure> {
+        // PHP reads the value first.
+        if self.view_operand(source_operand).is_none() {
+            return Err(InstructionFailure::UnsetOperand(0));
+        }
+        if let Some(key_operand) = key_operand
+            && self.view_operand(key_operand).is_none()
+        {
+            return Err(InstructionFailure::UnsetOperand(1));
+        }
+        let element_value = match source_operand {
+            ValueOperand::SlotValue(slot_index) if is_moved => self.take_slot(slot_index),
+            _ => self.read_operand_value(source_operand)?,
+        };
+        let element_item = create_item(element_value).ok_or_else(create_text_failure)?;
+        // Out of its slot while it grows: the key may be in another.
+        let ScriptValue::ArrayItems(mut array_value) = self.take_slot(target_slot) else {
+            unreachable!("an array is being made")
+        };
+        let add_result = match key_operand {
+            None => array_value
+                .append_item(element_item)
+                .map_err(OperationFailure::from),
+            Some(key_operand) => {
+                // A variable with no value, which warned already, is `''`
+                // with no other message.
+                let key_view = if key_operand == self.null_operand {
+                    ValueView::TextBytes(b"")
+                } else {
+                    self.view_operand(key_operand)
+                        .unwrap_or(ValueView::NullValue)
+                };
+                find_array_key(key_view, KeyUse::PlainKey, &self.notice_list).and_then(
+                    |array_key| {
+                        let create_text = || match (array_key, key_operand) {
+                            (ArrayKey::WholeNumber(_), _) => None,
+                            (ArrayKey::TextKey(key_bytes), _) => {
+                                self.create_kept_key(key_operand, key_bytes)
+                            }
+                        };
+                        array_value
+                            .set_item(array_key, create_text, element_item)
+                            .map_err(OperationFailure::from)
+                    },
+                )
+            }
+        };
+        self.write_slot(target_slot, ScriptValue::ArrayItems(array_value));
+        add_result?;
+        self.check_notices()
+    }
+
+    /// The string an array keeps of the key an operand is: the operand's
+    /// own, when it is one.
+    fn create_kept_key(&self, key_operand: ValueOperand, key_bytes: &[u8]) -> Option<KeyText> {
+        let key_value = match key_operand {
+            ValueOperand::SlotValue(slot_index) => &self.slot_cells[slot_index as usize],
+            ValueOperand::ConstantItem(constant_index) => {
+                &self.constant_values[constant_index as usize]
+            }
+            ValueOperand::ConstantValue(_) => return None,
+        };
+        match key_value {
+            ScriptValue::TextString(text_value) => create_key_text(text_value),
+            _ => create_text_key(key_bytes),
+        }
+    }
+
+    /// The value of a slot, which has none after.
+    #[inline(always)]
+    fn take_slot(&mut self, slot_index: u32) -> ScriptValue {
+        core::mem::replace(
+            &mut self.slot_cells[slot_index as usize],
+            ScriptValue::NoValue,
+        )
+    }
+
+    /// Lets go of a temporary value that was read for the last time.
+    #[inline(always)]
+    fn release_operand(&mut self, value_operand: ValueOperand) {
+        if let ValueOperand::SlotValue(slot_index) = value_operand {
+            self.take_slot(slot_index);
+        }
     }
 
     /// The names of the variables of the frames laid out as `frame_index`
@@ -9664,6 +10156,13 @@ impl<'run> ScriptInterpreter<'run> {
             return Ok(());
         }
         let checked_value = self.read_operand_value(checked_operand)?;
+        if find_kind == FindKind::ExistsCheck
+            && let ScriptValue::ArrayItems(_) = checked_value
+        {
+            // It is no string: PHP's error, with the call's frame.
+            self.call_own_function(EXISTS_FUNCTION, &[checked_value])?;
+            return Ok(());
+        }
         let is_found = self.check_function(view_argument(&checked_value), find_kind)?;
         self.write_slot(target_slot, ScriptValue::BooleanValue(is_found));
         Ok(())
@@ -10185,7 +10684,32 @@ impl<'run> ScriptInterpreter<'run> {
         };
         let argument_view =
             |argument_index: usize| argument_values.get(argument_index).map(view_argument);
+        let has_array = argument_values.iter().any(|argument_value| {
+            matches!(view_argument(argument_value), ValueView::ArrayItems(_))
+        });
+        if has_array
+            && let Err(operation_failure) = refuse_array_argument(
+                function_number,
+                argument_values.len(),
+                |argument_index| view_argument(&argument_values[argument_index]),
+                &self.notice_list,
+            )
+        {
+            return Err(fail_own(FunctionFailure::OperationFailed(
+                operation_failure,
+            )));
+        }
         match function_number {
+            COUNT_FUNCTION | SIZE_FUNCTION => {
+                let element_count = count_items(
+                    function_number,
+                    view_argument(&argument_values[0]),
+                    argument_view(1),
+                    &self.notice_list,
+                )
+                .map_err(fail_own)?;
+                Ok(ScriptValue::IntegerNumber(element_count))
+            }
             RAND_FUNCTION => {
                 let (minimum_number, maximum_number) = convert_random_bounds(
                     view_argument(&argument_values[0]),
@@ -10886,9 +11410,10 @@ impl<'run> ScriptInterpreter<'run> {
         &mut self,
         function_index: u32,
         argument_index: u32,
-        argument_operand: ValueOperand,
+        (argument_operand, is_moved): (ValueOperand, bool),
     ) -> Result<(), InstructionFailure> {
         let argument_value = match argument_operand {
+            ValueOperand::SlotValue(slot_index) if is_moved => self.take_slot(slot_index),
             ValueOperand::ConstantValue(integer_value) => ScriptValue::IntegerNumber(integer_value),
             ValueOperand::ConstantItem(constant_index) => {
                 self.constant_values[constant_index as usize].clone()
@@ -11079,6 +11604,28 @@ impl<'run> ScriptInterpreter<'run> {
             return Ok(());
         }
         let (left_view, right_view) = self.view_operand_pair(left_operand, right_operand)?;
+        if let (
+            ArithmeticOperator::AddOperator,
+            ValueView::ArrayItems(left_array),
+            ValueView::ArrayItems(right_array),
+        ) = (arithmetic_operator, left_view, right_view)
+        {
+            // `$list += $other`: the list isn't copied when nothing else
+            // holds it.
+            if left_operand == ValueOperand::SlotValue(target_slot) && left_array != right_array {
+                let right_array = right_array.share_array();
+                let ScriptValue::ArrayItems(mut left_array) = self.take_slot(target_slot) else {
+                    unreachable!("the left side is an array")
+                };
+                let add_result = left_array.add_missing(right_array.find_view());
+                self.write_slot(target_slot, ScriptValue::ArrayItems(left_array));
+                add_result.map_err(OperationFailure::from)?;
+                return Ok(());
+            }
+            let sum_array = add_arrays(left_array, right_array).map_err(OperationFailure::from)?;
+            self.write_slot(target_slot, ScriptValue::ArrayItems(sum_array));
+            return Ok(());
+        }
         if let Some(number_value) =
             compute_plain_numbers(arithmetic_operator, left_view, right_view)
         {
@@ -11112,6 +11659,17 @@ impl<'run> ScriptInterpreter<'run> {
             self.write_slot(target_slot, ScriptValue::TextString(text_value));
             return Ok(());
         }
+        let block_layout = self.bytecode_program.block_items[self.running_block].frame_index;
+        let (left_view, right_view) = if has_turned_sides(
+            arithmetic_operator,
+            (target_slot, left_operand, right_operand),
+            self.bytecode_program.frame_items[block_layout].variable_count,
+            self.constant_values.len() - 1,
+        ) {
+            (right_view, left_view)
+        } else {
+            (left_view, right_view)
+        };
         let number_value = compute_arithmetic(
             arithmetic_operator,
             left_view,
@@ -11169,6 +11727,9 @@ impl<'run> ScriptInterpreter<'run> {
         let new_value = match step_value(step_direction, old_view, &self.notice_list) {
             StepOutcome::SteppedNumber(new_number) => create_number_value(new_number),
             StepOutcome::KeptValue => self.slot_cells[variable_slot as usize].clone(),
+            StepOutcome::RefusedArray => {
+                return Err(OperationFailure::ArrayStep(step_direction).into());
+            }
             StepOutcome::IncrementedText => {
                 let ValueView::TextBytes(old_bytes) = old_view else {
                     unreachable!("only a string is incremented as text")
@@ -11260,22 +11821,26 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                     return Ok(instruction_index);
                 }
-                InstructionFailure::NanPart(part_index) => {
-                    self.notice_list.add_notice(ValueNotice::NotNumberText);
+                InstructionFailure::WarnedPart(part_index) => {
+                    let is_array = matches!(
+                        list_operands(code_instruction)[part_index]
+                            .and_then(|part_operand| self.view_operand(part_operand)),
+                        Some(ValueView::ArrayItems(_))
+                    );
+                    self.notice_list.add_notice(if is_array {
+                        ValueNotice::ArrayText
+                    } else {
+                        ValueNotice::NotNumberText
+                    });
                     self.report_notices(block_index, failed_index)
                         .map_err(InstructionFailure::RunStopped)?;
                     if let CodeInstruction::JoinParts { part_items, .. } = &mut code_instruction {
-                        part_items[part_index] = PartOperand::NAN_TEXT;
+                        part_items[part_index] = if is_array {
+                            PartOperand::ARRAY_TEXT
+                        } else {
+                            PartOperand::NAN_TEXT
+                        };
                     }
-                }
-                InstructionFailure::UnsetSource(key_number) => {
-                    self.warn_unset_operand(block_index, failed_index, 1)
-                        .map_err(InstructionFailure::RunStopped)?;
-                    code_instruction = replace_operand(
-                        replace_operand(code_instruction, 1, self.null_operand),
-                        0,
-                        ValueOperand::ConstantValue(key_number),
-                    );
                 }
                 InstructionFailure::UnsetStep => {
                     self.warn_unset_operand(block_index, failed_index, usize::MAX)
@@ -11663,9 +12228,20 @@ impl<'run> ScriptInterpreter<'run> {
         // given back for the next warnings.
         let mut message_items = core::mem::take(&mut self.pending_message_items);
         let mut user_message_text = self.user_message_text.take();
-        for (message_index, (message_level, mut error_message)) in
+        for (message_index, (mut message_level, mut error_message)) in
             message_items.drain(..).enumerate()
         {
+            if let Some(slot_index) = find_unset_slot(message_level) {
+                let (block_index, instruction_index) = instruction_item;
+                let inline_site = self.bytecode_program.block_items[block_index].place_items
+                    [instruction_index]
+                    .inline_site;
+                message_level = E_WARNING;
+                error_message = format!(
+                    "Undefined variable ${}",
+                    self.find_slot_name(block_index, inline_site, slot_index)
+                );
+            }
             let message_text = match user_message_text.take() {
                 Some((text_index, message_text)) if text_index == message_index => {
                     Some(message_text)
@@ -11830,8 +12406,7 @@ impl<'run> ScriptInterpreter<'run> {
             }
             InstructionFailure::UnsetOperand(_)
             | InstructionFailure::UnsetStep
-            | InstructionFailure::UnsetSource(_)
-            | InstructionFailure::NanPart(_)
+            | InstructionFailure::WarnedPart(_)
             | InstructionFailure::Noticed(_)
             | InstructionFailure::EnterFunction(_) => {
                 unreachable!("these are not failures that stop the script")
@@ -12912,14 +13487,27 @@ fn give_number_value(
             &mut argument_cells[argument_index as usize],
             ScriptValue::NoValue,
         ),
+        GivenNumber::ElementValue(place_index) => match &argument_cells[0] {
+            ScriptValue::ArrayItems(array_value) => array_value
+                .find_view()
+                .find_place_value(place_index as usize)
+                .and_then(read_item)
+                .ok_or_else(|| {
+                    InstructionFailure::OperationFailed(crate::script_memory::find_text_failure())
+                })?,
+            _ => unreachable!("an element is an array's"),
+        },
         GivenNumber::NumberDigits(digit_number, base_number) => {
             given_text(create_digit_text(digit_number, base_number))?
         }
         GivenNumber::SecureBytes(byte_count) => given_text(create_secure_text(byte_count))?,
     };
-    // The strings the call got are let go of now, as PHP does.
+    // The strings and arrays the call got are let go of now, as PHP does.
     for argument_cell in argument_cells {
-        if matches!(argument_cell, ScriptValue::TextString(_)) {
+        if matches!(
+            argument_cell,
+            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_)
+        ) {
             *argument_cell = ScriptValue::NoValue;
         }
     }
@@ -13084,7 +13672,10 @@ fn write_known_number(
         GivenNumber::NumberDigits(digit_number, base_number) => {
             return write_digit_text(target_cell, digit_number, base_number);
         }
-        GivenNumber::NullValue | GivenNumber::ArgumentValue(_) | GivenNumber::SecureBytes(_) => {
+        GivenNumber::NullValue
+        | GivenNumber::ArgumentValue(_)
+        | GivenNumber::ElementValue(_)
+        | GivenNumber::SecureBytes(_) => {
             return false;
         }
     }
@@ -13137,6 +13728,7 @@ fn create_view_value(value_view: ValueView<'_>) -> ScriptValue {
         ValueView::IntegerNumber(integer_value) => ScriptValue::IntegerNumber(integer_value),
         ValueView::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
         ValueView::TextBytes(text_bytes) => create_text_value(text_bytes),
+        ValueView::ArrayItems(array_view) => ScriptValue::ArrayItems(array_view.share_array()),
     }
 }
 
@@ -13210,6 +13802,24 @@ fn pack_known_parts(
         }
     }
     Some(packed_text)
+}
+
+/// Whether `$compared` is the very string these parts are when joined,
+/// with no string made; `None` where [`pack_known_parts`] gives none, and
+/// for a value that is no string.
+#[inline(never)]
+fn compare_joined_parts(
+    slot_cells: &[ScriptValue],
+    constant_values: &[ScriptValue],
+    part_items: &[PartOperand],
+    compared_slot: u16,
+) -> Option<bool> {
+    let ScriptValue::TextString(compared_text) = slot_cells.get(usize::from(compared_slot))? else {
+        return None;
+    };
+    let packed_text = pack_known_parts(slot_cells, constant_values, part_items)?;
+    let (packed_bytes, joined_length) = packed_text.read_bytes();
+    Some(packed_bytes.get(..joined_length)? == compared_text.find_bytes())
 }
 
 /// [`join_known_parts`] for parts of any length and type. The string the
@@ -13528,6 +14138,14 @@ fn copy_constant_into(
     {
         return;
     }
+    // `$list = []`: a list of its own keeps its room.
+    if let (ScriptValue::ArrayItems(held_array), ScriptValue::ArrayItems(copied_array)) =
+        (&mut *target_cell, copied_value)
+        && copied_array.find_view().count_places() == 0
+        && held_array.empty_list()
+    {
+        return;
+    }
     *target_cell = copied_value.clone();
 }
 
@@ -13625,6 +14243,7 @@ fn view_value(script_value: &ScriptValue) -> Option<ValueView<'_>> {
         ScriptValue::IntegerNumber(integer_value) => ValueView::IntegerNumber(*integer_value),
         ScriptValue::FloatNumber(float_value) => ValueView::FloatNumber(*float_value),
         ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
+        ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
     })
 }
 
@@ -13646,6 +14265,7 @@ fn create_constant_value(script_constant: &ScriptConstant) -> ScriptValue {
         // can only be reached at run time.
         ValueView::TextBytes(text_bytes) => TextValue::create_joined(text_bytes, b"")
             .map_or(ScriptValue::NullValue, ScriptValue::TextString),
+        ValueView::ArrayItems(array_view) => ScriptValue::ArrayItems(array_view.share_array()),
     }
 }
 
@@ -14108,18 +14728,10 @@ fn add_number_constants(
     }
 }
 
-/// Two steps of floats in a row whose middle value nothing else reads
-/// ([`RunInstruction::FloatConstantTwice`],
-/// [`RunInstruction::FloatSlotsThen`]): both in one step. The second
-/// stays after it, for values that are not numbers.
-fn join_float_pairs(
-    run_instruction_items: &mut [RunInstruction],
-    instruction_items: &[CodeInstruction],
-    variable_count: u32,
-    joined_range: &Range<usize>,
-) {
-    // A temporary value read by one instruction alone: the reads of each
-    // counted once, in the whole block.
+/// How many instructions of a block read each temporary value: the reads
+/// of each counted once, in the whole block, by its slot less
+/// `variable_count`.
+fn count_slot_reads(instruction_items: &[CodeInstruction], variable_count: u32) -> Vec<u8> {
     let mut read_counts: Vec<u8> = Vec::new();
     for &code_instruction in instruction_items {
         for value_operand in list_operands(code_instruction) {
@@ -14134,6 +14746,117 @@ fn join_float_pairs(
             }
         }
     }
+    read_counts
+}
+
+/// Marks each read of an element whose key the step just before joins from
+/// its parts into a temporary value that nothing else reads
+/// (`$items['key' . $number]`): the loop of numbers then looks for the
+/// element by the key's bytes, and makes no string.
+fn mark_moved_keys(
+    run_instruction_items: &mut [RunInstruction],
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let mut read_counts = None;
+    for read_index in joined_range.start + 1..joined_range.end {
+        let (
+            Some(
+                &RunInstruction::JoinTextSlot { target_slot, .. }
+                | &RunInstruction::JoinTwoParts { target_slot, .. }
+                | &RunInstruction::JoinParts {
+                    target_slot,
+                    is_target_read: false,
+                    ..
+                },
+            ),
+            Some(&RunInstruction::ReadCharacterSlot { offset_slot, .. }),
+        ) = (
+            run_instruction_items.get(read_index - 1),
+            run_instruction_items.get(read_index),
+        )
+        else {
+            continue;
+        };
+        if target_slot != offset_slot || offset_slot < variable_count {
+            continue;
+        }
+        let read_counts =
+            read_counts.get_or_insert_with(|| count_slot_reads(instruction_items, variable_count));
+        if read_counts.get((offset_slot - variable_count) as usize) == Some(&1)
+            && let Some(RunInstruction::ReadCharacterSlot { is_key_moved, .. }) =
+                run_instruction_items.get_mut(read_index)
+        {
+            *is_key_moved = true;
+        }
+    }
+}
+
+/// Marks each `===` and `!==` one side of which the step just before
+/// joins from its parts into a temporary value that nothing else reads
+/// (`$label === 'label ' . $number`): the loop of numbers then compares
+/// the other side with the parts' bytes, and makes no string.
+fn mark_joined_compares(
+    run_instruction_items: &mut [RunInstruction],
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let mut read_counts = None;
+    for compare_index in joined_range.start + 1..joined_range.end {
+        let (
+            Some(
+                &RunInstruction::JoinTextSlot { target_slot, .. }
+                | &RunInstruction::JoinTwoParts { target_slot, .. }
+                | &RunInstruction::JoinParts {
+                    target_slot,
+                    is_target_read: false,
+                    ..
+                },
+            ),
+            Some(&RunInstruction::CompareSlotsInto {
+                comparison_operator:
+                    ComparisonOperator::IsIdentical | ComparisonOperator::NotIdentical,
+                left_slot,
+                right_slot,
+                ..
+            }),
+        ) = (
+            run_instruction_items.get(compare_index - 1),
+            run_instruction_items.get(compare_index),
+        )
+        else {
+            continue;
+        };
+        // One side alone, and a temporary value.
+        if (left_slot == target_slot) == (right_slot == target_slot) || target_slot < variable_count
+        {
+            continue;
+        }
+        let read_counts =
+            read_counts.get_or_insert_with(|| count_slot_reads(instruction_items, variable_count));
+        if read_counts.get((target_slot - variable_count) as usize) == Some(&1)
+            && let Some(RunInstruction::CompareSlotsInto { is_side_joined, .. }) =
+                run_instruction_items.get_mut(compare_index)
+        {
+            *is_side_joined = true;
+        }
+    }
+}
+
+/// Two steps of floats in a row whose middle value nothing else reads
+/// ([`RunInstruction::FloatConstantTwice`],
+/// [`RunInstruction::FloatSlotsThen`]): both in one step. The second
+/// stays after it, for values that are not numbers.
+fn join_float_pairs(
+    run_instruction_items: &mut [RunInstruction],
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    // A temporary value read by one instruction alone.
+    let read_counts = count_slot_reads(instruction_items, variable_count);
     let is_read_once = |middle_slot: u32| {
         middle_slot >= variable_count
             && read_counts.get((middle_slot - variable_count) as usize) == Some(&1)
@@ -14585,7 +15308,9 @@ impl LightCell {
                 (LightCell::TRUTH_KIND, u64::from(truth_value))
             }
             ScriptValue::NullValue => (LightCell::NULL_KIND, 0),
-            ScriptValue::NoValue | ScriptValue::TextString(_) => return None,
+            ScriptValue::NoValue | ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) => {
+                return None;
+            }
         };
         Some(LightCell {
             cell_kind,
@@ -17388,6 +18113,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
         } => RunInstruction::CompareSlotsInto {
             comparison_operator,
             true_mask: create_jump_mask(comparison_operator, true),
+            is_side_joined: false,
             target_slot,
             left_slot,
             right_slot,
@@ -17525,17 +18251,20 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             container_slot,
             offset_slot,
             read_kind,
+            is_key_moved: false,
         },
         CodeInstruction::WriteOffset {
             result_slot: NO_RESULT_SLOT,
             container_slot,
             key_operand,
             stored_operand,
+            is_moved,
         } if let Some(character_key) = CharacterKey::create_key(key_operand) => {
             RunInstruction::WriteCharacter {
                 container_slot,
                 character_key,
                 stored_operand,
+                is_moved,
             }
         }
         CodeInstruction::JoinParts {
@@ -17810,6 +18539,20 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             frame_index,
             place_index: 0,
         },
+        // The keys of a path stay as they are: the step before reads them.
+        CodeInstruction::ReadOffset { .. }
+        | CodeInstruction::ReadPath { .. }
+        | CodeInstruction::WriteOffset { .. }
+        | CodeInstruction::ChangePath { .. }
+        | CodeInstruction::StartArray { .. }
+        | CodeInstruction::AddElement { .. }
+        | CodeInstruction::SetPlace { .. }
+        | CodeInstruction::MoveValue { .. }
+        | CodeInstruction::CountItems { .. }
+        | CodeInstruction::CastValue {
+            cast_kind: CastKind::ArrayItems,
+            ..
+        } => RunInstruction::ItemStep(code_instruction),
         _ => RunInstruction::GeneralStep(code_instruction),
     }
 }

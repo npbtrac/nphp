@@ -50,6 +50,18 @@ mod site_places;
 #[path = "error_handlers.rs"]
 #[allow(dead_code)]
 mod error_handlers;
+#[path = "../src/array_blocks.rs"]
+#[allow(dead_code)]
+mod array_blocks;
+#[path = "../src/array_paths.rs"]
+#[allow(dead_code)]
+mod array_paths;
+#[path = "array_items.rs"]
+#[allow(dead_code)]
+mod array_items;
+#[path = "../src/name_hasher.rs"]
+#[allow(dead_code)]
+mod name_hasher;
 #[path = "value_cells.rs"]
 #[allow(dead_code)]
 mod value_cells;
@@ -67,7 +79,7 @@ use php_messages::NoticeList;
 use random_source::{RandomSource, measure_range};
 use text_heap::TextBlock;
 use value_cells::{
-    ValueCell, append_frame_views, find_heap_state, find_stop_kind, keep_notices, read_tag,
+    ValueCell, append_frame_views, copy_cell, find_heap_state, find_stop_kind, keep_notices, read_tag,
     view_cell, write_failure, write_stop,
 };
 use value_rules::{FunctionFailure, NumberValue, ValueBuffer, ValueView, find_own_name};
@@ -382,16 +394,18 @@ unsafe fn give_quickly(given_number: GivenNumber, argument_cells: *const ValueCe
         }
         GivenNumber::NumberValue(number_value) => give_number(number_value),
         GivenNumber::ArgumentValue(argument_index) => {
-            let given_cell = argument_cells.wrapping_add(argument_index as usize);
-            let cell_tag = read_tag(given_cell);
-            // Safety: one of the call's cells; a string's is a live block,
-            // which has one use more from now on.
-            unsafe {
-                let cell_payload = (*given_cell).cell_payload;
-                if cell_tag == TEXT_TAG {
-                    text_heap::retain_text(cell_payload as *mut TextBlock);
-                }
-                give_pair(cell_payload, cell_tag)
+            // Safety: one of the call's cells.
+            unsafe { give_shared(argument_cells.wrapping_add(argument_index as usize)) }
+        }
+        GivenNumber::ElementValue(place_index) => {
+            // Safety: the call's first cell, an array's.
+            let ValueView::ArrayItems(array_view) = (unsafe { view_cell(argument_cells) }) else {
+                unreachable!("an element is an array's");
+            };
+            match array_view.find_place_value(place_index as usize) {
+                // Safety: a value's cell, in an array that lives.
+                Some(item_value) => unsafe { give_shared(item_value.find_cell()) },
+                None => give_pair(0, NULL_TAG),
             }
         }
         GivenNumber::NumberDigits(digit_number, base_number) => {
@@ -405,6 +419,26 @@ unsafe fn give_quickly(given_number: GivenNumber, argument_cells: *const ValueCe
         GivenNumber::SecureBytes(byte_count) => {
             give_text(byte_count, seeded_source::fill_secure_bytes)
         }
+    }
+}
+
+/// A cell's value, which has one use more from now on.
+///
+/// # Safety
+/// The cell has a value, which lives.
+#[inline(always)]
+unsafe fn give_shared(given_cell: *const ValueCell) -> NumberPair {
+    let cell_tag = read_tag(given_cell);
+    // Safety: the caller's promise.
+    unsafe {
+        if cell_tag >= TEXT_TAG {
+            let mut shared_cell = ValueCell {
+                cell_payload: 0,
+                cell_tag: u64::from(UNSET_TAG),
+            };
+            copy_cell(&mut shared_cell, given_cell);
+        }
+        give_pair((*given_cell).cell_payload, cell_tag)
     }
 }
 

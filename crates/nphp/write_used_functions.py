@@ -1,8 +1,9 @@
 """Writes used_functions.txt and used_runtime_functions.txt again for a
 release build of nphp.
 
-The first lists the functions of nphp that running scripts takes, those
-most scripts take first; the second, those of the runtime's pieces that
+The first lists the functions of nphp that running scripts takes: those
+of the script nearest to its memory limit (NEAREST_SCRIPT) first, then
+those most scripts take; the second, those of the runtime's pieces that
 compiled programs take. build.rs gives them to the linker (the first
 after hot_functions.txt), so they stand together in the code: Linux maps a
 program's file 64 KiB at a time around each page that is used, so
@@ -32,6 +33,9 @@ RUNTIME_LIST_PATH = pathlib.Path(__file__).with_name("used_runtime_functions.txt
 PIECE_NAMES = ("native_runtime", "names_runtime", "eval_runtime")
 COMPARISON_FOLDER = pathlib.Path(__file__).resolve().parents[2] / "comparison"
 TURN_COUNT = 60
+# The script with the least room under its memory limit: what it takes
+# stands together, before what only others take.
+NEAREST_SCRIPT = "script-epic-12-include.php"
 
 PTRACE_TRACEME = 0
 PTRACE_CONT = 7
@@ -160,15 +164,17 @@ def find_piece_functions(binary_path):
 
 
 def write_list(list_path, function_items, use_counts):
-    """Writes the names of the functions used: what every measured script
-    takes first, what only another takes last."""
+    """Writes the names of the functions used: what NEAREST_SCRIPT takes
+    first, then what most measured scripts take, what only another takes
+    last."""
     header_lines = [
         list_line for list_line in list_path.read_text().splitlines() if list_line.startswith("#")
     ]
-    measured_counts, other_counts = use_counts
+    nearest_counts, measured_counts, other_counts = use_counts
     used_items = sorted(
         set(measured_counts) | set(other_counts),
         key=lambda file_address: (
+            -nearest_counts[file_address],
             -measured_counts[file_address],
             -other_counts[file_address],
             function_items[file_address],
@@ -183,17 +189,22 @@ def write_used_functions(binary_path):
     binary_path = str(pathlib.Path(binary_path).resolve())
     function_items = read_function_items(binary_path)
     piece_functions = find_piece_functions(binary_path)
-    use_counts = [collections.Counter(), collections.Counter()]
-    piece_counts = [collections.Counter(), collections.Counter()]
+    use_counts = [collections.Counter() for _ in range(3)]
+    piece_counts = [collections.Counter() for _ in range(3)]
     with tempfile.TemporaryDirectory() as folder_name:
         script_groups = copy_scripts(pathlib.Path(folder_name))
         program_path = pathlib.Path(folder_name) / "compiled_program"
-        for use_count, piece_count, script_items in zip(use_counts, piece_counts, script_groups):
+        for script_group, script_items in enumerate(script_groups, start=1):
             for script_path in script_items:
+                # NEAREST_SCRIPT is measured, and counts apart too.
+                is_nearest = script_path.name == NEAREST_SCRIPT
+                group_numbers = [0, script_group] if is_nearest else [script_group]
                 run_arguments = [binary_path, "-n", str(script_path)]
-                use_count.update(
-                    find_reached_items(run_arguments, function_items, script_path.parent)
+                reached_items = find_reached_items(
+                    run_arguments, function_items, script_path.parent
                 )
+                for group_number in group_numbers:
+                    use_counts[group_number].update(reached_items)
                 compile_result = subprocess.run(
                     [binary_path, "compile", "-n", str(script_path), "-o", str(program_path)],
                     capture_output=True,
@@ -201,9 +212,11 @@ def write_used_functions(binary_path):
                 if compile_result.returncode != 0:
                     continue
                 run_arguments = [str(program_path), "--root", str(script_path.parent)]
-                piece_count.update(
-                    find_reached_items(run_arguments, piece_functions, script_path.parent, True)
+                reached_items = find_reached_items(
+                    run_arguments, piece_functions, script_path.parent, True
                 )
+                for group_number in group_numbers:
+                    piece_counts[group_number].update(reached_items)
     write_list(LIST_PATH, function_items, use_counts)
     write_list(RUNTIME_LIST_PATH, piece_functions, piece_counts)
 

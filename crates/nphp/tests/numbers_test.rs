@@ -315,3 +315,112 @@ fn refuse_broken_numbers() {
         ),
     );
 }
+
+/// The functions on numbers given an array, or `min` and `max` given one
+/// value that is none: PHP's message, and the call in its trace.
+#[test]
+fn refuse_wrong_arguments() {
+    for (case_index, (call_text, error_text, shown_call)) in [
+        (
+            "min([])",
+            "ValueError: min(): Argument #1 ($value) must contain at least one element",
+            "min(Array)",
+        ),
+        (
+            "max([])",
+            "ValueError: max(): Argument #1 ($value) must contain at least one element",
+            "max(Array)",
+        ),
+        (
+            "min(true)",
+            "TypeError: min(): Argument #1 ($value) must be of type array, true given",
+            "min(true)",
+        ),
+        (
+            "max(false)",
+            "TypeError: max(): Argument #1 ($value) must be of type array, false given",
+            "max(false)",
+        ),
+        (
+            "min(1.5)",
+            "TypeError: min(): Argument #1 ($value) must be of type array, float given",
+            "min(1.5)",
+        ),
+        (
+            "abs([])",
+            "TypeError: abs(): Argument #1 ($num) must be of type int|float, array given",
+            "abs(Array)",
+        ),
+        (
+            "round(1, [2])",
+            "TypeError: round(): Argument #2 ($precision) must be of type int, array given",
+            "round(1, Array)",
+        ),
+        (
+            "sqrt([1])",
+            "TypeError: sqrt(): Argument #1 ($num) must be of type float, array given",
+            "sqrt(Array)",
+        ),
+        (
+            "pow([1], 2)",
+            "TypeError: Unsupported operand types: array ** int",
+            "pow(Array, 2)",
+        ),
+        (
+            "intdiv(1, [1])",
+            "TypeError: intdiv(): Argument #2 ($num2) must be of type int, array given",
+            "intdiv(1, Array)",
+        ),
+        (
+            "hexdec([])",
+            "TypeError: hexdec(): Argument #1 ($hex_string) must be of type string, array given",
+            "hexdec(Array)",
+        ),
+        (
+            "dechex([])",
+            "TypeError: dechex(): Argument #1 ($num) must be of type int, array given",
+            "dechex(Array)",
+        ),
+        (
+            "base_convert([], 2, 10)",
+            "TypeError: base_convert(): Argument #1 ($num) must be of type string, array given",
+            "base_convert(Array, 2, 10)",
+        ),
+        (
+            "mt_rand([], 1)",
+            "TypeError: mt_rand(): Argument #1 ($min) must be of type int, array given",
+            "mt_rand(Array, 1)",
+        ),
+        (
+            "mt_srand([])",
+            "TypeError: mt_srand(): Argument #1 ($seed) must be of type ?int, array given",
+            "mt_srand(Array)",
+        ),
+        (
+            "count(true)",
+            "TypeError: count(): Argument #1 ($value) must be of type Countable|array, true given",
+            "",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // An error of an operator has no call of its own in the trace.
+        let trace_text = if shown_call.is_empty() {
+            "#0 {main}".to_string()
+        } else {
+            format!("#0 ROOT/main.php(2): {shown_call}\n#1 {{main}}")
+        };
+        check_answer(
+            &format!("wrong-argument-{case_index}"),
+            &[("main.php", &format!("<?php\necho {call_text};\n"))],
+            (
+                FAILURE_EXIT_CODE,
+                &format!(
+                    "\nFatal error: Uncaught {error_text} in ROOT/main.php:2\nStack trace:\n{trace_text}\n  thrown in ROOT/main.php on line 2\n"
+                ),
+                "",
+            ),
+        );
+    }
+}

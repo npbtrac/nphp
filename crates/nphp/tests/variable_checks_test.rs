@@ -328,21 +328,12 @@ fn stop_like_php() {
 #[test]
 fn refuse_other_forms() {
     check_answer(
-        "array",
-        &[("main.php", "<?php\necho 1;\n$a = (array) 1;\n")],
-        (
-            255,
-            "",
-            "nphp: not supported: the cast \"(array)\" in main.php on line 3\n",
-        ),
-    );
-    check_answer(
         "object",
-        &[("main.php", "<?php\n$a = (object) 1;\n")],
+        &[("main.php", "<?php\necho 1;\n$a = (object) 1;\n")],
         (
             255,
             "",
-            "nphp: not supported: the cast \"(object)\" in main.php on line 2\n",
+            "nphp: not supported: the cast \"(object)\" in main.php on line 3\n",
         ),
     );
     check_answer(

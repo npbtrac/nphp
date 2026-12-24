@@ -17,6 +17,8 @@ $notice_total = 0;
 $notice_check = 0;
 $form_total = 0;
 $form_check = 0;
+$item_total = 0;
+$item_check = 0;
 $math_total = 0;
 $math_check = 0;
 set_error_handler('take_notice');
@@ -105,6 +107,17 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
         $form_total++;
     } while ($form_index <= $form_kind);
     $form_check += $form_kind + ($form_kind == 0);
+    // Epic 18: an array written out, one that grows, elements read and
+    // written by their keys, in a string and in arrays in it, and count.
+    $item_number = rand(0, 9);
+    $item_list = [$item_number, 'name' => $form_text];
+    $item_list[] = $form_kind;
+    $item_total += $item_list[0] + $item_list[1] + count($item_list);
+    $item_check += $item_number + $form_kind + 3;
+    $kept_items[$item_number]['last'] = $form_number;
+    $item_total += $kept_items[$item_number]['last'] + ("$item_list[name]" === $form_text);
+    $item_total += isset($item_list['none']) ? 1 : $item_list['none'] ?? 2;
+    $item_check += $form_number + 3;
     // Epic 20: functions on numbers, each result worked out again with
     // operators.
     $math_number = rand(-1000, 1000);
@@ -148,6 +161,8 @@ echo $call_total, ' ', $call_check, "\n";
 echo $name_total, ' ', $name_check, "\n";
 echo $notice_total, ' ', $notice_check, "\n";
 echo $form_total, ' ', $form_check, "\n";
+echo $item_total, ' ', $item_check, "\n";
+echo count($kept_items), " 10\n";
 echo $math_total, ' ', $math_check, "\n";
 echo $turn_count;
 ?> <?php

@@ -26,7 +26,7 @@ use crate::error_handlers::{
     call_level_handler, create_handler_state, find_handler_state, find_level_handler,
 };
 use crate::native_layout::{
-    ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
+    ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
     NULL_TAG, NUMBER_CALL_ADDRESS, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
@@ -48,7 +48,8 @@ use crate::value_cells::{
     write_failure, write_stop,
 };
 use crate::value_rules::{
-    ArgumentSpot, CALLABLE_FUNCTION, CONSTANT_FUNCTION, CallFailure, DEFINE_FUNCTION,
+    ArgumentSpot, CALLABLE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, SIZE_FUNCTION, count_items,
+    refuse_array_argument, CallFailure, DEFINE_FUNCTION,
     CONFIG_VALUE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, EXIT_FUNCTION, ExitRequest,
     convert_exit_argument, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
     INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
@@ -142,6 +143,14 @@ pub unsafe extern "C" fn nphp_find_function(
     // Can't fail: the emitted code passes the number of a `FindKind`, a constant.
     let find_kind = FindKind::find_kind_of(find_kind as u8).expect("nphp passes a kind");
     let notice_list = NoticeList::default();
+    if find_kind == FindKind::ExistsCheck && read_tag(name_cell) == ARRAY_TAG {
+        // It is no string: PHP's error, with the call's frame.
+        return NumberPair {
+            // Safety: the cell has a value, the call's only one.
+            first_number: unsafe { refuse_named_array(name_cell) },
+            second_number: 0,
+        };
+    }
     // Safety: the emitted code passes a cell with a value and the program's table and switches.
     let found_result = unsafe {
         find_function(view_cell(name_cell), find_kind, function_table, switch_base, &notice_list)
@@ -167,6 +176,33 @@ pub unsafe extern "C" fn nphp_find_function(
             first_number: message_length,
             second_number: 0,
         },
+    }
+}
+
+/// The length of the message of `function_exists([...])`.
+///
+/// # Safety
+/// `name_cell` holds an array.
+#[cold]
+unsafe fn refuse_named_array(name_cell: *const ValueCell) -> u64 {
+    let call_state = CallState {
+        function_number: EXISTS_FUNCTION,
+        argument_cells: name_cell as u64,
+        argument_count: 1,
+    };
+    // Safety: the caller's promise.
+    unsafe {
+        match refuse_array_argument(
+            EXISTS_FUNCTION,
+            1,
+            |_| view_cell(name_cell),
+            &NoticeList::default(),
+        ) {
+            Err(operation_failure) => {
+                append_own_frame(write_failure(operation_failure), &call_state)
+            }
+            Ok(()) => 0,
+        }
     }
 }
 
@@ -269,6 +305,25 @@ unsafe fn resolve_long_call(
         call_state.argument_cells += core::mem::size_of::<ValueCell>() as u64;
         // check_own_count gave `call_user_func` at least one value.
         call_state.argument_count -= 1;
+    }
+    let argument_cells = call_state.argument_cells as *const ValueCell;
+    let has_array = (0..call_state.argument_count as usize)
+        // Safety: the call state still holds the call's own cells.
+        .any(|argument_index| unsafe { read_tag(argument_cells.add(argument_index)) } == ARRAY_TAG);
+    if has_array {
+        let refuse_result = refuse_array_argument(
+            call_state.function_number,
+            call_state.argument_count as usize,
+            // Safety: the call state still holds the call's own cells.
+            |argument_index| unsafe { view_cell(argument_cells.add(argument_index)) },
+            &notice_list,
+        );
+        if let Err(operation_failure) = refuse_result {
+            keep_notices(&notice_list);
+            let message_length = write_failure(operation_failure);
+            // Safety: as above.
+            return unsafe { append_own_frame(message_length, call_state) };
+        }
     }
     // Safety: the call state holds a function and its cells with values, as the caller promises.
     let message_length = unsafe {
@@ -698,6 +753,24 @@ unsafe fn resolve_own_call(
             }
             call_state.argument_cells = bound_items[0] as u64;
             call_state.argument_count = bound_items[1] as u64;
+        }
+        COUNT_FUNCTION | SIZE_FUNCTION => {
+            // Safety: check_own_count gives `count` 1 or 2 values.
+            let (counted_view, mode_view) = unsafe {
+                (
+                    view_cell(argument_cells),
+                    (call_state.argument_count > 1).then(|| view_cell(argument_cells.add(1))),
+                )
+            };
+            match count_items(call_state.function_number, counted_view, mode_view, notice_list) {
+                Ok(element_count) => give_value(call_state, element_count as u64, INTEGER_TAG),
+                Err(function_failure) => {
+                    keep_notices(notice_list);
+                    let message_length = write_function_failure(function_failure);
+                    // Safety: the call state is unchanged, so it still holds the call's cells.
+                    return unsafe { append_own_frame(message_length, call_state) };
+                }
+            }
         }
         EXISTS_FUNCTION | CALLABLE_FUNCTION => {
             let find_kind = if call_state.function_number == EXISTS_FUNCTION {

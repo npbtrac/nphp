@@ -16,9 +16,8 @@
 //! another frame yet (`global`, a parameter by reference), and in a frame
 //! where variables are found by name nothing is known.
 
-use crate::script_bytecode::{
-    BytecodeProgram, CodeInstruction, ValueOperand, find_jump_target, list_operands,
-};
+use crate::native_compiler::list_read_slots;
+use crate::script_bytecode::{BytecodeProgram, CodeInstruction, ValueOperand, find_jump_target};
 use crate::script_program::ScriptConstant;
 use crate::value_rules::{
     ABSOLUTE_FUNCTION, ArithmeticOperator, CONVERT_BASE_FUNCTION, CastKind, ComparisonOperator,
@@ -51,7 +50,8 @@ impl TypeSet {
     pub const BOOLEAN_VALUE: TypeSet = TypeSet(4);
     pub const WHOLE_NUMBER: TypeSet = TypeSet(8);
     pub const FLOAT_NUMBER: TypeSet = TypeSet(16);
-    pub const TEXT_BYTES: TypeSet = TypeSet(32);
+    /// A string or an array: what counts its uses, and is let go of.
+    pub const COUNTED_VALUE: TypeSet = TypeSet(32);
     /// A whole number or a float.
     pub const ANY_NUMBER: TypeSet = TypeSet(8 | 16);
     pub const ANY_TYPE: TypeSet = TypeSet(u8::MAX);
@@ -749,6 +749,10 @@ fn find_slot_sets(
             let Some(written_slots) = list_written_slots(bytecode_program, code_instruction) else {
                 return Vec::new();
             };
+            // Moving a value out leaves another there.
+            if let Some(moved_slot) = find_moved_slot(code_instruction) {
+                slot_facts[moved_slot as usize].type_set = TypeSet::ANY_TYPE;
+            }
             if !written_slots.is_empty() {
                 written_items.push((other_index, instruction_index, written_slots));
             }
@@ -833,7 +837,9 @@ fn read_operand(
                 Some(ScriptConstant::BooleanValue(_)) => {
                     SlotFact::create_fact(TypeSet::BOOLEAN_VALUE)
                 }
-                Some(ScriptConstant::TextBytes(_)) => SlotFact::create_fact(TypeSet::TEXT_BYTES),
+                Some(ScriptConstant::TextBytes(_) | ScriptConstant::ArrayItems(_)) => {
+                    SlotFact::create_fact(TypeSet::COUNTED_VALUE)
+                }
                 _ => SlotFact::ANY_VALUE,
             }
         }
@@ -882,7 +888,7 @@ fn find_given_fact(
                 CastKind::IntegerNumber if source_fact.is_whole() => source_fact,
                 CastKind::IntegerNumber => SlotFact::create_fact(TypeSet::WHOLE_NUMBER),
                 CastKind::FloatNumber => SlotFact::create_fact(TypeSet::FLOAT_NUMBER),
-                _ => SlotFact::create_fact(TypeSet::TEXT_BYTES),
+                _ => SlotFact::create_fact(TypeSet::COUNTED_VALUE),
             }
         }
         CodeInstruction::RandomInto {
@@ -905,9 +911,16 @@ fn find_given_fact(
         CodeInstruction::StepInto { variable_slot, .. } => {
             read_fact(ValueOperand::SlotValue(variable_slot))
         }
+        CodeInstruction::MoveValue { source_slot, .. } => {
+            read_fact(ValueOperand::SlotValue(source_slot))
+        }
+        CodeInstruction::CountItems { .. } => SlotFact::create_range(0, i64::MAX),
         CodeInstruction::JoinParts { .. }
         | CodeInstruction::JoinValues { .. }
-        | CodeInstruction::LoadPlacePath { .. } => SlotFact::create_fact(TypeSet::TEXT_BYTES),
+        | CodeInstruction::StartArray { .. }
+        | CodeInstruction::AddElement { .. }
+        | CodeInstruction::SetPlace { .. }
+        | CodeInstruction::LoadPlacePath { .. } => SlotFact::create_fact(TypeSet::COUNTED_VALUE),
         CodeInstruction::UnsetSlot { .. } => SlotFact::create_fact(TypeSet::UNSET_SLOT),
         CodeInstruction::SilenceStart { .. } => SlotFact::create_fact(TypeSet::WHOLE_NUMBER),
         CodeInstruction::CallFound {
@@ -974,7 +987,7 @@ fn find_given_fact(
                     | WRITE_OCTAL_FUNCTION
                     | CONVERT_BASE_FUNCTION,
                     _,
-                ) => SlotFact::create_fact(TypeSet::TEXT_BYTES),
+                ) => SlotFact::create_fact(TypeSet::COUNTED_VALUE),
                 _ => return None,
             }
         }
@@ -1020,8 +1033,14 @@ fn find_arithmetic_fact(
         | ArithmeticOperator::MultiplyOperator
         | ArithmeticOperator::DivideOperator
         | ArithmeticOperator::PowerOperator => {
+            // Two arrays added give an array.
+            let may_be_array = arithmetic_operator == ArithmeticOperator::AddOperator
+                && left_fact.type_set.may_be(TypeSet::COUNTED_VALUE)
+                && right_fact.type_set.may_be(TypeSet::COUNTED_VALUE);
             // A float on either side gives one.
-            SlotFact::create_fact(if left_fact.is_float() || right_fact.is_float() {
+            SlotFact::create_fact(if may_be_array {
+                TypeSet::ANY_NUMBER.join_set(TypeSet::COUNTED_VALUE)
+            } else if left_fact.is_float() || right_fact.is_float() {
                 TypeSet::FLOAT_NUMBER
             } else {
                 TypeSet::ANY_NUMBER
@@ -1059,11 +1078,11 @@ fn find_arithmetic_fact(
         | ArithmeticOperator::BitOrOperator
         | ArithmeticOperator::BitXorOperator
         | ArithmeticOperator::BitNotOperator => {
-            let may_be_text = left_fact.type_set.may_be(TypeSet::TEXT_BYTES)
+            let may_be_text = left_fact.type_set.may_be(TypeSet::COUNTED_VALUE)
                 && (arithmetic_operator == ArithmeticOperator::BitNotOperator
-                    || right_fact.type_set.may_be(TypeSet::TEXT_BYTES));
+                    || right_fact.type_set.may_be(TypeSet::COUNTED_VALUE));
             SlotFact::create_fact(if may_be_text {
-                TypeSet::WHOLE_NUMBER.join_set(TypeSet::TEXT_BYTES)
+                TypeSet::WHOLE_NUMBER.join_set(TypeSet::COUNTED_VALUE)
             } else {
                 TypeSet::WHOLE_NUMBER
             })
@@ -1111,6 +1130,12 @@ fn find_target_slot(code_instruction: CodeInstruction) -> Option<u32> {
         CodeInstruction::CopyValue { target_slot, .. }
         | CodeInstruction::ArithmeticValue { target_slot, .. }
         | CodeInstruction::ReadOffset { target_slot, .. }
+        | CodeInstruction::ReadPath { target_slot, .. }
+        | CodeInstruction::StartArray { target_slot, .. }
+        | CodeInstruction::AddElement { target_slot, .. }
+        | CodeInstruction::SetPlace { target_slot, .. }
+        | CodeInstruction::MoveValue { target_slot, .. }
+        | CodeInstruction::CountItems { target_slot, .. }
         | CodeInstruction::JoinParts { target_slot, .. }
         | CodeInstruction::JoinValues { target_slot, .. }
         | CodeInstruction::CompareValues { target_slot, .. }
@@ -1139,64 +1164,53 @@ fn find_target_slot(code_instruction: CodeInstruction) -> Option<u32> {
     }
 }
 
-/// The slots an instruction reads: its operands, and those that aren't
-/// one ([`list_operands`]).
-fn list_read_slots(code_instruction: CodeInstruction) -> impl Iterator<Item = u32> {
-    let other_range = match code_instruction {
-        CodeInstruction::CallFound {
-            argument_slot,
-            argument_count,
-            ..
-        } => argument_slot..argument_slot + argument_count,
-        CodeInstruction::JumpIfPresent {
-            checked_slot: read_slot,
+/// The slot a value is moved out of ([`CodeInstruction::MoveValue`]): it
+/// holds nothing afterwards, or the string that changed places with it.
+fn find_moved_slot(code_instruction: CodeInstruction) -> Option<u32> {
+    let moved_operand = match code_instruction {
+        CodeInstruction::MoveValue { source_slot, .. } => ValueOperand::SlotValue(source_slot),
+        CodeInstruction::AddElement {
+            source_operand,
+            is_moved: true,
             ..
         }
-        | CodeInstruction::SilenceEnd {
-            saved_slot: read_slot,
-        }
-        | CodeInstruction::StepSlot {
-            variable_slot: read_slot,
+        | CodeInstruction::SetPlace {
+            source_operand,
+            is_moved: true,
             ..
         }
-        | CodeInstruction::StepInto {
-            variable_slot: read_slot,
+        | CodeInstruction::CountItems {
+            source_operand,
+            is_moved: true,
             ..
         }
-        | CodeInstruction::UnsetSlot {
-            variable_slot: read_slot,
+        | CodeInstruction::PassArgument {
+            argument_operand: source_operand,
+            is_moved: true,
+            ..
+        } => source_operand,
+        CodeInstruction::ChangePath {
+            stored_operand,
+            is_moved: true,
+            ..
         }
         | CodeInstruction::WriteOffset {
-            container_slot: read_slot,
+            stored_operand,
+            is_moved: true,
             ..
-        }
-        | CodeInstruction::RefuseOffset {
-            container_slot: read_slot,
-            ..
-        }
-        | CodeInstruction::ReadOffset {
-            container_operand: ValueOperand::SlotValue(read_slot),
-            ..
-        } => read_slot..read_slot + 1,
-        _ => 0..0,
+        } => stored_operand.find_operand(),
+        _ => return None,
     };
-    let callee_item = match code_instruction {
-        CodeInstruction::CallFound { callee_slot, .. } => Some(callee_slot),
+    match moved_operand {
+        ValueOperand::SlotValue(slot_index) => Some(slot_index),
         _ => None,
-    };
-    list_operands(code_instruction)
-        .into_iter()
-        .filter_map(|value_operand| match value_operand {
-            Some(ValueOperand::SlotValue(slot_index)) => Some(slot_index),
-            _ => None,
-        })
-        .chain(other_range)
-        .chain(callee_item)
+    }
 }
 
 /// The slots whose facts are kept for an instruction.
 fn list_touched_slots(code_instruction: CodeInstruction) -> Vec<u32> {
     let mut touched_slots: Vec<u32> = list_read_slots(code_instruction)
+        .into_iter()
         .chain(find_target_slot(code_instruction))
         .collect();
     touched_slots.sort_unstable();
@@ -1205,7 +1219,7 @@ fn list_touched_slots(code_instruction: CodeInstruction) -> Vec<u32> {
 }
 
 fn reads_slot(code_instruction: CodeInstruction, slot_index: u32) -> bool {
-    list_read_slots(code_instruction).any(|read_slot| read_slot == slot_index)
+    list_read_slots(code_instruction).contains(&slot_index)
 }
 
 /// Whether the instruction after this one is never the next to run.

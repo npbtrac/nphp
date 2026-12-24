@@ -289,6 +289,12 @@ fn create_probe_scripts(function_shape: &FunctionShape) -> Vec<(String, String)>
                 format!("${} of a wrong type", parameter_shape.parameter_name),
                 make_script(&probe_values),
             ));
+            // No parameter with such a type takes an array.
+            probe_values[parameter_index] = "[1]".to_string();
+            probe_items.push((
+                format!("${} given an array", parameter_shape.parameter_name),
+                make_script(&probe_values),
+            ));
         }
     }
     probe_items

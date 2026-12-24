@@ -198,10 +198,10 @@ pub unsafe extern "C" fn nphp_read_constant_named(
     };
     // Safety: the target is a cell; a stored cell has a value.
     unsafe {
-        if read_tag(source_cell) == TEXT_TAG || read_tag(target_cell) == TEXT_TAG {
+        if read_tag(source_cell) >= TEXT_TAG || read_tag(target_cell) >= TEXT_TAG {
             copy_cell(target_cell, source_cell);
         } else {
-            // Neither holds a string: nothing to count or let go of.
+            // Neither holds a string or an array: nothing to count or let go of.
             *target_cell = ValueCell {
                 cell_payload: (*source_cell).cell_payload,
                 cell_tag: (*source_cell).cell_tag,

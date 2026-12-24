@@ -9,6 +9,8 @@
 //! PHP calls are in `float_functions.rs`, and the numbers after a seed in
 //! `seeded_source.rs`.
 
+use crate::array_blocks::ArrayView;
+use crate::array_items::ItemValue;
 use crate::float_functions::*;
 use crate::php_messages::{NoticeList, TextBuffer, ValueNotice};
 use crate::random_source::{RandomSource, measure_range};
@@ -144,6 +146,8 @@ pub enum GivenNumber {
     NumberValue(NumberValue),
     /// One of its values, as it is: by its index.
     ArgumentValue(u32),
+    /// An element of its first value, an array: by its place.
+    ElementValue(u32),
     /// A string: the digits of a number in a base ([`write_digits`]).
     NumberDigits(NumberValue, u8),
     /// A string of as many random bytes
@@ -526,7 +530,7 @@ pub fn call_number_function<'value>(
                 HALF_UP_MODE
             };
             if !(HALF_UP_MODE..=LAST_ROUND_MODE).contains(&round_mode) {
-                return Err(reader.refuse_value(2, "a valid rounding mode (RoundingMode::*)"));
+                return Err(reader.refuse_value(2, "be a valid rounding mode (RoundingMode::*)"));
             }
             match rounded_number {
                 IntegerNumber(integer_value) if place_count >= 0 => integer_value as f64,
@@ -578,7 +582,7 @@ pub fn call_number_function<'value>(
                 } else if base_value == 1.0 {
                     f64::NAN
                 } else if base_value <= 0.0 {
-                    return Err(reader.refuse_value(1, "greater than 0"));
+                    return Err(reader.refuse_value(1, "be greater than 0"));
                 } else {
                     find_natural_log(float_value) / find_natural_log(base_value)
                 }
@@ -591,12 +595,18 @@ pub fn call_number_function<'value>(
         TO_DEGREES_FUNCTION => reader.find_float(0)? / core::f64::consts::PI * 180.0,
         LEAST_FUNCTION | GREATEST_FUNCTION => {
             if argument_count == 1 {
-                // nphp has no arrays yet (epic 18), so any value is wrong.
-                return Err(FunctionFailure::WrongType(
-                    reader.find_spot(0),
-                    "array",
-                    find_type_name((reader.read_argument)(0)),
-                ));
+                let list_view = (reader.read_argument)(0);
+                let ValueView::ArrayItems(array_view) = list_view else {
+                    return Err(FunctionFailure::WrongType(
+                        reader.find_spot(0),
+                        "array",
+                        find_given_name(list_view),
+                    ));
+                };
+                return match find_extreme_place(array_view, function_number == GREATEST_FUNCTION) {
+                    Some(place_index) => Ok(GivenNumber::ElementValue(place_index as u32)),
+                    None => Err(reader.refuse_value(0, "contain at least one element")),
+                };
             }
             let is_greatest = function_number == GREATEST_FUNCTION;
             return Ok(GivenNumber::ArgumentValue(find_extreme_value(
@@ -628,7 +638,7 @@ pub fn call_number_function<'value>(
                 _ => 16,
             };
             let mut value_buffer = ValueBuffer::default();
-            let digit_text = reader.find_text(0, &mut value_buffer);
+            let digit_text = reader.find_text(0, &mut value_buffer)?;
             return Ok(GivenNumber::NumberValue(read_digits(
                 digit_text,
                 base_number,
@@ -648,14 +658,16 @@ pub fn call_number_function<'value>(
         }
         CONVERT_BASE_FUNCTION => {
             let mut value_buffer = ValueBuffer::default();
-            let digit_text = reader.find_text(0, &mut value_buffer);
+            let digit_text = reader.find_text(0, &mut value_buffer)?;
             let (old_base, new_base) = (
                 reader.find_integer(1, "int")?,
                 reader.find_integer(2, "int")?,
             );
             for (argument_index, base_number) in [(1, old_base), (2, new_base)] {
                 if !(2..=36).contains(&base_number) {
-                    return Err(reader.refuse_value(argument_index, "between 2 and 36 (inclusive)"));
+                    return Err(
+                        reader.refuse_value(argument_index, "be between 2 and 36 (inclusive)")
+                    );
                 }
             }
             let read_number = read_digits(digit_text, old_base as u8, notice_list);
@@ -674,7 +686,9 @@ pub fn call_number_function<'value>(
             } else if function_number == RAND_FUNCTION {
                 (second_number, first_number)
             } else {
-                return Err(reader.refuse_value(1, "greater than or equal to argument #1 ($min)"));
+                return Err(
+                    reader.refuse_value(1, "be greater than or equal to argument #1 ($min)")
+                );
             };
             let picked_number =
                 random_source.pick_random(low_value, measure_range(low_value, high_value));
@@ -708,7 +722,7 @@ pub fn call_number_function<'value>(
                 reader.find_integer(1, "int")?,
             );
             if low_value > high_value {
-                return Err(reader.refuse_value(0, "less than or equal to argument #2 ($max)"));
+                return Err(reader.refuse_value(0, "be less than or equal to argument #2 ($max)"));
             }
             let picked_offset = pick_within(high_value.wrapping_sub(low_value) as u64, || {
                 let mut word_bytes = [0; 4];
@@ -723,7 +737,7 @@ pub fn call_number_function<'value>(
         SECURE_BYTES_FUNCTION => {
             let byte_count = reader.find_integer(0, "int")?;
             if byte_count < 1 {
-                return Err(reader.refuse_value(0, "greater than 0"));
+                return Err(reader.refuse_value(0, "be greater than 0"));
             }
             return Ok(GivenNumber::SecureBytes(byte_count as u64));
         }
@@ -751,6 +765,12 @@ pub fn convert_shown_value<'shown>(
 ) -> Option<ValueView<'shown>> {
     match (function_number, function_failure) {
         (_, FunctionFailure::WrongCount(..)) => None,
+        // Refused as given.
+        (_, FunctionFailure::WrongType(argument_spot, ..))
+            if argument_spot.argument_number == 1 =>
+        {
+            None
+        }
         (CONVERT_BASE_FUNCTION, _) => Some(ValueView::TextBytes(format_value(
             first_view(),
             value_buffer,
@@ -1146,6 +1166,13 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
                     ));
                 }
             },
+            ValueView::ArrayItems(_) => {
+                return Err(FunctionFailure::WrongType(
+                    self.find_spot(argument_index),
+                    type_name,
+                    "array",
+                ));
+            }
         })
     }
 
@@ -1166,7 +1193,7 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
         }
         let argument_spot = self.find_spot(argument_index);
         convert_to_integer_argument(argument_spot, value_view, self.notice_list).map_err(|_| {
-            FunctionFailure::WrongType(argument_spot, type_name, find_type_name(value_view))
+            FunctionFailure::WrongType(argument_spot, type_name, find_given_name(value_view))
         })
     }
 
@@ -1175,16 +1202,21 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
         &self,
         argument_index: u32,
         value_buffer: &'text mut ValueBuffer,
-    ) -> &'text [u8]
+    ) -> Result<&'text [u8], FunctionFailure<'static>>
     where
         'value: 'text,
     {
-        convert_to_text_argument(
-            self.find_spot(argument_index),
-            (self.read_argument)(argument_index),
+        let value_view = (self.read_argument)(argument_index);
+        let argument_spot = self.find_spot(argument_index);
+        if let ValueView::ArrayItems(_) = value_view {
+            return Err(FunctionFailure::WrongType(argument_spot, "string", "array"));
+        }
+        Ok(convert_to_text_argument(
+            argument_spot,
+            value_view,
             value_buffer,
             self.notice_list,
-        )
+        ))
     }
 }
 
@@ -1451,6 +1483,26 @@ fn find_extreme_pair(
         }
     };
     u32::from(!takes_left)
+}
+
+/// `min($list)` or `max($list)`: the place of the element it gives; `None`
+/// for an array with none (`zend_hash_minmax`).
+fn find_extreme_place(array_view: ArrayView<'_>, is_greatest: bool) -> Option<usize> {
+    let mut found_place = array_view.find_next_place(0)?;
+    let mut next_index = found_place + 1;
+    while let Some(place_index) = array_view.find_next_place(next_index) {
+        let [found_view, element_view] = [found_place, place_index].map(|place_index| {
+            array_view
+                .find_place_value(place_index)
+                .map_or(ValueView::NullValue, ItemValue::view_value)
+        });
+        let value_order = compare_loosely(found_view, element_view);
+        if (is_greatest && value_order < 0) || (!is_greatest && value_order > 0) {
+            found_place = place_index;
+        }
+        next_index = place_index + 1;
+    }
+    Some(found_place)
 }
 
 /// `min(...)` or `max(...)` of any number of values: the index of the one

@@ -15,8 +15,9 @@ use core::cell::Cell;
 #[cfg(not(nphp_runtime))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::array_blocks::ArrayValue;
 use crate::native_layout::MAX_TEXT_TOTAL;
-use crate::value_rules::{format_float, format_integer, pack_short_number};
+use crate::value_rules::{ValueView, format_float, format_integer, pack_short_number};
 
 /// A variable's or a temporary value's value.
 #[derive(Debug, Clone, Default)]
@@ -29,6 +30,23 @@ pub enum ScriptValue {
     IntegerNumber(i64),
     FloatNumber(f64),
     TextString(TextValue),
+    /// An array (epic 18), shared as a string is.
+    ArrayItems(ArrayValue),
+}
+
+impl ScriptValue {
+    /// The value as the rules see it; no value is `null`.
+    #[inline(always)]
+    pub fn view_value(&self) -> ValueView<'_> {
+        match self {
+            ScriptValue::NoValue | ScriptValue::NullValue => ValueView::NullValue,
+            ScriptValue::BooleanValue(boolean_value) => ValueView::BooleanValue(*boolean_value),
+            ScriptValue::IntegerNumber(integer_value) => ValueView::IntegerNumber(*integer_value),
+            ScriptValue::FloatNumber(float_value) => ValueView::FloatNumber(*float_value),
+            ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
+            ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
+        }
+    }
 }
 
 /// Nothing a script holds can be handed to another thread: the counts of
@@ -43,6 +61,7 @@ const _: () = {
     impl<Kept: ?Sized + Send> StaysOnThread<CrossesThreads> for Kept {}
     let _ = <ScriptValue as StaysOnThread<_>>::check_thread;
     let _ = <TextValue as StaysOnThread<_>>::check_thread;
+    let _ = <ArrayValue as StaysOnThread<_>>::check_thread;
 };
 
 /// A string: its bytes, shared by every place that uses it.
@@ -193,6 +212,12 @@ thread_local! {
     static THREAD_TEXT_BYTES: Cell<u64> = const { Cell::new(0) };
 }
 
+/// The bytes of the strings and arrays this thread holds.
+#[cfg(test)]
+pub fn count_thread_bytes() -> u64 {
+    THREAD_TEXT_BYTES.with(Cell::get)
+}
+
 /// A thread's spare bytes: given back when the thread ends.
 #[cfg(not(nphp_runtime))]
 struct SpareBytes(Cell<u64>);
@@ -294,6 +319,26 @@ fn release_text_bytes(text_length: u64) {
     }
 }
 
+/// Counts `byte_count` more bytes of arrays, as those of strings
+/// ([`reserve_text_bytes`]).
+#[cfg(not(nphp_runtime))]
+#[inline]
+pub fn reserve_block_bytes(byte_count: u64) -> bool {
+    let is_reserved = reserve_text_bytes(byte_count);
+    #[cfg(test)]
+    if is_reserved {
+        THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() + byte_count));
+    }
+    is_reserved
+}
+
+/// Gives back the bytes of a freed array.
+#[cfg(not(nphp_runtime))]
+#[inline]
+pub fn release_block_bytes(byte_count: u64) {
+    release_text_bytes(byte_count);
+}
+
 /// Gives `byte_count` spare bytes back to both counts.
 #[cfg(not(nphp_runtime))]
 #[cold]
@@ -377,6 +422,12 @@ impl PackedText {
         true
     }
 
+    /// The bytes, with 0 after the last one, and how many there are.
+    #[inline(always)]
+    pub fn read_bytes(self) -> ([u8; PackedText::MOST_BYTES], usize) {
+        (self.packed_bytes.to_le_bytes(), self.text_length)
+    }
+
     /// The string as one of its own; `None` past a memory limit.
     pub fn create_text(self) -> Option<TextValue> {
         let text_bytes = self.packed_bytes.to_le_bytes();
@@ -399,6 +450,42 @@ fn change_text_bytes(old_length: usize, new_length: usize) -> bool {
     #[cfg(test)]
     THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() + added_length));
     true
+}
+
+/// [`change_text_bytes`] for a short string written over where it is,
+/// whose new length is now the old one, now a byte more or less (a name
+/// made from a number of a few digits): which, the processor can't
+/// guess, so the bytes of the old string go back to the thread's spare
+/// ones and those of the new one are taken from them, in one step for
+/// all three.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn change_short_bytes(old_length: usize, new_length: usize) -> bool {
+    let change_spare = |spare_bytes: &SpareBytes| {
+        // Fewer spare bytes than the new string takes is a number far
+        // above two batches: one comparison for both ends.
+        let spare_count = (spare_bytes.0.get() + old_length as u64).wrapping_sub(new_length as u64);
+        if spare_count > 2 * SPARE_BATCH_SIZE {
+            return false;
+        }
+        spare_bytes.0.set(spare_count);
+        true
+    };
+    if !SPARE_TEXT_BYTES.try_with(change_spare).unwrap_or(false) {
+        return new_length == old_length || change_text_bytes(old_length, new_length);
+    }
+    #[cfg(test)]
+    THREAD_TEXT_BYTES.with(|thread_bytes| {
+        thread_bytes.set(thread_bytes.get() + new_length as u64 - old_length as u64);
+    });
+    true
+}
+
+/// [`change_text_bytes`], asked only when the length changes.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+fn change_short_bytes(old_length: usize, new_length: usize) -> bool {
+    new_length == old_length || change_text_bytes(old_length, new_length)
 }
 
 /// Copies a part of a string, most often a few bytes: those with no call,
@@ -534,17 +621,8 @@ impl TextValue {
         else {
             return false;
         };
-        let old_length = usize::from(*text_length);
-        if new_length > old_length {
-            let added_length = (new_length - old_length) as u64;
-            if !reserve_text_bytes(added_length) {
-                return false;
-            }
-            #[cfg(test)]
-            THREAD_TEXT_BYTES
-                .with(|thread_bytes| thread_bytes.set(thread_bytes.get() + added_length));
-        } else if new_length < old_length {
-            release_text_bytes((old_length - new_length) as u64);
+        if !change_short_bytes(usize::from(*text_length), new_length) {
+            return false;
         }
         // The bytes a short string doesn't use are 0.
         *inline_bytes = [0; SHORT_TEXT_SIZE];
@@ -587,6 +665,12 @@ impl TextValue {
         true
     }
 
+    /// Whether the string is a short one, kept in its block.
+    #[inline(always)]
+    pub fn is_short_text(&self) -> bool {
+        matches!(*self.0, TextBlock::ShortText { .. })
+    }
+
     /// Whether [`Self::replace_short`] may write over this string: a short
     /// one that nothing else uses.
     #[inline(always)]
@@ -606,7 +690,7 @@ impl TextValue {
             return false;
         };
         let (old_length, new_length) = (usize::from(*text_length), packed_text.text_length);
-        if new_length != old_length && !change_text_bytes(old_length, new_length) {
+        if !change_short_bytes(old_length, new_length) {
             return false;
         }
         if let Some((first_bytes, last_bytes)) =
@@ -633,7 +717,7 @@ impl TextValue {
                 inline_bytes,
             }) if new_length <= SHORT_TEXT_SIZE => {
                 let old_length = usize::from(*text_length);
-                if new_length != old_length && !change_text_bytes(old_length, new_length) {
+                if !change_short_bytes(old_length, new_length) {
                     return false;
                 }
                 if let Some(short_bytes) = gathered_text.text_bytes.first_chunk::<SHORT_TEXT_SIZE>()
@@ -704,6 +788,7 @@ impl TextValue {
         true
     }
 
+    #[inline]
     pub fn find_bytes(&self) -> &[u8] {
         self.0.find_bytes()
     }
@@ -964,12 +1049,13 @@ impl TextValue {
 
     /// The bytes of the strings this thread holds.
     #[cfg(test)]
-    fn count_thread_bytes() -> u64 {
+    pub fn count_thread_bytes() -> u64 {
         THREAD_TEXT_BYTES.with(Cell::get)
     }
 }
 
 impl TextBlock {
+    #[inline]
     fn find_bytes(&self) -> &[u8] {
         match self {
             TextBlock::ShortText {
