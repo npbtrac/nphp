@@ -1692,7 +1692,10 @@ those a stack trace shows: `typed_changed_parameter.php` and
 values that read a constant: `typed_constant_defaults.php`; arrays written in the script and changed
 in loops and in copied bodies: `kept_lists.php`; of any values compared
 in loops: `loop_comparisons.php`; of arrays two places hold, given to
-all of these: `shared_call_arrays.php`),
+all of these: `shared_call_arrays.php`; with `foreach` and the array's
+pointer: `typed_walks.php`, `typed_walks_strict.php` and
+`typed_walks_refused.php`; in code given to `eval`: `typed_eval.php`), what
+a call was given and no longer holds (`call_held_values.php`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
@@ -1715,11 +1718,11 @@ A script added to the folder is checked from then on.
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
 the core's folders, PHP 8.5.13 passes **12,967** here, and nphp passes
-**178** of them in both modes (60 after epic 17, story 1; 131 at its end;
+**214** of them in both modes (60 after epic 17, story 1; 131 at its end;
 146 after epic 18, stories 2 and 3; 150 after epic 19, stories 1 and 6;
-178 after its story 2). Most of the others it refuses (`not
+214 after its story 2 and epic 18's story 4). Most of the others it refuses (`not
 supported`): they use classes or functions nphp doesn't have yet. Every
-later epic makes the 178 more.
+later epic makes the 214 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.
@@ -1826,7 +1829,11 @@ crates/nphp/               the nphp program
                            which only a program that uses `eval` carries;
                            site_places.rs finds the site's root when a
                            program starts and puts together the texts of
-                           `__FILE__` and `__DIR__`
+                           `__FILE__` and `__DIR__`. Each piece but the
+                           one every program carries is in two parts,
+                           mapped apart: what the measured scripts run,
+                           and the rest, which takes no memory until a
+                           script runs some of it
   build.rs                 builds the runtime's pieces into bytes nphp
                            copies
   src/random_source.rs     rand(min, max)

@@ -1586,27 +1586,30 @@ and reading a character saved registers that only an element needs
 
 ### Epic 19: functions (`comparison/parts-epic-19/`)
 
-Measured on Dec 24, 2026, after stories 1, 2 and 6 of epic 19 (#129), in
-a cloud container of 4 processors against PHP 8.5.13 of the pinned image
-(`php -n`), 10 rounds each: PHP holds more memory there than on the
+Measured on Dec 24, 2026, after stories 1, 2 and 6 of epic 19 (#129),
+story 4 of epic 18 and story 2 of epic 34, in a cloud container of 4
+processors against PHP 8.5.13 of the pinned image (`php -n`), 10 rounds each: PHP holds more memory there than on the
 machine of the other tables, so compare the shares, not the times. Every
 part meets every goal; the nearest is `strict-types.php` interpreted,
-which took 48.6% to 49.0% from one run to the next.
+which took 47.9% to 49.0% from one run to the next. nphp's memory
+depends on how Linux keeps the file of the program: another copy of the
+same bytes held 700 to 1,000 KiB more in interpreter mode, in every
+part (12% to 14% of PHP's). The table is of the copy that held less.
 
 | Part | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| default values written in the script (`default-values.php`) | 91.8 ms, 23,244 KiB | 20.1 ms (21.9%), 2,164 KiB (9.3%) | 4.4 ms (4.8%), 132 KiB (0.6%) |
-| values given by name (`named-arguments.php`) | 209.1 ms, 23,348 KiB | 55.6 ms (26.6%), 2,208 KiB (9.5%) | 28.3 ms (13.5%), 140 KiB (0.6%) |
-| values given by name in calls by name (`found-names.php`) | 265.7 ms, 23,252 KiB | 97.5 ms (36.7%), 2,292 KiB (9.9%) | 45.2 ms (17.0%), 346 KiB (1.5%) |
-| default values that are worked out (`worked-defaults.php`) | 140.1 ms, 23,360 KiB | 59.9 ms (42.7%), 2,322 KiB (9.9%) | 23.5 ms (16.8%), 348 KiB (1.5%) |
-| functions declared in some runs (`conditional-functions.php`) | 90.2 ms, 23,234 KiB | 23.4 ms (26.0%), 2,142 KiB (9.2%) | 5.2 ms (5.7%), 280 KiB (1.2%) |
-| functions with a body in each branch (`chosen-functions.php`) | 122.9 ms, 23,254 KiB | 41.4 ms (33.7%), 2,132 KiB (9.2%) | 22.0 ms (17.9%), 270 KiB (1.2%) |
-| parameters with types (`typed-parameters.php`) | 233.2 ms, 23,226 KiB | 93.8 ms (40.2%), 2,184 KiB (9.4%) | 37.0 ms (15.9%), 144 KiB (0.6%) |
-| values that are converted (`converted-values.php`) | 193.2 ms, 23,206 KiB | 81.2 ms (42.0%), 2,368 KiB (10.2%) | 38.8 ms (20.1%), 274 KiB (1.2%) |
-| returned values with types (`typed-returns.php`) | 136.8 ms, 23,248 KiB | 63.1 ms (46.1%), 2,186 KiB (9.4%) | 26.1 ms (19.1%), 140 KiB (0.6%) |
-| `strict_types` (`strict-types.php`) | 125.0 ms, 23,124 KiB | 61.2 ms (49.0%), 2,294 KiB (9.9%) | 28.7 ms (23.0%), 334 KiB (1.4%) |
-| the epic's script (`script-epic-19.php`) | 920.3 ms, 23,358 KiB | 345.5 ms (37.5%), 2,406 KiB (10.3%) | 140.4 ms (15.3%), 448 KiB (1.9%) |
-| epic 18's script (`script-epic-18.php`) | 1,583.8 ms, 23,416 KiB | 700.5 ms (44.2%), 2,470 KiB (10.5%) | 331.2 ms (20.9%), 506 KiB (2.2%) |
+| default values written in the script (`default-values.php`) | 91.5 ms, 23,398 KiB | 22.0 ms (24.0%), 2,052 KiB (8.8%) | 4.6 ms (5.0%), 136 KiB (0.6%) |
+| values given by name (`named-arguments.php`) | 187.2 ms, 23,452 KiB | 56.2 ms (30.0%), 2,196 KiB (9.4%) | 28.7 ms (15.3%), 144 KiB (0.6%) |
+| values given by name in calls by name (`found-names.php`) | 267.5 ms, 23,350 KiB | 97.4 ms (36.4%), 2,188 KiB (9.4%) | 46.6 ms (17.4%), 348 KiB (1.5%) |
+| default values that are worked out (`worked-defaults.php`) | 141.7 ms, 23,404 KiB | 61.7 ms (43.5%), 2,320 KiB (9.9%) | 23.6 ms (16.6%), 348 KiB (1.5%) |
+| functions declared in some runs (`conditional-functions.php`) | 90.8 ms, 23,426 KiB | 25.4 ms (28.0%), 2,004 KiB (8.6%) | 5.2 ms (5.7%), 280 KiB (1.2%) |
+| functions with a body in each branch (`chosen-functions.php`) | 124.2 ms, 23,362 KiB | 44.2 ms (35.6%), 2,072 KiB (8.9%) | 22.4 ms (18.0%), 276 KiB (1.2%) |
+| parameters with types (`typed-parameters.php`) | 242.8 ms, 23,374 KiB | 95.6 ms (39.4%), 2,124 KiB (9.1%) | 38.3 ms (15.8%), 148 KiB (0.6%) |
+| values that are converted (`converted-values.php`) | 200.1 ms, 23,320 KiB | 82.6 ms (41.3%), 2,388 KiB (10.2%) | 40.5 ms (20.2%), 288 KiB (1.2%) |
+| returned values with types (`typed-returns.php`) | 138.3 ms, 23,422 KiB | 65.4 ms (47.3%), 2,066 KiB (8.8%) | 26.4 ms (19.1%), 142 KiB (0.6%) |
+| `strict_types` (`strict-types.php`) | 125.4 ms, 23,332 KiB | 60.9 ms (48.5%), 2,256 KiB (9.7%) | 29.0 ms (23.2%), 340 KiB (1.5%) |
+| the epic's script (`script-epic-19.php`) | 936.2 ms, 23,482 KiB | 349.5 ms (37.3%), 2,408 KiB (10.3%) | 149.2 ms (15.9%), 452 KiB (1.9%) |
+| epic 18's script (`script-epic-18.php`) | 1,698.5 ms, 23,454 KiB | 743.3 ms (43.8%), 2,516 KiB (10.7%) | 392.7 ms (23.1%), 560 KiB (2.4%) |
 
 Before its own speed work, story 2 took: `converted-values.php` 60.9%
 interpreted and 33.4% compiled, `typed-returns.php` 71.6% and 28.2%,
@@ -1622,6 +1625,28 @@ interpreted and 33.4% compiled, `typed-returns.php` 71.6% and 28.2%,
   the like are converted where they are checked, with no call;
 - the body `call_user_func` runs is copied where the call is when its
   values surely are of the types it takes.
+
+Against main with epic 18's story 4, after the merge (9 rounds of each
+part of epics 12 to 18, 41 of those that differed): `whole-calls` takes 6
+to 8% longer interpreted (27% of PHP's time), epic 14's `typed-returns`
+21% less interpreted and 30% less compiled, and the others are level,
+within what runs vary by. Five parts of epic 15 miss a time goal on this
+machine, with the times they have on main: `calls-by-name` (28.1%
+compiled), `defined-constants` (53.5% and 29.3%), `function-checks`
+(51.0% and 27.6%), `variables-by-name` (32.1% compiled) and `eval-code`
+(25.9% compiled).
+
+A parameter with a type had one cost no part shows: where a call's body
+is copied, the slot of its checked value held the array until the call
+ran again, so `size($list); $list[] = 1;` copied the list at each turn
+(60,000 turns: 2,725 ms interpreted and 5,331 ms compiled, PHP 20 ms).
+It took 4 ms each once those slots were let go of; three forms with no
+types had it too, on main as well. Letting go of them in every scope made
+`call-names` take 60% longer and `whole-calls` 38%, so it is done only in
+scopes that change an array or a string in place, and takes nothing
+there that these parts show.
+
+Before the merge:
 
 What it cost and brought elsewhere, against the build of stories 1 and 6
 in turn, 9 rounds of each part of epics 12 to 18, then 21 of those that
@@ -2073,6 +2098,25 @@ less, but code from `eval` 9% slower: `script-epic-15.php` compiled
 24.5% of PHP's time for 22.3%, `eval-code.php` 29.1% for 26.6%), at
 `opt-level=s` (430 KiB less; 28.5% and 39.2%), and with no loops
 vectorized or fewer unrolled (5 to 20 KiB less).
+
+Story 2 of epic 19 did need it: its piece was 1,580 KiB, and
+`script-epic-15.php` compiled held 2,530 KiB in CI, 10.2%. So the pieces
+for names, for types and for `eval` are now in two parts each, mapped
+apart: the functions the measured scripts run, with the data, and then,
+after a page that is mapped to nothing, the functions none of them runs
+(`create_linker_script` in `build.rs`; the line `# rare` in
+`used_runtime_functions.txt`). A script that needs a function of the
+second part finds it where it is, and holds that part from then on.
+`script-epic-15.php`'s program leaves the second parts unread (792 KiB
+for `eval`, 88 KiB for names: 0 KiB held, by `/proc/PID/smaps`), and the
+maps of its file that it does use are 1,252 KiB, where they were 2,128:
+with the 408 KiB of its own memory about 1,660 KiB by CI's count, or 7%
+of PHP's. That is worked out from the maps' sizes; this machine counts
+pages, 1,292 KiB. A script that reads both parts would count as before.
+`keep_eval_program` holds a small program to less than 1,100 KiB of used
+maps, and to an unused second part. `eval-code.php` compiled takes the
+time it took (31 rounds in turn: 443 ms, 440 with whole pieces, 426 on
+main; the shortest runs 366, 365 and 374).
 
 What changed, by instructions a turn (PHP: 2,157 for
 `foreach-tables.php`, 2,944 for `array-pointers.php`, 20,654 for

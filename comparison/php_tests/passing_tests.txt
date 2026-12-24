@@ -84,6 +84,7 @@ Zend/tests/oss_fuzz_447521098.phpt
 Zend/tests/oss_fuzz_64209.phpt
 Zend/tests/php_tag_only.phpt
 Zend/tests/remove_predecessor_of_pi_node.phpt
+Zend/tests/replace_pred_pi_node.phpt
 Zend/tests/return_types/001.phpt
 Zend/tests/return_types/002.phpt
 Zend/tests/return_types/003.phpt
@@ -122,6 +123,7 @@ Zend/tests/zend_ini/gh16892.phpt
 ext/opcache/tests/bug73654.phpt
 ext/opcache/tests/bug73668.phpt
 ext/opcache/tests/bug75255.phpt
+ext/opcache/tests/bug75570.phpt
 ext/opcache/tests/bug77058.phpt
 ext/opcache/tests/bug77310_1.phpt
 ext/opcache/tests/bug81015.phpt
