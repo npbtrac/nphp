@@ -4638,6 +4638,12 @@ impl ArgumentKind {
     }
 }
 
+/// The bits of the kinds that are [`ArgumentKind::MovedSlot`].
+fn find_moved_kinds(argument_kinds: u8) -> u8 {
+    let moved_bits = argument_kinds & (argument_kinds >> 1) & 0b0101_0101;
+    moved_bits | moved_bits << 1
+}
+
 /// How many names a call by name has, at most, to be made in a few steps
 /// ([`ScriptInterpreter::start_named_call`]).
 const MAX_QUICK_NAMES: usize = 8;
@@ -17726,7 +17732,9 @@ fn create_light_steps(
                     target_slot: find_slot(target_slot),
                     give_slot: 0,
                     argument_count,
-                    argument_kinds,
+                    // A light frame holds numbers alone: moved or not, a
+                    // slot's value is copied.
+                    argument_kinds: argument_kinds & !find_moved_kinds(argument_kinds),
                     frame_cost: find_frame_bytes(frame_size as usize) as u32,
                     function_start: function_block,
                     return_index: finish_index + 1,
