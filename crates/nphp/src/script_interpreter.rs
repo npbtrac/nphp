@@ -14616,7 +14616,13 @@ impl<'run> ScriptInterpreter<'run> {
                 Err(self.create_failure(0, 0, exit_failure))
             }
             Err(instruction_failure) => {
-                let run_stop = self.create_failure(0, 0, instruction_failure);
+                let mut run_stop = self.create_failure(0, 0, instruction_failure);
+                if let RunStop::PhpFatal(fatal_report) = &mut run_stop
+                    && let Some(first_frame) = fatal_report.frame_items.first_mut()
+                {
+                    // The call itself: `[internal function]`.
+                    first_frame.call_place = None;
+                }
                 Err(remove_shutdown_places(run_stop, is_own_call))
             }
         }

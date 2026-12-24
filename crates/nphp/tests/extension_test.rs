@@ -119,9 +119,10 @@ impl TestFolder {
     fn compile_script(&self, nphp_path: &Path, script_name: &str) -> (PathBuf, String) {
         let compile_output =
             self.run_program(nphp_path, &["compile", script_name, "-o", "program"]);
-        let error_text = String::from_utf8_lossy(&compile_output.stderr).into_owned();
-        assert!(compile_output.status.success(), "{error_text}");
-        (self.folder_path.join("program"), error_text)
+        assert!(compile_output.status.success(), "{compile_output:?}");
+        assert!(compile_output.stderr.is_empty(), "{compile_output:?}");
+        let said_text = String::from_utf8_lossy(&compile_output.stdout).into_owned();
+        (self.folder_path.join("program"), said_text)
     }
 
     /// `main.php` in interpreter mode, then compiled: exit status and
@@ -447,18 +448,18 @@ fn carries_needed_extensions() {
     ] {
         let test_folder = TestFolder::create_folder("carried");
         test_folder.write_file("main.php", &format!("<?php\n{script_text}\n"));
-        let (program_path, error_text) = test_folder.compile_script(nphp_path, "main.php");
-        let found_names: Vec<&str> = error_text
+        let (program_path, said_text) = test_folder.compile_script(nphp_path, "main.php");
+        let found_names: Vec<&str> = said_text
             .lines()
-            .filter_map(|error_line| {
-                let (extension_name, size_text) = error_line
+            .filter_map(|said_line| {
+                let (extension_name, size_text) = said_line
                     .strip_prefix("nphp: program has the extension ")?
                     .rsplit_once(": ")?;
                 let piece_size: u64 = size_text.strip_suffix(" bytes")?.parse().ok()?;
                 (piece_size > 0).then_some(extension_name)
             })
             .collect();
-        assert_eq!(found_names, carried_names, "{script_text}\n{error_text}");
+        assert_eq!(found_names, carried_names, "{script_text}\n{said_text}");
         // The program has their code, and not the others'.
         let program_bytes = std::fs::read(program_path).expect("the program");
         for (extension_name, known_text) in [

@@ -454,7 +454,9 @@ fn compile_script_file(compile_options: &CompileOptions) -> ExitCode {
     match write_program_file(Path::new(program_path), &compiled_program.program_bytes) {
         Ok(()) => {
             for (extension_name, piece_size) in &compiled_program.extension_sizes {
-                eprintln!(
+                // Whoever reads it may have gone.
+                let _ = writeln!(
+                    std::io::stdout(),
                     "nphp: {program_path} has the extension {extension_name}: {piece_size} bytes"
                 );
             }
