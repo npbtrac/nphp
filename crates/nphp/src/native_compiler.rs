@@ -10205,8 +10205,17 @@ impl NativeCompiler<'_> {
                     let shared_label = assembler.create_label();
                     assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, ARRAY_TAG);
                     assembler.emit_jump_if(ABOVE_CONDITION, counted_label);
-                    assembler.emit_load_memory(RDI_REGISTER, cell_field);
-                    assembler.emit_bytes(&[0x83, 0x3F, 0xFF]); // cmp dword [rdi], -1
+                    // The value to store may be in rdi (a quotient is).
+                    let text_register = if [first_register, second_register].contains(&RDI_REGISTER)
+                    {
+                        RSI_REGISTER
+                    } else {
+                        RDI_REGISTER
+                    };
+                    debug_assert!(![first_register, second_register].contains(&text_register));
+                    assembler.emit_load_memory(text_register, cell_field);
+                    // cmp dword [text_register], -1
+                    assembler.emit_bytes(&[0x83, 0x38 | text_register, 0xFF]);
                     assembler.emit_jump_if(NOT_EQUAL_CONDITION, shared_label);
                     assembler.place_label(emptied_label);
                     assembler.emit_store_tag(cell_field + CELL_TAG_OFFSET, UNSET_TAG);
@@ -10216,9 +10225,9 @@ impl NativeCompiler<'_> {
                     assembler.place_label(shared_label);
                     assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, TEXT_TAG);
                     assembler.emit_jump_if(NOT_EQUAL_CONDITION, counted_label);
-                    assembler.emit_bytes(&[0x48, 0x83, 0x3F, 0x01]); // cmp qword [rdi], 1
+                    assembler.emit_bytes(&[0x48, 0x83, 0x38 | text_register, 0x01]); // cmp qword [text_register], 1
                     assembler.emit_jump_if(EQUAL_CONDITION, counted_label);
-                    assembler.emit_bytes(&[0x48, 0xFF, 0x0F]); // dec qword [rdi]
+                    assembler.emit_bytes(&[0x48, 0xFF, 0x08 | text_register]); // dec qword [text_register]
                     assembler.emit_jump(emptied_label);
                     assembler.place_label(counted_label);
                     // Two (one may be twice), to keep the stack aligned

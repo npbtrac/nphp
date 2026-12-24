@@ -374,36 +374,20 @@ impl SlotTypes {
                     self.fact_items.push((slot_index, slot_fact));
                 }
             }
-            let left_fact = match code_instruction {
-                CodeInstruction::ArithmeticValue {
-                    left_operand: ValueOperand::SlotValue(left_slot),
-                    ..
-                } => known_facts.get(left_slot as usize).copied(),
-                _ => None,
-            };
+            if self.divides_floats(
+                bytecode_program,
+                (instruction_items, instruction_index),
+                callee_rules,
+                known_facts,
+            ) {
+                self.float_divisions.push(instruction_index);
+            }
             self.apply_instruction(
                 bytecode_program,
                 (instruction_items, instruction_index),
                 callee_rules,
                 known_facts,
             );
-            if let CodeInstruction::ArithmeticValue {
-                arithmetic_operator: ArithmeticOperator::DivideOperator,
-                right_operand,
-                target_slot,
-                ..
-            } = code_instruction
-                && left_fact.is_some_and(SlotFact::is_whole)
-                && !matches!(right_operand, ValueOperand::ConstantItem(_))
-                && known_facts[target_slot as usize].is_float()
-                && self.is_wanted_float(
-                    (instruction_items, instruction_index),
-                    callee_rules,
-                    target_slot,
-                )
-            {
-                self.float_divisions.push(instruction_index);
-            }
             if is_path_end(code_instruction) {
                 slot_facts = None;
             }
@@ -429,19 +413,12 @@ impl SlotTypes {
             callee_rules.find_number(instruction_items, instruction_index),
             callee_rules,
         );
-        if let CodeInstruction::ArithmeticValue {
-            arithmetic_operator: ArithmeticOperator::DivideOperator,
-            left_operand,
-            right_operand,
-            target_slot,
-        } = code_instruction
-            && self.is_wanted_float(
-                (instruction_items, instruction_index),
-                callee_rules,
-                target_slot,
-            )
-            && divides_as_float(read_fact(left_operand), read_fact(right_operand))
-        {
+        if self.divides_floats(
+            bytecode_program,
+            (instruction_items, instruction_index),
+            callee_rules,
+            slot_facts,
+        ) {
             given_fact = Some(SlotFact::create_fact(TypeSet::FLOAT_NUMBER));
         }
         let (compared_operator, left_operand, right_operand, jump_when) = match code_instruction {
@@ -546,6 +523,34 @@ impl SlotTypes {
                 };
             }
         }
+    }
+
+    /// Whether an instruction divides two whole numbers for a function that
+    /// takes a float, so that it is written as a division of floats. The
+    /// result's type and how it is written both follow from this.
+    fn divides_floats(
+        &self,
+        bytecode_program: &BytecodeProgram,
+        (instruction_items, instruction_index): (&[CodeInstruction], usize),
+        callee_rules: &CalleeRules,
+        slot_facts: &[SlotFact],
+    ) -> bool {
+        let CodeInstruction::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::DivideOperator,
+            left_operand,
+            right_operand,
+            target_slot,
+        } = instruction_items[instruction_index]
+        else {
+            return false;
+        };
+        let read_fact = |value_operand| read_operand(bytecode_program, slot_facts, value_operand);
+        divides_as_float(read_fact(left_operand), read_fact(right_operand))
+            && self.is_wanted_float(
+                (instruction_items, instruction_index),
+                callee_rules,
+                target_slot,
+            )
     }
 
     /// Whether what a division puts in the temporary slot `target_slot`

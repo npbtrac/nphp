@@ -1524,6 +1524,18 @@ fn shift_integer(
 #[inline(never)]
 pub fn raise_whole_number(left_number: i64, right_number: i64) -> Option<i64> {
     let mut left_power = u32::try_from(right_number).ok()?;
+    // The powers scripts write most: of 2, squares and cubes.
+    if left_number == 2 {
+        return (left_power < 63).then(|| 1 << left_power);
+    }
+    if left_power == 2 || left_power == 3 {
+        let square_number = left_number.checked_mul(left_number)?;
+        return if left_power == 2 {
+            Some(square_number)
+        } else {
+            square_number.checked_mul(left_number)
+        };
+    }
     let (mut base_number, mut power_product) = (left_number, 1i64);
     while left_power > 0 {
         if left_power & 1 == 1 {
