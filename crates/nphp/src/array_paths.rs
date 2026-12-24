@@ -151,15 +151,47 @@ pub fn add_arrays(
     left_view: ArrayView<'_>,
     right_view: ArrayView<'_>,
 ) -> Result<ArrayValue, ArrayFailure> {
-    let mut sum_array = if left_view.count_elements() == 0 {
-        right_view.share_array()
-    } else {
-        left_view.share_array()
-    };
     if left_view.count_elements() != 0 {
+        let mut sum_array = left_view.share_array();
         sum_array.add_missing(right_view)?;
+        sum_array.split_unequal_copy()?;
+        return Ok(sum_array);
     }
+    // PHP's sum is a copy of the left array, which for one with no
+    // element is a new array with its next key, to which the elements of
+    // the right one are added one by one. For a plain list that makes
+    // the list itself, which is shared, not copied.
+    if right_view.is_fresh_list() {
+        let mut sum_array = right_view.share_array();
+        sum_array.split_unequal_copy()?;
+        return Ok(sum_array);
+    }
+    if right_view.is_new_empty() && left_view.find_next_key() == right_view.find_next_key() {
+        return Ok(right_view.share_array());
+    }
+    let mut sum_array = left_view
+        .renew_empty()
+        .ok_or(ArrayFailure::MemoryShortage)?;
+    sum_array.add_missing(right_view)?;
     Ok(sum_array)
+}
+
+/// `$left += $right` for two arrays that aren't the same one: the
+/// elements are added to the left array where it is when nothing else
+/// holds it. PHP does the same for `$left = $left + $right` but when the
+/// left array has no element: its sum is a new array then, where nphp
+/// adds to the one the variable holds (a difference the overview lists).
+pub fn add_to_array(
+    left_array: &mut ArrayValue,
+    right_view: ArrayView<'_>,
+) -> Result<(), ArrayFailure> {
+    if left_array.find_view().count_elements() == 0 && !left_array.is_unshared() {
+        // PHP makes the array the variable's own first: a new array.
+        *left_array = add_arrays(left_array.find_view(), right_view)?;
+        return Ok(());
+    }
+    left_array.add_missing(right_view)?;
+    left_array.split_unequal_copy()
 }
 
 /// Walks along `key_count` keys (1 at least) from a variable's value, and
@@ -457,7 +489,9 @@ pub fn compute_item(
         let ValueView::ArrayItems(source_array) = source_view else {
             return Ok(());
         };
-        changed_array.add_missing(source_array)?;
+        if changed_array.find_view() != source_array {
+            add_to_array(changed_array, source_array)?;
+        }
         return Ok(());
     } else {
         let left_view = changed_item.view_value();
@@ -536,6 +570,9 @@ fn remove_at_path<'value, Reader: PathReader<'value>>(
             .find_own_place(array_key)
             .map_err(|array_failure| path_reader.fail_operation(array_failure.into()))?;
         let Some(item_place) = own_place else {
+            current_array
+                .renew_old_empty()
+                .map_err(|array_failure| path_reader.fail_operation(array_failure.into()))?;
             // The keys left are only read.
             return check_other_unset(None, (key_index + 1, key_count), path_reader);
         };

@@ -194,7 +194,9 @@ fn build_runtime_piece(
 /// They start on a page of 4096 bytes, each on a 64-byte line, the
 /// processor's unit of code: otherwise where each starts, and with it its
 /// time, changes with the constants and the functions before it (compiled
-/// `string-joins` took 1% more).
+/// `string-joins` took 1% more). Those of the piece for `eval` start on 32
+/// bytes, with no page of their own: closer together they take 64 KiB less
+/// memory in a program that includes files, and no more time.
 fn create_linker_script(
     piece_name: &str,
     entry_name: &str,
@@ -234,12 +236,19 @@ fn create_linker_script(
             "*(.rodata.*_128)",
         )
     };
+    // The piece for `eval` has many functions, whose ends would leave
+    // 9 KiB empty among those an included file takes.
+    let (start_unit, function_unit) = if piece_name == "eval_runtime" {
+        (64, 32)
+    } else {
+        (4096, 64)
+    };
     format!(
         "ENTRY({entry_name})
 SECTIONS {{
   . = {piece_address:#x};
   .rodata : {{ {used_values}*(.rodata {plain_tables}) {near_tables} *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
-  .used_text ALIGN(4096) : SUBALIGN(64) {{ {used_sections}}}
+  .used_text ALIGN({start_unit}) : SUBALIGN({function_unit}) {{ {used_sections}}}
   .text : {{ *(.text .text.*) }}
   .far_rodata : {{ {far_tables} {power_table} }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}

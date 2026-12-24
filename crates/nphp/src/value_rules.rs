@@ -1961,7 +1961,6 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
 /// that differs from the right one's of its key tells, and a key the right
 /// one doesn't have makes it above. Never deeper on the stack for arrays
 /// inside arrays, however many.
-#[cold]
 #[inline(never)]
 fn compare_arrays(left_array: ArrayView<'_>, right_array: ArrayView<'_>, in_order: bool) -> i8 {
     let compare_counts = |left_view: ArrayView<'_>, right_view: ArrayView<'_>| {
@@ -1973,6 +1972,9 @@ fn compare_arrays(left_array: ArrayView<'_>, right_array: ArrayView<'_>, in_orde
     let count_order = compare_counts(left_array, right_array);
     if count_order != 0 {
         return count_order;
+    }
+    if let Some(list_order) = compare_whole_lists(left_array, right_array, in_order) {
+        return list_order;
     }
     let mut walk_stack = WalkStack::create_stack(WalkedPair::create_pair(left_array, right_array));
     while let Some(walked_pair) = walk_stack.find_last() {
@@ -2018,6 +2020,95 @@ fn compare_arrays(left_array: ArrayView<'_>, right_array: ArrayView<'_>, in_orde
         }
     }
     0
+}
+
+/// How many places of two lists [`compare_whole_lists`] looks at before
+/// it asks whether one of them differs.
+const COMPARED_RUN_LENGTH: usize = 8;
+
+/// [`compare_arrays`] for two lists of as many elements with none taken
+/// out, so that each has the keys of the other in its order: place by
+/// place, with no key looked for. `None`, with nothing told, where both
+/// have an array at a place: the caller walks those.
+///
+/// Whole numbers are compared [`COMPARED_RUN_LENGTH`] places at a time,
+/// with no jump on what they are: where two lists first differ is for
+/// the data to say, and a processor that guesses it wrong loses more
+/// than the few places it would not have read.
+#[inline(always)]
+fn compare_whole_lists(
+    left_array: ArrayView<'_>,
+    right_array: ArrayView<'_>,
+    in_order: bool,
+) -> Option<i8> {
+    let (left_items, right_items) = (
+        left_array.read_list_items()?,
+        right_array.read_list_items()?,
+    );
+    if left_items.len() != left_array.count_elements()
+        || right_items.len() != right_array.count_elements()
+        || left_items.len() != right_items.len()
+    {
+        return None;
+    }
+    let mut first_place = 0;
+    for (left_run, right_run) in left_items
+        .chunks(COMPARED_RUN_LENGTH)
+        .zip(right_items.chunks(COMPARED_RUN_LENGTH))
+    {
+        // From the last place of the run to its first, so that the first
+        // place that differs is the one kept.
+        let mut unequal_place = usize::MAX;
+        let mut is_whole_run = true;
+        for (place_index, (left_item, right_item)) in
+            left_run.iter().zip(right_run).enumerate().rev()
+        {
+            let (Some(left_number), Some(right_number)) =
+                (left_item.read_whole(), right_item.read_whole())
+            else {
+                is_whole_run = false;
+                break;
+            };
+            unequal_place = core::hint::select_unpredictable(
+                left_number != right_number,
+                place_index,
+                unequal_place,
+            );
+        }
+        if !is_whole_run {
+            break;
+        }
+        if let (Some(left_number), Some(right_number)) = (
+            left_run
+                .get(unequal_place)
+                .and_then(|left_item| left_item.read_whole()),
+            right_run
+                .get(unequal_place)
+                .and_then(|right_item| right_item.read_whole()),
+        ) {
+            return Some(if in_order {
+                1
+            } else {
+                i8::from(left_number > right_number) - i8::from(left_number < right_number)
+            });
+        }
+        first_place += left_run.len();
+    }
+    // From the first run that has something else than whole numbers.
+    for (left_item, right_item) in left_items[first_place..]
+        .iter()
+        .zip(&right_items[first_place..])
+    {
+        let value_order = match (left_item.view_value(), right_item.view_value()) {
+            (ValueView::ArrayItems(_), ValueView::ArrayItems(_)) => return None,
+            (left_view, right_view) if in_order => i8::from(!is_identical(left_view, right_view)),
+            (left_view, right_view) => compare_loosely(left_view, right_view),
+        };
+        if value_order != 0 {
+            return Some(value_order);
+        }
+    }
+    Some(0)
 }
 
 /// Two strings that are numbers, as numbers; byte by byte when they are

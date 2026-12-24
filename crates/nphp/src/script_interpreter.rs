@@ -22,7 +22,7 @@ use crate::array_blocks::{ArrayKey, ArrayValue};
 use crate::array_items::{KeyText, create_text_key};
 #[cfg(not(nphp_runtime))]
 use crate::array_items::{create_item, create_key_text, read_item};
-use crate::array_paths::{PathAction, add_arrays, cast_to_array, find_read_item};
+use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode};
 use crate::included_code::{IncludedCode, IncludedPlace};
 #[cfg(nphp_runtime)]
@@ -100,10 +100,10 @@ mod item_steps;
 use item_steps::{
     KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number, append_number,
     append_number_turns, cast_to_list, change_path_at, change_path_quickly, count_slot_items,
-    create_number_item, find_slot_append, give_written_item, read_joined_item, read_known_item,
-    read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly, read_slot_item,
-    remove_quick_number, run_item_quickly, store_keyed_number, write_keyed_item, write_known_item,
-    write_nearby_keyed, write_nearby_known,
+    create_number_item, find_plain_key, find_slot_append, give_written_item, read_joined_item,
+    read_known_item, read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly,
+    read_slot_item, remove_quick_number, run_item_quickly, store_keyed_number, write_keyed_item,
+    write_known_item, write_nearby_keyed, write_nearby_known,
 };
 #[path = "number_steps.rs"]
 mod number_steps;
@@ -2783,6 +2783,7 @@ enum RunInstruction {
         name_operand: ValueOperand,
         frame_index: u32,
         is_quiet: bool,
+        is_taken: bool,
         /// Its [`NamedPlaceList`] ([`number_named_places`]).
         place_index: u32,
     },
@@ -8130,14 +8131,16 @@ impl<'run> ScriptInterpreter<'run> {
                     name_operand,
                     frame_index,
                     is_quiet,
+                    is_taken,
                     place_index,
                 } => {
                     if let ValueOperand::SlotValue(name_slot) = name_operand
+                        && !is_taken
                         && self.read_named_quickly(target_slot, name_slot, frame_index, place_index)
                     {
                         go_next!()
                     }
-                    self.read_by_name(target_slot, name_operand, frame_index, is_quiet)
+                    self.read_by_name(target_slot, name_operand, frame_index, (is_quiet, is_taken))
                 }
                 RunInstruction::WriteByName {
                     name_operand,
@@ -9289,7 +9292,8 @@ impl<'run> ScriptInterpreter<'run> {
                 name_operand,
                 frame_index,
                 is_quiet,
-            } => self.read_by_name(target_slot, name_operand, frame_index, is_quiet),
+                is_taken,
+            } => self.read_by_name(target_slot, name_operand, frame_index, (is_quiet, is_taken)),
             CodeInstruction::WriteByName {
                 name_operand,
                 source_operand,
@@ -10229,7 +10233,7 @@ impl<'run> ScriptInterpreter<'run> {
         target_slot: u32,
         name_operand: ValueOperand,
         frame_index: u32,
-        is_quiet: bool,
+        (is_quiet, is_taken): (bool, bool),
     ) -> Result<(), InstructionFailure> {
         let Some(name_view) = self.view_operand(name_operand) else {
             return Err(InstructionFailure::UnsetOperand(0));
@@ -10238,6 +10242,13 @@ impl<'run> ScriptInterpreter<'run> {
         let mut value_buffer = ValueBuffer::default();
         let name_bytes = format_value(name_view, &mut value_buffer, &self.notice_list);
         let found_value = match self.find_named_value(name_bytes, frame_index)? {
+            Some(ScriptValue::ArrayItems(array_value)) if is_taken => {
+                // The variable's own use goes, and this one is left.
+                let name_text = Vec::from(name_bytes);
+                let empty_value = ScriptValue::ArrayItems(ArrayValue::create_empty());
+                self.write_named_value(&name_text, frame_index, empty_value)?;
+                ScriptValue::ArrayItems(array_value)
+            }
             Some(found_value) => found_value,
             None if is_quiet => ScriptValue::NullValue,
             None => {
@@ -12563,12 +12574,17 @@ impl<'run> ScriptInterpreter<'run> {
         {
             // `$list += $other`: the list isn't copied when nothing else
             // holds it.
-            if left_operand == ValueOperand::SlotValue(target_slot) && left_array != right_array {
+            if left_operand == ValueOperand::SlotValue(target_slot) {
+                // `$list += $list`: nothing to add, and the list stays
+                // the one it is.
+                if left_array == right_array {
+                    return Ok(());
+                }
                 let right_array = right_array.share_array();
                 let ScriptValue::ArrayItems(mut left_array) = self.take_slot(target_slot) else {
                     unreachable!("the left side is an array")
                 };
-                let add_result = left_array.add_missing(right_array.find_view());
+                let add_result = add_to_array(&mut left_array, right_array.find_view());
                 self.write_slot(target_slot, ScriptValue::ArrayItems(left_array));
                 add_result.map_err(OperationFailure::from)?;
                 return Ok(());
@@ -19811,11 +19827,13 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             name_operand,
             frame_index,
             is_quiet,
+            is_taken,
         } => RunInstruction::ReadByName {
             target_slot,
             name_operand,
             frame_index,
             is_quiet,
+            is_taken,
             place_index: 0,
         },
         CodeInstruction::WriteByName {
