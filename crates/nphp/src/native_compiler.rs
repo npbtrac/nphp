@@ -10157,7 +10157,8 @@ fn create_name_table(variable_names: &ScopeNames, store_slot: u32) -> Vec<u8> {
         table_bytes.extend_from_slice(&variable_slot.to_le_bytes());
         table_bytes.extend_from_slice(&((name_hash >> 32) as u32).to_le_bytes());
         name_offset += name_bytes.len();
-        let mut index_place = (name_hash >> index_shift) as usize & (index_size - 1);
+        let mut index_place =
+            crate::value_rules::find_index_place(name_hash, index_shift) & (index_size - 1);
         while index_items[index_place] != 0 {
             index_place = (index_place + 1) & (index_size - 1);
         }

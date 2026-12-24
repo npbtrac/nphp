@@ -6,7 +6,7 @@
 use crate::array_blocks::{ArrayFailure, ArrayValue};
 use crate::array_items::{ItemValue, KeyText, create_text_key};
 use crate::function_names::write_function_failure;
-use crate::native_layout::{ARRAY_TAG, INTEGER_TAG, STORE_TAG, UNSET_TAG};
+use crate::native_layout::{ARRAY_TAG, INTEGER_TAG, STORE_TAG, TEXT_TAG, UNSET_TAG};
 use crate::php_messages::{E_WARNING, NoticeList};
 use crate::scope_rules::{
     ScopeFailure, ScopeVariables, VariableState, add_named_item, check_scope_name, collect_names,
@@ -19,6 +19,7 @@ use crate::value_cells::{
 use crate::value_rules::{MAX_NAMED_VARIABLES, NameFailure, ScopeUse, ValueView, find_text_key};
 use crate::variable_names::{
     StoreFailure, find_plain_slot, find_store_slot, find_stored_cell, find_table_slot,
+    is_plain_entry,
     make_stored_cell,
     visit_scope_variables,
 };
@@ -122,19 +123,37 @@ impl ScopeVariables for FrameScope {
         find_plain_slot(name_bytes, self.name_table).map(|variable_slot| variable_slot as usize)
     }
 
+    fn find_scope_mark(&self) -> usize {
+        self.name_table as usize
+    }
+
+    fn check_place_name(&self, variable_place: usize, name_parts: [&[u8]; 3]) -> bool {
+        is_plain_entry(self.name_table, variable_place, name_parts)
+    }
+
     fn has_place_value(&self, variable_place: usize) -> bool {
         // Safety: the place is a slot of the frame's table, a cell of the
         // frame.
         read_tag(unsafe { self.frame_base.add(variable_place) }) != UNSET_TAG
     }
 
+    #[inline(always)]
     fn write_place(
         &mut self,
         variable_place: usize,
         item_value: &ItemValue,
     ) -> Result<(), ScopeFailure> {
-        // Safety: both are cells, the source with a value.
-        unsafe { copy_cell(self.frame_base.add(variable_place), item_value.find_cell()) };
+        // Safety: both are cells, the source with a value; two values
+        // with no block are copied as their two words.
+        unsafe {
+            let variable_cell = self.frame_base.add(variable_place);
+            let source_cell = item_value.find_cell();
+            if read_tag(variable_cell) < TEXT_TAG && read_tag(source_cell) < TEXT_TAG {
+                variable_cell.write(source_cell.read());
+            } else {
+                copy_cell(variable_cell, source_cell);
+            }
+        }
         Ok(())
     }
 }
@@ -343,12 +362,14 @@ unsafe fn fill_name_template(
         let mut listed_item = ItemValue::copy_from(template_cell);
         let listed_array = listed_item.find_array_mut()?;
         for variable_slot in 0..variable_count {
-            listed_array
-                .replace_item(
-                    variable_slot,
-                    ItemValue::copy_from(frame_scope.frame_base.add(variable_slot)),
-                )
-                .ok()?;
+            let variable_cell = frame_scope.frame_base.add(variable_slot);
+            // A value with no block is its two words.
+            let item_value = if read_tag(variable_cell) < TEXT_TAG {
+                ItemValue::take_cell(variable_cell.read())
+            } else {
+                ItemValue::copy_from(variable_cell)
+            };
+            listed_array.replace_item(variable_slot, item_value).ok()?;
         }
         Some(listed_item.into_cell())
     }

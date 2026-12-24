@@ -21,7 +21,9 @@ pub struct ScopeNames {
     /// How many names are shared: the slot of the first of its own.
     shared_count: usize,
     own_names: Vec<Rc<str>>,
-    /// The highest half of each own name's [`find_text_key`].
+    /// The highest half of each own name's [`find_text_key`], but for
+    /// its lowest bit: set for a name that is no plain one
+    /// (`is_plain_name` of the scope's rules).
     own_key_items: Vec<u32>,
     /// Two bits for each own name, from its key: a name with either bit
     /// not set isn't one of them, which takes a few steps to know where
@@ -101,12 +103,37 @@ impl ScopeNames {
         }
     }
 
+    /// Whether the variable in `variable_slot` has the plain name
+    /// `name_parts` make together (`is_plain_name` of the scope's rules).
+    pub fn has_plain_name(&self, variable_slot: usize, name_parts: [&[u8]; 3]) -> bool {
+        let mut scope_names = self;
+        while variable_slot < scope_names.shared_count {
+            let Some(shared_names) = scope_names.shared_names.as_deref() else {
+                return false;
+            };
+            scope_names = shared_names;
+        }
+        let own_index = variable_slot - scope_names.shared_count;
+        match (
+            scope_names.own_names.get(own_index),
+            scope_names.own_key_items.get(own_index),
+        ) {
+            (Some(own_name), Some(&own_key)) => {
+                own_key & 1 == 0
+                    && crate::scope_rules::is_joined_name(own_name.as_bytes(), name_parts)
+            }
+            _ => false,
+        }
+    }
+
     /// Adds a name that has no slot yet; gives its slot.
     pub fn add_name(&mut self, variable_name: &str) -> usize {
         let variable_slot = self.count_names();
         let name_key = find_text_key(variable_name.as_bytes());
         let variable_name: Rc<str> = variable_name.into();
-        self.own_key_items.push((name_key >> 32) as u32);
+        let special_bit = u32::from(!crate::scope_rules::is_plain_name(variable_name.as_bytes()));
+        self.own_key_items
+            .push(((name_key >> 32) as u32 & !1) | special_bit);
         for filter_bit in find_filter_bits((name_key >> 32) as u32) {
             self.key_filter[filter_bit >> 6] |= 1 << (filter_bit & 63);
         }
@@ -180,10 +207,9 @@ impl ScopeNames {
         }
         for (piece_index, key_piece) in self.own_key_items.chunks(8).enumerate() {
             // Every key of the piece, with no stop at one: in few steps.
-            if !key_piece
-                .iter()
-                .fold(false, |is_found, &own_key| is_found | (own_key == name_key))
-            {
+            if !key_piece.iter().fold(false, |is_found, &own_key| {
+                is_found | is_same_key(own_key, name_key)
+            }) {
                 continue;
             }
             let first_index = piece_index * 8;
@@ -194,7 +220,8 @@ impl ScopeNames {
                     .iter()
                     .zip(piece_names)
                     .position(|(&own_key, own_name)| {
-                        own_key == name_key && is_same_bytes(own_name.as_bytes(), name_bytes)
+                        is_same_key(own_key, name_key)
+                            && is_same_bytes(own_name.as_bytes(), name_bytes)
                     })
             {
                 return Some(self.shared_count + first_index + own_index);
@@ -202,6 +229,13 @@ impl ScopeNames {
         }
         None
     }
+}
+
+/// Whether a name's key is the one kept for one of a scope's own names,
+/// whose lowest bit says another thing.
+#[inline(always)]
+fn is_same_key(own_key: u32, name_key: u32) -> bool {
+    (own_key ^ name_key) & !1 == 0
 }
 
 /// Values by name, for the variables a scope makes by name

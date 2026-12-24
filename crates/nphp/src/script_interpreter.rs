@@ -45,7 +45,7 @@ use crate::scope_names::{ScopeNames, find_name_key};
 use crate::scope_rules::{
     CompactNotice, FUNCTION_FLAG_MESSAGE, ScopeFailure, ScopeVariables, VariableState,
     add_listed_text, add_named_item, check_scope_name, collect_names, extract_variables,
-    is_plain_name, list_constants, list_functions, read_flag_argument,
+    list_constants, list_functions, read_flag_argument,
 };
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeBlock, CodeInstruction, FRAME_MEMORY_SIZE, GLOBAL_FRAME,
@@ -2033,13 +2033,21 @@ impl ScopeVariables for FrameScope<'_, '_> {
     }
 
     fn find_named_place(&mut self, name_bytes: &[u8]) -> Option<usize> {
-        if !is_plain_name(name_bytes) {
-            return None;
-        }
+        let frame_names = self.script_interpreter.find_frame_names(self.frame_index);
+        let variable_slot = frame_names.find_slot_by_bytes(name_bytes)? as usize;
+        frame_names
+            .has_plain_name(variable_slot, [&[], &[], name_bytes])
+            .then_some(variable_slot)
+    }
+
+    fn find_scope_mark(&self) -> usize {
+        Rc::as_ptr(self.script_interpreter.find_frame_names(self.frame_index)) as usize
+    }
+
+    fn check_place_name(&self, variable_place: usize, name_parts: [&[u8]; 3]) -> bool {
         self.script_interpreter
             .find_frame_names(self.frame_index)
-            .find_slot_by_bytes(name_bytes)
-            .map(|variable_slot| variable_slot as usize)
+            .has_plain_name(variable_place, name_parts)
     }
 
     fn has_place_value(&self, variable_place: usize) -> bool {

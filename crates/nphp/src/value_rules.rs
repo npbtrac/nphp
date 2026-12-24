@@ -5320,6 +5320,14 @@ pub const NAME_TABLE_HEADER_SIZE: usize = 24;
 /// and the highest half of the name's hash.
 pub const NAME_TABLE_ENTRY_SIZE: usize = 16;
 
+/// The place a name's hash has in the index of such a table, before the
+/// index's mask: the hash is spread once more, as names that end the same
+/// way (`first_number`, `second_number`) have hashes that start alike.
+#[inline(always)]
+pub fn find_index_place(name_hash: u64, index_shift: u32) -> usize {
+    (name_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> index_shift) as usize
+}
+
 /// In an entry's length: the name is no plain one (`is_plain_name` of the
 /// scope's rules).
 pub const SPECIAL_NAME_FLAG: u32 = 1 << 31;

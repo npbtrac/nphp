@@ -3,15 +3,16 @@
 //! variables each has its own way ([`ScopeVariables`]).
 
 use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView, WalkStack, WalkedPair};
-use crate::array_items::{ItemValue, create_text_key};
+use crate::array_items::{ItemValue, create_text_key, find_number_hints};
 use crate::php_messages::{NoticeList, ValueNotice, find_level_constant};
 use crate::value_rules::{
     ArgumentSpot, FunctionFailure, GLOBALS_NAME, NameFailure, NumberValue, OperationFailure,
     SUPERGLOBAL_NAMES, ValueBuffer, ValueView, check_special_name, convert_to_boolean,
     convert_to_integer_argument, convert_to_text_argument, find_given_name, find_number_constant,
-    format_integer,
+    format_integer, is_same_name,
 };
 use core::fmt::Write;
+use core::sync::atomic::Ordering;
 
 /// What a scope has of a variable's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,13 @@ pub trait ScopeVariables {
     /// to check of it. `None` for any other name, and for a variable
     /// made by name.
     fn find_named_place(&mut self, name_bytes: &[u8]) -> Option<usize>;
+    /// A number for the scope's names, the same while they are: with a
+    /// key's place, what the hint of [`find_hinted_place`] is kept by.
+    fn find_scope_mark(&self) -> usize;
+    /// Whether the variable at `variable_place` is one the scope's code
+    /// names, by the plain name `name_parts` make together. Any place
+    /// may be asked for.
+    fn check_place_name(&self, variable_place: usize, name_parts: [&[u8]; 3]) -> bool;
     /// Whether the variable at a place [`Self::find_named_place`] gave
     /// has a value.
     fn has_place_value(&self, variable_place: usize) -> bool;
@@ -87,6 +95,73 @@ pub trait ScopeVariables {
         variable_place: usize,
         item_value: &ItemValue,
     ) -> Result<(), ScopeFailure>;
+}
+
+/// Whether `variable_name` is `name_parts` put together.
+#[inline(always)]
+pub fn is_joined_name(variable_name: &[u8], name_parts: [&[u8]; 3]) -> bool {
+    let [first_part, middle_part, last_part] = name_parts;
+    let start_length = first_part.len() + middle_part.len();
+    if variable_name.len() != start_length + last_part.len() {
+        return false;
+    }
+    let (name_start, name_end) = variable_name.split_at(start_length);
+    if !is_same_name(name_end, last_part) {
+        return false;
+    }
+    if start_length == 0 {
+        return true;
+    }
+    let (name_first, name_middle) = name_start.split_at(first_part.len());
+    is_same_name(name_first, first_part) && is_same_name(name_middle, middle_part)
+}
+
+/// The place of the variable the scope's code names by the plain name
+/// `name_parts` make together ([`ScopeVariables::find_named_place`]):
+/// `extract`'s element with the key `name_parts[2]`, after a prefix and
+/// `_` or after nothing. The place found for a key is kept among the
+/// places of the arrays' own hints (`find_number_hints`), by where the
+/// key's bytes are in memory, the scope and the prefix's length: the key
+/// of an array written in the script is at the same place at each call.
+/// A kept place is only tried: the variable's name is compared with the
+/// parts, so a hint saves the search, and the join of the parts, when it
+/// is right, and changes nothing when it is not.
+#[inline(always)]
+fn find_hinted_place<Scope: ScopeVariables>(
+    scope_variables: &mut Scope,
+    name_parts: [&[u8]; 3],
+) -> Option<usize> {
+    let place_hints = find_number_hints();
+    let hint_mark = scope_variables
+        .find_scope_mark()
+        .wrapping_add(name_parts[0].len() * 2 + name_parts[1].len());
+    let mixed_word = ((name_parts[2].as_ptr() as u64 >> 3) ^ (hint_mark as u64).rotate_left(29))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let place_hint =
+        &place_hints[(mixed_word >> (64 - place_hints.len().trailing_zeros())) as usize];
+    let hinted_place = usize::from(place_hint.load(Ordering::Relaxed));
+    if scope_variables.check_place_name(hinted_place, name_parts) {
+        return Some(hinted_place);
+    }
+    let variable_place = if name_parts[1].is_empty() {
+        scope_variables.find_named_place(name_parts[2])?
+    } else {
+        let mut short_name = [0; SHORT_NAME_SIZE];
+        let start_length = name_parts[0].len() + name_parts[1].len();
+        let name_length = start_length + name_parts[2].len();
+        if name_length > SHORT_NAME_SIZE {
+            return None;
+        }
+        short_name[..name_parts[0].len()].copy_from_slice(name_parts[0]);
+        short_name[name_parts[0].len()..start_length].copy_from_slice(name_parts[1]);
+        short_name[start_length..name_length].copy_from_slice(name_parts[2]);
+        scope_variables.find_named_place(&short_name[..name_length])?
+    };
+    place_hint.store(
+        variable_place.min(usize::from(u16::MAX)) as u16,
+        Ordering::Relaxed,
+    );
+    Some(variable_place)
 }
 
 /// Whether a name is one PHP lets a variable be made with, and has no
@@ -290,6 +365,7 @@ pub fn extract_variables<Scope: ScopeVariables>(
         return Err(refuse_type(create_spot(1, "array"), "array", given_view));
     };
     let extract_flags = match argument_views[1] {
+        Some(ValueView::IntegerNumber(flags_number)) => flags_number,
         Some(flags_view) => {
             convert_to_integer_argument(create_spot(2, "flags"), flags_view, notice_list)
                 .map_err(FunctionFailure::OperationFailed)?
@@ -301,6 +377,7 @@ pub fn extract_variables<Scope: ScopeVariables>(
         Some(prefix_view @ ValueView::ArrayItems(_)) => {
             return Err(refuse_type(create_spot(3, "prefix"), "string", prefix_view));
         }
+        Some(ValueView::TextBytes(prefix_bytes)) => Some(prefix_bytes),
         Some(prefix_view) => Some(convert_to_text_argument(
             create_spot(3, "prefix"),
             prefix_view,
@@ -333,21 +410,26 @@ pub fn extract_variables<Scope: ScopeVariables>(
         .map_err(ScopeFailure::create_call_failure)
 }
 
-/// The elements of `extract`'s array, one after the other.
+/// The elements of `extract`'s array, one after the other. An element
+/// whose key is the name, after the prefix where there is one, of a
+/// variable the scope's code names by a plain name is written at once
+/// ([`find_hinted_place`]); every other goes through [`extract_slowly`].
 fn extract_items<Scope: ScopeVariables>(
     array_view: ArrayView<'_>,
     extract_mode: ExtractMode,
     prefix_bytes: &[u8],
     scope_variables: &mut Scope,
 ) -> Result<i64, ScopeFailure> {
-    // The prefix and its `_`, with room for the name.
-    let mut short_name = [0; SHORT_NAME_SIZE];
-    let prefix_length = prefix_bytes.len() + 1;
-    let has_short_prefix = prefix_length < SHORT_NAME_SIZE;
-    if has_short_prefix {
-        short_name[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
-        short_name[prefix_bytes.len()] = b'_';
-    }
+    // What comes before the key in the variable's name: nothing, or the
+    // prefix and `_`. `None` for the ways that look at two names.
+    let start_parts: Option<(&[u8], &[u8])> = match extract_mode {
+        ExtractMode::OverwriteValue
+        | ExtractMode::SkipExisting
+        | ExtractMode::IfExists
+        | ExtractMode::PrefixInvalid => Some((&[], &[])),
+        ExtractMode::PrefixAll => Some((prefix_bytes, b"_")),
+        ExtractMode::PrefixSame | ExtractMode::PrefixIfExists => None,
+    };
     let mut variable_count = 0;
     let mut next_place = 0;
     while let Some(place_index) = array_view.find_next_place(next_place) {
@@ -355,33 +437,13 @@ fn extract_items<Scope: ScopeVariables>(
         let Some(item_value) = array_view.find_place_value(place_index) else {
             continue;
         };
-        let mut digit_buffer = [0; 20];
-        let (key_bytes, is_number) = match array_view.find_place_key(place_index) {
-            ArrayKey::TextKey(key_bytes) => (key_bytes, false),
-            ArrayKey::WholeNumber(key_number) => {
-                (format_integer(key_number, &mut digit_buffer), true)
-            }
-        };
-        // A variable the scope's code names, by a plain name: it is
-        // found once, and nothing more is to check of its name.
-        let named_place = match extract_mode {
-            _ if is_number => None,
-            ExtractMode::OverwriteValue
-            | ExtractMode::SkipExisting
-            | ExtractMode::IfExists
-            | ExtractMode::PrefixInvalid => scope_variables.find_named_place(key_bytes),
-            ExtractMode::PrefixAll
-                if has_short_prefix
-                    && !key_bytes.is_empty()
-                    && prefix_length + key_bytes.len() <= SHORT_NAME_SIZE =>
-            {
-                let name_length = prefix_length + key_bytes.len();
-                short_name[prefix_length..name_length].copy_from_slice(key_bytes);
-                scope_variables.find_named_place(&short_name[..name_length])
-            }
-            _ => None,
-        };
-        if let Some(variable_place) = named_place {
+        let array_key = array_view.find_place_key(place_index);
+        if let (Some((first_part, middle_part)), ArrayKey::TextKey(key_bytes)) =
+            (start_parts, array_key)
+            && !key_bytes.is_empty()
+            && let Some(variable_place) =
+                find_hinted_place(scope_variables, [first_part, middle_part, key_bytes])
+        {
             let is_written = match extract_mode {
                 ExtractMode::SkipExisting => !scope_variables.has_place_value(variable_place),
                 ExtractMode::IfExists => scope_variables.has_place_value(variable_place),
@@ -393,60 +455,90 @@ fn extract_items<Scope: ScopeVariables>(
             }
             continue;
         }
-        let is_this = !is_number && key_bytes == b"this";
-        let is_valid = !is_number && is_variable_name(key_bytes);
-        // Whether the element's variable has the prefix; `None`: it has
-        // no variable.
-        let has_prefix = match extract_mode {
-            ExtractMode::OverwriteValue => (is_valid
-                && (key_bytes != GLOBALS_NAME
-                    || scope_variables.find_state(key_bytes)? == VariableState::MissingName))
-                .then_some(false),
-            ExtractMode::SkipExisting => (is_valid
-                && !is_this
-                && scope_variables.find_state(key_bytes)? != VariableState::HasValue)
-                .then_some(false),
-            ExtractMode::IfExists => (is_valid
-                && key_bytes != GLOBALS_NAME
-                && scope_variables.find_state(key_bytes)? == VariableState::HasValue)
-                .then_some(false),
-            ExtractMode::PrefixAll => (is_number || !key_bytes.is_empty()).then_some(true),
-            ExtractMode::PrefixInvalid => Some(!is_valid || is_this),
-            ExtractMode::PrefixSame if is_number || key_bytes.is_empty() => None,
-            ExtractMode::PrefixSame => match scope_variables.find_state(key_bytes)? {
-                VariableState::HasValue => Some(true),
-                VariableState::NoValue => Some(false),
-                VariableState::MissingName => is_valid.then_some(is_this),
-            },
-            ExtractMode::PrefixIfExists if is_number => None,
-            ExtractMode::PrefixIfExists => match scope_variables.find_state(key_bytes)? {
-                VariableState::HasValue => Some(true),
-                VariableState::NoValue => Some(false),
-                VariableState::MissingName => None,
-            },
-        };
-        match has_prefix {
-            None => continue,
-            Some(false) => scope_variables.write_value(key_bytes, item_value)?,
-            Some(true) => {
-                let name_length = prefix_length + key_bytes.len();
-                let long_name;
-                let joined_name = if has_short_prefix && name_length <= SHORT_NAME_SIZE {
-                    short_name[prefix_length..name_length].copy_from_slice(key_bytes);
-                    &short_name[..name_length]
-                } else {
-                    long_name = Scope::join_name([prefix_bytes, b"_", key_bytes])?;
-                    long_name.as_ref()
-                };
-                if !is_variable_name(joined_name) {
-                    continue;
-                }
-                scope_variables.write_value(joined_name, item_value)?;
-            }
+        if extract_slowly(
+            array_key,
+            item_value,
+            (extract_mode, prefix_bytes),
+            scope_variables,
+        )? {
+            variable_count += 1;
         }
-        variable_count += 1;
     }
     Ok(variable_count)
+}
+
+/// One element of `extract`'s array, by PHP's rules for every key and
+/// every way: whether it became a variable.
+#[inline(never)]
+fn extract_slowly<Scope: ScopeVariables>(
+    array_key: ArrayKey<'_>,
+    item_value: &ItemValue,
+    (extract_mode, prefix_bytes): (ExtractMode, &[u8]),
+    scope_variables: &mut Scope,
+) -> Result<bool, ScopeFailure> {
+    let mut digit_buffer = [0; 20];
+    let (key_bytes, is_number) = match array_key {
+        ArrayKey::TextKey(key_bytes) => (key_bytes, false),
+        ArrayKey::WholeNumber(key_number) => (format_integer(key_number, &mut digit_buffer), true),
+    };
+    let is_this = !is_number && key_bytes == b"this";
+    let is_valid = !is_number && is_variable_name(key_bytes);
+    // Whether the element's variable has the prefix; `None`: it has no
+    // variable.
+    let has_prefix = match extract_mode {
+        ExtractMode::OverwriteValue => (is_valid
+            && (key_bytes != GLOBALS_NAME
+                || scope_variables.find_state(key_bytes)? == VariableState::MissingName))
+            .then_some(false),
+        ExtractMode::SkipExisting => (is_valid
+            && !is_this
+            && scope_variables.find_state(key_bytes)? != VariableState::HasValue)
+            .then_some(false),
+        ExtractMode::IfExists => (is_valid
+            && key_bytes != GLOBALS_NAME
+            && scope_variables.find_state(key_bytes)? == VariableState::HasValue)
+            .then_some(false),
+        ExtractMode::PrefixAll => (is_number || !key_bytes.is_empty()).then_some(true),
+        ExtractMode::PrefixInvalid => Some(!is_valid || is_this),
+        ExtractMode::PrefixSame if is_number || key_bytes.is_empty() => None,
+        ExtractMode::PrefixSame => match scope_variables.find_state(key_bytes)? {
+            VariableState::HasValue => Some(true),
+            VariableState::NoValue => Some(false),
+            VariableState::MissingName => is_valid.then_some(is_this),
+        },
+        ExtractMode::PrefixIfExists if is_number => None,
+        ExtractMode::PrefixIfExists => match scope_variables.find_state(key_bytes)? {
+            VariableState::HasValue => Some(true),
+            VariableState::NoValue => Some(false),
+            VariableState::MissingName => None,
+        },
+    };
+    match has_prefix {
+        None => return Ok(false),
+        Some(false) => scope_variables.write_value(key_bytes, item_value)?,
+        Some(true) => {
+            // The prefix, `_` and the key: on the stack when they are
+            // short.
+            let mut short_name = [0; SHORT_NAME_SIZE];
+            let prefix_length = prefix_bytes.len() + 1;
+            let name_length = prefix_length + key_bytes.len();
+            let long_name;
+            let joined_name = if name_length <= SHORT_NAME_SIZE {
+                short_name[..prefix_bytes.len()].copy_from_slice(prefix_bytes);
+                short_name[prefix_bytes.len()] = b'_';
+                short_name[prefix_length..name_length].copy_from_slice(key_bytes);
+                &short_name[..name_length]
+            } else {
+                long_name = Scope::join_name([prefix_bytes, b"_", key_bytes])?;
+                long_name.as_ref()
+            };
+            if !is_variable_name(joined_name) {
+                return Ok(false);
+            }
+            scope_variables.write_value(joined_name, item_value)?;
+        }
+    }
+    Ok(true)
 }
 
 /// The `bool` `get_defined_functions` or `get_defined_constants` is given.

@@ -25,7 +25,8 @@ use crate::value_cells::{
 };
 use crate::value_rules::{
     MAX_NAMED_VARIABLES, NameFailure, OperationFailure, ValueBuffer, check_special_name,
-    NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE, SPECIAL_NAME_FLAG, format_value,
+    NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE, SPECIAL_NAME_FLAG, find_index_place,
+    format_value,
     hash_name_bytes, is_same_name,
 };
 
@@ -1016,6 +1017,34 @@ pub(crate) fn find_plain_slot(name_bytes: &[u8], name_table: *const u8) -> Optio
         .then(|| read_table_number(name_table, entry_offset + 8))
 }
 
+/// Whether a name table's entry for the slot `variable_slot` has the
+/// plain name `name_parts` make together. Any slot may be asked for.
+pub(crate) fn is_plain_entry(
+    name_table: *const u8,
+    variable_slot: usize,
+    name_parts: [&[u8]; 3],
+) -> bool {
+    // The entries are in the order of the slots.
+    if variable_slot >= read_table_number(name_table, 0) as usize {
+        return false;
+    }
+    let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * variable_slot;
+    let name_length = read_table_number(name_table, entry_offset + 4);
+    if name_length & SPECIAL_NAME_FLAG != 0
+        || read_table_number(name_table, entry_offset + 8) as usize != variable_slot
+    {
+        return false;
+    }
+    // Safety: as in [`read_table_entry`].
+    let entry_name = unsafe {
+        core::slice::from_raw_parts(
+            name_table.add(read_table_number(name_table, entry_offset) as usize),
+            name_length as usize,
+        )
+    };
+    crate::scope_rules::is_joined_name(entry_name, name_parts)
+}
+
 /// [`find_table_slot`], with the name's hash.
 #[inline(always)]
 fn find_hashed_slot(name_bytes: &[u8], name_hash: u64, name_table: *const u8) -> Option<u32> {
@@ -1031,7 +1060,8 @@ fn find_hashed_slot(name_bytes: &[u8], name_hash: u64, name_table: *const u8) ->
 fn find_hashed_entry(name_bytes: &[u8], name_hash: u64, name_table: *const u8) -> Option<usize> {
     let index_offset = read_table_number(name_table, 8) as usize;
     let index_mask = read_table_number(name_table, 16) as usize;
-    let mut index_place = (name_hash >> read_table_number(name_table, 12)) as usize & index_mask;
+    let mut index_place =
+        find_index_place(name_hash, read_table_number(name_table, 12)) & index_mask;
     loop {
         let entry_number = read_table_number(name_table, index_offset + 4 * index_place) as usize;
         if entry_number == 0 {
