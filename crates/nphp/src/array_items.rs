@@ -208,6 +208,18 @@ pub fn create_key_text(text_value: &TextValue) -> Option<KeyText> {
     Some(text_value.clone())
 }
 
+/// The string a key of an array is, as the interpreter's.
+#[inline(always)]
+pub fn read_key_text(key_text: &KeyText) -> Option<TextValue> {
+    Some(key_text.clone())
+}
+
+/// Whether a key of an array is a string of the interpreter's.
+#[inline(always)]
+pub fn is_same_key(key_text: &KeyText, text_value: &TextValue) -> bool {
+    key_text.is_same_text(text_value)
+}
+
 /// The string an array keeps of a key; `None` past a memory limit.
 pub fn create_text_key(key_bytes: &[u8]) -> Option<KeyText> {
     TextValue::create_joined(key_bytes, b"")
@@ -236,12 +248,20 @@ pub fn allocate_bytes(byte_count: usize) -> *mut u8 {
     block_address
 }
 
-/// Memory of [`allocate_bytes`] made larger, with its bytes; null, with
-/// the memory as it was, past the limit.
+/// Memory of [`allocate_bytes`] made larger or smaller, with its bytes;
+/// null, with the memory as it was, past the limit.
 pub fn resize_bytes(block_address: *mut u8, old_count: usize, new_count: usize) -> *mut u8 {
     let (Some(old_layout), Some(_)) = (find_layout(old_count), find_layout(new_count)) else {
         return core::ptr::null_mut();
     };
+    if new_count < old_count {
+        // Safety: as below.
+        let new_address = unsafe { realloc(block_address, old_layout, new_count) };
+        if !new_address.is_null() {
+            release_block_bytes((old_count - new_count) as u64);
+        }
+        return new_address;
+    }
     let added_count = (new_count - old_count) as u64;
     if !reserve_block_bytes(added_count) {
         return core::ptr::null_mut();

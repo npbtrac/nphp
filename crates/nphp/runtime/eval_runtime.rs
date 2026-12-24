@@ -80,6 +80,8 @@ mod array_paths;
 #[path = "array_items.rs"]
 #[allow(dead_code)]
 mod array_items;
+#[path = "pointer_uses.rs"]
+mod pointer_uses;
 #[path = "item_crossing.rs"]
 mod item_crossing;
 #[path = "../src/name_hasher.rs"]
@@ -87,6 +89,9 @@ mod item_crossing;
 mod name_hasher;
 #[path = "../src/slot_paths.rs"]
 mod slot_paths;
+#[path = "named_calls.rs"]
+#[allow(dead_code)]
+mod named_calls;
 #[path = "value_cells.rs"]
 #[allow(dead_code)]
 mod value_cells;
@@ -100,6 +105,9 @@ mod variable_names;
 #[path = "function_names.rs"]
 #[allow(dead_code)]
 mod function_names;
+#[path = "named_arguments.rs"]
+#[allow(dead_code)]
+mod named_arguments;
 #[path = "constant_names.rs"]
 #[allow(dead_code)]
 mod constant_names;

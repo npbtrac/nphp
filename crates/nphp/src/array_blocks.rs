@@ -23,7 +23,7 @@ use crate::array_items::{
     find_recent_places, read_kept_block, release_bytes, resize_bytes, swap_kept_block,
 };
 use crate::name_hasher::NameHasher;
-use crate::value_rules::{NumberValue, ValueView, is_same_bytes};
+use crate::value_rules::{NumberValue, PointerUse, ValueView, is_same_bytes};
 
 /// The use count of an array that is never freed: the empty one, and
 /// those written in the script of a compiled program.
@@ -91,16 +91,31 @@ pub const MOST_HINTED_PLACES: u32 = 16_384;
 /// that key's own bytes, anywhere in memory.
 const MOST_TEXT_HINTED_PLACES: u32 = 1024;
 /// What an array with no key has as its next one.
-const NO_NEXT_KEY: i64 = i64::MIN;
+pub const NO_NEXT_KEY: i64 = i64::MIN;
 /// The bits of a list's next key that are its next place when `[] = ...`
 /// writes there: all but the first, so that [`NO_NEXT_KEY`] is the place
 /// 0 of a list with no element. (A list's next key is never below 0
 /// otherwise.)
 pub const NEXT_KEY_BITS: i64 = i64::MAX;
 
+/// Where a list's [`ArrayHeader::key_marks`] keep the room PHP's own
+/// array had when the list was last made shorter, as a power of two
+/// ([`find_php_room`]); 0 for a list that never was, and for one that
+/// never had more than the room of PHP's smallest array. A table's marks
+/// ([`NUMBER_KEYS_MARK`], [`TEXT_KEYS_MARK`]) are the two bits below it.
+const KEPT_ROOM_SHIFT: u8 = 2;
+/// The room of PHP's smallest array.
+const FIRST_PHP_ROOM: u64 = 8;
+/// The first whole-number key that makes a table of an array with no
+/// element: the keys below it have a place in PHP's smallest array.
+const FIRST_PHP_KEY: i64 = FIRST_PHP_ROOM as i64;
+
 /// The most room of a list that [`ArrayValue::empty_list`] keeps: 1,056
 /// bytes with its header.
-const MOST_KEPT_ROOM: u32 = 64;
+pub const MOST_KEPT_ROOM: u32 = 64;
+/// The most values [`ArrayValue::refill_list`] copies: past them, sharing
+/// the array until it is changed costs less.
+pub const MOST_REFILLED_VALUES: u32 = 8;
 
 pub const ARRAY_HEADER_SIZE: usize = 32;
 pub const ARRAY_ITEM_SIZE: usize = 16;
@@ -112,7 +127,9 @@ pub const ELEMENT_COUNT_OFFSET: usize = 8;
 pub const USED_COUNT_OFFSET: usize = 12;
 /// Where the rest of what the compiled code reads is.
 pub const BLOCK_FORM_OFFSET: usize = 5;
+pub const KEY_MARKS_OFFSET: usize = 6;
 pub const ROOM_COUNT_OFFSET: usize = 16;
+pub const POINTER_PLACE_OFFSET: usize = 20;
 pub const NEXT_KEY_OFFSET: usize = 24;
 
 /// How an array's block starts.
@@ -123,7 +140,8 @@ pub struct ArrayHeader {
     use_count: u32,
     block_kind: u8,
     block_form: u8,
-    /// [`NUMBER_KEYS_MARK`] or [`TEXT_KEYS_MARK`], or 0.
+    /// A table's [`NUMBER_KEYS_MARK`] or [`TEXT_KEYS_MARK`], or 0; a
+    /// list's room in PHP, from [`KEPT_ROOM_SHIFT`] up.
     key_marks: u8,
     /// The collector's (epic 22).
     collector_marks: u8,
@@ -148,7 +166,9 @@ const _: () = {
     assert!(core::mem::offset_of!(ArrayHeader, element_count) == ELEMENT_COUNT_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, used_count) == USED_COUNT_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, block_form) == BLOCK_FORM_OFFSET);
+    assert!(core::mem::offset_of!(ArrayHeader, key_marks) == KEY_MARKS_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, room_count) == ROOM_COUNT_OFFSET);
+    assert!(core::mem::offset_of!(ArrayHeader, pointer_place) == POINTER_PLACE_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, next_key) == NEXT_KEY_OFFSET);
 };
 
@@ -503,6 +523,56 @@ impl<'array> ArrayView<'array> {
         self.find_header().used_count as usize
     }
 
+    /// Whether the array is a list with an element in each of its places,
+    /// whose next key is its next place, and for which PHP has no more
+    /// room than such a list takes: what adding its elements one by one
+    /// to a new array makes.
+    pub fn is_fresh_list(self) -> bool {
+        let array_header = self.find_header();
+        let used_count = array_header.used_count;
+        array_header.block_form == LIST_FORM
+            && used_count != 0
+            && array_header.element_count == used_count
+            && array_header.next_key == i64::from(used_count)
+            && find_php_room(array_header)
+                == u64::from(used_count)
+                    .next_power_of_two()
+                    .max(FIRST_PHP_ROOM)
+    }
+
+    /// What a list's header keeps of the room PHP has for it
+    /// ([`find_php_room`]): a compiled program writes it in the block of
+    /// an array written in the script.
+    pub fn find_key_marks(self) -> u8 {
+        self.find_header().key_marks
+    }
+
+    /// Whether each place of the array holds an element: none was taken
+    /// out, and no key of a list is past its next place.
+    pub fn is_filled_whole(self) -> bool {
+        let array_header = self.find_header();
+        array_header.element_count == array_header.used_count
+    }
+
+    /// Whether the array has no element and is as a new one but for its
+    /// next key: a list for which PHP has the room of a new array.
+    pub fn is_new_empty(self) -> bool {
+        let array_header = self.find_header();
+        array_header.element_count == 0
+            && array_header.block_form == LIST_FORM
+            && array_header.key_marks == 0
+    }
+
+    /// A new array with no element that keeps this one's next key: PHP's
+    /// copy of an array with no element (`zend_array_dup`). `None` past a
+    /// memory limit.
+    pub fn renew_empty(self) -> Option<ArrayValue> {
+        let new_array = ArrayValue::create_first_room(false)?;
+        // Safety: the header of an array of ours.
+        unsafe { (*new_array.header_address.as_ptr()).next_key = self.find_header().next_key };
+        Some(new_array)
+    }
+
     /// The key `$list[] = ...` takes, as an array's header has it.
     pub fn find_next_key(self) -> i64 {
         self.find_header().next_key
@@ -511,6 +581,18 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn is_list(self) -> bool {
         self.find_header().block_form == LIST_FORM
+    }
+
+    /// Whether it is a list as `[1, 2]` makes one: every place has its
+    /// element, `[] = ...` writes after the last, and the array's own
+    /// pointer is at the first.
+    #[inline(always)]
+    pub fn is_plain_list(self) -> bool {
+        let array_header = self.find_header();
+        array_header.block_form == LIST_FORM
+            && array_header.element_count == array_header.used_count
+            && array_header.pointer_place == 0
+            && array_header.next_key & NEXT_KEY_BITS == i64::from(array_header.used_count)
     }
 
     /// The whole number at a list's place; `None` for anything else.
@@ -542,11 +624,85 @@ impl<'array> ArrayView<'array> {
         (!item_value.is_unset()).then_some(item_value)
     }
 
+    /// What the next turn of a `foreach` is given: the first place with a
+    /// value from `place_index` on, that value, and its key, a whole
+    /// number or a string. `None` past the last place.
+    #[inline(always)]
+    pub fn find_walked_place(
+        self,
+        place_index: usize,
+    ) -> Option<(usize, &'array ItemValue, Result<i64, &'array KeyText>)> {
+        let array_header = self.find_header();
+        let place_count = array_header.used_count as usize;
+        let is_list = array_header.block_form == LIST_FORM;
+        let mut place_index = place_index;
+        // Safety: the places below the count of those used hold values,
+        // and in a table their keys and hashes; a key with the flag of a
+        // string that is not 0 is a string's block, as in
+        // [`Self::find_place_key`].
+        unsafe {
+            let item_address = self.find_items();
+            loop {
+                if place_index >= place_count {
+                    return None;
+                }
+                let item_value = &*item_address.add(place_index);
+                if !item_value.is_unset() {
+                    if is_list {
+                        return Some((place_index, item_value, Ok(place_index as i64)));
+                    }
+                    let key_address = self.find_keys().add(place_index);
+                    let key_number = *key_address;
+                    let is_number = *self.find_hashes().add(place_index) & TEXT_KEY_FLAG == 0
+                        || key_number == 0;
+                    let place_key = if is_number {
+                        Ok(key_number as i64)
+                    } else {
+                        Err(&*(key_address as *const KeyText))
+                    };
+                    return Some((place_index, item_value, place_key));
+                }
+                place_index += 1;
+            }
+        }
+    }
+
     /// The first place with a value from `place_index` on.
     #[inline(always)]
     pub fn find_next_place(self, place_index: usize) -> Option<usize> {
         (place_index..self.count_places())
             .find(|&place_index| self.find_place_value(place_index).is_some())
+    }
+
+    /// Where `current`, `next` and the others leave the array's own
+    /// pointer, where they are quick: in an array with an element in each
+    /// of its places, whose pointer is at one of them and stays at one,
+    /// and which nothing else uses when the pointer moves. `None` for any
+    /// other.
+    #[inline(always)]
+    pub fn find_moved_place(self, pointer_use: PointerUse) -> Option<usize> {
+        let array_header = self.find_header();
+        let used_count = array_header.used_count;
+        let old_place = array_header.pointer_place;
+        if array_header.element_count != used_count || old_place >= used_count {
+            return None;
+        }
+        let new_place = match pointer_use {
+            PointerUse::ReadValue | PointerUse::ReadPosition | PointerUse::ReadKey => old_place,
+            PointerUse::MoveNext => old_place + 1,
+            PointerUse::MovePrevious => old_place.checked_sub(1)?,
+            PointerUse::MoveFirst => 0,
+            PointerUse::MoveLast => used_count - 1,
+        };
+        (new_place < used_count && (new_place == old_place || array_header.use_count == 1))
+            .then_some(new_place as usize)
+    }
+
+    /// The place of the element the array's own pointer is at: the next one
+    /// there is, when its own was taken out.
+    #[inline(always)]
+    pub fn find_pointed_place(self) -> Option<usize> {
+        self.find_next_place(self.find_header().pointer_place as usize)
     }
 
     /// The array at an address, looked at for as long as the caller says.
@@ -705,6 +861,15 @@ impl<'array> ArrayView<'array> {
                 core::slice::from_raw_parts(self.find_items(), (*array_header).used_count as usize)
             })
         }
+    }
+
+    /// The values of every place there is to look at, in their places,
+    /// those taken out among them, of a list or a table.
+    #[inline(always)]
+    pub fn read_place_items(self) -> &'array [ItemValue] {
+        // Safety: the places below the count of those used hold values,
+        // for as long as the view is one.
+        unsafe { core::slice::from_raw_parts(self.find_items(), self.count_places()) }
     }
 
     /// [`Self::find_nearby_number`] for the string of a key.
@@ -1982,13 +2147,20 @@ impl ArrayValue {
         let room_count = room_count as u32;
         let block_size = find_block_size(is_table, room_count);
         let header_address = NonNull::new(allocate_bytes(block_size) as *mut ArrayHeader)?;
+        // PHP's array for a list written with this many elements has
+        // room for them from the start ([`find_php_room`]).
+        let key_marks = if is_table || u64::from(room_count) <= FIRST_PHP_ROOM {
+            0
+        } else {
+            (room_count.next_power_of_two().trailing_zeros() as u8) << KEPT_ROOM_SHIFT
+        };
         // Safety: the block is ours, and as large as asked.
         unsafe {
             header_address.write(ArrayHeader {
                 use_count: 1,
                 block_kind: ARRAY_KIND,
                 block_form: if is_table { TABLE_FORM } else { LIST_FORM },
-                key_marks: 0,
+                key_marks,
                 collector_marks: 0,
                 element_count: 0,
                 used_count: 0,
@@ -2062,6 +2234,8 @@ impl ArrayValue {
             (*array_header).used_count = 0;
             (*array_header).pointer_place = 0;
             (*array_header).next_key = NO_NEXT_KEY;
+            // A new array, to PHP: with the room of one.
+            (*array_header).key_marks = 0;
             let item_start = self.find_view().find_items();
             for place_index in 0..used_count {
                 let item_address = item_start.add(place_index);
@@ -2071,6 +2245,72 @@ impl ArrayValue {
             }
         }
         true
+    }
+
+    /// `$list = [1, 2]`, an array written in the script, for a list as
+    /// [`Self::empty_list`] takes it with room for the new values: they go
+    /// where the old ones were, as the script most often adds to them next
+    /// and the copy that would be made then is not. `false`, with nothing
+    /// done, for any other array and for more than [`MOST_REFILLED_VALUES`]
+    /// values.
+    #[inline(always)]
+    pub fn refill_list(&mut self, written_view: ArrayView<'_>) -> bool {
+        self.refill_then_add(written_view, None) != 0
+    }
+
+    /// [`Self::refill_list`], then `$list[] = <item>` where the list has
+    /// room for that one too: how many of the two are done.
+    #[inline(always)]
+    pub fn refill_then_add(
+        &mut self,
+        written_view: ArrayView<'_>,
+        added_item: Option<ItemValue>,
+    ) -> usize {
+        let written_count = written_view.find_header().used_count;
+        let room_count = self.find_view().find_header().room_count;
+        if written_count > MOST_REFILLED_VALUES
+            // One written with keys may have places with no element.
+            || !written_view.is_plain_list()
+            || room_count < written_count
+            || !self.empty_list()
+        {
+            return 0;
+        }
+        if written_count == 0 && added_item.is_none() {
+            return 1;
+        }
+        // Safety: the header of an array of its own, which has no place
+        // used and room for as many as are written.
+        unsafe {
+            let (item_start, written_start) =
+                (self.find_view().find_items(), written_view.find_items());
+            for place_index in 0..written_count as usize {
+                let (new_item, written_item) =
+                    (item_start.add(place_index), written_start.add(place_index));
+                if (*written_item).is_block() {
+                    new_item.write((*written_item).clone());
+                } else {
+                    // A plain value is its bytes.
+                    new_item.copy_from_nonoverlapping(written_item, 1);
+                }
+            }
+            let mut new_count = written_count;
+            let mut done_count = 1;
+            if let Some(added_item) = added_item
+                && written_count < room_count
+            {
+                item_start.add(written_count as usize).write(added_item);
+                new_count += 1;
+                done_count = 2;
+            }
+            if new_count != 0 {
+                let array_header = self.header_address.as_ptr();
+                (*array_header).element_count = new_count;
+                (*array_header).used_count = new_count;
+                (*array_header).next_key = i64::from(new_count);
+            }
+            done_count
+        }
     }
 
     /// Makes a list nothing else uses the list of `item_value` alone, in
@@ -2137,14 +2377,21 @@ impl ArrayValue {
         let used_count = own_header.used_count as usize;
         if own_header.use_count != 1
             || own_header.block_form != other_header.block_form
+            // A list's room in PHP, which a copy has too.
+            || (own_header.block_form == LIST_FORM
+                && own_header.key_marks != other_header.key_marks)
             || own_header.element_count != own_header.used_count
             || own_header.element_count != other_header.element_count
             || own_header.used_count != other_header.used_count
-            || own_header.pointer_place != other_header.pointer_place
+            // PHP's copy of an array whose pointer is past its end starts
+            // again at its first element.
+            || (other_header.pointer_place != 0
+                && other_header.pointer_place >= other_header.used_count)
             || own_header.next_key != other_header.next_key
         {
             return None;
         }
+        let other_pointer = other_header.pointer_place;
         // Safety: both arrays have this many used places; a table has a
         // key of 8 bytes and a hash of 4 for each. The array is the
         // caller's own, and each of its used places holds a value.
@@ -2160,6 +2407,9 @@ impl ArrayValue {
                     }
                 }
             }
+            // The array's own pointer is where the copy's is, wherever
+            // `next` and the others left it since.
+            (*self.header_address.as_ptr()).pointer_place = other_pointer;
             Some(core::slice::from_raw_parts_mut(
                 own_view.find_items(),
                 used_count,
@@ -2355,6 +2605,83 @@ impl ArrayValue {
         assert!(self.is_unshared() && place_index < self.find_view().count_places());
         // Safety: the array is the caller's own, and the place is used.
         unsafe { &mut *self.find_view().find_items().add(place_index) }
+    }
+
+    /// Makes an array another use of which has its pointer past the end one
+    /// of its own, with the pointer at the start again: PHP's copy.
+    pub fn leave_end(&mut self) -> Result<(), ArrayFailure> {
+        let array_view = self.find_view();
+        if array_view.count_elements() != 0
+            && array_view.find_header().pointer_place as usize >= array_view.count_places()
+        {
+            self.make_own()?;
+        }
+        Ok(())
+    }
+
+    /// `current`, `next` and the others where they are quick
+    /// ([`ArrayView::find_moved_place`]): the place the pointer is at
+    /// then, moved there. `None`, with nothing done, for any other array,
+    /// which [`Self::move_pointer`] is for.
+    #[inline(always)]
+    pub fn move_pointer_quickly(&mut self, pointer_use: PointerUse) -> Option<usize> {
+        let new_place = self.find_view().find_moved_place(pointer_use)?;
+        self.set_pointer_place(new_place);
+        Some(new_place)
+    }
+
+    /// Puts the array's own pointer at a place [`ArrayView::find_moved_place`]
+    /// gave for it.
+    #[inline(always)]
+    pub fn set_pointer_place(&mut self, new_place: usize) {
+        // Safety: the header of an array, written only when the pointer
+        // moves, which is found for an array of the caller's own alone.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if (*array_header).pointer_place != new_place as u32 {
+                (*array_header).pointer_place = new_place as u32;
+            }
+        }
+    }
+
+    /// Moves the array's own pointer (`next`, `prev`, `reset`, `end`), in an
+    /// array made the caller's own when it has to change.
+    pub fn move_pointer(&mut self, pointer_use: PointerUse) -> Result<(), ArrayFailure> {
+        let array_view = self.find_view();
+        let used_count = array_view.count_places();
+        if array_view.count_elements() == 0 {
+            return Ok(());
+        }
+        let old_place = array_view.find_header().pointer_place as usize;
+        // PHP copies a shared array first, and a copy starts again.
+        let start_place = if old_place >= used_count && !self.is_unshared() {
+            0
+        } else {
+            old_place
+        };
+        let find_last_place = |end_place: usize| {
+            (0..end_place)
+                .rev()
+                .find(|&place_index| array_view.find_place_value(place_index).is_some())
+        };
+        let found_place = match pointer_use {
+            PointerUse::MoveNext => array_view
+                .find_next_place(start_place)
+                .and_then(|item_place| array_view.find_next_place(item_place + 1)),
+            PointerUse::MovePrevious => array_view
+                .find_next_place(start_place)
+                .and_then(find_last_place),
+            PointerUse::MoveFirst => array_view.find_next_place(0),
+            PointerUse::MoveLast => find_last_place(used_count),
+            PointerUse::ReadValue | PointerUse::ReadPosition | PointerUse::ReadKey => return Ok(()),
+        };
+        let new_place = found_place.unwrap_or(used_count);
+        if new_place != old_place {
+            self.make_own()?;
+            // Safety: the header of the caller's own array.
+            unsafe { (*self.header_address.as_ptr()).pointer_place = new_place as u32 };
+        }
+        Ok(())
     }
 
     /// `$list[] = <item>`.
@@ -2833,7 +3160,7 @@ impl ArrayValue {
     /// `unset($list[<key>])`: nothing happens when it isn't there.
     pub fn remove_item(&mut self, array_key: ArrayKey<'_>) -> Result<(), ArrayFailure> {
         let Some(place_index) = self.find_view().find_key_place(array_key) else {
-            return Ok(());
+            return self.renew_old_empty();
         };
         self.make_own()?;
         // Safety: the place holds a value, and the array is ours; a
@@ -2855,17 +3182,94 @@ impl ArrayValue {
             // no element, in a table), so that a script that adds and
             // takes out by turns stays where it is.
             let last_place = (*array_header).used_count as usize - 1;
-            if place_index == last_place {
-                if is_table {
-                    free_last_places(array_view);
-                } else {
-                    (*array_header).used_count = last_place as u32;
+            if !is_table {
+                if place_index == last_place {
+                    // As PHP: a list ends at its last element, so the
+                    // places before this one that hold nothing go with
+                    // it. The next key stays, and so does the room PHP
+                    // had for the list.
+                    let old_count = (*array_header).used_count;
+                    // The room of PHP's smallest array is not kept: a
+                    // list that never had more has the marks of a new
+                    // one, and takes the place of one written in the
+                    // script ([`Self::find_refilled_items`]).
+                    if u64::from(old_count) > FIRST_PHP_ROOM {
+                        let kept_exponent = old_count.next_power_of_two().trailing_zeros() as u8;
+                        (*array_header).key_marks = (*array_header)
+                            .key_marks
+                            .max(kept_exponent << KEPT_ROOM_SHIFT);
+                    }
+                    let item_start = self.find_view().find_items();
+                    let mut new_count = last_place;
+                    while new_count > 0 && (*item_start.add(new_count - 1)).is_unset() {
+                        new_count -= 1;
+                    }
+                    (*array_header).used_count = new_count as u32;
                     (*array_header).pointer_place =
-                        (*array_header).pointer_place.min(last_place as u32);
+                        (*array_header).pointer_place.min(new_count as u32);
+                } else {
+                    self.fit_holed_room();
                 }
+            } else if place_index == last_place {
+                free_last_places(array_view);
             }
             drop(old_item);
         }
+        Ok(())
+    }
+
+    /// Leaves a list of the caller's own that has a place with no element
+    /// no more room than PHP has for it ([`find_php_room`]). `$list[] =
+    /// ...` then finds room only where PHP's array stays a list: with all
+    /// its room in use, PHP makes a table of a list that is half empty,
+    /// and a list with every element in its place is never that. Only a
+    /// list that was emptied with its room kept
+    /// ([`Self::empty_list`]) has more.
+    fn fit_holed_room(&mut self) {
+        let array_header = self.find_view().find_header();
+        let php_room = find_php_room(array_header);
+        if u64::from(array_header.room_count) > php_room {
+            // A smaller block: with no memory for the move, it stays.
+            let _ = self.resize_list(php_room as u32);
+        }
+    }
+
+    /// Whether the array is a list of the caller's own with more room
+    /// than PHP has for it, so that taking an element out of it may move
+    /// it ([`Self::fit_holed_room`]).
+    pub fn exceeds_php_room(&self) -> bool {
+        let array_header = self.find_view().find_header();
+        array_header.block_form == LIST_FORM
+            && u64::from(array_header.room_count) > find_php_room(array_header)
+    }
+
+    /// For `unset` of a key that isn't there, and `+=` that adds nothing:
+    /// PHP makes the array the variable's own before it looks, and its
+    /// copy of an array with no element is a new array
+    /// ([`Self::renew_shared_empty`]). Seen only where the array was a
+    /// table, or a list PHP had more room for, before it was emptied.
+    #[cold]
+    #[inline(never)]
+    pub fn renew_old_empty(&mut self) -> Result<(), ArrayFailure> {
+        if self.find_view().is_new_empty() {
+            return Ok(());
+        }
+        self.renew_shared_empty()
+    }
+
+    /// Before an element is added to an array with no element that
+    /// something else holds too: PHP's copy of such an array is a new
+    /// one, which keeps the next key and nothing else (`zend_array_dup`).
+    /// A table is a list again, with the room of a new one.
+    fn renew_shared_empty(&mut self) -> Result<(), ArrayFailure> {
+        let array_header = self.find_view().find_header();
+        if array_header.element_count != 0 || self.is_unshared() {
+            return Ok(());
+        }
+        *self = self
+            .find_view()
+            .renew_empty()
+            .ok_or(ArrayFailure::MemoryShortage)?;
         Ok(())
     }
 
@@ -2889,6 +3293,9 @@ impl ArrayValue {
     #[cold]
     #[inline(never)]
     fn append_slowly(&mut self, item_value: ItemValue) -> Result<usize, ArrayFailure> {
+        if self.find_view().find_header().room_count != 0 {
+            self.renew_shared_empty()?;
+        }
         let next_key = match self.find_view().find_header().next_key {
             NO_NEXT_KEY => 0,
             next_key => next_key,
@@ -2924,7 +3331,13 @@ impl ArrayValue {
         let key_hash = hash_array_key(find_hash_seed(), array_key);
         let array_header = self.find_view().find_header();
         if array_header.room_count == 0 && array_header.block_form == LIST_FORM {
-            return self.insert_first((array_key, key_hash), key_text, item_value);
+            // The keys 1 to 7 make a list too, with places before them
+            // that hold nothing: the long way makes it.
+            if !matches!(array_key, ArrayKey::WholeNumber(1..FIRST_PHP_KEY)) {
+                return self.insert_first((array_key, key_hash), key_text, item_value);
+            }
+        } else {
+            self.renew_shared_empty()?;
         }
         let place_index = if self.find_view().is_list() {
             match self.open_list_place(array_key)? {
@@ -2993,6 +3406,8 @@ impl ArrayValue {
         let old_key = self.find_view().find_header().next_key;
         let is_table = !matches!(array_key, ArrayKey::WholeNumber(0));
         let next_key = match array_key {
+            // A list's next key is the one after its last place.
+            ArrayKey::WholeNumber(0) => 1,
             ArrayKey::WholeNumber(key_number) if key_number >= old_key => {
                 key_number.saturating_add(1)
             }
@@ -3088,27 +3503,32 @@ impl ArrayValue {
 
     /// Room for a new key in a list; `None` when it is made a table with
     /// room for it. The array is the caller's own after it.
+    ///
+    /// A list stays one where PHP's array stays packed: for a whole number
+    /// past its last place that is below the room PHP has for it
+    /// ([`find_php_room`]), or below twice that room when more than half
+    /// of it holds elements. Any other key makes a table of it: a string,
+    /// a number below 0, the place of an element taken out (the order of
+    /// the keys would change), and a key too far past the end.
     fn open_list_place(&mut self, array_key: ArrayKey<'_>) -> Result<Option<usize>, ArrayFailure> {
+        self.renew_shared_empty()?;
         let array_header = self.find_view().find_header();
         let (used_count, room_count) = (array_header.used_count, array_header.room_count);
+        let element_count = array_header.element_count;
+        let php_room = find_php_room(array_header);
         let list_place = match array_key {
-            ArrayKey::WholeNumber(key_number) => u32::try_from(key_number)
-                .ok()
-                // The place of an element taken out would change the order.
-                .filter(|&place_index| place_index >= used_count),
+            ArrayKey::WholeNumber(key_number) => {
+                u32::try_from(key_number).ok().filter(|&place_index| {
+                    let place_number = u64::from(place_index);
+                    place_index >= used_count
+                        && (place_number < php_room
+                            || (place_number / 2 < php_room
+                                && php_room / 2 < u64::from(element_count)))
+                })
+            }
             ArrayKey::TextKey(_) => None,
         };
-        let element_count = array_header.element_count;
-        let wanted_room = list_place.and_then(|place_index| {
-            if place_index < room_count {
-                return Some(room_count);
-            }
-            // As PHP: a list that would be half empty is a table.
-            (place_index == used_count || place_index / 2 < room_count)
-                .then(|| (place_index + 1).next_power_of_two().max(FIRST_ROOM))
-                .filter(|_| element_count > room_count / 2 || element_count == used_count)
-        });
-        let Some(wanted_room) = wanted_room else {
+        let Some(place_index) = list_place else {
             let table_room = find_grown_room(element_count, room_count.min(2 * element_count));
             if used_count == 0 {
                 let next_key = array_header.next_key;
@@ -3122,19 +3542,25 @@ impl ArrayValue {
             self.rebuild_block(true, table_room)?;
             return Ok(None);
         };
-        if used_count == 0 && !self.is_unshared() {
-            let next_key = array_header.next_key;
-            let new_array = ArrayValue::create_with_room(false, wanted_room as usize)
-                .ok_or(ArrayFailure::MemoryShortage)?;
-            // Safety: the header of an array of ours.
-            unsafe { (*new_array.header_address.as_ptr()).next_key = next_key };
-            *self = new_array;
-        } else if !self.is_unshared() {
+        // In 64 bits: the place may be the last one a `u32` counts.
+        let place_room = (u64::from(place_index) + 1).next_power_of_two();
+        let mut wanted_room = if place_index < room_count {
+            u64::from(room_count)
+        } else {
+            place_room.max(u64::from(FIRST_ROOM))
+        };
+        // A list with a place that holds nothing has no more room than
+        // PHP has for it ([`Self::fit_holed_room`]).
+        if place_index > used_count || element_count != used_count {
+            wanted_room = wanted_room.min(php_room.max(place_room));
+        }
+        let wanted_room = u32::try_from(wanted_room).map_err(|_| ArrayFailure::MemoryShortage)?;
+        if !self.is_unshared() {
             self.copy_block(wanted_room)?;
         } else if wanted_room != room_count {
             self.resize_list(wanted_room)?;
         }
-        Ok(list_place.map(|place_index| place_index as usize))
+        Ok(Some(place_index as usize))
     }
 
     /// Room for one more place in a table.
@@ -3240,8 +3666,33 @@ impl ArrayValue {
             item_start.add(place_index).write(item_value);
             (*array_header).used_count = place_index as u32 + 1;
             (*array_header).element_count += 1;
-            (*array_header).next_key = (*array_header).next_key.max(place_index as i64 + 1);
+            // As PHP: the key after this one, also when the list had a
+            // later one before its last elements were taken out.
+            (*array_header).next_key = place_index as i64 + 1;
         }
+    }
+
+    /// After `+` added nothing to an array something else holds too: a
+    /// block of its own when a value in it is NAN. PHP's sum is always a
+    /// new array, and one with a NAN is not equal to the array it was
+    /// made from, as NAN is not equal to itself; any other is equal to a
+    /// copy of itself, and stays shared, with no memory taken.
+    pub fn split_unequal_copy(&mut self) -> Result<(), ArrayFailure> {
+        if self.is_unshared() {
+            return Ok(());
+        }
+        let array_view = self.find_view();
+        let has_unequal = (0..array_view.count_places()).any(|place_index| {
+            matches!(
+                array_view.find_place_value(place_index).map(|item_value| item_value.view_value()),
+                Some(ValueView::FloatNumber(float_value)) if float_value.is_nan()
+            )
+        });
+        if !has_unequal {
+            return Ok(());
+        }
+        let used_count = array_view.find_header().used_count;
+        self.copy_block(used_count)
     }
 
     /// Makes the array the caller's own: a copy when something else uses it.
@@ -3340,7 +3791,14 @@ impl ArrayValue {
             (*array_header).key_marks = old_header.key_marks;
             (*array_header).element_count = old_header.element_count;
             (*array_header).used_count = old_header.used_count;
-            (*array_header).pointer_place = old_header.pointer_place;
+            // PHP's copy of a shared array starts again when the pointer
+            // is past its end.
+            (*array_header).pointer_place =
+                if old_header.use_count != 1 && old_header.pointer_place >= old_header.used_count {
+                    0
+                } else {
+                    old_header.pointer_place
+                };
             (*array_header).next_key = old_header.next_key;
         }
     }
@@ -3388,7 +3846,15 @@ impl ArrayValue {
             }
             (*new_header).used_count = new_place as u32;
             (*new_header).element_count = new_place as u32;
-            (*new_header).pointer_place = new_pointer.unwrap_or(new_place) as u32;
+            // Past the end, PHP's copy of a shared array starts again.
+            let end_pointer = if old_view.find_header().use_count != 1
+                && old_pointer >= old_view.count_places()
+            {
+                0
+            } else {
+                new_place
+            };
+            (*new_header).pointer_place = new_pointer.unwrap_or(end_pointer) as u32;
             (*new_header).next_key = old_view.find_header().next_key;
             if is_table {
                 // A list's keys are whole numbers; a table's are what
@@ -3487,6 +3953,22 @@ impl ArrayValue {
 
 /// The room for one element more than `element_count`: the next power of
 /// two, [`FIRST_ROOM`] at least, and never less than there was.
+/// The room PHP's own array has for a list (its `nTableSize`): 8 places
+/// at least, and twice as many each time the list outgrew it, however
+/// short it was made since. nphp's blocks have the room they need, but
+/// what PHP makes of a new key past a list's end depends on this number:
+/// the array stays a list (PHP's packed array) for a key below it, and
+/// for one below twice it when more than half of it is in use
+/// (`_zend_hash_index_add_or_update_i` in PHP's `Zend/zend_hash.c`).
+#[inline(always)]
+fn find_php_room(array_header: &ArrayHeader) -> u64 {
+    let kept_room = 1u64 << (array_header.key_marks >> KEPT_ROOM_SHIFT).min(31);
+    u64::from(array_header.used_count)
+        .next_power_of_two()
+        .max(kept_room)
+        .max(FIRST_PHP_ROOM)
+}
+
 fn find_grown_room(element_count: u32, room_count: u32) -> u32 {
     (element_count + 1)
         .next_power_of_two()

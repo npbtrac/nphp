@@ -26,10 +26,13 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 
+use crate::array_blocks::ArrayValue;
 use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
-use crate::function_names::{find_table_function, find_table_place};
+use crate::function_names::{find_function_record, find_table_function, find_table_place};
+use crate::named_arguments::check_required_arguments;
 use crate::native_layout::{
-    DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_STATE_ADDRESS,
+    DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS,
+    EVAL_STATE_ADDRESS,
     FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, ARRAY_TAG, TEXT_TAG, UNSET_TAG,
 };
 use crate::php_messages::{ReportHead, ThrownClass, write_fatal_report, write_lossy_path};
@@ -40,7 +43,7 @@ use crate::script_interpreter::{
     CodeSource, ErrorHandler, EvalHost, EvalPlace, FatalReport, InstructionFailure,
     NamedValues, copy_path_text,
     RunStop, ShutdownCall,
-    FewArguments, SharedWorld, TraceFrame, call_eval_function,
+    FewArguments, SharedWorld, TraceFrame, call_eval_function, find_eval_parameter,
     describe_function_failure, run_eval_in,
 };
 use crate::script_value::{ScriptValue, TextValue};
@@ -285,7 +288,7 @@ impl EvalHost for CompiledHost {
         self.visit_scope_cells(shared_slots, |slot_index, variable_cell| {
             if read_tag(variable_cell) != UNSET_TAG {
                 // Safety: the cell has a value (its tag is not unset).
-                slot_cells[slot_index] = unsafe { read_cell_value(variable_cell)? };
+                slot_cells[slot_index] = unsafe { take_cell_value(variable_cell)? };
             }
             Ok(())
         })
@@ -317,7 +320,7 @@ impl EvalHost for CompiledHost {
                 if read_tag(variable_cell) == UNSET_TAG || read_result.is_err() {
                     return;
                 }
-                read_result = read_cell_value(variable_cell).map(|variable_value| {
+                read_result = take_cell_value(variable_cell).map(|variable_value| {
                     named_values.insert(variable_name.into(), variable_value);
                 });
             });
@@ -337,7 +340,7 @@ impl EvalHost for CompiledHost {
         unsafe {
             match find_stored_cell(self.store_cell, variable_name) {
                 Some(variable_cell) if read_tag(variable_cell) != UNSET_TAG => {
-                    read_cell_value(variable_cell).map(Some)
+                    take_cell_value(variable_cell).map(Some)
                 }
                 _ => Ok(None),
             }
@@ -354,6 +357,17 @@ impl EvalHost for CompiledHost {
 
     fn find_host_function(&mut self, lower_name: &[u8]) -> bool {
         find_script_function(lower_name).is_some()
+    }
+
+    fn find_host_parameter(&mut self, lower_name: &[u8], parameter_name: &[u8]) -> Option<usize> {
+        let function_number = find_script_function(lower_name)?;
+        // Safety: the table is the program's, and the number was found in
+        // it.
+        let function_record =
+            unsafe { find_function_record(find_links().function_table, function_number)? };
+        function_record
+            .list_parameters()
+            .position(|(_, declared_name)| declared_name == parameter_name)
     }
 
     fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)> {
@@ -376,6 +390,11 @@ impl EvalHost for CompiledHost {
         let mut argument_cells = Vec::with_capacity(argument_values.len());
         for argument_value in &argument_values {
             let mut argument_cell = create_unset_cell();
+            // A parameter left out before one given by name.
+            if matches!(argument_value, ScriptValue::NoValue) {
+                argument_cells.push(argument_cell);
+                continue;
+            }
             // Safety: a local cell with no value.
             if let Err(instruction_failure) =
                 unsafe { write_cell_value(&raw mut argument_cell, argument_value) }
@@ -391,11 +410,19 @@ impl EvalHost for CompiledHost {
         // the cells live until after the call (no borrow of this piece's
         // state is held, so the function may run `eval` again).
         let message_length = unsafe {
-            (find_links().call_function)(
+            match check_required_arguments(
+                find_links().function_table,
                 function_number,
                 argument_cells.as_ptr(),
                 argument_cells.len() as u64,
-            )
+            ) {
+                0 => (find_links().call_function)(
+                    function_number,
+                    argument_cells.as_ptr(),
+                    argument_cells.len() as u64,
+                ),
+                message_length => message_length,
+            }
         };
         release_cells(&mut argument_cells);
         if message_length != 0 {
@@ -546,6 +573,36 @@ pub unsafe extern "C" fn nphp_find_eval_function(name_start: *const u8, name_len
     find_eval_index(lower_name)
 }
 
+/// Where the function code from `eval` declared of this name (any case)
+/// is declared, for the compiled code; nothing is written when there is
+/// none.
+///
+/// # Safety
+/// The name's bytes are readable, and `eval_place` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_find_eval_place(
+    name_start: *const u8,
+    name_length: u64,
+    eval_place: *mut crate::function_names::EvalPlace,
+) {
+    // Safety: the piece for names passes the bytes of a name it holds.
+    let lower_name =
+        unsafe { core::slice::from_raw_parts(name_start, name_length as usize) }.to_ascii_lowercase();
+    let declared_place = find_eval_state().shared_world.borrow().find_eval_place(&lower_name);
+    if let Some((declared_path, declared_line)) = declared_place {
+        // The script stops with it: it is never let go of.
+        let path_bytes = declared_path.into_bytes().leak();
+        // Safety: the caller's place is writable.
+        unsafe {
+            *eval_place = crate::function_names::EvalPlace {
+                path_start: path_bytes.as_ptr(),
+                path_length: path_bytes.len() as u64,
+                declared_line: u64::from(declared_line),
+            };
+        }
+    }
+}
+
 /// The number the compiled code calls a function code from `eval`
 /// declared by (its name in lower case), from 0.
 fn find_eval_index(lower_name: Vec<u8>) -> i64 {
@@ -581,7 +638,14 @@ pub unsafe extern "C" fn nphp_call_eval_function(
     let mut argument_values = Vec::with_capacity(argument_count as usize);
     for argument_index in 0..argument_count as usize {
         // Safety: the caller passes `argument_count` cells.
-        match unsafe { read_cell_value(argument_cells.add(argument_index)) } {
+        let argument_cell = unsafe { argument_cells.add(argument_index) };
+        // A parameter left out before one given by name.
+        if read_tag(argument_cell) == UNSET_TAG {
+            argument_values.push(ScriptValue::NoValue);
+            continue;
+        }
+        // Safety: as above.
+        match unsafe { read_cell_value(argument_cell) } {
             Ok(argument_value) => argument_values.push(argument_value),
             Err(instruction_failure) => return handle_failure(instruction_failure),
         }
@@ -598,6 +662,30 @@ pub unsafe extern "C" fn nphp_call_eval_function(
         Ok(()) => 0,
         Err(instruction_failure) => handle_failure(instruction_failure),
     }
+}
+
+/// The place of the parameter named by `name_length` bytes of the function
+/// code from `eval` declared that [`nphp_find_eval_function`] gave
+/// `eval_number` for; -1 when it has none.
+///
+/// # Safety
+/// The name is `name_length` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_find_eval_parameter(
+    eval_number: u64,
+    name_bytes: *const u8,
+    name_length: u64,
+) -> i64 {
+    let eval_state = find_eval_state();
+    // Safety: as this function's contract.
+    let parameter_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
+    let found_name_items = eval_state.found_name_items.borrow();
+    find_eval_parameter(
+        &eval_state.shared_world,
+        &found_name_items[eval_number as usize],
+        parameter_name,
+    )
+    .map_or(-1, |parameter_index| parameter_index as i64)
 }
 
 impl EvalState {
@@ -784,7 +872,9 @@ fn find_eval_state() -> &'static EvalState {
             });
             *state_field = Box::into_raw(eval_state);
             *(EVAL_FIND_ADDRESS as *mut u64) = nphp_find_eval_function as crate::function_names::EvalFindRoutine as usize as u64;
+            *(EVAL_PARAMETER_ADDRESS as *mut u64) = nphp_find_eval_parameter as crate::named_arguments::EvalParameterRoutine as usize as u64;
             *(EVAL_CALL_ADDRESS as *mut u64) = nphp_call_eval_function as crate::function_names::EvalCallRoutine as usize as u64;
+            *(EVAL_PLACE_ADDRESS as *mut u64) = nphp_find_eval_place as crate::function_names::EvalPlaceRoutine as usize as u64;
         }
         &**state_field
     }
@@ -1032,18 +1122,13 @@ fn handle_failure(instruction_failure: InstructionFailure) -> u64 {
         // code with too few values: the call is the compiled code's
         // place.
         InstructionFailure::TooFewArguments(few_arguments) => {
+            // The place is the compiled code's: a mark stands for it.
+            let error_message = few_arguments.create_marked_message(char::from(STOP_PLACE_MARK));
             let FewArguments {
-                function_name,
-                count_pair,
                 declared_place,
                 call_frame,
+                ..
             } = *few_arguments;
-            let mut error_message = String::new();
-            let _ = write!(error_message, "Too few arguments to function ");
-            let _ = write_lossy_path(function_name.as_bytes(), &mut error_message);
-            let _ = write!(error_message, "(), {} passed in ", count_pair.0);
-            error_message.push(char::from(STOP_PLACE_MARK));
-            let _ = write!(error_message, " and exactly {} expected", count_pair.1);
             let mut fatal_report = FatalReport::create_static(
                 error_message,
                 declared_place.unwrap_or_default(),
@@ -1120,6 +1205,9 @@ fn write_begun_report(fatal_report: &FatalReport) -> u64 {
     for trace_frame in fatal_report.frame_items.iter().take(frame_limit) {
         report_bytes.push(0);
         match &trace_frame.call_place {
+            Some((call_file, _)) if call_file.is_empty() => {
+                report_bytes.extend_from_slice(b"[internal function]: ");
+            }
             Some((call_file, call_line)) => {
                 let mut place_text = String::new();
                 let _ = write_lossy_path(call_file.as_bytes(), &mut place_text);
@@ -1166,6 +1254,23 @@ unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, I
         // The program's own block in both.
         ValueView::ArrayItems(array_view) => ScriptValue::ArrayItems(array_view.share_array()),
     })
+}
+
+/// The value of a variable, for code that gives it back when it ends: an
+/// array is moved, so that the code changes it where it is, with no copy.
+///
+/// # Safety
+/// As [`read_cell_value`].
+unsafe fn take_cell_value(value_cell: *mut ValueCell) -> Result<ScriptValue, InstructionFailure> {
+    // Safety: the caller's promise; the array's use goes with it.
+    unsafe {
+        if read_tag(value_cell) == ARRAY_TAG {
+            let taken_array = ArrayValue::from_address((*value_cell).cell_payload);
+            *value_cell = create_unset_cell();
+            return Ok(ScriptValue::ArrayItems(taken_array));
+        }
+        read_cell_value(value_cell)
+    }
 }
 
 /// `target = value`, for the compiled code: a string gets a block of

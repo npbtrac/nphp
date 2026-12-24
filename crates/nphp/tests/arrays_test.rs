@@ -214,6 +214,14 @@ const STOPPED_LINES: &[(&str, &str)] = &[
         "\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, null given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
     (
+        "echo count(true);",
+        "\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, true given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo count(false);",
+        "\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, false given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
         "echo sizeof('x');",
         "\nFatal error: Uncaught TypeError: sizeof(): Argument #1 ($value) must be of type Countable|array, string given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
@@ -393,6 +401,82 @@ const STOPPED_LINES: &[(&str, &str)] = &[
         "$second_value=1; $first_value=[1]; $key_value='y'; echo $$key_value * $first_value;",
         "\nWarning: Undefined variable $y in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: Unsupported operand types: array * null in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
+    (
+        "echo 'a'; $number_value = 5; next($number_value);",
+        "a\nFatal error: Uncaught TypeError: next(): Argument #1 ($array) must be of type array, int given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): next(5)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo 'a'; next([1]);",
+        "a\nFatal error: Uncaught Error: next(): Argument #1 ($array) could not be passed by reference in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo end($made_list = [1, 2]);",
+        "\nFatal error: Uncaught Error: end(): Argument #1 ($array) could not be passed by reference in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo 'a'; function find_number() { return 5; } echo end(find_number());",
+        "a\nNotice: Only variables should be passed by reference in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: end(): Argument #1 ($array) must be of type array, int given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): end(5)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo next($missing_list);",
+        "\nFatal error: Uncaught TypeError: next(): Argument #1 ($array) must be of type array, null given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): next(NULL)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "next();",
+        "\nFatal error: Uncaught ArgumentCountError: next() expects exactly 1 argument, 0 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): next()\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$number_list = [1]; next($number_list, 2);",
+        "\nFatal error: Uncaught ArgumentCountError: next() expects exactly 1 argument, 2 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): next(Array, 2)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo current($missing_list);",
+        "\nWarning: Undefined variable $missing_list in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: current(): Argument #1 ($array) must be of type array, null given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): current(NULL)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo call_user_func('next', [1, 2]), call_user_func('end', 5);",
+        "\nWarning: next(): Argument #1 ($array) must be passed by reference, value given in ROOT/main.php on line 2\n2\nWarning: end(): Argument #1 ($array) must be passed by reference, value given in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: end(): Argument #1 ($array) must be of type array, int given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): end(5)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$number_items = ['x' => 5]; next($number_items['x']);",
+        "\nFatal error: Uncaught TypeError: next(): Argument #1 ($array) must be of type array, int given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): next(5)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$number_items = ['x' => 5]; next($number_items['y']['z']);",
+        "\nFatal error: Uncaught TypeError: next(): Argument #1 ($array) must be of type array, null given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): next(NULL)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$text_value = 'abc'; next($text_value[0]);",
+        "\nFatal error: Uncaught Error: Cannot create references to/from string offsets in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$text_value = 'abc'; next($text_value['x']);",
+        "\nFatal error: Uncaught TypeError: Cannot access offset of type string on string in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$number_list = [1, 2]; echo next($number_list[0.5]);",
+        "\nDeprecated: Implicit conversion from float 0.5 to int loses precision in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: next(): Argument #1 ($array) must be of type array, int given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): next(1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$text_value = 'x'; $value_name = 'text_value'; next($$value_name);",
+        "\nFatal error: Uncaught TypeError: next(): Argument #1 ($array) must be of type array, string given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): next('x')\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function move_on($given_value) { prev($given_value); } move_on('x');",
+        "\nFatal error: Uncaught TypeError: prev(): Argument #1 ($array) must be of type array, string given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): prev('x')\n#1 ROOT/main.php(2): move_on('x')\n#2 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "const NUMBER_LIST = [1, 2]; echo reset(NUMBER_LIST);",
+        "\nFatal error: Uncaught Error: reset(): Argument #1 ($array) could not be passed by reference in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "eval('$number_value = true; key($number_value);');",
+        "\nFatal error: Uncaught TypeError: key(): Argument #1 ($array) must be of type array, true given in ROOT/main.php(2) : eval()'d code:1\nStack trace:\n#0 ROOT/main.php(2) : eval()'d code(1): key(true)\n#1 ROOT/main.php(2): eval()\n#2 {main}\n  thrown in ROOT/main.php(2) : eval()'d code on line 1\n",
+    ),
+    (
+        "echo 'a'; count(true);",
+        "a\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, true given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
 ];
 
 #[test]
@@ -461,4 +545,186 @@ fn let_go_of_deep_arrays() {
         )],
         (0, "1\ngone\n", ""),
     );
+}
+
+/// No copy is made of an array before one of two changes: with a list of a
+/// million numbers, which takes 16 MB, the limit leaves no room for one,
+/// wherever the list was before it is written to.
+#[test]
+fn share_arrays_until_a_write() {
+    let list_text = "<?php\nini_set('memory_limit', '30M');\nfunction read_first($given_list) { return $given_list[0]; }\nfunction give_back($given_list) { return $given_list; }\n$big_list = [];\nfor ($item_index = 0; $item_index < 1000000; $item_index++) { $big_list[] = $item_index; }\n$list_name = 'big_list';\n";
+    let write_items = [
+        "echo read_first($big_list);\n$big_list[1] = 'x';",
+        "$other_list = give_back($big_list);\n$other_list = null;\n$big_list[1] = 'x';",
+        "if ($big_list && $big_list != 5 && isset($big_list[3])) { $big_list[1] = 'x'; }",
+        "echo call_user_func('read_first', $big_list);\n$big_list[1] = 'x';",
+        "$$list_name[1] = 'x';",
+        "$$list_name[0]++;\n$$list_name[1] .= 'y';\n$big_list[1] = 'x';",
+        "eval('$big_list[1] = \"x\";');",
+        "eval('$$list_name[1] = \"x\";');",
+        "$outer_list = [$big_list];\n$big_list = null;\n$outer_list[0][1] = 'x';\n$big_list = $outer_list[0];",
+    ];
+    for write_text in write_items {
+        let script_text = format!(
+            "{list_text}{write_text}\necho ' ', count($big_list), $big_list[1], \"\\n\";\n"
+        );
+        let run_answer = run_both_modes("shared", &[("main.php", &script_text)]);
+        assert!(
+            run_answer.output_text.ends_with(" 1000000x\n")
+                && !run_answer.output_text.contains("Fatal"),
+            "{write_text}: {run_answer:?}"
+        );
+    }
+    // One that is needed is made, and counts against the limit.
+    let script_text = format!("{list_text}$other_list = $big_list;\n$big_list[1] = 'x';\n");
+    let run_answer = run_both_modes("shared", &[("main.php", &script_text)]);
+    assert!(
+        run_answer
+            .output_text
+            .contains("Allowed memory size of 31457280 bytes exhausted"),
+        "{run_answer:?}"
+    );
+}
+
+/// What a write by name or code from `eval` took out of a variable is in
+/// it again when the script stops: the stack trace shows it.
+#[test]
+fn give_back_taken_arrays() {
+    check_answer(
+        "taken",
+        &[(
+            "main.php",
+            "<?php\nfunction change_items($given_items, $given_text) {\n    $item_name = 'given_text';\n    eval('$given_items[] = 1;');\n    $$item_name[0][1] = 2;\n}\nchange_items([1], 'abc');\n",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "\nFatal error: Uncaught Error: Cannot use string offset as an array in ROOT/main.php:5\nStack trace:\n#0 ROOT/main.php(7): change_items(Array, 'abc')\n#1 {main}\n  thrown in ROOT/main.php on line 5\n",
+            "",
+        ),
+    );
+}
+
+/// A short function that changes its parameter and gives it back has its
+/// body copied where it is called, and its changed copy written over the
+/// array the caller's variable holds: a write that fails there, after
+/// turns that went well, still stops at the function's line, with its
+/// call and its values in the stack trace.
+#[test]
+fn stop_in_a_copied_body() {
+    check_answer(
+        "copied",
+        &[(
+            "main.php",
+            "<?php\nfunction change_copy($given_list, $place_key, $new_value) {\n    $given_list[$place_key] = $new_value;\n    return $given_list;\n}\nfunction run_turns($kept_list, $turn_count) {\n    $changed_list = [];\n    for ($turn_index = 0; $turn_index < $turn_count; $turn_index++) {\n        $changed_list = change_copy($kept_list, $turn_index, $turn_index * 2);\n        echo count($changed_list), $changed_list[$turn_index], \"\\n\";\n        if ($turn_index == 2) {\n            $kept_list = 7;\n        }\n    }\n}\nrun_turns([5, 6, 7], 5);\n",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "30\n32\n34\n\nFatal error: Uncaught Error: Cannot use a scalar value as an array in ROOT/main.php:3\nStack trace:\n#0 ROOT/main.php(9): change_copy(7, 3, 6)\n#1 ROOT/main.php(16): run_turns(7, 5)\n#2 {main}\n  thrown in ROOT/main.php on line 3\n",
+            "",
+        ),
+    );
+}
+
+/// A list of a million whole numbers takes 16 MB: PHP 8.5 needs a limit of
+/// 28 MB to make it.
+#[test]
+fn hold_a_million_numbers() {
+    check_answer(
+        "million",
+        &[(
+            "main.php",
+            "<?php\nini_set('memory_limit', '18M');\n$number_list = [];\nfor ($item_index = 0; $item_index < 1000000; $item_index++) {\n    $number_list[] = $item_index;\n}\necho count($number_list), $number_list[999999], \"\\n\";\n",
+        )],
+        (0, "1000000999999\n", ""),
+    );
+}
+
+/// A `foreach` over what is no array warns at its line and takes no turn,
+/// in the script, in code from `eval` and in an included file.
+#[test]
+fn walk_like_php_with_warnings() {
+    check_answer(
+        "walk",
+        &[
+            (
+                "main.php",
+                "<?php\n$name_items = ['a' => 1, 'b' => 2];\nforeach ($name_items['none']\n  as $item_value) { echo 'no turn'; }\nforeach (\n  5 as $item_key => $item_value) { echo 'no turn'; }\nforeach ([1, 2] as $item_value) {\n  echo $item_value, $missing_value;\n}\neval('foreach (\"text\" as $item_value) { echo 1; } foreach ($name_items as $item_key => $item_value) { echo $item_key; }');\ninclude 'part.php';\necho $item_key, \"\\n\";\n",
+            ),
+            (
+                "part.php",
+                "<?php\n\nforeach ($missing_list as $item_value) { }\nforeach ($name_items as $item_key => $name_items) { echo $item_key, $name_items; }\necho end(give_list());\nfunction give_list() { return [1, 2]; }\n",
+            ),
+        ],
+        (
+            0,
+            "\nWarning: Undefined array key \"none\" in ROOT/main.php on line 3\n\nWarning: foreach() argument must be of type array|object, null given in ROOT/main.php on line 3\n\nWarning: foreach() argument must be of type array|object, int given in ROOT/main.php on line 6\n1\nWarning: Undefined variable $missing_value in ROOT/main.php on line 8\n2\nWarning: Undefined variable $missing_value in ROOT/main.php on line 8\n\nWarning: foreach() argument must be of type array|object, string given in ROOT/main.php(10) : eval()'d code on line 1\nab\nWarning: Undefined variable $missing_list in ROOT/part.php on line 3\n\nWarning: foreach() argument must be of type array|object, null given in ROOT/part.php on line 3\na1b2\nNotice: Only variables should be passed by reference in ROOT/part.php on line 5\n2b\n",
+            "",
+        ),
+    );
+}
+
+/// What a `foreach` can't be given yet, or never, is refused where it is
+/// read, and so is a function that moves an array's pointer by a name in a
+/// variable.
+#[test]
+fn refuse_other_walks() {
+    for (line_index, (script_line, expected_error)) in [
+        (
+            "foreach ([1] as &$item_value) { }",
+            "not supported: foreach by reference",
+        ),
+        (
+            "foreach ([[1]] as [$item_value]) { }",
+            "not supported: taking an array apart in foreach",
+        ),
+        ("foreach ([1] as $this) { }", "Cannot re-assign $this"),
+        (
+            "foreach ([1] as give_name()) { }",
+            "Can't use function return value in write context",
+        ),
+        (
+            "foreach ([1] as &$item_key => $item_value) { }",
+            "Key element cannot be a reference",
+        ),
+        (
+            "foreach ([1] as [$item_key] => $item_value) { }",
+            "Cannot use list as key element",
+        ),
+        ("foreach ([1] as 5) { }", "expecting a variable"),
+        ("foreach ([1]) { }", "expecting \"as\""),
+        (
+            "foreach ([1] as $item_value) { break 2; }",
+            "Cannot 'break' 2 levels",
+        ),
+        (
+            "goto inner_place; foreach ([1] as $item_value) { inner_place: }",
+            "'goto' into loop or switch statement is disallowed",
+        ),
+        (
+            "$function_name = 'next'; $item_list = [1]; $function_name($item_list);",
+            "next() called by a name in a variable",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let run_answer = run_nphp_once(&format!("refuse-{line_index}"), script_line);
+        assert!(
+            run_answer.contains(expected_error),
+            "{script_line}: {run_answer}"
+        );
+    }
+}
+
+/// What nphp says of a script of one line, in interpreter mode.
+fn run_nphp_once(test_name: &str, script_line: &str) -> String {
+    let test_folder = create_test_folder(test_name);
+    std::fs::write(
+        test_folder.join("main.php"),
+        format!("<?php\n{script_line}\n"),
+    )
+    .expect("the script is written");
+    let run_answer = describe_output(run_nphp_in(&test_folder, &["main.php"]));
+    assert_ne!(run_answer.exit_code, Some(0), "{script_line}");
+    format!("{}{}", run_answer.output_text, run_answer.error_text)
 }

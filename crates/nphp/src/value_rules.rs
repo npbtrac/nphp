@@ -383,6 +383,9 @@ pub enum OperationFailure {
     /// A function's argument of a type it doesn't take: where it is
     /// given, the type it takes, and the type it got.
     UnsupportedArgument(ArgumentSpot, &'static str, &'static str),
+    /// A value written in the script, or worked out, given where a function
+    /// takes a variable by reference.
+    ValueByReference(ArgumentSpot),
     /// `$text['x']`: a string that isn't a whole number.
     UnsupportedOffset,
     /// `$text[0] = ''`.
@@ -423,7 +426,8 @@ impl OperationFailure {
             OperationFailure::UnsupportedOffset
             | OperationFailure::ArrayAsKey(_)
             | OperationFailure::ArrayStep(_) => Some(ThrownClass::TypeError),
-            OperationFailure::EmptyOffsetText
+            OperationFailure::ValueByReference(_)
+            | OperationFailure::EmptyOffsetText
             | OperationFailure::RefusedOffset(_)
             | OperationFailure::ScalarContainer
             | OperationFailure::NextKeyTaken
@@ -468,6 +472,10 @@ impl OperationFailure {
                 }
                 write!(message_writer, ", {value_type} given")
             }
+            OperationFailure::ValueByReference(argument_spot) => {
+                argument_spot.write_start(message_writer)?;
+                message_writer.write_str(" could not be passed by reference")
+            }
             OperationFailure::UnsupportedOffset => {
                 message_writer.write_str("Cannot access offset of type string on string")
             }
@@ -483,6 +491,9 @@ impl OperationFailure {
                     }
                     OffsetRefusal::InsideOffset => "Cannot use string offset as an array",
                     OffsetRefusal::UnsetOffset => "Cannot unset string offsets",
+                    OffsetRefusal::ReferenceOffset => {
+                        "Cannot create references to/from string offsets"
+                    }
                 })
             }
             OperationFailure::ScalarContainer => {
@@ -667,6 +678,8 @@ pub enum OffsetRefusal {
     InsideOffset = 3,
     /// `unset($text[0])`
     UnsetOffset = 4,
+    /// `next($text[0])`
+    ReferenceOffset = 5,
 }
 
 impl OffsetRefusal {
@@ -678,6 +691,7 @@ impl OffsetRefusal {
             1 => OffsetRefusal::StepOffset,
             2 => OffsetRefusal::CombineOffset,
             4 => OffsetRefusal::UnsetOffset,
+            5 => OffsetRefusal::ReferenceOffset,
             _ => OffsetRefusal::InsideOffset,
         }
     }
@@ -936,6 +950,16 @@ impl ArgumentSpot {
     }
 }
 
+/// The name of a value's type where PHP says what it was given: `true` and
+/// `false` have their own.
+pub fn find_given_name(value_view: ValueView<'_>) -> &'static str {
+    match value_view {
+        ValueView::BooleanValue(true) => "true",
+        ValueView::BooleanValue(false) => "false",
+        _ => find_type_name(value_view),
+    }
+}
+
 /// A value's type, as PHP names it in messages.
 pub fn find_type_name(value_view: ValueView<'_>) -> &'static str {
     match value_view {
@@ -946,6 +970,18 @@ pub fn find_type_name(value_view: ValueView<'_>) -> &'static str {
         ValueView::TextBytes(_) => "string",
         ValueView::ArrayItems(_) => "array",
     }
+}
+
+/// PHP's warning for a `foreach` over a value that is no array.
+pub fn write_walk_warning(
+    value_view: ValueView<'_>,
+    message_writer: &mut impl Write,
+) -> core::fmt::Result {
+    let type_name = find_given_name(value_view);
+    write!(
+        message_writer,
+        "foreach() argument must be of type array|object, {type_name} given"
+    )
 }
 
 /// `left <operator> right`. What PHP warns about goes in `notice_list`.
@@ -1882,7 +1918,6 @@ pub fn compare_loosely(left_view: ValueView<'_>, right_view: ValueView<'_>) -> i
 /// that differs from the right one's of its key tells, and a key the right
 /// one doesn't have makes it above. Never deeper on the stack for arrays
 /// inside arrays, however many.
-#[cold]
 #[inline(never)]
 fn compare_arrays(left_array: ArrayView<'_>, right_array: ArrayView<'_>, in_order: bool) -> i8 {
     let compare_counts = |left_view: ArrayView<'_>, right_view: ArrayView<'_>| {
@@ -1894,6 +1929,9 @@ fn compare_arrays(left_array: ArrayView<'_>, right_array: ArrayView<'_>, in_orde
     let count_order = compare_counts(left_array, right_array);
     if count_order != 0 {
         return count_order;
+    }
+    if let Some(list_order) = compare_whole_lists(left_array, right_array, in_order) {
+        return list_order;
     }
     let mut walk_stack = WalkStack::create_stack(WalkedPair::create_pair(left_array, right_array));
     while let Some(walked_pair) = walk_stack.find_last() {
@@ -1939,6 +1977,95 @@ fn compare_arrays(left_array: ArrayView<'_>, right_array: ArrayView<'_>, in_orde
         }
     }
     0
+}
+
+/// How many places of two lists [`compare_whole_lists`] looks at before
+/// it asks whether one of them differs.
+const COMPARED_RUN_LENGTH: usize = 8;
+
+/// [`compare_arrays`] for two lists of as many elements with none taken
+/// out, so that each has the keys of the other in its order: place by
+/// place, with no key looked for. `None`, with nothing told, where both
+/// have an array at a place: the caller walks those.
+///
+/// Whole numbers are compared [`COMPARED_RUN_LENGTH`] places at a time,
+/// with no jump on what they are: where two lists first differ is for
+/// the data to say, and a processor that guesses it wrong loses more
+/// than the few places it would not have read.
+#[inline(always)]
+fn compare_whole_lists(
+    left_array: ArrayView<'_>,
+    right_array: ArrayView<'_>,
+    in_order: bool,
+) -> Option<i8> {
+    let (left_items, right_items) = (
+        left_array.read_list_items()?,
+        right_array.read_list_items()?,
+    );
+    if left_items.len() != left_array.count_elements()
+        || right_items.len() != right_array.count_elements()
+        || left_items.len() != right_items.len()
+    {
+        return None;
+    }
+    let mut first_place = 0;
+    for (left_run, right_run) in left_items
+        .chunks(COMPARED_RUN_LENGTH)
+        .zip(right_items.chunks(COMPARED_RUN_LENGTH))
+    {
+        // From the last place of the run to its first, so that the first
+        // place that differs is the one kept.
+        let mut unequal_place = usize::MAX;
+        let mut is_whole_run = true;
+        for (place_index, (left_item, right_item)) in
+            left_run.iter().zip(right_run).enumerate().rev()
+        {
+            let (Some(left_number), Some(right_number)) =
+                (left_item.read_whole(), right_item.read_whole())
+            else {
+                is_whole_run = false;
+                break;
+            };
+            unequal_place = core::hint::select_unpredictable(
+                left_number != right_number,
+                place_index,
+                unequal_place,
+            );
+        }
+        if !is_whole_run {
+            break;
+        }
+        if let (Some(left_number), Some(right_number)) = (
+            left_run
+                .get(unequal_place)
+                .and_then(|left_item| left_item.read_whole()),
+            right_run
+                .get(unequal_place)
+                .and_then(|right_item| right_item.read_whole()),
+        ) {
+            return Some(if in_order {
+                1
+            } else {
+                i8::from(left_number > right_number) - i8::from(left_number < right_number)
+            });
+        }
+        first_place += left_run.len();
+    }
+    // From the first run that has something else than whole numbers.
+    for (left_item, right_item) in left_items[first_place..]
+        .iter()
+        .zip(&right_items[first_place..])
+    {
+        let value_order = match (left_item.view_value(), right_item.view_value()) {
+            (ValueView::ArrayItems(_), ValueView::ArrayItems(_)) => return None,
+            (left_view, right_view) if in_order => i8::from(!is_identical(left_view, right_view)),
+            (left_view, right_view) => compare_loosely(left_view, right_view),
+        };
+        if value_order != 0 {
+            return Some(value_order);
+        }
+    }
+    Some(0)
 }
 
 /// Two strings that are numbers, as numbers; byte by byte when they are
@@ -2888,6 +3015,9 @@ pub enum CallFailure {
     /// Running calls whose frames would take more than
     /// [`FRAME_MEMORY_SIZE`] together.
     FramesTooLarge = 4,
+    /// Fewer values than the function needs, when it has parameters with
+    /// default values too.
+    FewerThanRequired = 5,
 }
 
 impl CallFailure {
@@ -2901,6 +3031,7 @@ impl CallFailure {
             CallFailure::CallsTooDeep,
             CallFailure::FunctionRedeclared,
             CallFailure::FramesTooLarge,
+            CallFailure::FewerThanRequired,
         ]
         .get(usize::from(failure_number))
         .copied()
@@ -2911,14 +3042,35 @@ impl CallFailure {
     pub fn find_stop_kind(self) -> Option<Option<ThrownClass>> {
         match self {
             CallFailure::UndefinedFunction => Some(Some(ThrownClass::Error)),
-            CallFailure::TooFewArguments => Some(Some(ThrownClass::ArgumentCountError)),
+            CallFailure::TooFewArguments | CallFailure::FewerThanRequired => {
+                Some(Some(ThrownClass::ArgumentCountError))
+            }
             CallFailure::FunctionRedeclared => Some(None),
             CallFailure::CallsTooDeep | CallFailure::FramesTooLarge => None,
         }
     }
 
+    /// The failure of a call with too few values for a function that needs
+    /// `required_count` of its `parameter_count`.
+    pub fn find_few_failure(required_count: u32, parameter_count: u32) -> CallFailure {
+        if required_count == parameter_count {
+            CallFailure::TooFewArguments
+        } else {
+            CallFailure::FewerThanRequired
+        }
+    }
+
+    /// The words before how many values a function with too few needs.
+    pub fn find_count_words(self) -> &'static str {
+        match self {
+            CallFailure::FewerThanRequired => " and at least ",
+            _ => " and exactly ",
+        }
+    }
+
     /// The message, the same in both modes, as PHP gives it (nphp's own
-    /// words for its limits). `other_place` is the file and the line of
+    /// words for its limits). `parameter_count` is how many values the
+    /// function needs, for too few. `other_place` is the file and the line of
     /// the call, for too few arguments (none when `call_user_func` made
     /// it), or of the first declaration, for a function declared again.
     pub fn write_message(
@@ -2934,7 +3086,7 @@ impl CallFailure {
                 write_function_name(function_name, message_writer)?;
                 message_writer.write_str("()")
             }
-            CallFailure::TooFewArguments => {
+            CallFailure::TooFewArguments | CallFailure::FewerThanRequired => {
                 message_writer.write_str("Too few arguments to function ")?;
                 write_lossy_text(function_name, message_writer)?;
                 write!(message_writer, "(), {argument_count} passed")?;
@@ -2943,7 +3095,8 @@ impl CallFailure {
                     write_lossy_text(call_file, message_writer)?;
                     write!(message_writer, " on line {call_line}")?;
                 }
-                write!(message_writer, " and exactly {parameter_count} expected")
+                message_writer.write_str(self.find_count_words())?;
+                write!(message_writer, "{parameter_count} expected")
             }
             CallFailure::CallsTooDeep => {
                 write!(
@@ -3015,6 +3168,104 @@ pub const DIE_FUNCTION: i64 = -33;
 pub const COUNT_FUNCTION: i64 = -34;
 /// `sizeof`, the same as `count`.
 pub const SIZE_FUNCTION: i64 = -35;
+pub const CURRENT_FUNCTION: i64 = -36;
+/// `pos`, the same as `current`.
+pub const POSITION_FUNCTION: i64 = -37;
+pub const KEY_FUNCTION: i64 = -38;
+pub const NEXT_FUNCTION: i64 = -39;
+pub const PREVIOUS_FUNCTION: i64 = -40;
+pub const RESET_FUNCTION: i64 = -41;
+pub const END_FUNCTION: i64 = -42;
+
+/// What a function does with an array's own pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PointerUse {
+    /// `current`.
+    ReadValue = 0,
+    /// `pos`.
+    ReadPosition = 1,
+    /// `key`.
+    ReadKey = 2,
+    /// `next`.
+    MoveNext = 3,
+    /// `prev`.
+    MovePrevious = 4,
+    /// `reset`.
+    MoveFirst = 5,
+    /// `end`.
+    MoveLast = 6,
+}
+
+impl PointerUse {
+    /// What the function of a number does; `None` for the others.
+    pub fn find_use(function_number: i64) -> Option<PointerUse> {
+        Some(match function_number {
+            CURRENT_FUNCTION => PointerUse::ReadValue,
+            POSITION_FUNCTION => PointerUse::ReadPosition,
+            KEY_FUNCTION => PointerUse::ReadKey,
+            NEXT_FUNCTION => PointerUse::MoveNext,
+            PREVIOUS_FUNCTION => PointerUse::MovePrevious,
+            RESET_FUNCTION => PointerUse::MoveFirst,
+            END_FUNCTION => PointerUse::MoveLast,
+            _ => return None,
+        })
+    }
+
+    /// The use of a number, as compiled code gives it.
+    #[cfg_attr(not(nphp_runtime), allow(dead_code))]
+    pub fn find_number(use_number: u8) -> Option<PointerUse> {
+        PointerUse::find_use(CURRENT_FUNCTION - i64::from(use_number))
+    }
+
+    /// The function's number: the uses are in the order of theirs.
+    pub fn find_function(self) -> i64 {
+        CURRENT_FUNCTION - self as i64
+    }
+
+    /// Whether the pointer goes to another element: PHP takes the array by
+    /// reference then.
+    pub fn is_moving(self) -> bool {
+        self as u8 >= PointerUse::MoveNext as u8
+    }
+
+    /// Where PHP says something is wrong with what it is given.
+    pub fn find_spot(self) -> ArgumentSpot {
+        ArgumentSpot {
+            function_name: find_own_name(self.find_function()).unwrap_or("?"),
+            argument_number: 1,
+            parameter_name: "array",
+        }
+    }
+
+    /// PHP's TypeError for a value that is no array.
+    pub fn refuse_value(self, value_view: ValueView<'_>) -> OperationFailure {
+        OperationFailure::UnsupportedArgument(
+            self.find_spot(),
+            "array",
+            find_given_name(value_view),
+        )
+    }
+
+    /// PHP's warning when `call_user_func` gives an array to a function
+    /// that takes it by reference.
+    pub fn write_value_warning(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        self.find_spot().write_start(message_writer)?;
+        message_writer.write_str(" must be passed by reference, value given")
+    }
+
+    /// A call of one that moves the pointer by a name in a variable: PHP
+    /// gives it the variable itself there too, which nphp can't yet.
+    pub fn refuse_dynamic_call(self) -> FunctionFailure<'static> {
+        FunctionFailure::MissingForm(match self {
+            PointerUse::MovePrevious => "prev() called by a name in a variable",
+            PointerUse::MoveFirst => "reset() called by a name in a variable",
+            PointerUse::MoveLast => "end() called by a name in a variable",
+            _ => "next() called by a name in a variable",
+        })
+    }
+}
+
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -3027,7 +3278,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 33] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 40] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3061,7 +3312,290 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 33] = [
     ("die", DIE_FUNCTION),
     ("count", COUNT_FUNCTION),
     ("sizeof", SIZE_FUNCTION),
+    ("current", CURRENT_FUNCTION),
+    ("pos", POSITION_FUNCTION),
+    ("key", KEY_FUNCTION),
+    ("next", NEXT_FUNCTION),
+    ("prev", PREVIOUS_FUNCTION),
+    ("reset", RESET_FUNCTION),
+    ("end", END_FUNCTION),
 ];
+
+/// A parameter of one of nphp's own functions, as PHP names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnParameter {
+    pub parameter_name: &'static str,
+    pub default_value: OwnDefault,
+}
+
+impl OwnParameter {
+    const fn create_parameter(
+        parameter_name: &'static str,
+        default_value: OwnDefault,
+    ) -> OwnParameter {
+        OwnParameter {
+            parameter_name,
+            default_value,
+        }
+    }
+}
+
+/// What a parameter of one of nphp's own functions holds when a call
+/// that gives a later one by name leaves it out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnDefault {
+    /// Each call must give it a value.
+    MustPass,
+    /// It may be left out only at the end: PHP doesn't say what it holds.
+    UnknownValue,
+    NullValue,
+    FalseValue,
+    IntegerNumber(i64),
+    /// `...$args`: any number of values, and those whose names no
+    /// parameter has.
+    RestValues,
+}
+
+impl OwnDefault {
+    /// The value itself; `None` when there is none to give.
+    pub fn view_value(self) -> Option<ValueView<'static>> {
+        match self {
+            OwnDefault::MustPass | OwnDefault::UnknownValue | OwnDefault::RestValues => None,
+            OwnDefault::NullValue => Some(ValueView::NullValue),
+            OwnDefault::FalseValue => Some(ValueView::BooleanValue(false)),
+            OwnDefault::IntegerNumber(integer_value) => {
+                Some(ValueView::IntegerNumber(integer_value))
+            }
+        }
+    }
+}
+
+/// The parameters of one of nphp's own functions, as PHP 8.5.13 declares
+/// them (none for a function that takes no values).
+pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
+    match function_number {
+        RAND_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("min", OwnDefault::UnknownValue),
+                    OwnParameter::create_parameter("max", OwnDefault::UnknownValue),
+                ]
+            }
+        }
+        EXISTS_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "function",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        CALLABLE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("syntax_only", OwnDefault::FalseValue),
+                    OwnParameter::create_parameter("callable_name", OwnDefault::NullValue),
+                ]
+            }
+        }
+        USER_CALL_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("callback", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("args", OwnDefault::RestValues),
+                ]
+            }
+        }
+        READ_ARGUMENT_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "position",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        DEFINE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("constant_name", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("case_insensitive", OwnDefault::FalseValue),
+                ]
+            }
+        }
+        DEFINED_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "constant_name",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        CONSTANT_FUNCTION => {
+            const { &[OwnParameter::create_parameter("name", OwnDefault::MustPass)] }
+        }
+        ERROR_REPORTING_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "error_level",
+                    OwnDefault::NullValue,
+                )]
+            }
+        }
+        TRIGGER_ERROR_FUNCTION | USER_ERROR_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("message", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("error_level", OwnDefault::IntegerNumber(1024)),
+                ]
+            }
+        }
+        ERROR_LOG_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("message", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("message_type", OwnDefault::IntegerNumber(0)),
+                    OwnParameter::create_parameter("destination", OwnDefault::NullValue),
+                    OwnParameter::create_parameter("additional_headers", OwnDefault::NullValue),
+                ]
+            }
+        }
+        SET_HANDLER_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("callback", OwnDefault::MustPass),
+                    OwnParameter::create_parameter(
+                        "error_levels",
+                        OwnDefault::IntegerNumber(30719),
+                    ),
+                ]
+            }
+        }
+        REGISTER_SHUTDOWN_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("callback", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("args", OwnDefault::RestValues),
+                ]
+            }
+        }
+        INI_GET_FUNCTION | INI_RESTORE_FUNCTION | CONFIG_VALUE_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "option",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        INI_SET_FUNCTION | INI_ALTER_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("option", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                ]
+            }
+        }
+        PARSE_QUANTITY_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "shorthand",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        MEMORY_USAGE_FUNCTION | PEAK_USAGE_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "real_usage",
+                    OwnDefault::FalseValue,
+                )]
+            }
+        }
+        TIME_LIMIT_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "seconds",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        EXIT_FUNCTION | DIE_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "status",
+                    OwnDefault::IntegerNumber(0),
+                )]
+            }
+        }
+        COUNT_FUNCTION | SIZE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("mode", OwnDefault::IntegerNumber(0)),
+                ]
+            }
+        }
+        _ => &[],
+    }
+}
+
+/// The parameters of nphp's own function `lower_name`.
+#[allow(dead_code)]
+pub fn find_own_parameters(lower_name: &str) -> &'static [OwnParameter] {
+    OWN_FUNCTION_ITEMS
+        .iter()
+        .find(|(own_name, _)| *own_name == lower_name)
+        .map_or(&[], |&(_, own_number)| list_own_parameters(own_number))
+}
+
+/// Where a value given by name goes in a call of one of nphp's own
+/// functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParameterPlace {
+    /// The parameter with that name, by its place in the list.
+    KnownParameter(u32),
+    /// Among the values of `...$args`, with its name.
+    RestValue,
+}
+
+/// Where a value named `argument_name` goes in a call of nphp's own
+/// function `function_number`; `None` when no parameter has that name.
+pub fn find_own_place(function_number: i64, argument_name: &[u8]) -> Option<ParameterPlace> {
+    let own_parameters = list_own_parameters(function_number);
+    let has_rest = own_parameters
+        .last()
+        .is_some_and(|own_parameter| own_parameter.default_value == OwnDefault::RestValues);
+    own_parameters
+        .iter()
+        .position(|own_parameter| {
+            own_parameter.parameter_name.as_bytes() == argument_name
+                && own_parameter.default_value != OwnDefault::RestValues
+        })
+        .map(|parameter_index| ParameterPlace::KnownParameter(parameter_index as u32))
+        .or(has_rest.then_some(ParameterPlace::RestValue))
+}
+
+/// What a parameter of nphp's own function `function_number` that a call
+/// left out before one it gave holds, or why the call fails.
+pub fn find_own_default(
+    function_number: i64,
+    parameter_index: u32,
+) -> Result<ValueView<'static>, FunctionFailure<'static>> {
+    let own_parameter = list_own_parameters(function_number)[parameter_index as usize];
+    own_parameter.default_value.view_value().ok_or_else(|| {
+        let argument_spot = ArgumentSpot {
+            function_name: find_own_name(function_number).unwrap_or("?"),
+            argument_number: parameter_index as u8 + 1,
+            parameter_name: own_parameter.parameter_name,
+        };
+        if own_parameter.default_value == OwnDefault::UnknownValue {
+            FunctionFailure::UnknownDefault(argument_spot)
+        } else {
+            FunctionFailure::ArgumentMissing(argument_spot)
+        }
+    })
+}
 
 /// Says at once, for most names (in any case), that none of nphp's own
 /// functions has it: a name a script asks about is most often its own.
@@ -3447,6 +3981,17 @@ pub enum FunctionFailure<'name> {
     /// `ini_set` of a setting nphp doesn't have yet, with another value
     /// than PHP's built-in one (epic 16, story 4): the setting's name.
     FixedSetting(&'name [u8]),
+    /// A value given by a name no parameter has.
+    UnknownParameter(&'name [u8]),
+    /// A value given by the name of a parameter that has one already.
+    RepeatedParameter(&'name [u8]),
+    /// A parameter of nphp's own function that a call must give, left out
+    /// before one the call gave by name.
+    ArgumentMissing(ArgumentSpot),
+    /// The same, of one that may be left out only at the end.
+    UnknownDefault(ArgumentSpot),
+    /// `register_shutdown_function` with a name that is none of its own.
+    ExtraNames(&'static str),
     /// An operation on the value failed.
     OperationFailed(OperationFailure),
 }
@@ -3462,12 +4007,17 @@ impl FunctionFailure<'_> {
             | FunctionFailure::NoFunctionContext(_)
             | FunctionFailure::UndefinedConstant(_)
             | FunctionFailure::ArrayCallback(FindKind::VariableCall, _)
+            | FunctionFailure::UnknownParameter(_)
+            | FunctionFailure::RepeatedParameter(_)
             | FunctionFailure::ClassConstant(_) => Some(ThrownClass::Error),
             FunctionFailure::NoCallback(_)
             | FunctionFailure::ArrayCallback(..)
             | FunctionFailure::MissingCallback(..)
             | FunctionFailure::MissingClass(..) => Some(ThrownClass::TypeError),
-            FunctionFailure::WrongCount(..) => Some(ThrownClass::ArgumentCountError),
+            FunctionFailure::WrongCount(..)
+            | FunctionFailure::ArgumentMissing(_)
+            | FunctionFailure::UnknownDefault(_)
+            | FunctionFailure::ExtraNames(_) => Some(ThrownClass::ArgumentCountError),
             FunctionFailure::PositionBelowZero
             | FunctionFailure::PositionPastEnd
             | FunctionFailure::ClassConstantDefined
@@ -3536,12 +4086,40 @@ impl FunctionFailure<'_> {
                 message_writer,
                 "{function_name}() expects {expected_text}, {given_count} given"
             ),
+            FunctionFailure::UnknownParameter(parameter_name) => {
+                message_writer.write_str("Unknown named parameter $")?;
+                write_lossy_text(parameter_name, message_writer)
+            }
+            FunctionFailure::RepeatedParameter(parameter_name) => {
+                message_writer.write_str("Named parameter $")?;
+                write_lossy_text(parameter_name, message_writer)?;
+                message_writer.write_str(" overwrites previous argument")
+            }
+            FunctionFailure::ArgumentMissing(argument_spot) => {
+                argument_spot.write_start(message_writer)?;
+                message_writer.write_str(" not passed")
+            }
+            FunctionFailure::UnknownDefault(argument_spot) => {
+                argument_spot.write_start(message_writer)?;
+                message_writer.write_str(
+                    " must be passed explicitly, because the default value is not known",
+                )
+            }
+            FunctionFailure::ExtraNames(function_name) => write!(
+                message_writer,
+                "{function_name}() does not accept unknown named parameters"
+            ),
             FunctionFailure::MissingForm(form_text) => {
                 write!(message_writer, "{form_text} is not supported by nphp yet")
             }
             FunctionFailure::NoFunctionContext(function_name) => write!(
                 message_writer,
-                "{function_name}() must be called from a function context"
+                "{function_name}() {}",
+                if function_name == "func_get_arg" {
+                    "cannot be called from the global scope"
+                } else {
+                    "must be called from a function context"
+                }
             ),
             FunctionFailure::PositionBelowZero => message_writer.write_str(
                 "func_get_arg(): Argument #1 ($position) must be greater than or equal to 0",
@@ -3909,6 +4487,10 @@ pub fn find_named_function<'name>(
             Err(FunctionFailure::MissingCallback(name_bytes, find_kind))
         }
         (None, _) => Ok(None),
+        // It exists in PHP: a script that asks must not declare its own.
+        (Some(MISSING_FUNCTION), FindKind::ExistsCheck | FindKind::CallableCheck) => {
+            Ok(Some(MISSING_FUNCTION))
+        }
         (Some(MISSING_FUNCTION), _) => Err(FunctionFailure::MissingFunction(bare_name)),
         (
             Some(function_number),
@@ -4139,7 +4721,7 @@ pub fn count_items(
             OperationFailure::UnsupportedArgument(
                 create_spot(1, "value"),
                 "Countable|array",
-                find_type_name(counted_view),
+                find_given_name(counted_view),
             ),
         ));
     };
@@ -4150,6 +4732,19 @@ pub fn count_items(
     } as i64)
 }
 
+/// PHP's message for a parameter a call left out before one it gave.
+pub fn write_missing_argument(
+    function_name: &[u8],
+    argument_number: u32,
+    parameter_name: &[u8],
+    message_writer: &mut impl Write,
+) -> core::fmt::Result {
+    write_lossy_text(function_name, message_writer)?;
+    write!(message_writer, "(): Argument #{argument_number} ($")?;
+    write_lossy_text(parameter_name, message_writer)?;
+    message_writer.write_str(") not passed")
+}
+
 /// Whether one of nphp's own functions, called by its name, got as many
 /// values as it takes (`call_user_func` takes the name off first).
 pub fn check_own_count(
@@ -4157,6 +4752,11 @@ pub fn check_own_count(
     argument_count: u32,
 ) -> Result<(), FunctionFailure<'static>> {
     match function_number {
+        END_FUNCTION..=CURRENT_FUNCTION if argument_count != 1 => Err(FunctionFailure::WrongCount(
+            find_own_name(function_number).unwrap_or("?"),
+            "exactly 1 argument",
+            argument_count,
+        )),
         RAND_FUNCTION if argument_count == 0 => {
             Err(FunctionFailure::MissingForm("rand() with no values"))
         }

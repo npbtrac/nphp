@@ -73,7 +73,12 @@ fn main() {
         (
             "names_runtime",
             native_layout::NAMES_RUNTIME_ADDRESS,
-            &["variable_names", "function_names", "constant_names"][..],
+            &[
+                "variable_names",
+                "function_names",
+                "named_arguments",
+                "constant_names",
+            ][..],
         ),
         (
             "eval_runtime",
@@ -281,6 +286,11 @@ fn order_hot_functions() {
     // place in its page is the list's, whatever comes before the code: a
     // loop with a page's end in it takes longer (`for-loops` 3%).
     println!("cargo::rustc-link-arg-bins=-Wl,-z,separate-code");
+    // And on 64 KiB, as Linux maps a program's file 64 KiB at a time
+    // around each page that is used: where the used functions end in
+    // those 64 KiB, and so the memory a script holds, stays the same when
+    // what comes before the code grows (epic 34, story 2).
+    println!("cargo::rustc-link-arg-bins=-Wl,-z,max-page-size=65536");
     // Another C library has other functions: those it lacks are passed by.
     println!("cargo::rustc-link-arg-bins=-Wl,--no-warn-symbol-ordering");
 }

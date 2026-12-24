@@ -783,7 +783,7 @@ fn refuse_like_interpreter_mode() {
         ("<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("<?php A::b();", "the name \"A\""),
         ("<?php echo PHP_VERSION;", "the constant PHP_VERSION"),
-        ("<?php foreach ($a as $b) { }", "the keyword \"foreach\""),
+        ("<?php foreach ($a as &$b) { }", "foreach by reference"),
         (
             "<?php echo strlen(1);",
             "the function \"strlen()\" (only rand() and the functions the script declares are)",
@@ -838,6 +838,52 @@ fn refuse_like_interpreter_mode() {
         );
     }
     let _ = std::fs::remove_dir_all(&test_folder);
+}
+
+/// A compiled program with `eval` carries the piece of the runtime that
+/// reads and runs code, and stays as small as it is: where the comparison
+/// with PHP runs in CI, everything a program maps of its file counts as
+/// memory it holds, so each KiB added to that piece is a KiB of every such
+/// program's memory. `script-epic-15.php`'s program had 21 KiB of room
+/// below its limit there (10% of PHP's memory) after epic 18, story 4,
+/// which took 30.9 KiB of sorting out of the piece (maps filled by
+/// `collect`). A change that needs more room here has to find it in the
+/// piece first.
+#[test]
+fn keep_eval_program() {
+    let test_folder = create_test_folder("eval-size");
+    std::fs::write(
+        test_folder.join("eval_sum.php"),
+        "<?php\n$sum = rand(1, 10);\neval('$sum = $sum + 2;');\necho $sum > 2 ? 'ok' : 'no';\n",
+    )
+    .expect("a script");
+    let program_path = test_folder.join("eval_sum");
+    let compile_output = run_nphp_in(
+        &test_folder,
+        &[
+            "compile",
+            "eval_sum.php",
+            "-o",
+            program_path.to_str().expect("utf-8"),
+        ],
+    );
+    assert_eq!(compile_output.status.code(), Some(0));
+    let run_output = Command::new(&program_path)
+        .current_dir(&test_folder)
+        .output()
+        .expect("the program runs");
+    let program_size = std::fs::metadata(&program_path).expect("the program").len();
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert_eq!(String::from_utf8_lossy(&run_output.stdout), "ok");
+    assert!(
+        // 1,976 KiB after epic 18, story 4: the piece for `eval` is
+        // 1,492 KiB of it. Improvement 18.3 adds 57 KiB (2,033 KiB in
+        // all): the search of a large table beside the one of a small
+        // table, in each step of the interpreter that reads or writes
+        // an element (17 KiB in `run_item_quickly` alone).
+        program_size < 2_048 * 1024,
+        "the file is {program_size} bytes"
+    );
 }
 
 /// A compiled loop of random numbers stays a small program that sets aside little
@@ -895,8 +941,25 @@ fn keep_small_program() {
         // string's key found where one like it was last found, for a
         // join with a number over the string it replaces and for a
         // table of a few whole-number keys, each beside the longer way
-        // it had (2.9 KB; 223.4 KB in all).
-        program_bytes.len() < 225 * 1024,
+        // it had (2.9 KB; 223.4 KB in all). The rounds after it and
+        // epic 18, story 3 bring it to 224.5 KB; the story's changed
+        // copy written over the array a variable holds, and its lists
+        // of whole numbers compared eight places at a time, add 2.8 KB
+        // (227.3 KB in all), of which this script runs none. PHP's rules
+        // for when an array is a list, by which `$list[] = ...` takes
+        // PHP's key after elements were taken out, add 1.4 KB (228.7 KB
+        // in all).
+        // Epic 19 adds arguments by name to stack traces (4 KB), and gives
+        // the reports one copy of the code that writes their bytes, which
+        // takes 9 KB away. Epic 18, story 4 adds `foreach` and the array's
+        // own pointer, with the loop over a list of whole numbers run in
+        // one call and the pointer's quick way (4.8 KB; 230.2 KB in all),
+        // of which this script runs none. Improvement 18.3 adds a heap
+        // with four sizes of blocks for each doubling that gives the
+        // pages of large blocks back, and a table's own removal of a
+        // string key and search past its 32 recent places (1.3 KB;
+        // 231.4 KB in all), of which this script runs none.
+        program_bytes.len() < 232 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -938,7 +1001,15 @@ fn keep_small_program() {
         // Improvement 18.2's eighth round adds its routines, named above
         // (6.3 KB), which this script never runs either; its ninth
         // round adds those named above too (2.9 KB; 370.6 KB in all).
-        memory_total < 373 * 1024,
+        // Epic 18, story 3 adds its code named above (371.6 KB with
+        // the rounds before it, then 2.8 KB; 374.4 KB in all): address
+        // space again, of pages this script never reads. Epic 18, story
+        // 4 adds its code named above (377.4 KB in all), the same way.
+        // Improvement 18.3 adds its code named above (1.3 KB) and, in
+        // the program's fixed memory, the heap's 68 lists of free
+        // blocks where it had 16 and the 32 recent places of large
+        // tables (0.7 KB; 379.4 KB in all).
+        memory_total < 380 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

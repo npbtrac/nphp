@@ -318,6 +318,29 @@ fn read_changed_files_again() {
             ),
             "4015011\n201301\nFatal error: Cannot redeclare function other_one() (previously declared in ROOT/lib.php:1) in ROOT/lib.php on line 1\nStack trace:\n#0 {main}\n"
         );
+        assert_eq!(
+            run_changing_files(
+                "new-conditional-functions",
+                &[
+                    (
+                        "main.php",
+                        "<?php\ninclude 'gate1.php';\nif (true) { function early_one() { return 'early'; } }\ninclude 'lib.php';\necho help_it(4), early_one(), late_one(), \"\\n\";\nif (true) { function help_it($n) { return $n; } }\n",
+                    ),
+                    (
+                        "lib.php",
+                        "<?php if (true) { function help_it($n) { return $n * 2; } function late_one() { return 'late'; } }",
+                    ),
+                ],
+                &[|test_folder| {
+                    rewrite_file(
+                        &test_folder.join("lib.php"),
+                        "<?php\nif (!function_exists('early_one')) { function early_one() { return 'never'; } }\nif (true) { function help_it($n) { return early_one() . $n; } function late_one() { return 'later'; } }",
+                    );
+                }],
+                (is_settled, false),
+            ),
+            "early4earlylater\n\nFatal error: Cannot redeclare function help_it() (previously declared in ROOT/lib.php:3) in ROOT/main.php on line 6\nStack trace:\n#0 {main}\n"
+        );
     }
 }
 
@@ -379,8 +402,8 @@ fn refuse_what_is_not_on_the_list() {
     }
     check_refusal(
         "foreach",
-        &[("main.php", "<?php foreach ($a as $b) { }")],
-        "nphp: not supported: the keyword \"foreach\" in main.php on line 1",
+        &[("main.php", "<?php foreach ($a as &$b) { }")],
+        "nphp: not supported: foreach by reference in main.php on line 1",
     );
     check_refusal(
         "strlen",

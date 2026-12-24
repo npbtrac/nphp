@@ -11,7 +11,9 @@
 //! settings, and the limits on memory and time),
 //! `comparison/script-epic-17.php` (everything epic 17 built: the other
 //! operators, ways to give a value, strings, casts and statements),
-//! `comparison/script-epic-18.php` (what epic 18 has built of arrays) and
+//! `comparison/script-epic-18.php` (what epic 18 has built of arrays),
+//! `comparison/script-epic-19.php` (default values, and arguments given by
+//! name, to functions found by their names too) and
 //! `comparison/script-overall.php` (some of what each epic built), run
 //! by `php -n` and by nphp in both of its modes, in 3 rounds. Each round
 //! runs PHP once, then each mode. Only the averages decide: over the 3
@@ -527,6 +529,13 @@ fn compare_scripts_with_php() {
             TURN_COUNT,
         ),
         (
+            "script-epic-19.php",
+            ScriptPart::WholeScript,
+            "",
+            "script-epic-19.php",
+            TURN_COUNT,
+        ),
+        (
             "script-overall.php",
             ScriptPart::WholeScript,
             "",
@@ -537,8 +546,11 @@ fn compare_scripts_with_php() {
         let script_text =
             std::fs::read_to_string(comparison_folder.join(source_name)).expect("the script");
         if expected_count == TURN_COUNT {
+            // In one loop, or in 10,000 passes over a list of 100 values.
             assert!(
-                script_text.contains("$turn_index < 1000000;"),
+                script_text.contains("$turn_index < 1000000;")
+                    || (script_text.contains("$pass_index < 10000;")
+                        && script_text.contains("$item_index < 100;")),
                 "{source_name}: a million turns"
             );
         }

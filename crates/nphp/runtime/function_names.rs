@@ -6,10 +6,13 @@
 //! nphp writes a table of the script's functions in the program's
 //! constant data: how many, then for each its name in lower case (where
 //! its bytes are from the table's start, and their length), its number,
-//! and whether it is on from the start (bit 0); the names' bytes follow.
+//! whether it is on from the start (bit 0), and where its record is; the
+//! names' bytes follow, then the records ([`FunctionRecord`]).
 //! A function of an included file is on once its switch, a byte of the
 //! program's memory, is. nphp's own functions and PHP's other names are
-//! known here.
+//! known here. One declared inside an `if`, a loop or a function is on
+//! once its declaration ran ([`nphp_declare_function`]): a name with
+//! several declarations has an entry for each, and at most one is on.
 //!
 //! A function that asks for its call's values has two hidden cells after
 //! its temporary values: how many values the call gave, then a list of
@@ -26,7 +29,7 @@ use crate::error_handlers::{
     call_level_handler, create_handler_state, find_handler_state, find_level_handler,
 };
 use crate::native_layout::{
-    ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
+    ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_PLACE_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
     NULL_TAG, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
@@ -43,12 +46,12 @@ use crate::program_settings::{
 };
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
-    FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_stop_kind,
+    FATAL_KIND, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_stop_kind,
     keep_message, keep_message_bytes, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
     write_failure, write_stop,
 };
 use crate::value_rules::{
-    ArgumentSpot, CALLABLE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, SIZE_FUNCTION, count_items,
+    ArgumentSpot, CALLABLE_FUNCTION, PointerUse, CONSTANT_FUNCTION, COUNT_FUNCTION, SIZE_FUNCTION, count_items,
     refuse_array_argument, CallFailure, DEFINE_FUNCTION,
     CONFIG_VALUE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, EXIT_FUNCTION, ExitRequest,
     convert_exit_argument, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
@@ -72,12 +75,11 @@ use crate::value_rules::{
 const PHP_FUNCTION_NAMES: &str = include_str!("../src/php_function_names.txt");
 /// More bytes than the longest name of PHP's functions has.
 const MAX_PHP_NAME_LENGTH: usize = 64;
-/// The bytes before a function table's entries: how many, and where the
-/// places start.
-const TABLE_HEADER_SIZE: usize = 8;
+/// The bytes before a function table's entries: how many.
+const TABLE_HEADER_SIZE: usize = 4;
 /// A function table's entry: the name's offset and length, the
-/// function's number, its flags.
-const TABLE_ENTRY_SIZE: usize = 16;
+/// function's number, its flags, its record's offset.
+const TABLE_ENTRY_SIZE: usize = 20;
 /// The flag of a function that is on from the start.
 const ALWAYS_ON_FLAG: u32 = 1;
 /// The places of a new list of a call's extra values.
@@ -90,6 +92,18 @@ pub type EvalFindRoutine = unsafe extern "C" fn(*const u8, u64) -> i64;
 /// `eval` declared (by the number it found) with these values, and puts
 /// what it gives in the last cell: 0, or the length of a message.
 pub type EvalCallRoutine = unsafe extern "C" fn(u64, *const ValueCell, u64, *mut ValueCell) -> u64;
+
+/// Where a function code from `eval` declared is declared: the bytes of
+/// its code's path, which stay, and the line.
+#[repr(C)]
+pub struct EvalPlace {
+    pub path_start: *const u8,
+    pub path_length: u64,
+    pub declared_line: u64,
+}
+/// The routine of the piece for `eval` that gives the [`EvalPlace`] of a
+/// function code from `eval` declared, by its name (any case).
+pub type EvalPlaceRoutine = unsafe extern "C" fn(*const u8, u64, *mut EvalPlace);
 
 /// Two numbers given back at once, in rax and rdx.
 #[repr(C)]
@@ -173,6 +187,77 @@ pub unsafe extern "C" fn nphp_find_function(
             second_number: 0,
         },
     }
+}
+
+/// Runs a declaration of a function whose name something else can have:
+/// switches the function `function_index` on and gives 0, or gives the
+/// length of PHP's message when the name is taken.
+///
+/// # Safety
+/// `name_start` is the function's name, `name_length` bytes, as its
+/// declaration writes it; the table and switches are the program's, and
+/// the function is one of the table, or has a name of PHP's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_declare_function(
+    name_start: *const u8,
+    name_length: u64,
+    function_table: *const u8,
+    switch_base: *mut u8,
+    function_index: u64,
+) -> u64 {
+    // Safety: the emitted code passes a name of its constant data with its length.
+    let function_name = unsafe { core::slice::from_raw_parts(name_start, name_length as usize) };
+    // Safety: the table and switches are the program's, as the caller promises.
+    let found_number = unsafe { find_switched_function(function_name, function_table, switch_base) };
+    let Some(found_number) = found_number else {
+        // Safety: the program has a switch for each of its functions.
+        unsafe { *switch_base.add(function_index as usize) = 1 };
+        return 0;
+    };
+    write_stop(FATAL_KIND, |message_writer| {
+        message_writer.write_str("Cannot redeclare function ")?;
+        message_writer.write_bytes(function_name)?;
+        message_writer.write_str("()")?;
+        let declared_line = if found_number >= EVAL_FUNCTION_BASE {
+            let mut eval_place = EvalPlace {
+                path_start: core::ptr::null(),
+                path_length: 0,
+                declared_line: 0,
+            };
+            // Safety: the piece for `eval` found the function, so it wrote
+            // this field too, with a routine of this type, which gives the
+            // place of any function it found.
+            unsafe {
+                let place_routine: EvalPlaceRoutine =
+                    core::mem::transmute(*(EVAL_PLACE_ADDRESS as *const u64));
+                place_routine(name_start, name_length, &raw mut eval_place);
+            }
+            if eval_place.path_start.is_null() {
+                return Ok(());
+            }
+            message_writer.write_str(" (previously declared in ")?;
+            // Safety: the routine gave the path's bytes, which stay.
+            message_writer.write_bytes(unsafe {
+                core::slice::from_raw_parts(eval_place.path_start, eval_place.path_length as usize)
+            })?;
+            eval_place.declared_line
+        } else {
+            // Safety: the table is the program's.
+            let table_place = unsafe { find_table_place(function_table, found_number) };
+            // One of PHP's own is declared nowhere.
+            let Some((part_bytes, declared_line)) = table_place else {
+                return Ok(());
+            };
+            message_writer.write_str(" (previously declared in ")?;
+            let mut write_result = Ok(());
+            crate::site_places::visit_site_path(part_bytes, |path_piece| {
+                write_result = write_result.and_then(|()| message_writer.write_bytes(path_piece));
+            });
+            write_result?;
+            u64::from(declared_line)
+        };
+        write!(message_writer, ":{declared_line})")
+    })
 }
 
 /// The length of the message of `function_exists([...])`.
@@ -732,6 +817,33 @@ unsafe fn resolve_own_call(
             }
             call_state.argument_cells = bound_items[0] as u64;
             call_state.argument_count = bound_items[1] as u64;
+        }
+        function_number if let Some(pointer_use) = PointerUse::find_use(function_number) => {
+            // A call of the script's own is compiled another way: this one
+            // is by `call_user_func`, which gives a copy.
+            if pointer_use.is_moving() {
+                crate::value_cells::keep_message(E_WARNING, |message_writer| {
+                    pointer_use.write_value_warning(message_writer)
+                });
+            }
+            // Safety: check_own_count gives it 1 value; the array stays
+            // the cell's, and one use more is this function's.
+            unsafe {
+                if crate::value_cells::read_tag(argument_cells) != ARRAY_TAG {
+                    return crate::pointer_uses::refuse_pointer_value(
+                        pointer_use,
+                        &*(argument_cells as *const crate::array_items::ItemValue),
+                    );
+                }
+                let mut own_array =
+                    crate::array_blocks::ArrayView::from_address((*argument_cells).cell_payload).share_array();
+                if let Err(array_failure) = own_array.move_pointer(pointer_use) {
+                    return crate::value_cells::write_failure(array_failure.into());
+                }
+                let pointed_cell =
+                    crate::pointer_uses::read_pointed_item(own_array.find_view(), pointer_use).into_cell();
+                give_value(call_state, pointed_cell.cell_payload, pointed_cell.cell_tag as u8);
+            }
         }
         COUNT_FUNCTION | SIZE_FUNCTION => {
             // Safety: check_own_count gives `count` 1 or 2 values.
@@ -1714,42 +1826,6 @@ pub unsafe extern "C" fn nphp_write_call_failure(
     })
 }
 
-/// Writes the message of a call by name with too few values for its
-/// function's parameters, PHP's ArgumentCountError
-/// ([`FEW_ARGUMENTS_KIND`]): the values are the `argument_count` cells
-/// at `argument_cells`, `declared_record` where the function is
-/// declared. Gives its length.
-///
-/// # Safety
-/// `name_bytes` is the function's name, `name_length` bytes; the cells
-/// have values; the record is one nphp wrote.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nphp_write_few_arguments(
-    name_bytes: *const u8,
-    name_length: u64,
-    argument_cells: *const ValueCell,
-    argument_count: u64,
-    parameter_count: u64,
-    declared_record: u64,
-) -> u64 {
-    // Safety: the emitted code passes a name of its constant data with its length.
-    let function_name = unsafe { core::slice::from_raw_parts(name_bytes, name_length as usize) };
-    write_stop(FEW_ARGUMENTS_KIND, |message_writer| {
-        message_writer.write_str("Too few arguments to function ")?;
-        crate::php_messages::write_lossy_path(function_name, message_writer)?;
-        write!(message_writer, "(), {argument_count} passed in ")?;
-        message_writer.write_bytes(&[STOP_PLACE_MARK])?;
-        write!(message_writer, " and exactly {parameter_count} expected")?;
-        message_writer.write_bytes(&[0])?;
-        let argument_views = (0..argument_count as usize)
-            // Safety: the call's `argument_count` cells have values.
-            .map(|argument_index| unsafe { view_cell(argument_cells.add(argument_index)) });
-        crate::php_messages::write_call_frame(function_name, argument_views, message_writer)?;
-        message_writer.write_bytes(&[0])?;
-        message_writer.write_bytes(&declared_record.to_le_bytes())
-    })
-}
-
 /// The longest name [`nphp_check_joined_name`] puts together on the
 /// stack.
 const JOINED_NAME_SIZE: usize = 64;
@@ -1759,9 +1835,8 @@ const JOINED_NAME_SIZE: usize = 64;
 /// stack, with no string made, and looked for as [`find_function`] does.
 /// 0 or 1, whether such a function can be called; 2, with nothing done,
 /// when the right side is not a whole number or a string, the name doesn't
-/// fit, starts with `\`, has a `:`, or is one of PHP's functions nphp
-/// doesn't have: the join and the check then run as written, with their
-/// messages.
+/// fit, starts with `\` or has a `:`: the join and the check then run as
+/// written, with their messages.
 ///
 /// # Safety
 /// `right_cell` is a cell with a value; `left_bytes` is `left_length`
@@ -1820,7 +1895,6 @@ pub unsafe extern "C" fn nphp_check_joined_name(
     // Safety: the table and switches are the program's, as the caller promises.
     match unsafe { find_switched_function(name_bytes, function_table, switch_base) } {
         None => 0,
-        Some(MISSING_FUNCTION) => 2,
         Some(function_number) => {
             if is_kept {
                 // Safety: as above.
@@ -2072,6 +2146,16 @@ unsafe fn find_looked_function(
         |bare_name| unsafe { find_switched_function(bare_name, function_table, switch_base) },
         notice_list,
     )
+    .and_then(|found_number| {
+        match found_number.and_then(PointerUse::find_use) {
+            Some(pointer_use)
+                if find_kind == FindKind::VariableCall && pointer_use.is_moving() =>
+            {
+                Err(pointer_use.refuse_dynamic_call())
+            }
+            _ => Ok(found_number),
+        }
+    })
     .map_err(|function_failure| {
         let message_length = write_function_failure(function_failure);
         match function_failure {
@@ -2083,6 +2167,25 @@ unsafe fn find_looked_function(
             _ => message_length,
         }
     })
+}
+
+/// The number of the function a call names, or the length of the message
+/// of why it can't be called.
+///
+/// # Safety
+/// As [`find_function`]'s, for a call's `find_kind`.
+pub(crate) unsafe fn find_function_number(
+    name_view: ValueView<'_>,
+    find_kind: FindKind,
+    function_table: *const u8,
+    switch_base: *const u8,
+    notice_list: &NoticeList,
+) -> Result<i64, u64> {
+    // Safety: as this function's contract.
+    let found_result =
+        unsafe { find_function(name_view, find_kind, function_table, switch_base, notice_list) };
+    // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
+    found_result.map(|found_number| found_number.expect("a call finds a function"))
 }
 
 /// The number of a function the script can call now, by its name as
@@ -2168,7 +2271,10 @@ pub(crate) unsafe fn find_table_function(
         let is_on = function_flags & ALWAYS_ON_FLAG != 0
             // Safety: the program has a switch for each function of its table.
             || unsafe { *switch_base.add(function_index as usize) } != 0;
-        return is_on.then_some(i64::from(function_index));
+        if is_on {
+            return Some(i64::from(function_index));
+        }
+        // Another declaration of the name may be on.
     }
     None
 }
@@ -2182,20 +2288,86 @@ pub(crate) unsafe fn find_table_place(
     function_table: *const u8,
     function_number: i64,
 ) -> Option<(&'static [u8], u32)> {
-    let function_count = read_table_number(function_table, 0) as usize;
-    let mut place_offset = read_table_number(function_table, 4) as usize;
-    for entry_index in 0..function_count {
-        let entry_offset = TABLE_HEADER_SIZE + entry_index * TABLE_ENTRY_SIZE;
-        let declared_line = read_table_number(function_table, place_offset);
-        let part_length = read_table_number(function_table, place_offset + 4) as usize;
-        if i64::from(read_table_number(function_table, entry_offset + 8)) == function_number {
-            // Safety: the table nphp wrote has the place's bytes after its line and length.
-            let part_bytes = unsafe {
-                core::slice::from_raw_parts(function_table.add(place_offset + 8), part_length)
+    // Safety: as this function's contract.
+    let function_record = unsafe { find_function_record(function_table, function_number)? };
+    Some((function_record.site_part, function_record.declared_line))
+}
+
+/// What a function table says of a function besides its name in lower
+/// case.
+pub(crate) struct FunctionRecord {
+    pub(crate) declared_line: u32,
+    /// Its file's part below the site's root.
+    pub(crate) site_part: &'static [u8],
+    pub(crate) function_name: &'static [u8],
+    pub(crate) parameter_count: u32,
+    /// How many of its parameters have no default value.
+    pub(crate) required_count: u32,
+    /// For each parameter, its line, its name's length and its name.
+    parameter_bytes: *const u8,
+}
+
+impl FunctionRecord {
+    /// The line and the name of each parameter.
+    pub(crate) fn list_parameters(&self) -> impl Iterator<Item = (u32, &'static [u8])> {
+        let mut parameter_offset = 0;
+        let parameter_bytes = self.parameter_bytes;
+        (0..self.parameter_count).map(move |_| {
+            let line_number = read_table_number(parameter_bytes, parameter_offset);
+            let name_length = read_table_number(parameter_bytes, parameter_offset + 4) as usize;
+            // Safety: the table nphp wrote has the name's bytes after its
+            // line and length.
+            let name_bytes = unsafe {
+                core::slice::from_raw_parts(parameter_bytes.add(parameter_offset + 8), name_length)
             };
-            return Some((part_bytes, declared_line));
+            parameter_offset += 8 + name_length;
+            (line_number, name_bytes)
+        })
+    }
+}
+
+/// The record of the function of `function_number`.
+///
+/// # Safety
+/// The table is one nphp wrote.
+pub(crate) unsafe fn find_function_record(
+    function_table: *const u8,
+    function_number: i64,
+) -> Option<FunctionRecord> {
+    // The entries are in the order of the functions' numbers: a search
+    // that halves them.
+    let (mut first_entry, mut end_entry) = (0, read_table_number(function_table, 0) as usize);
+    while first_entry < end_entry {
+        let entry_index = (first_entry + end_entry) / 2;
+        let entry_offset = TABLE_HEADER_SIZE + entry_index * TABLE_ENTRY_SIZE;
+        let entry_number = i64::from(read_table_number(function_table, entry_offset + 8));
+        if entry_number < function_number {
+            first_entry = entry_index + 1;
+            continue;
         }
-        place_offset += 8 + part_length;
+        if entry_number > function_number {
+            end_entry = entry_index;
+            continue;
+        }
+        let record_offset = read_table_number(function_table, entry_offset + 16) as usize;
+        let read_field = |field_index: usize| {
+            read_table_number(function_table, record_offset + 4 * field_index)
+        };
+        let part_length = read_field(1) as usize;
+        let name_length = read_field(2) as usize;
+        // Safety: the table nphp wrote has the part's bytes, the name's
+        // and the parameters' after the record's 5 numbers.
+        return Some(unsafe {
+            let part_start = function_table.add(record_offset + 20);
+            FunctionRecord {
+                declared_line: read_field(0),
+                site_part: core::slice::from_raw_parts(part_start, part_length),
+                function_name: core::slice::from_raw_parts(part_start.add(part_length), name_length),
+                parameter_count: read_field(3),
+                required_count: read_field(4),
+                parameter_bytes: part_start.add(part_length + name_length),
+            }
+        });
     }
     None
 }

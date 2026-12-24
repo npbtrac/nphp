@@ -10,16 +10,19 @@
 
 use super::*;
 use crate::array_blocks::{
-    ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, BLOCK_FORM_OFFSET, ELEMENT_COUNT_OFFSET,
-    MOST_HINTED_PLACES, NEXT_KEY_BITS, NEXT_KEY_OFFSET, ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
+    ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, ArrayValue, BLOCK_FORM_OFFSET, ELEMENT_COUNT_OFFSET,
+    KEY_MARKS_OFFSET, MOST_HINTED_PLACES, MOST_KEPT_ROOM, NEXT_KEY_BITS, NEXT_KEY_OFFSET,
+    NO_NEXT_KEY, POINTER_PLACE_OFFSET, ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
-use crate::native_layout::{NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_SIZE_OFFSET};
-use crate::value_rules::{OffsetReadKind, StepDirection, find_text_key};
+use crate::native_layout::{
+    NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_SIZE_OFFSET, WALK_ADDS_KEY, WALK_STEPS_DOWN,
+};
+use crate::value_rules::{OffsetReadKind, PointerUse, StepDirection, find_text_key};
 
 /// `mov r64, [base + disp8]` and the like, for
 /// [`CodeAssembler::emit_base_operation`].
-const LOAD_WORD: &[u8] = &[0x48, 0x8B];
+pub(super) const LOAD_WORD: &[u8] = &[0x48, 0x8B];
 const STORE_WORD: &[u8] = &[0x48, 0x89];
 const LOAD_HALF: &[u8] = &[0x8B];
 const COMPARE_HALF: &[u8] = &[0x3B];
@@ -29,7 +32,7 @@ const STEP_HALF: &[u8] = &[0xFF];
 const CONSTANT_BYTE: &[u8] = &[0x80];
 const CONSTANT_HALF: &[u8] = &[0x83];
 const CONSTANT_WORD: &[u8] = &[0x48, 0x83];
-const COMPARE_WORD: &[u8] = &[0x48, 0x3B];
+pub(super) const COMPARE_WORD: &[u8] = &[0x48, 0x3B];
 const LOAD_ADDRESS: &[u8] = &[0x48, 0x8D];
 /// `mov qword [base + offset], imm32`, with the operation number 0.
 const CONSTANT_STORE: &[u8] = &[0x48, 0xC7];
@@ -44,6 +47,10 @@ const MOST_WRITTEN_PLACE: i64 = 1 << 24;
 /// next one made there ([`NativeCompiler::emit_item_store`]): the two
 /// smallest sizes of blocks.
 const SWAPPED_BLOCK_SIZE: u8 = 64;
+/// The most values of a list that [`NativeCompiler::emit_list_refill`]
+/// writes itself, and the most it looks at to let go of them.
+const MOST_WRITTEN_VALUES: usize = 4;
+const MOST_SCANNED_VALUES: u8 = 16;
 
 /// A loop whose turn is one step on a list, as
 /// `for (...; $key < <limit>; $key++) { $list[] = $other + $key; }` or
@@ -184,6 +191,133 @@ impl ListTurns {
             slot_offsets,
             limit_number,
             end_index: step_index + 2,
+        })
+    }
+}
+
+/// `foreach ($list as $key => $value) { $total += $value; }`: its usual
+/// turns are the runtime's, at once ([`NativeCompiler::emit_walk_turns`]).
+/// The body may add the key instead, step a counter by one first, or
+/// begin with `if ($value < $limit) { break; }`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WalkTurns {
+    list_slot: u32,
+    /// Where the value, the key, the total and the counter are, each as
+    /// its distance in slots from the list, 16 bits each; 0 for a key or
+    /// a counter there is none of.
+    slot_offsets: u64,
+    /// The limit's distance in its lowest 16 bits, 0 for none, then
+    /// [`WALK_ADDS_KEY`] and [`WALK_STEPS_DOWN`].
+    turn_shape: u64,
+    /// The instruction after the loop.
+    pub(super) end_index: usize,
+}
+
+impl WalkTurns {
+    /// The loop whose [`CodeInstruction::WalkNext`] is at `walk_index`,
+    /// when it is such a one.
+    pub(super) fn find_turns(
+        instruction_items: &[CodeInstruction],
+        walk_index: usize,
+    ) -> Option<WalkTurns> {
+        let CodeInstruction::WalkNext {
+            list_slot,
+            value_slot,
+            key_slot,
+            target_index,
+        } = *instruction_items.get(walk_index)?
+        else {
+            return None;
+        };
+        let body_index = target_index as usize;
+        let add_index = walk_index.checked_sub(1)?;
+        let CodeInstruction::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::AddOperator,
+            target_slot: total_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } = *instruction_items.get(add_index)?
+        else {
+            return None;
+        };
+        let added_slot = match (left_slot == total_slot, right_slot == total_slot) {
+            (true, false) => right_slot,
+            (false, true) => left_slot,
+            _ => return None,
+        };
+        let adds_key = added_slot == key_slot && key_slot != NO_RESULT_SLOT;
+        if !adds_key && added_slot != value_slot {
+            return None;
+        }
+        let (count_slot, limit_slot, steps_down) =
+            match *instruction_items.get(body_index..add_index)? {
+                [] => (None, None, false),
+                [
+                    CodeInstruction::StepSlot {
+                        variable_slot,
+                        step_direction,
+                    },
+                ] => (
+                    Some(variable_slot),
+                    None,
+                    step_direction == StepDirection::StepDown,
+                ),
+                // `if ($value < $limit) { break; }`.
+                [
+                    CodeInstruction::JumpIfCompare {
+                        comparison_operator: ComparisonOperator::IsLess,
+                        jump_when: false,
+                        left_operand: ValueOperand::SlotValue(compared_slot),
+                        right_operand: ValueOperand::SlotValue(limit_slot),
+                        target_index: other_index,
+                    },
+                    CodeInstruction::JumpTo {
+                        target_index: left_index,
+                    },
+                ] if compared_slot == value_slot
+                    && other_index as usize == add_index
+                    && left_index as usize == walk_index + 1 =>
+                {
+                    (None, Some(limit_slot), false)
+                }
+                _ => return None,
+            };
+        // Each of them is another slot.
+        let mut named_slots = vec![list_slot, list_slot.checked_add(1)?, value_slot, total_slot];
+        named_slots.extend([count_slot, limit_slot].into_iter().flatten());
+        if key_slot != NO_RESULT_SLOT {
+            named_slots.push(key_slot);
+        }
+        let is_apart = named_slots
+            .iter()
+            .enumerate()
+            .all(|(slot_place, named_slot)| !named_slots[..slot_place].contains(named_slot));
+        if !is_apart {
+            return None;
+        }
+        let find_offset = |named_slot: Option<u32>| match named_slot {
+            Some(named_slot) => i16::try_from(i64::from(named_slot) - i64::from(list_slot))
+                .ok()
+                .map(|slot_offset| u64::from(slot_offset as u16)),
+            None => Some(0),
+        };
+        let shown_key = (key_slot != NO_RESULT_SLOT).then_some(key_slot);
+        let slot_offsets = find_offset(Some(value_slot))?
+            | find_offset(shown_key)? << 16
+            | find_offset(Some(total_slot))? << 32
+            | find_offset(count_slot)? << 48;
+        let mut turn_shape = find_offset(limit_slot)?;
+        if adds_key {
+            turn_shape |= WALK_ADDS_KEY;
+        }
+        if steps_down {
+            turn_shape |= WALK_STEPS_DOWN;
+        }
+        Some(WalkTurns {
+            list_slot,
+            slot_offsets,
+            turn_shape,
+            end_index: walk_index + 1,
         })
     }
 }
@@ -526,7 +660,7 @@ impl NativeCompiler<'_> {
                 ArithmeticOperator::AddOperator | ArithmeticOperator::SubtractOperator
             ),
             PathAction::RemoveItem => !gives_result,
-            PathAction::JoinText => false,
+            PathAction::JoinText | PathAction::MovePointer(_) => false,
         };
         let (last_key, outer_keys) = key_items.split_last()?;
         if !is_known || (last_key.is_none() && path_action != PathAction::StoreValue) {
@@ -649,10 +783,11 @@ impl NativeCompiler<'_> {
     /// and rdi are used; rax and rdx are as they were.
     pub(super) fn emit_refill_look(
         &mut self,
-        (place_count, is_list): (u32, bool),
+        (place_count, list_marks): (u32, Option<u8>),
         (filled_places, swapped_places): (u64, u64),
         call_label: CodeLabel,
     ) {
+        let is_list = list_marks.is_some();
         let assembler = &mut self.code_assembler;
         let item_field =
             |place_index: u32| ARRAY_HEADER_SIZE as u32 + ARRAY_ITEM_SIZE as u32 * place_index;
@@ -662,14 +797,22 @@ impl NativeCompiler<'_> {
         emit_block_operation(assembler, CONSTANT_HALF, COMPARE_NUMBER, RDX_REGISTER, 0);
         assembler.emit_bytes(&[1]);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
-        emit_block_operation(
-            assembler,
-            CONSTANT_BYTE,
-            COMPARE_NUMBER,
-            RDX_REGISTER,
-            BLOCK_FORM_OFFSET as u32,
-        );
-        assembler.emit_bytes(&[if is_list { LIST_FORM } else { WRITTEN_FORM }]);
+        if let Some(list_marks) = list_marks {
+            // A list's kind, form and marks, which hold the room PHP has
+            // for it: those of the written one.
+            const _: () = assert!(BLOCK_FORM_OFFSET == 5);
+            // cmp dword [rdx+4], imm32
+            assembler.emit_bytes(&[0x81, 0x7A, 0x04, ARRAY_KIND, LIST_FORM, list_marks, 0]);
+        } else {
+            emit_block_operation(
+                assembler,
+                CONSTANT_BYTE,
+                COMPARE_NUMBER,
+                RDX_REGISTER,
+                BLOCK_FORM_OFFSET as u32,
+            );
+            assembler.emit_bytes(&[WRITTEN_FORM]);
+        }
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
         // Its counts, its room and pointer, its next key; a table's keys
         // and their hashes, two at a time.
@@ -796,6 +939,105 @@ impl NativeCompiler<'_> {
             _ => emit_value_store(&mut self.code_assembler),
         }
         general_label
+    }
+
+    /// The next turn of a `foreach` ([`CodeInstruction::WalkNext`]): the
+    /// value and the key in their slots, then on to `body_label`; past the
+    /// last element, on to the next instruction.
+    pub(super) fn emit_walk_step(
+        &mut self,
+        [list_slot, value_slot, key_slot]: [u32; 3],
+        body_label: CodeLabel,
+    ) {
+        let slot_base = self.slot_base;
+        let list_field = find_cell_field(slot_base, list_slot);
+        let place_field = find_cell_field(slot_base, list_slot + 1);
+        let assembler = &mut self.code_assembler;
+        let look_label = assembler.create_label();
+        let end_label = assembler.create_label();
+        // The slot has an array since the loop started.
+        assembler.emit_load_memory(RAX_REGISTER, list_field);
+        assembler.place_label(look_label);
+        assembler.emit_load_memory(RCX_REGISTER, place_field);
+        assembler.emit_base_operation(
+            COMPARE_HALF,
+            RCX_REGISTER,
+            RAX_REGISTER,
+            USED_COUNT_OFFSET as u8,
+        );
+        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, end_label);
+        assembler.emit_step_memory(place_field, false);
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+        assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x08, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rcx+32]
+        // A place whose element was taken out.
+        emit_tag_compare(assembler, RDX_REGISTER, UNSET_TAG);
+        assembler.emit_jump_if(EQUAL_CONDITION, look_label);
+        let ready_label = assembler.create_label();
+        assembler.emit_base_operation(LOAD_WORD, RCX_REGISTER, RDX_REGISTER, TAG_OFFSET);
+        assembler.emit_base_operation(LOAD_WORD, RAX_REGISTER, RDX_REGISTER, 0);
+        emit_block_use(assembler, ready_label, None);
+        self.emit_pair_release(value_slot, (RAX_REGISTER, RCX_REGISTER));
+        let assembler = &mut self.code_assembler;
+        assembler.emit_store_memory(find_cell_field(slot_base, value_slot), RAX_REGISTER);
+        assembler.emit_store_memory(find_tag_field(slot_base, value_slot), RCX_REGISTER);
+        if key_slot != NO_RESULT_SLOT {
+            let table_label = assembler.create_label();
+            assembler.emit_load_memory(RAX_REGISTER, list_field);
+            emit_form_compare(assembler);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, table_label);
+            assembler.emit_load_memory(RAX_REGISTER, place_field);
+            assembler.emit_bytes(&[0x48, 0xFF, 0xC8]); // dec rax
+            assembler.begin_cold_code();
+            assembler.place_label(table_label);
+            self.emit_table_key(place_field);
+            self.emit_pair_release(key_slot, (RAX_REGISTER, RCX_REGISTER));
+            let assembler = &mut self.code_assembler;
+            assembler.emit_store_memory(find_cell_field(slot_base, key_slot), RAX_REGISTER);
+            assembler.emit_store_memory(find_tag_field(slot_base, key_slot), RCX_REGISTER);
+            assembler.emit_jump(body_label);
+            assembler.end_cold_code();
+            self.emit_store_slot(key_slot, RAX_REGISTER);
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_jump(body_label);
+        assembler.place_label(end_label);
+    }
+
+    /// rax = the key of the element before the place in `place_field`, of
+    /// the table rax points at, and rcx = its type: a whole number, or a
+    /// string, of which this is one use more.
+    fn emit_table_key(&mut self, place_field: u32) {
+        let assembler = &mut self.code_assembler;
+        let number_label = assembler.create_label();
+        let ready_label = assembler.create_label();
+        let room_offset = ROOM_COUNT_OFFSET as u8;
+        // The keys follow the room for the values, 8 bytes each, and the
+        // hashes the room for the keys, 4 bytes each.
+        const _: () = assert!(ARRAY_HEADER_SIZE == 32 && ARRAY_ITEM_SIZE == 16);
+        assembler.emit_base_operation(LOAD_HALF, RCX_REGISTER, RAX_REGISTER, room_offset);
+        assembler.emit_load_memory(RDX_REGISTER, place_field);
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+        assembler.emit_bytes(&[0x48, 0x01, 0xC1]); // add rcx, rax
+        assembler.emit_bytes(&[0x48, 0x8B, 0x74, 0xD1, 0x18]); // mov rsi, [rcx+rdx*8+24]
+        assembler.emit_bytes(&[0x8B, 0x78, room_offset]); // mov edi, [rax+disp8]
+        assembler.emit_bytes(&[0x48, 0x8D, 0x0C, 0xF9]); // lea rcx, [rcx+rdi*8]
+        assembler.emit_bytes(&[0x8B, 0x4C, 0x91, 0x1C]); // mov ecx, [rcx+rdx*4+28]
+        assembler.emit_bytes(&[0x48, 0x89, 0xF0]); // mov rax, rsi
+        // A string's hash has its highest bit set; the key 0 is no block.
+        assembler.emit_bytes(&[0x85, 0xC9]); // test ecx, ecx
+        assembler.emit_jump_if(NOT_SIGN_CONDITION, number_label);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, number_label);
+        assembler.emit_load_constant(RCX_REGISTER, i64::from(TEXT_TAG));
+        const _: () = assert!(STATIC_COUNT == u64::MAX);
+        assembler.emit_base_operation(CONSTANT_WORD, COMPARE_NUMBER, RAX_REGISTER, 0);
+        assembler.emit_bytes(&[0xFF]);
+        assembler.emit_jump_if(EQUAL_CONDITION, ready_label);
+        assembler.emit_base_operation(STEP_WORD, STEP_NUMBER, RAX_REGISTER, 0);
+        assembler.emit_jump(ready_label);
+        assembler.place_label(number_label);
+        assembler.emit_load_constant(RCX_REGISTER, i64::from(INTEGER_TAG));
+        assembler.place_label(ready_label);
     }
 
     /// rax = the block of the array a slot has.
@@ -1126,7 +1368,10 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         let ready_label = assembler.create_label();
         assembler.emit_load_memory(RCX_REGISTER, tag_field);
-        assembler.emit_register_operation(TEST_OPCODE, RCX_REGISTER, RCX_REGISTER);
+        // A slot a call's frame starts with has a type only in its first
+        // byte, until a value is written.
+        const _: () = assert!(UNSET_TAG == 0);
+        assembler.emit_bytes(&[0x84, 0xC9]); // test cl, cl
         assembler.emit_jump_if(EQUAL_CONDITION, general_label);
         assembler.emit_load_memory(RAX_REGISTER, value_field);
         if !is_moved {
@@ -1292,6 +1537,116 @@ impl NativeCompiler<'_> {
         }
     }
 
+    /// An array written in the script copied into a slot, or a slot
+    /// emptied (`None`), when the slot holds a list of its own: the list
+    /// keeps its room ([`ArrayValue::refill_list`],
+    /// [`ArrayValue::empty_list`]). Done here for a list of few plain
+    /// values; the runtime does the others (rdi the slot's cell, rsi that
+    /// of the array written in the script). On to `done_label` then, else
+    /// to what follows.
+    ///
+    /// [`ArrayValue::refill_list`]: crate::array_blocks::ArrayValue::refill_list
+    /// [`ArrayValue::empty_list`]: crate::array_blocks::ArrayValue::empty_list
+    pub(super) fn emit_list_refill(
+        &mut self,
+        list_slot: u32,
+        written_list: Option<(&ArrayValue, u32)>,
+        done_label: CodeLabel,
+    ) {
+        let cell_field = find_cell_field(self.slot_base, list_slot);
+        let tag_field = find_tag_field(self.slot_base, list_slot);
+        let assembler = &mut self.code_assembler;
+        let other_label = assembler.create_label();
+        let call_label = assembler.create_label();
+        assembler.begin_cold_code();
+        assembler.place_label(call_label);
+        assembler.emit_load_effective(RDI_REGISTER, cell_field);
+        let routine_address = match written_list {
+            Some((_, written_cell)) => {
+                assembler.emit_load_address(RSI_REGISTER, written_cell);
+                NPHP_REFILL_LIST_ADDRESS
+            }
+            None => NPHP_EMPTY_LIST_ADDRESS,
+        };
+        assembler.emit_call_address(routine_address);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
+        assembler.emit_jump(other_label);
+        assembler.end_cold_code();
+        assembler.emit_compare_byte(tag_field, ARRAY_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+        let written_values = match written_list {
+            Some((array_value, _)) => list_plain_values(array_value),
+            None => Some(Vec::new()),
+        };
+        let Some(written_values) = written_values else {
+            assembler.emit_jump(call_label);
+            assembler.place_label(other_label);
+            return;
+        };
+        let written_count = written_values.len() as u32;
+        assembler.emit_load_memory(RAX_REGISTER, cell_field);
+        emit_own_check(assembler, call_label);
+        emit_form_compare(assembler);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+        // Room for the values, and no more than is kept.
+        let room_offset = ROOM_COUNT_OFFSET as u8;
+        assembler.emit_base_operation(LOAD_HALF, RCX_REGISTER, RAX_REGISTER, room_offset);
+        assembler.emit_bytes(&[0x83, 0xE9, written_count as u8]); // sub ecx, imm8
+        assembler.emit_bytes(&[0x83, 0xF9, (MOST_KEPT_ROOM - written_count) as u8]); // cmp ecx, imm8
+        assembler.emit_jump_if(ABOVE_CONDITION, call_label);
+        if written_count == 0 {
+            // The values it has are let go of: plain ones need nothing.
+            let value_label = assembler.create_label();
+            let emptied_label = assembler.create_label();
+            let used_offset = USED_COUNT_OFFSET as u8;
+            assembler.emit_base_operation(LOAD_HALF, RCX_REGISTER, RAX_REGISTER, used_offset);
+            assembler.emit_bytes(&[0x83, 0xF9, MOST_SCANNED_VALUES]); // cmp ecx, imm8
+            assembler.emit_jump_if(ABOVE_CONDITION, call_label);
+            assembler.emit_bytes(&[0xC1, 0xE1, 0x04]); // shl ecx, 4
+            assembler.place_label(value_label);
+            assembler.emit_bytes(&[0x83, 0xE9, ARRAY_ITEM_SIZE as u8]); // sub ecx, 16
+            assembler.emit_jump_if(BELOW_CONDITION, emptied_label);
+            // cmp byte [rax + rcx + 40], imm8
+            const FIRST_TAG_OFFSET: u8 = ARRAY_HEADER_SIZE as u8 + TAG_OFFSET;
+            assembler.emit_bytes(&[0x80, 0x7C, 0x08, FIRST_TAG_OFFSET, TEXT_TAG]);
+            assembler.emit_jump_if(BELOW_CONDITION, value_label);
+            assembler.emit_jump(call_label);
+            assembler.place_label(emptied_label);
+        } else {
+            assembler.emit_base_operation(
+                CONSTANT_HALF,
+                COMPARE_NUMBER,
+                RAX_REGISTER,
+                USED_COUNT_OFFSET as u8,
+            );
+            assembler.emit_bytes(&[0]);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+            for (place_index, &(value_tag, cell_payload)) in written_values.iter().enumerate() {
+                let item_offset = (ARRAY_HEADER_SIZE + ARRAY_ITEM_SIZE * place_index) as u8;
+                emit_word_store(assembler, item_offset, cell_payload as i64);
+                emit_word_store(assembler, item_offset + TAG_OFFSET, i64::from(value_tag));
+            }
+        }
+        // Both counts, the array's own pointer, the next key, and the room
+        // PHP has for a new array (no more kept of the old one's).
+        assembler.emit_bytes(&[0xC6, 0x40, KEY_MARKS_OFFSET as u8, 0]); // mov byte [rax+6], 0
+        const _: () = assert!(USED_COUNT_OFFSET == ELEMENT_COUNT_OFFSET + 4);
+        emit_word_store(
+            assembler,
+            ELEMENT_COUNT_OFFSET as u8,
+            i64::from(written_count) << 32 | i64::from(written_count),
+        );
+        assembler.emit_bytes(&[0xC7, 0x40, POINTER_PLACE_OFFSET as u8, 0, 0, 0, 0]); // mov dword [rax+20], 0
+        let next_key = match written_count {
+            0 => NO_NEXT_KEY,
+            _ => i64::from(written_count),
+        };
+        emit_word_store(assembler, NEXT_KEY_OFFSET as u8, next_key);
+        assembler.emit_jump(done_label);
+        assembler.place_label(other_label);
+    }
+
     /// At the head of a loop of one step on a list: the runtime does its
     /// usual turns at once, and the loop's own code the others, one at a
     /// time (the first one of a list with no room, which makes it). To
@@ -1307,12 +1662,118 @@ impl NativeCompiler<'_> {
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, end_label);
     }
 
+    /// Before the next turn of a `foreach` with a short body, when it is
+    /// its first: the runtime does its usual turns at once, and the
+    /// loop's own code the others, one at a time. To `end_label`, the
+    /// instruction after the loop, when a turn left it.
+    pub(super) fn emit_walk_turns(&mut self, walk_turns: WalkTurns, end_label: CodeLabel) {
+        let list_field = find_cell_field(self.slot_base, walk_turns.list_slot);
+        let place_field = find_cell_field(self.slot_base, walk_turns.list_slot + 1);
+        let assembler = &mut self.code_assembler;
+        let turns_label = assembler.create_label();
+        let walk_label = assembler.create_label();
+        assembler.emit_compare_memory_constant(place_field, 0);
+        assembler.emit_jump_if(EQUAL_CONDITION, turns_label);
+        assembler.begin_cold_code();
+        assembler.place_label(turns_label);
+        assembler.emit_load_effective(RDI_REGISTER, list_field);
+        assembler.emit_load_constant(RSI_REGISTER, walk_turns.slot_offsets as i64);
+        assembler.emit_load_constant(RDX_REGISTER, walk_turns.turn_shape as i64);
+        assembler.emit_call_address(NPHP_WALK_TURNS_ADDRESS);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, end_label);
+        assembler.emit_jump(walk_label);
+        assembler.end_cold_code();
+        assembler.place_label(walk_label);
+    }
+
+    /// `target = next($source)` and the others of an array's own pointer
+    /// ([`CodeInstruction::UsePointer`]) where they are quick: in an array
+    /// with an element in each of its places, whose pointer is at one of
+    /// them and stays at one, which nothing else uses when the pointer
+    /// moves, and for a value that is no string and no array (`key`: in a
+    /// list). On to the label this gives, with nothing done, for any
+    /// other, which the runtime does.
+    pub(super) fn emit_quick_pointer(
+        &mut self,
+        [target_slot, source_slot]: [u32; 2],
+        pointer_use: PointerUse,
+    ) -> CodeLabel {
+        let slot_base = self.slot_base;
+        let assembler = &mut self.code_assembler;
+        let call_label = assembler.create_label();
+        let pointer_offset = POINTER_PLACE_OFFSET as u8;
+        assembler.emit_compare_byte(find_tag_field(slot_base, source_slot), ARRAY_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+        assembler.emit_load_memory(RAX_REGISTER, find_cell_field(slot_base, source_slot));
+        assembler.emit_base_operation(
+            LOAD_HALF,
+            RCX_REGISTER,
+            RAX_REGISTER,
+            USED_COUNT_OFFSET as u8,
+        );
+        assembler.emit_base_operation(
+            COMPARE_HALF,
+            RCX_REGISTER,
+            RAX_REGISTER,
+            ELEMENT_COUNT_OFFSET as u8,
+        );
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+        assembler.emit_base_operation(LOAD_HALF, RSI_REGISTER, RAX_REGISTER, pointer_offset);
+        assembler.emit_bytes(&[0x39, 0xCE]); // cmp esi, ecx
+        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, call_label);
+        // esi = the place the pointer is at after it.
+        match pointer_use {
+            PointerUse::ReadValue | PointerUse::ReadPosition | PointerUse::ReadKey => {}
+            PointerUse::MoveNext => {
+                assembler.emit_bytes(&[0xFF, 0xC6]); // inc esi
+                assembler.emit_bytes(&[0x39, 0xCE]); // cmp esi, ecx
+                assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, call_label);
+            }
+            PointerUse::MovePrevious => {
+                assembler.emit_bytes(&[0x83, 0xEE, 0x01]); // sub esi, 1
+                assembler.emit_jump_if(BELOW_CONDITION, call_label);
+            }
+            PointerUse::MoveFirst => assembler.emit_bytes(&[0x31, 0xF6]), // xor esi, esi
+            PointerUse::MoveLast => assembler.emit_bytes(&[0x8D, 0x71, 0xFF]), // lea esi, [rcx-1]
+        }
+        if pointer_use.is_moving() {
+            emit_own_check(assembler, call_label);
+        }
+        if pointer_use == PointerUse::ReadKey {
+            emit_form_compare(assembler);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+            assembler.emit_bytes(&[0x89, 0xF0]); // mov eax, esi
+            self.emit_store_tagged(target_slot, RAX_REGISTER, INTEGER_TAG);
+            return call_label;
+        }
+        assembler.emit_bytes(&[0x89, 0xF2]); // mov edx, esi
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+        assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x10, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rdx+32]
+        assembler.emit_base_operation(LOAD_WORD, RCX_REGISTER, RDX_REGISTER, TAG_OFFSET);
+        assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, imm8
+        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, call_label);
+        if pointer_use.is_moving() {
+            assembler.emit_bytes(&[0x89, 0x70, pointer_offset]); // mov [rax+disp8], esi
+        }
+        assembler.emit_base_operation(LOAD_WORD, RAX_REGISTER, RDX_REGISTER, 0);
+        self.emit_pair_release(target_slot, (RAX_REGISTER, RCX_REGISTER));
+        let assembler = &mut self.code_assembler;
+        assembler.emit_store_memory(find_cell_field(slot_base, target_slot), RAX_REGISTER);
+        assembler.emit_store_memory(find_tag_field(slot_base, target_slot), RCX_REGISTER);
+        call_label
+    }
+
     /// `unset` of an element of the array rax points at.
     fn emit_item_removal(&mut self, item_key: ItemKey, general_label: CodeLabel) {
         self.emit_key_load(item_key, general_label);
         let assembler = &mut self.code_assembler;
         assembler.emit_register_operation(MOV_OPCODE, RDI_REGISTER, RAX_REGISTER);
         assembler.emit_call_address(NPHP_REMOVE_OWN_ITEM_ADDRESS);
+        // Not done where the array may move: the runtime does it then,
+        // with the place that holds the array.
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
     }
 
     /// `++`, `--`, `+=` and `-=` where the element at rdx and the source are
@@ -1393,6 +1854,41 @@ impl NativeCompiler<'_> {
         let payload_start = cell_offset as usize;
         let payload_bytes = &self.constant_bytes[payload_start..payload_start + 4];
         u32::from_le_bytes(payload_bytes.try_into().expect("4 bytes"))
+    }
+}
+
+/// The types and the values of a list written in the script that
+/// [`NativeCompiler::emit_list_refill`] writes itself: few and plain.
+fn list_plain_values(array_value: &ArrayValue) -> Option<Vec<(u8, u64)>> {
+    let array_view = array_value.find_view();
+    let value_count = array_view.count_places();
+    if value_count > MOST_WRITTEN_VALUES || !array_view.is_plain_list() {
+        return None;
+    }
+    (0..value_count)
+        .map(|place_index| {
+            Some(
+                match array_view.find_place_value(place_index)?.view_value() {
+                    ValueView::NullValue => (NULL_TAG, 0),
+                    ValueView::BooleanValue(false) => (FALSE_TAG, 0),
+                    ValueView::BooleanValue(true) => (TRUE_TAG, 0),
+                    ValueView::IntegerNumber(whole_number) => (INTEGER_TAG, whole_number as u64),
+                    ValueView::FloatNumber(float_number) => (FLOAT_TAG, float_number.to_bits()),
+                    ValueView::TextBytes(_) | ValueView::ArrayItems(_) => return None,
+                },
+            )
+        })
+        .collect()
+}
+
+/// `mov qword [rax + offset], number`, by rcx when it is a long one.
+fn emit_word_store(assembler: &mut CodeAssembler, block_offset: u8, word_value: i64) {
+    if let Ok(short_value) = i32::try_from(word_value) {
+        assembler.emit_base_operation(CONSTANT_STORE, 0, RAX_REGISTER, block_offset);
+        assembler.emit_bytes(&short_value.to_le_bytes());
+    } else {
+        assembler.emit_load_constant(RCX_REGISTER, word_value);
+        assembler.emit_base_operation(STORE_WORD, RCX_REGISTER, RAX_REGISTER, block_offset);
     }
 }
 

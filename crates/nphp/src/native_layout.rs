@@ -188,6 +188,11 @@ const _: () = assert!(
     NUMBER_HINTS_FIELD + 2 * NUMBER_HINT_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
 );
 const _: () = assert!(NUMBER_HINTS_FIELD.is_multiple_of(4));
+/// In the shape of a `foreach` whose turns the runtime runs at once
+/// (`nphp_walk_turns`): its body adds the key, not the value.
+pub const WALK_ADDS_KEY: u64 = 1 << 16;
+/// In that shape: its counter is stepped down, not up.
+pub const WALK_STEPS_DOWN: u64 = 1 << 17;
 /// Up to how many bytes of strings and arrays the memory limit and the
 /// stack's limit were last looked at for (`script_memory.rs`, since
 /// improvement 18.2): 0 when each block is to be looked at.
@@ -220,6 +225,17 @@ pub const HEAP_BLOCKS_SIZE: u32 = 8 * HEAP_CLASS_COUNT as u32 + 24;
 const _: () = assert!(HEAP_BLOCKS_FIELD + HEAP_BLOCKS_SIZE <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () =
     assert!(KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The routine of the piece for `eval` that finds a parameter of a
+/// function code from `eval` declared, by its name (epic 19): 0 until
+/// that piece starts.
+pub const EVAL_PARAMETER_FIELD: u32 = KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32;
+pub const EVAL_PARAMETER_ADDRESS: u64 = DATA_ADDRESS + EVAL_PARAMETER_FIELD as u64;
+const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The routine of the piece for `eval` that says where a function code
+/// from `eval` declared is declared; 0 until the first `eval`.
+pub const EVAL_PLACE_FIELD: u32 = EVAL_PARAMETER_FIELD + 8;
+pub const EVAL_PLACE_ADDRESS: u64 = DATA_ADDRESS + EVAL_PLACE_FIELD as u64;
+const _: () = assert!(EVAL_PLACE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
