@@ -85,11 +85,12 @@ use crate::value_rules::{
 #[path = "item_steps.rs"]
 mod item_steps;
 use item_steps::{
-    KnownKey, QuickKey, add_known_keys, add_list_turns, append_number, append_number_turns,
-    cast_to_list, change_path_at, change_path_quickly, count_slot_items, find_slot_append,
-    read_joined_item, read_known_item, read_nearby_keyed, read_nearby_known, read_path_at,
-    read_path_quickly, read_slot_item, remove_quick_number, run_item_quickly, store_keyed_number,
-    write_keyed_item, write_known_item, write_nearby_keyed, write_nearby_known,
+    KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number, append_number,
+    append_number_turns, cast_to_list, change_path_at, change_path_quickly, count_slot_items,
+    find_slot_append, give_written_item, read_joined_item, read_known_item, read_nearby_keyed,
+    read_nearby_known, read_path_at, read_path_quickly, read_slot_item, remove_quick_number,
+    run_item_quickly, store_keyed_number, write_keyed_item, write_known_item, write_nearby_keyed,
+    write_nearby_known,
 };
 #[path = "number_steps.rs"]
 mod number_steps;
@@ -800,6 +801,12 @@ fn prepare_bytecode(
                     &joined_range,
                 );
                 mark_moved_keys(
+                    &mut run_instruction_items,
+                    instruction_items,
+                    variable_count,
+                    &joined_range,
+                );
+                mark_joined_compares(
                     &mut run_instruction_items,
                     instruction_items,
                     variable_count,
@@ -3088,6 +3095,8 @@ enum RunInstruction {
     CompareSlotsInto {
         comparison_operator: ComparisonOperator,
         true_mask: u8,
+        /// See [`mark_joined_compares`].
+        is_side_joined: bool,
         target_slot: u32,
         left_slot: u32,
         right_slot: u32,
@@ -6886,6 +6895,7 @@ impl<'run> ScriptInterpreter<'run> {
                     target_slot,
                     left_slot,
                     right_slot,
+                    ..
                 } => match read_number_pair(
                     &self.slot_cells[left_slot as usize],
                     &self.slot_cells[right_slot as usize],
@@ -13310,6 +13320,24 @@ fn pack_known_parts(
     Some(packed_text)
 }
 
+/// Whether `$compared` is the very string these parts are when joined,
+/// with no string made; `None` where [`pack_known_parts`] gives none, and
+/// for a value that is no string.
+#[inline(never)]
+fn compare_joined_parts(
+    slot_cells: &[ScriptValue],
+    constant_values: &[ScriptValue],
+    part_items: &[PartOperand],
+    compared_slot: u16,
+) -> Option<bool> {
+    let ScriptValue::TextString(compared_text) = slot_cells.get(usize::from(compared_slot))? else {
+        return None;
+    };
+    let packed_text = pack_known_parts(slot_cells, constant_values, part_items)?;
+    let (packed_bytes, joined_length) = packed_text.read_bytes();
+    Some(packed_bytes.get(..joined_length)? == compared_text.find_bytes())
+}
+
 /// [`join_known_parts`] for parts of any length and type. The string the
 /// target holds gives its memory to the new one, unless it is one of the
 /// parts.
@@ -14291,6 +14319,58 @@ fn mark_moved_keys(
                 run_instruction_items.get_mut(read_index)
         {
             *is_key_moved = true;
+        }
+    }
+}
+
+/// Marks each `===` and `!==` one side of which the step just before
+/// joins from its parts into a temporary value that nothing else reads
+/// (`$label === 'label ' . $number`): the loop of numbers then compares
+/// the other side with the parts' bytes, and makes no string.
+fn mark_joined_compares(
+    run_instruction_items: &mut [RunInstruction],
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let mut read_counts = None;
+    for compare_index in joined_range.start + 1..joined_range.end {
+        let (
+            Some(
+                &RunInstruction::JoinTextSlot { target_slot, .. }
+                | &RunInstruction::JoinTwoParts { target_slot, .. }
+                | &RunInstruction::JoinParts {
+                    target_slot,
+                    is_target_read: false,
+                    ..
+                },
+            ),
+            Some(&RunInstruction::CompareSlotsInto {
+                comparison_operator:
+                    ComparisonOperator::IsIdentical | ComparisonOperator::NotIdentical,
+                left_slot,
+                right_slot,
+                ..
+            }),
+        ) = (
+            run_instruction_items.get(compare_index - 1),
+            run_instruction_items.get(compare_index),
+        )
+        else {
+            continue;
+        };
+        // One side alone, and a temporary value.
+        if (left_slot == target_slot) == (right_slot == target_slot) || target_slot < variable_count
+        {
+            continue;
+        }
+        let read_counts =
+            read_counts.get_or_insert_with(|| count_slot_reads(instruction_items, variable_count));
+        if read_counts.get((target_slot - variable_count) as usize) == Some(&1)
+            && let Some(RunInstruction::CompareSlotsInto { is_side_joined, .. }) =
+                run_instruction_items.get_mut(compare_index)
+        {
+            *is_side_joined = true;
         }
     }
 }
@@ -17441,6 +17521,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
         } => RunInstruction::CompareSlotsInto {
             comparison_operator,
             true_mask: create_jump_mask(comparison_operator, true),
+            is_side_joined: false,
             target_slot,
             left_slot,
             right_slot,

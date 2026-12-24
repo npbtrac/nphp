@@ -9,11 +9,12 @@ use super::{
     ArithmeticOperator, CharacterKey, CodeInstruction, ComparedValue, ComparisonOperator, KnownKey,
     MAX_CHAIN_SLOTS, NO_RESULT_SLOT, OffsetReadKind, PartOperand, PathAction, QuickKey,
     RandomSource, RunInstruction, ScriptValue, SmallStep, StepDirection, StoredOperand,
-    ValueOperand, add_list_turns, add_slot_numbers, add_to_slot, append_known_part, append_number,
-    append_number_turns, cast_to_list, change_path_at, change_path_quickly, compare_joined_text,
-    compare_present_cells, compare_text_values, compute_all_integers, compute_floats,
-    copy_constant_into, count_slot_items, create_jump_mask, create_number_value, divide_number,
-    find_slot_append, format_integer, is_jump_taken, join_known_parts, join_number_into,
+    ValueOperand, add_list_turns, add_path_number, add_slot_numbers, add_to_slot,
+    append_known_part, append_number, append_number_turns, cast_to_list, change_path_at,
+    change_path_quickly, compare_joined_parts, compare_joined_text, compare_present_cells,
+    compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
+    count_slot_items, create_jump_mask, create_number_value, divide_number, find_slot_append,
+    format_integer, give_written_item, is_jump_taken, join_known_parts, join_number_into,
     read_character_into, read_character_of, read_digit_text, read_joined_item, read_known_item,
     read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly, read_slot_item,
     read_whole_value, remove_quick_number, run_item_quickly, store_keyed_number, take_remainder,
@@ -78,7 +79,12 @@ enum NumberStep {
     /// [`RunInstruction::WriteKnownItem`].
     WriteKnownItem {
         is_moved: bool,
+        /// How the step after reads this very element, into
+        /// `read_target` ([`NO_READ_SLOT`] where it does not): the read is
+        /// given what was written, and passed ([`join_written_read`]).
+        read_kind: OffsetReadKind,
         container_slot: u16,
+        read_target: u16,
         known_key: KnownKey,
         stored_operand: StoredOperand,
     },
@@ -89,13 +95,22 @@ enum NumberStep {
         key_count: u8,
         target_slot: u16,
         container_slot: u16,
+        /// The step that adds to this very element when the read finds
+        /// it (`$items[$key]['total'] ??= 0;` then `$items[$key]['total']
+        /// += $number;`), or 0 for none: the two walk the path once
+        /// ([`join_read_change`]).
+        change_index: u32,
     },
     /// `$container[<key>][<key>]... = <stored>` and the other changes
     /// there ([`CodeInstruction::ChangePath`] with no use for its result).
     ChangePathItem {
         is_moved: bool,
         key_count: u8,
+        /// As [`NumberStep::WriteKnownItem`]'s, for the path read after
+        /// this one's keys.
+        read_kind: OffsetReadKind,
         container_slot: u16,
+        read_target: u16,
         path_action: PathAction,
         stored_operand: StoredOperand,
     },
@@ -103,14 +118,20 @@ enum NumberStep {
     /// ([`RunInstruction::WriteCharacter`] with a variable as its key).
     WriteSlotItem {
         is_moved: bool,
+        /// As [`NumberStep::WriteKnownItem`]'s.
+        read_kind: OffsetReadKind,
         container_slot: u16,
         key_slot: u16,
+        read_target: u16,
         stored_operand: StoredOperand,
     },
     /// `$container[<whole number>] = <stored>`, of an array.
     WriteNumberItem {
         is_moved: bool,
+        /// As [`NumberStep::WriteKnownItem`]'s.
+        read_kind: OffsetReadKind,
         container_slot: u16,
+        read_target: u16,
         key_number: i32,
         stored_operand: StoredOperand,
     },
@@ -425,6 +446,15 @@ enum NumberStep {
     JoinParts {
         part_count: u8,
         step_count: u8,
+        target_slot: u16,
+        part_items: [PartOperand; JOINED_STEP_PARTS],
+    },
+    /// [`NumberStep::JoinParts`] of one side of the `===` or `!==` that
+    /// is the next step, a temporary value nothing else reads (`$label
+    /// === 'label ' . $number`): both steps at once, with no string
+    /// made, when the string is short and the other side is one.
+    JoinComparedParts {
+        part_count: u8,
         target_slot: u16,
         part_items: [PartOperand; JOINED_STEP_PARTS],
     },
@@ -748,6 +778,10 @@ enum NumberStep {
 }
 
 const _: () = assert!(size_of::<NumberStep>() == 24);
+
+/// The `read_target` of a step that writes an element the step after
+/// does not read.
+const NO_READ_SLOT: u16 = u16::MAX;
 
 /// How many parts [`NumberStep::JoinParts`] has room for.
 const JOINED_STEP_PARTS: usize = 4;
@@ -1224,6 +1258,7 @@ fn find_number_step(
                         key_count,
                         target_slot,
                         container_slot,
+                        change_index: 0,
                     }
                 }
                 Some(&RunInstruction::ItemStep(CodeInstruction::ChangePath {
@@ -1239,7 +1274,9 @@ fn find_number_step(
                     NumberStep::ChangePathItem {
                         is_moved,
                         key_count,
+                        read_kind: OffsetReadKind::PlainRead,
                         container_slot,
+                        read_target: NO_READ_SLOT,
                         path_action,
                         stored_operand,
                     }
@@ -1268,7 +1305,9 @@ fn find_number_step(
             is_moved,
         } => NumberStep::WriteKnownItem {
             is_moved,
+            read_kind: OffsetReadKind::PlainRead,
             container_slot: find_slots([container_slot])?[0],
+            read_target: NO_READ_SLOT,
             known_key,
             stored_operand,
         },
@@ -1282,13 +1321,17 @@ fn find_number_step(
             match character_key {
                 CharacterKey::SlotKey(key_slot) => NumberStep::WriteSlotItem {
                     is_moved,
+                    read_kind: OffsetReadKind::PlainRead,
                     container_slot,
                     key_slot: find_slots([key_slot])?[0],
+                    read_target: NO_READ_SLOT,
                     stored_operand,
                 },
                 CharacterKey::NumberKey(key_number) => NumberStep::WriteNumberItem {
                     is_moved,
+                    read_kind: OffsetReadKind::PlainRead,
                     container_slot,
+                    read_target: NO_READ_SLOT,
                     key_number: i32::try_from(key_number).ok()?,
                     stored_operand,
                 },
@@ -2265,6 +2308,7 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
             | NumberStep::NotSlot { .. }
             | NumberStep::JoinParts { .. }
             | NumberStep::JoinKeyParts { .. }
+            | NumberStep::JoinComparedParts { .. }
             | NumberStep::AppendPart { .. }
             | NumberStep::TakeConstant { .. }
             | NumberStep::TakeCached { .. }
@@ -2293,6 +2337,199 @@ fn join_number_steps(mut number_steps: Box<[NumberStep]>) -> Box<[NumberStep]> {
         }
     }
     number_steps
+}
+
+/// A step that writes an element with the read of that very element
+/// after it (`$items[$key] = $value;` then `$items[$key]`): the write as
+/// it is, with where the read puts what it finds. `None` where the step
+/// after reads anything else, or where what the read gives could be
+/// another value than the one written: the array itself stored in it, or
+/// a target that is one of the write's slots.
+fn join_written_read(number_steps: &[NumberStep], step_index: usize) -> Option<NumberStep> {
+    let mut written_step = *number_steps.get(step_index)?;
+    let (container_slot, stored_operand, key_count) = match written_step {
+        NumberStep::WriteKnownItem {
+            container_slot,
+            stored_operand,
+            ..
+        }
+        | NumberStep::WriteSlotItem {
+            container_slot,
+            stored_operand,
+            ..
+        }
+        | NumberStep::WriteNumberItem {
+            container_slot,
+            stored_operand,
+            ..
+        } => (container_slot, stored_operand, 0),
+        NumberStep::ChangePathItem {
+            key_count,
+            container_slot,
+            path_action: PathAction::StoreValue,
+            stored_operand,
+            ..
+        } => (container_slot, stored_operand, usize::from(key_count)),
+        _ => return None,
+    };
+    let read_index = step_index + 1 + key_count;
+    let (found_target, found_kind) = match (written_step, *number_steps.get(read_index)?) {
+        (
+            NumberStep::WriteKnownItem { known_key, .. },
+            NumberStep::ReadKnownItem {
+                read_kind,
+                target_slot,
+                container_slot: read_container,
+                known_key: read_key,
+            },
+        ) if read_container == container_slot && read_key == known_key => (target_slot, read_kind),
+        (
+            NumberStep::WriteSlotItem { key_slot, .. },
+            NumberStep::ReadSlotItem {
+                read_kind,
+                target_slot,
+                container_slot: read_container,
+                key_slot: read_key,
+            },
+        ) if read_container == container_slot
+            && read_key == key_slot
+            && target_slot != key_slot =>
+        {
+            (target_slot, read_kind)
+        }
+        (
+            NumberStep::ChangePathItem { .. },
+            NumberStep::ReadPathItem {
+                read_kind,
+                key_count: read_count,
+                target_slot,
+                container_slot: read_container,
+                ..
+            },
+        ) if read_container == container_slot && usize::from(read_count) == key_count => {
+            let written_keys = number_steps.get(step_index + 1..read_index)?;
+            let read_keys = number_steps.get(read_index + 1..read_index + 1 + key_count)?;
+            let is_same_path = written_keys.iter().zip(read_keys).all(|key_pair| {
+                matches!(
+                    key_pair,
+                    (
+                        NumberStep::PathKey { quick_key },
+                        NumberStep::PathKey { quick_key: read_key },
+                    ) if quick_key == read_key && quick_key.names_element(target_slot)
+                )
+            });
+            if !is_same_path {
+                return None;
+            }
+            (target_slot, read_kind)
+        }
+        _ => return None,
+    };
+    let stored_slot = match stored_operand {
+        StoredOperand::SlotValue(stored_slot) => u16::try_from(stored_slot).ok(),
+        StoredOperand::ConstantItem(_) => None,
+    };
+    if found_target == NO_READ_SLOT
+        || found_target == container_slot
+        || stored_slot == Some(container_slot)
+        || stored_slot == Some(found_target)
+    {
+        return None;
+    }
+    match &mut written_step {
+        NumberStep::WriteKnownItem {
+            read_target,
+            read_kind,
+            ..
+        }
+        | NumberStep::WriteSlotItem {
+            read_target,
+            read_kind,
+            ..
+        }
+        | NumberStep::WriteNumberItem {
+            read_target,
+            read_kind,
+            ..
+        }
+        | NumberStep::ChangePathItem {
+            read_target,
+            read_kind,
+            ..
+        } => {
+            *read_target = found_target;
+            *read_kind = found_kind;
+        }
+        _ => return None,
+    }
+    Some(written_step)
+}
+
+/// A read for `??` whose element, when it is there, is added to by the
+/// step the read leads to (`$items[$key]['total'] ??= 0;` then
+/// `$items[$key]['total'] += $number;`): the read with where that step
+/// is. `None` for any other read, and where the number added is the
+/// read's own target.
+fn join_read_change(number_steps: &[NumberStep], step_index: usize) -> Option<NumberStep> {
+    let NumberStep::ReadPathItem {
+        read_kind: OffsetReadKind::FallbackCheck,
+        key_count,
+        target_slot,
+        container_slot,
+        change_index: 0,
+    } = *number_steps.get(step_index)?
+    else {
+        return None;
+    };
+    let key_end = step_index + 1 + usize::from(key_count);
+    let NumberStep::JumpPresent {
+        checked_slot,
+        present_index,
+        ..
+    } = *number_steps.get(key_end)?
+    else {
+        return None;
+    };
+    let change_index = present_index as usize;
+    let NumberStep::ChangePathItem {
+        key_count: changed_count,
+        container_slot: changed_container,
+        path_action: PathAction::ComputeNumber(ArithmeticOperator::AddOperator),
+        stored_operand,
+        ..
+    } = *number_steps.get(change_index)?
+    else {
+        return None;
+    };
+    let read_keys = number_steps.get(step_index + 1..key_end)?;
+    let changed_keys =
+        number_steps.get(change_index + 1..change_index + 1 + usize::from(changed_count))?;
+    let is_same_path = read_keys.len() == changed_keys.len()
+        && read_keys.iter().zip(changed_keys).all(|key_pair| {
+            matches!(
+                key_pair,
+                (
+                    NumberStep::PathKey { quick_key },
+                    NumberStep::PathKey { quick_key: changed_key },
+                ) if quick_key == changed_key && quick_key.names_element(target_slot)
+            )
+        });
+    if checked_slot != target_slot
+        || changed_container != container_slot
+        || target_slot == container_slot
+        || stored_operand == StoredOperand::SlotValue(u32::from(target_slot))
+        || change_index <= key_end
+        || !is_same_path
+    {
+        return None;
+    }
+    Some(NumberStep::ReadPathItem {
+        read_kind: OffsetReadKind::FallbackCheck,
+        key_count,
+        target_slot,
+        container_slot,
+        change_index: present_index,
+    })
 }
 
 /// Where a step goes on at a jump to somewhere else, it goes there itself.
@@ -2534,6 +2771,11 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             }
             _ => return None,
         },
+        NumberStep::WriteKnownItem { .. }
+        | NumberStep::WriteSlotItem { .. }
+        | NumberStep::WriteNumberItem { .. }
+        | NumberStep::ChangePathItem { .. } => join_written_read(number_steps, step_index)?,
+        NumberStep::ReadPathItem { .. } => join_read_change(number_steps, step_index)?,
         NumberStep::ReadKnownItem {
             read_kind,
             target_slot,
@@ -2930,6 +3172,20 @@ fn create_join_step(
             part_items: step_parts,
         });
     }
+    if let Some(&RunInstruction::CompareSlotsInto {
+        is_side_joined: true,
+        left_slot,
+        right_slot,
+        ..
+    }) = next_step
+        && (left_slot == target_slot) != (right_slot == target_slot)
+    {
+        return Some(NumberStep::JoinComparedParts {
+            part_count: part_items.len() as u8,
+            target_slot: find_slots([target_slot])?[0],
+            part_items: step_parts,
+        });
+    }
     Some(NumberStep::JoinParts {
         part_count: part_items.len() as u8,
         step_count: 1,
@@ -3275,6 +3531,7 @@ fn read_number_path(
             key_count,
             target_slot,
             container_slot,
+            ..
         },
         later_steps,
     )) = path_steps.split_first()
@@ -3307,6 +3564,7 @@ fn change_number_path(
             container_slot,
             path_action,
             stored_operand,
+            ..
         },
         later_steps,
     )) = path_steps.split_first()
@@ -3322,6 +3580,36 @@ fn change_number_path(
         (key_steps, find_path_key),
         (container_slot, path_action),
         (stored_operand, is_moved),
+    )
+}
+
+/// [`add_path_number`] for a [`NumberStep::ChangePathItem`] that adds a
+/// number, the first of `path_steps`, with the keys of the steps after
+/// it: the whole number the element held before.
+#[inline(never)]
+fn add_number_path(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    path_steps: &[NumberStep],
+) -> Option<i64> {
+    let (
+        &NumberStep::ChangePathItem {
+            key_count,
+            container_slot,
+            path_action: PathAction::ComputeNumber(ArithmeticOperator::AddOperator),
+            stored_operand,
+            ..
+        },
+        later_steps,
+    ) = path_steps.split_first()?
+    else {
+        return None;
+    };
+    add_path_number(
+        slot_cells,
+        constant_values,
+        (later_steps.get(..usize::from(key_count))?, find_path_key),
+        (container_slot, stored_operand),
     )
 }
 
@@ -4224,6 +4512,31 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 go_on!();
             }};
         }
+        /// After a step that wrote an element in the short way: the read
+        /// of that element which follows it, `$read_steps` steps long,
+        /// is given what was written, and passed. A string or an array
+        /// its step moved into the array is read by its own step.
+        macro_rules! give_written {
+            ($stored_number:expr, $stored:expr, $read:expr, $read_steps:expr) => {{
+                let (read_target, read_kind): (u16, OffsetReadKind) = $read;
+                if read_target != NO_READ_SLOT {
+                    let (stored_operand, is_moved): (StoredOperand, bool) = $stored;
+                    if let Some(stored_number) = $stored_number {
+                        write_whole!(read_target, stored_number);
+                        step_index += $read_steps;
+                    } else if !is_moved
+                        && give_written_item(
+                            slot_cells,
+                            aside_source.constant_values,
+                            stored_operand,
+                            (read_target, read_kind),
+                        )
+                    {
+                        step_index += $read_steps;
+                    }
+                }
+            }};
+        }
         /// [`run_aside!`] in the wide loop, out of the other one.
         macro_rules! run_wide_aside {
             () => {{
@@ -5097,6 +5410,46 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 step_index += usize::from(step_count);
                 go_on!();
             }
+            NumberStep::JoinComparedParts {
+                part_count,
+                target_slot,
+                part_items,
+            } if IS_WIDE => {
+                let part_items = part_items
+                    .get(..usize::from(part_count))
+                    .unwrap_or_default();
+                // `===` or `!==` with the other side, a string: by the
+                // parts' bytes, and on past the comparison.
+                if let Some(&NumberStep::CompareInto {
+                    true_mask,
+                    target_slot: compared_target,
+                    left_slot,
+                    right_slot,
+                }) = number_steps.get(step_index + 1)
+                    && let Some(is_same) = compare_joined_parts(
+                        slot_cells,
+                        aside_source.constant_values,
+                        part_items,
+                        if left_slot == target_slot {
+                            right_slot
+                        } else {
+                            left_slot
+                        },
+                    )
+                {
+                    write_truth!(compared_target, is_same == (true_mask & 0b010 != 0));
+                    step_index += 2;
+                    go_on!();
+                }
+                if !join_known_parts(
+                    slot_cells,
+                    aside_source.constant_values,
+                    u32::from(target_slot),
+                    part_items,
+                ) {
+                    break;
+                }
+            }
             NumberStep::JoinKeyParts {
                 part_count,
                 target_slot,
@@ -5445,11 +5798,14 @@ fn turn_number_steps<const IS_WIDE: bool>(
             }
             NumberStep::WriteKnownItem {
                 is_moved,
+                read_kind,
                 container_slot,
+                read_target,
                 known_key,
                 stored_operand,
             } if IS_WIDE => {
-                if let Some(new_number) = read_stored_number(slot_cells, stored_operand)
+                let stored_number = read_stored_number(slot_cells, stored_operand);
+                if let Some(new_number) = stored_number
                     && write_nearby_known(
                         slot_cells,
                         aside_source.constant_values,
@@ -5465,13 +5821,31 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 ) {
                     break;
                 }
+                give_written!(
+                    stored_number,
+                    (stored_operand, is_moved),
+                    (read_target, read_kind),
+                    1
+                );
             }
             NumberStep::ReadPathItem {
                 read_kind,
                 key_count,
                 target_slot,
                 container_slot,
+                change_index,
             } if IS_WIDE => {
+                // The element is there, and the step this read leads to
+                // adds to it: both at once, and on after that step.
+                if change_index != 0
+                    && let Some(change_steps) = number_steps.get(change_index as usize..)
+                    && let Some(held_number) =
+                        add_number_path(slot_cells, aside_source.constant_values, change_steps)
+                {
+                    write_whole!(target_slot, held_number);
+                    step_index = change_index as usize + 1 + usize::from(key_count);
+                    go_on!();
+                }
                 let key_start = step_index + aside_source.first_index + 1;
                 let key_end = key_start + usize::from(key_count);
                 if let Some(path_steps) = number_steps.get(step_index..)
@@ -5501,7 +5875,9 @@ fn turn_number_steps<const IS_WIDE: bool>(
             NumberStep::ChangePathItem {
                 is_moved,
                 key_count,
+                read_kind,
                 container_slot,
+                read_target,
                 path_action,
                 stored_operand,
             } if IS_WIDE => {
@@ -5521,10 +5897,22 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 }
                 let key_start = step_index + aside_source.first_index + 1;
                 let key_end = key_start + usize::from(key_count);
+                let stored_number = match read_target {
+                    NO_READ_SLOT => None,
+                    _ => read_stored_number(slot_cells, stored_operand),
+                };
                 if let Some(path_steps) = number_steps.get(step_index..)
                     && change_number_path(slot_cells, aside_source.constant_values, path_steps)
                 {
-                    step_index += 1 + usize::from(key_count);
+                    step_index += usize::from(key_count);
+                    // The path read after this one, with its keys.
+                    give_written!(
+                        stored_number,
+                        (stored_operand, is_moved),
+                        (read_target, read_kind),
+                        1 + usize::from(key_count)
+                    );
+                    step_index += 1;
                     go_on!();
                 }
                 let Some(path_steps) = aside_source.step_items.get(key_start..key_end) else {
@@ -5544,11 +5932,14 @@ fn turn_number_steps<const IS_WIDE: bool>(
             }
             NumberStep::WriteSlotItem {
                 is_moved,
+                read_kind,
                 container_slot,
                 key_slot,
+                read_target,
                 stored_operand,
             } if IS_WIDE => {
-                if let Some(new_number) = read_stored_number(slot_cells, stored_operand)
+                let stored_number = read_stored_number(slot_cells, stored_operand);
+                if let Some(new_number) = stored_number
                     && let Some(&ScriptValue::IntegerNumber(key_number)) =
                         slot_cells.get(usize::from(key_slot))
                     && (write_nearby_keyed(slot_cells, container_slot, key_number, new_number)
@@ -5565,14 +5956,23 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 ) {
                     run_aside!()
                 }
+                give_written!(
+                    stored_number,
+                    (stored_operand, is_moved),
+                    (read_target, read_kind),
+                    1
+                );
             }
             NumberStep::WriteNumberItem {
                 is_moved,
+                read_kind,
                 container_slot,
+                read_target,
                 key_number,
                 stored_operand,
             } if IS_WIDE => {
-                if let Some(new_number) = read_stored_number(slot_cells, stored_operand)
+                let stored_number = read_stored_number(slot_cells, stored_operand);
+                if let Some(new_number) = stored_number
                     && (write_nearby_keyed(
                         slot_cells,
                         container_slot,
@@ -5596,6 +5996,12 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 ) {
                     run_aside!()
                 }
+                give_written!(
+                    stored_number,
+                    (stored_operand, is_moved),
+                    (read_target, read_kind),
+                    1
+                );
             }
             NumberStep::ReadSlotItem {
                 read_kind,
@@ -5609,6 +6015,20 @@ fn turn_number_steps<const IS_WIDE: bool>(
                         read_nearby_keyed(slot_cells, container_slot, key_number)
                 {
                     write_whole!(target_slot, found_number);
+                } else if read_kind.is_quiet()
+                    && let Some(ScriptValue::IntegerNumber(_)) =
+                        slot_cells.get(usize::from(key_slot))
+                    && let Some(ScriptValue::ArrayItems(array_value)) =
+                        slot_cells.get(usize::from(container_slot))
+                    && array_value.find_view().count_elements() == 0
+                {
+                    // `isset`, `empty` and `??` of an array with nothing:
+                    // no key is looked for.
+                    match slot_cells.get_mut(usize::from(target_slot)) {
+                        Some(ScriptValue::NullValue) => {}
+                        Some(target_cell) => replace_value(target_cell, ScriptValue::NullValue),
+                        None => break 'step_loop,
+                    }
                 } else if !read_slot_item(
                     slot_cells,
                     [

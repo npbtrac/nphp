@@ -774,8 +774,9 @@ impl<'array> ArrayView<'array> {
         known_key: Option<&KeyText>,
         (known_text, find_bytes): (&'key KnownText, fn(&'key KnownText) -> &'key [u8]),
     ) -> Option<NonNull<ItemValue>> {
-        // Safety: a view is of a block with its header.
-        if unsafe { (*self.header_address.as_ptr()).block_form } == LIST_FORM {
+        // A list has no string as a key, and neither has a table whose
+        // keys are known to be whole numbers: nothing is hashed for them.
+        if self.lacks_text_keys() {
             return None;
         }
         if let Some(known_key) = known_key
@@ -1033,6 +1034,18 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn has_number_keys(self) -> bool {
         self.find_header().key_marks & NUMBER_KEYS_MARK != 0
+    }
+
+    /// Whether no string is the key of an element: a list, a table known
+    /// to have whole numbers as its keys only, or an array with nothing.
+    /// `false` says nothing of a table.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn lacks_text_keys(self) -> bool {
+        let array_header = self.find_header();
+        array_header.block_form == LIST_FORM
+            || array_header.key_marks & NUMBER_KEYS_MARK != 0
+            || array_header.element_count == 0
     }
 
     /// [`Self::find_place_hint`] for a string: by a few of its bytes,
