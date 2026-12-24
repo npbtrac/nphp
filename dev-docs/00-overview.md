@@ -1708,7 +1708,9 @@ taken out and written back, in lists, lists with holes, arrays with
 string keys, arrays written with keys, copies, sums, and arrays written
 again over a long list in a loop; story 4: `array_walks.php` and
 `array_pointer.php`; story 5: `array_taking.php` and
-`array_spreading.php`), default values
+`array_spreading.php`, and, for what nphp knows of an array the script
+has just written, `known_arrays.php`, `built_arrays.php` and
+`listed_values.php`), default values
 and arguments given by name (epic 19, story 1: `default_values.php`; of
 functions declared only in some runs: `conditional_defaults.php` and
 `chosen_functions.php`; of calls whose body is copied:

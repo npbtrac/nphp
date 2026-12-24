@@ -880,11 +880,11 @@ fn keep_eval_program() {
     assert_eq!(String::from_utf8_lossy(&run_output.stdout), "ok");
     assert!(
         // 1,976 KiB after epic 18, story 4: the piece for `eval` was
-        // 1,492 KiB of it. 1,949 KiB after story 5, whose piece is
-        // 1,453 KiB: the story's code adds 57 KiB to it, the maps of
-        // names kept as sorted lists take 69 KiB away, and failures
-        // that are no longer printed with `{:?}` 17 KiB.
-        program_size < 1_960 * 1024,
+        // 1,492 KiB of it. 1,959 KiB after story 5, whose piece is
+        // 1,463 KiB: the story's code adds 57 KiB to it, the maps by
+        // name that are no tree maps any more take 59 KiB away, and
+        // failures that are no longer printed with `{:?}` 17 KiB.
+        program_size < 1_968 * 1024,
         "the file is {program_size} bytes"
     );
 }

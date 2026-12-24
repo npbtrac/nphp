@@ -30,20 +30,30 @@ pub type NameMap<Key, Value> =
 #[cfg(nphp_runtime)]
 pub type NameMap<Key, Value> = sorted_map::SortedMap<Key, Value>;
 
-/// The runtime's map by name: its entries in one list, in the order of
-/// their keys. Each kind of key and value a tree map is made for brings
-/// some 4 KiB of code into every program with `eval`; a list brings a
-/// few hundred bytes, and the maps of code from `eval` are small.
+/// The runtime's map by name. Each kind of key and value a tree map is
+/// made for brings some 4 KiB of code into every program with `eval`;
+/// this one brings a few hundred bytes, and the code that keeps the
+/// order once.
 #[cfg(nphp_runtime)]
 pub mod sorted_map {
     use alloc::vec::Vec;
     use core::borrow::Borrow;
+    use core::cmp::Ordering;
 
-    /// A map whose entries are kept in the order of their keys, as a tree
-    /// map's are, with the part of its methods the runtime uses.
-    #[derive(Clone, PartialEq)]
+    /// The most places one list of a [`PlaceOrder`] holds: a list with
+    /// more is cut in two. A new entry moves the places after it in its
+    /// list only, so a map a script fills without end (a function from
+    /// each `eval`) costs it no more for each one.
+    const MAX_LIST_LENGTH: usize = 48;
+
+    /// A map whose entries are read in the order of their keys, as a
+    /// tree map's are, with the part of its methods the runtime uses.
+    /// The entries are in one list, a new one at its end; a
+    /// [`PlaceOrder`] holds their places in the order of their keys.
+    #[derive(Clone)]
     pub struct SortedMap<Key, Value> {
         entry_items: Vec<(Key, Value)>,
+        place_order: PlaceOrder,
     }
 
     /// A place in a [`SortedMap`] for a key: with a value or without.
@@ -55,20 +65,109 @@ pub mod sorted_map {
     /// The place of a key that is in the map.
     pub struct OccupiedEntry<'map, Key, Value> {
         sorted_map: &'map mut SortedMap<Key, Value>,
-        entry_index: usize,
+        order_place: OrderPlace,
     }
 
     /// The place of a key that is not in the map.
     pub struct VacantEntry<'map, Key, Value> {
         sorted_map: &'map mut SortedMap<Key, Value>,
-        entry_index: usize,
+        order_place: OrderPlace,
         entry_key: Key,
+    }
+
+    /// A map's entries in the order of their keys.
+    pub struct OrderedEntries<'map, Key, Value> {
+        place_items: core::iter::Flatten<core::slice::Iter<'map, Vec<u32>>>,
+        entry_items: &'map [(Key, Value)],
+    }
+
+    /// The places of a map's entries in the order of their keys: short
+    /// lists in order, one after another, none of them empty. It knows
+    /// no key and no value, so its code is in a program once, for every
+    /// kind of map.
+    #[derive(Clone, Default)]
+    struct PlaceOrder {
+        list_items: Vec<Vec<u32>>,
+    }
+
+    /// Which list of a [`PlaceOrder`], and where in it.
+    #[derive(Clone, Copy)]
+    struct OrderPlace {
+        list_index: usize,
+        place_index: usize,
+    }
+
+    impl PlaceOrder {
+        /// Where the entry a key belongs to is (`Ok`), or where it would
+        /// go (`Err`): in the last list that starts at or before it.
+        /// `compare_entry` compares the key of the entry at a place of
+        /// the map's list with the key that is asked for.
+        fn find_place(
+            &self,
+            compare_entry: &mut dyn FnMut(u32) -> Ordering,
+        ) -> Result<OrderPlace, OrderPlace> {
+            let later_index = self
+                .list_items
+                .partition_point(|place_list| compare_entry(place_list[0]) != Ordering::Greater);
+            let Some(list_index) = later_index.checked_sub(1) else {
+                return Err(OrderPlace {
+                    list_index: 0,
+                    place_index: 0,
+                });
+            };
+            match self.list_items[list_index]
+                .binary_search_by(|&entry_place| compare_entry(entry_place))
+            {
+                Ok(place_index) => Ok(OrderPlace {
+                    list_index,
+                    place_index,
+                }),
+                Err(place_index) => Err(OrderPlace {
+                    list_index,
+                    place_index,
+                }),
+            }
+        }
+
+        fn read_place(&self, order_place: OrderPlace) -> usize {
+            self.list_items[order_place.list_index][order_place.place_index] as usize
+        }
+
+        fn write_place(&mut self, order_place: OrderPlace, entry_place: usize) {
+            self.list_items[order_place.list_index][order_place.place_index] = entry_place as u32;
+        }
+
+        /// Puts an entry's place where `find_place` said it goes: a list
+        /// that grew too long is cut in two.
+        fn add_place(&mut self, order_place: OrderPlace, entry_place: usize) {
+            let entry_place = u32::try_from(entry_place).expect("a map has fewer entries");
+            if self.list_items.is_empty() {
+                self.list_items.push(Vec::new());
+            }
+            let place_list = &mut self.list_items[order_place.list_index];
+            place_list.insert(order_place.place_index, entry_place);
+            if place_list.len() > MAX_LIST_LENGTH {
+                let later_list = place_list.split_off(place_list.len() / 2);
+                self.list_items
+                    .insert(order_place.list_index + 1, later_list);
+            }
+        }
+
+        fn remove_place(&mut self, order_place: OrderPlace) -> usize {
+            let place_list = &mut self.list_items[order_place.list_index];
+            let entry_place = place_list.remove(order_place.place_index);
+            if place_list.is_empty() {
+                self.list_items.remove(order_place.list_index);
+            }
+            entry_place as usize
+        }
     }
 
     impl<Key, Value> Default for SortedMap<Key, Value> {
         fn default() -> Self {
             SortedMap {
                 entry_items: Vec::new(),
+                place_order: PlaceOrder::default(),
             }
         }
     }
@@ -76,6 +175,12 @@ pub mod sorted_map {
     impl<Key, Value> core::fmt::Debug for SortedMap<Key, Value> {
         fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             formatter.write_str("SortedMap")
+        }
+    }
+
+    impl<Key: PartialEq, Value: PartialEq> PartialEq for SortedMap<Key, Value> {
+        fn eq(&self, other_map: &Self) -> bool {
+            self.entry_items.len() == other_map.entry_items.len() && self.into_iter().eq(other_map)
         }
     }
 
@@ -94,16 +199,7 @@ pub mod sorted_map {
 
         pub fn clear(&mut self) {
             self.entry_items.clear();
-        }
-
-        /// Where a key is (`Ok`), or where it would go (`Err`).
-        fn find_place<Asked>(&self, asked_key: &Asked) -> Result<usize, usize>
-        where
-            Key: Borrow<Asked>,
-            Asked: Ord + ?Sized,
-        {
-            self.entry_items
-                .binary_search_by(|(entry_key, _)| entry_key.borrow().cmp(asked_key))
+            self.place_order.list_items.clear();
         }
 
         pub fn get<Asked>(&self, asked_key: &Asked) -> Option<&Value>
@@ -111,8 +207,8 @@ pub mod sorted_map {
             Key: Borrow<Asked>,
             Asked: Ord + ?Sized,
         {
-            let entry_index = self.find_place(asked_key).ok()?;
-            Some(&self.entry_items[entry_index].1)
+            let order_place = self.find_place(asked_key).ok()?;
+            Some(&self.entry_items[self.read_place(order_place)].1)
         }
 
         pub fn get_mut<Asked>(&mut self, asked_key: &Asked) -> Option<&mut Value>
@@ -120,8 +216,9 @@ pub mod sorted_map {
             Key: Borrow<Asked>,
             Asked: Ord + ?Sized,
         {
-            let entry_index = self.find_place(asked_key).ok()?;
-            Some(&mut self.entry_items[entry_index].1)
+            let order_place = self.find_place(asked_key).ok()?;
+            let entry_place = self.read_place(order_place);
+            Some(&mut self.entry_items[entry_place].1)
         }
 
         pub fn get_key_value<Asked>(&self, asked_key: &Asked) -> Option<(&Key, &Value)>
@@ -129,8 +226,8 @@ pub mod sorted_map {
             Key: Borrow<Asked>,
             Asked: Ord + ?Sized,
         {
-            let entry_index = self.find_place(asked_key).ok()?;
-            let (entry_key, entry_value) = &self.entry_items[entry_index];
+            let order_place = self.find_place(asked_key).ok()?;
+            let (entry_key, entry_value) = &self.entry_items[self.read_place(order_place)];
             Some((entry_key, entry_value))
         }
 
@@ -144,13 +241,15 @@ pub mod sorted_map {
 
         pub fn insert(&mut self, entry_key: Key, entry_value: Value) -> Option<Value> {
             match self.find_place(&entry_key) {
-                Ok(entry_index) => Some(core::mem::replace(
-                    &mut self.entry_items[entry_index].1,
-                    entry_value,
-                )),
-                Err(entry_index) => {
-                    self.entry_items
-                        .insert(entry_index, (entry_key, entry_value));
+                Ok(order_place) => {
+                    let entry_place = self.read_place(order_place);
+                    Some(core::mem::replace(
+                        &mut self.entry_items[entry_place].1,
+                        entry_value,
+                    ))
+                }
+                Err(order_place) => {
+                    self.add_entry(order_place, entry_key, entry_value);
                     None
                 }
             }
@@ -161,28 +260,29 @@ pub mod sorted_map {
             Key: Borrow<Asked>,
             Asked: Ord + ?Sized,
         {
-            let entry_index = self.find_place(asked_key).ok()?;
-            Some(self.entry_items.remove(entry_index).1)
+            let order_place = self.find_place(asked_key).ok()?;
+            Some(self.remove_entry(order_place))
         }
 
         pub fn entry(&mut self, entry_key: Key) -> Entry<'_, Key, Value> {
             match self.find_place(&entry_key) {
-                Ok(entry_index) => Entry::Occupied(OccupiedEntry {
+                Ok(order_place) => Entry::Occupied(OccupiedEntry {
                     sorted_map: self,
-                    entry_index,
+                    order_place,
                 }),
-                Err(entry_index) => Entry::Vacant(VacantEntry {
+                Err(order_place) => Entry::Vacant(VacantEntry {
                     sorted_map: self,
-                    entry_index,
+                    order_place,
                     entry_key,
                 }),
             }
         }
 
-        pub fn iter(&self) -> <&Self as IntoIterator>::IntoIter {
+        pub fn iter(&self) -> OrderedEntries<'_, Key, Value> {
             self.into_iter()
         }
 
+        /// In the order of the list, not that of the keys.
         pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Key, &mut Value)> {
             self.entry_items
                 .iter_mut()
@@ -190,22 +290,89 @@ pub mod sorted_map {
         }
 
         pub fn keys(&self) -> impl Iterator<Item = &Key> {
-            self.entry_items.iter().map(|(entry_key, _)| entry_key)
+            self.into_iter().map(|(entry_key, _)| entry_key)
         }
 
         pub fn values(&self) -> impl Iterator<Item = &Value> {
-            self.entry_items.iter().map(|(_, entry_value)| entry_value)
+            self.into_iter().map(|(_, entry_value)| entry_value)
         }
 
+        /// In the order of the list, not that of the keys.
         pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
             self.entry_items
                 .iter_mut()
                 .map(|(_, entry_value)| entry_value)
         }
 
+        /// Asks in the order of the list, not that of the keys.
         pub fn retain(&mut self, mut keep_entry: impl FnMut(&Key, &mut Value) -> bool) {
-            self.entry_items
-                .retain_mut(|(entry_key, entry_value)| keep_entry(entry_key, entry_value));
+            let mut entry_place = 0;
+            while let Some((entry_key, entry_value)) = self.entry_items.get_mut(entry_place) {
+                if keep_entry(entry_key, entry_value) {
+                    entry_place += 1;
+                } else {
+                    match self.find_entry(entry_place) {
+                        // The last entry is at this place now.
+                        Ok(order_place) => drop(self.remove_entry(order_place)),
+                        Err(_) => entry_place += 1,
+                    }
+                }
+            }
+        }
+
+        /// Where a key's entry is in the order (`Ok`), or where it would
+        /// go (`Err`).
+        fn find_place<Asked>(&self, asked_key: &Asked) -> Result<OrderPlace, OrderPlace>
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            let entry_items = &self.entry_items;
+            self.place_order.find_place(&mut |entry_place| {
+                entry_items[entry_place as usize].0.borrow().cmp(asked_key)
+            })
+        }
+
+        /// Where the entry at a place of the list is in the order.
+        fn find_entry(&self, asked_place: usize) -> Result<OrderPlace, OrderPlace> {
+            let entry_items = &self.entry_items;
+            self.place_order.find_place(&mut |entry_place| {
+                entry_items[entry_place as usize]
+                    .0
+                    .cmp(&entry_items[asked_place].0)
+            })
+        }
+
+        /// The place in the list of the entry `find_place` found.
+        fn read_place(&self, order_place: OrderPlace) -> usize {
+            self.place_order.read_place(order_place)
+        }
+
+        /// Puts an entry where `find_place` said it goes, and says where
+        /// in the list it is.
+        fn add_entry(
+            &mut self,
+            order_place: OrderPlace,
+            entry_key: Key,
+            entry_value: Value,
+        ) -> usize {
+            let entry_place = self.entry_items.len();
+            self.place_order.add_place(order_place, entry_place);
+            self.entry_items.push((entry_key, entry_value));
+            entry_place
+        }
+
+        /// Takes an entry out: the last entry of the list goes where it
+        /// was, and the order is told so.
+        fn remove_entry(&mut self, order_place: OrderPlace) -> Value {
+            let entry_place = self.place_order.remove_place(order_place);
+            let last_place = self.entry_items.len() - 1;
+            if entry_place != last_place
+                && let Ok(last_order) = self.find_entry(last_place)
+            {
+                self.place_order.write_place(last_order, entry_place);
+            }
+            self.entry_items.swap_remove(entry_place).1
         }
     }
 
@@ -231,15 +398,17 @@ pub mod sorted_map {
 
     impl<'map, Key: Ord, Value> OccupiedEntry<'map, Key, Value> {
         pub fn get(&self) -> &Value {
-            &self.sorted_map.entry_items[self.entry_index].1
+            &self.sorted_map.entry_items[self.read_place()].1
         }
 
         pub fn get_mut(&mut self) -> &mut Value {
-            &mut self.sorted_map.entry_items[self.entry_index].1
+            let entry_place = self.read_place();
+            &mut self.sorted_map.entry_items[entry_place].1
         }
 
         pub fn into_mut(self) -> &'map mut Value {
-            &mut self.sorted_map.entry_items[self.entry_index].1
+            let entry_place = self.read_place();
+            &mut self.sorted_map.entry_items[entry_place].1
         }
 
         pub fn insert(&mut self, entry_value: Value) -> Value {
@@ -247,7 +416,11 @@ pub mod sorted_map {
         }
 
         pub fn remove(self) -> Value {
-            self.sorted_map.entry_items.remove(self.entry_index).1
+            self.sorted_map.remove_entry(self.order_place)
+        }
+
+        fn read_place(&self) -> usize {
+            self.sorted_map.read_place(self.order_place)
         }
     }
 
@@ -257,10 +430,19 @@ pub mod sorted_map {
         }
 
         pub fn insert(self, entry_value: Value) -> &'map mut Value {
-            self.sorted_map
-                .entry_items
-                .insert(self.entry_index, (self.entry_key, entry_value));
-            &mut self.sorted_map.entry_items[self.entry_index].1
+            let entry_place =
+                self.sorted_map
+                    .add_entry(self.order_place, self.entry_key, entry_value);
+            &mut self.sorted_map.entry_items[entry_place].1
+        }
+    }
+
+    impl<'map, Key, Value> Iterator for OrderedEntries<'map, Key, Value> {
+        type Item = (&'map Key, &'map Value);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let (entry_key, entry_value) = &self.entry_items[*self.place_items.next()? as usize];
+            Some((entry_key, entry_value))
         }
     }
 
@@ -285,22 +467,28 @@ pub mod sorted_map {
         type IntoIter = alloc::vec::IntoIter<(Key, Value)>;
 
         fn into_iter(self) -> Self::IntoIter {
-            self.entry_items.into_iter()
+            let mut taken_items: Vec<Option<(Key, Value)>> =
+                self.entry_items.into_iter().map(Some).collect();
+            let ordered_items: Vec<(Key, Value)> = self
+                .place_order
+                .list_items
+                .iter()
+                .flatten()
+                .filter_map(|&entry_place| taken_items[entry_place as usize].take())
+                .collect();
+            ordered_items.into_iter()
         }
     }
 
     impl<'map, Key, Value> IntoIterator for &'map SortedMap<Key, Value> {
         type Item = (&'map Key, &'map Value);
-        type IntoIter = core::iter::Map<
-            core::slice::Iter<'map, (Key, Value)>,
-            fn(&'map (Key, Value)) -> (&'map Key, &'map Value),
-        >;
+        type IntoIter = OrderedEntries<'map, Key, Value>;
 
         fn into_iter(self) -> Self::IntoIter {
-            fn split_entry<Key, Value>(map_entry: &(Key, Value)) -> (&Key, &Value) {
-                (&map_entry.0, &map_entry.1)
+            OrderedEntries {
+                place_items: self.place_order.list_items.iter().flatten(),
+                entry_items: &self.entry_items,
             }
-            self.entry_items.iter().map(split_entry)
         }
     }
 
