@@ -16,7 +16,7 @@ function count_given($some_number = 1, $step_number = 2, $third_number = 3) {
 function pick_plain($some_number = 2.5, $step_number = null, $third_number = true) {
     return $some_number;
 }
-function type_values(int $some_number, float $step_number = 1.5): float {
+function type_values($some_number, $step_number = 1.5) {
     return $some_number + $step_number;
 }
 function walk_down($some_number, $step_number = 1) {

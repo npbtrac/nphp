@@ -23,7 +23,7 @@ function keep_given($some_list)
 {
     $some_list[] = $missing_value;
 
-    return array_key_last($some_list);
+    return count($some_list);
 }
 
 for ($turn_index = 0; $turn_index < 4; $turn_index++) {
