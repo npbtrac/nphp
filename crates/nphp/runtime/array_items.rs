@@ -2,11 +2,14 @@
 //! (`src/array_blocks.rs`): the program's cells, and the blocks of its
 //! heap. Code from `eval` in the program works on the same arrays.
 
+use core::sync::atomic::AtomicU16;
+
 use crate::array_blocks::{ArrayValue, ArrayView};
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG,
-    TEXT_TAG, UNSET_TAG,
+    KEPT_BLOCKS_ADDRESS, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
+pub use crate::native_layout::KEPT_BLOCK_COUNT;
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell,
@@ -78,6 +81,16 @@ impl ItemValue {
     #[inline(always)]
     pub fn is_block(&self) -> bool {
         read_tag(&self.0) >= TEXT_TAG
+    }
+
+    /// Its whole number, when it is one.
+    #[inline(always)]
+    pub fn read_whole(&self) -> Option<i64> {
+        if read_tag(&self.0) == INTEGER_TAG {
+            Some(self.0.cell_payload as i64)
+        } else {
+            None
+        }
     }
 
     #[inline(always)]
@@ -369,7 +382,7 @@ pub fn allocate_bytes(byte_count: usize) -> *mut u8 {
     let heap_state = find_heap_state();
     let byte_count = byte_count as u64;
     if byte_count > MAX_TEXT_TOTAL - heap_state.live_bytes
-        || !crate::script_memory::check_memory(byte_count)
+        || !crate::script_memory::check_block_memory(byte_count)
     {
         return core::ptr::null_mut();
     }
@@ -377,14 +390,27 @@ pub fn allocate_bytes(byte_count: usize) -> *mut u8 {
     let block_address = unsafe { text_heap::take_block(heap_state, byte_count) };
     if !block_address.is_null() {
         heap_state.live_bytes += byte_count;
-        crate::script_memory::update_stack_limit();
     }
     block_address
 }
 
-/// Memory of [`allocate_bytes`] made larger, with its bytes; null, with
-/// the memory as it was, past the limit.
+/// Memory of [`allocate_bytes`] made larger or smaller, with its bytes;
+/// null, with the memory as it was, past the limit.
 pub fn resize_bytes(block_address: *mut u8, old_count: usize, new_count: usize) -> *mut u8 {
+    if new_count < old_count {
+        // A block's size says which blocks it is kept with once it is
+        // free: a smaller one is another block.
+        let new_address = allocate_bytes(new_count);
+        if !new_address.is_null() {
+            // Safety: both blocks have `new_count` bytes at least, and
+            // the old one is the array's own, used no more.
+            unsafe {
+                core::ptr::copy_nonoverlapping(block_address, new_address, new_count);
+                release_bytes(block_address, old_count);
+            }
+        }
+        return new_address;
+    }
     let heap_state = find_heap_state();
     let added_count = (new_count - old_count) as u64;
     if added_count > MAX_TEXT_TOTAL - heap_state.live_bytes
@@ -418,7 +444,37 @@ pub unsafe fn release_bytes(block_address: *mut u8, byte_count: usize) {
     heap_state.live_bytes -= byte_count as u64;
     // Safety: the caller's promise.
     unsafe { text_heap::give_block(heap_state, block_address, byte_count as u64) };
-    crate::script_memory::update_stack_limit();
+    crate::script_memory::lower_block_memory();
+}
+
+/// Where the places whole-number keys were last found at are kept
+/// ([`crate::array_blocks::ArrayView::find_key_place`]).
+#[inline(always)]
+pub fn find_number_hints() -> &'static [AtomicU16; NUMBER_HINT_COUNT] {
+    // Safety: the field is the program's own, always mapped; all zeros
+    // is a valid state.
+    unsafe { &*(NUMBER_HINTS_ADDRESS as *const [AtomicU16; NUMBER_HINT_COUNT]) }
+}
+
+/// The block kept at a place, which stays there
+/// ([`crate::array_blocks::ArrayValue::create_with_text`]).
+#[inline(always)]
+pub fn read_kept_block(place_index: usize) -> *mut u8 {
+    // Safety: the field is the program's own, always mapped, with a
+    // place for each index below the count; all zeros is no block.
+    unsafe { *(KEPT_BLOCKS_ADDRESS as *const *mut u8).add(place_index % KEPT_BLOCK_COUNT) }
+}
+
+/// Puts a block (or null) at a place; the one that was there.
+#[inline(always)]
+pub fn swap_kept_block(place_index: usize, new_block: *mut u8) -> *mut u8 {
+    // Safety: as [`read_kept_block`]; a program has one thread.
+    unsafe {
+        core::ptr::replace(
+            (KEPT_BLOCKS_ADDRESS as *mut *mut u8).add(place_index % KEPT_BLOCK_COUNT),
+            new_block,
+        )
+    }
 }
 
 /// What this run's hashes start from: numbers nobody outside knows,

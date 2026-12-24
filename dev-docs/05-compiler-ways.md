@@ -17,7 +17,7 @@ to 66,930 bytes, and Script 1 to 68,182 (68,525 before epic 15).
 | 1 | Code that does not exist yet when the script is compiled | the program carries nphp's interpreter | `eval`, includes with a worked-out path |
 | 2 | The script's own text and files, read while it runs | the program keeps the text of its files | no: designed |
 | 3 | Names that are only known while the script runs | tables of names | variables, functions and constants |
-| 4 | Functions and classes declared only in some runs | everything compiled ahead, switched on when declared | functions of included files (epic 14) |
+| 4 | Functions and classes declared only in some runs | everything compiled ahead, switched on when declared | functions of included files (epic 14), and those declared inside `if`, loops and functions (epic 19) |
 | 5 | A script that looks at itself | the program carries a description of itself | `__FILE__`, `__DIR__`, `__LINE__` |
 | 6 | Code that pauses, or runs at a moment the compiler doesn't see | state outside the stack; checks at fixed points | no: designed |
 | 7 | Things that hide a value's type | only that function uses general values | `$$name`, `eval`, `include` |
@@ -144,12 +144,14 @@ the program, whether its declaration runs or not. A declaration that
 runs switches its name on: one byte per function in the program's
 memory, set when the `include` of its file runs (epic 14). A call of a
 function that is off stops with "call to undefined function", as PHP's.
-A function declared inside `if` or inside another function, and
-classes, will work the same way: two declarations of one name are both
-compiled, and the one that runs is switched on.
+A function declared inside `if`, a loop or another function works the
+same way (epic 19, story 6): two declarations of one name are both
+compiled, and the one that runs is switched on. Classes will too.
 
 **What it costs.** One byte per function, and one check at a call of a
-function that isn't on from the start; nothing for the others.
+function that isn't on from the start; nothing for the others. A name
+with several declarations is called by its name
+([way 3](#3-tables-of-names)), and carries the piece for names.
 
 **What a later epic must not do.**
 - Compile only the declarations that are sure to run: which one runs is

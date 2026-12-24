@@ -115,7 +115,7 @@ by name keeps a table of its functions; constants are kept by name.
 | `global $name`, `$GLOBALS` | the script's variables, from a function, by name | the script's table of names | waits for arrays |
 | `$name()`, and a function given as `'name'` (`call_user_func`) | the function is known by name only | the table of functions; a function that can be called by name has a general entrance next to its plain one (compiler mode: the table in the program's constant data, an entrance for each function, and the runtime's piece for names) | resolved |
 | `$object->$name()`, `$name::method()`, `Name::$method()`, `'Name::method'`, `[$object, 'method']` | a method known by name only | a table of each class's methods | waits for classes |
-| arguments given by name (`name: value`) | a parameter known by name only | each function keeps its parameters' names and default values | waits for built-in functions |
+| arguments given by name (`name: value`) | a parameter known by name only | each function keeps its parameters' names and default values: a call of a known function puts its values in their places when it is compiled; one of a function found by its name, when it runs (compiler mode: the names and lines of the parameters in the table of functions, the names of the call in the constant data, and the runtime's piece for names; `crates/nphp/tests/default_value_test.rs` and `comparison/same_output/default_values.php`, epic 19, #129, story 1); names with `...` come with `...` (epic 18, #128, story 5) | resolved |
 | `new $name`, `new static`, `static::`, `instanceof $name`, `$object->$name`, `$name::CONSTANT`, `$name::$property`, properties added to an object while running | a class or a member known by name only | tables of classes and members | waits for classes |
 | `__get`, `__set`, `__isset`, `__unset`, `__call`, `__callStatic`, `__invoke`, `__toString`, `__serialize`, `__unserialize`, `__sleep`, `__wakeup`, `__set_state`, `__debugInfo`, `__clone` | PHP calls them by name | the table of each class's methods | waits for classes |
 | `call_user_func`, `function_exists`, `is_callable`, `func_num_args`, `func_get_arg` | they find a function, or a call's values, by name or position | the table of functions; a call keeps how many values it was given, and those past the parameters, in two hidden places of a function that asks for them | resolved |
@@ -141,10 +141,10 @@ its name on. An included file's functions already work this way (epic
 
 | Entry | Why it blocks | The way for it | State |
 |---|---|---|---|
-| a function or a class declared inside `if` (`if (!function_exists('name')) { function name() { ... } }`) | the name has a body only in some runs | compiled ahead; the declaration switches it on when it runs | waits for classes |
-| a function or a class declared inside a function | as above | as above | waits for classes |
-| a function or a class declared in a file that is included only in some runs | as above | the `include` switches it on (epic 14 for functions) | waits for classes |
-| two files that declare the same name, of which one is included | the name has two bodies | both compiled; the one whose declaration runs is switched on | waits for classes |
+| a function or a class declared inside `if` (`if (!function_exists('name')) { function name() { ... } }`) | the name has a body only in some runs | compiled ahead; the declaration switches it on when it runs; functions: resolved in epic 19, story 6 (`conditional_functions.php`, `conditional_function_test.rs`: `stop_calls_before_declaration`, `stop_taken_names`) | waits for classes |
+| a function or a class declared inside a function | as above | as above; functions: resolved in epic 19, story 6 (`conditional_functions.php`, `conditional_function_twice.php`, `stop_taken_names`) | waits for classes |
+| a function or a class declared in a file that is included only in some runs | as above | the `include` switches it on (epic 14 for functions); functions: resolved in epic 14, and in epic 19, story 6 (`conditional_functions.php`, `stop_calls_before_declaration`: `included-call`) | waits for classes |
+| two files that declare the same name, of which one is included | the name has two bodies | both compiled; the one whose declaration runs is switched on; functions: resolved in epic 19, story 6 (`conditional_functions.php`, `run_moved_program`, `stop_taken_names`: `files-first`) | waits for classes |
 | a class that extends a class loaded later | the parent is not known when the class is read | the class is linked to its parent when its declaration runs | waits for classes |
 | a class loaded at its first use (autoloading) | the class's file is chosen while running | an include with a worked-out path ([group 1](#group-1-code-that-does-not-exist-yet-when-the-script-is-compiled)) | waits for classes |
 | a constant whose value is worked out while running | the compiler can't know the value | `define` with any value (resolved in epic 15, story 4); `const NAME = value` and class constants come with classes | waits for classes |
@@ -241,7 +241,7 @@ running", and the program does what the mark says.
 |---|---|---|
 | 1 | `eval`; `include`, `include_once`, `require`, `require_once` with a worked-out path; both inside functions too, and both able to declare functions | stream wrappers, `include_path`, the OPcache functions |
 | 2 | the way is decided and described; nothing is built | every entry: they need built-in file functions and arrays |
-| 3 | `$$name`, `${...}`; `$name()`, `call_user_func`, `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`; `define`, `defined`, `constant`, and a constant read by its name | the entries that need arrays, `global`, arguments given by name, and everything about classes |
+| 3 | `$$name`, `${...}`; `$name()`, `call_user_func`, `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`; `define`, `defined`, `constant`, and a constant read by its name | the entries that need arrays, `global`, and everything about classes (arguments given by name: resolved by epic 19, story 1) |
 | 4, 6, 8 | nothing | every entry |
 | 7 | `eval`, `include`, `$$name`: only the function that uses one falls back | every other entry |
 | 5 | `__FILE__`, `__DIR__`, `__LINE__` | every other entry |

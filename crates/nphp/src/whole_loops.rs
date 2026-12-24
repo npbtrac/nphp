@@ -116,6 +116,9 @@ fn find_slot_effect(
         | CodeInstruction::JumpIfCompare { .. }
         | CodeInstruction::JumpIfValue { .. }
         | CodeInstruction::JumpIfPresent { .. }
+        | CodeInstruction::JumpUnlessDeclared { .. }
+        | CodeInstruction::JumpUnlessArray { .. }
+        | CodeInstruction::CheckDeclared { .. }
         | CodeInstruction::JumpIfLess { .. }
         | CodeInstruction::StartCall { .. }
         | CodeInstruction::PassArgument { .. }
@@ -124,7 +127,12 @@ fn find_slot_effect(
         | CodeInstruction::ReturnFromFile { .. }
         | CodeInstruction::StopUnmatched { .. }
         | CodeInstruction::RefuseReference { .. }
-        | CodeInstruction::SilenceEnd { .. } => Vec::new(),
+        | CodeInstruction::SilenceEnd { .. }
+        | CodeInstruction::CheckName { .. }
+        | CodeInstruction::StopName { .. }
+        | CodeInstruction::StopMissing { .. }
+        // It writes only a cell of the place's own.
+        | CodeInstruction::KeepDefault { .. } => Vec::new(),
         CodeInstruction::CopyValue { target_slot, .. }
         | CodeInstruction::ArithmeticValue { target_slot, .. }
         | CodeInstruction::ReadOffset { target_slot, .. }
@@ -163,7 +171,12 @@ fn find_slot_effect(
             written_slots.extend(argument_slot..argument_slot + argument_count);
             written_slots
         }
-        CodeInstruction::UnsetSlot { variable_slot }
+        // The runtime puts the values where the call's names say, and lets
+        // go of none of them.
+        CodeInstruction::CallNamed { target_slot, .. } => vec![target_slot],
+        CodeInstruction::FillParameter { parameter_slot, .. }
+        | CodeInstruction::StartDefault { parameter_slot, .. } => vec![parameter_slot],
+        CodeInstruction::UnsetSlot { variable_slot, .. }
         | CodeInstruction::StepSlot { variable_slot, .. } => vec![variable_slot],
         CodeInstruction::SilenceStart { saved_slot } => vec![saved_slot],
         CodeInstruction::UsePointer {
@@ -289,14 +302,16 @@ pub fn has_whole_form(code_instruction: CodeInstruction, whole_slots: &SlotSet) 
 }
 
 /// Whether the operator gives a whole number for two whole numbers,
-/// unless the ordinary code has to do it (a sum that doesn't fit, `%` by
-/// 0).
+/// unless the ordinary code has to do it (a sum or a power that doesn't
+/// fit, `%` by 0, a power below 0).
 fn gives_whole_number(arithmetic_operator: ArithmeticOperator) -> bool {
     matches!(
         arithmetic_operator,
         ArithmeticOperator::AddOperator
             | ArithmeticOperator::SubtractOperator
             | ArithmeticOperator::MultiplyOperator
+            | ArithmeticOperator::PowerOperator
+            | ArithmeticOperator::BitNotOperator
             | ArithmeticOperator::ModuloOperator
             | ArithmeticOperator::BitAndOperator
             | ArithmeticOperator::BitOrOperator

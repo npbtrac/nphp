@@ -75,6 +75,8 @@ Zend/tests/match/040.phpt
 Zend/tests/match/041.phpt
 Zend/tests/match/047.phpt
 Zend/tests/match/match_of_phi_optimization.phpt
+Zend/tests/named_params/defaults.phpt
+Zend/tests/namespaces/ns_039.phpt
 Zend/tests/oct_overflow_char.phpt
 Zend/tests/offset_assign.phpt
 Zend/tests/offsets/gh20194.phpt
@@ -84,6 +86,7 @@ Zend/tests/php_tag_only.phpt
 Zend/tests/remove_predecessor_of_pi_node.phpt
 Zend/tests/switch/bug26281.phpt
 Zend/tests/switch/bug26801.phpt
+Zend/tests/switch/bug29944.phpt
 Zend/tests/switch/continue_targeting_switch_warning.phpt
 Zend/tests/ternary_associativity.phpt
 Zend/tests/unreachable_phi_cycle.phpt
@@ -100,6 +103,7 @@ ext/opcache/tests/bug77310_1.phpt
 ext/opcache/tests/bug79475.phpt
 ext/opcache/tests/jit/gh15972.phpt
 ext/opcache/tests/jit/gh22004.phpt
+ext/opcache/tests/jmp_elim_002.phpt
 ext/opcache/tests/jmpz_jmp_elim.phpt
 ext/opcache/tests/opt/dce_011.phpt
 ext/opcache/tests/range_inference_hang.phpt
@@ -150,6 +154,7 @@ tests/lang/027.phpt
 tests/lang/033.phpt
 tests/lang/040.phpt
 tests/lang/bison1.phpt
+tests/lang/bug25922.phpt
 tests/lang/bug29566.phpt
 tests/lang/bug35382.phpt
 tests/lang/bug44654.phpt

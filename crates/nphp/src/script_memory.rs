@@ -218,14 +218,14 @@ pub use program_memory::*;
 #[cfg(nphp_runtime)]
 mod program_memory {
     use crate::native_layout::{
-        BUILT_IN_MEMORY_LIMIT, DATA_ADDRESS, EVAL_FRAMES_ADDRESS, HEAP_STATE_ADDRESS,
-        MEMORY_LIMIT_ADDRESS, MEMORY_PEAK_ADDRESS, MEMORY_SHORTAGE_ADDRESS, STACK_LIMIT_FIELD,
-        STACK_MARGIN_SIZE, STACK_TOP_FIELD,
+        BUILT_IN_MEMORY_LIMIT, CHECKED_BYTES_ADDRESS, DATA_ADDRESS, EVAL_FRAMES_ADDRESS,
+        HEAP_STATE_ADDRESS, MEMORY_LIMIT_ADDRESS, MEMORY_PEAK_ADDRESS, MEMORY_SHORTAGE_ADDRESS,
+        STACK_LIMIT_FIELD, STACK_MARGIN_SIZE, STACK_TOP_FIELD,
     };
     use crate::text_heap::HeapState;
     use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH, OperationFailure};
 
-    use super::{CALL_FRAME_SIZE, MEMORY_CHUNK_SIZE};
+    use super::{CALL_FRAME_SIZE, MEMORY_CHUNK_SIZE, SPARE_MEMORY_SIZE};
 
     /// The limit, or `u64::MAX` for none.
     pub fn find_memory_limit() -> u64 {
@@ -235,6 +235,8 @@ mod program_memory {
     /// Changes the limit, and how low compiled calls may take the stack.
     pub fn change_memory_limit(limit_bytes: u64) {
         write_field(MEMORY_LIMIT_ADDRESS, limit_bytes ^ BUILT_IN_MEMORY_LIMIT);
+        // What was counted ahead was counted for the old limit.
+        write_field(CHECKED_BYTES_ADDRESS, 0);
         update_stack_limit();
     }
 
@@ -247,7 +249,10 @@ mod program_memory {
             return;
         }
         let lowest_place = stack_top - FRAME_MEMORY_SIZE + STACK_MARGIN_SIZE;
-        let held_bytes = find_text_bytes() + read_field(EVAL_FRAMES_ADDRESS);
+        // With the bytes counted ahead: blocks are taken up to there
+        // with no look at this limit.
+        let held_bytes = find_text_bytes().max(read_field(CHECKED_BYTES_ADDRESS))
+            + read_field(EVAL_FRAMES_ADDRESS);
         let frame_room = find_memory_limit().saturating_sub(held_bytes);
         let stack_limit = stack_top.saturating_sub(frame_room).max(lowest_place);
         write_field(DATA_ADDRESS + u64::from(STACK_LIMIT_FIELD), stack_limit);
@@ -302,11 +307,74 @@ mod program_memory {
         true
     }
 
+    /// [`check_memory`] for a block of the heap that is taken next
+    /// (a string, an array): one comparison while the heap holds no
+    /// more than was counted ahead, [`SPARE_MEMORY_SIZE`] at a time as
+    /// interpreter mode counts, when the limit has room for that. The
+    /// stack's limit is the one of the bytes counted ahead, so calls
+    /// may stop up to twice that sooner than the bytes held ask.
+    #[inline(always)]
+    pub fn check_block_memory(byte_count: u64) -> bool {
+        byte_count <= read_field(CHECKED_BYTES_ADDRESS).saturating_sub(find_text_bytes())
+            || check_memory_ahead(byte_count)
+    }
+
+    /// Whether `held_bytes` of strings are no more than was counted
+    /// ahead, so that the heap may hold them with nothing more checked.
+    #[inline(always)]
+    pub fn check_counted_bytes(held_bytes: u64) -> bool {
+        held_bytes <= read_field(CHECKED_BYTES_ADDRESS)
+    }
+
+    /// After a block of the heap is given back: the bytes counted ahead
+    /// come down when they are more than two spares above those held.
+    #[inline(always)]
+    pub fn lower_block_memory() {
+        if read_field(CHECKED_BYTES_ADDRESS).wrapping_sub(find_text_bytes()) > 2 * SPARE_MEMORY_SIZE
+        {
+            count_memory_ahead(find_text_bytes());
+        }
+    }
+
+    #[inline(never)]
+    fn check_memory_ahead(byte_count: u64) -> bool {
+        if !check_memory(byte_count) {
+            return false;
+        }
+        count_memory_ahead(find_text_bytes().saturating_add(byte_count));
+        true
+    }
+
+    /// Counts a spare ahead of `held_bytes` when the limit has room for
+    /// it, and nothing ahead when it hasn't: each block is then looked
+    /// at, as near the limit it must be.
+    #[inline(never)]
+    fn count_memory_ahead(held_bytes: u64) {
+        let ahead_bytes = held_bytes.saturating_add(SPARE_MEMORY_SIZE);
+        let counted_bytes = ahead_bytes
+            .saturating_add(find_stack_bytes())
+            .saturating_add(read_field(EVAL_FRAMES_ADDRESS));
+        let checked_bytes = if counted_bytes <= find_memory_limit() {
+            // The most held counts them too, as interpreter mode's does:
+            // it is never below what the script holds on the way there.
+            if counted_bytes > read_field(MEMORY_PEAK_ADDRESS) {
+                write_field(MEMORY_PEAK_ADDRESS, counted_bytes);
+            }
+            ahead_bytes
+        } else {
+            0
+        };
+        write_field(CHECKED_BYTES_ADDRESS, checked_bytes);
+        update_stack_limit();
+    }
+
     /// Counts `byte_count` more bytes of frames of code from `eval`.
     pub fn reserve_memory(byte_count: u64) -> bool {
         if !check_memory(byte_count) {
             return false;
         }
+        // The bytes counted ahead were counted without these frames.
+        write_field(CHECKED_BYTES_ADDRESS, 0);
         write_field(
             EVAL_FRAMES_ADDRESS,
             read_field(EVAL_FRAMES_ADDRESS) + byte_count,
@@ -349,6 +417,9 @@ mod program_memory {
     }
 
     pub fn reset_peak_usage() {
+        // The next block is counted again, and the most held with it.
+        write_field(CHECKED_BYTES_ADDRESS, 0);
+        update_stack_limit();
         write_field(MEMORY_PEAK_ADDRESS, find_memory_usage().0);
     }
 
