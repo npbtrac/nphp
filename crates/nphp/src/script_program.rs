@@ -63,8 +63,9 @@ pub struct ScriptFunction {
     /// What a declaration gives; `None` when no file declares it, so a
     /// call to it stops the script.
     pub function_body: Option<FunctionBody>,
-    /// Whether the code calls it by this name: code that arrives while
-    /// the script runs often only declares functions.
+    /// Whether the code calls it by this name, or may find it by a
+    /// worked-out one for a call that names a parameter of it: code that
+    /// arrives while the script runs often only declares functions.
     pub is_called: bool,
 }
 
@@ -74,8 +75,8 @@ pub struct FunctionBody {
     /// The file that declares it, by its index in `file_items` (the
     /// first, when several scopes include that file).
     pub file_index: usize,
-    /// Its parameters are its first variables, in order.
-    pub parameter_count: usize,
+    /// Its parameters, in order: they are its first variables.
+    pub parameter_items: Vec<FunctionParameter>,
     /// Its variables' names, by slot in its own scope.
     pub variable_names: Rc<ScopeNames>,
     pub statement_list: Vec<ScriptStatement>,
@@ -88,6 +89,46 @@ pub struct FunctionBody {
     /// `func_get_arg`), so its frame keeps how many it got, and those
     /// past its parameters.
     pub keeps_argument_list: bool,
+}
+
+impl FunctionBody {
+    /// How many of its parameters a call must give a value: those with no
+    /// default value, which come first (PHP takes one before them that has
+    /// a default value as one that has none).
+    pub fn count_required(&self) -> usize {
+        self.parameter_items
+            .iter()
+            .filter(|function_parameter| function_parameter.default_value.is_none())
+            .count()
+    }
+
+    /// The parameter of this name (in the case the declaration writes it),
+    /// by its place in the list.
+    pub fn find_parameter(&self, parameter_name: &[u8]) -> Option<usize> {
+        self.list_parameter_names()
+            .position(|declared_name| declared_name.as_bytes() == parameter_name)
+    }
+
+    /// The parameters' names, in order.
+    pub fn list_parameter_names(&self) -> impl Iterator<Item = &str> {
+        self.variable_names
+            .list_own_names()
+            .take(self.parameter_items.len())
+            .map(|(_, parameter_name)| parameter_name)
+    }
+}
+
+/// A parameter of a function: `$name` or `$name = <default>`. Its name is
+/// its variable's ([`FunctionBody::variable_names`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionParameter {
+    /// What it holds when a call gives it no value: a constant expression,
+    /// worked out when a call needs it. `None` when each call must give it
+    /// one.
+    pub default_value: Option<ScriptExpression>,
+    /// Its line in the declaration, where PHP names what goes wrong with
+    /// it.
+    pub line_number: u32,
 }
 
 /// One file of the program, as one scope includes it: a file included
@@ -637,6 +678,28 @@ pub enum ScriptExpression {
         /// The line of the call's start, where PHP names a failed call.
         line_number: u32,
     },
+    /// A call that gives its last values by name: `name(1, size: 2)`.
+    NamedCall(Box<NamedCall>),
+}
+
+/// A call whose last values each name their parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedCall {
+    /// The call, a [`ScriptExpression::CallFunction`] or a
+    /// [`ScriptExpression::CallByName`] with all its values, in the order
+    /// they are written.
+    pub call_expression: ScriptExpression,
+    /// The names of its last values, in order.
+    pub name_items: Vec<ArgumentName>,
+}
+
+/// The name of a value of a call: `size` in `name(size: 2)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgumentName {
+    pub argument_name: String,
+    /// Where its value starts: the line PHP names when no parameter has
+    /// that name.
+    pub line_number: u32,
 }
 
 impl ScriptExpression {

@@ -3,3 +3,4 @@
 /.claude/settings.local.json
 /.env
 .vscode
+__pycache__/

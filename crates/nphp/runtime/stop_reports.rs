@@ -44,13 +44,14 @@ use crate::native_layout::{
     OUTPUT_LINK_FIELD, PENDING_ADDRESS, RETURN_CELL_ADDRESS, SHOW_RULE_ADDRESS, STACK_LIMIT_FIELD,
     STACK_TOP_FIELD, TEXT_TAG, TRACE_TABLE_FIELD, UNSET_TAG,
 };
+use crate::named_calls::{NamedState, write_user_call};
 use crate::php_messages::{
     E_ALL, E_ERROR, E_USER_ERROR, ReportHead, ShowRule, ThrownClass, find_level_label,
 };
 use crate::site_places::visit_site_path;
 use crate::text_heap::{self, TextBlock, find_text_bytes};
 use crate::value_cells::{
-    BEGUN_REPORT_KIND, EXIT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell,
+    BEGUN_REPORT_KIND, EXIT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, USER_CALL_MARK, ValueCell,
     find_heap_state, release_uncounted, release_value, view_cell, write_failure, write_stop,
 };
 use crate::value_rules::{CallFailure, OperationFailure, ValueView, check_exhausted_message};
@@ -68,6 +69,10 @@ pub const PATH_END: u8 = 2;
 pub const CALL_KIND: u64 = 0;
 pub const ENTRANCE_KIND: u64 = 1;
 pub const FOUND_KIND: u64 = 2;
+/// As [`FOUND_KIND`], for a call whose last values have names: what it
+/// keeps on the stack is above its return address
+/// (`runtime/named_arguments.rs`).
+pub const NAMED_KIND: u64 = 4;
 /// The return address in the program's routine that calls a function for
 /// the runtime (an error handler, a function for the end): the place the
 /// call shows is the 8 bytes above it (0: none, `[internal function]`).
@@ -305,6 +310,21 @@ pub unsafe extern "C" fn nphp_report_stop(
         };
         if !frame_text.is_empty() {
             let stop_place = (!place_record.is_null()).then_some((stop_part, stop_line));
+            // `call_user_func` with names made the call: its frame too.
+            let frame_text = match frame_text.strip_prefix(&[USER_CALL_MARK]) {
+                Some(marked_text) => {
+                    let inner_length = marked_text
+                        .iter()
+                        .position(|&frame_byte| frame_byte == USER_CALL_MARK)
+                        .unwrap_or(marked_text.len());
+                    write_frame_head(output_writer, frame_count, None);
+                    output_writer.write_bytes(&marked_text[..inner_length]);
+                    output_writer.write_bytes(b"\n");
+                    frame_count += 1;
+                    marked_text.get(inner_length + 1..).unwrap_or_default()
+                }
+                None => frame_text,
+            };
             write_frame_head(output_writer, frame_count, stop_place);
             output_writer.write_bytes(frame_text);
             output_writer.write_bytes(b"\n");
@@ -314,8 +334,9 @@ pub unsafe extern "C" fn nphp_report_stop(
             // Safety: the record of the copied call comes from the place's
             // record, and its values are in the frame of the code at that
             // place.
-            unsafe { write_inline_frame(output_writer, frame_count, inline_record, frame_pointer) };
-            frame_count += 1;
+            frame_count = unsafe {
+            write_inline_frame(output_writer, (frame_count, frame_limit), inline_record, frame_pointer)
+        };
         }
         // Safety: the walk reads only addresses it found on the script's
         // stack, and records the table of call places names.
@@ -582,8 +603,9 @@ unsafe fn write_begun_report(
     if !inline_record.is_null() && frame_count < frame_limit {
         // Safety: the record of the copied call comes from the place's
         // record, and its values are in the frame of the code at that place.
-        unsafe { write_inline_frame(output_writer, frame_count, inline_record, frame_pointer) };
-        frame_count += 1;
+        frame_count = unsafe {
+            write_inline_frame(output_writer, (frame_count, frame_limit), inline_record, frame_pointer)
+        };
     }
     frame_count =
         // Safety: the walk reads only addresses it found on the script's
@@ -814,39 +836,93 @@ fn write_call_text(output_writer: &mut OutputWriter, function_name: &[u8], param
 }
 
 /// The frame of a call whose function's body was copied into its caller,
-/// which runs in the frame at `frame_pointer`.
+/// which runs in the frame at `frame_pointer`, then that of the call of
+/// `call_user_func` that made it, if one did; at most `frame_limit`
+/// frames in all. Gives the count of frames after them.
 ///
 /// # Safety
 /// `inline_record` is a record of a copied call nphp wrote, whose
 /// values are cells of the frame at `frame_pointer` that hold values.
 unsafe fn write_inline_frame(
     output_writer: &mut OutputWriter,
-    frame_count: u32,
+    (frame_count, frame_limit): (u32, u32),
     inline_record: *const u8,
     frame_pointer: u64,
-) {
-    // Safety: a record of a copied call nphp wrote has the four numbers, a
-    // kind and a value for each parameter, then the name's and the path's
-    // bytes; each value is a cell of the frame running that code or a cell at
-    // a fixed address.
+) -> u32 {
+    // Safety: a record of a copied call nphp wrote has the four numbers and
+    // the count of call_user_func's values, a kind and a value for each
+    // parameter, then the name's and the path's bytes, and what
+    // call_user_func's frame shows; each value is a cell of the frame
+    // running that code or a cell at a fixed address.
     unsafe {
         let call_line = *(inline_record as *const u32);
         let name_length = *(inline_record.add(4) as *const u32) as usize;
         let parameter_count = *(inline_record.add(8) as *const u32) as usize;
         let part_length = *(inline_record.add(12) as *const u32) as usize;
-        let name_start = inline_record.add(16 + 16 * parameter_count);
+        let user_count = *(inline_record.add(16) as *const u64) as usize;
+        let parameter_start = inline_record.add(24);
+        let name_start = parameter_start.add(16 * parameter_count);
         let function_name = core::slice::from_raw_parts(name_start, name_length);
         let caller_part = core::slice::from_raw_parts(name_start.add(name_length), part_length);
-        write_frame_head(output_writer, frame_count, Some((caller_part, call_line)));
-        let mut parameter_views = (0..parameter_count).map(|parameter_index| {
-            let descriptor = inline_record.add(16 + 16 * parameter_index);
+        let read_view = |parameter_index: usize| {
+            let descriptor = parameter_start.add(16 * parameter_index);
             read_parameter_view(
                 *(descriptor as *const u64),
                 *(descriptor.add(8) as *const u64),
                 frame_pointer,
             )
-        });
-        write_call_text(output_writer, function_name, &mut parameter_views);
+        };
+        let call_place = Some((caller_part, call_line));
+        write_frame_head(output_writer, frame_count, call_place.filter(|_| user_count == 0));
+        write_call_text(output_writer, function_name, &mut (0..parameter_count).map(read_view));
+        if user_count == 0 || frame_count + 1 >= frame_limit {
+            return frame_count + 1;
+        }
+        let user_start = name_start.add(name_length + part_length);
+        write_frame_head(output_writer, frame_count + 1, call_place);
+        // The function's name, then each value: its parameter and its name.
+        let mut next_start = user_start;
+        let callback_name = read_counted_bytes(&mut next_start);
+        let read_value = |value_index: usize| {
+            let mut value_start = next_start;
+            for _ in 0..value_index {
+                value_start = value_start.add(4);
+                read_counted_bytes(&mut value_start);
+            }
+            let parameter_index = (value_start as *const u32).read_unaligned() as usize;
+            value_start = value_start.add(4);
+            (parameter_index, read_counted_bytes(&mut value_start))
+        };
+        let value_count = user_count - 1;
+        let first_named = (0..value_count)
+            .find(|&value_index| !read_value(value_index).1.is_empty())
+            .unwrap_or(value_count);
+        let user_views = core::iter::once(crate::value_rules::ValueView::TextBytes(callback_name))
+            .chain((0..value_count).map(|value_index| read_view(read_value(value_index).0)));
+        let _ = crate::php_messages::write_named_frame(
+            b"call_user_func",
+            user_views,
+            first_named + 1,
+            |name_index| read_value(first_named + name_index).1,
+            output_writer,
+        );
+        output_writer.write_bytes(b"\n");
+    }
+    frame_count + 2
+}
+
+/// The bytes at `next_start`, after their length (4 bytes, not aligned);
+/// moves it past them.
+///
+/// # Safety
+/// `next_start` points to such bytes, which nphp wrote.
+unsafe fn read_counted_bytes<'record>(next_start: &mut *const u8) -> &'record [u8] {
+    // Safety: the length comes first, then that many bytes.
+    unsafe {
+        let byte_count = (*next_start as *const u32).read_unaligned() as usize;
+        let first_byte = next_start.add(4);
+        *next_start = first_byte.add(byte_count);
+        core::slice::from_raw_parts(first_byte, byte_count)
     }
 }
 
@@ -946,6 +1022,9 @@ unsafe fn write_frames(
             break;
         };
         let mut handler_inline = core::ptr::null();
+        // The call of `call_user_func` that made this one, when it gives
+        // values by name.
+        let mut user_state: *const NamedState = core::ptr::null();
         let call_place = match call_kind {
             // Safety: a record of a call has its place's address first.
             CALL_KIND => (unsafe { *(call_record as *const u64) }) as *const u8,
@@ -962,6 +1041,15 @@ unsafe fn write_frames(
                 // Safety: the address is on the stack, checked above.
                 match find_call_place(unsafe { *(outer_address as *const u64) }) {
                     Some((FOUND_KIND, found_place)) => found_place,
+                    Some((NAMED_KIND, found_place)) => {
+                        user_state = (outer_address + 8) as *const NamedState;
+                        // Safety: the code that made the call keeps the state
+                        // there while it runs.
+                        if !unsafe { (*user_state).is_user_call() } {
+                            user_state = core::ptr::null();
+                        }
+                        found_place
+                    }
                     // The runtime called it (an error handler): the place
                     // its routine keeps, whose inlined call is the next
                     // frame.
@@ -995,7 +1083,8 @@ unsafe fn write_frames(
                 let (call_line, call_part, _) = read_place(call_place);
                 Some((call_part, call_line))
             };
-            write_frame_head(output_writer, frame_count, place_item);
+            let inner_place = if user_state.is_null() { place_item } else { None };
+            write_frame_head(output_writer, frame_count, inner_place);
             // A function that keeps its call's values: as many as the
             // call gave, those past its parameters in its list.
             let (argument_count, argument_list) = match count_slot {
@@ -1026,6 +1115,12 @@ unsafe fn write_frames(
                 }
             });
             write_call_text(output_writer, function_name, &mut parameter_views);
+            if !user_state.is_null() && frame_count + 1 < frame_limit {
+                frame_count += 1;
+                write_frame_head(output_writer, frame_count, place_item);
+                let _ = write_user_call(&*user_state, output_writer);
+                output_writer.write_bytes(b"\n");
+            }
         }
         frame_count += 1;
         // Safety: the word is on the stack, checked above.
@@ -1033,8 +1128,9 @@ unsafe fn write_frames(
         if !handler_inline.is_null() {
             // Safety: the record of the copied call comes from the handler's
             // place record, and its values are in the frame that called it.
-            unsafe { write_inline_frame(output_writer, frame_count, handler_inline, frame_pointer) };
-            frame_count += 1;
+            frame_count = unsafe {
+            write_inline_frame(output_writer, (frame_count, frame_limit), handler_inline, frame_pointer)
+        };
         }
     }
     frame_count
@@ -1169,6 +1265,9 @@ impl OutputWriter {
         }
     }
 
+    // Called from many places: a copy of it in each took 9 KB of every
+    // compiled program.
+    #[inline(never)]
     fn write_bytes(&mut self, mut written_bytes: &[u8]) {
         while !written_bytes.is_empty() {
             if self.buffer_length == self.buffer_bytes.len() {

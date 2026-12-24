@@ -214,6 +214,14 @@ const STOPPED_LINES: &[(&str, &str)] = &[
         "\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, null given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
     (
+        "echo count(true);",
+        "\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, true given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo count(false);",
+        "\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, false given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
         "echo sizeof('x');",
         "\nFatal error: Uncaught TypeError: sizeof(): Argument #1 ($value) must be of type Countable|array, string given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
@@ -591,6 +599,27 @@ fn give_back_taken_arrays() {
         (
             FAILURE_EXIT_CODE,
             "\nFatal error: Uncaught Error: Cannot use string offset as an array in ROOT/main.php:5\nStack trace:\n#0 ROOT/main.php(7): change_items(Array, 'abc')\n#1 {main}\n  thrown in ROOT/main.php on line 5\n",
+            "",
+        ),
+    );
+}
+
+/// A short function that changes its parameter and gives it back has its
+/// body copied where it is called, and its changed copy written over the
+/// array the caller's variable holds: a write that fails there, after
+/// turns that went well, still stops at the function's line, with its
+/// call and its values in the stack trace.
+#[test]
+fn stop_in_a_copied_body() {
+    check_answer(
+        "copied",
+        &[(
+            "main.php",
+            "<?php\nfunction change_copy($given_list, $place_key, $new_value) {\n    $given_list[$place_key] = $new_value;\n    return $given_list;\n}\nfunction run_turns($kept_list, $turn_count) {\n    $changed_list = [];\n    for ($turn_index = 0; $turn_index < $turn_count; $turn_index++) {\n        $changed_list = change_copy($kept_list, $turn_index, $turn_index * 2);\n        echo count($changed_list), $changed_list[$turn_index], \"\\n\";\n        if ($turn_index == 2) {\n            $kept_list = 7;\n        }\n    }\n}\nrun_turns([5, 6, 7], 5);\n",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "30\n32\n34\n\nFatal error: Uncaught Error: Cannot use a scalar value as an array in ROOT/main.php:3\nStack trace:\n#0 ROOT/main.php(9): change_copy(7, 3, 6)\n#1 ROOT/main.php(16): run_turns(7, 5)\n#2 {main}\n  thrown in ROOT/main.php on line 3\n",
             "",
         ),
     );

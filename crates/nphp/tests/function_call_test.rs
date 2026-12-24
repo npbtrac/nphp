@@ -386,15 +386,6 @@ fn refuse_before_running() {
             ),
         ),
         (
-            "default",
-            "<?php function add_two($a, $b = 2) {}",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a default value of a parameter in main.php on line 1\n",
-            ),
-        ),
-        (
             "type",
             "<?php function add_two(int $a) {}",
             (
@@ -455,15 +446,6 @@ fn refuse_before_running() {
                 FAILURE_EXIT_CODE,
                 "",
                 "nphp: not supported: \"...\" in a call in main.php on line 2\n",
-            ),
-        ),
-        (
-            "named",
-            "<?php function add_two($a) {}\nadd_two(a: 1);",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: an argument given by name in main.php on line 2\n",
             ),
         ),
         (
@@ -754,4 +736,54 @@ fn survive_hostile_functions() {
             "",
         ),
     );
+}
+
+/// A string or a number worked out for a call whose body is copied is
+/// there for the stack trace of a failure in it, though one step of the
+/// body alone reads it (epic 19, with improvement 18.1).
+#[test]
+fn traces_values_read_once() {
+    for (test_name, body_text, passed_value, shown_value) in [
+        (
+            "cast",
+            "$b = (int) $a; return $b % 0;",
+            "(string) $n",
+            "'5'",
+        ),
+        ("cut", "return (int) $a % 0;", "$n . ' x'", "'5 x'"),
+        (
+            "same",
+            "$b = $a === 'n5'; return $b % 0;",
+            "'n' . $n",
+            "'n5'",
+        ),
+        (
+            "choice",
+            "if ($a === 'q5') { return 1; } return 5 % 0;",
+            "'n' . $n",
+            "'n5'",
+        ),
+        ("sum", "$b = $a * 2; return $b % 0;", "$n + 1", "6"),
+    ] {
+        for call_text in [
+            "$n = rand(5, 5); echo f(VALUE);",
+            "for ($i = 0; $i < 3; $i++) { $n = 5 + rand(0, 0); if ($i > 1) { echo f(VALUE); } }",
+        ] {
+            let script_text = format!(
+                "<?php\nfunction f($a) {{ {body_text} }}\n{}\n",
+                call_text.replace("VALUE", passed_value)
+            );
+            let run_answer = run_both_modes(
+                &format!("trace-{test_name}-{}", call_text.len()),
+                &[("main.php", &script_text)],
+            );
+            assert!(
+                run_answer.output_text.contains(&format!(
+                    "#0 ROOT/main.php(3): f({shown_value})\n#1 {{main}}"
+                )),
+                "{script_text}: {}",
+                run_answer.output_text
+            );
+        }
+    }
 }

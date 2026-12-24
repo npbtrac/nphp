@@ -15,12 +15,14 @@
 use core::marker::PhantomData;
 use core::ops::Deref;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::array_items::{
-    ItemValue, KeyText, allocate_bytes, find_hash_seed, release_bytes, resize_bytes,
+    ItemValue, KEPT_BLOCK_COUNT, KeyText, allocate_bytes, find_hash_seed, find_number_hints,
+    read_kept_block, release_bytes, resize_bytes, swap_kept_block,
 };
 use crate::name_hasher::NameHasher;
-use crate::value_rules::{PointerUse, ValueView, is_same_bytes};
+use crate::value_rules::{NumberValue, PointerUse, ValueView, is_same_bytes};
 
 /// The use count of an array that is never freed: the empty one, and
 /// those written in the script of a compiled program.
@@ -41,15 +43,55 @@ pub const WRITTEN_SEED: (u64, u64) = (0x243F_6A88_85A3_08D3, 0x1319_8A2E_0370_73
 /// The room of an array's first block when elements are added one by one.
 const FIRST_ROOM: u32 = 4;
 
+/// The place a freed list of the first room is kept at
+/// ([`keep_first_block`]); a table of one key is kept at one of the
+/// places before it, by its key's hash.
+const KEPT_LIST_PLACE: usize = KEPT_BLOCK_COUNT - 1;
+/// The longest string key a kept table holds, in bytes: a kept block
+/// keeps its key's string from being freed.
+const MOST_KEPT_KEY: usize = 32;
+
 /// The bit of a hash that says its key is a string.
 const TEXT_KEY_FLAG: u32 = 1 << 31;
+/// [`ArrayHeader::key_marks`] of a table known to have had whole numbers
+/// as its keys only, since it was made: no string is looked for in it.
+/// A table that is not known to is without it, whatever its keys.
+const NUMBER_KEYS_MARK: u8 = 1;
 /// The most elements an array has room for: more than fit in all the
 /// memory a script may hold, so no sum of sizes below can overflow.
 const MOST_ROOM: u64 = 1 << 30;
 /// The most room whose index has places of one byte.
 const MOST_BYTE_ROOM: u32 = 128;
+/// The most places of a table that are read one after the other for a
+/// whole-number key, with no hash worked out
+/// ([`ArrayView::scan_number_place`]): a table with more is searched
+/// by its index.
+const MOST_SCANNED_PLACES: u32 = 4;
 /// What an array with no key has as its next one.
-const NO_NEXT_KEY: i64 = i64::MIN;
+pub const NO_NEXT_KEY: i64 = i64::MIN;
+/// The bits of a list's next key that are its next place when `[] = ...`
+/// writes there: all but the first, so that [`NO_NEXT_KEY`] is the place
+/// 0 of a list with no element. (A list's next key is never below 0
+/// otherwise.)
+pub const NEXT_KEY_BITS: i64 = i64::MAX;
+
+/// Where a list's [`ArrayHeader::key_marks`] keep the room PHP's own
+/// array had when the list was last made shorter, as a power of two
+/// ([`find_php_room`]); 0 for a list that never was, and for one that
+/// never had more than the room of PHP's smallest array.
+const KEPT_ROOM_SHIFT: u8 = 1;
+/// The room of PHP's smallest array.
+const FIRST_PHP_ROOM: u64 = 8;
+/// The first whole-number key that makes a table of an array with no
+/// element: the keys below it have a place in PHP's smallest array.
+const FIRST_PHP_KEY: i64 = FIRST_PHP_ROOM as i64;
+
+/// The most room of a list that [`ArrayValue::empty_list`] keeps: 1,056
+/// bytes with its header.
+pub const MOST_KEPT_ROOM: u32 = 64;
+/// The most values [`ArrayValue::refill_list`] copies: past them, sharing
+/// the array until it is changed costs less.
+pub const MOST_REFILLED_VALUES: u32 = 8;
 
 pub const ARRAY_HEADER_SIZE: usize = 32;
 pub const ARRAY_ITEM_SIZE: usize = 16;
@@ -61,7 +103,9 @@ pub const ELEMENT_COUNT_OFFSET: usize = 8;
 pub const USED_COUNT_OFFSET: usize = 12;
 /// Where the rest of what the compiled code reads is.
 pub const BLOCK_FORM_OFFSET: usize = 5;
+pub const KEY_MARKS_OFFSET: usize = 6;
 pub const ROOM_COUNT_OFFSET: usize = 16;
+pub const POINTER_PLACE_OFFSET: usize = 20;
 pub const NEXT_KEY_OFFSET: usize = 24;
 
 /// How an array's block starts.
@@ -72,8 +116,10 @@ pub struct ArrayHeader {
     use_count: u32,
     block_kind: u8,
     block_form: u8,
+    /// [`NUMBER_KEYS_MARK`], or 0.
+    key_marks: u8,
     /// The collector's (epic 22).
-    collector_marks: u16,
+    collector_marks: u8,
     /// How many elements it has.
     element_count: u32,
     /// How many places are used, those of elements taken out included.
@@ -95,7 +141,9 @@ const _: () = {
     assert!(core::mem::offset_of!(ArrayHeader, element_count) == ELEMENT_COUNT_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, used_count) == USED_COUNT_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, block_form) == BLOCK_FORM_OFFSET);
+    assert!(core::mem::offset_of!(ArrayHeader, key_marks) == KEY_MARKS_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, room_count) == ROOM_COUNT_OFFSET);
+    assert!(core::mem::offset_of!(ArrayHeader, pointer_place) == POINTER_PLACE_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, next_key) == NEXT_KEY_OFFSET);
 };
 
@@ -104,6 +152,7 @@ static EMPTY_ARRAY: ArrayHeader = ArrayHeader {
     use_count: UNCOUNTED_USES,
     block_kind: ARRAY_KIND,
     block_form: LIST_FORM,
+    key_marks: 0,
     collector_marks: 0,
     element_count: 0,
     used_count: 0,
@@ -126,6 +175,36 @@ pub enum ArrayFailure {
     MemoryShortage,
     /// `$list[] = ...` past the largest key.
     NextKeyTaken,
+}
+
+/// Whether two strings of one length, 16 bytes at most, hold the same
+/// bytes: two pieces of each that overlap, or the first, middle and last
+/// byte of three at most.
+#[allow(dead_code)]
+#[inline(always)]
+fn is_short_same(left_bytes: &[u8], right_bytes: &[u8]) -> bool {
+    if let (Some(left_first), Some(left_last), Some(right_first), Some(right_last)) = (
+        left_bytes.first_chunk::<8>(),
+        left_bytes.last_chunk::<8>(),
+        right_bytes.first_chunk::<8>(),
+        right_bytes.last_chunk::<8>(),
+    ) {
+        u64::from_le_bytes(*left_first) == u64::from_le_bytes(*right_first)
+            && u64::from_le_bytes(*left_last) == u64::from_le_bytes(*right_last)
+    } else if let (Some(left_first), Some(left_last), Some(right_first), Some(right_last)) = (
+        left_bytes.first_chunk::<4>(),
+        left_bytes.last_chunk::<4>(),
+        right_bytes.first_chunk::<4>(),
+        right_bytes.last_chunk::<4>(),
+    ) {
+        u32::from_le_bytes(*left_first) == u32::from_le_bytes(*right_first)
+            && u32::from_le_bytes(*left_last) == u32::from_le_bytes(*right_last)
+    } else {
+        let middle_index = left_bytes.len() / 2;
+        left_bytes.first() == right_bytes.first()
+            && left_bytes.get(middle_index) == right_bytes.get(middle_index)
+            && left_bytes.last() == right_bytes.last()
+    }
 }
 
 /// One use of an array's block.
@@ -231,13 +310,13 @@ pub fn hash_array_key(hash_seed: (u64, u64), array_key: ArrayKey<'_>) -> u32 {
 /// How many places the index of a table with this room has: a power of
 /// two, always more than the room, so a search always ends.
 #[inline(always)]
-pub fn find_index_count(room_count: u32) -> u32 {
+pub const fn find_index_count(room_count: u32) -> u32 {
     (room_count + room_count / 2 + 1).next_power_of_two()
 }
 
 /// How many bytes a block with this room takes.
 #[inline(always)]
-pub fn find_block_size(is_table: bool, room_count: u32) -> usize {
+pub const fn find_block_size(is_table: bool, room_count: u32) -> usize {
     let room_count = room_count as usize;
     if is_table {
         ARRAY_HEADER_SIZE + TABLE_PLACE_SIZE * room_count + find_index_size(room_count as u32)
@@ -247,7 +326,7 @@ pub fn find_block_size(is_table: bool, room_count: u32) -> usize {
 }
 
 #[inline(always)]
-fn find_index_size(room_count: u32) -> usize {
+const fn find_index_size(room_count: u32) -> usize {
     let place_size = if room_count <= MOST_BYTE_ROOM { 1 } else { 4 };
     find_index_count(room_count) as usize * place_size
 }
@@ -306,6 +385,44 @@ unsafe fn add_index_place(
     }
 }
 
+/// The place an index has at a position: 0, or one more than a place.
+///
+/// # Safety
+/// As [`fill_table_index`], and the position is in the index.
+#[inline(always)]
+unsafe fn read_index_place(index_start: *mut u8, room_count: u32, index_position: u32) -> u32 {
+    // Safety: the caller's promise.
+    unsafe {
+        if room_count <= MOST_BYTE_ROOM {
+            u32::from(*index_start.add(index_position as usize))
+        } else {
+            *(index_start as *const u32).add(index_position as usize)
+        }
+    }
+}
+
+/// Writes the place an index has at a position.
+///
+/// # Safety
+/// As [`read_index_place`].
+#[inline(always)]
+unsafe fn write_index_place(
+    index_start: *mut u8,
+    room_count: u32,
+    index_position: u32,
+    place_number: u32,
+) {
+    // Safety: the caller's promise; a place number of a small room is
+    // below 256.
+    unsafe {
+        if room_count <= MOST_BYTE_ROOM {
+            *index_start.add(index_position as usize) = place_number as u8;
+        } else {
+            *(index_start as *mut u32).add(index_position as usize) = place_number;
+        }
+    }
+}
+
 /// Whether a hash is a string key's.
 #[allow(dead_code)]
 pub fn is_text_hash(key_hash: u32) -> bool {
@@ -324,6 +441,56 @@ impl<'array> ArrayView<'array> {
         self.find_header().used_count as usize
     }
 
+    /// Whether the array is a list with an element in each of its places,
+    /// whose next key is its next place, and for which PHP has no more
+    /// room than such a list takes: what adding its elements one by one
+    /// to a new array makes.
+    pub fn is_fresh_list(self) -> bool {
+        let array_header = self.find_header();
+        let used_count = array_header.used_count;
+        array_header.block_form == LIST_FORM
+            && used_count != 0
+            && array_header.element_count == used_count
+            && array_header.next_key == i64::from(used_count)
+            && find_php_room(array_header)
+                == u64::from(used_count)
+                    .next_power_of_two()
+                    .max(FIRST_PHP_ROOM)
+    }
+
+    /// What a list's header keeps of the room PHP has for it
+    /// ([`find_php_room`]): a compiled program writes it in the block of
+    /// an array written in the script.
+    pub fn find_key_marks(self) -> u8 {
+        self.find_header().key_marks
+    }
+
+    /// Whether each place of the array holds an element: none was taken
+    /// out, and no key of a list is past its next place.
+    pub fn is_filled_whole(self) -> bool {
+        let array_header = self.find_header();
+        array_header.element_count == array_header.used_count
+    }
+
+    /// Whether the array has no element and is as a new one but for its
+    /// next key: a list for which PHP has the room of a new array.
+    pub fn is_new_empty(self) -> bool {
+        let array_header = self.find_header();
+        array_header.element_count == 0
+            && array_header.block_form == LIST_FORM
+            && array_header.key_marks == 0
+    }
+
+    /// A new array with no element that keeps this one's next key: PHP's
+    /// copy of an array with no element (`zend_array_dup`). `None` past a
+    /// memory limit.
+    pub fn renew_empty(self) -> Option<ArrayValue> {
+        let new_array = ArrayValue::create_first_room(false)?;
+        // Safety: the header of an array of ours.
+        unsafe { (*new_array.header_address.as_ptr()).next_key = self.find_header().next_key };
+        Some(new_array)
+    }
+
     /// The key `$list[] = ...` takes, as an array's header has it.
     pub fn find_next_key(self) -> i64 {
         self.find_header().next_key
@@ -332,6 +499,18 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn is_list(self) -> bool {
         self.find_header().block_form == LIST_FORM
+    }
+
+    /// Whether it is a list as `[1, 2]` makes one: every place has its
+    /// element, `[] = ...` writes after the last, and the array's own
+    /// pointer is at the first.
+    #[inline(always)]
+    pub fn is_plain_list(self) -> bool {
+        let array_header = self.find_header();
+        array_header.block_form == LIST_FORM
+            && array_header.element_count == array_header.used_count
+            && array_header.pointer_place == 0
+            && array_header.next_key & NEXT_KEY_BITS == i64::from(array_header.used_count)
     }
 
     /// The whole number at a list's place; `None` for anything else.
@@ -375,29 +554,6 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn find_pointed_place(self) -> Option<usize> {
         self.find_next_place(self.find_header().pointer_place as usize)
-    }
-
-    /// Whether it is as one just made of its elements: its pointer at the
-    /// first, and its next key the one after the largest.
-    pub fn is_newly_made(self) -> bool {
-        let array_header = self.find_header();
-        if array_header.pointer_place != 0 {
-            return false;
-        }
-        if self.is_list() && array_header.next_key == self.count_places() as i64 {
-            return self.count_places() != 0;
-        }
-        let largest_key = (0..self.count_places())
-            .filter(|&place_index| self.find_place_value(place_index).is_some())
-            .filter_map(|place_index| match self.find_place_key(place_index) {
-                ArrayKey::WholeNumber(key_number) => Some(key_number),
-                ArrayKey::TextKey(_) => None,
-            })
-            .max();
-        array_header.next_key
-            == largest_key.map_or(NO_NEXT_KEY, |largest_key| {
-                largest_key.checked_add(1).unwrap_or(NO_NEXT_KEY)
-            })
     }
 
     /// The array at an address, looked at for as long as the caller says.
@@ -462,65 +618,577 @@ impl<'array> ArrayView<'array> {
             let place_index = usize::try_from(key_number as u64).ok()?;
             return self.find_place_value(place_index).map(|_| place_index);
         }
+        // Nothing is found in an array that has nothing: no key is hashed
+        // for it (`isset` and `??` on an array just made, or emptied).
+        if array_header.element_count == 0 {
+            return None;
+        }
         self.find_table_place(array_key)
     }
 
     #[inline(always)]
     pub fn find_item(self, array_key: ArrayKey<'_>) -> Option<&'array ItemValue> {
         self.find_key_place(array_key)
-            .and_then(|place_index| self.find_place_value(place_index))
+            .map(|place_index| self.read_found_place(place_index))
+    }
+
+    /// [`Self::find_item`] for a string that is no whole number, with the
+    /// search for a key found before in the caller's own code.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn find_text_quickly(self, key_bytes: &[u8]) -> Option<&'array ItemValue> {
+        let array_header = self.find_header();
+        if array_header.block_form == LIST_FORM || array_header.element_count == 0 {
+            return None;
+        }
+        self.find_quick_text(key_bytes)
+            .map(|place_index| self.read_found_place(place_index))
+    }
+
+    /// The value of a string of 16 bytes at most that is a key of this
+    /// table, at the place kept for a string like it
+    /// ([`Self::find_text_hint`]): a few loads and compares, with no
+    /// call. `None` says nothing of the table.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn find_hinted_text(self, key_bytes: &[u8]) -> Option<&'array ItemValue> {
+        let array_header = self.find_header();
+        if array_header.block_form == LIST_FORM
+            || array_header.key_marks & NUMBER_KEYS_MARK != 0
+            || key_bytes.len() > 16
+        {
+            return None;
+        }
+        let hinted_place = self.find_text_hint(key_bytes).load(Ordering::Relaxed) as usize;
+        if hinted_place >= array_header.used_count as usize {
+            return None;
+        }
+        // Safety: a place below the count of those used has its key, its
+        // hash and its value; the flag says the key is a string.
+        unsafe {
+            let item_value = &*self.find_items().add(hinted_place);
+            // An element taken out has no key any more.
+            if *self.find_hashes().add(hinted_place) & TEXT_KEY_FLAG == 0 || item_value.is_unset() {
+                return None;
+            }
+            let held_bytes = (*(self.find_keys().add(hinted_place) as *const KeyText)).find_bytes();
+            (held_bytes.len() == key_bytes.len() && is_short_same(held_bytes, key_bytes))
+                .then_some(item_value)
+        }
+    }
+
+    /// The value of a whole number's key, when the array has it.
+    #[inline(always)]
+    pub fn find_number_item(self, key_number: i64) -> Option<&'array ItemValue> {
+        // Safety: the address of a value of this array, for as long as
+        // the view is one.
+        self.find_number_quickly(key_number)
+            .map(|item_address| unsafe { &*item_address.as_ptr() })
+    }
+
+    /// The value of a whole number's key where it is found with no search
+    /// and no call ([`Self::find_number_nearby`]); `None` says nothing of
+    /// a table.
+    #[inline(always)]
+    pub fn find_nearby_number(self, key_number: i64) -> Option<&'array ItemValue> {
+        // Safety: the address of a value of this array, for as long as
+        // the view is one.
+        self.find_number_nearby(key_number)
+            .map(|item_address| unsafe { &*item_address.as_ptr() })
+    }
+
+    /// The values of a list in their places, those taken out among them:
+    /// `None` for a table.
+    #[inline(always)]
+    pub fn read_list_items(self) -> Option<&'array [ItemValue]> {
+        // Safety: the places below the count of those used hold values,
+        // for as long as the view is one.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            ((*array_header).block_form == LIST_FORM).then(|| {
+                core::slice::from_raw_parts(self.find_items(), (*array_header).used_count as usize)
+            })
+        }
+    }
+
+    /// The values of every place there is to look at, in their places,
+    /// those taken out among them, of a list or a table.
+    #[inline(always)]
+    pub fn read_place_items(self) -> &'array [ItemValue] {
+        // Safety: the places below the count of those used hold values,
+        // for as long as the view is one.
+        unsafe { core::slice::from_raw_parts(self.find_items(), self.count_places()) }
+    }
+
+    /// [`Self::find_nearby_number`] for the string of a key.
+    #[inline(always)]
+    pub fn find_nearby_text(self, key_hash: u32, known_key: &KeyText) -> Option<&'array ItemValue> {
+        // Safety: as [`Self::find_nearby_number`].
+        self.find_text_nearby(key_hash, known_key)
+            .map(|item_address| unsafe { &*item_address.as_ptr() })
+    }
+
+    /// [`Self::find_number_address`] with a list's place found where it
+    /// is asked for, with no call.
+    #[inline(always)]
+    fn find_number_quickly(self, key_number: i64) -> Option<NonNull<ItemValue>> {
+        // Safety: a place below the count of those used has its value.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if (*array_header).block_form == LIST_FORM {
+                if (key_number as u64) < u64::from((*array_header).used_count) {
+                    let item_address = self.find_items().add(key_number as usize);
+                    if !(*item_address).is_unset() {
+                        return Some(NonNull::new_unchecked(item_address));
+                    }
+                }
+                return None;
+            }
+        }
+        self.find_number_address(key_number)
+    }
+
+    /// The value of a string key whose hash (of this process) is known,
+    /// when the array has it. `known_key`: the very string of the key,
+    /// which the array may keep; `known_text` and `find_bytes` give the
+    /// key's bytes, read only where the array keeps another string.
+    #[inline(always)]
+    pub fn find_text_item<'key, KnownText>(
+        self,
+        key_hash: u32,
+        known_key: Option<&KeyText>,
+        known_text: (&'key KnownText, fn(&'key KnownText) -> &'key [u8]),
+    ) -> Option<&'array ItemValue> {
+        // Safety: as [`Self::find_number_item`].
+        self.find_text_address(key_hash, known_key, known_text)
+            .map(|item_address| unsafe { &*item_address.as_ptr() })
+    }
+
+    /// [`Self::find_number_item`], as an address: a list's place, or a
+    /// table's where this key was last found ([`Self::find_place_hint`]),
+    /// in about twenty instructions, else by its hash.
+    #[inline(always)]
+    fn find_number_address(self, key_number: i64) -> Option<NonNull<ItemValue>> {
+        if let Some(item_address) = self.find_number_nearby(key_number) {
+            return Some(item_address);
+        }
+        // Safety: a view is of a block with its header.
+        if unsafe { (*self.header_address.as_ptr()).block_form } == LIST_FORM {
+            return None;
+        }
+        self.find_number_slowly(key_number)
+    }
+
+    /// The address of a whole number's value where it is found with no
+    /// search and no call: a list's place, or a table's where this key
+    /// was last found. `None` says nothing of a table: the key may be at
+    /// another place.
+    #[inline(always)]
+    fn find_number_nearby(self, key_number: i64) -> Option<NonNull<ItemValue>> {
+        // Safety: a place below the count of those used has its value,
+        // and in a table its key and its hash, at these distances from
+        // the header.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            let item_start = self.find_items();
+            let used_count = (*array_header).used_count as usize;
+            if (*array_header).block_form == LIST_FORM {
+                if (key_number as u64) < used_count as u64 {
+                    let item_address = item_start.add(key_number as usize);
+                    if !(*item_address).is_unset() {
+                        return Some(NonNull::new_unchecked(item_address));
+                    }
+                }
+                return None;
+            }
+            let hinted_place = self.find_place_hint(key_number).load(Ordering::Relaxed) as usize;
+            if hinted_place < used_count {
+                let room_count = (*array_header).room_count as usize;
+                let key_start = item_start.add(room_count) as *const u64;
+                let hash_start = key_start.add(room_count) as *const u32;
+                let item_address = item_start.add(hinted_place);
+                if *key_start.add(hinted_place) == key_number as u64
+                    && *hash_start.add(hinted_place) & TEXT_KEY_FLAG == 0
+                    && !(*item_address).is_unset()
+                {
+                    return Some(NonNull::new_unchecked(item_address));
+                }
+            }
+        }
+        None
+    }
+
+    /// [`Self::find_number_nearby`] for the string of a key, which the
+    /// array may keep.
+    #[inline(always)]
+    fn find_text_nearby(self, key_hash: u32, known_key: &KeyText) -> Option<NonNull<ItemValue>> {
+        // Safety: as [`Self::find_number_nearby`]; a key is 8 bytes, the
+        // same for one string, kept by the array or by the caller.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if (*array_header).block_form == LIST_FORM {
+                return None;
+            }
+            let hinted_place = self
+                .find_place_hint(i64::from(key_hash))
+                .load(Ordering::Relaxed) as usize;
+            if hinted_place < (*array_header).used_count as usize {
+                let item_start = self.find_items();
+                let room_count = (*array_header).room_count as usize;
+                let key_start = item_start.add(room_count) as *const u64;
+                let hash_start = key_start.add(room_count) as *const u32;
+                let item_address = item_start.add(hinted_place);
+                if *key_start.add(hinted_place) == *(known_key as *const KeyText as *const u64)
+                    && *hash_start.add(hinted_place) & TEXT_KEY_FLAG != 0
+                    && !(*item_address).is_unset()
+                {
+                    return Some(NonNull::new_unchecked(item_address));
+                }
+            }
+        }
+        None
+    }
+
+    /// [`Self::find_number_address`] for a table whose key is not where
+    /// it was last found: by its hash.
+    #[inline(never)]
+    fn find_number_slowly(self, key_number: i64) -> Option<NonNull<ItemValue>> {
+        if self.find_header().element_count == 0 {
+            return None;
+        }
+        let place_index = self.find_hashed_number(key_number)?;
+        // Safety: a lookup's place is below the count of those used.
+        Some(unsafe { NonNull::new_unchecked(self.find_items().add(place_index)) })
+    }
+
+    /// [`Self::find_text_item`], as an address: on its own, as
+    /// [`Self::find_number_address`].
+    #[inline(always)]
+    fn find_text_address<'key, KnownText>(
+        self,
+        key_hash: u32,
+        known_key: Option<&KeyText>,
+        (known_text, find_bytes): (&'key KnownText, fn(&'key KnownText) -> &'key [u8]),
+    ) -> Option<NonNull<ItemValue>> {
+        // A list has no string as a key, and neither has a table whose
+        // keys are known to be whole numbers: nothing is hashed for them.
+        if self.lacks_text_keys() {
+            return None;
+        }
+        if let Some(known_key) = known_key
+            && let Some(item_address) = self.find_text_nearby(key_hash, known_key)
+        {
+            return Some(item_address);
+        }
+        self.find_text_slowly(key_hash, find_bytes(known_text))
+    }
+
+    /// [`Self::find_text_address`] for a table that keeps another string
+    /// of the key, or has it elsewhere than where it was last found.
+    ///
+    /// Straight to the table's index, with no look at the place the key
+    /// was last found at: a key that is not there (`isset`, `??`) ends
+    /// at the first empty place of the index, having called nothing.
+    #[inline(never)]
+    fn find_text_slowly(self, key_hash: u32, key_bytes: &[u8]) -> Option<NonNull<ItemValue>> {
+        let array_header = self.find_header();
+        if array_header.element_count == 0 {
+            return None;
+        }
+        let found_place = if array_header.block_form == WRITTEN_FORM {
+            self.find_written_text(key_bytes)
+        } else {
+            self.find_hash_place(key_hash, |key_place| {
+                // Safety: the place of a string key, by its hash.
+                is_same_key(unsafe { &*(key_place as *const KeyText) }, key_bytes)
+            })
+        };
+        let place_index = found_place?;
+        self.find_place_hint(i64::from(key_hash)).store(
+            place_index.min(usize::from(u16::MAX)) as u16,
+            Ordering::Relaxed,
+        );
+        // Safety: a lookup's place is below the count of those used.
+        Some(unsafe { NonNull::new_unchecked(self.find_items().add(place_index)) })
+    }
+
+    /// A string key's place in a table written in the script, whose
+    /// hashes start from another seed.
+    #[cold]
+    #[inline(never)]
+    fn find_written_text(self, key_bytes: &[u8]) -> Option<usize> {
+        self.find_table_place(ArrayKey::TextKey(key_bytes))
+    }
+
+    /// The value at a place one of this view's lookups just gave: each
+    /// gives only a place that is used and has a value, so it is not
+    /// looked at again.
+    #[inline(always)]
+    fn read_found_place(self, place_index: usize) -> &'array ItemValue {
+        debug_assert!(self.find_place_value(place_index).is_some());
+        // Safety: a lookup's place is below the count of those used.
+        unsafe { &*self.find_items().add(place_index) }
     }
 
     /// The place of a string key whose hash (of this process) is known,
-    /// at once when the array keeps the very string at `key_address`
-    /// (0: none is known).
+    /// at once when the array keeps the very string of the key
+    /// (`is_same_text` knows it).
     #[inline(always)]
     pub fn find_known_place<'key>(
         self,
         key_hash: u32,
-        key_address: u64,
+        is_same_text: impl Fn(&KeyText) -> bool,
         find_bytes: impl Fn() -> &'key [u8],
     ) -> Option<usize> {
-        match self.find_header().block_form {
-            LIST_FORM => None,
-            WRITTEN_FORM => self.find_table_place(ArrayKey::TextKey(find_bytes())),
-            _ => self.find_hash_place(key_hash, |key_place| {
-                // Safety: the place of a string key, by its hash.
-                unsafe {
-                    *key_place == key_address
-                        || is_same_key(&*(key_place as *const KeyText), find_bytes())
-                }
-            }),
+        let block_form = self.find_header().block_form;
+        if block_form == LIST_FORM {
+            return None;
         }
+        // Where this key was found last in this table, as a whole
+        // number's place is kept ([`Self::find_place_hint`]): used only
+        // when that place has a string key, a value, and this very key.
+        let place_hint = self.find_place_hint(i64::from(key_hash));
+        let hinted_place = place_hint.load(Ordering::Relaxed) as usize;
+        if hinted_place < self.find_header().used_count as usize {
+            // Safety: a place below the count of those used has its key,
+            // its hash and its value; a string's key, with a value, is a
+            // live string.
+            unsafe {
+                if *self.find_hashes().add(hinted_place) & TEXT_KEY_FLAG != 0
+                    && !(*self.find_items().add(hinted_place)).is_unset()
+                {
+                    let held_text = &*(self.find_keys().add(hinted_place) as *const KeyText);
+                    if is_same_text(held_text) || is_same_key(held_text, find_bytes()) {
+                        return Some(hinted_place);
+                    }
+                }
+            }
+        }
+        let found_place = if block_form == WRITTEN_FORM {
+            self.find_table_place(ArrayKey::TextKey(find_bytes()))
+        } else {
+            self.find_hash_place(key_hash, |key_place| {
+                // Safety: the place of a string key, by its hash.
+                let held_text = unsafe { &*(key_place as *const KeyText) };
+                is_same_text(held_text) || is_same_key(held_text, find_bytes())
+            })
+        };
+        if let Some(place_index) = found_place {
+            place_hint.store(
+                place_index.min(usize::from(u16::MAX)) as u16,
+                Ordering::Relaxed,
+            );
+        }
+        found_place
     }
 
     #[inline(always)]
     fn find_table_place(self, array_key: ArrayKey<'_>) -> Option<usize> {
         match array_key {
-            ArrayKey::WholeNumber(key_number) => self.find_number_place(key_number),
+            ArrayKey::WholeNumber(key_number) => {
+                // Where a key like this one was found last: the same
+                // place, when the script reads or writes an element
+                // again (`$counts[$key] ??= 0; $counts[$key] += 1;`).
+                let hinted_place = self.find_place_hint(key_number).load(Ordering::Relaxed);
+                if self.has_number_key(hinted_place as usize, key_number) {
+                    return Some(hinted_place as usize);
+                }
+                self.find_number_place(key_number)
+            }
             ArrayKey::TextKey(key_bytes) => self.find_text_place(key_bytes),
         }
+    }
+
+    /// Where the place a whole-number key of this table was last found
+    /// at is kept, by the key and the table's address. A place is used
+    /// only where the table has that very key ([`Self::has_number_key`]),
+    /// so that of another table, or of a table that changed, is looked
+    /// for again by its hash.
+    #[inline(always)]
+    fn find_place_hint(self, key_number: i64) -> &'static AtomicU16 {
+        let number_hints = find_number_hints();
+        // With no multiplication: the place is read on the way to the
+        // element, which waits for it. The key is spread so that the
+        // small keys of tables made one after the other take no place
+        // of each other's.
+        let block_number = self.header_address.as_ptr() as usize >> 4;
+        let key_bits = key_number as usize;
+        &number_hints[(block_number ^ key_bits ^ (key_bits << 5)) & (number_hints.len() - 1)]
+    }
+
+    /// Whether a place of this table has this whole number as its key,
+    /// and a value.
+    #[inline(always)]
+    fn has_number_key(self, place_index: usize, key_number: i64) -> bool {
+        // Safety: a place below the count of those used has its key, its
+        // hash and its value.
+        place_index < self.find_header().used_count as usize
+            && unsafe {
+                *self.find_keys().add(place_index) == key_number as u64
+                    && *self.find_hashes().add(place_index) & TEXT_KEY_FLAG == 0
+                    && !(*self.find_items().add(place_index)).is_unset()
+            }
     }
 
     /// The place of a whole number in a table: apart from that of a string,
     /// which needs more registers than there are.
     #[inline(never)]
     fn find_number_place(self, key_number: i64) -> Option<usize> {
-        let key_hash = hash_array_key(self.find_seed(), ArrayKey::WholeNumber(key_number));
-        self.find_hash_place(key_hash, |key_place| {
-            // Safety: the place of a key.
-            unsafe { *key_place == key_number as u64 }
-        })
+        self.find_hashed_number(key_number)
     }
 
-    #[inline(never)]
+    /// The place of a whole number in a table that uses at most
+    /// [`MOST_SCANNED_PLACES`] places, read one after the other: no hash
+    /// is worked out and the index is not read. `None` for a table that
+    /// uses more, of which nothing is known; `Some(None)` when the
+    /// table has no such key.
+    #[inline(always)]
+    fn scan_number_place(self, key_number: i64) -> Option<Option<usize>> {
+        let used_count = self.find_header().used_count;
+        if used_count > MOST_SCANNED_PLACES {
+            return None;
+        }
+        Some(
+            (0..used_count as usize)
+                .find(|&place_index| self.has_number_key(place_index, key_number)),
+        )
+    }
+
+    /// [`Self::find_number_place`], in its caller's code.
+    #[inline(always)]
+    fn find_hashed_number(self, key_number: i64) -> Option<usize> {
+        let found_place = match self.scan_number_place(key_number) {
+            Some(scanned_place) => scanned_place,
+            None => {
+                let key_hash = hash_array_key(self.find_seed(), ArrayKey::WholeNumber(key_number));
+                self.find_hash_place(key_hash, |key_place| {
+                    // Safety: the place of a key.
+                    unsafe { *key_place == key_number as u64 }
+                })
+            }
+        };
+        if let Some(place_index) = found_place {
+            self.find_place_hint(key_number).store(
+                place_index.min(usize::from(u16::MAX)) as u16,
+                Ordering::Relaxed,
+            );
+        }
+        found_place
+    }
+
+    /// The place of a string key of a table. A compiled program's
+    /// runtime calls it, but where [`Self::find_text_quickly`] is used:
+    /// the search in every caller's own code made each program 7 KB
+    /// larger.
+    #[cfg_attr(nphp_runtime, inline(never))]
+    #[cfg_attr(not(nphp_runtime), inline(always))]
     fn find_text_place(self, key_bytes: &[u8]) -> Option<usize> {
+        self.find_quick_text(key_bytes)
+    }
+
+    /// [`Self::find_text_place`] in the caller's own code: nothing is
+    /// looked for in a table of whole-number keys, and a key found at
+    /// the place it was last found at is not hashed.
+    #[inline(always)]
+    fn find_quick_text(self, key_bytes: &[u8]) -> Option<usize> {
+        if self.find_header().key_marks & NUMBER_KEYS_MARK != 0 {
+            return None;
+        }
+        // Where a key like this one was found last, as for a whole
+        // number: the key is not hashed and the index not walked when the
+        // script uses an element again (`$labels[$key] = $text;` then
+        // `$labels[$key]`).
+        let hinted_place = self.find_text_hint(key_bytes).load(Ordering::Relaxed) as usize;
+        if self.has_text_key(hinted_place, key_bytes) {
+            return Some(hinted_place);
+        }
+        self.find_hashed_text(key_bytes)
+    }
+
+    /// [`Self::find_text_place`] by the key's hash, when no place is
+    /// known for it.
+    #[inline(never)]
+    fn find_hashed_text(self, key_bytes: &[u8]) -> Option<usize> {
         let key_hash = hash_array_key(self.find_seed(), ArrayKey::TextKey(key_bytes));
-        self.find_hash_place(key_hash, |key_place| {
+        let found_place = self.find_hash_place(key_hash, |key_place| {
             // Safety: the place of a string key, by its hash.
             let held_bytes = unsafe { (*(key_place as *const KeyText)).find_bytes() };
             core::ptr::eq(held_bytes, key_bytes) || is_same_bytes(held_bytes, key_bytes)
-        })
+        });
+        if let Some(place_index) = found_place {
+            self.find_text_hint(key_bytes).store(
+                place_index.min(usize::from(u16::MAX)) as u16,
+                Ordering::Relaxed,
+            );
+        }
+        found_place
+    }
+
+    /// Whether the table is known to have whole numbers as its keys
+    /// only: no string is the key of an element of it.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn has_number_keys(self) -> bool {
+        self.find_header().key_marks & NUMBER_KEYS_MARK != 0
+    }
+
+    /// Whether no string is the key of an element: a list, a table known
+    /// to have whole numbers as its keys only, or an array with nothing.
+    /// `false` says nothing of a table.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn lacks_text_keys(self) -> bool {
+        let array_header = self.find_header();
+        array_header.block_form == LIST_FORM
+            || array_header.key_marks & NUMBER_KEYS_MARK != 0
+            || array_header.element_count == 0
+    }
+
+    /// [`Self::find_place_hint`] for a string: by a few of its bytes,
+    /// its length and the table's address. A place is used only where
+    /// the table has a key with the same bytes ([`Self::has_text_key`]).
+    #[inline(always)]
+    fn find_text_hint(self, key_bytes: &[u8]) -> &'static AtomicU16 {
+        let number_hints = find_number_hints();
+        let key_length = key_bytes.len();
+        let key_word = if let Some(last_bytes) = key_bytes.last_chunk::<8>() {
+            u64::from_le_bytes(*last_bytes)
+        } else if let (Some(first_bytes), Some(last_bytes)) =
+            (key_bytes.first_chunk::<4>(), key_bytes.last_chunk::<4>())
+        {
+            u64::from(u32::from_le_bytes(*first_bytes)) << 32
+                | u64::from(u32::from_le_bytes(*last_bytes))
+        } else if let (Some(&first_byte), Some(&last_byte)) = (key_bytes.first(), key_bytes.last())
+        {
+            u64::from(first_byte) << 16
+                | u64::from(key_bytes[key_length / 2]) << 8
+                | u64::from(last_byte)
+        } else {
+            0
+        };
+        let block_number = self.header_address.as_ptr() as u64 >> 4;
+        let hint_bits = number_hints.len().trailing_zeros();
+        let mixed_word = (key_word ^ block_number ^ (key_length as u64) << 56)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        &number_hints[(mixed_word >> (64 - hint_bits)) as usize]
+    }
+
+    /// Whether a place of this table has a string of these bytes as its
+    /// key, and a value.
+    #[inline(always)]
+    fn has_text_key(self, place_index: usize, key_bytes: &[u8]) -> bool {
+        // Safety: a place below the count of those used has its key, its
+        // hash and its value; the flag says the key is a string.
+        place_index < self.find_header().used_count as usize
+            && unsafe {
+                *self.find_hashes().add(place_index) & TEXT_KEY_FLAG != 0
+                    && !(*self.find_items().add(place_index)).is_unset()
+                    && {
+                        let held_bytes =
+                            (*(self.find_keys().add(place_index) as *const KeyText)).find_bytes();
+                        core::ptr::eq(held_bytes, key_bytes) || is_same_bytes(held_bytes, key_bytes)
+                    }
+            }
     }
 
     /// What the hashes of the table's keys start from.
@@ -628,11 +1296,17 @@ impl Clone for ArrayValue {
         // Safety: the block is live. The count can't reach
         // UNCOUNTED_USES: that takes more places than all the memory a
         // script may hold has room for.
+        //
+        // Whether an array is counted is hard for the processor to
+        // guess where a script takes now the empty array, now another
+        // (`$list = LISTS[$number]`): the count is written either way,
+        // to a place of this call's own for an array that has none.
         unsafe {
             let array_header = self.header_address.as_ptr();
-            if (*array_header).use_count != UNCOUNTED_USES {
-                (*array_header).use_count += 1;
-            }
+            let use_count = (*array_header).use_count;
+            let mut spare_count = 0;
+            find_count_place(array_header, use_count, &raw mut spare_count)
+                .write_volatile(use_count.wrapping_add(1));
         }
         ArrayValue {
             header_address: self.header_address,
@@ -646,21 +1320,83 @@ impl Drop for ArrayValue {
         // Safety: the block is live until its last use ends.
         unsafe {
             let array_header = self.header_address.as_ptr();
-            match (*array_header).use_count {
-                UNCOUNTED_USES => {}
-                1 => release_block(array_header),
-                use_count => (*array_header).use_count = use_count - 1,
+            let use_count = (*array_header).use_count;
+            if use_count == 1 {
+                release_block(array_header);
+            } else {
+                // As in `clone`: written either way.
+                let mut spare_count = 0;
+                find_count_place(array_header, use_count, &raw mut spare_count)
+                    .write_volatile(use_count.wrapping_sub(1));
             }
         }
     }
 }
 
+/// Where the use count of an array is written: in its block, or at
+/// `spare_place` for one that is never counted ([`UNCOUNTED_USES`]),
+/// whose block may be in memory that can't be written to. One or the
+/// other with no jump: the caller writes it as a place that must be
+/// written (`write_volatile`), or the compiler takes the write to the
+/// spare place out and jumps over the other.
+///
+/// # Safety
+/// `array_header` is a live block's.
+#[inline(always)]
+unsafe fn find_count_place(
+    array_header: *mut ArrayHeader,
+    use_count: u32,
+    spare_place: *mut u32,
+) -> *mut u32 {
+    // Safety: the address of a field of a live block; nothing is read.
+    let block_place = unsafe { &raw mut (*array_header).use_count };
+    core::hint::select_unpredictable(use_count == UNCOUNTED_USES, spare_place, block_place)
+}
+
 /// Frees an array nothing uses any more, with all it held. The arrays
 /// inside it that nothing else uses wait in a chain (their `next_key`), so
 /// no depth of arrays takes the stack.
-#[cold]
 #[inline(never)]
 unsafe fn release_block(first_header: *mut ArrayHeader) {
+    // Safety: a block with no use left is ours, with its one value,
+    // which is taken once.
+    unsafe {
+        // Arrays of one element, one inside the other (what
+        // `$group['a']['b'][] = ...` makes): each is let go of, and its
+        // block kept, with no chain.
+        let mut array_header = first_header;
+        while (*array_header).room_count == FIRST_ROOM && (*array_header).used_count == 1 {
+            let array_view = ArrayView {
+                header_address: NonNull::new_unchecked(array_header),
+                array_life: PhantomData,
+            };
+            let item_address = array_view.find_items();
+            let mut inner_header = core::ptr::null_mut();
+            if (*item_address).is_block() {
+                match item_address.read().take_array() {
+                    Ok(inner_array) if (*inner_array.header_address.as_ptr()).use_count == 1 => {
+                        inner_header = inner_array.header_address.as_ptr();
+                        core::mem::forget(inner_array);
+                    }
+                    Ok(inner_array) => drop(inner_array),
+                    Err(item_value) => drop(item_value),
+                }
+            }
+            if !keep_first_block(array_view) {
+                release_emptied_block(array_view);
+            }
+            if inner_header.is_null() {
+                return;
+            }
+            array_header = inner_header;
+        }
+        release_block_chain(array_header);
+    }
+}
+
+/// [`release_block`] for any array.
+#[inline(never)]
+unsafe fn release_block_chain(first_header: *mut ArrayHeader) {
     // Safety: each block in the chain has no use left, so its header, its
     // values and its keys are ours; each value is taken once.
     unsafe {
@@ -693,13 +1429,197 @@ unsafe fn release_block(first_header: *mut ArrayHeader) {
                     Err(item_value) => drop(item_value),
                 }
             }
-            if !array_view.is_list() {
-                for place_index in 0..used_count {
-                    release_key(array_view, place_index);
-                }
+            if (*array_header).room_count == FIRST_ROOM && keep_first_block(array_view) {
+                continue;
             }
-            let block_size = find_block_size(!array_view.is_list(), (*array_header).room_count);
-            release_bytes(array_header as *mut u8, block_size);
+            release_emptied_block(array_view);
+        }
+    }
+}
+
+/// Frees a block whose values are let go of: its keys, then its memory.
+///
+/// # Safety
+/// The block has no use left, and its values were taken.
+#[inline(always)]
+unsafe fn release_emptied_block(array_view: ArrayView<'_>) {
+    // Safety: the caller's promise.
+    unsafe {
+        let array_header = array_view.header_address.as_ptr();
+        if !array_view.is_list() {
+            for place_index in 0..array_view.count_places() {
+                release_key(array_view, place_index);
+            }
+        }
+        let block_size = find_block_size(!array_view.is_list(), (*array_header).room_count);
+        release_bytes(array_header as *mut u8, block_size);
+    }
+}
+
+/// Keeps a freed block of the first room for the next array made of one
+/// element ([`ArrayValue::insert_first`]): a list, or a table of one
+/// element with its key, which the next table of that key takes as it is.
+/// The block it takes the place of is freed. `false`, with nothing done,
+/// for a table that isn't such a one.
+///
+/// What is kept: at most [`KEPT_BLOCK_COUNT`] blocks of the first room
+/// for each thread (a compiled program has one), about 1.3 KiB, and a key
+/// of at most [`MOST_KEPT_KEY`] bytes with each.
+///
+/// # Safety
+/// The block has the first room and no use left, and its values were
+/// taken.
+#[inline(always)]
+unsafe fn keep_first_block(array_view: ArrayView<'_>) -> bool {
+    // Safety: the caller's promise; a table's first place has its key
+    // and its hash when the table has one place and one element.
+    unsafe {
+        let array_header = array_view.header_address.as_ptr();
+        let place_index = if array_view.is_list() {
+            KEPT_LIST_PLACE
+        } else {
+            if (*array_header).used_count != 1
+                || (*array_header).element_count != 1
+                || (*array_header).block_form != TABLE_FORM
+            {
+                return false;
+            }
+            let key_address = array_view.find_keys();
+            if *array_view.find_hashes() & TEXT_KEY_FLAG != 0
+                && (*key_address == 0
+                    || (*(key_address as *const KeyText)).find_bytes().len() > MOST_KEPT_KEY)
+            {
+                return false;
+            }
+            find_kept_place(*key_address)
+        };
+        let old_block = swap_kept_block(place_index, array_header as *mut u8);
+        if !old_block.is_null() {
+            release_kept_block(old_block as *mut ArrayHeader);
+        }
+        true
+    }
+}
+
+/// Where a freed table of one element is kept, by its key as a table
+/// holds it: the number, or the address of the string's block. So a table
+/// is taken again for the very string it was made with (a key written in
+/// the script is one), with no hash worked out.
+#[inline(always)]
+fn find_kept_place(key_word: u64) -> usize {
+    ((key_word ^ (key_word >> 3) ^ (key_word >> 6)) % KEPT_LIST_PLACE as u64) as usize
+}
+
+/// A key's string as a table holds it: the address of its block.
+#[inline(always)]
+fn read_key_word(key_text: &KeyText) -> u64 {
+    const _: () = assert!(core::mem::size_of::<KeyText>() == 8);
+    // Safety: a key's string is one address.
+    unsafe { core::mem::transmute_copy::<KeyText, u64>(key_text) }
+}
+
+/// The kept table of one element whose key is `key_word` (a string's
+/// block when `is_text`), taken from its place; null when none is kept.
+///
+/// # Safety
+/// What is kept are blocks [`keep_first_block`] kept.
+#[inline(always)]
+unsafe fn take_kept_table(key_word: u64, is_text: bool) -> *mut ArrayHeader {
+    let kept_place = find_kept_place(key_word);
+    let kept_header = read_kept_block(kept_place) as *mut ArrayHeader;
+    if kept_header.is_null() {
+        return kept_header;
+    }
+    // Safety: a kept table has its key and its hash at its first place.
+    unsafe {
+        let kept_view = ArrayView {
+            header_address: NonNull::new_unchecked(kept_header),
+            array_life: PhantomData,
+        };
+        if *kept_view.find_keys() != key_word
+            || (*kept_view.find_hashes() & TEXT_KEY_FLAG != 0) != is_text
+        {
+            return core::ptr::null_mut();
+        }
+    }
+    swap_kept_block(kept_place, core::ptr::null_mut());
+    kept_header
+}
+
+/// Makes a kept block the array of `item_value` alone, with the key the
+/// block has.
+///
+/// # Safety
+/// The block was kept, and is kept no more; `is_table` says what it is.
+#[inline(always)]
+unsafe fn fill_kept_block(
+    kept_header: *mut ArrayHeader,
+    (is_table, next_key): (bool, i64),
+    item_value: ItemValue,
+) -> ArrayValue {
+    // Safety: a kept block has the first room and holds no value; a kept
+    // table has its key and its hash at its first place.
+    unsafe {
+        let kept_view = ArrayView {
+            header_address: NonNull::new_unchecked(kept_header),
+            array_life: PhantomData,
+        };
+        kept_header.write(ArrayHeader {
+            use_count: 1,
+            block_kind: ARRAY_KIND,
+            block_form: if is_table { TABLE_FORM } else { LIST_FORM },
+            key_marks: if is_table && *kept_view.find_hashes() & TEXT_KEY_FLAG == 0 {
+                NUMBER_KEYS_MARK
+            } else {
+                0
+            },
+            collector_marks: 0,
+            element_count: 1,
+            used_count: 1,
+            room_count: FIRST_ROOM,
+            pointer_place: 0,
+            next_key,
+        });
+        kept_view.find_items().write(item_value);
+        if is_table {
+            // The index as a new table of this key has it.
+            let index_start = kept_view.find_index();
+            index_start.cast::<u64>().write_unaligned(0);
+            let index_mask = find_index_count(FIRST_ROOM) - 1;
+            *index_start.add((*kept_view.find_hashes() & index_mask) as usize) = 1;
+        }
+        ArrayValue {
+            header_address: NonNull::new_unchecked(kept_header),
+        }
+    }
+}
+
+/// Frees a block [`keep_first_block`] kept.
+///
+/// # Safety
+/// The block is one it kept, and no place keeps it any more.
+#[cold]
+#[inline(never)]
+unsafe fn release_kept_block(array_header: *mut ArrayHeader) {
+    // Safety: a kept block is one whose values were taken; a kept table
+    // has one place, with its key.
+    unsafe {
+        release_emptied_block(ArrayView {
+            header_address: NonNull::new_unchecked(array_header),
+            array_life: PhantomData,
+        });
+    }
+}
+
+/// Frees the blocks this thread keeps for the next arrays of one
+/// element: for the tests that count a thread's memory.
+#[cfg(test)]
+fn release_kept_blocks() {
+    for place_index in 0..KEPT_BLOCK_COUNT {
+        let kept_block = swap_kept_block(place_index, core::ptr::null_mut());
+        if !kept_block.is_null() {
+            // Safety: the place kept it, and keeps it no more.
+            unsafe { release_kept_block(kept_block as *mut ArrayHeader) };
         }
     }
 }
@@ -724,6 +1644,66 @@ impl ArrayValue {
         }
     }
 
+    /// The array of one element with a whole number as its key, as
+    /// [`Self::insert_item`] makes it of an array with none; `None` past
+    /// a memory limit.
+    #[inline(always)]
+    pub fn create_with_number(key_number: i64, item_value: ItemValue) -> Option<ArrayValue> {
+        let array_key = ArrayKey::WholeNumber(key_number);
+        // A list keeps no hash.
+        let key_hash = match key_number {
+            0 => 0,
+            _ => hash_array_key(find_hash_seed(), array_key),
+        };
+        let mut new_array = ArrayValue::create_empty();
+        new_array
+            .insert_first((array_key, key_hash), None, item_value)
+            .ok()?;
+        Some(new_array)
+    }
+
+    /// The array of one element with a string as its key, whose hash (of
+    /// this process) is known; `None` past a memory limit.
+    #[inline(always)]
+    pub fn create_with_text(
+        (key_bytes, key_hash): (&[u8], u32),
+        key_text: KeyText,
+        item_value: ItemValue,
+    ) -> Option<ArrayValue> {
+        let mut new_array = ArrayValue::create_empty();
+        new_array
+            .insert_first(
+                (ArrayKey::TextKey(key_bytes), key_hash),
+                Some(key_text),
+                item_value,
+            )
+            .ok()?;
+        Some(new_array)
+    }
+
+    /// The array of one element with a string as its key, when a freed
+    /// one made with this very string (the same block) is kept: no hash is
+    /// worked out and no memory asked for. `Err`, with the value given
+    /// back, when none is kept: [`Self::create_with_text`] makes it.
+    #[inline(always)]
+    pub fn create_from_kept(
+        key_text: &KeyText,
+        item_value: ItemValue,
+    ) -> Result<ArrayValue, ItemValue> {
+        // Safety: what is kept are blocks kept for this.
+        unsafe {
+            let kept_header = take_kept_table(read_key_word(key_text), true);
+            if kept_header.is_null() {
+                return Err(item_value);
+            }
+            Ok(fill_kept_block(
+                kept_header,
+                (true, EMPTY_ARRAY.next_key),
+                item_value,
+            ))
+        }
+    }
+
     /// An array with no element and room for `room_count`; `None` past a
     /// memory limit.
     pub fn create_with_room(is_table: bool, room_count: usize) -> Option<ArrayValue> {
@@ -733,12 +1713,20 @@ impl ArrayValue {
         let room_count = room_count as u32;
         let block_size = find_block_size(is_table, room_count);
         let header_address = NonNull::new(allocate_bytes(block_size) as *mut ArrayHeader)?;
+        // PHP's array for a list written with this many elements has
+        // room for them from the start ([`find_php_room`]).
+        let key_marks = if is_table || u64::from(room_count) <= FIRST_PHP_ROOM {
+            0
+        } else {
+            (room_count.next_power_of_two().trailing_zeros() as u8) << KEPT_ROOM_SHIFT
+        };
         // Safety: the block is ours, and as large as asked.
         unsafe {
             header_address.write(ArrayHeader {
                 use_count: 1,
                 block_kind: ARRAY_KIND,
                 block_form: if is_table { TABLE_FORM } else { LIST_FORM },
+                key_marks,
                 collector_marks: 0,
                 element_count: 0,
                 used_count: 0,
@@ -790,6 +1778,227 @@ impl ArrayValue {
         self.find_view().find_header().use_count == 1
     }
 
+    /// `$list = []` for a list nothing else uses, with room for
+    /// [`MOST_KEPT_ROOM`] values at most: its values are let go of and its
+    /// room stays, for the values the script gives it next. `false`, with
+    /// nothing done, for any other array.
+    #[inline(always)]
+    pub fn empty_list(&mut self) -> bool {
+        // Safety: the header and the used places of an array of the
+        // caller's own; each value is taken once, when the list has no
+        // place any more.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if (*array_header).use_count != 1
+                || (*array_header).block_form != LIST_FORM
+                || (*array_header).room_count > MOST_KEPT_ROOM
+            {
+                return false;
+            }
+            let used_count = (*array_header).used_count as usize;
+            (*array_header).element_count = 0;
+            (*array_header).used_count = 0;
+            (*array_header).pointer_place = 0;
+            (*array_header).next_key = NO_NEXT_KEY;
+            // A new array, to PHP: with the room of one.
+            (*array_header).key_marks = 0;
+            let item_start = self.find_view().find_items();
+            for place_index in 0..used_count {
+                let item_address = item_start.add(place_index);
+                if (*item_address).is_block() {
+                    drop(item_address.read());
+                }
+            }
+        }
+        true
+    }
+
+    /// `$list = [1, 2]`, an array written in the script, for a list as
+    /// [`Self::empty_list`] takes it with room for the new values: they go
+    /// where the old ones were, as the script most often adds to them next
+    /// and the copy that would be made then is not. `false`, with nothing
+    /// done, for any other array and for more than [`MOST_REFILLED_VALUES`]
+    /// values.
+    #[inline(always)]
+    pub fn refill_list(&mut self, written_view: ArrayView<'_>) -> bool {
+        self.refill_then_add(written_view, None) != 0
+    }
+
+    /// [`Self::refill_list`], then `$list[] = <item>` where the list has
+    /// room for that one too: how many of the two are done.
+    #[inline(always)]
+    pub fn refill_then_add(
+        &mut self,
+        written_view: ArrayView<'_>,
+        added_item: Option<ItemValue>,
+    ) -> usize {
+        let written_count = written_view.find_header().used_count;
+        let room_count = self.find_view().find_header().room_count;
+        if written_count > MOST_REFILLED_VALUES
+            // One written with keys may have places with no element.
+            || !written_view.is_plain_list()
+            || room_count < written_count
+            || !self.empty_list()
+        {
+            return 0;
+        }
+        if written_count == 0 && added_item.is_none() {
+            return 1;
+        }
+        // Safety: the header of an array of its own, which has no place
+        // used and room for as many as are written.
+        unsafe {
+            let (item_start, written_start) =
+                (self.find_view().find_items(), written_view.find_items());
+            for place_index in 0..written_count as usize {
+                let (new_item, written_item) =
+                    (item_start.add(place_index), written_start.add(place_index));
+                if (*written_item).is_block() {
+                    new_item.write((*written_item).clone());
+                } else {
+                    // A plain value is its bytes.
+                    new_item.copy_from_nonoverlapping(written_item, 1);
+                }
+            }
+            let mut new_count = written_count;
+            let mut done_count = 1;
+            if let Some(added_item) = added_item
+                && written_count < room_count
+            {
+                item_start.add(written_count as usize).write(added_item);
+                new_count += 1;
+                done_count = 2;
+            }
+            if new_count != 0 {
+                let array_header = self.header_address.as_ptr();
+                (*array_header).element_count = new_count;
+                (*array_header).used_count = new_count;
+                (*array_header).next_key = i64::from(new_count);
+            }
+            done_count
+        }
+    }
+
+    /// Makes a list nothing else uses the list of `item_value` alone, in
+    /// the room it has: `false`, with nothing done, for any other array
+    /// and for a list with no room.
+    #[inline(always)]
+    pub fn refill_with_one(&mut self, item_value: ItemValue) -> bool {
+        // Safety: the header of the caller's array, which has room for
+        // one value at least; [`Self::empty_list`] leaves no value in it.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if (*array_header).room_count == 0 || !self.empty_list() {
+                return false;
+            }
+            self.find_view().find_items().write(item_value);
+            (*array_header).used_count = 1;
+            (*array_header).element_count = 1;
+            (*array_header).next_key = 1;
+        }
+        true
+    }
+
+    /// Whether two values are one array in memory.
+    #[inline(always)]
+    pub fn is_same_block(&self, other_value: &ArrayValue) -> bool {
+        self.header_address == other_value.header_address
+    }
+
+    /// Keeps `key_text` for the string key at a place, in the place of
+    /// the array's own string of the same bytes: one string in memory the
+    /// less, and a key [`ArrayView::find_known_place`] knows at once.
+    /// Whoever else uses the array sees no change. `false`, with nothing
+    /// done, for a place whose key is not these bytes.
+    pub fn share_place_key(&mut self, place_index: usize, key_text: KeyText) -> bool {
+        let array_view = self.find_view();
+        if array_view.find_header().use_count == UNCOUNTED_USES
+            || array_view.find_header().block_form != TABLE_FORM
+            || place_index >= array_view.count_places()
+        {
+            return false;
+        }
+        match array_view.find_place_text(place_index) {
+            Some(held_text) if is_same_bytes(held_text.find_bytes(), key_text.find_bytes()) => {}
+            _ => return false,
+        }
+        // Safety: the place's key is a string, as above, which is let go
+        // of for one of the same bytes: its hash stays.
+        unsafe {
+            let key_address = array_view.find_keys().add(place_index) as *mut KeyText;
+            drop(key_address.replace(key_text));
+        }
+        true
+    }
+
+    /// The values of the array, to write over where they are, when nothing
+    /// else uses it and it has the keys of `other_view` at the same places
+    /// and no other place, none of them taken out: what a copy of that
+    /// array has when only its values were changed since. `None` for any
+    /// other. The same string kept twice counts as two keys.
+    #[inline(always)]
+    pub fn find_refilled_items(&mut self, other_view: ArrayView<'_>) -> Option<&mut [ItemValue]> {
+        let own_view = self.find_view();
+        let (own_header, other_header) = (own_view.find_header(), other_view.find_header());
+        let used_count = own_header.used_count as usize;
+        if own_header.use_count != 1
+            || own_header.block_form != other_header.block_form
+            // A list's room in PHP, which a copy has too.
+            || (own_header.block_form == LIST_FORM
+                && own_header.key_marks != other_header.key_marks)
+            || own_header.element_count != own_header.used_count
+            || own_header.element_count != other_header.element_count
+            || own_header.used_count != other_header.used_count
+            || own_header.pointer_place != other_header.pointer_place
+            // PHP's copy of an array whose pointer is past its end starts
+            // again at its first element.
+            || (other_header.pointer_place != 0
+                && other_header.pointer_place >= other_header.used_count)
+            || own_header.next_key != other_header.next_key
+        {
+            return None;
+        }
+        // Safety: both arrays have this many used places; a table has a
+        // key of 8 bytes and a hash of 4 for each. The array is the
+        // caller's own, and each of its used places holds a value.
+        unsafe {
+            if !own_view.is_list() {
+                let (own_keys, other_keys) = (own_view.find_keys(), other_view.find_keys());
+                let (own_hashes, other_hashes) = (own_view.find_hashes(), other_view.find_hashes());
+                for place_index in 0..used_count {
+                    if *own_keys.add(place_index) != *other_keys.add(place_index)
+                        || *own_hashes.add(place_index) != *other_hashes.add(place_index)
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some(core::slice::from_raw_parts_mut(
+                own_view.find_items(),
+                used_count,
+            ))
+        }
+    }
+
+    /// The element of a string that is no whole number, to change, in a
+    /// table nothing else uses: `Some(None)` when the table has no such
+    /// key, `None` for any other array.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn find_own_text(&mut self, key_bytes: &[u8]) -> Option<Option<NonNull<ItemValue>>> {
+        // Safety: the header of the array, and a place the search gave.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if (*array_header).use_count != 1 || (*array_header).block_form != TABLE_FORM {
+                return None;
+            }
+            let array_view = self.find_view();
+            Some(array_view.find_text_place(key_bytes).map(|place_index| {
+                NonNull::new_unchecked(array_view.find_items().add(place_index))
+            }))
+        }
+    }
+
     /// The place of a key that is there, in an array made the caller's own
     /// (another use of it keeps the old one).
     #[inline(always)]
@@ -802,6 +2011,87 @@ impl ArrayValue {
             self.make_own()?;
         }
         Ok(place_index)
+    }
+
+    /// [`ArrayView::find_number_item`], to change, in an array nothing
+    /// else uses; the array back when something does, and when it has no
+    /// such element.
+    #[inline(always)]
+    pub fn find_number_item_mut(
+        &mut self,
+        key_number: i64,
+    ) -> Result<&mut ItemValue, &mut ArrayValue> {
+        if self.is_unshared()
+            && let Some(item_address) = self.find_view().find_number_quickly(key_number)
+        {
+            // Safety: the array is the caller's own, and the value is one
+            // of its own.
+            return Ok(unsafe { &mut *item_address.as_ptr() });
+        }
+        Err(self)
+    }
+
+    /// [`ArrayView::find_nearby_number`], to change, in an array nothing
+    /// else uses.
+    #[inline(always)]
+    pub fn find_nearby_number_mut(&mut self, key_number: i64) -> Option<&mut ItemValue> {
+        if !self.is_unshared() {
+            return None;
+        }
+        // Safety: the array is the caller's own, and the value is one of
+        // its own.
+        self.find_view()
+            .find_number_nearby(key_number)
+            .map(|item_address| unsafe { &mut *item_address.as_ptr() })
+    }
+
+    /// [`ArrayView::find_nearby_text`], to change, in an array nothing
+    /// else uses.
+    #[inline(always)]
+    pub fn find_nearby_text_mut(
+        &mut self,
+        key_hash: u32,
+        known_key: &KeyText,
+    ) -> Option<&mut ItemValue> {
+        if !self.is_unshared() {
+            return None;
+        }
+        // Safety: as [`Self::find_nearby_number_mut`].
+        self.find_view()
+            .find_text_nearby(key_hash, known_key)
+            .map(|item_address| unsafe { &mut *item_address.as_ptr() })
+    }
+
+    /// [`ArrayView::find_text_item`], to change, in an array nothing else
+    /// uses; the array back as [`Self::find_number_item_mut`] gives it.
+    #[inline(always)]
+    pub fn find_text_item_mut<'key, KnownText>(
+        &mut self,
+        key_hash: u32,
+        known_key: Option<&KeyText>,
+        known_text: (&'key KnownText, fn(&'key KnownText) -> &'key [u8]),
+    ) -> Result<&mut ItemValue, &mut ArrayValue> {
+        if self.is_unshared()
+            && let Some(item_address) = self
+                .find_view()
+                .find_text_address(key_hash, known_key, known_text)
+        {
+            // Safety: as [`Self::find_number_item_mut`].
+            return Ok(unsafe { &mut *item_address.as_ptr() });
+        }
+        Err(self)
+    }
+
+    /// The value at a place a lookup gave, to change, when nothing else
+    /// uses the array: `None` when something does, and past the places.
+    #[inline(always)]
+    pub fn find_own_item(&mut self, place_index: usize) -> Option<&mut ItemValue> {
+        let array_header = self.find_view().find_header();
+        if array_header.use_count != 1 || place_index >= array_header.used_count as usize {
+            return None;
+        }
+        // Safety: the array is the caller's own, and the place is used.
+        Some(unsafe { &mut *self.find_view().find_items().add(place_index) })
     }
 
     /// The value at a place [`Self::find_own_place`] or
@@ -887,7 +2177,7 @@ impl ArrayValue {
                 && (*array_header).block_form == LIST_FORM
                 && used_count < (*array_header).room_count
                 // A list whose last elements were taken off may have another.
-                && (*array_header).next_key == i64::from(used_count)
+                && (*array_header).next_key & NEXT_KEY_BITS == i64::from(used_count)
             {
                 self.find_view()
                     .find_items()
@@ -902,6 +2192,81 @@ impl ArrayValue {
         Some(item_value)
     }
 
+    /// `$list[] = <number>` for whole numbers that go up by one from
+    /// `first_number`: as many as asked for, as the list has room for and
+    /// as are whole numbers, in a list of the caller's own. How many were
+    /// added: 0 for any other array.
+    #[inline(never)]
+    pub fn append_number_run(&mut self, first_number: i64, wanted_count: usize) -> usize {
+        // Safety: the header of the caller's array; the places written
+        // are after its last one and in its room.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            let used_count = (*array_header).used_count;
+            if (*array_header).use_count != 1
+                || (*array_header).block_form != LIST_FORM
+                || (*array_header).next_key & NEXT_KEY_BITS != i64::from(used_count)
+            {
+                return 0;
+            }
+            // The numbers up to the largest one, and no further.
+            let most_count = usize::try_from(i64::MAX.wrapping_sub(first_number).max(0))
+                .unwrap_or(usize::MAX)
+                .saturating_add(1);
+            let free_count = ((*array_header).room_count - used_count) as usize;
+            let added_count = wanted_count.min(free_count).min(most_count);
+            let item_start = self.find_view().find_items().add(used_count as usize);
+            for added_index in 0..added_count {
+                item_start.add(added_index).write(ItemValue::create_number(
+                    NumberValue::IntegerNumber(first_number.wrapping_add(added_index as i64)),
+                ));
+            }
+            // At most the room of an array, which a `u32` counts.
+            let new_count = used_count + added_count as u32;
+            (*array_header).used_count = new_count;
+            (*array_header).element_count += added_count as u32;
+            if added_count != 0 {
+                (*array_header).next_key = i64::from(new_count);
+            }
+            added_count
+        }
+    }
+
+    /// A list with no element and the first room, whose next key is 0:
+    /// what [`Self::make_next_room`] makes of the empty array. The block
+    /// is a kept one when there is one. `None` past a memory limit.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn create_list_room() -> Option<ArrayValue> {
+        let kept_header =
+            swap_kept_block(KEPT_LIST_PLACE, core::ptr::null_mut()) as *mut ArrayHeader;
+        let new_array = if kept_header.is_null() {
+            ArrayValue::create_first_room(false)?
+        } else {
+            ArrayValue {
+                // Safety: the place kept it, and keeps it no more.
+                header_address: unsafe { NonNull::new_unchecked(kept_header) },
+            }
+        };
+        // Safety: the header of a list of ours, of the first room,
+        // which holds no value.
+        unsafe {
+            new_array.header_address.as_ptr().write(ArrayHeader {
+                use_count: 1,
+                block_kind: ARRAY_KIND,
+                block_form: LIST_FORM,
+                key_marks: 0,
+                collector_marks: 0,
+                element_count: 0,
+                used_count: 0,
+                room_count: FIRST_ROOM,
+                pointer_place: 0,
+                next_key: 0,
+            });
+        }
+        Some(new_array)
+    }
+
     /// Makes this an array of its own with room for `$list[] = ...`, if it is
     /// a list whose next key is its next place: `false` for any other, and
     /// past a memory limit.
@@ -914,6 +2279,13 @@ impl ArrayValue {
             || (next_key != i64::from(used_count) && (next_key != NO_NEXT_KEY || used_count != 0))
         {
             return false;
+        }
+        if array_header.room_count == 0 {
+            let Some(new_array) = ArrayValue::create_list_room() else {
+                return false;
+            };
+            *self = new_array;
+            return true;
         }
         if self
             .open_list_place(ArrayKey::WholeNumber(i64::from(used_count)))
@@ -968,10 +2340,257 @@ impl ArrayValue {
         Ok(())
     }
 
+    /// `$array[<whole number>] = <value>` in a table nothing else uses,
+    /// over the element or, where there is room, as a new one: the key is
+    /// hashed once and the index walked once, which
+    /// [`Self::insert_item`] after a search does twice. The value back,
+    /// with nothing done, for any other array and for a table with no
+    /// room.
+    #[inline(never)]
+    pub fn store_number_item(
+        &mut self,
+        key_number: i64,
+        item_value: ItemValue,
+    ) -> Result<(), ItemValue> {
+        match self.open_number_place(key_number) {
+            // Safety: the element of an array of the caller's own.
+            Some(item_address) => unsafe { (*item_address.as_ptr()).write_over(item_value) },
+            None => return Err(item_value),
+        }
+        Ok(())
+    }
+
+    /// The element with a whole number as its key in a table nothing
+    /// else uses, to write: the one it has, or a new one, `null`, where
+    /// there is room. `None`, with nothing done, for any other array and
+    /// for a table with no room.
+    #[allow(dead_code)]
+    #[inline(never)]
+    pub fn open_number_item(&mut self, key_number: i64) -> Option<NonNull<ItemValue>> {
+        self.open_number_place(key_number)
+    }
+
+    /// [`Self::open_number_item`], in the code of its caller: what a
+    /// small table needs is done here, with few registers, and the walk
+    /// of the index is [`Self::open_hashed_number`]'s.
+    #[inline(always)]
+    fn open_number_place(&mut self, key_number: i64) -> Option<NonNull<ItemValue>> {
+        // Safety: a table of the caller's own; its keys, hashes and index
+        // are after its values, and a table that uses no place has
+        // nothing in its index.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if (*array_header).use_count != 1 || (*array_header).block_form != TABLE_FORM {
+                return None;
+            }
+            let array_view = self.find_view();
+            if (*array_header).used_count == 0 && (*array_header).room_count == FIRST_ROOM {
+                // Its first place: nothing to look for, and the index
+                // place is free.
+                const _: () = assert!(find_index_count(FIRST_ROOM) == 8);
+                let key_hash = hash_array_key(find_hash_seed(), ArrayKey::WholeNumber(key_number));
+                let item_address = array_view.find_items();
+                item_address.write(ItemValue::NULL_VALUE);
+                *array_view.find_keys() = key_number as u64;
+                *array_view.find_hashes() = key_hash;
+                *array_view.find_index().add((key_hash & 7) as usize) = 1;
+                (*array_header).used_count = 1;
+                (*array_header).element_count += 1;
+                if key_number >= (*array_header).next_key {
+                    (*array_header).next_key = key_number.saturating_add(1);
+                }
+                array_view
+                    .find_place_hint(key_number)
+                    .store(0, Ordering::Relaxed);
+                return Some(NonNull::new_unchecked(item_address));
+            }
+            // In a table of a few places the key is found, when it is
+            // there, with no hash.
+            if let Some(Some(place_index)) = array_view.scan_number_place(key_number) {
+                array_view
+                    .find_place_hint(key_number)
+                    .store(place_index as u16, Ordering::Relaxed);
+                return Some(NonNull::new_unchecked(
+                    array_view.find_items().add(place_index),
+                ));
+            }
+            self.open_hashed_number(key_number)
+        }
+    }
+
+    /// [`Self::open_number_place`] by the key's hash: the element it
+    /// has, or a new one where there is room.
+    ///
+    /// # Safety
+    /// The array is a table nothing else uses.
+    #[inline(never)]
+    unsafe fn open_hashed_number(&mut self, key_number: i64) -> Option<NonNull<ItemValue>> {
+        // Safety: the caller's promise; the mask keeps a position in the
+        // index, and an index place is 0 or one more than a used place.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            let array_view = self.find_view();
+            let key_hash = hash_array_key(find_hash_seed(), ArrayKey::WholeNumber(key_number));
+            let room_count = (*array_header).room_count;
+            let index_mask = find_index_count(room_count) - 1;
+            let index_start = array_view.find_index();
+            let mut index_position = key_hash & index_mask;
+            loop {
+                let place_number = read_index_place(index_start, room_count, index_position);
+                if place_number == 0 {
+                    break;
+                }
+                let place_index = place_number as usize - 1;
+                let item_address = array_view.find_items().add(place_index);
+                if *array_view.find_hashes().add(place_index) == key_hash
+                    && *array_view.find_keys().add(place_index) == key_number as u64
+                    && !(*item_address).is_unset()
+                {
+                    array_view.find_place_hint(key_number).store(
+                        place_index.min(usize::from(u16::MAX)) as u16,
+                        Ordering::Relaxed,
+                    );
+                    return Some(NonNull::new_unchecked(item_address));
+                }
+                index_position = (index_position + 1) & index_mask;
+            }
+            let used_count = (*array_header).used_count;
+            if used_count >= room_count {
+                return None;
+            }
+            let place_index = used_count as usize;
+            let item_address = array_view.find_items().add(place_index);
+            item_address.write(ItemValue::NULL_VALUE);
+            *array_view.find_keys().add(place_index) = key_number as u64;
+            *array_view.find_hashes().add(place_index) = key_hash;
+            write_index_place(index_start, room_count, index_position, used_count + 1);
+            (*array_header).used_count = used_count + 1;
+            (*array_header).element_count += 1;
+            if key_number >= (*array_header).next_key {
+                (*array_header).next_key = key_number.saturating_add(1);
+            }
+            // The read that follows a write finds it at once.
+            array_view.find_place_hint(key_number).store(
+                place_index.min(usize::from(u16::MAX)) as u16,
+                Ordering::Relaxed,
+            );
+            Some(NonNull::new_unchecked(item_address))
+        }
+    }
+
+    /// `unset($array[<whole number>])` in a table nothing else uses, as
+    /// [`Self::remove_item`] does it, the index walked once. `false`,
+    /// with nothing done, for any other array.
+    #[inline(never)]
+    pub fn remove_number_item(&mut self, key_number: i64) -> bool {
+        // Safety: as [`Self::store_number_item`].
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if (*array_header).use_count != 1 || (*array_header).block_form != TABLE_FORM {
+                return false;
+            }
+            let array_view = self.find_view();
+            if (*array_header).used_count == 1 && (*array_header).room_count == FIRST_ROOM {
+                // The table's only place: with it every place is free
+                // again, and the index has nothing.
+                if array_view.has_number_key(0, key_number) {
+                    const _: () = assert!(find_index_size(FIRST_ROOM) == 8);
+                    (*array_header).element_count = 0;
+                    (*array_header).used_count = 0;
+                    (*array_header).pointer_place = 0;
+                    (array_view.find_index() as *mut u64).write_unaligned(0);
+                    drop(array_view.find_items().replace(ItemValue::NO_VALUE));
+                }
+                return true;
+            }
+            self.remove_hashed_number(key_number);
+            true
+        }
+    }
+
+    /// [`Self::remove_number_item`] for a table that uses more than one
+    /// place.
+    ///
+    /// # Safety
+    /// The array is a table nothing else uses.
+    #[inline(never)]
+    unsafe fn remove_hashed_number(&mut self, key_number: i64) {
+        // Safety: as [`Self::store_number_item`].
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            let array_view = self.find_view();
+            let room_count = (*array_header).room_count;
+            let index_start = array_view.find_index();
+            // In a table of a few places the key is found with no hash,
+            // and taken out with none unless its place is the last of
+            // several, which the index gives back below.
+            match array_view.scan_number_place(key_number) {
+                Some(None) => return,
+                Some(Some(place_index))
+                    if (*array_header).element_count == 1
+                        || place_index as u32 + 1 != (*array_header).used_count =>
+                {
+                    (*array_header).element_count -= 1;
+                    let old_item = array_view
+                        .find_items()
+                        .add(place_index)
+                        .replace(ItemValue::NO_VALUE);
+                    if (*array_header).element_count == 0 {
+                        // Its only element: every place is free again
+                        // (the keys of those taken out before are let
+                        // go of already), and the index has nothing.
+                        (*array_header).used_count = 0;
+                        (*array_header).pointer_place = 0;
+                        index_start.write_bytes(0, find_index_size(room_count));
+                    }
+                    drop(old_item);
+                    return;
+                }
+                _ => {}
+            }
+            let key_hash = hash_array_key(find_hash_seed(), ArrayKey::WholeNumber(key_number));
+            let index_mask = find_index_count(room_count) - 1;
+            let mut index_position = key_hash & index_mask;
+            loop {
+                let place_number = read_index_place(index_start, room_count, index_position);
+                if place_number == 0 {
+                    return;
+                }
+                let place_index = place_number as usize - 1;
+                let item_address = array_view.find_items().add(place_index);
+                if *array_view.find_hashes().add(place_index) == key_hash
+                    && *array_view.find_keys().add(place_index) == key_number as u64
+                    && !(*item_address).is_unset()
+                {
+                    (*array_header).element_count -= 1;
+                    let old_item = item_address.replace(ItemValue::NO_VALUE);
+                    // The last place is free again, as in
+                    // [`Self::remove_item`].
+                    let last_place = (*array_header).used_count - 1;
+                    if place_index as u32 == last_place
+                        && read_index_place(
+                            index_start,
+                            room_count,
+                            (index_position + 1) & index_mask,
+                        ) == 0
+                    {
+                        write_index_place(index_start, room_count, index_position, 0);
+                        (*array_header).used_count = last_place;
+                        (*array_header).pointer_place =
+                            (*array_header).pointer_place.min(last_place);
+                    }
+                    drop(old_item);
+                    return;
+                }
+                index_position = (index_position + 1) & index_mask;
+            }
+        }
+    }
+
     /// `unset($list[<key>])`: nothing happens when it isn't there.
     pub fn remove_item(&mut self, array_key: ArrayKey<'_>) -> Result<(), ArrayFailure> {
         let Some(place_index) = self.find_view().find_key_place(array_key) else {
-            return Ok(());
+            return self.renew_old_empty();
         };
         self.make_own()?;
         // Safety: the place holds a value, and the array is ours.
@@ -989,15 +2608,96 @@ impl ArrayValue {
             // The last place is free again, so that a script that adds and
             // takes out by turns stays where it is.
             let last_place = (*array_header).used_count as usize - 1;
-            if place_index == last_place
-                && ((*array_header).block_form == LIST_FORM || self.clear_index_place(place_index))
-            {
+            if (*array_header).block_form == LIST_FORM {
+                if place_index == last_place {
+                    // As PHP: a list ends at its last element, so the
+                    // places before this one that hold nothing go with
+                    // it. The next key stays, and so does the room PHP
+                    // had for the list.
+                    let old_count = (*array_header).used_count;
+                    // The room of PHP's smallest array is not kept: a
+                    // list that never had more has the marks of a new
+                    // one, and takes the place of one written in the
+                    // script ([`Self::find_refilled_items`]).
+                    if u64::from(old_count) > FIRST_PHP_ROOM {
+                        let kept_exponent = old_count.next_power_of_two().trailing_zeros() as u8;
+                        (*array_header).key_marks = (*array_header)
+                            .key_marks
+                            .max(kept_exponent << KEPT_ROOM_SHIFT);
+                    }
+                    let item_start = self.find_view().find_items();
+                    let mut new_count = last_place;
+                    while new_count > 0 && (*item_start.add(new_count - 1)).is_unset() {
+                        new_count -= 1;
+                    }
+                    (*array_header).used_count = new_count as u32;
+                    (*array_header).pointer_place =
+                        (*array_header).pointer_place.min(new_count as u32);
+                } else {
+                    self.fit_holed_room();
+                }
+            } else if place_index == last_place && self.clear_index_place(place_index) {
                 (*array_header).used_count = last_place as u32;
                 (*array_header).pointer_place =
                     (*array_header).pointer_place.min(last_place as u32);
             }
             drop(old_item);
         }
+        Ok(())
+    }
+
+    /// Leaves a list of the caller's own that has a place with no element
+    /// no more room than PHP has for it ([`find_php_room`]). `$list[] =
+    /// ...` then finds room only where PHP's array stays a list: with all
+    /// its room in use, PHP makes a table of a list that is half empty,
+    /// and a list with every element in its place is never that. Only a
+    /// list that was emptied with its room kept
+    /// ([`Self::empty_list`]) has more.
+    fn fit_holed_room(&mut self) {
+        let array_header = self.find_view().find_header();
+        let php_room = find_php_room(array_header);
+        if u64::from(array_header.room_count) > php_room {
+            // A smaller block: with no memory for the move, it stays.
+            let _ = self.resize_list(php_room as u32);
+        }
+    }
+
+    /// Whether the array is a list of the caller's own with more room
+    /// than PHP has for it, so that taking an element out of it may move
+    /// it ([`Self::fit_holed_room`]).
+    pub fn exceeds_php_room(&self) -> bool {
+        let array_header = self.find_view().find_header();
+        array_header.block_form == LIST_FORM
+            && u64::from(array_header.room_count) > find_php_room(array_header)
+    }
+
+    /// For `unset` of a key that isn't there, and `+=` that adds nothing:
+    /// PHP makes the array the variable's own before it looks, and its
+    /// copy of an array with no element is a new array
+    /// ([`Self::renew_shared_empty`]). Seen only where the array was a
+    /// table, or a list PHP had more room for, before it was emptied.
+    #[cold]
+    #[inline(never)]
+    pub fn renew_old_empty(&mut self) -> Result<(), ArrayFailure> {
+        if self.find_view().is_new_empty() {
+            return Ok(());
+        }
+        self.renew_shared_empty()
+    }
+
+    /// Before an element is added to an array with no element that
+    /// something else holds too: PHP's copy of such an array is a new
+    /// one, which keeps the next key and nothing else (`zend_array_dup`).
+    /// A table is a list again, with the room of a new one.
+    fn renew_shared_empty(&mut self) -> Result<(), ArrayFailure> {
+        let array_header = self.find_view().find_header();
+        if array_header.element_count != 0 || self.is_unshared() {
+            return Ok(());
+        }
+        *self = self
+            .find_view()
+            .renew_empty()
+            .ok_or(ArrayFailure::MemoryShortage)?;
         Ok(())
     }
 
@@ -1054,6 +2754,9 @@ impl ArrayValue {
     #[cold]
     #[inline(never)]
     fn append_slowly(&mut self, item_value: ItemValue) -> Result<usize, ArrayFailure> {
+        if self.find_view().find_header().room_count != 0 {
+            self.renew_shared_empty()?;
+        }
         let next_key = match self.find_view().find_header().next_key {
             NO_NEXT_KEY => 0,
             next_key => next_key,
@@ -1085,6 +2788,18 @@ impl ArrayValue {
         if matches!(array_key, ArrayKey::TextKey(_)) && key_text.is_none() {
             return Err(ArrayFailure::MemoryShortage);
         }
+        // Once, for both ways: a list keeps a whole number's hash unused.
+        let key_hash = hash_array_key(find_hash_seed(), array_key);
+        let array_header = self.find_view().find_header();
+        if array_header.room_count == 0 && array_header.block_form == LIST_FORM {
+            // The keys 1 to 7 make a list too, with places before them
+            // that hold nothing: the long way makes it.
+            if !matches!(array_key, ArrayKey::WholeNumber(1..FIRST_PHP_KEY)) {
+                return self.insert_first((array_key, key_hash), key_text, item_value);
+            }
+        } else {
+            self.renew_shared_empty()?;
+        }
         let place_index = if self.find_view().is_list() {
             match self.open_list_place(array_key)? {
                 Some(place_index) => {
@@ -1102,16 +2817,26 @@ impl ArrayValue {
         unsafe {
             let array_header = self.header_address.as_ptr();
             let array_view = self.find_view();
-            let key_hash = hash_array_key(find_hash_seed(), array_key);
             let key_number = match (array_key, key_text) {
                 (ArrayKey::WholeNumber(key_number), _) => {
                     if key_number >= (*array_header).next_key {
                         (*array_header).next_key = key_number.saturating_add(1);
                     }
+                    // The read that follows a write finds it at once.
+                    array_view.find_place_hint(key_number).store(
+                        place_index.min(usize::from(u16::MAX)) as u16,
+                        Ordering::Relaxed,
+                    );
                     key_number as u64
                 }
-                (_, Some(key_text)) => core::mem::transmute::<KeyText, u64>(key_text),
-                (_, None) => 0,
+                (_, Some(key_text)) => {
+                    (*array_header).key_marks = 0;
+                    core::mem::transmute::<KeyText, u64>(key_text)
+                }
+                (_, None) => {
+                    (*array_header).key_marks = 0;
+                    0
+                }
             };
             array_view.find_items().add(place_index).write(item_value);
             *array_view.find_keys().add(place_index) = key_number;
@@ -1130,29 +2855,141 @@ impl ArrayValue {
         Ok(place_index)
     }
 
+    /// [`Self::insert_item`] for a list with no room, so with no element:
+    /// a block of the first room is made with the element in it, a list
+    /// for the key 0 and a table for any other, as the long way makes
+    /// them.
+    #[inline(always)]
+    fn insert_first(
+        &mut self,
+        (array_key, key_hash): (ArrayKey<'_>, u32),
+        key_text: Option<KeyText>,
+        item_value: ItemValue,
+    ) -> Result<usize, ArrayFailure> {
+        let old_key = self.find_view().find_header().next_key;
+        let is_table = !matches!(array_key, ArrayKey::WholeNumber(0));
+        let next_key = match array_key {
+            // A list's next key is the one after its last place.
+            ArrayKey::WholeNumber(0) => 1,
+            ArrayKey::WholeNumber(key_number) if key_number >= old_key => {
+                key_number.saturating_add(1)
+            }
+            _ => old_key,
+        };
+        // Safety: what is kept are blocks kept for this; a kept table is
+        // taken for its very key.
+        unsafe {
+            let kept_header = if is_table {
+                let (key_word, is_text) = match (array_key, &key_text) {
+                    (ArrayKey::WholeNumber(key_number), _) => (key_number as u64, false),
+                    (_, Some(key_text)) => (read_key_word(key_text), true),
+                    (_, None) => (0, true),
+                };
+                take_kept_table(key_word, is_text)
+            } else {
+                swap_kept_block(KEPT_LIST_PLACE, core::ptr::null_mut()) as *mut ArrayHeader
+            };
+            if !kept_header.is_null() {
+                // The block has its key: the one given is let go of.
+                drop(key_text);
+                *self = fill_kept_block(kept_header, (is_table, next_key), item_value);
+                return Ok(0);
+            }
+        }
+        let new_array =
+            ArrayValue::create_first_room(is_table).ok_or(ArrayFailure::MemoryShortage)?;
+        // Safety: a block of ours with room for four places.
+        unsafe {
+            let new_header = new_array.header_address.as_ptr();
+            let new_view = new_array.find_view();
+            new_view.find_items().write(item_value);
+            (*new_header).used_count = 1;
+            (*new_header).element_count = 1;
+            (*new_header).next_key = next_key;
+            if is_table {
+                if matches!(array_key, ArrayKey::WholeNumber(_)) {
+                    (*new_header).key_marks = NUMBER_KEYS_MARK;
+                }
+                *new_view.find_keys() = match (array_key, key_text) {
+                    (ArrayKey::WholeNumber(key_number), _) => key_number as u64,
+                    (_, Some(key_text)) => core::mem::transmute::<KeyText, u64>(key_text),
+                    (_, None) => 0,
+                };
+                *new_view.find_hashes() = key_hash;
+                let index_mask = find_index_count(FIRST_ROOM) - 1;
+                *new_view.find_index().add((key_hash & index_mask) as usize) = 1;
+            }
+        }
+        *self = new_array;
+        Ok(0)
+    }
+
+    /// An array with no element and the first room, as
+    /// [`Self::create_with_room`] makes it.
+    #[inline(always)]
+    fn create_first_room(is_table: bool) -> Option<ArrayValue> {
+        const _: () = assert!(find_index_size(FIRST_ROOM) == 8 && FIRST_ROOM <= MOST_BYTE_ROOM);
+        let block_size = if is_table {
+            const { find_block_size(true, FIRST_ROOM) }
+        } else {
+            const { find_block_size(false, FIRST_ROOM) }
+        };
+        let header_address = NonNull::new(allocate_bytes(block_size) as *mut ArrayHeader)?;
+        // Safety: the block is ours, and as large as asked; the index of a
+        // table of this room is 8 bytes.
+        unsafe {
+            header_address.write(ArrayHeader {
+                use_count: 1,
+                block_kind: ARRAY_KIND,
+                block_form: if is_table { TABLE_FORM } else { LIST_FORM },
+                key_marks: 0,
+                collector_marks: 0,
+                element_count: 0,
+                used_count: 0,
+                room_count: FIRST_ROOM,
+                pointer_place: 0,
+                next_key: NO_NEXT_KEY,
+            });
+            let array_value = ArrayValue { header_address };
+            if is_table {
+                array_value
+                    .find_view()
+                    .find_index()
+                    .cast::<u64>()
+                    .write_unaligned(0);
+            }
+            Some(array_value)
+        }
+    }
+
     /// Room for a new key in a list; `None` when it is made a table with
     /// room for it. The array is the caller's own after it.
+    ///
+    /// A list stays one where PHP's array stays packed: for a whole number
+    /// past its last place that is below the room PHP has for it
+    /// ([`find_php_room`]), or below twice that room when more than half
+    /// of it holds elements. Any other key makes a table of it: a string,
+    /// a number below 0, the place of an element taken out (the order of
+    /// the keys would change), and a key too far past the end.
     fn open_list_place(&mut self, array_key: ArrayKey<'_>) -> Result<Option<usize>, ArrayFailure> {
+        self.renew_shared_empty()?;
         let array_header = self.find_view().find_header();
         let (used_count, room_count) = (array_header.used_count, array_header.room_count);
+        let element_count = array_header.element_count;
+        let php_room = find_php_room(array_header);
         let list_place = match array_key {
-            ArrayKey::WholeNumber(key_number) => u32::try_from(key_number)
-                .ok()
-                // The place of an element taken out would change the order.
-                .filter(|&place_index| place_index >= used_count),
+            ArrayKey::WholeNumber(key_number) => {
+                u32::try_from(key_number).ok().filter(|&place_index| {
+                    let place_number = u64::from(place_index);
+                    place_index >= used_count
+                        && (place_number < php_room
+                            || (place_number / 2 < php_room
+                                && php_room / 2 < u64::from(element_count)))
+                })
+            }
             ArrayKey::TextKey(_) => None,
         };
-        let element_count = array_header.element_count;
-        let wanted_room = list_place.and_then(|place_index| {
-            if place_index < room_count {
-                return Some(room_count);
-            }
-            // As PHP: a list that would be half empty is a table.
-            (place_index == used_count || place_index / 2 < room_count)
-                .then(|| (place_index + 1).next_power_of_two().max(FIRST_ROOM))
-                .filter(|_| element_count > room_count / 2 || element_count == used_count)
-        });
-        let Some(wanted_room) = wanted_room else {
+        let Some(place_index) = list_place else {
             let table_room = find_grown_room(element_count, room_count.min(2 * element_count));
             if used_count == 0 {
                 let next_key = array_header.next_key;
@@ -1166,19 +3003,25 @@ impl ArrayValue {
             self.rebuild_block(true, table_room)?;
             return Ok(None);
         };
-        if used_count == 0 && !self.is_unshared() {
-            let next_key = array_header.next_key;
-            let new_array = ArrayValue::create_with_room(false, wanted_room as usize)
-                .ok_or(ArrayFailure::MemoryShortage)?;
-            // Safety: the header of an array of ours.
-            unsafe { (*new_array.header_address.as_ptr()).next_key = next_key };
-            *self = new_array;
-        } else if !self.is_unshared() {
+        // In 64 bits: the place may be the last one a `u32` counts.
+        let place_room = (u64::from(place_index) + 1).next_power_of_two();
+        let mut wanted_room = if place_index < room_count {
+            u64::from(room_count)
+        } else {
+            place_room.max(u64::from(FIRST_ROOM))
+        };
+        // A list with a place that holds nothing has no more room than
+        // PHP has for it ([`Self::fit_holed_room`]).
+        if place_index > used_count || element_count != used_count {
+            wanted_room = wanted_room.min(php_room.max(place_room));
+        }
+        let wanted_room = u32::try_from(wanted_room).map_err(|_| ArrayFailure::MemoryShortage)?;
+        if !self.is_unshared() {
             self.copy_block(wanted_room)?;
         } else if wanted_room != room_count {
             self.resize_list(wanted_room)?;
         }
-        Ok(list_place.map(|place_index| place_index as usize))
+        Ok(Some(place_index as usize))
     }
 
     /// Room for one more place in a table.
@@ -1221,8 +3064,33 @@ impl ArrayValue {
             item_start.add(place_index).write(item_value);
             (*array_header).used_count = place_index as u32 + 1;
             (*array_header).element_count += 1;
-            (*array_header).next_key = (*array_header).next_key.max(place_index as i64 + 1);
+            // As PHP: the key after this one, also when the list had a
+            // later one before its last elements were taken out.
+            (*array_header).next_key = place_index as i64 + 1;
         }
+    }
+
+    /// After `+` added nothing to an array something else holds too: a
+    /// block of its own when a value in it is NAN. PHP's sum is always a
+    /// new array, and one with a NAN is not equal to the array it was
+    /// made from, as NAN is not equal to itself; any other is equal to a
+    /// copy of itself, and stays shared, with no memory taken.
+    pub fn split_unequal_copy(&mut self) -> Result<(), ArrayFailure> {
+        if self.is_unshared() {
+            return Ok(());
+        }
+        let array_view = self.find_view();
+        let has_unequal = (0..array_view.count_places()).any(|place_index| {
+            matches!(
+                array_view.find_place_value(place_index).map(|item_value| item_value.view_value()),
+                Some(ValueView::FloatNumber(float_value)) if float_value.is_nan()
+            )
+        });
+        if !has_unequal {
+            return Ok(());
+        }
+        let used_count = array_view.find_header().used_count;
+        self.copy_block(used_count)
     }
 
     /// Makes the array the caller's own: a copy when something else uses it.
@@ -1318,6 +3186,7 @@ impl ArrayValue {
         unsafe {
             let array_header = self.header_address.as_ptr();
             (*array_header).block_form = old_header.block_form;
+            (*array_header).key_marks = old_header.key_marks;
             (*array_header).element_count = old_header.element_count;
             (*array_header).used_count = old_header.used_count;
             // PHP's copy of a shared array starts again when the pointer
@@ -1386,6 +3255,13 @@ impl ArrayValue {
             (*new_header).pointer_place = new_pointer.unwrap_or(end_pointer) as u32;
             (*new_header).next_key = old_view.find_header().next_key;
             if is_table {
+                // A list's keys are whole numbers; a table's are what
+                // they were.
+                (*new_header).key_marks = if old_view.is_list() {
+                    NUMBER_KEYS_MARK
+                } else {
+                    old_view.find_header().key_marks
+                };
                 new_array.fill_index(new_place);
             }
         }
@@ -1464,6 +3340,22 @@ impl ArrayValue {
 
 /// The room for one element more than `element_count`: the next power of
 /// two, [`FIRST_ROOM`] at least, and never less than there was.
+/// The room PHP's own array has for a list (its `nTableSize`): 8 places
+/// at least, and twice as many each time the list outgrew it, however
+/// short it was made since. nphp's blocks have the room they need, but
+/// what PHP makes of a new key past a list's end depends on this number:
+/// the array stays a list (PHP's packed array) for a key below it, and
+/// for one below twice it when more than half of it is in use
+/// (`_zend_hash_index_add_or_update_i` in PHP's `Zend/zend_hash.c`).
+#[inline(always)]
+fn find_php_room(array_header: &ArrayHeader) -> u64 {
+    let kept_room = 1u64 << (array_header.key_marks >> KEPT_ROOM_SHIFT).min(31);
+    u64::from(array_header.used_count)
+        .next_power_of_two()
+        .max(kept_room)
+        .max(FIRST_PHP_ROOM)
+}
+
 fn find_grown_room(element_count: u32, room_count: u32) -> u32 {
     (element_count + 1)
         .next_power_of_two()
@@ -1614,7 +3506,7 @@ pub fn count_all_elements(array_view: ArrayView<'_>) -> usize {
 mod tests {
     use super::{
         ArrayFailure, ArrayKey, ArrayValue, TABLE_PLACE_SIZE, count_all_elements, find_block_size,
-        find_index_count,
+        find_index_count, release_kept_blocks,
     };
     use crate::array_items::{ItemValue, create_text_key};
     use crate::script_value::{ScriptValue, count_thread_bytes};
@@ -1783,6 +3675,7 @@ mod tests {
             }
         }
         // Every key, value and block is given back.
+        release_kept_blocks();
         assert_eq!(count_thread_bytes(), bytes_before);
     }
 
@@ -1800,6 +3693,7 @@ mod tests {
             long_key.view_key()
         );
         drop(second_array);
+        release_kept_blocks();
         assert_eq!(count_thread_bytes(), bytes_before);
     }
 
@@ -1858,6 +3752,7 @@ mod tests {
         }
         assert_eq!(count_all_elements(outer_array.find_view()), 1_000_000);
         drop(outer_array);
+        release_kept_blocks();
         assert_eq!(count_thread_bytes(), bytes_before);
     }
 }

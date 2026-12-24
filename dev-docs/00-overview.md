@@ -49,7 +49,7 @@ the file, the line and what is not supported.
 | The end of a script | `exit`, `exit(3)`, `exit('text')` and `die`, from any depth, also from a function, an included file and `eval`: the functions for the end run, and the process ends with the number's low byte | epic 17 (#127), story 7 |
 | Function | `rand(min, max)`; `call_user_func(name, ...)`, `function_exists(name)`, `is_callable(name)`, and inside a function `func_num_args()` and `func_get_arg(position)`; `define(name, value)`, `defined(name)`, `constant(name)` | epic 12; the others from epic 15, stories 3 and 4 |
 | Constants | a constant `define` made, read by its name (`TAX_PERCENT`, case-sensitive), anywhere, once `define` has run; `true`, `false` and `null`; `PHP_INT_MAX`, `PHP_INT_MIN`, `PHP_FLOAT_EPSILON`, `PHP_FLOAT_MAX`, `PHP_FLOAT_MIN`, `PHP_FLOAT_DIG`, `NAN`, `INF` and `PHP_EOL`; `const NAME = value;` at the top level of a file, with a value PHP can work out from numbers, strings, constants and operators; `declare(strict_types=1);` is accepted (what it changes comes in epic 19) | `const` and `declare` from epic 17 (#127), story 7; `define` from epic 15, story 4; PHP's constants of numbers from epic 17 (#127), story 2 |
-| Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)); a function found by its name, `$name(...)`, in any case and with a leading `\` | epic 14 (epic 14, story 5); `$name(...)` from epic 15, story 3 |
+| Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)); a function found by its name, `$name(...)`, in any case and with a leading `\`; default values of parameters (`$size = LIMIT * 2`), any value PHP can work out from numbers, strings, arrays, constants and operators, and values given by the names of the parameters (`name(size: 3)`), to the script's functions and to nphp's own, also through `$name(...)` and `call_user_func` ([below](03-functions.md#default-values-and-arguments-given-by-name)) | epic 14 (epic 14, story 5); `$name(...)` from epic 15, story 3; default values and names from epic 19 (#129), story 1 |
 | Code made while the script runs | `eval(code)`: the code (without `<?php` at its start; `?>` and text after it are printed) is read and checked when the `eval` runs, and runs in the scope of the `eval` (it reads, changes and makes that function's variables, or the script's); it can call the script's functions and declare functions, which exist from then on for the whole script; `return value;` ends it and `eval` gives the value, otherwise `null` (`false` for no code); `eval` inside `eval`, 64 deep. In a compiled program, the program carries nphp's reader and interpreter for it | epic 15, story 5 |
 | Output | `echo` with one value or several, separated by commas; `print`, which gives `1` | all; `print` from epic 17 (#127), story 7 |
 | Warnings and errors | PHP's warnings, notices, deprecations and errors, printed as `php -n` prints them ([below](#when-nphp-refuses-a-script-or-stops)); `error_reporting(level)`, `trigger_error(message, level)` and `user_error`, `error_log(message, type, destination)` (types 0, 3 and 4), `@` before an expression; `E_ALL`, `E_WARNING`, `E_NOTICE`, `E_DEPRECATED`, `E_USER_ERROR`, `E_USER_WARNING`, `E_USER_NOTICE`, `E_USER_DEPRECATED` and PHP's other levels | epic 14; epic 16 (#126), story 2 |
@@ -165,10 +165,16 @@ interpreter mode counts strings and frames 64 KiB ahead at a time (for
 each thread's strings and each interpreter's frames), so most strings
 and calls don't touch the script's count, and what is counted ahead and
 not used yet, at most 128 KiB for each, is far less than the headers
-nphp leaves out. A compiled program checks a string with one comparison
-while it holds less than 2 MiB, and its calls check only the stack
-limit they always checked, which the runtime moves as strings come and
-go. The numbers are nphp's own: `memory_get_usage()` and
+nphp leaves out. A compiled program counts its strings and arrays
+64 KiB ahead too (since improvement 18.2): one comparison for each that
+is taken or given back, and the limit, the most held and the stack's
+limit worked out when the 64 KiB are used or when more than 128 KiB
+were given back. Its calls check only the stack limit they always
+checked, which follows the bytes counted ahead: so a call may be
+stopped by the memory limit up to 128 KiB before the bytes held ask for
+it (the same headers left out cover it), while a string or an array is
+stopped at the limit exactly, as near the limit nothing is counted
+ahead. The numbers are nphp's own: `memory_get_usage()` and
 `memory_get_peak_usage()` give its count, and the bytes in "tried to
 allocate", and how deep calls got when they passed the limit, are not
 PHP's. With `true`, `memory_get_usage(true)` and
@@ -249,6 +255,23 @@ include runs, as any worked-out path, up to that same limit.
 
 What differs from PHP, in both modes, until a later story or epic:
 
+- an array stored in itself through its name (`$$name[] = $list` where
+  `$name` holds `'list'`): PHP writes the array into its own new place,
+  so the element is the array itself, with that place, without end
+  (`$list[2][2][2] === $list`). An array of nphp can't hold itself (its
+  blocks are counted, and such a circle would never be freed): the
+  element is a copy of the array as it was before, as `$list[] = $list`
+  gives in PHP too;
+- `$list = $list + $other` where `$list` is an array emptied with
+  `unset` that nothing else holds: PHP's sum is a copy of the left
+  array, and its copy of an array with no element is a new array, which
+  keeps the next key only. nphp adds to the array the variable holds, as
+  PHP and nphp both do for `$list += $other`: the two are the same
+  instruction, and telling them apart would cost every `$sum = $sum + 1`.
+  It shows only in the key a later `$list[] = ...` takes, and only when
+  the emptied array was a table, or a list longer than 8 elements once
+  ([the rules](06-memory-design.md#an-array)). With any other variable
+  on the left (`$sum = $list + $other`) the sum is PHP's;
 - a syntax error is in nphp's words: PHP's parser names the tokens it
   expects from its own grammar;
 - a function declared twice in an included file is refused before
@@ -616,8 +639,9 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-16.php` | everything epic 16 built, in many cases: PHP's own warning (a variable with no value) read with `@` and without, `trigger_error` and `user_error` at a level from `rand()`, `display_errors` set and read, deprecations printed, `error_reporting` read and changed, `set_error_handler` with and without a mask, `get_error_handler`, `restore_error_handler`, `register_shutdown_function`, `ini_get`, `ini_set`, `ini_alter`, `ini_restore`, `ini_parse_quantity`, `set_time_limit`, `memory_limit`, `memory_get_usage` and `memory_get_peak_usage`. What it prints after its totals is the function for the end's line |
 | `script-epic-17.php` | everything epic 17 built, in many cases: numbers in hex, binary, octal and with `_`, the operators on bits, `**`, every way to give a value, `? :`, `?:`, `??`, `<=>`, `xor`, strings with variables in them, heredoc, one character of a string read and changed, casts, `isset`, `empty`, `unset`, `switch`, `match`, `do ... while`, `break 2`, `continue 2`, `goto`, the forms with a colon, `print`, `<?=`, `const` and `__FUNCTION__` |
 | `script-epic-18.php` | what epic 18 has built, in many cases: arrays written with `[...]` and `array(...)`, a small array of labels written and read by its key, a list that grows, arrays in arrays made on the way, `isset`, `empty`, `??` and `unset` of a key, elements in a string, `count`, `sizeof`, an array as a condition, `(array)`, an array in a constant, an array given to a function that gives back a changed copy, `foreach` over the keys and values of a small array, and `next`, `end` and `key`. Its 1,000,000 turns are 10,000 passes of a `foreach` over a list of 100 values from `rand()`, made anew for each pass. Its time does not meet the limits yet ([08-benchmarks.md](08-benchmarks.md)), so the comparison test fails on it until it does; its memory meets them |
+| `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, names given to a function found by its name, to `call_user_func` and to `count`, and default values worked out at the call (a constant, and an array the function changes) |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
-| `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 18), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
+| `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 19), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
 
 Every epic since epic 12 gets its own script, one at a time, with its own
 ticket for speed ("Improvement 12.1" is epic 12's). Until improvement 12.1
@@ -667,6 +691,7 @@ listed here, and in the pull request that changes it:
 | The real paths of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds, PHP's `realpath_cache_ttl` |
 | The real paths of the folders of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds |
 | The value of a constant read by its name | both modes, at each place that reads it | a value for each place | never: a constant can't change |
+| The default value of a parameter that is worked out when a call needs it (`$size = LIMIT * 2`), when it is no string and no array (since epic 19, story 1) | both modes, for each such parameter | a value each, beside those of the constants | never: a constant can't change |
 | The functions called by a worked-out name (since improvement 15.1), and those `set_error_handler` was given by a plain name (since improvement 16.2) | interpreter mode | the last 8 names, each with the string it was (shared, not copied) and the kind of lookup; a ninth takes the oldest's place | never: a function can't go away, and a name is compared with all its bytes |
 | Where a variable read or written by a worked-out name (`$$name`, `${'v_' . $number}`) was found, for each step that does it (since improvement 15.2) | interpreter mode (`NamedPlaceList`) | the last 4 names of 1 to 16 bytes (or the number on the right of a joined name) with their places, about 200 bytes a step; a fifth takes the oldest's place | at each read and write: a place is used only when the name has all the same bytes and the variables made by name and the depth of calls are as they were when it was found (a number changes each time a scope starts or ends, or a variable made by name is added, taken or replaced) |
 | The function each step that calls one by a worked-out name (`$name()`, `call_user_func`) found (since improvement 15.2) | interpreter mode (`FoundPlaceList`) | the last 4 names of 1 to 16 bytes (or the number on the right of `'<text>' . $number`, when only the call reads the name) with their functions, about 160 bytes a step; a fifth takes the oldest's place; a name not found is not kept | never: a function can't go away, and a name is compared with all its bytes |
@@ -681,6 +706,10 @@ listed here, and in the pull request that changes it:
 | A block for the messages that wait, and the string of the last message a handler took (since improvement 16.2) | compiled programs with a handler (`runtime/error_handlers.rs`) | one block of 8 KiB, and one string the handler kept none of | at each message: the block is emptied, the string written again, or a new one made when it is too small or used |
 | The steps of loops of numbers in the form their own loop runs (since improvement 14.4) | interpreter mode (`NumberProgramList`) | 24 bytes a step of the block, from its first such loop to its last, made when one first turns; counted with the code of an `include` or `eval` that is kept | never: they are the block's own steps, and go when the block's steps go or a number is written into them (`eval`) |
 | The place of an element read or written by a key written in the code (`$list['name']`; since epic 18, story 2) | compiled programs (`native_arrays.rs`) | 4 bytes for each such place in the code | at each read and write: the place is used only when the array has that very key there; else the key is looked for by its hash |
+| The room of a list given `[]` (`$list = []`) or, since epic 19, a list of up to 8 values written in the script (`$list = [1, 2]`), the room of such a list in a variable of a function whose body is copied into its caller (an array default the body adds to) from one call to the next, and the array a variable holds when the same array written in the script is given to it again (`$pair = [$first, $second]`; since improvement 18.1), or when a copy of another array changed at one key is (`$changed = change_copy($kept, $place, $value)` with a short function that writes one element of its parameter and gives it back, or the same three steps written out; since story 3 of epic 18) | both modes (`array_blocks.rs`: `empty_list`, `refill_list`, `find_refilled_items`; `number_steps.rs`: `write_changed_copy`; `nphp_write_changed_copy` in the runtime) | nothing more than the variable held: a list's room for at most 64 values (1,056 bytes) stays the variable's while it is empty, where PHP gives it back; an array written again is the same block | at each such statement: only for an array nothing else uses: its values are taken out, those of a copied body when the body ends as in PHP, and new ones written as the script says; and for one written again only when it has the very keys of the one written (or of the array copied), at the same places, with none added or taken out, and for a changed copy only when the key changed is one of them; else a new array is made as before |
+| The place of the element last found by a key in a table: a whole number (`$totals[$number]` where the array is no list; since improvement 18.1's second round), in interpreter mode a string written in the script (`$item['name']`; since improvement 18.2), or a string worked out when the script runs (`$labels['k' . $number]`; since improvement 18.2's eighth round) | both modes (`array_blocks.rs`: `find_table_place`, `find_known_place`, `find_text_hint`, `find_number_hints`; a compiled program's own code tries a whole number's before any call, `native_arrays.rs`: `emit_hint_search`, since improvement 18.2, and its runtime a string's with no call inside, `find_hinted_text`, since improvement 18.2's ninth round) | 2,048 places of 2 bytes (256 of 4 bytes until improvement 18.2's fifth round, 64 until its second), by the key (a string's length and its first or last bytes, or its hash) and the array's address: 4 KiB, in a compiled program's fixed memory; the three kinds of keys share the places | at each lookup: the place is used only when it is within the array, holds an element, and that element's key is the one asked for; any other lookup searches the table and writes the place it finds, as a key put in the table does. Never emptied: a place that is wrong is just not used |
+| The first block of an array of one element that was let go of, for the next array made with one element (`$new['a']['b'][] = $item`; since improvement 18.2's fifth round) | both modes (`array_blocks.rs`: `keep_first_block`, `insert_first`, `take_kept_table`; since improvement 18.2's eighth round also where an array is written with its one key, `['name' => $value]`, and in the arrays a compiled program makes on the way to an element) | 9 blocks at most: one list's (96 bytes) and eight tables' by their key's hash (152 bytes each), 1.3 KiB for a thread or a program, counted in the script's memory; a table whose key is a string longer than 32 bytes is not kept | at each array made with one element: the block is taken only when its key is the one asked for (the same number, or a string of the same bytes), and is written again as a new array; a block is given back when another takes its place |
+| Where the values given by name go in the function a call by a worked-out name called last (`$name(size: 3)`, `call_user_func('scale', size: 3)`; since epic 19) | interpreter mode (`script_interpreter.rs`: `place_named_values`) | one function for each such call in the script, 16 bytes | at each call: used only when the call is of the same function, with as many values without a name; a function's parameters never change while the script runs, and which function the name means is looked for each time |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
 | The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | at most 512 KiB (1.5 MiB in a compiled program until improvement 15.2's fifth round), from at most 64 places, and no text longer than 4,096 bytes; texts of one place that differ only in whole numbers share one set of instructions and keep their text and their numbers, which are written into it before it runs, so the 2,002 texts of `script-epic-15.php` take about 250 KiB as the store counts them; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code (an `eval` inside itself with other numbers is read again); its functions are declared, and its messages given, each time it runs |
 
@@ -801,6 +830,45 @@ compiled twice (`turn_number_steps`): a plain one, with the steps it had
 before, and a wide one with all of them. Which one runs a script's steps
 is chosen once, when they are made (`choose_loop`).
 
+Improvement 17.1 (#127) makes the steps of that loop cheaper. Each step
+ends by reading the step after it and going there, where all of them went
+back to one place before: the processor then learns, for each kind of
+step, which kind comes after it. In the wide loop more steps are one: a
+counter's step with the comparison after it (`$i++` then `< $limit`,
+`AddTwiceThenJumpBelow` for two counters), `+=` of a variable, and a
+string written in the script with the parts added to it (`$text = 'a';
+$text .= $b;`); the three casts to a number and to `true` or `false` are
+steps of the loop, where one function outside it ran them.
+
+`(int)` of a string made just before from a whole number, which nothing
+else reads (`(int) (string) $n`, `(int) ($n . ' pieces')`,
+`(int) "$n pieces"`), gives the number with no string made
+(`find_whole_cast`): in a compiled program everywhere
+(`emit_whole_cast`), in interpreter mode in the loop of numbers
+(`WholeCastPlace`, `CopyWholePast`). It is taken only when the part
+written after the number can't change it: one that starts with a digit,
+`.`, `e` or `E` (`$n . '5'`, `$n . 'e2'`) is joined and read as before,
+and so is any value that is no whole number. A compiled loop of whole
+numbers keeps `**` and `~` in its copy with no type checks
+(`gives_whole_number`): a power that doesn't fit 64 bits, or below 0,
+goes on in the ordinary copy.
+
+What was tried there and left:
+
+- that cast as a step of the interpreter's own loop too: a new kind of
+  step there lays the loop's code out anew, and the `echo-values` parts
+  of epics 15 and 16, which have no cast, took 4 to 6% longer (with the
+  step sharing another's code, `script-overall.php` took 4% longer). The
+  interpreter's loop is as it was, and the places of such casts are kept
+  beside the steps, for the loop of numbers only;
+- a string compared with a join that nothing else reads
+  (`$a === 'n' . $b`), part by part with no string made, in interpreter
+  mode: 11% fewer instructions in `string-forms`, yet 7 to 14% more time
+  (150 against 160 to 172 ms on an Intel Xeon); why was not found;
+- going back into the loop of numbers in the middle of a turn, after a
+  step it leaves for: each entry costs about what three steps do, and
+  the interpreter's own loop runs a simple step as fast.
+
 What makes the first `include` of a file fast (improvement 12.1):
 
 - the real path of a folder is looked for once, and a file is opened by it,
@@ -876,10 +944,40 @@ What makes calls cheaper since improvement 14.2:
   there (`find_set_variables`): a copy in a loop would find a variable
   of an earlier turn set where PHP warns. `isset` and `??` in a body,
   and calls in it, keep it a call;
+- since story 3 of epic 18, a body that writes an element of a
+  variable (`$given_list[$place] = $value; return $given_list;`) is
+  copied too, when it has no `if` or loop and the variable surely has a
+  value. The array it gives back is then moved to the caller's variable,
+  not copied and let go of. Where the three steps left are a copy of an
+  array, one element written and the move, and the variable that takes
+  the result holds an array nothing else uses, with the keys of the
+  array copied at the same places (the changed copy an earlier turn
+  made), the values are written over that array's and no array is made
+  or freed (`CopyChanged` in interpreter mode's loop of numbers,
+  `emit_changed_copy` and `nphp_write_changed_copy` in compiled
+  programs). Anything else (a key the array has not, a variable with no
+  value, a shared array) runs the three steps as written;
+- two lists of as many elements, none taken out, are compared place by
+  place with no key looked for, and their whole numbers eight places at
+  a time with no jump on what they hold (`compare_whole_lists`): where
+  two lists first differ is for the data to say, and a wrong guess of it
+  costs more than the few places read for nothing;
 - a call with more values than its function has parameters is copied
   too: the extra values are worked out in order and dropped, and a
   variable among them is copied into a slot of its own, for PHP's
   warning and for a stack trace, which shows every value passed;
+- `call_user_func('name', size: 1)`, whose function the script names, is
+  copied too (since epic 19) when the body changes none of the values it
+  gets: its `InlineSite` keeps what a stack trace shows of the call of
+  `call_user_func` (`UserCall`);
+- in compiled programs, a list of up to 4 plain values written in the
+  script goes into the room of the list a slot holds, and a copied body's
+  list is emptied at its end, with no call of the runtime
+  (`emit_list_refill`, since epic 19);
+- in interpreter mode, the loop of steps takes a kept default value
+  itself (`TakeDefault`), fills a list and adds to it in one step
+  (`RefillAppend`), and adds what `count` gives in one (`CountThenAdd`;
+  since epic 19);
 - in interpreter mode, the usual call that is not copied (a function
   that calls itself) takes a frame kept from an earlier call and enters
   it in a few steps (`start_slot_call`), with values from slots or
@@ -1115,6 +1213,43 @@ What makes finding by name fast (improvement 15.1):
   a string written in the code copied into a variable that holds that
   same string is not copied again (`copy_constant`); `$a = $b + 1 - 2`
   is one step (`AddTwiceTo`);
+- a string made for an element changes places with the short string
+  the element held (`swap_moved_text`; `emit_item_store` in compiled
+  programs): the old one waits where the new one was made and is
+  written over by the next string made there, so a loop that names an
+  element again on each turn asks for no memory for it. The old
+  string, 22 bytes at most in interpreter mode and in a block of 64
+  bytes at most in a compiled program, is held until then, where it
+  was freed at once; a longer one is freed at once as before. The
+  same happens in an array that is written again (`$form = ['name' =>
+  'n' . $number]`; `refill_slot_array`, and `emit_place_store` in
+  compiled programs; since improvement 18.2's eleventh round);
+- in compiled programs, a short string that a variable alone holds,
+  stored in an element whose own string is in a block of 64 bytes at
+  most with room for it, which nothing else uses, is written into that
+  block and not shared (`nphp_replace_text`; since improvement 18.2's
+  eleventh round): the variable's string stays its own, so the next
+  one made for it is written where it is, and a loop that keeps what
+  it makes in a variable and in an element asks for no memory. The
+  element's block is not given back, as it is when the string is
+  shared: the program holds what it held before the statement, never
+  more, where PHP holds one block less;
+- in compiled programs, a block of 64 bytes is used again for a string
+  that the smallest block (32 bytes) would hold, where it was given
+  back for the smaller one (`LARGEST_KEPT_SIZE`, `reuse_text`; since
+  improvement 18.2's twelfth round): a string of 8 bytes and one of 9
+  are blocks of two sizes, and a name made from a number (`'label ' .
+  $number`) is now one, now the other. **It costs 32 bytes for each
+  string that was made again shorter where it was**, until the string
+  is let go of;
+- a short string made again where it is counts its bytes in one step
+  whether it is as long as the one before, longer or shorter
+  (`change_short_bytes`; `resize_kept_text` in compiled programs), and
+  `if ($list) { $count++; }` in a loop of interpreter mode is one step
+  that adds 1 or 0 (`StepIfTrue`), and the count of an array's uses is
+  written with no jump on whether the array is one that is counted
+  (`find_count_place`): a processor can't guess what follows a random
+  number, and a wrong guess costs more than these steps;
 - in compiled programs, `__FILE__` and `__DIR__` are not copied into a
   variable that holds them already, and `===` or `!==` of one with a
   variable is one call (`emit_place_compare`);
@@ -1283,6 +1418,16 @@ What makes interpreter mode fast and small:
 - nphp is linked statically (`.cargo/config.toml`): no dynamic loader
   and no shared libraries to map at start, which halves its memory; it
   needs glibc's `libc.a` (libc6-dev, part of build-essential);
+- nphp is built with a profile of itself
+  (`crates/nphp/build_profile.profdata`, which `.cargo/config.toml`
+  gives every build): how often each branch was taken while interpreter
+  mode ran every script of `comparison/`. The compiler puts the paths
+  taken most together and keeps their values in the processor's
+  registers; the code and what it does are the same, and the program's
+  file is no longer. `crates/nphp/write_build_profile.sh` writes the
+  profile again after a change to the code interpreter mode spends its
+  time in; a function changed since is built as it was before there was
+  a profile, until then (improvement 18.2, sixth round);
 - each instruction is made into a form that knows its operands' kinds
   before the script runs (a sum of two variables, `rand()` with
   constant bounds whose range is measured once), and a `for` loop's
@@ -1451,6 +1596,19 @@ Epic 18 (#128) brings arrays and `foreach`.
 5. **Taking an array apart, and `...`.**
 6. **Names and arrays.**
 
+## Roadmap: epic 19's stories
+
+Epic 19 (#129) brings the rest of functions.
+
+1. **Default values, and arguments given by name.** *(done, but for
+   `...`, which comes with epic 18, story 5: [functions written in
+   PHP](03-functions.md#default-values-and-arguments-given-by-name))*
+2. **Types of parameters and of returned values.**
+3. **References.**
+4. **`global` and `static` variables.**
+5. **Closures, arrow functions and functions as values.**
+6. **Functions that are declared only in some runs.**
+
 ## The same output as PHP
 
 `comparison/same_output` holds small scripts that go over what nphp
@@ -1465,8 +1623,21 @@ every cast of every kind of value, `isset`, `empty` and `unset` (story 6:
 `casts.php` and `variable_checks.php`), the other statements (story 7:
 `statements.php` and `jumps.php`), arrays (epic 18, story 2:
 `array_values.php` and `array_loops.php`; story 3: `array_compare.php`,
-and `array_copies.php`, under a memory limit no needless copy fits in;
-story 4: `array_walks.php` and `array_pointer.php`),
+`array_copies.php`, under a memory limit no needless copy fits in,
+`changed_copies.php` for the copies written over the array a variable
+holds, `nan_arrays.php` for arrays with `NAN` in them,
+`named_warnings.php` for a name that warns, once, where it is used, and
+`next_keys.php` for the key `$list[] = ...` takes after elements were
+taken out and written back, in lists, lists with holes, arrays with
+string keys, arrays written with keys, copies, sums, and arrays written
+again over a long list in a loop; story 4: `array_walks.php` and
+`array_pointer.php`), default values
+and arguments given by name (epic 19, story 1: `default_values.php`; of
+calls whose body is copied: `copied_calls.php`; of functions found by
+their names: `found_calls.php` and `named_found_calls.php`; arrays
+written in the script and changed in loops and in copied bodies:
+`kept_lists.php`; of any values compared in loops:
+`loop_comparisons.php`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
@@ -1488,11 +1659,11 @@ A script added to the folder is checked from then on.
 
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
-the core's folders, PHP 8.5.13 passes **12,879** here, and nphp passes
-**146** of them in both modes (60 after epic 17, story 1; 131 at its end;
-146 after epic 18, stories 2 and 3). Most of the others it refuses (`not
+the core's folders, PHP 8.5.13 passes **12,967** here, and nphp passes
+**149** of them in both modes (60 after epic 17, story 1; 131 at its end;
+146 after epic 18, stories 2 and 3; 149 after epic 19, story 1). Most of the others it refuses (`not
 supported`): they use classes or functions nphp doesn't have yet. Every
-later epic makes the 146 more.
+later epic makes the 149 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.
@@ -1568,7 +1739,8 @@ crates/nphp/               the nphp program
                            variables, functions and constants found by
                            name, which only a program that uses them
                            carries (names_runtime.rs, with
-                           variable_names.rs, function_names.rs and
+                           variable_names.rs, function_names.rs,
+                           named_arguments.rs, named_calls.rs and
                            constant_names.rs), and its piece for `eval`
                            (eval_runtime.rs, with eval_glue.rs: nphp's
                            reader and interpreter, built from src/ with

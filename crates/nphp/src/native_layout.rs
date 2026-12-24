@@ -84,7 +84,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = 640;
+pub const HEAP_STATE_SIZE: u32 = 4864;
 /// The heap state's address, which the runtime uses directly.
 pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
 /// The address of the block of the settings the script changed
@@ -176,6 +176,36 @@ pub const NAME_SITE_SIZE: u32 = 208;
 /// 18), 8 bytes each: 0 until the first table of a run picks them.
 pub const HASH_SEED_FIELD: u32 = MEMORY_LIMIT_FIELD + 104;
 pub const HASH_SEED_ADDRESS: u64 = DATA_ADDRESS + HASH_SEED_FIELD as u64;
+/// The places whole-number keys of tables were last found at
+/// (`array_blocks.rs`, since improvement 18.1), 2 bytes each (4 bytes
+/// each, and 256 of them, until improvement 18.2).
+pub const NUMBER_HINTS_FIELD: u32 = HASH_SEED_FIELD + 16;
+pub const NUMBER_HINT_COUNT: usize = 2048;
+pub const NUMBER_HINTS_ADDRESS: u64 = DATA_ADDRESS + NUMBER_HINTS_FIELD as u64;
+const _: () = assert!(
+    NUMBER_HINTS_FIELD + 2 * NUMBER_HINT_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
+);
+const _: () = assert!(NUMBER_HINTS_FIELD.is_multiple_of(4));
+/// Up to how many bytes of strings and arrays the memory limit and the
+/// stack's limit were last looked at for (`script_memory.rs`, since
+/// improvement 18.2): 0 when each block is to be looked at.
+pub const CHECKED_BYTES_FIELD: u32 = NUMBER_HINTS_FIELD + 2 * NUMBER_HINT_COUNT as u32;
+pub const CHECKED_BYTES_ADDRESS: u64 = DATA_ADDRESS + CHECKED_BYTES_FIELD as u64;
+const _: () = assert!(CHECKED_BYTES_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The freed arrays of one element the program keeps for the next ones
+/// made (`array_blocks.rs`, since improvement 18.2): the address of a
+/// block each, 0 for none.
+pub const KEPT_BLOCKS_FIELD: u32 = CHECKED_BYTES_FIELD + 8;
+pub const KEPT_BLOCK_COUNT: usize = 9;
+pub const KEPT_BLOCKS_ADDRESS: u64 = DATA_ADDRESS + KEPT_BLOCKS_FIELD as u64;
+const _: () =
+    assert!(KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The routine of the piece for `eval` that finds a parameter of a
+/// function code from `eval` declared, by its name (epic 19): 0 until
+/// that piece starts.
+pub const EVAL_PARAMETER_FIELD: u32 = KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32;
+pub const EVAL_PARAMETER_ADDRESS: u64 = DATA_ADDRESS + EVAL_PARAMETER_FIELD as u64;
+const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
@@ -239,6 +269,8 @@ pub const FAILED_CALL_TAG: u8 = 0x7F;
 pub const STATIC_COUNT: u64 = u64::MAX;
 /// How many bytes are before a string's own in its block.
 pub const TEXT_HEADER_SIZE: u64 = 24;
+/// Where a string's block keeps its own size, header included.
+pub const TEXT_SIZE_OFFSET: u64 = 16;
 
 /// The most bytes the strings of one run may hold together: past it, the
 /// script stops with an error instead of running out of memory.
