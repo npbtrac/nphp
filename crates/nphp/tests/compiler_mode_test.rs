@@ -869,6 +869,27 @@ fn read_held_maps(process_id: u32, program_path: &Path) -> (u64, Vec<u64>) {
     (held_size, unused_sizes)
 }
 
+/// What the kernel says of the maps of a running program and of itself,
+/// for the message of a test that fails on another machine.
+fn describe_kernel_maps(process_id: u32) -> String {
+    let mut description_text = String::new();
+    for file_path in [
+        "/proc/version",
+        "/proc/filesystems",
+        "/proc/self/limits",
+        "/sys/kernel/mm/transparent_hugepage/enabled",
+        "/sys/kernel/mm/transparent_hugepage/shmem_enabled",
+        "/sys/kernel/mm/lru_gen/enabled",
+        &format!("/proc/{process_id}/status"),
+        &format!("/proc/{process_id}/smaps"),
+        "/proc/self/mountinfo",
+    ] {
+        let file_text = std::fs::read_to_string(file_path).unwrap_or_else(|e| e.to_string());
+        description_text.push_str(&format!("== {file_path}\n{file_text}\n"));
+    }
+    description_text
+}
+
 /// A compiled program with `eval` carries the piece of the runtime that
 /// reads and runs code, and holds as little of it as it does: where the
 /// comparison with PHP runs in CI, everything a program maps of its file
@@ -935,6 +956,7 @@ fn keep_eval_program() {
             break;
         }
     }
+    let kernel_text = describe_kernel_maps(loop_process.id());
     loop_process.kill().expect("the program is stopped");
     loop_process.wait().expect("the program ends");
     let _ = std::fs::remove_dir_all(&test_folder);
@@ -944,7 +966,7 @@ fn keep_eval_program() {
         // 1,036 KiB with story 2 of epic 19: 788 KiB of the piece for
         // `eval`, where the whole of it, 1,492 KiB, counted before.
         held_size > 0 && held_size < 1_100,
-        "the program holds {held_size} KiB of its file"
+        "the program holds {held_size} KiB of its file\n{kernel_text}"
     );
     assert!(
         unused_sizes.iter().any(|&unused_size| unused_size > 512),
