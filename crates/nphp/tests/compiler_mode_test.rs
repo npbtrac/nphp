@@ -909,25 +909,40 @@ fn describe_kernel_maps(program_path: &Path) -> String {
     };
     watch_program("as compiled", &mut Command::new(program_path));
     watch_program("sleep", Command::new("sleep").arg("9"));
-    let copy_path = program_path.with_extension("copy");
-    let _ = std::fs::copy(program_path, &copy_path);
-    watch_program("a copy", &mut Command::new(&copy_path));
-    let _ = std::fs::File::open(&copy_path).and_then(|copy_file| copy_file.sync_all());
-    watch_program("the copy, written to disk", &mut Command::new(&copy_path));
-    let _ = Command::new("dd")
-        .arg(format!("if={}", copy_path.display()))
-        .args(["iflag=nocache", "count=0", "status=none"])
-        .status();
-    watch_program("the copy, out of the cache", &mut Command::new(&copy_path));
-    let shared_path = Path::new("/dev/shm/nphp-eval-copy");
-    let _ = std::fs::copy(program_path, shared_path);
-    watch_program("in /dev/shm", &mut Command::new(shared_path));
-    let _ = std::fs::remove_file(shared_path);
+    let nphp_path = Path::new(env!("CARGO_BIN_EXE_nphp"));
+    let script_path = program_path.with_extension("php");
+    watch_program("nphp", Command::new(nphp_path).arg(&script_path));
+    // The same with no table of sections, as compiled programs have none.
+    let bare_path = program_path.with_extension("bare");
+    let mut bare_bytes = std::fs::read(nphp_path).unwrap_or_default();
+    if bare_bytes.len() > 64 {
+        bare_bytes[40..48].fill(0);
+        bare_bytes[58..64].fill(0);
+    }
+    let _ = std::fs::copy(nphp_path, &bare_path);
+    let _ = std::fs::write(&bare_path, &bare_bytes);
+    watch_program(
+        "nphp with no sections",
+        Command::new(&bare_path).arg(&script_path),
+    );
+    // Every program that runs beside ours.
+    let mut program_names: Vec<String> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|process_entry| {
+            let process_path = process_entry.path();
+            let process_name = std::fs::read_to_string(process_path.join("comm")).ok()?;
+            let command_text = std::fs::read_to_string(process_path.join("cmdline")).ok()?;
+            // The kernel's own have no command line.
+            (!command_text.is_empty()).then(|| process_name.trim().to_string())
+        })
+        .collect();
+    program_names.sort();
+    program_names.dedup();
+    description_text.push_str(&format!("running: {}\n", program_names.join(", ")));
     for file_path in [
         "/proc/cmdline",
-        "/proc/meminfo",
-        "/proc/modules",
-        "/proc/cpuinfo",
         "/sys/kernel/security/lsm",
         "/sys/block/sda/queue/read_ahead_kb",
         "/sys/kernel/mm/transparent_hugepage/defrag",
