@@ -211,6 +211,11 @@ const _: () =
 pub const EVAL_PARAMETER_FIELD: u32 = KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32;
 pub const EVAL_PARAMETER_ADDRESS: u64 = DATA_ADDRESS + EVAL_PARAMETER_FIELD as u64;
 const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The routine of the piece for `eval` that says where a function code
+/// from `eval` declared is declared; 0 until the first `eval`.
+pub const EVAL_PLACE_FIELD: u32 = EVAL_PARAMETER_FIELD + 8;
+pub const EVAL_PLACE_ADDRESS: u64 = DATA_ADDRESS + EVAL_PLACE_FIELD as u64;
+const _: () = assert!(EVAL_PLACE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);

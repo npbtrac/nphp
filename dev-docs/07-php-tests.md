@@ -150,4 +150,6 @@ After epic 18, story 4, with epic 19, story 1 (2026-12-24):
 | **All** | 14029 | 12975 | 183 | 141 | 12651 | 1054 |
 
 "PHP passes" is the tests PHP 8.5.13 passes here: passes, differs and
-refused. Hangs and crashes of nphp: none.
+refused; how many depends on the machine too (its PHP's extensions, its
+locales), so the counts of epic 18, taken on another one, had 12,879.
+Hangs and crashes of nphp: none.
