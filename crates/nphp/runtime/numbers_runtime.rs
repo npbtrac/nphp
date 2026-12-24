@@ -174,11 +174,12 @@ macro_rules! create_digit_entries {
                         argument_count,
                         target_cell,
                     );
+                    // Out of line: this entry then keeps few registers.
                     digit_pair.unwrap_or_else(|| {
-                        call_known_number(
-                            value_rules::$function_number,
+                        call_other_way(
                             argument_cells,
                             argument_count,
+                            value_rules::$function_number,
                         )
                     })
                 }
@@ -256,6 +257,21 @@ unsafe fn call_known_number(
         // Safety: as this function's contract.
         None => unsafe { call_number(number_call, argument_cells) },
     }
+}
+
+/// [`nphp_call_number`] for the values a function seldom gets.
+///
+/// # Safety
+/// As [`nphp_call_number`]'s.
+#[cold]
+#[inline(never)]
+unsafe fn call_other_way(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_number: i64,
+) -> NumberPair {
+    // Safety: as this function's contract.
+    unsafe { nphp_call_number(argument_cells, argument_count, function_number) }
 }
 
 /// The string of a function that gives a whole number's digits in base 2,

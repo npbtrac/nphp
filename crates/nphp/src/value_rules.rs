@@ -1819,7 +1819,7 @@ pub fn format_value<'value>(
 
 fn convert_to_float(number_value: NumberValue) -> f64 {
     match number_value {
-        NumberValue::IntegerNumber(integer_value) => integer_value as f64,
+        NumberValue::IntegerNumber(integer_value) => float_power::convert_whole(integer_value),
         NumberValue::FloatNumber(float_value) => float_value,
     }
 }

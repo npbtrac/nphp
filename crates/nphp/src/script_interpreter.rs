@@ -52,6 +52,7 @@ use crate::script_reader::{
 use crate::script_value::{GatheredText, PackedText, ScriptValue, TextValue};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::value_rules::MERSENNE_RAND_FUNCTION;
+use crate::value_rules::float_power::convert_whole;
 use crate::value_rules::{
     ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
     ComparisonOperator, ConstantKind, DEFINE_FUNCTION, DEFINED_FUNCTION, DIE_FUNCTION,
@@ -79,7 +80,7 @@ use crate::value_rules::{
 mod direct_calls;
 #[path = "number_steps.rs"]
 mod number_steps;
-use direct_calls::{MOST_OPERANDS, NumberRoutine, PackedOperand};
+use direct_calls::{CallPlace, MOST_OPERANDS, NumberRoutine, PackedOperand};
 use number_steps::{NumberProgramList, WholeCastPlace, mark_number_loops, run_number_steps};
 
 /// Why a run stopped early.
@@ -3474,10 +3475,10 @@ fn compare_present_cells(
             (*left_float, *right_float, true)
         }
         (ScriptValue::IntegerNumber(left_integer), ScriptValue::FloatNumber(right_float)) => {
-            (*left_integer as f64, *right_float, false)
+            (convert_whole(*left_integer), *right_float, false)
         }
         (ScriptValue::FloatNumber(left_float), ScriptValue::IntegerNumber(right_integer)) => {
-            (*left_float, *right_integer as f64, false)
+            (*left_float, convert_whole(*right_integer), false)
         }
         // A whole number and a string of digits, as `5 == '5'`: two whole
         // numbers, never the same type.
@@ -6884,7 +6885,7 @@ impl<'run> ScriptInterpreter<'run> {
                         }
                         // A float and the whole number: a float, as PHP adds them.
                         ScriptValue::FloatNumber(left_float) => {
-                            let float_sum = left_float + picked_number as f64;
+                            let float_sum = left_float + convert_whole(picked_number);
                             self.write_slot(target_slot, ScriptValue::FloatNumber(float_sum));
                             skip_steps!(1);
                         }
@@ -7012,7 +7013,7 @@ impl<'run> ScriptInterpreter<'run> {
                     // A sum past 64 bits: a float, as PHP's
                     // `fast_long_add_function` gives it.
                     &ScriptValue::IntegerNumber(left_number) => {
-                        let float_sum = left_number as f64 + right_number as f64;
+                        let float_sum = convert_whole(left_number) + convert_whole(right_number);
                         self.write_slot(target_slot, ScriptValue::FloatNumber(float_sum));
                         go_next!()
                     }
@@ -13027,7 +13028,11 @@ fn call_packed_operands(
     };
     let mut operand_items = [PackedOperand::default(); MOST_OPERANDS];
     operand_items[..given_operands.len()].copy_from_slice(given_operands);
-    number_routine.run_call(slot_cells, constant_values, target_slot, operand_items)
+    let call_place = CallPlace {
+        target_slot,
+        operand_items,
+    };
+    number_routine.run_call(slot_cells, constant_values, &call_place)
 }
 
 /// What a number function gave without a warning into `target_slot`:
@@ -13661,7 +13666,7 @@ fn divide_number(left_number: i64, divisor_number: u32, divisor_magic: u64) -> O
             NumberValue::IntegerNumber(give_sign(i64::from(left_bits >> shift_count)))
         } else {
             let inverse_number = f64::from_bits(u64::from(1023 - shift_count) << 52);
-            NumberValue::FloatNumber(left_number as f64 * inverse_number)
+            NumberValue::FloatNumber(convert_whole(left_number) * inverse_number)
         });
     }
     let product_bits = u128::from(divisor_magic) * u128::from(left_bits);
@@ -13672,7 +13677,7 @@ fn divide_number(left_number: i64, divisor_number: u32, divisor_magic: u64) -> O
         )))
     } else {
         Some(NumberValue::FloatNumber(
-            left_number as f64 / f64::from(divisor_number),
+            convert_whole(left_number) / f64::from(divisor_number),
         ))
     }
 }
@@ -13720,10 +13725,10 @@ fn compute_floats(
             (*left_number, *right_number)
         }
         (ScriptValue::FloatNumber(left_number), ScriptValue::IntegerNumber(right_number)) => {
-            (*left_number, *right_number as f64)
+            (*left_number, convert_whole(*right_number))
         }
         (ScriptValue::IntegerNumber(left_number), ScriptValue::FloatNumber(right_number)) => {
-            (*left_number as f64, *right_number)
+            (convert_whole(*left_number), *right_number)
         }
         _ => return None,
     };
@@ -13819,7 +13824,7 @@ fn compute_integers(
         ArithmeticOperator::DivideOperator => match left_number.checked_rem(right_number) {
             Some(0) => Some(NumberValue::IntegerNumber(left_number / right_number)),
             Some(_) => Some(NumberValue::FloatNumber(
-                left_number as f64 / right_number as f64,
+                convert_whole(left_number) / convert_whole(right_number),
             )),
             None => None,
         },

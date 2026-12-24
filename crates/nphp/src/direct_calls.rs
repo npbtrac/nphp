@@ -5,9 +5,12 @@
 //! function's number a constant; for a value they don't know a routine
 //! does nothing, and the interpreter's loop makes the call.
 
-use super::{ScriptValue, ValueOperand, write_known_number};
-use crate::number_functions::{GivenNumber, NumberCall, call_quick_function};
+use super::{ScriptValue, ValueOperand, number_steps, write_known_number};
+use crate::number_functions::{
+    GivenNumber, NumberCall, call_quick_function, find_usual_float, has_usual_form,
+};
 use crate::random_source::RandomSource;
+use crate::value_rules::float_power::convert_whole;
 use crate::value_rules::*;
 
 /// The most values a routine takes.
@@ -54,6 +57,20 @@ impl PackedOperand {
         i64::from((self.0 << 1) as i16 >> 1)
     }
 
+    /// A number as a float, and whether it is a whole one.
+    #[inline(always)]
+    fn view_float(
+        self,
+        slot_cells: &[ScriptValue],
+        constant_values: &[ScriptValue],
+    ) -> Option<(f64, bool)> {
+        match self.view_operand::<false>(slot_cells, constant_values)? {
+            ValueView::FloatNumber(float_value) => Some((float_value, false)),
+            ValueView::IntegerNumber(whole_number) => Some((convert_whole(whole_number), true)),
+            _ => None,
+        }
+    }
+
     /// A number, and a string for a function that reads one; `None` for
     /// any other value.
     #[inline(always)]
@@ -87,8 +104,14 @@ impl PackedOperand {
     }
 }
 
-type CallRoutine =
-    fn(&mut [ScriptValue], &[ScriptValue], u16, [PackedOperand; MOST_OPERANDS]) -> bool;
+/// Where a call's values are, and where what it gives goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct CallPlace {
+    pub(super) target_slot: u16,
+    pub(super) operand_items: [PackedOperand; MOST_OPERANDS],
+}
+
+type CallRoutine = fn(&mut [ScriptValue], &[ScriptValue], &CallPlace) -> bool;
 
 /// A function's routine: gives `false`, with nothing done, for values the
 /// quick rules don't know.
@@ -156,10 +179,9 @@ impl NumberRoutine {
         self,
         slot_cells: &mut [ScriptValue],
         constant_values: &[ScriptValue],
-        target_slot: u16,
-        operand_items: [PackedOperand; MOST_OPERANDS],
+        call_place: &CallPlace,
     ) -> bool {
-        (self.0)(slot_cells, constant_values, target_slot, operand_items)
+        (self.0)(slot_cells, constant_values, call_place)
     }
 }
 
@@ -171,13 +193,92 @@ const fn reads_text(function_number: i64) -> bool {
     )
 }
 
-/// The routine of one function with that many values.
+/// The routine of one function with that many values: a float function's
+/// usual numbers here, with nothing to keep for a call, the others in
+/// [`call_with_rules`].
 fn call_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32, const READS_TEXT: bool>(
     slot_cells: &mut [ScriptValue],
     constant_values: &[ScriptValue],
-    target_slot: u16,
-    operand_items: [PackedOperand; MOST_OPERANDS],
+    call_place: &CallPlace,
 ) -> bool {
+    if const { !has_usual_form(FUNCTION_NUMBER, ARGUMENT_COUNT) } {
+        return call_with_rules::<FUNCTION_NUMBER, ARGUMENT_COUNT, READS_TEXT>(
+            slot_cells,
+            constant_values,
+            call_place,
+        );
+    }
+    if let Some(given_float) = compute_usual_call::<FUNCTION_NUMBER, ARGUMENT_COUNT>(
+        slot_cells,
+        constant_values,
+        call_place,
+    ) && let Some(target_cell) = slot_cells.get_mut(usize::from(call_place.target_slot))
+        && !matches!(target_cell, ScriptValue::TextString(_))
+    {
+        number_steps::replace_value(target_cell, ScriptValue::FloatNumber(given_float));
+        return true;
+    }
+    call_out_of_line::<FUNCTION_NUMBER, ARGUMENT_COUNT, READS_TEXT>(
+        slot_cells,
+        constant_values,
+        call_place,
+    )
+}
+
+/// What a function of [`has_usual_form`] gives for its usual numbers.
+#[inline(always)]
+fn compute_usual_call<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
+    slot_cells: &[ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &CallPlace,
+) -> Option<f64> {
+    let [first_operand, second_operand, _] = call_place.operand_items;
+    let (first_float, is_first_whole) = first_operand.view_float(slot_cells, constant_values)?;
+    if ARGUMENT_COUNT == 1 {
+        return find_usual_float(FUNCTION_NUMBER, first_float, None);
+    }
+    let (second_float, is_second_whole) = second_operand.view_float(slot_cells, constant_values)?;
+    // `**` of two whole numbers may be one.
+    if FUNCTION_NUMBER == RAISE_FUNCTION && is_first_whole && is_second_whole {
+        return None;
+    }
+    find_usual_float(FUNCTION_NUMBER, first_float, Some(second_float))
+}
+
+/// [`call_with_rules`] out of [`call_directly`]'s way.
+#[cold]
+#[inline(never)]
+fn call_out_of_line<
+    const FUNCTION_NUMBER: i64,
+    const ARGUMENT_COUNT: u32,
+    const READS_TEXT: bool,
+>(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &CallPlace,
+) -> bool {
+    call_with_rules::<FUNCTION_NUMBER, ARGUMENT_COUNT, READS_TEXT>(
+        slot_cells,
+        constant_values,
+        call_place,
+    )
+}
+
+/// A call by all the quick rules.
+#[inline(always)]
+fn call_with_rules<
+    const FUNCTION_NUMBER: i64,
+    const ARGUMENT_COUNT: u32,
+    const READS_TEXT: bool,
+>(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &CallPlace,
+) -> bool {
+    let CallPlace {
+        target_slot,
+        operand_items,
+    } = *call_place;
     let mut value_views = [ValueView::NullValue; MOST_OPERANDS];
     for operand_index in 0..ARGUMENT_COUNT as usize {
         let Some(value_view) =

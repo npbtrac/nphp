@@ -15,7 +15,10 @@ use crate::random_source::{RandomSource, measure_range};
 use crate::seeded_source::{
     LARGEST_NUMBER, fill_secure_bytes, is_seeded, pick_within, start_seeded, use_seeded,
 };
-use crate::value_rules::float_power::raise_power;
+use crate::value_rules::float_power::{
+    convert_whole, has_fused_path, is_path_fused, raise_power, raise_usual_exponential,
+    raise_usual_power, round_at_once,
+};
 use crate::value_rules::*;
 
 /// Any number of values, for [`NumberFunction::most_count`].
@@ -175,7 +178,9 @@ pub fn call_quick_function<'value>(
 fn call_quick_single(function_number: i64, first_view: ValueView<'_>) -> Option<GivenNumber> {
     use NumberValue::{FloatNumber, IntegerNumber};
     let (float_value, whole_value) = match first_view {
-        ValueView::IntegerNumber(integer_value) => (integer_value as f64, Some(integer_value)),
+        ValueView::IntegerNumber(integer_value) => {
+            (convert_whole(integer_value), Some(integer_value))
+        }
         ValueView::FloatNumber(float_value) => (float_value, None),
         ValueView::TextBytes(digit_text) => {
             let base_shift = match function_number {
@@ -253,8 +258,8 @@ fn call_quick_pair(
             _ => {
                 return call_quick_floats(
                     function_number,
-                    first_number as f64,
-                    second_number as f64,
+                    convert_whole(first_number),
+                    convert_whole(second_number),
                 );
             }
         };
@@ -278,10 +283,10 @@ fn call_quick_pair(
             (first_float, second_float)
         }
         (ValueView::IntegerNumber(first_number), ValueView::FloatNumber(second_float)) => {
-            (first_number as f64, second_float)
+            (convert_whole(first_number), second_float)
         }
         (ValueView::FloatNumber(first_float), ValueView::IntegerNumber(second_number)) => {
-            (first_float, second_number as f64)
+            (first_float, convert_whole(second_number))
         }
         _ => return None,
     };
@@ -361,6 +366,61 @@ fn call_quick_list<'value>(
         _ => return None,
     };
     Some(GivenNumber::NumberValue(IntegerNumber(given_integer)))
+}
+
+/// Whether [`find_usual_float`] knows a function of that many values.
+pub const fn has_usual_form(function_number: i64, argument_count: u32) -> bool {
+    match argument_count {
+        1 => matches!(
+            function_number,
+            ROUND_FUNCTION
+                | ROUND_DOWN_FUNCTION
+                | ROUND_UP_FUNCTION
+                | SQUARE_ROOT_FUNCTION
+                | EXPONENTIAL_FUNCTION
+                | NATURAL_LOG_FUNCTION
+                | COMMON_LOG_FUNCTION
+        ),
+        2 => matches!(
+            function_number,
+            RAISE_FUNCTION
+                | RAISE_FLOAT_FUNCTION
+                | REMAINDER_FUNCTION
+                | DIVIDE_FLOAT_FUNCTION
+                | HYPOTENUSE_FUNCTION
+        ),
+        _ => false,
+    }
+}
+
+/// A function of [`has_usual_form`] where it stands: the float it gives for
+/// one value, or for two when there is a second. `None` for numbers with
+/// rules of their own, which [`call_quick_function`] knows.
+#[inline(always)]
+pub fn find_usual_float(
+    function_number: i64,
+    first_float: f64,
+    second_float: Option<f64>,
+) -> Option<f64> {
+    let Some(second_float) = second_float else {
+        return match function_number {
+            SQUARE_ROOT_FUNCTION => Some(find_square_root(first_float)),
+            EXPONENTIAL_FUNCTION => raise_usual_exponential(first_float),
+            NATURAL_LOG_FUNCTION => find_usual_log(first_float),
+            COMMON_LOG_FUNCTION => find_usual_common(first_float),
+            ROUND_FUNCTION if is_path_fused() => Some(round_half_up(first_float)),
+            ROUND_DOWN_FUNCTION if is_path_fused() => Some(round_at_once::<1>(first_float)),
+            ROUND_UP_FUNCTION if is_path_fused() => Some(round_at_once::<2>(first_float)),
+            _ => None,
+        };
+    };
+    match function_number {
+        RAISE_FUNCTION | RAISE_FLOAT_FUNCTION => raise_usual_power(first_float, second_float),
+        REMAINDER_FUNCTION => find_usual_remainder(first_float, second_float),
+        DIVIDE_FLOAT_FUNCTION => Some(first_float / second_float),
+        HYPOTENUSE_FUNCTION => find_usual_hypotenuse(first_float, second_float),
+        _ => None,
+    }
 }
 
 /// `min` or `max` of whole numbers alone; `None` for another function, for
@@ -787,6 +847,10 @@ fn write_whole_digits(mut left_number: u64, base_number: u8, digit_buffer: &mut 
 
 /// How many digits [`make_digit_group`] makes at once.
 pub const DIGIT_GROUP_SIZE: usize = 8;
+/// 1 in each byte of a group.
+const EACH_BYTE: u64 = 0x0101_0101_0101_0101;
+/// Eight times the digit "0".
+const ZERO_DIGITS: u64 = 0x3030_3030_3030_3030;
 
 /// The digits of a number, `BASE_SHIFT` bits each: with that known, no
 /// step is a division.
@@ -891,28 +955,14 @@ fn read_plain_digits(digit_text: &[u8], base_number: u8) -> Option<i64> {
     if digit_text.len() > most_count {
         return None;
     }
+    if base_number == 2 {
+        return read_digit_groups::<1>(digit_text, gather_binary_group);
+    }
+    if base_number == 16 {
+        return read_digit_groups::<4>(digit_text, gather_hex_group);
+    }
     let mut whole_number = 0_u64;
     let mut greatest_digit = 0;
-    if base_number == 2 {
-        // Eight digits at a time, after those that make no eight: the
-        // multiplication puts the bit of each byte next to the others, at
-        // the top.
-        let (first_bytes, digit_groups) = digit_text.split_at(digit_text.len() % DIGIT_GROUP_SIZE);
-        let mut other_bits = 0;
-        for &text_byte in first_bytes {
-            let digit_value = text_byte ^ b'0';
-            other_bits |= u64::from(digit_value & !1);
-            whole_number = whole_number << 1 | u64::from(digit_value & 1);
-        }
-        for group_bytes in digit_groups.as_chunks::<DIGIT_GROUP_SIZE>().0 {
-            let group_bits = u64::from_le_bytes(*group_bytes) ^ 0x3030_3030_3030_3030;
-            other_bits |= group_bits & !0x0101_0101_0101_0101;
-            let gathered_bits =
-                (group_bits & 0x0101_0101_0101_0101).wrapping_mul(0x8040_2010_0804_0201) >> 56;
-            whole_number = whole_number << 8 | gathered_bits;
-        }
-        return (other_bits == 0).then_some(whole_number as i64);
-    }
     if base_number.is_power_of_two() {
         // A shift takes a third of a multiplication's time.
         let base_shift = base_number.trailing_zeros();
@@ -931,6 +981,83 @@ fn read_plain_digits(digit_text: &[u8], base_number: u8) -> Option<i64> {
             .wrapping_add(u64::from(digit_value));
     }
     (greatest_digit < base_number).then_some(whole_number as i64)
+}
+
+/// The number of at most 63 bits whose digits, of `BASE_SHIFT` bits each,
+/// are `digit_text`: eight at a time, after those that make no eight.
+/// `gather_group` gives the number eight digits are, and bits other than 0
+/// when a byte is none.
+#[inline(always)]
+fn read_digit_groups<const BASE_SHIFT: usize>(
+    digit_text: &[u8],
+    gather_group: impl Fn(u64) -> (u64, u64),
+) -> Option<i64> {
+    let (first_bytes, digit_groups) = digit_text.split_at(digit_text.len() % DIGIT_GROUP_SIZE);
+    let mut whole_number = 0;
+    let mut other_bits = 0;
+    if !first_bytes.is_empty() {
+        // The digits, then "0" up to eight, which are shifted out again.
+        let first_count = first_bytes.len();
+        let group_bytes = load_few_bytes(first_bytes) | ZERO_DIGITS << (8 * first_count);
+        let (group_number, group_others) = gather_group(group_bytes);
+        whole_number = group_number >> (BASE_SHIFT * (DIGIT_GROUP_SIZE - first_count));
+        other_bits = group_others;
+    }
+    for group_bytes in digit_groups.as_chunks::<DIGIT_GROUP_SIZE>().0 {
+        let (group_number, group_others) = gather_group(u64::from_le_bytes(*group_bytes));
+        whole_number = whole_number << (BASE_SHIFT * DIGIT_GROUP_SIZE) | group_number;
+        other_bits |= group_others;
+    }
+    (other_bits == 0).then_some(whole_number as i64)
+}
+
+/// 1 to 7 bytes, the first one lowest, with no loop: two halves that may
+/// share bytes.
+#[inline(always)]
+fn load_few_bytes(few_bytes: &[u8]) -> u64 {
+    let byte_count = few_bytes.len();
+    if let (Some(first_half), Some(last_half)) =
+        (few_bytes.first_chunk::<4>(), few_bytes.last_chunk::<4>())
+    {
+        return u64::from(u32::from_le_bytes(*first_half))
+            | u64::from(u32::from_le_bytes(*last_half)) << (8 * (byte_count - 4));
+    }
+    let middle_index = byte_count / 2;
+    u64::from(few_bytes[0])
+        | u64::from(few_bytes[middle_index]) << (8 * middle_index)
+        | u64::from(few_bytes[byte_count - 1]) << (8 * (byte_count - 1))
+}
+
+/// Eight digits of one bit: the multiplication puts the bit of each byte
+/// next to the others, at the top.
+#[inline(always)]
+fn gather_binary_group(group_bytes: u64) -> (u64, u64) {
+    let group_bits = group_bytes ^ ZERO_DIGITS;
+    (
+        (group_bits & EACH_BYTE).wrapping_mul(0x8040_2010_0804_0201) >> 56,
+        group_bits & !EACH_BYTE,
+    )
+}
+
+/// Eight digits of four bits, letters in either case.
+#[inline(always)]
+fn gather_hex_group(group_bytes: u64) -> (u64, u64) {
+    const TOP_BITS: u64 = EACH_BYTE << 7;
+    // Bytes below 128 from here on: a sum in one never reaches the next.
+    // Its top bit says whether the byte is at least so much.
+    let seven_bits = group_bytes & !TOP_BITS;
+    let lower_bytes = seven_bits | (EACH_BYTE * 0x20);
+    let is_at_least = |bytes: u64, low_byte: u8| bytes + EACH_BYTE * u64::from(128 - low_byte);
+    let digit_marks = is_at_least(seven_bits, b'0') & !is_at_least(seven_bits, b'9' + 1);
+    let letter_marks = is_at_least(lower_bytes, b'a') & !is_at_least(lower_bytes, b'f' + 1);
+    let other_bits = (!(digit_marks | letter_marks) | group_bytes) & TOP_BITS;
+    // A letter's low four bits are 1 for `a`.
+    let digit_values = (group_bytes & (EACH_BYTE * 0x0F)) + ((letter_marks & TOP_BITS) >> 7) * 9;
+    // The first digit on top, then pairs, fours and all eight together.
+    let digit_values = digit_values.swap_bytes();
+    let digit_pairs = (digit_values | digit_values >> 4) & 0x00FF_00FF_00FF_00FF;
+    let digit_fours = (digit_pairs | digit_pairs >> 8) & 0x0000_FFFF_0000_FFFF;
+    ((digit_fours | digit_fours >> 16) & 0xFFFF_FFFF, other_bits)
 }
 
 /// Each byte's value as a digit; one that is no digit has a value past
@@ -1093,6 +1220,17 @@ const FLOOR_MODE: i64 = 6;
 const TOWARD_ZERO_MODE: i64 = 7;
 const AWAY_FROM_ZERO_MODE: i64 = 8;
 const LAST_ROUND_MODE: i64 = 8;
+/// The largest float below 0.5.
+pub const BELOW_HALF_BITS: u64 = 0x3FDF_FFFF_FFFF_FFFF;
+
+/// `round` of a float to a whole number, halves away from 0, in two steps:
+/// the largest float below a half is added, which takes every fraction from
+/// a half on to the next whole number and no other, then the fraction is
+/// cut. (From 2^52 on the sum rounds back to the number.)
+#[inline(always)]
+fn round_half_up(float_value: f64) -> f64 {
+    round_at_once::<3>(float_value + f64::from_bits(BELOW_HALF_BITS).copysign(float_value))
+}
 
 /// `round` of a float (`_php_math_round`).
 pub fn round_float(float_value: f64, place_count: i32, round_mode: i64) -> f64 {
@@ -1101,6 +1239,9 @@ pub fn round_float(float_value: f64, place_count: i32, round_mode: i64) -> f64 {
         // with none of their divisions. A float with a fraction is so
         // small that adding a half to its whole part is exact; from 2^52
         // on there is no fraction (NAN goes that way too).
+        if has_fused_path() {
+            return round_half_up(float_value);
+        }
         let value_size = float_value.abs();
         if !is_below_fractions(value_size) {
             return float_value;
@@ -1397,6 +1538,29 @@ mod number_functions_tests {
         assert_eq!(read_plain_digits(b"12", 2), None);
         assert_eq!(read_plain_digits(b"f!", 16), None);
         assert_eq!(read_plain_digits(b"", 16), Some(0));
+        // Every byte in every place of texts of every length: a digit's
+        // value, or nothing.
+        for base_number in [2_u8, 16] {
+            for text_length in 1..=15_usize {
+                for place_index in 0..text_length {
+                    for text_byte in 0..=u8::MAX {
+                        let mut digit_text = [b'1'; 15];
+                        digit_text[place_index] = text_byte;
+                        let expected_number = core::str::from_utf8(&digit_text[..text_length])
+                            .ok()
+                            .filter(|_| text_byte.is_ascii_alphanumeric())
+                            .and_then(|digits| {
+                                i64::from_str_radix(digits, base_number.into()).ok()
+                            });
+                        assert_eq!(
+                            read_plain_digits(&digit_text[..text_length], base_number),
+                            expected_number,
+                            "byte {text_byte} at {place_index} of {text_length}, base {base_number}"
+                        );
+                    }
+                }
+            }
+        }
         assert_eq!(read_plain_digits(&[b'1'; 63], 2), Some(i64::MAX));
         assert_eq!(read_plain_digits(&[b'7'; 21], 8), Some(i64::MAX));
         assert_eq!(read_plain_digits(&[b'1'; 64], 2), None);

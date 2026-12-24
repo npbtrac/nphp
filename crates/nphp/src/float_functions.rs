@@ -22,7 +22,9 @@
 
 #![allow(clippy::many_single_char_names, clippy::similar_names)]
 
-use crate::value_rules::float_power::{fuse_steps, has_fused_path, raise_exponential};
+use crate::value_rules::float_power::{
+    convert_whole, fuse_steps, has_fused_path, is_path_fused, raise_exponential, round_at_once,
+};
 
 /// `__log_data`: ln2 in two parts, then its two polynomials (5 and 11
 /// coefficients), as bits.
@@ -46,6 +48,10 @@ const NATURAL_HEAD_BITS: [u64; 18] = [
     0x3fb78182f7afd085,
     0xbfb5521375d145cd,
 ];
+/// The bits of the floats next to 1, which `log` has other steps for: from
+/// 1 - 2^-4 up to 1 + 0x1.09p-4.
+const NEAR_ONE_START: u64 = 0x3fee_0000_0000_0000;
+const NEAR_ONE_END: u64 = 0x3ff1_0900_0000_0000;
 /// `__log_data.tab` and `tab2`: for each interval, 1/c and log(c), then c
 /// in two parts (for the build without fused steps), as bits.
 const NATURAL_TABLE_BITS: [[u64; 4]; 128] = [
@@ -1230,22 +1236,95 @@ const BINARY_TABLE_BITS: [[u64; 4]; 64] = [
 
 /// glibc's `exp(x)`.
 pub fn find_exponential(x: f64) -> f64 {
-    if x.is_nan() {
-        return x;
-    }
     raise_exponential(x)
+}
+
+/// [`find_natural_log`] where it stands, for a normal float that is not
+/// next to 1 and the usual build; `None` for the others, and until the
+/// build is known.
+#[inline(always)]
+pub fn find_usual_log(x: f64) -> Option<f64> {
+    let ix = x.to_bits();
+    if !is_path_fused()
+        || (ix >> 48).wrapping_sub(0x10) >= 0x7ff0 - 0x10
+        || ix.wrapping_sub(NEAR_ONE_START) < NEAR_ONE_END - NEAR_ONE_START
+    {
+        return None;
+    }
+    Some(compute_far_log(ix, true))
+}
+
+/// [`find_common_log`] in the same way.
+#[inline(always)]
+pub fn find_usual_common(x: f64) -> Option<f64> {
+    let hx = x.to_bits();
+    if (hx >> 52).wrapping_sub(1) >= 0x7ff - 1 {
+        return None;
+    }
+    let (y, reduced_x) = split_common(hx, 0);
+    Some(join_common(y, find_usual_log(reduced_x)?))
+}
+
+/// [`find_hypotenuse`] for sides that are not far apart, very long or very
+/// short.
+#[inline(always)]
+pub fn find_usual_hypotenuse(x: f64, y: f64) -> Option<f64> {
+    let two_power = |exponent: i64| f64::from_bits(((1023 + exponent) as u64) << 52);
+    let (x_size, y_size) = (x.abs(), y.abs());
+    let (ax, ay) = if x_size < y_size {
+        (y_size, x_size)
+    } else {
+        (x_size, y_size)
+    };
+    // NAN and INF give a square root that isn't below.
+    let square_root = find_square_root(ax * ax + ay * ay);
+    (square_root < two_power(511) && ay > ax * two_power(-54) && ay >= two_power(-459))
+        .then(|| mend_hypotenuse(ax, ay, square_root))
+}
+
+/// [`find_remainder`] for a quotient from 1 on that may have a fraction.
+#[inline(always)]
+pub fn find_usual_remainder(x: f64, y: f64) -> Option<f64> {
+    // While the quotient has at most 53 bits, `x - quotient * y` is exact
+    // when it is rounded once. The division may have rounded the quotient
+    // up: then `y` is given back. A quotient from 1 on that has a fraction
+    // is of two finite numbers other than 0.
+    let float_quotient = x.abs() / y.abs();
+    if !(float_quotient >= 1.0 && is_below_fractions(float_quotient) && is_path_fused()) {
+        return None;
+    }
+    let whole_quotient = round_at_once::<3>(float_quotient);
+    let left_value = fuse_steps(true, -whole_quotient, y.abs(), x.abs());
+    let left_value = if left_value < 0.0 {
+        left_value + y.abs()
+    } else {
+        left_value
+    };
+    Some(left_value.abs().copysign(x))
 }
 
 /// glibc's `log(x)`.
 pub fn find_natural_log(x: f64) -> f64 {
-    const LO: u64 = 0x3fee_0000_0000_0000; // 1 - 2^-4
-    const HI: u64 = 0x3ff1_0900_0000_0000; // 1 + 0x1.09p-4
-    let is_fused = has_fused_path();
+    if has_fused_path() {
+        compute_natural_log(x, true)
+    } else {
+        find_plain_log(x)
+    }
+}
+
+/// The steps for a processor without fused ones, out of the usual way.
+#[cold]
+#[inline(never)]
+fn find_plain_log(x: f64) -> f64 {
+    compute_natural_log(x, false)
+}
+
+#[inline(always)]
+fn compute_natural_log(x: f64, is_fused: bool) -> f64 {
     let ix = x.to_bits();
-    let a = |index: usize| f64::from_bits(NATURAL_HEAD_BITS[2 + index]);
     let b = |index: usize| f64::from_bits(NATURAL_HEAD_BITS[7 + index]);
     let fuse = |a: f64, b: f64, c: f64| fuse_steps(is_fused, a, b, c);
-    if ix.wrapping_sub(LO) < HI - LO {
+    if ix.wrapping_sub(NEAR_ONE_START) < NEAR_ONE_END - NEAR_ONE_START {
         if x == 1.0 {
             return 0.0;
         }
@@ -1286,6 +1365,14 @@ pub fn find_natural_log(x: f64) -> f64 {
     let Some(ix) = find_normal_bits(x) else {
         return find_special_log(x);
     };
+    compute_far_log(ix, is_fused)
+}
+
+/// The steps of `log` for a float that is not next to 1, by its bits.
+#[inline(always)]
+fn compute_far_log(ix: u64, is_fused: bool) -> f64 {
+    let a = |index: usize| f64::from_bits(NATURAL_HEAD_BITS[2 + index]);
+    let fuse = |a: f64, b: f64, c: f64| fuse_steps(is_fused, a, b, c);
     let (k, i, z) = split_interval(ix, 7);
     let [invc, logc, chi, clo] = NATURAL_TABLE_BITS[i].map(f64::from_bits);
     let ln2hi = f64::from_bits(NATURAL_HEAD_BITS[0]);
@@ -1390,27 +1477,60 @@ pub fn find_binary_log(x: f64) -> f64 {
 /// use, copy, modify, and distribute this software is freely granted,
 /// provided that this notice is preserved.
 pub fn find_common_log(x: f64) -> f64 {
+    // The bits of `x`, and of 2^54 `x` below the normal floats.
+    let mut hx = x.to_bits();
+    let mut below_normal = 0;
+    if (hx >> 52).wrapping_sub(1) >= 0x7ff - 1 {
+        if x <= 0.0 || !x.is_finite() {
+            return find_special_log(x);
+        }
+        hx = (x * 18_014_398_509_481_984.0).to_bits();
+        below_normal = 54;
+    }
+    let (y, x) = split_common(hx, below_normal);
+    let natural_log = if has_fused_path() {
+        compute_natural_log(x, true)
+    } else {
+        find_plain_log(x)
+    };
+    join_common(y, natural_log)
+}
+
+/// For `log10`: a power of two, and what a float is of it, by the float's
+/// bits (of 2^`below_normal` times the float).
+#[inline(always)]
+fn split_common(hx: u64, below_normal: i64) -> (f64, f64) {
+    let k = (hx >> 52) as i64 - 1023 - below_normal;
+    let i = i64::from(k < 0);
+    (
+        convert_whole(k + i),
+        f64::from_bits((hx & 0x000f_ffff_ffff_ffff) | (((0x3ff - i) as u64) << 52)),
+    )
+}
+
+/// The logarithm in base 10 of [`split_common`]'s two parts, by the
+/// second's natural one.
+#[inline(always)]
+fn join_common(y: f64, natural_log: f64) -> f64 {
     let ivln10 = f64::from_bits(0x3FDB_CB7B_1526_E50E);
     let log10_2hi = f64::from_bits(0x3FD3_4413_509F_6000);
     let log10_2lo = f64::from_bits(0x3D59_FEF3_11F1_2B36);
-    let (hx, below_normal) = if x.abs() < f64::MIN_POSITIVE {
-        ((x * 18_014_398_509_481_984.0).to_bits(), 54)
-    } else {
-        (x.to_bits(), 0)
-    };
-    if x <= 0.0 || !x.is_finite() {
-        return find_special_log(x);
-    }
-    let k = (hx >> 52) as i64 - 1023 - below_normal;
-    let i = i64::from(k < 0);
-    let y = (k + i) as f64;
-    let x = f64::from_bits((hx & 0x000f_ffff_ffff_ffff) | (((0x3ff - i) as u64) << 52));
-    let z = y * log10_2lo + ivln10 * find_natural_log(x);
+    let z = y * log10_2lo + ivln10 * natural_log;
     z + y * log10_2hi
 }
 
 /// glibc's `hypot(x, y)`: the square root of `x * x + y * y`.
 pub fn find_hypotenuse(x: f64, y: f64) -> f64 {
+    if let Some(hypotenuse_length) = find_usual_hypotenuse(x, y) {
+        return hypotenuse_length;
+    }
+    find_far_hypotenuse(x, y)
+}
+
+/// [`find_hypotenuse`] for sides far apart, very long or very short.
+#[cold]
+#[inline(never)]
+fn find_far_hypotenuse(x: f64, y: f64) -> f64 {
     if x.is_infinite() || y.is_infinite() {
         return f64::INFINITY;
     }
@@ -1438,7 +1558,13 @@ pub fn find_hypotenuse(x: f64, y: f64) -> f64 {
 /// floats, the longer one first.
 #[inline(always)]
 fn find_near_hypotenuse(ax: f64, ay: f64) -> f64 {
-    let h = find_square_root(ax * ax + ay * ay);
+    mend_hypotenuse(ax, ay, find_square_root(ax * ax + ay * ay))
+}
+
+/// `h`, the square root of the sum of the squares, with what its rounding
+/// lost.
+#[inline(always)]
+fn mend_hypotenuse(ax: f64, ay: f64, h: f64) -> f64 {
     let (t1, t2) = if h <= 2.0 * ay {
         let delta = h - ay;
         (ax * (2.0 * delta - ax), (delta - 2.0 * (ax - ay)) * delta)
@@ -1491,12 +1617,15 @@ pub fn cut_small_fraction(x: f64) -> f64 {
     // Safety: every x86-64 processor has SSE2.
     #[allow(unused_unsafe)]
     let whole_number = unsafe { _mm_cvttsd_si64(_mm_set_sd(x)) };
-    whole_number as f64
+    convert_whole(whole_number)
 }
 
 /// The nearest whole number that is not above `x`.
 #[inline(always)]
 pub fn round_down(x: f64) -> f64 {
+    if has_fused_path() {
+        return round_at_once::<1>(x);
+    }
     let whole_part = cut_fraction(x);
     pick_float(whole_part > x, whole_part - 1.0, whole_part)
 }
@@ -1504,6 +1633,9 @@ pub fn round_down(x: f64) -> f64 {
 /// The nearest whole number that is not below `x`.
 #[inline(always)]
 pub fn round_up(x: f64) -> f64 {
+    if has_fused_path() {
+        return round_at_once::<2>(x);
+    }
     // `ceil(-0.5)` is -0.0, which `cut_fraction` gives already.
     let whole_part = cut_fraction(x);
     pick_float(whole_part < x, whole_part + 1.0, whole_part)
@@ -1520,20 +1652,11 @@ pub fn pick_float(takes_first: bool, first_float: f64, second_float: f64) -> f64
 /// C's `fmod(x, y)`: what is left of `x` once `y` is taken away as often
 /// as it goes; always exact.
 pub fn find_remainder(x: f64, y: f64) -> f64 {
-    // While the quotient has at most 53 bits, `x - quotient * y` is exact
-    // when it is rounded once. The division may have rounded the quotient
-    // up: then `y` is given back. A quotient from 1 on that has a fraction
-    // is of two finite numbers other than 0.
-    let float_quotient = x.abs() / y.abs();
-    if float_quotient >= 1.0 && is_below_fractions(float_quotient) && has_fused_path() {
-        let whole_quotient = cut_small_fraction(float_quotient);
-        let left_value = fuse_steps(true, -whole_quotient, y.abs(), x.abs());
-        let left_value = if left_value < 0.0 {
-            left_value + y.abs()
-        } else {
-            left_value
-        };
-        return left_value.abs().copysign(x);
+    // The build is asked for here, so that it is known the next time.
+    if has_fused_path()
+        && let Some(left_value) = find_usual_remainder(x, y)
+    {
+        return left_value;
     }
     if x.is_nan() || y.is_nan() || x.is_infinite() || y == 0.0 {
         return f64::NAN;
@@ -1603,7 +1726,7 @@ fn split_interval(ix: u64, table_bits: u32) -> (f64, usize, f64) {
     let i = (tmp >> (52 - table_bits)) as usize % (1 << table_bits);
     let k = (tmp as i64) >> 52;
     let iz = ix.wrapping_sub(tmp & (0xfff << 52));
-    (k as f64, i, f64::from_bits(iz))
+    (convert_whole(k), i, f64::from_bits(iz))
 }
 
 /// The logarithm of 0, of a number below 0, of INF and of NAN.

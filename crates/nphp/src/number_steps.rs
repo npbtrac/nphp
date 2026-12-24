@@ -5,7 +5,7 @@
 //! size of a [`RunInstruction`], with every choice that is known before
 //! they run already made.
 
-use super::direct_calls::{MOST_OPERANDS, NumberRoutine, PackedOperand};
+use super::direct_calls::{CallPlace, MOST_OPERANDS, NumberRoutine, PackedOperand};
 use super::{
     ArithmeticOperator, CharacterKey, CodeInstruction, ComparedValue, ComparisonOperator,
     MAX_CHAIN_SLOTS, PartOperand, RandomSource, RunInstruction, ScriptValue, SmallStep,
@@ -19,6 +19,7 @@ use super::{
 use crate::php_messages::NoticeList;
 use crate::random_source::measure_range;
 use crate::script_bytecode::WholeCast;
+use crate::value_rules::float_power::convert_whole;
 use crate::value_rules::{
     CastKind, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION, IS_NAN_FUNCTION, MERSENNE_RAND_FUNCTION,
     NumberValue, ValueView, cast_value, is_integer_range, read_first_digits,
@@ -64,8 +65,7 @@ enum NumberStep {
     /// with the copies of the call's values before it.
     CallDirect {
         number_routine: NumberRoutine,
-        target_slot: u16,
-        operand_items: [PackedOperand; MOST_OPERANDS],
+        call_place: CallPlace,
         next_index: u32,
     },
     /// A [`NumberStep::CallDirect`], then `$sum += <what it gave>`. The
@@ -73,8 +73,7 @@ enum NumberStep {
     /// whole numbers.
     CallThenAdd {
         number_routine: NumberRoutine,
-        target_slot: u16,
-        operand_items: [PackedOperand; MOST_OPERANDS],
+        call_place: CallPlace,
         next_index: u32,
         sum_slot: u16,
     },
@@ -855,8 +854,10 @@ fn find_direct_call(
                 }
                 return Some(NumberStep::CallDirect {
                     number_routine,
-                    target_slot: find_slots([target_slot])?[0],
-                    operand_items,
+                    call_place: CallPlace {
+                        target_slot: find_slots([target_slot])?[0],
+                        operand_items,
+                    },
                     next_index: next_index.wrapping_add(u32::from(argument_count) + 1),
                 });
             }
@@ -893,8 +894,10 @@ fn find_direct_call(
     }
     Some(NumberStep::CallDirect {
         number_routine,
-        target_slot: find_slots([target_slot])?[0],
-        operand_items,
+        call_place: CallPlace {
+            target_slot: find_slots([target_slot])?[0],
+            operand_items,
+        },
         next_index: next_index.wrapping_add(copied_count + 1),
     })
 }
@@ -1948,16 +1951,15 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
     Some(match number_steps[step_index] {
         NumberStep::CallDirect {
             number_routine,
-            target_slot,
-            operand_items,
+            call_place,
             next_index: after_index,
         } => {
+            let target_slot = call_place.target_slot;
             if let Some((sum_slot, left_slot)) = find_addition(after_index as usize, target_slot) {
                 (sum_slot == left_slot).then_some(())?;
                 NumberStep::CallThenAdd {
                     number_routine,
-                    target_slot,
-                    operand_items,
+                    call_place,
                     next_index: after_index,
                     sum_slot,
                 }
@@ -1970,7 +1972,7 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             {
                 NumberStep::TestFloat {
                     float_test: find_float_test(number_routine)?,
-                    source_slot: operand_items[0].find_slot()?,
+                    source_slot: call_place.operand_items[0].find_slot()?,
                     target_slot,
                     true_index,
                     false_index,
@@ -2720,7 +2722,7 @@ fn read_counted(slot_cells: &[ScriptValue], slot_index: u16) -> Option<i64> {
 fn read_as_float(slot_cells: &[ScriptValue], slot_index: u16) -> Option<f64> {
     match slot_cells.get(usize::from(slot_index)) {
         Some(ScriptValue::FloatNumber(slot_float)) => Some(*slot_float),
-        Some(ScriptValue::IntegerNumber(slot_number)) => Some(*slot_number as f64),
+        Some(ScriptValue::IntegerNumber(slot_number)) => Some(convert_whole(*slot_number)),
         _ => None,
     }
 }
@@ -3258,7 +3260,7 @@ fn cast_slot_value(
             };
             match cast_kind {
                 CastKind::IntegerNumber => ScriptValue::IntegerNumber(whole_number),
-                CastKind::FloatNumber => ScriptValue::FloatNumber(whole_number as f64),
+                CastKind::FloatNumber => ScriptValue::FloatNumber(convert_whole(whole_number)),
                 _ => ScriptValue::BooleanValue(whole_number != 0),
             }
         }
@@ -3341,7 +3343,7 @@ fn compute_quotient(left_number: i64, right_number: i64) -> Option<NumberValue> 
     Some(if remainder_number == 0 {
         NumberValue::IntegerNumber(quotient_number)
     } else {
-        NumberValue::FloatNumber(left_number as f64 / right_number as f64)
+        NumberValue::FloatNumber(convert_whole(left_number) / convert_whole(right_number))
     })
 }
 
@@ -4020,16 +4022,10 @@ fn turn_number_steps<const IS_WIDE: bool>(
             }
             NumberStep::CallDirect {
                 number_routine,
-                target_slot,
-                operand_items,
+                ref call_place,
                 next_index,
             } => {
-                if !number_routine.run_call(
-                    slot_cells,
-                    aside_source.constant_values,
-                    target_slot,
-                    operand_items,
-                ) {
+                if !number_routine.run_call(slot_cells, aside_source.constant_values, call_place) {
                     break 'step_loop;
                 }
                 step_index = next_index as usize;
@@ -4037,21 +4033,15 @@ fn turn_number_steps<const IS_WIDE: bool>(
             }
             NumberStep::CallThenAdd {
                 number_routine,
-                target_slot,
-                operand_items,
+                ref call_place,
                 next_index,
                 sum_slot,
             } if IS_WIDE => {
-                if !number_routine.run_call(
-                    slot_cells,
-                    aside_source.constant_values,
-                    target_slot,
-                    operand_items,
-                ) {
+                if !number_routine.run_call(slot_cells, aside_source.constant_values, call_place) {
                     break 'step_loop;
                 }
                 step_index = next_index as usize;
-                match slot_cells.get(usize::from(target_slot)) {
+                match slot_cells.get(usize::from(call_place.target_slot)) {
                     Some(&ScriptValue::FloatNumber(given_float)) => {
                         if let Some(ScriptValue::FloatNumber(sum_float)) =
                             slot_cells.get_mut(usize::from(sum_slot))
@@ -4126,7 +4116,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 if let Some(&ScriptValue::FloatNumber(left_float)) =
                     slot_cells.get(usize::from(left_slot))
                 {
-                    write_float!(target_slot, left_float + picked_number as f64);
+                    write_float!(target_slot, left_float + convert_whole(picked_number));
                 } else {
                     let left_number = read_whole!(left_slot);
                     write_whole!(
@@ -4246,7 +4236,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     let Some(left_float) = read_as_float(slot_cells, left_slot) else {
                         run_wide_aside!()
                     };
-                    write_float!(target_slot, left_float + right_number as f64);
+                    write_float!(target_slot, left_float + convert_whole(right_number));
                 }
             }
             NumberStep::MultiplyNumber {
@@ -4263,7 +4253,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     let Some(left_float) = read_as_float(slot_cells, left_slot) else {
                         run_wide_aside!()
                     };
-                    write_float!(target_slot, left_float * right_number as f64);
+                    write_float!(target_slot, left_float * convert_whole(right_number));
                 }
             }
             NumberStep::DivideAny {
@@ -4623,7 +4613,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 source_slot,
             } if IS_WIDE => match slot_cells.get(usize::from(source_slot)) {
                 Some(&ScriptValue::IntegerNumber(source_number)) => {
-                    write_float!(target_slot, source_number as f64);
+                    write_float!(target_slot, convert_whole(source_number));
                 }
                 Some(&ScriptValue::FloatNumber(source_float)) => {
                     write_float!(target_slot, source_float);
@@ -4777,7 +4767,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                             && !left_float.is_nan()
                         {
                             go_to_either!(
-                                left_float < right_number as f64,
+                                left_float < convert_whole(right_number),
                                 below_index,
                                 other_index
                             )
