@@ -164,10 +164,16 @@ interpreter mode counts strings and frames 64 KiB ahead at a time (for
 each thread's strings and each interpreter's frames), so most strings
 and calls don't touch the script's count, and what is counted ahead and
 not used yet, at most 128 KiB for each, is far less than the headers
-nphp leaves out. A compiled program checks a string with one comparison
-while it holds less than 2 MiB, and its calls check only the stack
-limit they always checked, which the runtime moves as strings come and
-go. The numbers are nphp's own: `memory_get_usage()` and
+nphp leaves out. A compiled program counts its strings and arrays
+64 KiB ahead too (since improvement 18.2): one comparison for each that
+is taken or given back, and the limit, the most held and the stack's
+limit worked out when the 64 KiB are used or when more than 128 KiB
+were given back. Its calls check only the stack limit they always
+checked, which follows the bytes counted ahead: so a call may be
+stopped by the memory limit up to 128 KiB before the bytes held ask for
+it (the same headers left out cover it), while a string or an array is
+stopped at the limit exactly, as near the limit nothing is counted
+ahead. The numbers are nphp's own: `memory_get_usage()` and
 `memory_get_peak_usage()` give its count, and the bytes in "tried to
 allocate", and how deep calls got when they passed the limit, are not
 PHP's. With `true`, `memory_get_usage(true)` and
@@ -683,7 +689,8 @@ listed here, and in the pull request that changes it:
 | The steps of loops of numbers in the form their own loop runs (since improvement 14.4) | interpreter mode (`NumberProgramList`) | 24 bytes a step of the block, from its first such loop to its last, made when one first turns; counted with the code of an `include` or `eval` that is kept | never: they are the block's own steps, and go when the block's steps go or a number is written into them (`eval`) |
 | The place of an element read or written by a key written in the code (`$list['name']`; since epic 18, story 2) | compiled programs (`native_arrays.rs`) | 4 bytes for each such place in the code | at each read and write: the place is used only when the array has that very key there; else the key is looked for by its hash |
 | The room of a list given `[]` (`$list = []`), and the array a variable holds when the same array written in the script is given to it again (`$pair = [$first, $second]`; since improvement 18.1) | both modes (`array_blocks.rs`: `empty_list`, `find_refilled_items`) | nothing more than the variable held: a list's room for at most 64 values (1,056 bytes) stays the variable's while it is empty, where PHP gives it back; an array written again is the same block | at each such statement: only for an array nothing else uses, and for one written again only when it has the very keys of the one written, at the same places, with none added or taken out; else a new array is made as before |
-| The place of the element last found by a whole-number key in a table (`$totals[$number]` where the array is no list; since improvement 18.1's second round) | both modes (`array_blocks.rs`: `find_table_place`, `find_number_hints`) | 64 places of 4 bytes, by the key and the array's address: 256 bytes, in a compiled program's fixed memory | at each lookup: the place is used only when it is within the array, holds an element, and that element's key is the one asked for; any other lookup searches the table and writes the place it finds. Never emptied: a place that is wrong is just not used |
+| The place of the element last found by a key in a table: a whole number (`$totals[$number]` where the array is no list; since improvement 18.1's second round), in interpreter mode a string written in the script (`$item['name']`; since improvement 18.2), or a string worked out when the script runs (`$labels['k' . $number]`; since improvement 18.2's eighth round) | both modes (`array_blocks.rs`: `find_table_place`, `find_known_place`, `find_text_hint`, `find_number_hints`; a compiled program's own code tries a whole number's before any call, `native_arrays.rs`: `emit_hint_search`, since improvement 18.2, and its runtime a string's with no call inside, `find_hinted_text`, since improvement 18.2's ninth round) | 2,048 places of 2 bytes (256 of 4 bytes until improvement 18.2's fifth round, 64 until its second), by the key (a string's length and its first or last bytes, or its hash) and the array's address: 4 KiB, in a compiled program's fixed memory; the three kinds of keys share the places | at each lookup: the place is used only when it is within the array, holds an element, and that element's key is the one asked for; any other lookup searches the table and writes the place it finds, as a key put in the table does. Never emptied: a place that is wrong is just not used |
+| The first block of an array of one element that was let go of, for the next array made with one element (`$new['a']['b'][] = $item`; since improvement 18.2's fifth round) | both modes (`array_blocks.rs`: `keep_first_block`, `insert_first`, `take_kept_table`; since improvement 18.2's eighth round also where an array is written with its one key, `['name' => $value]`, and in the arrays a compiled program makes on the way to an element) | 9 blocks at most: one list's (96 bytes) and eight tables' by their key's hash (152 bytes each), 1.3 KiB for a thread or a program, counted in the script's memory; a table whose key is a string longer than 32 bytes is not kept | at each array made with one element: the block is taken only when its key is the one asked for (the same number, or a string of the same bytes), and is written again as a new array; a block is given back when another takes its place |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
 | The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | at most 512 KiB (1.5 MiB in a compiled program until improvement 15.2's fifth round), from at most 64 places, and no text longer than 4,096 bytes; texts of one place that differ only in whole numbers share one set of instructions and keep their text and their numbers, which are written into it before it runs, so the 2,002 texts of `script-epic-15.php` take about 250 KiB as the store counts them; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code (an `eval` inside itself with other numbers is read again); its functions are declared, and its messages given, each time it runs |
 
@@ -1157,6 +1164,43 @@ What makes finding by name fast (improvement 15.1):
   a string written in the code copied into a variable that holds that
   same string is not copied again (`copy_constant`); `$a = $b + 1 - 2`
   is one step (`AddTwiceTo`);
+- a string made for an element changes places with the short string
+  the element held (`swap_moved_text`; `emit_item_store` in compiled
+  programs): the old one waits where the new one was made and is
+  written over by the next string made there, so a loop that names an
+  element again on each turn asks for no memory for it. The old
+  string, 22 bytes at most in interpreter mode and in a block of 64
+  bytes at most in a compiled program, is held until then, where it
+  was freed at once; a longer one is freed at once as before. The
+  same happens in an array that is written again (`$form = ['name' =>
+  'n' . $number]`; `refill_slot_array`, and `emit_place_store` in
+  compiled programs; since improvement 18.2's eleventh round);
+- in compiled programs, a short string that a variable alone holds,
+  stored in an element whose own string is in a block of 64 bytes at
+  most with room for it, which nothing else uses, is written into that
+  block and not shared (`nphp_replace_text`; since improvement 18.2's
+  eleventh round): the variable's string stays its own, so the next
+  one made for it is written where it is, and a loop that keeps what
+  it makes in a variable and in an element asks for no memory. The
+  element's block is not given back, as it is when the string is
+  shared: the program holds what it held before the statement, never
+  more, where PHP holds one block less;
+- in compiled programs, a block of 64 bytes is used again for a string
+  that the smallest block (32 bytes) would hold, where it was given
+  back for the smaller one (`LARGEST_KEPT_SIZE`, `reuse_text`; since
+  improvement 18.2's twelfth round): a string of 8 bytes and one of 9
+  are blocks of two sizes, and a name made from a number (`'label ' .
+  $number`) is now one, now the other. **It costs 32 bytes for each
+  string that was made again shorter where it was**, until the string
+  is let go of;
+- a short string made again where it is counts its bytes in one step
+  whether it is as long as the one before, longer or shorter
+  (`change_short_bytes`; `resize_kept_text` in compiled programs), and
+  `if ($list) { $count++; }` in a loop of interpreter mode is one step
+  that adds 1 or 0 (`StepIfTrue`), and the count of an array's uses is
+  written with no jump on whether the array is one that is counted
+  (`find_count_place`): a processor can't guess what follows a random
+  number, and a wrong guess costs more than these steps;
 - in compiled programs, `__FILE__` and `__DIR__` are not copied into a
   variable that holds them already, and `===` or `!==` of one with a
   variable is one call (`emit_place_compare`);
@@ -1325,6 +1369,16 @@ What makes interpreter mode fast and small:
 - nphp is linked statically (`.cargo/config.toml`): no dynamic loader
   and no shared libraries to map at start, which halves its memory; it
   needs glibc's `libc.a` (libc6-dev, part of build-essential);
+- nphp is built with a profile of itself
+  (`crates/nphp/build_profile.profdata`, which `.cargo/config.toml`
+  gives every build): how often each branch was taken while interpreter
+  mode ran every script of `comparison/`. The compiler puts the paths
+  taken most together and keeps their values in the processor's
+  registers; the code and what it does are the same, and the program's
+  file is no longer. `crates/nphp/write_build_profile.sh` writes the
+  profile again after a change to the code interpreter mode spends its
+  time in; a function changed since is built as it was before there was
+  a profile, until then (improvement 18.2, sixth round);
 - each instruction is made into a form that knows its operands' kinds
   before the script runs (a sum of two variables, `rand()` with
   constant bounds whose range is measured once), and a `for` loop's
