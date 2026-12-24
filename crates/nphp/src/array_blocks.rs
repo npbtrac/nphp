@@ -1200,11 +1200,17 @@ impl Clone for ArrayValue {
         // Safety: the block is live. The count can't reach
         // UNCOUNTED_USES: that takes more places than all the memory a
         // script may hold has room for.
+        //
+        // Whether an array is counted is hard for the processor to
+        // guess where a script takes now the empty array, now another
+        // (`$list = LISTS[$number]`): the count is written either way,
+        // to a place of this call's own for an array that has none.
         unsafe {
             let array_header = self.header_address.as_ptr();
-            if (*array_header).use_count != UNCOUNTED_USES {
-                (*array_header).use_count += 1;
-            }
+            let use_count = (*array_header).use_count;
+            let mut spare_count = 0;
+            find_count_place(array_header, use_count, &raw mut spare_count)
+                .write_volatile(use_count.wrapping_add(1));
         }
         ArrayValue {
             header_address: self.header_address,
@@ -1218,13 +1224,37 @@ impl Drop for ArrayValue {
         // Safety: the block is live until its last use ends.
         unsafe {
             let array_header = self.header_address.as_ptr();
-            match (*array_header).use_count {
-                UNCOUNTED_USES => {}
-                1 => release_block(array_header),
-                use_count => (*array_header).use_count = use_count - 1,
+            let use_count = (*array_header).use_count;
+            if use_count == 1 {
+                release_block(array_header);
+            } else {
+                // As in `clone`: written either way.
+                let mut spare_count = 0;
+                find_count_place(array_header, use_count, &raw mut spare_count)
+                    .write_volatile(use_count.wrapping_sub(1));
             }
         }
     }
+}
+
+/// Where the use count of an array is written: in its block, or at
+/// `spare_place` for one that is never counted ([`UNCOUNTED_USES`]),
+/// whose block may be in memory that can't be written to. One or the
+/// other with no jump: the caller writes it as a place that must be
+/// written (`write_volatile`), or the compiler takes the write to the
+/// spare place out and jumps over the other.
+///
+/// # Safety
+/// `array_header` is a live block's.
+#[inline(always)]
+unsafe fn find_count_place(
+    array_header: *mut ArrayHeader,
+    use_count: u32,
+    spare_place: *mut u32,
+) -> *mut u32 {
+    // Safety: the address of a field of a live block; nothing is read.
+    let block_place = unsafe { &raw mut (*array_header).use_count };
+    core::hint::select_unpredictable(use_count == UNCOUNTED_USES, spare_place, block_place)
 }
 
 /// Frees an array nothing uses any more, with all it held. The arrays

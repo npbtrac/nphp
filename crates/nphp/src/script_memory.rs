@@ -319,6 +319,13 @@ mod program_memory {
             || check_memory_ahead(byte_count)
     }
 
+    /// Whether `held_bytes` of strings are no more than was counted
+    /// ahead, so that the heap may hold them with nothing more checked.
+    #[inline(always)]
+    pub fn check_counted_bytes(held_bytes: u64) -> bool {
+        held_bytes <= read_field(CHECKED_BYTES_ADDRESS)
+    }
+
     /// After a block of the heap is given back: the bytes counted ahead
     /// come down when they are more than two spares above those held.
     #[inline(always)]

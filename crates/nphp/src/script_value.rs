@@ -452,6 +452,42 @@ fn change_text_bytes(old_length: usize, new_length: usize) -> bool {
     true
 }
 
+/// [`change_text_bytes`] for a short string written over where it is,
+/// whose new length is now the old one, now a byte more or less (a name
+/// made from a number of a few digits): which, the processor can't
+/// guess, so the bytes of the old string go back to the thread's spare
+/// ones and those of the new one are taken from them, in one step for
+/// all three.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn change_short_bytes(old_length: usize, new_length: usize) -> bool {
+    let change_spare = |spare_bytes: &SpareBytes| {
+        // Fewer spare bytes than the new string takes is a number far
+        // above two batches: one comparison for both ends.
+        let spare_count = (spare_bytes.0.get() + old_length as u64).wrapping_sub(new_length as u64);
+        if spare_count > 2 * SPARE_BATCH_SIZE {
+            return false;
+        }
+        spare_bytes.0.set(spare_count);
+        true
+    };
+    if !SPARE_TEXT_BYTES.try_with(change_spare).unwrap_or(false) {
+        return new_length == old_length || change_text_bytes(old_length, new_length);
+    }
+    #[cfg(test)]
+    THREAD_TEXT_BYTES.with(|thread_bytes| {
+        thread_bytes.set(thread_bytes.get() + new_length as u64 - old_length as u64);
+    });
+    true
+}
+
+/// [`change_text_bytes`], asked only when the length changes.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+fn change_short_bytes(old_length: usize, new_length: usize) -> bool {
+    new_length == old_length || change_text_bytes(old_length, new_length)
+}
+
 /// Copies a part of a string, most often a few bytes: those with no call,
 /// as two copies, of the first bytes and of the last, which may overlap.
 #[inline(always)]
@@ -567,17 +603,8 @@ impl TextValue {
         else {
             return false;
         };
-        let old_length = usize::from(*text_length);
-        if new_length > old_length {
-            let added_length = (new_length - old_length) as u64;
-            if !reserve_text_bytes(added_length) {
-                return false;
-            }
-            #[cfg(test)]
-            THREAD_TEXT_BYTES
-                .with(|thread_bytes| thread_bytes.set(thread_bytes.get() + added_length));
-        } else if new_length < old_length {
-            release_text_bytes((old_length - new_length) as u64);
+        if !change_short_bytes(usize::from(*text_length), new_length) {
+            return false;
         }
         // The bytes a short string doesn't use are 0.
         *inline_bytes = [0; SHORT_TEXT_SIZE];
@@ -645,7 +672,7 @@ impl TextValue {
             return false;
         };
         let (old_length, new_length) = (usize::from(*text_length), packed_text.text_length);
-        if new_length != old_length && !change_text_bytes(old_length, new_length) {
+        if !change_short_bytes(old_length, new_length) {
             return false;
         }
         if let Some((first_bytes, last_bytes)) =
@@ -672,7 +699,7 @@ impl TextValue {
                 inline_bytes,
             }) if new_length <= SHORT_TEXT_SIZE => {
                 let old_length = usize::from(*text_length);
-                if new_length != old_length && !change_text_bytes(old_length, new_length) {
+                if !change_short_bytes(old_length, new_length) {
                     return false;
                 }
                 if let Some(short_bytes) = gathered_text.text_bytes.first_chunk::<SHORT_TEXT_SIZE>()

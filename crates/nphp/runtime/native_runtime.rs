@@ -118,11 +118,6 @@ unsafe fn write_item(target_cell: *mut ValueCell, item_value: ItemValue) {
     }
 }
 
-/// The largest block of an element's string that the string of a
-/// variable is written into ([`nphp_replace_text`]): the two smallest
-/// sizes of blocks.
-const MOST_WRITTEN_OVER: u64 = 64;
-
 /// Before the string at `new_block`, which the program has just counted
 /// one use more of, is stored in the element at `element_cell`, which
 /// holds a string: 1 when the element is done, 0 when it holds nothing
@@ -130,7 +125,8 @@ const MOST_WRITTEN_OVER: u64 = 64;
 ///
 /// A short string that the variable alone holds is written into the
 /// block of the element's string, when nothing else uses that and it is
-/// the size a new one would be: the use just counted is taken back, so
+/// one of the two smallest sizes of blocks with room for the string
+/// ([`text_heap::resize_kept_text`]): the use just counted is taken back, so
 /// the variable's string stays its own, and the next string made for the
 /// variable is written where this one is. A loop that keeps what it
 /// makes in a variable and in an element then asks for no memory, where
@@ -154,15 +150,11 @@ pub unsafe extern "C" fn nphp_replace_text(
     // alone, and never the new one, which has two uses.
     unsafe {
         let old_block = (*element_cell).cell_payload as *mut TextBlock;
-        if (*new_block).reference_count == 2
-            && (*old_block).reference_count == 1
-            && (*old_block).block_size <= MOST_WRITTEN_OVER
-        {
+        if (*new_block).reference_count == 2 && (*old_block).reference_count == 1 {
             let new_length = (*new_block).text_length;
-            let reused_block = text_heap::reuse_text(find_heap_state(), old_block, new_length);
-            if !reused_block.is_null() {
+            if text_heap::resize_kept_text(find_heap_state(), old_block, new_length) {
                 runtime_support::copy_text_part(
-                    text_heap::find_text_bytes(reused_block),
+                    text_heap::find_text_bytes(old_block),
                     text_heap::find_text_bytes(new_block),
                     new_length as usize,
                 );
@@ -2259,17 +2251,20 @@ pub unsafe extern "C" fn nphp_join_number(
     // Safety: a string's tag says the payload is a live block; the left
     // part is constant data, never in it.
     unsafe {
-        // A number of four digits at most over a string of the same
-        // length the target holds alone: the bytes change, nothing else,
-        // and nothing is called (most numbers of a loop have as many
-        // digits as the one before).
+        // A number of four digits at most over the short string the
+        // target holds alone, of the same length or of another its block
+        // has room for: the bytes change, the length is counted, and
+        // nothing is called (most numbers of a loop have as many digits
+        // as the one before, or one more or less; which, a processor
+        // can't guess, so both go one way).
         if (right_number as u64) < 10_000 && value_cells::read_tag(target_cell) == TEXT_TAG {
             let text_block = (*target_cell).cell_payload as *mut TextBlock;
             if (*text_block).reference_count == 1 {
                 let left_length = *left_part;
                 let (digit_bytes, digit_count) =
                     value_rules::pack_short_number(right_number as u32);
-                if (*text_block).text_length == left_length + digit_count as u64 {
+                let joined_length = left_length + digit_count as u64;
+                if text_heap::resize_kept_text(find_heap_state(), text_block, joined_length) {
                     runtime_support::copy_text_part(
                         text_heap::find_text_bytes(text_block),
                         left_part.add(1) as *const u8,

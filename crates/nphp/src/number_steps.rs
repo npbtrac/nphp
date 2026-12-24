@@ -432,6 +432,18 @@ enum NumberStep {
         true_index: u32,
         false_index: u32,
     },
+    /// [`NumberStep::JumpTrue`] over the one step that is the next,
+    /// `$variable++` or `$variable--` (`if ($condition) { $variable++;
+    /// }`): the variable takes the step or not, with no jump for the
+    /// processor to guess, then on at `false_index`. As the jump alone
+    /// for a variable that holds no whole number.
+    StepIfTrue {
+        condition_slot: u16,
+        variable_slot: u16,
+        added_number: i32,
+        true_index: u32,
+        false_index: u32,
+    },
     /// `$condition ?: ...`: a number other than 0 is copied, then on at
     /// `true_index`, else at `false_index`; both are further on.
     CopyIfTrue {
@@ -2788,6 +2800,30 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         | NumberStep::WriteNumberItem { .. }
         | NumberStep::ChangePathItem { .. } => join_written_read(number_steps, step_index)?,
         NumberStep::ReadPathItem { .. } => join_read_change(number_steps, step_index)?,
+        NumberStep::JumpTrue {
+            condition_slot,
+            true_index,
+            false_index,
+        } => {
+            let NumberStep::StepSlot {
+                variable_slot,
+                added_number,
+            } = *number_steps.get(next_index)?
+            else {
+                return None;
+            };
+            (true_index as usize == next_index
+                && false_index as usize == next_index + 1
+                && variable_slot != condition_slot)
+                .then_some(())?;
+            NumberStep::StepIfTrue {
+                condition_slot,
+                variable_slot,
+                added_number,
+                true_index,
+                false_index,
+            }
+        }
         NumberStep::ReadKnownItem {
             read_kind,
             target_slot,
@@ -6258,6 +6294,32 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     }
                     _ => break,
                 };
+                go_to_either!(is_true, true_index, false_index)
+            }
+            NumberStep::StepIfTrue {
+                condition_slot,
+                variable_slot,
+                added_number,
+                true_index,
+                false_index,
+            } if IS_WIDE => {
+                let is_true = match slot_cells.get(usize::from(condition_slot)) {
+                    Some(&ScriptValue::BooleanValue(is_true)) => is_true,
+                    Some(&ScriptValue::IntegerNumber(condition_number)) => condition_number != 0,
+                    Some(ScriptValue::ArrayItems(array_value)) => {
+                        array_value.find_view().count_elements() != 0
+                    }
+                    _ => break,
+                };
+                if let Some(ScriptValue::IntegerNumber(variable_number)) =
+                    slot_cells.get_mut(usize::from(variable_slot))
+                    && let Some(new_number) =
+                        variable_number.checked_add(i64::from(is_true) * i64::from(added_number))
+                {
+                    *variable_number = new_number;
+                    step_index = false_index as usize;
+                    go_on!();
+                }
                 go_to_either!(is_true, true_index, false_index)
             }
             NumberStep::CopyIfTrue {

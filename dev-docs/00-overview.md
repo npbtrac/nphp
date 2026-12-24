@@ -1174,8 +1174,8 @@ What makes finding by name fast (improvement 15.1):
   'n' . $number]`; `refill_slot_array`, and `emit_place_store` in
   compiled programs; since improvement 18.2's eleventh round);
 - in compiled programs, a short string that a variable alone holds,
-  stored in an element whose own string is in a block of the same size
-  (64 bytes at most) that nothing else uses, is written into that
+  stored in an element whose own string is in a block of 64 bytes at
+  most with room for it, which nothing else uses, is written into that
   block and not shared (`nphp_replace_text`; since improvement 18.2's
   eleventh round): the variable's string stays its own, so the next
   one made for it is written where it is, and a loop that keeps what
@@ -1183,6 +1183,22 @@ What makes finding by name fast (improvement 15.1):
   element's block is not given back, as it is when the string is
   shared: the program holds what it held before the statement, never
   more, where PHP holds one block less;
+- in compiled programs, a block of 64 bytes is used again for a string
+  that the smallest block (32 bytes) would hold, where it was given
+  back for the smaller one (`LARGEST_KEPT_SIZE`, `reuse_text`; since
+  improvement 18.2's twelfth round): a string of 8 bytes and one of 9
+  are blocks of two sizes, and a name made from a number (`'label ' .
+  $number`) is now one, now the other. **It costs 32 bytes for each
+  string that was made again shorter where it was**, until the string
+  is let go of;
+- a short string made again where it is counts its bytes in one step
+  whether it is as long as the one before, longer or shorter
+  (`change_short_bytes`; `resize_kept_text` in compiled programs), and
+  `if ($list) { $count++; }` in a loop of interpreter mode is one step
+  that adds 1 or 0 (`StepIfTrue`), and the count of an array's uses is
+  written with no jump on whether the array is one that is counted
+  (`find_count_place`): a processor can't guess what follows a random
+  number, and a wrong guess costs more than these steps;
 - in compiled programs, `__FILE__` and `__DIR__` are not copied into a
   variable that holds them already, and `===` or `!==` of one with a
   variable is one call (`emit_place_compare`);
