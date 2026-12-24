@@ -245,9 +245,10 @@ pub enum CodeInstruction {
     PathKey {
         key_operand: Option<ValueOperand>,
     },
-    /// `target = []`, with room for `element_count` elements, by keys of
-    /// their own when `has_keys`: what [`CodeInstruction::AddElement`]
-    /// adds to.
+    /// `target = []`, with room for `element_count` elements: a table
+    /// when `has_keys` (one of the keys written is a string that is no
+    /// whole number), a list to start with otherwise, as PHP's array is.
+    /// What [`CodeInstruction::AddElement`] adds to.
     StartArray {
         target_slot: u32,
         element_count: u32,
@@ -487,12 +488,16 @@ pub enum CodeInstruction {
     },
     /// `target = $$name`: the variable of the frame `frame_index` whose
     /// name is the text of `name_operand`. One with no value gives `null`,
-    /// with PHP's warning unless `is_quiet` (`$$name ??= ...`).
+    /// with PHP's warning unless `is_quiet` (`$$name ??= ...`). With
+    /// `is_taken`, an array is moved: the variable has `[]` until the
+    /// [`Self::WriteByName`] after its change gives it back, so that it is
+    /// changed where it is, with no copy.
     ReadByName {
         target_slot: u32,
         name_operand: ValueOperand,
         frame_index: u32,
         is_quiet: bool,
+        is_taken: bool,
     },
     /// `$$name = source`: the variable of the frame `frame_index` whose
     /// name is the text of `name_operand` gets a copy of the value, and is
@@ -1247,6 +1252,10 @@ struct BlockCompiler {
     level_items: Vec<LevelJumps>,
     /// Where each label of the block is, and the jumps that wait for it.
     label_place_map: NameMap<usize, LabelPlace>,
+    /// The names of variables that are read and then written, which
+    /// wait to be made strings: the temporary value each will be in, and
+    /// the value it is made from ([`BlockCompiler::compile_steady_name`]).
+    waiting_name_items: Vec<(u32, ValueOperand)>,
     /// Which variables of the scope being compiled can lose their values.
     unset_scope: UnsetScope,
 }
@@ -1593,10 +1602,7 @@ fn find_inline_bodies(
                                 | CodeInstruction::EchoValue { .. }
                                 | CodeInstruction::PathKey { .. }
                                 | CodeInstruction::CountArguments { .. }
-                                | CodeInstruction::WriteOffset {
-                                    result_slot: NO_RESULT_SLOT,
-                                    ..
-                                }
+                                | CodeInstruction::WriteOffset { .. }
                                 | CodeInstruction::ChangePath {
                                     result_slot: NO_RESULT_SLOT,
                                     ..
@@ -1638,18 +1644,27 @@ fn find_inline_bodies(
             let mut written_parameter_items = vec![false; parameter_count];
             let mut released_slots = Vec::new();
             for &code_instruction in &code_block.instruction_items {
-                let step_slot = match code_instruction {
-                    CodeInstruction::StepInto { variable_slot, .. } => Some(variable_slot),
-                    CodeInstruction::WriteOffset { container_slot, .. }
-                    | CodeInstruction::ChangePath { container_slot, .. } => {
+                let (step_slot, result_slot) = match code_instruction {
+                    CodeInstruction::StepInto { variable_slot, .. } => (Some(variable_slot), None),
+                    CodeInstruction::WriteOffset {
+                        result_slot,
+                        container_slot,
+                        ..
+                    } => {
                         if !released_slots.contains(&container_slot) {
                             released_slots.push(container_slot);
                         }
-                        Some(container_slot)
+                        (Some(container_slot), Some(result_slot))
                     }
-                    _ => None,
+                    CodeInstruction::ChangePath { container_slot, .. } => {
+                        if !released_slots.contains(&container_slot) {
+                            released_slots.push(container_slot);
+                        }
+                        (Some(container_slot), None)
+                    }
+                    _ => (None, None),
                 };
-                for written_slot in [find_written_slot(code_instruction), step_slot]
+                for written_slot in [find_written_slot(code_instruction), step_slot, result_slot]
                     .into_iter()
                     .flatten()
                 {
@@ -2363,7 +2378,13 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             stored_operand,
             is_moved,
         } => CodeInstruction::WriteOffset {
-            result_slot,
+            // The value of `$list[key] = value`, used, is in a slot of
+            // the body's own.
+            result_slot: if result_slot == NO_RESULT_SLOT {
+                NO_RESULT_SLOT
+            } else {
+                result_slot + slot_offset
+            },
             container_slot: container_slot + slot_offset,
             key_operand: move_operand(key_operand),
             stored_operand: move_stored(stored_operand),
@@ -2624,7 +2645,7 @@ impl BlockCompiler {
         };
         if inline_body.has_paths {
             self.copy_body_paths(inline_body, &copied_call, inline_site, target_slot);
-            self.release_body_arrays(inline_body, slot_offset);
+            self.release_body_arrays(inline_body, slot_offset, None);
             return;
         }
         for (&code_instruction, &instruction_place) in inline_body
@@ -2660,7 +2681,28 @@ impl BlockCompiler {
                 change_target(self.instruction_items[last_index], target_slot)
         {
             self.instruction_items[last_index] = retargeted_instruction;
-            self.release_body_arrays(inline_body, slot_offset);
+            self.release_body_arrays(inline_body, slot_offset, None);
+            return;
+        }
+        // The body's own slot that it wrote an element of, which nothing
+        // reads after it: its array goes to the caller, which alone
+        // holds it then, and the write of a changed copy over the array
+        // the caller's variable holds is found ([`find_changed_copy`]).
+        if let ValueOperand::SlotValue(return_slot) = return_operand
+            && return_slot >= slot_offset
+            && return_slot != target_slot
+            && inline_body
+                .released_slots
+                .contains(&(return_slot - slot_offset))
+        {
+            self.emit_instruction(
+                CodeInstruction::MoveValue {
+                    target_slot,
+                    source_slot: return_slot,
+                },
+                InstructionPlace::default(),
+            );
+            self.release_body_arrays(inline_body, slot_offset, Some(return_slot));
             return;
         }
         let copy_index = self.emit_instruction(
@@ -2670,7 +2712,7 @@ impl BlockCompiler {
             },
             InstructionPlace::default(),
         );
-        self.release_body_arrays(inline_body, slot_offset);
+        self.release_body_arrays(inline_body, slot_offset, None);
         if let ValueOperand::SlotValue(return_slot) = return_operand
             && return_slot >= slot_offset
             && inline_body.released_slots.is_empty()
@@ -2681,8 +2723,17 @@ impl BlockCompiler {
 
     /// The end of a copied body: the arrays its variables hold go, as they
     /// do when a call ends.
-    fn release_body_arrays(&mut self, inline_body: &InlineBody, slot_offset: u32) {
+    fn release_body_arrays(
+        &mut self,
+        inline_body: &InlineBody,
+        slot_offset: u32,
+        moved_slot: Option<u32>,
+    ) {
         for &released_slot in &inline_body.released_slots {
+            // One whose array was moved to the caller holds nothing.
+            if moved_slot == Some(released_slot + slot_offset) {
+                continue;
+            }
             self.emit_instruction(
                 CodeInstruction::UnsetSlot {
                     variable_slot: released_slot + slot_offset,
@@ -3566,6 +3617,7 @@ impl BlockCompiler {
             parameter_function_map: None,
             level_items: Vec::new(),
             label_place_map: NameMap::default(),
+            waiting_name_items: Vec::new(),
             surely_set_slots: Vec::new(),
             unset_scope: UnsetScope::default(),
             call_target_items: Vec::new(),
@@ -3724,10 +3776,44 @@ impl BlockCompiler {
         code_instruction: CodeInstruction,
         instruction_place: InstructionPlace,
     ) -> usize {
+        if !self.waiting_name_items.is_empty() {
+            self.settle_waiting_name(code_instruction, instruction_place.instruction_line);
+        }
         self.forget_unset(code_instruction);
         self.instruction_items.push(code_instruction);
         self.place_items.push(instruction_place);
         self.instruction_items.len() - 1
+    }
+
+    /// Before the first instruction that finds a variable by a name that
+    /// waits ([`BlockCompiler::compile_steady_name`]): the name is made a
+    /// string there, where PHP makes it one, with the warning of an
+    /// array or of NAN. The instructions after it read that string, so
+    /// the warning comes once.
+    #[inline(never)]
+    fn settle_waiting_name(&mut self, code_instruction: CodeInstruction, line_number: u32) {
+        let (CodeInstruction::ReadByName { name_operand, .. }
+        | CodeInstruction::WriteByName { name_operand, .. }
+        | CodeInstruction::UnsetByName { name_operand, .. }) = code_instruction
+        else {
+            return;
+        };
+        let Some(waiting_index) = self
+            .waiting_name_items
+            .iter()
+            .position(|&(settled_slot, _)| name_operand == ValueOperand::SlotValue(settled_slot))
+        else {
+            return;
+        };
+        let (settled_slot, source_operand) = self.waiting_name_items.swap_remove(waiting_index);
+        self.emit_instruction(
+            CodeInstruction::CastValue {
+                cast_kind: CastKind::JoinedPart,
+                target_slot: settled_slot,
+                source_operand,
+            },
+            create_place(line_number, [0, 0]),
+        );
     }
 
     fn allocate_temporary(&mut self) -> u32 {
@@ -5327,6 +5413,7 @@ impl BlockCompiler {
                         name_operand: name_compiled.value_operand,
                         frame_index: self.current_frame_index,
                         is_quiet: false,
+                        is_taken: false,
                     },
                     create_place(*line_number, [name_compiled.read_line, 0]),
                 );
@@ -5826,6 +5913,7 @@ impl BlockCompiler {
                 name_operand: name_compiled.value_operand,
                 frame_index: self.current_frame_index,
                 is_quiet: true,
+                is_taken: false,
             },
             create_place(line_number, [name_compiled.read_line, 0]),
         );
@@ -5970,13 +6058,12 @@ impl BlockCompiler {
             );
             return;
         }
+        let has_keys = self.has_text_key(element_items);
         self.emit_instruction(
             CodeInstruction::StartArray {
                 target_slot: array_slot,
                 element_count: element_items.len() as u32,
-                has_keys: element_items
-                    .iter()
-                    .any(|array_element| array_element.key_value.is_some()),
+                has_keys,
             },
             create_place(line_number, [0, 0]),
         );
@@ -6023,9 +6110,7 @@ impl BlockCompiler {
         {
             return None;
         }
-        let has_keys = element_items
-            .iter()
-            .any(|array_element| array_element.key_value.is_some());
+        let has_keys = self.has_text_key(element_items);
         let mut array_value = ArrayValue::create_with_room(has_keys, element_items.len())?;
         let mut written_places = Vec::with_capacity(element_items.len());
         for (element_index, array_element) in element_items.iter().enumerate() {
@@ -6042,6 +6127,11 @@ impl BlockCompiler {
             if array_value.find_view().count_elements() != element_index + 1 {
                 return None;
             }
+        }
+        // The values go to the places in the order they are written in:
+        // not so in a list with a key past its next place.
+        if !array_value.find_view().is_filled_whole() {
+            return None;
         }
         Some((ScriptConstant::ArrayItems(array_value), written_places))
     }
@@ -6117,6 +6207,31 @@ impl BlockCompiler {
         }
     }
 
+    /// Whether a key written in an array literal is a string that is no
+    /// whole number: the array is then a table from its first element,
+    /// as PHP's is. With no such key it starts as a list, and stays one
+    /// while its keys keep it one (`[0 => 'a', 1 => 'b']`, `[5 => 'a']`),
+    /// which is what PHP's array is too: what `$list[] = ...` takes as its
+    /// key after elements were taken out depends on it.
+    fn has_text_key(&mut self, element_items: &[ArrayElement]) -> bool {
+        element_items.iter().any(|array_element| {
+            let Some(key_value) = &array_element.key_value else {
+                return false;
+            };
+            let Some(key_constant) = self.fold_array(key_value) else {
+                return false;
+            };
+            matches!(
+                find_array_key(
+                    view_constant(&key_constant),
+                    KeyUse::PlainKey,
+                    &NoticeList::default()
+                ),
+                Ok(ArrayKey::TextKey(_))
+            )
+        })
+    }
+
     /// An array whose keys and values are all written in the script, made
     /// now; `None` when one isn't, or gives a warning or an error where it
     /// runs.
@@ -6157,9 +6272,7 @@ impl BlockCompiler {
         }) {
             return None;
         }
-        let has_keys = element_items
-            .iter()
-            .any(|array_element| array_element.key_value.is_some());
+        let has_keys = self.has_text_key(element_items);
         let mut array_value = ArrayValue::create_with_room(has_keys, element_items.len())?;
         for array_element in element_items {
             let key_constant = match &array_element.key_value {
@@ -6501,6 +6614,7 @@ impl BlockCompiler {
         base_target: &AssignTarget,
         name_operand: Option<ValueOperand>,
         (line_number, is_quiet): (u32, bool),
+        is_taken: bool,
     ) -> u32 {
         match (base_target, name_operand) {
             (AssignTarget::VariableSlot(variable_slot), _) => *variable_slot as u32,
@@ -6512,6 +6626,7 @@ impl BlockCompiler {
                         name_operand,
                         frame_index: self.current_frame_index,
                         is_quiet,
+                        is_taken,
                     },
                     create_place(line_number, [0, 0]),
                 );
@@ -6519,6 +6634,54 @@ impl BlockCompiler {
             }
             _ => unreachable!("a variable found by its name has one"),
         }
+    }
+
+    /// The value a write puts in the array `name_operand` names, and
+    /// whether the array may be taken out of its variable meanwhile
+    /// ([`CodeInstruction::ReadByName`]'s `is_taken`). A value that is a
+    /// variable is read before, as it may be that one; when it may have no
+    /// value, which warns only when the write runs, the array stays where
+    /// it is, and is copied.
+    fn settle_named_source(
+        &mut self,
+        name_operand: Option<ValueOperand>,
+        source_compiled: Option<CompiledValue>,
+    ) -> (Option<CompiledValue>, bool) {
+        if name_operand.is_none() {
+            return (source_compiled, false);
+        }
+        match source_compiled {
+            Some(CompiledValue {
+                value_operand: ValueOperand::SlotValue(source_slot),
+                read_line,
+            }) if read_line > 0 => {
+                if !self.surely_set_slots.contains(&source_slot) {
+                    return (source_compiled, false);
+                }
+                let source_compiled = source_compiled
+                    .map(|source_compiled| self.copy_read_value(source_compiled, read_line));
+                (source_compiled, true)
+            }
+            _ => (source_compiled, true),
+        }
+    }
+
+    /// Gives the changed value back to the variable `name_operand` names,
+    /// which has it alone again.
+    fn give_named_value(
+        &mut self,
+        name_operand: ValueOperand,
+        container_slot: u32,
+        line_number: u32,
+    ) {
+        self.emit_write_by_name(name_operand, container_slot, line_number);
+        self.emit_instruction(
+            CodeInstruction::UnsetSlot {
+                variable_slot: container_slot,
+                keeps_room: false,
+            },
+            InstructionPlace::default(),
+        );
     }
 
     /// The name of the variable an offset is written in, when it is found
@@ -6589,8 +6752,11 @@ impl BlockCompiler {
             );
             return;
         };
+        let (source_compiled, is_taken) =
+            self.settle_named_source(name_operand, Some(value_compiled));
+        let value_compiled = source_compiled.unwrap_or(value_compiled);
         let container_slot =
-            self.find_container_slot(base_target, name_operand, (line_number, true));
+            self.find_container_slot(base_target, name_operand, (line_number, true), is_taken);
         let key_compiled = self.settle_own_key(*key_compiled, container_slot, line_number);
         let value_compiled = self.settle_container(value_compiled, container_slot, line_number);
         let stored_operand = self.create_stored(value_compiled.value_operand);
@@ -6606,7 +6772,7 @@ impl BlockCompiler {
             create_pair_place(line_number, key_compiled, value_compiled),
         );
         if let Some(name_operand) = name_operand {
-            self.emit_write_by_name(name_operand, container_slot, line_number);
+            self.give_named_value(name_operand, container_slot, line_number);
         }
         self.give_result(result_slot, written_slot);
     }
@@ -6758,6 +6924,7 @@ impl BlockCompiler {
     ) {
         // One found by its name warns here when it has no value: then it is
         // `null`, of which `ChangePath` says nothing.
+        let (source_compiled, is_taken) = self.settle_named_source(name_operand, source_compiled);
         let container_slot = self.find_container_slot(
             base_target,
             name_operand,
@@ -6765,6 +6932,7 @@ impl BlockCompiler {
                 line_number,
                 matches!(path_action, PathAction::StoreValue | PathAction::RemoveItem),
             ),
+            is_taken,
         );
         let settled_items: Vec<Option<CompiledValue>> = compiled_items
             .iter()
@@ -6803,7 +6971,7 @@ impl BlockCompiler {
         );
         self.emit_path_keys(&settled_items, line_number);
         if let Some(name_operand) = name_operand {
-            self.emit_write_by_name(name_operand, container_slot, line_number);
+            self.give_named_value(name_operand, container_slot, line_number);
         }
         self.give_result(result_slot, written_slot);
     }
@@ -6818,7 +6986,7 @@ impl BlockCompiler {
     ) {
         let (name_operand, compiled_items) = self.compile_key_list(base_target, key_items);
         let container_slot =
-            self.find_container_slot(base_target, name_operand, (line_number, true));
+            self.find_container_slot(base_target, name_operand, (line_number, true), false);
         let found_slot = self.allocate_temporary();
         self.emit_offset_read(
             CompiledValue {
@@ -6829,6 +6997,16 @@ impl BlockCompiler {
             (OffsetReadKind::FallbackCheck, line_number),
             found_slot,
         );
+        if name_operand.is_some() {
+            // The variable alone has its value again.
+            self.emit_instruction(
+                CodeInstruction::UnsetSlot {
+                    variable_slot: container_slot,
+                    keeps_room: false,
+                },
+                InstructionPlace::default(),
+            );
+        }
         let present_jump = self.emit_instruction(
             CodeInstruction::JumpIfPresent {
                 checked_slot: found_slot,
@@ -7095,6 +7273,7 @@ impl BlockCompiler {
                         name_operand: name_compiled.value_operand,
                         frame_index: self.current_frame_index,
                         is_quiet: true,
+                        is_taken: false,
                     },
                     create_place(line_number, [name_compiled.read_line, 0]),
                 );
@@ -7150,7 +7329,27 @@ impl BlockCompiler {
             Some(name_compiled) => name_compiled,
             None => self.compile_value(name_value),
         };
-        self.settle_name(name_compiled).value_operand
+        let name_operand = self.settle_name(name_compiled).value_operand;
+        // An array or NAN warns each time it is made a string, and the
+        // name is read twice: it is made one once, where it is first
+        // read, into a temporary value both reads use.
+        let may_warn = match name_operand {
+            ValueOperand::SlotValue(_) => true,
+            ValueOperand::ConstantValue(_) => false,
+            ValueOperand::ConstantItem(constant_index) => {
+                match self.constant_items.get(constant_index as usize) {
+                    Some(ScriptConstant::ArrayItems(_)) => true,
+                    Some(ScriptConstant::FloatNumber(float_value)) => float_value.is_nan(),
+                    _ => false,
+                }
+            }
+        };
+        if !may_warn {
+            return name_operand;
+        }
+        let settled_slot = self.allocate_temporary();
+        self.waiting_name_items.push((settled_slot, name_operand));
+        ValueOperand::SlotValue(settled_slot)
     }
 
     /// A variable's name, read now when it is a variable that may have no
@@ -7192,6 +7391,7 @@ impl BlockCompiler {
                 name_operand,
                 frame_index: self.current_frame_index,
                 is_quiet: false,
+                is_taken: false,
             },
             create_place(line_number, [0, 0]),
         );
@@ -7353,8 +7553,34 @@ fn is_same_constant(left_constant: &ScriptConstant, right_constant: &ScriptConst
         (ScriptConstant::FloatNumber(left_float), ScriptConstant::FloatNumber(right_float)) => {
             left_float.to_bits() == right_float.to_bits()
         }
+        // Two arrays written with a NAN in them are not one array: `===`
+        // tells them apart, as NAN is not equal to itself, where it finds
+        // one array identical to itself.
+        (ScriptConstant::ArrayItems(left_array), ScriptConstant::ArrayItems(right_array)) => {
+            left_array == right_array && !has_unequal_float(left_array.find_view())
+        }
         _ => left_constant == right_constant,
     }
+}
+
+/// Whether an array written in the script has a NAN in it, however deep.
+fn has_unequal_float(array_view: crate::array_blocks::ArrayView<'_>) -> bool {
+    let mut waiting_views = vec![array_view];
+    while let Some(walked_view) = waiting_views.pop() {
+        let mut next_place = 0;
+        while let Some(place_index) = walked_view.find_next_place(next_place) {
+            next_place = place_index + 1;
+            match walked_view
+                .find_place_value(place_index)
+                .map(|item_value| item_value.view_value())
+            {
+                Some(ValueView::FloatNumber(float_value)) if float_value.is_nan() => return true,
+                Some(ValueView::ArrayItems(inner_view)) => waiting_views.push(inner_view),
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Whether a side of `<left> . <right>` is an array written in the script.
@@ -7960,6 +8186,72 @@ pub fn replace_operand(
 pub struct WholeCast {
     pub target_slot: u32,
     pub whole_slot: u32,
+}
+
+/// A copy of an array that the two instructions after it change at one
+/// key and move to another variable, as where a function that gives back
+/// its changed parameter is called: `$own = $source; $own[key] = $stored;
+/// $kept = <$own, moved>`. The copy can then be written over the array
+/// `$kept` holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChangedCopy {
+    /// The slot the copy is made in and moved from.
+    pub own_slot: u32,
+    pub kept_slot: u32,
+    pub source_slot: u32,
+    /// A slot, or a whole number written in the script.
+    pub key_operand: ValueOperand,
+    pub stored_slot: u32,
+}
+
+/// The [`ChangedCopy`] that starts at `copy_index`, when `$kept` is none
+/// of the slots the three instructions read.
+pub fn find_changed_copy(
+    instruction_items: &[CodeInstruction],
+    copy_index: usize,
+) -> Option<ChangedCopy> {
+    let (
+        &CodeInstruction::CopyValue {
+            target_slot: own_slot,
+            source_operand: ValueOperand::SlotValue(source_slot),
+        },
+        &CodeInstruction::WriteOffset {
+            result_slot: NO_RESULT_SLOT,
+            container_slot,
+            key_operand,
+            stored_operand: StoredOperand::SlotValue(stored_slot),
+            is_moved: false,
+        },
+        &CodeInstruction::MoveValue {
+            target_slot: kept_slot,
+            source_slot: moved_slot,
+        },
+    ) = (
+        instruction_items.get(copy_index)?,
+        instruction_items.get(copy_index + 1)?,
+        instruction_items.get(copy_index + 2)?,
+    )
+    else {
+        return None;
+    };
+    let key_slot = match key_operand {
+        ValueOperand::SlotValue(key_slot) => Some(key_slot),
+        ValueOperand::ConstantValue(_) => None,
+        ValueOperand::ConstantItem(_) => return None,
+    };
+    let read_slots = [Some(source_slot), key_slot, Some(stored_slot)];
+    let is_apart = container_slot == own_slot
+        && moved_slot == own_slot
+        && kept_slot != own_slot
+        && !read_slots.contains(&Some(kept_slot))
+        && !read_slots.contains(&Some(own_slot));
+    is_apart.then_some(ChangedCopy {
+        own_slot,
+        kept_slot,
+        source_slot,
+        key_operand,
+        stored_slot,
+    })
 }
 
 /// The [`WholeCast`] at `text_index`: `(int) (string) $slot`, or `(int)`

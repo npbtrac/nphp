@@ -5,7 +5,7 @@ and 25 (#135) build on it. A story that must change it changes this
 document first, in its pull request, and gives what the change costs in
 time and memory.
 
-Built so far: strings (epics 13 and 17) and arrays (story 2). Each other
+Built so far: strings (epics 13 and 17) and arrays (stories 2 and 3). Each other
 part names the story that builds it.
 
 ## In short
@@ -87,20 +87,44 @@ One block:
 
 - **A list** has the keys 0, 1, 2, ... in order: an element's place is its
   key. A place whose element was taken out keeps no value (its type says
-  so), and the array stays a list, as in PHP.
+  so), and the array stays a list, as in PHP. A list is what PHP calls a
+  packed array, and nphp's arrays are lists exactly where PHP's are
+  packed, because a script can tell the two apart by the key
+  `$list[] = ...` takes:
+  - a list ends at its last element: when that one is taken out, the
+    places before it that hold nothing go with it, and the next key
+    stays;
+  - a value written by a key past the end makes the next key the one
+    after it, also when the list had a later key before
+    (`$t = [1, 2, 3]; unset($t[2]); unset($t[1]); $t[1] = 5; $t[] = 6;`
+    gives the keys 0, 1 and 2). A table keeps its largest key.
 - **A table** keeps the elements in the order they came. Its index gives a
   key's place: the hash picks where to look first, then the next ones in
   turn.
-- **A list becomes a table** when it gets a key that is a string, below 0,
-  or one so far past its next one that more than half of the places would
-  have no element. The values don't move
-  within the block, only the block grows.
+- **A list becomes a table** when it gets a key that is a string or below
+  0, the key of an element that was taken out of its middle (the order of
+  the keys would change), or a key too far past its end, by PHP's rule:
+  the list stays one for a key below the room PHP's own array has for it
+  (8 places, and twice as many each time the list outgrew it), and for
+  one below twice that room when more than half of it holds elements.
+  nphp's blocks have the room they need, not PHP's, so the room PHP has
+  is worked out: the next power of two from the places used, 8 at least.
+  When a list is made shorter, that number is kept in one byte of the
+  header that was spare (`key_marks`, as a power of two), for PHP's
+  array never gets smaller. A table never becomes a list again, but for
+  one with no element that is copied: PHP's copy of an array with no
+  element is a new array that keeps only the next key, and so is nphp's.
+  The values don't move within the block, only the block grows.
 - **Room** doubles when it runs out (4, 8, 16, ...). An array written in
   the code, or a copy, has just the room it needs. A block over 1 MiB
   grows where it is or is moved by Linux without a copy (`mremap`), as a
   long string does today. When half of the places used have no element,
   they are closed up, and the room is not made larger.
 - **An empty array** is one block that all share and nobody counts.
+- An array written in the code is a list when its keys make one in PHP
+  (`[0 => 'a', 1 => 'b']`, and `[5 => 'a']`, with five places that hold
+  nothing), and a table from its first element when one of its written
+  keys is a string that is no whole number.
 - An array written in the code, whose values are all written too, is a
   block in the program's constant data that is never counted. When its
   keys are all written and different and some values are not, up to 256
@@ -355,6 +379,40 @@ echo count($list), ' ', count($copy), "\n";   // 2 3
    room for 4 and a count of 1, puts its address in `$copy`, and writes 3
    at place 2.
 4. `$list` still has the first block: 2 elements.
+
+An array is copied only when two places really have it. Three places
+would have a use of it for no reason, and give it up before the write
+(`array_copies.php` and `share_arrays_until_a_write` fail when one
+doesn't):
+
+- `$$name[] = 3` works on a temporary value: the array is **moved** there
+  (`ReadByName` with `is_taken`), the variable has `[]` meanwhile, and
+  gets it back after the change. An error in between stops the script
+  today; when `try` comes, what catches it must find the array back in
+  the variable.
+- A short function that changes one element of its parameter and gives
+  it back (`$changed = change_copy($kept, $place, $value)`) has its body
+  copied where it is called, and what it gives back is **moved** to
+  `$changed`. From the second turn on, `$changed` holds the copy the
+  turn before made: when nothing else uses it and it has the keys of
+  `$kept` at the same places, the values of `$kept` and the new one are
+  written over its own, and no block is asked for or given back. A
+  string or an array among the values is shared and counted as in any
+  copy. What shares the earlier copy (`$seen[] = $changed`) keeps it:
+  the block is then not `$changed`'s alone, and a new one is made
+  (`changed_copies.php`).
+- `+` of two arrays gives the left one itself when the right one adds
+  nothing, with no copy, but for an array that holds `NAN` at its top:
+  PHP's sum is always a new array, and one with `NAN` in it is not equal
+  to the array it was made from, so nphp makes that copy
+  (`split_unequal_copy`, `nan_arrays.php`). An array written in the
+  script with `NAN` in it is never shared with another written the same
+  way, for the same reason.
+- Code from `eval` in a compiled program gets the arrays of the
+  variables it can reach moved to it, and gives them back when it ends,
+  also when it stops.
+- A compiled call by name (`$name($list)`, `call_user_func`) lets go of
+  the arrays it was given as soon as the call ends.
 
 ### `&`, then a write (epic 19, story 3)
 
