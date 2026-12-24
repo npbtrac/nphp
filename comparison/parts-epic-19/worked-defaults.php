@@ -1,8 +1,8 @@
 <?php
-// Default values worked out when the call needs them, a constant and an
-// array the function changes, in a loop of 1,000,000 turns. Not in
-// script-epic-19.php yet: it doesn't meet the goals of a part.
-// comparison/compare_parts.py measures it.
+// One part of script-epic-19.php alone, in its loop of 1,000,000 turns:
+// default values worked out when the call needs them, a constant and an
+// array the function changes. The numbers are in
+// dev-docs/08-benchmarks.md; comparison/compare_parts.py measures them.
 const BASE_NUMBER = 7;
 $worked_total = 0;
 $worked_check = 0;
