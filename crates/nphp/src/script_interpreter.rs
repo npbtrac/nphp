@@ -11452,11 +11452,11 @@ impl<'run> ScriptInterpreter<'run> {
             && let given_cells = &mut self.slot_cells
                 [argument_slot as usize..(argument_slot + argument_count) as usize]
             && let [ScriptValue::ArrayItems(_), other_cells @ ..] = &given_cells[..]
-            && match other_cells {
-                [] | [ScriptValue::IntegerNumber(_)] => true,
-                [ScriptValue::IntegerNumber(_), ScriptValue::TextString(_)] => true,
-                _ => false,
-            }
+            && matches!(
+                other_cells,
+                [] | [ScriptValue::IntegerNumber(_)]
+                    | [ScriptValue::IntegerNumber(_), ScriptValue::TextString(_)]
+            )
         {
             let mut plain_values = [const { ScriptValue::NoValue }; 3];
             for (plain_value, given_cell) in plain_values.iter_mut().zip(given_cells) {

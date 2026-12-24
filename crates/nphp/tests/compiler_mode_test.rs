@@ -884,7 +884,18 @@ fn keep_eval_program() {
         // 1,463 KiB: the story's code adds 57 KiB to it, the maps by
         // name that are no tree maps any more take 59 KiB away, and
         // failures that are no longer printed with `{:?}` 17 KiB.
-        program_size < 1_968 * 1024,
+        // 2,216 KiB after story 6: its piece is 1,656 KiB and the piece
+        // of names 317 KiB (258 before). `$GLOBALS` by key, `compact`,
+        // `extract`, `get_defined_vars` and the functions that list
+        // what is declared add 229 KiB, and their quick ways 28 KiB.
+        // The file is no longer what the program holds: the story lays
+        // what is seldom read (the names of all of PHP's functions,
+        // constants and settings) apart from what is read, and
+        // `script-epic-15.php`'s program holds 1,400 KiB with it where
+        // story 5's held 1,760 KiB (PHP: 24,400 KiB), measured on one
+        // machine the same day. The comparison with PHP checks that
+        // memory; this limit keeps the file from growing unseen.
+        program_size < 2_224 * 1024,
         "the file is {program_size} bytes"
     );
 }
@@ -961,7 +972,10 @@ fn keep_small_program() {
         // one array in another and in a call (`...`), and what PHP says
         // of a list taken apart from a value that is no array (5 KB;
         // 235.2 KB in all), of which this script runs none either.
-        program_bytes.len() < 236 * 1024,
+        // Story 6 adds `$GLOBALS` by key and the list of the included
+        // files kept for the next call (2.2 KB; 237.4 KB in all), of
+        // which this script runs none.
+        program_bytes.len() < 238 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -1007,8 +1021,11 @@ fn keep_small_program() {
         // the rounds before it, then 2.8 KB; 374.4 KB in all): address
         // space again, of pages this script never reads. Epic 18, story
         // 4 adds its code named above (377.4 KB in all), the same way,
-        // and so does story 5 (5 KB; 382.4 KB in all).
-        memory_total < 383 * 1024,
+        // and so does story 5 (5 KB; 382.4 KB in all). Story 6 adds
+        // its code named above and 416 bytes of the program's own
+        // state, for the variables found by a name and the list of
+        // the included files (2.6 KB; 385.0 KB in all).
+        memory_total < 386 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }
