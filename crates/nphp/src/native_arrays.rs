@@ -1126,7 +1126,10 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         let ready_label = assembler.create_label();
         assembler.emit_load_memory(RCX_REGISTER, tag_field);
-        assembler.emit_register_operation(TEST_OPCODE, RCX_REGISTER, RCX_REGISTER);
+        // A slot a call's frame starts with has a type only in its first
+        // byte, until a value is written.
+        const _: () = assert!(UNSET_TAG == 0);
+        assembler.emit_bytes(&[0x84, 0xC9]); // test cl, cl
         assembler.emit_jump_if(EQUAL_CONDITION, general_label);
         assembler.emit_load_memory(RAX_REGISTER, value_field);
         if !is_moved {
