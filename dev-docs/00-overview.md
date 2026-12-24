@@ -710,6 +710,9 @@ listed here, and in the pull request that changes it:
 | The room of a list given `[]` (`$list = []`) or, since epic 19, a list of up to 8 values written in the script (`$list = [1, 2]`), the room of such a list in a variable of a function whose body is copied into its caller (an array default the body adds to) from one call to the next, and the array a variable holds when the same array written in the script is given to it again (`$pair = [$first, $second]`; since improvement 18.1), or when a copy of another array changed at one key is (`$changed = change_copy($kept, $place, $value)` with a short function that writes one element of its parameter and gives it back, or the same three steps written out; since story 3 of epic 18) | both modes (`array_blocks.rs`: `empty_list`, `refill_list`, `find_refilled_items`; `number_steps.rs`: `write_changed_copy`; `nphp_write_changed_copy` in the runtime) | nothing more than the variable held: a list's room for at most 64 values (1,056 bytes) stays the variable's while it is empty, where PHP gives it back; an array written again is the same block | at each such statement: only for an array nothing else uses: its values are taken out, those of a copied body when the body ends as in PHP, and new ones written as the script says; and for one written again only when it has the very keys of the one written (or of the array copied), at the same places, with none added or taken out, and for a changed copy only when the key changed is one of them; else a new array is made as before |
 | The place of the element last found by a key in a table: a whole number (`$totals[$number]` where the array is no list; since improvement 18.1's second round), in interpreter mode a string written in the script (`$item['name']`; since improvement 18.2), or a string worked out when the script runs (`$labels['k' . $number]`; since improvement 18.2's eighth round) | both modes (`array_blocks.rs`: `find_table_place`, `find_known_place`, `find_text_hint`, `find_number_hints`; a compiled program's own code tries a whole number's before any call, `native_arrays.rs`: `emit_hint_search`, since improvement 18.2, and its runtime a string's with no call inside, `find_hinted_text`, since improvement 18.2's ninth round) | 2,048 places of 2 bytes (256 of 4 bytes until improvement 18.2's fifth round, 64 until its second), by the key (a string's length and its first or last bytes, or its hash) and the array's address: 4 KiB, in a compiled program's fixed memory; the three kinds of keys share the places | at each lookup: the place is used only when it is within the array, holds an element, and that element's key is the one asked for; any other lookup searches the table and writes the place it finds, as a key put in the table does. Never emptied: a place that is wrong is just not used |
 | The first block of an array of one element that was let go of, for the next array made with one element (`$new['a']['b'][] = $item`; since improvement 18.2's fifth round) | both modes (`array_blocks.rs`: `keep_first_block`, `insert_first`, `take_kept_table`; since improvement 18.2's eighth round also where an array is written with its one key, `['name' => $value]`, and in the arrays a compiled program makes on the way to an element) | 9 blocks at most: one list's (96 bytes) and eight tables' by their key's hash (152 bytes each), 1.3 KiB for a thread or a program, counted in the script's memory; a table whose key is a string longer than 32 bytes is not kept | at each array made with one element: the block is taken only when its key is the one asked for (the same number, or a string of the same bytes), and is written again as a new array; a block is given back when another takes its place |
+| The variable each key of `extract`'s array was last found for (`extract($row)`, `extract($row, EXTR_PREFIX_ALL, 'new')`; since epic 18, story 6), and in interpreter mode the script's variable a name worked out for `$GLOBALS[$name]` was last found for | both modes (`scope_rules.rs`: `find_hinted_place`; `script_interpreter.rs`: `find_global_slot`) | nothing more: they are among the 2,048 places of 2 bytes of the row above, by where the key's bytes and the prefix's are in memory, the scope and the prefix's length (`extract`), or by the name's length and its first and last bytes (`$GLOBALS[$name]`) | at each element and each read or write: the place is only tried, and the variable's name is compared with the key (after the prefix and `_`), or with the name; a place that is not right changes nothing, the name is looked for as before and its place kept |
+| The array `get_defined_vars()` gives in a function that names its variables where they are written (since epic 18, story 6): its keys, the names, in the order PHP gives them | both modes (`script_bytecode.rs`: `find_name_template`), a constant of the program beside the arrays written in the script | one array of the names for each such function that calls `get_defined_vars()`, with no values | never: a function's names are written in its code; a call copies the array and puts each variable's value in its place, and takes the long way when a variable has no value or one was made by name |
+| The list `get_included_files()` and `get_required_files()` gave last (since epic 18, story 6) | both modes (`SharedWorld::list_file_array`; `runtime/included_files.rs`: `list_included_files`, the field `FILE_LIST_ADDRESS`) | one array with the paths of the files included, for the run; counted in the script's memory | at each call: given again only while as many files are included as when it was made; one more file makes the next call list them anew. A script that changes the array it was given copies it first, as with any array two places hold |
 | Where the values given by name go in the function a call by a worked-out name called last (`$name(size: 3)`, `call_user_func('scale', size: 3)`; since epic 19) | interpreter mode (`script_interpreter.rs`: `place_named_values`) | one function for each such call in the script, 16 bytes | at each call: used only when the call is of the same function, with as many values without a name; a function's parameters never change while the script runs, and which function the name means is looked for each time |
 | The names and paths of each place with `eval` | a compiled program that uses `eval` (`eval_glue.rs`) | a small table for each place | never: they don't change while it runs |
 | The code `eval` read, by its text, its place (file and line) and the variables of the scope that runs it (since improvement 15.1) | both modes (`eval_code_store.rs`) | at most 512 KiB (1.5 MiB in a compiled program until improvement 15.2's fifth round), from at most 64 places, and no text longer than 4,096 bytes; texts of one place that differ only in whole numbers share one set of instructions and keep their text and their numbers, which are written into it before it runs, so the 2,002 texts of `script-epic-15.php` take about 250 KiB as the store counts them; when it is full, one newcomer in 16 takes the place of the code of another text | never: the same text at the same place is the same code (an `eval` inside itself with other numbers is read again); its functions are declared, and its messages given, each time it runs |
@@ -1254,7 +1257,22 @@ What makes finding by name fast (improvement 15.1):
   bytes at a time, its length spread over all its bits; the hash table
   takes a name's place from the hash's highest bits, which every byte of
   the name reaches (in its lowest, `LIMIT_1` and `LIMIT_2` would share
-  one);
+  one); since epic 18, story 6, a frame's table of names has its
+  entries in the order of the slots, 16 bytes each (where the name is,
+  its length with a mark for a name that is no plain one, its slot and
+  half its hash), and after them an index of at least twice as many
+  places of 4 bytes, each the number of an entry: a name is found at the
+  place its hash gives or one after, with no walk of the names, and the
+  variable in a slot is known without a search, which is what `extract`
+  tries first (8 bytes more a name than before, and the index, for each
+  frame that finds its variables by name);
+- a compiled function's frame is cleared before it runs: the type of
+  each cell, a byte, is written with one instruction a cell up to 16
+  cells, and in a loop of four cells a turn past that (until epic 18,
+  story 6, the processor's own repeated store cleared every byte of a
+  larger frame, which took it about 50 nanoseconds a call to start);
+  the runtime reads a cell as its two words, never as one read of 16
+  bytes, which would wait for the two writes that made it;
 - `eval`'s interpreter ends where it is, with no copy of it first;
 - the code `eval` read is kept by its text, place and scope
   (`eval_code_store.rs`), within a limit of memory, and pieces read at
@@ -1714,7 +1732,13 @@ again over a long list in a loop; story 4: `array_walks.php` and
 has just written, `known_arrays.php`, `built_arrays.php` and
 `listed_values.php`; story 6: `globals_by_key.php`,
 `scope_functions.php`, `listing_functions.php` and
-`epic_18_everywhere.php`), default values
+`epic_18_everywhere.php`, and for its quick ways
+`listed_run_functions.php`, `named_array_values.php`,
+`known_global_arrays.php`, `compact_known_names.php`,
+`defined_variable_lists.php`, `counted_variable_lists.php`,
+`extract_named_slots.php`, `kept_file_lists.php`,
+`global_named_keys.php` and, for the frames a compiled program clears
+in a loop, `large_function_frames.php`), default values
 and arguments given by name (epic 19, story 1: `default_values.php`; of
 functions declared only in some runs: `conditional_defaults.php` and
 `chosen_functions.php`; of calls whose body is copied:

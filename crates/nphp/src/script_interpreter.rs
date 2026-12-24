@@ -1590,6 +1590,7 @@ impl SharedWorld {
     }
 
     /// The paths of the files included, in order.
+    #[cfg_attr(not(nphp_runtime), allow(dead_code))]
     pub(crate) fn list_included_files(&self) -> Vec<Box<[u8]>> {
         self.included_store.list_paths()
     }
