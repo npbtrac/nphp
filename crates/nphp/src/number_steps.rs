@@ -14,12 +14,12 @@ use super::{
     change_path_quickly, compare_joined_parts, compare_joined_text, compare_present_cells,
     compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
     count_slot_items, create_jump_mask, create_number_item, create_number_value, divide_number,
-    find_slot_append, format_integer, give_written_item, is_jump_taken, join_known_parts,
-    join_number_into, read_character_into, read_character_of, read_digit_text, read_joined_item,
-    read_known_item, read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly,
-    read_slot_item, read_whole_value, remove_quick_number, run_item_quickly, store_keyed_number,
-    take_remainder, unset_slot_value, write_joined_text, write_keyed_item, write_known_character,
-    write_known_item, write_nearby_keyed, write_nearby_known,
+    find_plain_key, find_slot_append, format_integer, give_written_item, is_jump_taken,
+    join_known_parts, join_number_into, read_character_into, read_character_of, read_digit_text,
+    read_joined_item, read_known_item, read_nearby_keyed, read_nearby_known, read_path_at,
+    read_path_quickly, read_slot_item, read_whole_value, remove_quick_number, run_item_quickly,
+    store_keyed_number, take_remainder, unset_slot_value, write_joined_text, write_keyed_item,
+    write_known_character, write_known_item, write_nearby_keyed, write_nearby_known,
 };
 use crate::php_messages::NoticeList;
 use crate::script_bytecode::WholeCast;
@@ -613,6 +613,21 @@ enum NumberStep {
         added_number: i32,
         right_number: i64,
     },
+    /// [`NumberStep::CopySlot`] of an array into `own_slot`, which the two
+    /// steps after it change (`$own[$key] = $stored`) and move to
+    /// `kept_slot`, as where a function that gives back its changed
+    /// parameter is called: the changed copy is written over the array
+    /// `kept_slot` holds ([`write_changed_copy`]), then on past the three
+    /// steps; as the copy alone where it can't be.
+    CopyChanged {
+        own_slot: u16,
+        source_slot: u16,
+        kept_slot: u16,
+        /// [`NO_READ_SLOT`] for the whole number `key_number`.
+        key_slot: u16,
+        stored_slot: u16,
+        key_number: i32,
+    },
     /// The first is a copy, which goes on at the addition: at `add_index`.
     CopyThenAdd {
         first_target: u16,
@@ -1202,6 +1217,134 @@ fn refill_slot_array(
         ScriptValue::ArrayItems(kept_array),
     ));
     is_refilled
+}
+
+/// The step for a copy of `$source` into `own_slot` that the two steps
+/// after it change at one key and move to another variable, which is
+/// none of those the three read: [`NumberStep::CopyChanged`].
+fn find_changed_copy(
+    step_items: &[RunInstruction],
+    step_index: usize,
+    (own_slot, source_slot): (u16, u16),
+) -> Option<NumberStep> {
+    let (
+        &RunInstruction::WriteCharacter {
+            container_slot,
+            character_key,
+            stored_operand: StoredOperand::SlotValue(stored_slot),
+            is_moved: false,
+        },
+        &RunInstruction::ItemStep(CodeInstruction::MoveValue {
+            target_slot: kept_slot,
+            source_slot: moved_slot,
+        }),
+    ) = (
+        step_items.get(step_index + 1)?,
+        step_items.get(step_index + 2)?,
+    )
+    else {
+        return None;
+    };
+    let (key_slot, key_number) = match character_key {
+        CharacterKey::SlotKey(key_slot) => {
+            let [key_slot] = find_slots([key_slot])?;
+            (key_slot != NO_READ_SLOT).then_some((key_slot, 0))?
+        }
+        CharacterKey::NumberKey(key_number) => (NO_READ_SLOT, i32::try_from(key_number).ok()?),
+    };
+    let [kept_slot, stored_slot] = find_slots([kept_slot, stored_slot])?;
+    let is_apart = container_slot == u32::from(own_slot)
+        && moved_slot == u32::from(own_slot)
+        && ![own_slot, source_slot, key_slot, stored_slot].contains(&kept_slot)
+        && ![source_slot, key_slot, stored_slot].contains(&own_slot);
+    is_apart.then_some(NumberStep::CopyChanged {
+        own_slot,
+        source_slot,
+        kept_slot,
+        key_slot,
+        stored_slot,
+        key_number,
+    })
+}
+
+/// `$kept = <$source with $stored at $key>`, written over the array
+/// `$kept` holds: when nothing else uses that array and it has the keys
+/// of `$source` at the same places and no other (as after an earlier
+/// turn of the same statement), and `$key` is one of them. No block is
+/// asked for and none given back. `false`, with nothing done, for
+/// anything else: the copy, the write and the move then run as they are.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn write_changed_copy(
+    slot_cells: &mut [ScriptValue],
+    [kept_slot, source_slot, key_slot, stored_slot]: [u16; 4],
+    key_number: i32,
+) -> bool {
+    // Out of its slot while the others are read: none of them is this one.
+    let Some(kept_cell) = slot_cells.get_mut(usize::from(kept_slot)) else {
+        return false;
+    };
+    let ScriptValue::ArrayItems(_) = kept_cell else {
+        return false;
+    };
+    let ScriptValue::ArrayItems(mut kept_array) =
+        core::mem::replace(kept_cell, ScriptValue::NoValue)
+    else {
+        unreachable!("an array, as above");
+    };
+    let is_written = (|| {
+        let (Some(ScriptValue::ArrayItems(source_array)), Some(stored_cell)) = (
+            slot_cells.get(usize::from(source_slot)),
+            slot_cells.get(usize::from(stored_slot)),
+        ) else {
+            return false;
+        };
+        let array_key = if key_slot == NO_READ_SLOT {
+            Some(crate::array_blocks::ArrayKey::WholeNumber(i64::from(
+                key_number,
+            )))
+        } else {
+            slot_cells
+                .get(usize::from(key_slot))
+                .and_then(find_plain_key)
+        };
+        // A variable with no value gives PHP's warning.
+        if matches!(stored_cell, ScriptValue::NoValue) {
+            return false;
+        }
+        let source_view = source_array.find_view();
+        // A key the array has not is a new element, and one that is not a
+        // whole number or a plain string may give a message.
+        let Some(changed_place) =
+            array_key.and_then(|array_key| source_view.find_key_place(array_key))
+        else {
+            return false;
+        };
+        let Some(kept_items) = kept_array.find_refilled_items(source_view) else {
+            return false;
+        };
+        // As many places in both, each with a value.
+        for (kept_item, source_item) in kept_items.iter_mut().zip(source_view.read_place_items()) {
+            write_value_over(kept_item, source_item);
+        }
+        if let Some(changed_item) = kept_items.get_mut(changed_place) {
+            write_value_over(changed_item, stored_cell);
+        }
+        true
+    })();
+    slot_cells[usize::from(kept_slot)] = ScriptValue::ArrayItems(kept_array);
+    is_written
+}
+
+/// Code from `eval` in a compiled program copies and changes the long
+/// way.
+#[cfg(nphp_runtime)]
+fn write_changed_copy(
+    _slot_cells: &mut [ScriptValue],
+    _slot_items: [u16; 4],
+    _key_number: i32,
+) -> bool {
+    false
 }
 
 /// A copy of `new_value` over `held_value`: a whole number over a whole
@@ -2092,6 +2235,11 @@ fn find_number_step(
             source_slot,
         } => {
             let [target_slot, source_slot] = find_slots([target_slot, source_slot])?;
+            if let Some(changed_step) =
+                find_changed_copy(step_items, step_index, (target_slot, source_slot))
+            {
+                return Some(changed_step);
+            }
             NumberStep::CopySlot {
                 target_slot,
                 source_slot,
@@ -2402,6 +2550,7 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
         NumberStep::CompareText
             | NumberStep::RunItem
             | NumberStep::RefillArray { .. }
+            | NumberStep::CopyChanged { .. }
             | NumberStep::FillPlace { .. }
             | NumberStep::AppendSlot { .. }
             | NumberStep::ReadKnownItem { .. }
@@ -5764,6 +5913,32 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     }
                 }
                 step_index = next_index as usize;
+                go_on!();
+            }
+            NumberStep::CopyChanged {
+                own_slot,
+                source_slot,
+                kept_slot,
+                key_slot,
+                stored_slot,
+                key_number,
+            } if IS_WIDE => {
+                if write_changed_copy(
+                    slot_cells,
+                    [kept_slot, source_slot, key_slot, stored_slot],
+                    key_number,
+                ) {
+                    // As the move leaves it: with no value.
+                    if let Some(own_cell) = slot_cells.get_mut(usize::from(own_slot))
+                        && !matches!(own_cell, ScriptValue::NoValue)
+                    {
+                        *own_cell = ScriptValue::NoValue;
+                    }
+                    step_index += 3;
+                } else {
+                    unwrap_number!(copy_other_value(slot_cells, own_slot, source_slot));
+                    step_index += 1;
+                }
                 go_on!();
             }
             NumberStep::KeepConstant {

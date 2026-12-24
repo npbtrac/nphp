@@ -394,9 +394,23 @@ pub fn allocate_bytes(byte_count: usize) -> *mut u8 {
     block_address
 }
 
-/// Memory of [`allocate_bytes`] made larger, with its bytes; null, with
-/// the memory as it was, past the limit.
+/// Memory of [`allocate_bytes`] made larger or smaller, with its bytes;
+/// null, with the memory as it was, past the limit.
 pub fn resize_bytes(block_address: *mut u8, old_count: usize, new_count: usize) -> *mut u8 {
+    if new_count < old_count {
+        // A block's size says which blocks it is kept with once it is
+        // free: a smaller one is another block.
+        let new_address = allocate_bytes(new_count);
+        if !new_address.is_null() {
+            // Safety: both blocks have `new_count` bytes at least, and
+            // the old one is the array's own, used no more.
+            unsafe {
+                core::ptr::copy_nonoverlapping(block_address, new_address, new_count);
+                release_bytes(block_address, old_count);
+            }
+        }
+        return new_address;
+    }
     let heap_state = find_heap_state();
     let added_count = (new_count - old_count) as u64;
     if added_count > MAX_TEXT_TOTAL - heap_state.live_bytes
