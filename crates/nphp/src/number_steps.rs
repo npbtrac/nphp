@@ -13,13 +13,13 @@ use super::{
     append_known_part, append_number, append_number_turns, cast_to_list, change_path_at,
     change_path_quickly, compare_joined_parts, compare_joined_text, compare_present_cells,
     compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
-    count_slot_items, create_jump_mask, create_number_value, divide_number, find_slot_append,
-    format_integer, give_written_item, is_jump_taken, join_known_parts, join_number_into,
-    read_character_into, read_character_of, read_digit_text, read_joined_item, read_known_item,
-    read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly, read_slot_item,
-    read_whole_value, remove_quick_number, run_item_quickly, store_keyed_number, take_remainder,
-    unset_slot_value, write_joined_text, write_keyed_item, write_known_character, write_known_item,
-    write_nearby_keyed, write_nearby_known,
+    count_slot_items, create_jump_mask, create_number_item, create_number_value, divide_number,
+    find_slot_append, format_integer, give_written_item, is_jump_taken, join_known_parts,
+    join_number_into, read_character_into, read_character_of, read_digit_text, read_joined_item,
+    read_known_item, read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly,
+    read_slot_item, read_whole_value, remove_quick_number, run_item_quickly, store_keyed_number,
+    take_remainder, unset_slot_value, write_joined_text, write_keyed_item, write_known_character,
+    write_known_item, write_nearby_keyed, write_nearby_known,
 };
 use crate::php_messages::NoticeList;
 use crate::script_bytecode::WholeCast;
@@ -209,6 +209,32 @@ enum NumberStep {
     CountSlot {
         target_slot: u16,
         source_slot: u16,
+    },
+    /// Two steps in one: [`NumberStep::CountSlot`] into `first_target`,
+    /// then `$second_target = $second_left + $first_target`.
+    CountThenAdd {
+        first_target: u16,
+        source_slot: u16,
+        second_target: u16,
+        second_left: u16,
+    },
+    /// Two steps in one: a list written in the script into
+    /// `$container`, then `$container[] = $source` of a whole number
+    /// ([`refill_then_append`]).
+    RefillAppend {
+        container_slot: u16,
+        source_slot: u16,
+        constant_index: u32,
+    },
+    /// A default value kept from an earlier call
+    /// ([`RunInstruction::FillKeptSlot`]), then on at `kept_index`; at
+    /// `missing_index` where it is still to be worked out. Both are
+    /// further on.
+    TakeDefault {
+        target_slot: u16,
+        cache_index: u32,
+        kept_index: u32,
+        missing_index: u32,
     },
     /// `target = count(<value>)` of a value made for it alone, which the
     /// step lets go of.
@@ -1227,10 +1253,6 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
             | RunInstruction::ArithmeticConstant { .. }
             | RunInstruction::JumpJoinedText { .. }
             | RunInstruction::JumpTwice { .. }
-            | RunInstruction::FillKeptSlot {
-                is_left_out: true,
-                ..
-            }
             | RunInstruction::GeneralStep(CodeInstruction::KeepDefault { .. })
             | RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray { .. })
             | RunInstruction::JumpLoopEnd {
@@ -1640,6 +1662,17 @@ fn find_number_step(
         } => NumberStep::TakeCached {
             target_slot: find_slots([target_slot])?[0],
             cache_index,
+        },
+        RunInstruction::FillKeptSlot {
+            parameter_slot,
+            cache_index,
+            is_left_out: true,
+            target_index,
+        } if target_index as usize > step_index => NumberStep::TakeDefault {
+            target_slot: find_slots([parameter_slot])?[0],
+            cache_index,
+            kept_index: find_index(target_index),
+            missing_index: next_index,
         },
         RunInstruction::JumpIfPresent {
             checked_slot,
@@ -2381,6 +2414,7 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
             | NumberStep::CountSlot { .. }
             | NumberStep::CountMoved { .. }
             | NumberStep::CountCached { .. }
+            | NumberStep::TakeDefault { .. }
             | NumberStep::CastToList { .. }
             | NumberStep::PathKey { .. }
             | NumberStep::CopyWholePast { .. }
@@ -2837,6 +2871,39 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                     }
                 }
                 _ => return None,
+            }
+        }
+        NumberStep::KeepConstant {
+            target_slot,
+            constant_index,
+            next_index: append_index,
+        } => match *number_steps.get(next_index)? {
+            NumberStep::AppendSlot {
+                container_slot,
+                stored_operand: StoredOperand::SlotValue(source_slot),
+                ..
+            } if append_index as usize == next_index
+                && container_slot == target_slot
+                && source_slot != u32::from(target_slot) =>
+            {
+                NumberStep::RefillAppend {
+                    container_slot,
+                    source_slot: find_slots([source_slot])?[0],
+                    constant_index,
+                }
+            }
+            _ => return None,
+        },
+        NumberStep::CountSlot {
+            target_slot: first_target,
+            source_slot,
+        } => {
+            let (second_target, second_left) = find_addition(next_index, first_target)?;
+            NumberStep::CountThenAdd {
+                first_target,
+                source_slot,
+                second_target,
+                second_left,
             }
         }
         NumberStep::TakeCached {
@@ -3869,22 +3936,6 @@ fn run_aside_step(
             copy_constant_into(slot_cells, constant_values, target_slot, constant_index);
             return (next_index as usize).checked_sub(aside_source.first_index);
         }
-        // A default value kept from an earlier call, or the steps that
-        // work it out.
-        RunInstruction::FillKeptSlot {
-            parameter_slot,
-            cache_index,
-            is_left_out: true,
-            target_index,
-        } => {
-            let is_kept = take_cached(
-                slot_cells,
-                aside_source.cached_items,
-                u16::try_from(parameter_slot).ok()?,
-                cache_index,
-            );
-            (is_kept, target_index as usize, own_index + 1)
-        }
         RunInstruction::GeneralStep(CodeInstruction::JumpUnlessArray {
             checked_slot,
             target_index,
@@ -4356,6 +4407,32 @@ fn join_step_parts(
             .get(..usize::from(*part_count))
             .unwrap_or_default(),
     )
+}
+
+/// [`NumberStep::RefillAppend`]: how many steps it did, the one of the
+/// list alone (1) or both, with the key of the second (3); 0, with
+/// nothing done, where the container has no list of its own for the values.
+#[inline(never)]
+fn refill_then_append(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    [container_slot, source_slot]: [u16; 2],
+    constant_index: u32,
+) -> usize {
+    let added_item = match slot_cells.get(usize::from(source_slot)) {
+        Some(&ScriptValue::IntegerNumber(source_number)) => Some(create_number_item(source_number)),
+        _ => None,
+    };
+    let (Some(ScriptValue::ArrayItems(held_array)), Some(ScriptValue::ArrayItems(written_array))) = (
+        slot_cells.get_mut(usize::from(container_slot)),
+        constant_values.get(constant_index as usize),
+    ) else {
+        return 0;
+    };
+    match held_array.refill_then_add(written_array.find_view(), added_item) {
+        2 => 3,
+        done_count => done_count,
+    }
 }
 
 /// [`unset_slot_value`], out of the loop.
@@ -6374,6 +6451,60 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     break;
                 };
                 write_whole!(target_slot, array_value.find_view().count_elements() as i64);
+            }
+            NumberStep::CountThenAdd {
+                first_target,
+                source_slot,
+                second_target,
+                second_left,
+            } if IS_WIDE => {
+                let Some(ScriptValue::ArrayItems(array_value)) =
+                    slot_cells.get(usize::from(source_slot))
+                else {
+                    break;
+                };
+                let found_count = array_value.find_view().count_elements() as i64;
+                write_whole!(first_target, found_count);
+                add_then!(found_count, second_target, second_left, step_index + 1);
+            }
+            NumberStep::RefillAppend {
+                container_slot,
+                source_slot,
+                constant_index,
+            } if IS_WIDE => {
+                match refill_then_append(
+                    slot_cells,
+                    aside_source.constant_values,
+                    [container_slot, source_slot],
+                    constant_index,
+                ) {
+                    0 => run_aside!(),
+                    done_count => {
+                        step_index += done_count;
+                        go_on!();
+                    }
+                }
+            }
+            NumberStep::TakeDefault {
+                target_slot,
+                cache_index,
+                kept_index,
+                missing_index,
+            } if IS_WIDE => {
+                if let Some(&Some(ScriptValue::IntegerNumber(kept_number))) =
+                    aside_source.cached_items.get(cache_index as usize)
+                {
+                    write_whole!(target_slot, kept_number);
+                    step_index = kept_index as usize;
+                    go_on!();
+                }
+                let is_kept = take_cached(
+                    slot_cells,
+                    aside_source.cached_items,
+                    target_slot,
+                    cache_index,
+                );
+                go_to_either!(is_kept, kept_index, missing_index)
             }
             NumberStep::CountMoved {
                 target_slot,

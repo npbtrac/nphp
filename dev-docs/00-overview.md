@@ -938,6 +938,10 @@ What makes calls cheaper since improvement 14.2:
   script goes into the room of the list a slot holds, and a copied body's
   list is emptied at its end, with no call of the runtime
   (`emit_list_refill`, since epic 19);
+- in interpreter mode, the loop of steps takes a kept default value
+  itself (`TakeDefault`), fills a list and adds to it in one step
+  (`RefillAppend`), and adds what `count` gives in one (`CountThenAdd`;
+  since epic 19);
 - in interpreter mode, the usual call that is not copied (a function
   that calls itself) takes a frame kept from an earlier call and enters
   it in a few steps (`start_slot_call`), with values from slots or

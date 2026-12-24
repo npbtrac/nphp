@@ -1733,34 +1733,63 @@ impl ArrayValue {
     /// values.
     #[inline(always)]
     pub fn refill_list(&mut self, written_view: ArrayView<'_>) -> bool {
-        let written_header = written_view.find_header();
-        let written_count = written_header.used_count;
+        self.refill_then_add(written_view, None) != 0
+    }
+
+    /// [`Self::refill_list`], then `$list[] = <item>` where the list has
+    /// room for that one too: how many of the two are done.
+    #[inline(always)]
+    pub fn refill_then_add(
+        &mut self,
+        written_view: ArrayView<'_>,
+        added_item: Option<ItemValue>,
+    ) -> usize {
+        let written_count = written_view.find_header().used_count;
+        let room_count = self.find_view().find_header().room_count;
         if written_count > MOST_REFILLED_VALUES
-            || !written_view.is_plain_list()
-            || self.find_view().find_header().room_count < written_count
+            || !written_view.is_list()
+            || room_count < written_count
             || !self.empty_list()
         {
-            return false;
+            return 0;
         }
-        if written_count == 0 {
-            return true;
+        // Nothing changes an array written in the script.
+        debug_assert!(written_count == 0 || written_view.is_plain_list());
+        if written_count == 0 && added_item.is_none() {
+            return 1;
         }
         // Safety: the header of an array of its own, which has no place
-        // used and room for as many as the other array has.
+        // used and room for as many as are written.
         unsafe {
             let (item_start, written_start) =
                 (self.find_view().find_items(), written_view.find_items());
             for place_index in 0..written_count as usize {
-                item_start
-                    .add(place_index)
-                    .write((*written_start.add(place_index)).clone());
+                let (new_item, written_item) =
+                    (item_start.add(place_index), written_start.add(place_index));
+                if (*written_item).is_block() {
+                    new_item.write((*written_item).clone());
+                } else {
+                    // A plain value is its bytes.
+                    new_item.copy_from_nonoverlapping(written_item, 1);
+                }
             }
-            let array_header = self.header_address.as_ptr();
-            (*array_header).element_count = written_count;
-            (*array_header).used_count = written_count;
-            (*array_header).next_key = written_header.next_key;
+            let mut new_count = written_count;
+            let mut done_count = 1;
+            if let Some(added_item) = added_item
+                && written_count < room_count
+            {
+                item_start.add(written_count as usize).write(added_item);
+                new_count += 1;
+                done_count = 2;
+            }
+            if new_count != 0 {
+                let array_header = self.header_address.as_ptr();
+                (*array_header).element_count = new_count;
+                (*array_header).used_count = new_count;
+                (*array_header).next_key = i64::from(new_count);
+            }
+            done_count
         }
-        true
     }
 
     /// Makes a list nothing else uses the list of `item_value` alone, in
