@@ -2151,15 +2151,48 @@ both modes. One part is not, as on main, and stays listed as missed:
 as on main; its limits are checked in CI, whose PHP takes far longer
 for it.
 
-**Interpreter mode holds about 240 KiB more than main's build** for
-any script: an empty one 1,720 KiB here against 1,480 to 1,520 KiB with
-main's build, and the parts 2,200 to 2,420 KiB against 2,080 to 2,140.
-That came with story 5 brought up to date (1,768 KiB before this work).
+**The build that is pushed**, measured again the same day (10 rounds):
+it has main merged in once more (epic 34, stories 1 and 2), `(int)` back
+among the steps of the loop of numbers (story 5 had made it a step of
+arrays, which leaves that loop for a number with a fraction:
+`value-casts.php` took 76% of PHP's time interpreted, and takes 35.4%
+again, 85.2 ms of 241; `whole_casts_in_loops.php` holds what PHP
+prints), and the maps described below.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `arrays-apart.php` | 264 ms, 24,292 KiB | 97.9 ms (37.1%), 2,172 KiB (8.9%) | 36.9 ms (14.0%), 308 KiB (1.3%) |
+| `array-spreads.php` | 238 ms, 24,328 KiB | 91.9 ms (38.7%), 2,106 KiB (8.7%) | 27.6 ms (11.6%), 300 KiB (1.2%) |
+| `rest-arguments.php` | 227 ms, 24,392 KiB | 79.8 ms (35.2%), 2,312 KiB (9.5%) | 29.1 ms (12.8%), 436 KiB (1.8%) |
+| `array-copies.php` | 158 ms, 24,350 KiB | 57.8 ms (36.6%), 2,100 KiB (8.6%) | 31.6 ms (20.0%), 300 KiB (1.2%) |
+| `array-literals.php` | 204 ms, 24,308 KiB | 93.1 ms (45.7%), 2,176 KiB (9.0%) | 30.1 ms (14.8%), 304 KiB (1.3%) |
+| `array-pointers.php` | 181 ms, 24,256 KiB | 66.3 ms (36.6%), 2,236 KiB (9.2%) | 21.5 ms (11.9%), 308 KiB (1.3%) |
+| `foreach-lists.php` | 34.4 ms, 24,364 KiB | 12.9 ms (37.6%), 2,090 KiB (8.6%) | 6.3 ms (18.2%), 232 KiB (1.0%) |
+| `foreach-tables.php` | 145 ms, 24,348 KiB | 55.6 ms (38.4%), 2,148 KiB (8.8%) | 30.6 ms (21.1%), 228 KiB (0.9%) |
+| `item-counts.php` | 90.8 ms, 24,348 KiB | 39.0 ms (43.0%), 2,032 KiB (8.3%) | 16.5 ms (18.2%), 424 KiB (1.7%) |
+| `key-checks.php` | 140 ms, 24,354 KiB | 66.7 ms (47.8%), 2,222 KiB (9.1%) | 23.3 ms (16.7%), 224 KiB (0.9%) |
+| `list-items.php` | 209 ms, 24,218 KiB | 44.6 ms (21.3%), 1,962 KiB (8.1%) | 22.4 ms (10.7%), 290 KiB (1.2%) |
+| `nested-arrays.php` | 180 ms, 24,282 KiB | 91.2 ms (**50.8%**), 2,164 KiB (8.9%) | 40.7 ms (22.7%), 232 KiB (1.0%) |
+| `table-labels.php` | 160 ms, 24,314 KiB | 77.9 ms (48.7%), 2,176 KiB (8.9%) | 29.5 ms (18.4%), 232 KiB (1.0%) |
+| `text-offsets.php` | 221 ms, 24,370 KiB | 91.8 ms (41.6%), 2,300 KiB (9.4%) | 40.4 ms (18.3%), 220 KiB (0.9%) |
+| `script-epic-18.php` | 1,634 ms, 24,458 KiB | 740 ms (45.3%), 2,512 KiB (10.3%) | 356 ms (21.8%), 652 KiB (2.7%) |
+| `script-epic-17.php` | 1,987 ms, 24,496 KiB | 787 ms (39.6%), 2,548 KiB (10.4%) | 301 ms (15.1%), 692 KiB (2.8%) |
+| `script-epic-19.php` | 760 ms, 24,430 KiB | 300 ms (39.5%), 2,376 KiB (9.7%) | 122 ms (16.1%), 458 KiB (1.9%) |
+| `script-overall.php` | 2,809 ms, 24,512 KiB | 1,606 ms (57.2%), 2,634 KiB (10.7%) | 707 ms (25.2%), 770 KiB (3.1%) |
+
+`nested-arrays.php` interpreted is the one goal missed, 50.8% here.
+`table-labels.php` (48.7%) and `key-checks.php` (47.8%) interpreted are
+below theirs by less than runs on this machine move, as on main.
+
+**Interpreter mode holds about 160 KiB more than main's build** for
+any script: an empty one 1,668 KiB with the build that is pushed
+against 1,504 KiB with main's, and the parts 1,960 to 2,310 KiB. That
+came with story 5 brought up to date (1,768 KiB before this work).
 An empty script runs as many pages of nphp's code with either build
 (480 KiB of it with main's, 496 KiB here, counted page by page), but
 Linux maps a file 64 KiB at a time, and those pages lie in 31 such
 pieces here against 28: where the linker puts a few functions and
-tables of the C library decides it. It is 9.1 to 10.0% of PHP's memory
+tables of the C library decides it. It is 8.1 to 9.5% of PHP's memory
 against a goal of 20%, and is not chased further here.
 
 What was slow. Each of the three parts made arrays only to read them at
@@ -2247,6 +2280,10 @@ where a tree took one. `eval-code.php` compiled takes 361 ms of PHP's
 instructions (131.8 million for 20,000 turns against 129.2 million);
 `script-epic-15.php` compiled takes 710 ms of 3,191 (22.3%) against
 704 ms of 3,205 (22.0%). Both stay below their goals (30% and 25%).
+With the build that is pushed, 10 rounds: `eval-code.php` compiled 364
+ms of 1,344 (27.0%) with 1,596 KiB (6.6%), interpreted 275 ms (20.4%);
+`script-epic-15.php` compiled 713 ms of 3,178 (22.5%) with 1,778 KiB
+(7.3%), interpreted 726 ms (22.9%).
 A program that makes 300,000 functions with `eval`, one in each turn,
 takes 1.4 s against 1.0 s (PHP takes 0.24 s, and nphp interpreted
 1.2 s: what a function from `eval` costs is from before this story).

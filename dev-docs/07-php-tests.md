@@ -131,11 +131,11 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 18, story 4, with epic 19, stories 1 and 6 (2026-12-24):
+After epic 18, story 5, with epic 19, stories 1 and 6 (2026-12-24):
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 92 | 116 | 5079 | 140 |
+| `Zend/tests` | 5427 | 5287 | 94 | 135 | 5058 | 140 |
 | `tests` | 895 | 758 | 75 | 13 | 670 | 137 |
 | `ext/standard/tests` | 3900 | 3215 | 3 | 7 | 3205 | 685 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
@@ -146,8 +146,8 @@ After epic 18, story 4, with epic 19, stories 1 and 6 (2026-12-24):
 | `ext/hash/tests` | 85 | 82 | 0 | 0 | 82 | 3 |
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
-| `ext/opcache/tests` | 998 | 952 | 14 | 1 | 937 | 46 |
-| **All** | 14029 | 12975 | 184 | 140 | 12651 | 1054 |
+| `ext/opcache/tests` | 998 | 952 | 15 | 1 | 936 | 46 |
+| **All** | 14029 | 12975 | 187 | 159 | 12629 | 1054 |
 
 "PHP passes" is the tests PHP 8.5.13 passes here: passes, differs and
 refused; how many depends on the machine too (its PHP's extensions, its
