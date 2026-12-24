@@ -869,23 +869,72 @@ fn read_held_maps(process_id: u32, program_path: &Path) -> (u64, Vec<u64>) {
     (held_size, unused_sizes)
 }
 
-/// What the kernel says of the maps of a running program and of itself,
-/// for the message of a test that fails on another machine.
-fn describe_kernel_maps(process_id: u32) -> String {
+/// Each map of a running program with what it holds of it, in KiB, and
+/// the page faults the program has had.
+fn describe_held_maps(process_id: u32) -> String {
+    let map_text = std::fs::read_to_string(format!("/proc/{process_id}/smaps")).unwrap_or_default();
+    let stat_text = std::fs::read_to_string(format!("/proc/{process_id}/stat")).unwrap_or_default();
+    let fault_count = stat_text.split(' ').nth(9).unwrap_or("?").to_string();
+    let mut description_text = format!("{fault_count} faults:");
+    for map_line in map_text.lines() {
+        let line_words: Vec<&str> = map_line.split_whitespace().collect();
+        match line_words[..] {
+            ["Size:", size_text, ..] => description_text.push_str(&format!("/{size_text}")),
+            ["Rss:", size_text, ..] => description_text.push_str(&format!(":{size_text}")),
+            [map_range, _, _, _, _, _] if map_range.contains('-') => {
+                description_text.push_str(&format!(" {}", &map_range[..8]));
+            }
+            _ => {}
+        }
+    }
+    description_text
+}
+
+/// What the kernel does with the maps of `program_path`, for the message
+/// of a test that fails on another machine.
+fn describe_kernel_maps(program_path: &Path) -> String {
     let mut description_text = String::new();
+    let mut watch_program = |case_name: &str, watched_command: &mut Command| {
+        let Ok(mut watched_process) = watched_command.spawn() else {
+            description_text.push_str(&format!("{case_name}: not started\n"));
+            return;
+        };
+        for wait_time in [0, 2, 20, 300] {
+            std::thread::sleep(std::time::Duration::from_millis(wait_time));
+            let held_text = describe_held_maps(watched_process.id());
+            description_text.push_str(&format!("{case_name}, +{wait_time} ms: {held_text}\n"));
+        }
+        let _ = watched_process.kill();
+        let _ = watched_process.wait();
+    };
+    watch_program("as compiled", &mut Command::new(program_path));
+    watch_program("sleep", Command::new("sleep").arg("9"));
+    let copy_path = program_path.with_extension("copy");
+    let _ = std::fs::copy(program_path, &copy_path);
+    watch_program("a copy", &mut Command::new(&copy_path));
+    let _ = std::fs::File::open(&copy_path).and_then(|copy_file| copy_file.sync_all());
+    watch_program("the copy, written to disk", &mut Command::new(&copy_path));
+    let _ = Command::new("dd")
+        .arg(format!("if={}", copy_path.display()))
+        .args(["iflag=nocache", "count=0", "status=none"])
+        .status();
+    watch_program("the copy, out of the cache", &mut Command::new(&copy_path));
+    let shared_path = Path::new("/dev/shm/nphp-eval-copy");
+    let _ = std::fs::copy(program_path, shared_path);
+    watch_program("in /dev/shm", &mut Command::new(shared_path));
+    let _ = std::fs::remove_file(shared_path);
     for file_path in [
-        "/proc/version",
-        "/proc/filesystems",
-        "/proc/self/limits",
-        "/sys/kernel/mm/transparent_hugepage/enabled",
-        "/sys/kernel/mm/transparent_hugepage/shmem_enabled",
-        "/sys/kernel/mm/lru_gen/enabled",
-        &format!("/proc/{process_id}/status"),
-        &format!("/proc/{process_id}/smaps"),
-        "/proc/self/mountinfo",
+        "/proc/cmdline",
+        "/proc/meminfo",
+        "/proc/modules",
+        "/proc/cpuinfo",
+        "/sys/kernel/security/lsm",
+        "/sys/block/sda/queue/read_ahead_kb",
+        "/sys/kernel/mm/transparent_hugepage/defrag",
     ] {
         let file_text = std::fs::read_to_string(file_path).unwrap_or_else(|e| e.to_string());
-        description_text.push_str(&format!("== {file_path}\n{file_text}\n"));
+        let first_lines: Vec<&str> = file_text.lines().take(24).collect();
+        description_text.push_str(&format!("== {file_path}\n{}\n", first_lines.join("\n")));
     }
     description_text
 }
@@ -956,11 +1005,15 @@ fn keep_eval_program() {
             break;
         }
     }
-    let kernel_text = describe_kernel_maps(loop_process.id());
     loop_process.kill().expect("the program is stopped");
     loop_process.wait().expect("the program ends");
-    let _ = std::fs::remove_dir_all(&test_folder);
     let (held_size, unused_sizes) = held_maps;
+    let kernel_text = if held_size < 1_100 {
+        String::new()
+    } else {
+        describe_kernel_maps(&loop_path)
+    };
+    let _ = std::fs::remove_dir_all(&test_folder);
     println!("{held_size} KiB held, not used: {unused_sizes:?}");
     assert!(
         // 1,036 KiB with story 2 of epic 19: 788 KiB of the piece for
