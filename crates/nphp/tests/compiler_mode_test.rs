@@ -783,7 +783,7 @@ fn refuse_like_interpreter_mode() {
         ("<?php $a = 1; echo $a->b;", "the operator \"->\""),
         ("<?php A::b();", "the name \"A\""),
         ("<?php echo PHP_VERSION;", "the constant PHP_VERSION"),
-        ("<?php foreach ($a as $b) { }", "the keyword \"foreach\""),
+        ("<?php foreach ($a as &$b) { }", "foreach by reference"),
         (
             "<?php echo strlen(1);",
             "the function \"strlen()\" (only rand() and the functions the script declares are)",
@@ -838,6 +838,49 @@ fn refuse_like_interpreter_mode() {
         );
     }
     let _ = std::fs::remove_dir_all(&test_folder);
+}
+
+/// A compiled program with `eval` carries the piece of the runtime that
+/// reads and runs code, and stays as small as it is: where the comparison
+/// with PHP runs in CI, everything a program maps of its file counts as
+/// memory it holds, so each KiB added to that piece is a KiB of every such
+/// program's memory. `script-epic-15.php`'s program had 21 KiB of room
+/// below its limit there (10% of PHP's memory) after epic 18, story 4,
+/// which took 30.9 KiB of sorting out of the piece (maps filled by
+/// `collect`). A change that needs more room here has to find it in the
+/// piece first.
+#[test]
+fn keep_eval_program() {
+    let test_folder = create_test_folder("eval-size");
+    std::fs::write(
+        test_folder.join("eval_sum.php"),
+        "<?php\n$sum = rand(1, 10);\neval('$sum = $sum + 2;');\necho $sum > 2 ? 'ok' : 'no';\n",
+    )
+    .expect("a script");
+    let program_path = test_folder.join("eval_sum");
+    let compile_output = run_nphp_in(
+        &test_folder,
+        &[
+            "compile",
+            "eval_sum.php",
+            "-o",
+            program_path.to_str().expect("utf-8"),
+        ],
+    );
+    assert_eq!(compile_output.status.code(), Some(0));
+    let run_output = Command::new(&program_path)
+        .current_dir(&test_folder)
+        .output()
+        .expect("the program runs");
+    let program_size = std::fs::metadata(&program_path).expect("the program").len();
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert_eq!(String::from_utf8_lossy(&run_output.stdout), "ok");
+    assert!(
+        // 1,976 KiB after epic 18, story 4: the piece for `eval` is
+        // 1,492 KiB of it.
+        program_size < 1_992 * 1024,
+        "the file is {program_size} bytes"
+    );
 }
 
 /// A compiled loop of random numbers stays a small program that sets aside little
@@ -905,8 +948,11 @@ fn keep_small_program() {
         // in all).
         // Epic 19 adds arguments by name to stack traces (4 KB), and gives
         // the reports one copy of the code that writes their bytes, which
-        // takes 9 KB away.
-        program_bytes.len() < 229 * 1024,
+        // takes 9 KB away. Epic 18, story 4 adds `foreach` and the array's
+        // own pointer, with the loop over a list of whole numbers run in
+        // one call and the pointer's quick way (4.8 KB; 230.2 KB in all),
+        // of which this script runs none.
+        program_bytes.len() < 231 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -950,8 +996,9 @@ fn keep_small_program() {
         // round adds those named above too (2.9 KB; 370.6 KB in all).
         // Epic 18, story 3 adds its code named above (371.6 KB with
         // the rounds before it, then 2.8 KB; 374.4 KB in all): address
-        // space again, of pages this script never reads.
-        memory_total < 376 * 1024,
+        // space again, of pages this script never reads. Epic 18, story
+        // 4 adds its code named above (377.4 KB in all), the same way.
+        memory_total < 378 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

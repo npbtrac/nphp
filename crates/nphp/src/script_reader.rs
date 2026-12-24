@@ -951,6 +951,11 @@ impl<'reader> FileParser<'reader> {
                 });
                 Ok(())
             }
+            TokenKind::NameWord(_) if word_kind == word!("foreach") => {
+                self.skip_token();
+                statement_list.push(self.parse_array_walk(source_token.line_number)?);
+                Ok(())
+            }
             TokenKind::NameWord(_) if word_kind == word!("do") => {
                 self.skip_token();
                 statement_list.push(self.parse_do_loop(source_token.line_number)?);
@@ -1407,6 +1412,127 @@ impl<'reader> FileParser<'reader> {
             body_list,
             line_number,
         })
+    }
+
+    /// After `foreach`: `(<value> as <target>)`, or `(<value> as <key> =>
+    /// <target>)`, and the body.
+    fn parse_array_walk(&mut self, line_number: u32) -> Result<ScriptStatement, ScriptError> {
+        self.enter_nesting(line_number)?;
+        self.expect_mark(mark!("("))?;
+        // PHP's warning is at the line the value starts at.
+        let line_number = self.peek_token().line_number;
+        let walked_value = self.parse_expression()?;
+        if !self.is_word_next(word!("as")) {
+            return Err(self.create_unexpected_error(self.peek_token(), "\"as\""));
+        }
+        self.skip_token();
+        let first_line = self.peek_token().line_number;
+        let is_reference = self.is_mark_next(mark!("&"));
+        let is_pattern = self.is_mark_next(mark!("[")) || self.is_word_next(word!("list"));
+        if !is_reference && !is_pattern {
+            let first_target = self.parse_walk_target()?;
+            let (value_target, key_target) = if self.is_mark_next(mark!("=>")) {
+                self.skip_token();
+                if self.is_mark_next(mark!("&"))
+                    || self.is_mark_next(mark!("["))
+                    || self.is_word_next(word!("list"))
+                {
+                    return Err(self.refuse_walk_target());
+                }
+                (self.parse_walk_target()?, Some(first_target))
+            } else {
+                (first_target, None)
+            };
+            self.expect_mark(mark!(")"))?;
+            let body_list = self.parse_loop_body(const { &[word!("endforeach")] })?;
+            self.leave_nesting();
+            return Ok(ScriptStatement::WalkArray {
+                walked_value,
+                value_target,
+                key_target,
+                body_list,
+                line_number,
+            });
+        }
+        let refused_error = self.refuse_walk_target();
+        if is_reference {
+            self.skip_token();
+            self.parse_walk_target()?;
+        } else {
+            self.parse_primary()?;
+        }
+        if self.is_mark_next(mark!("=>")) {
+            return Err(self.create_error(
+                ErrorKind::DeclarationMistake,
+                if is_reference {
+                    "Key element cannot be a reference".to_string()
+                } else {
+                    "Cannot use list as key element".to_string()
+                },
+                first_line,
+            ));
+        }
+        Err(refused_error)
+    }
+
+    /// `foreach (... as &$value)` and `as [$a, $b]`, which nphp hasn't yet.
+    fn refuse_walk_target(&self) -> ScriptError {
+        let target_token = self.peek_token();
+        let refused_form = if self.is_mark_next(mark!("&")) {
+            "foreach by reference"
+        } else {
+            "taking an array apart in foreach"
+        };
+        self.create_error(
+            ErrorKind::NotSupported,
+            refused_form.to_string(),
+            target_token.line_number,
+        )
+    }
+
+    /// The variable, or an element of one, a `foreach` writes.
+    fn parse_walk_target(&mut self) -> Result<AssignTarget, ScriptError> {
+        let start_token = self.peek_token();
+        let refuse_target = |file_parser: &Self, error_message: &str| {
+            file_parser.create_error(
+                ErrorKind::DeclarationMistake,
+                error_message.to_string(),
+                start_token.line_number,
+            )
+        };
+        if !matches!(
+            start_token.token_kind,
+            TokenKind::VariableName(_)
+                | TokenKind::NameWord(_)
+                | TokenKind::PunctuationMark(mark!("$"))
+        ) {
+            return Err(self.create_unexpected_error(start_token, "a variable"));
+        }
+        let primary_value = self.parse_primary()?;
+        let key_items = self.parse_key_list()?;
+        if key_items.is_empty()
+            && matches!(&start_token.token_kind, TokenKind::VariableName(variable_name) if variable_name == "this")
+        {
+            return Err(refuse_target(self, "Cannot re-assign $this"));
+        }
+        if self.is_mark_next(mark!("(")) {
+            self.parse_argument_list()?;
+            return Err(refuse_target(
+                self,
+                "Can't use function return value in write context",
+            ));
+        }
+        match create_assign_target(primary_value, key_items) {
+            Ok((assign_target, _)) => Ok(assign_target),
+            Err((
+                ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. },
+                _,
+            )) => Err(refuse_target(
+                self,
+                "Can't use function return value in write context",
+            )),
+            Err(_) => Err(self.create_unexpected_error(start_token, "a variable")),
+        }
     }
 
     /// The expressions of a part of `for (...)`, then `end_mark`. The last
@@ -3781,7 +3907,14 @@ impl<'reader> FileParser<'reader> {
                 | "memory_reset_peak_usage"
                 | "set_time_limit"
                 | "count"
-                | "sizeof",
+                | "sizeof"
+                | "current"
+                | "pos"
+                | "key"
+                | "next"
+                | "prev"
+                | "reset"
+                | "end",
                 _,
             ) => Ok(call_by_name(argument_items)),
             ("func_num_args", 0) => {

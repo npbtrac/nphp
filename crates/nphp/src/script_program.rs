@@ -355,6 +355,16 @@ pub enum ScriptStatement {
         /// The line of `for`.
         line_number: u32,
     },
+    /// `foreach (<value> as <key> => <value>)`, or with no key: over the
+    /// array as it was when the loop started.
+    WalkArray {
+        walked_value: ScriptExpression,
+        value_target: AssignTarget,
+        key_target: Option<AssignTarget>,
+        body_list: Vec<ScriptStatement>,
+        /// The line of the `foreach`.
+        line_number: u32,
+    },
     /// `switch (<subject>) { case <value>: ... default: ... }`: runs from
     /// the first case equal to the subject (`==`), through those after it,
     /// to a `break`.

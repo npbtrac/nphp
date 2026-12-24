@@ -196,6 +196,18 @@ pub fn create_key_text(text_value: &TextValue) -> Option<KeyText> {
     Some(text_value.clone())
 }
 
+/// The string a key of an array is, as the interpreter's.
+#[inline(always)]
+pub fn read_key_text(key_text: &KeyText) -> Option<TextValue> {
+    Some(key_text.clone())
+}
+
+/// Whether a key of an array is a string of the interpreter's.
+#[inline(always)]
+pub fn is_same_key(key_text: &KeyText, text_value: &TextValue) -> bool {
+    key_text.is_same_text(text_value)
+}
+
 /// The string an array keeps of a key; `None` past a memory limit.
 pub fn create_text_key(key_bytes: &[u8]) -> Option<KeyText> {
     TextValue::create_joined(key_bytes, b"")
