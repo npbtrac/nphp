@@ -2361,8 +2361,11 @@ impl DirectReader<'_> {
             }
             self.function_items.push(ScriptFunction {
                 function_name: function_name.to_string(),
+                first_name: None,
                 function_body: None,
                 is_called: true,
+                call_index: self.function_items.len(),
+                is_contested: true,
             });
         }
         let name_operand = self.block_compiler.add_text(function_name.as_bytes());

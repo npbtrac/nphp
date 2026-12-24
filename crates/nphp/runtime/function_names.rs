@@ -6,10 +6,13 @@
 //! nphp writes a table of the script's functions in the program's
 //! constant data: how many, then for each its name in lower case (where
 //! its bytes are from the table's start, and their length), its number,
-//! and whether it is on from the start (bit 0); the names' bytes follow.
+//! whether it is on from the start (bit 0), and where its record is; the
+//! names' bytes follow, then the records ([`FunctionRecord`]).
 //! A function of an included file is on once its switch, a byte of the
 //! program's memory, is. nphp's own functions and PHP's other names are
-//! known here.
+//! known here. One declared inside an `if`, a loop or a function is on
+//! once its declaration ran ([`nphp_declare_function`]): a name with
+//! several declarations has an entry for each, and at most one is on.
 //!
 //! A function that asks for its call's values has two hidden cells after
 //! its temporary values: how many values the call gave, then a list of
@@ -26,7 +29,7 @@ use crate::error_handlers::{
     call_level_handler, create_handler_state, find_handler_state, find_level_handler,
 };
 use crate::native_layout::{
-    ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
+    ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_PLACE_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
     NULL_TAG, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
 };
@@ -89,6 +92,18 @@ pub type EvalFindRoutine = unsafe extern "C" fn(*const u8, u64) -> i64;
 /// `eval` declared (by the number it found) with these values, and puts
 /// what it gives in the last cell: 0, or the length of a message.
 pub type EvalCallRoutine = unsafe extern "C" fn(u64, *const ValueCell, u64, *mut ValueCell) -> u64;
+
+/// Where a function code from `eval` declared is declared: the bytes of
+/// its code's path, which stay, and the line.
+#[repr(C)]
+pub struct EvalPlace {
+    pub path_start: *const u8,
+    pub path_length: u64,
+    pub declared_line: u64,
+}
+/// The routine of the piece for `eval` that gives the [`EvalPlace`] of a
+/// function code from `eval` declared, by its name (any case).
+pub type EvalPlaceRoutine = unsafe extern "C" fn(*const u8, u64, *mut EvalPlace);
 
 /// Two numbers given back at once, in rax and rdx.
 #[repr(C)]
@@ -172,6 +187,77 @@ pub unsafe extern "C" fn nphp_find_function(
             second_number: 0,
         },
     }
+}
+
+/// Runs a declaration of a function whose name something else can have:
+/// switches the function `function_index` on and gives 0, or gives the
+/// length of PHP's message when the name is taken.
+///
+/// # Safety
+/// `name_start` is the function's name, `name_length` bytes, as its
+/// declaration writes it; the table and switches are the program's, and
+/// the function is one of the table, or has a name of PHP's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_declare_function(
+    name_start: *const u8,
+    name_length: u64,
+    function_table: *const u8,
+    switch_base: *mut u8,
+    function_index: u64,
+) -> u64 {
+    // Safety: the emitted code passes a name of its constant data with its length.
+    let function_name = unsafe { core::slice::from_raw_parts(name_start, name_length as usize) };
+    // Safety: the table and switches are the program's, as the caller promises.
+    let found_number = unsafe { find_switched_function(function_name, function_table, switch_base) };
+    let Some(found_number) = found_number else {
+        // Safety: the program has a switch for each of its functions.
+        unsafe { *switch_base.add(function_index as usize) = 1 };
+        return 0;
+    };
+    write_stop(FATAL_KIND, |message_writer| {
+        message_writer.write_str("Cannot redeclare function ")?;
+        message_writer.write_bytes(function_name)?;
+        message_writer.write_str("()")?;
+        let declared_line = if found_number >= EVAL_FUNCTION_BASE {
+            let mut eval_place = EvalPlace {
+                path_start: core::ptr::null(),
+                path_length: 0,
+                declared_line: 0,
+            };
+            // Safety: the piece for `eval` found the function, so it wrote
+            // this field too, with a routine of this type, which gives the
+            // place of any function it found.
+            unsafe {
+                let place_routine: EvalPlaceRoutine =
+                    core::mem::transmute(*(EVAL_PLACE_ADDRESS as *const u64));
+                place_routine(name_start, name_length, &raw mut eval_place);
+            }
+            if eval_place.path_start.is_null() {
+                return Ok(());
+            }
+            message_writer.write_str(" (previously declared in ")?;
+            // Safety: the routine gave the path's bytes, which stay.
+            message_writer.write_bytes(unsafe {
+                core::slice::from_raw_parts(eval_place.path_start, eval_place.path_length as usize)
+            })?;
+            eval_place.declared_line
+        } else {
+            // Safety: the table is the program's.
+            let table_place = unsafe { find_table_place(function_table, found_number) };
+            // One of PHP's own is declared nowhere.
+            let Some((part_bytes, declared_line)) = table_place else {
+                return Ok(());
+            };
+            message_writer.write_str(" (previously declared in ")?;
+            let mut write_result = Ok(());
+            crate::site_places::visit_site_path(part_bytes, |path_piece| {
+                write_result = write_result.and_then(|()| message_writer.write_bytes(path_piece));
+            });
+            write_result?;
+            u64::from(declared_line)
+        };
+        write!(message_writer, ":{declared_line})")
+    })
 }
 
 /// The length of the message of `function_exists([...])`.
@@ -1722,9 +1808,8 @@ const JOINED_NAME_SIZE: usize = 64;
 /// stack, with no string made, and looked for as [`find_function`] does.
 /// 0 or 1, whether such a function can be called; 2, with nothing done,
 /// when the right side is not a whole number or a string, the name doesn't
-/// fit, starts with `\`, has a `:`, or is one of PHP's functions nphp
-/// doesn't have: the join and the check then run as written, with their
-/// messages.
+/// fit, starts with `\` or has a `:`: the join and the check then run as
+/// written, with their messages.
 ///
 /// # Safety
 /// `right_cell` is a cell with a value; `left_bytes` is `left_length`
@@ -1783,7 +1868,6 @@ pub unsafe extern "C" fn nphp_check_joined_name(
     // Safety: the table and switches are the program's, as the caller promises.
     match unsafe { find_switched_function(name_bytes, function_table, switch_base) } {
         None => 0,
-        Some(MISSING_FUNCTION) => 2,
         Some(function_number) => {
             if is_kept {
                 // Safety: as above.
@@ -2150,7 +2234,10 @@ pub(crate) unsafe fn find_table_function(
         let is_on = function_flags & ALWAYS_ON_FLAG != 0
             // Safety: the program has a switch for each function of its table.
             || unsafe { *switch_base.add(function_index as usize) } != 0;
-        return is_on.then_some(i64::from(function_index));
+        if is_on {
+            return Some(i64::from(function_index));
+        }
+        // Another declaration of the name may be on.
     }
     None
 }

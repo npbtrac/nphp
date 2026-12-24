@@ -4346,6 +4346,10 @@ pub fn find_named_function<'name>(
             Err(FunctionFailure::MissingCallback(name_bytes, find_kind))
         }
         (None, _) => Ok(None),
+        // It exists in PHP: a script that asks must not declare its own.
+        (Some(MISSING_FUNCTION), FindKind::ExistsCheck | FindKind::CallableCheck) => {
+            Ok(Some(MISSING_FUNCTION))
+        }
         (Some(MISSING_FUNCTION), _) => Err(FunctionFailure::MissingFunction(bare_name)),
         (
             Some(function_number),
