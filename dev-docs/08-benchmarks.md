@@ -166,7 +166,8 @@ functions spread over the whole code held more than 1 MiB of it. A release
 build now puts the functions scripts use beside each other
 (`crates/nphp/used_functions.txt`, and `used_runtime_functions.txt` for
 the pieces of compiled programs; `crates/nphp/write_used_functions.py`
-writes both). nphp also frees the steps of an included file's own code
+writes both); tables few programs read (`.far_rodata` in
+`crates/nphp/build.rs`) come after the code. nphp also frees the steps of an included file's own code
 once it ran, when the file declares functions: only they are run again.
 
 What the fifth round cost, against main, in turn, 15 runs each:

@@ -56,7 +56,7 @@ the file, the line and what is not supported.
 | Time | the time limit, `max_execution_time` (`0`, none, when nothing sets it): a script that works longer ends with PHP's `Maximum execution time of N seconds exceeded` error and runs its functions for the end; `set_time_limit(seconds)` ([below](#the-time-limit)) | epic 16 (#126), story 6 |
 | Memory | the memory limit, `memory_limit` (`128M` when nothing sets it, `-1` for none): a script that passes it ends with PHP's `Allowed memory size of N bytes exhausted` error and runs its functions for the end; `memory_get_usage(real)`, `memory_get_peak_usage(real)`, `memory_reset_peak_usage()` ([below](#the-memory-limit)) | epic 16 (#126), story 5 |
 | Functions for a warning and for the end | `set_error_handler(name, levels)` with a function's name (or `null`) and the levels it takes, `restore_error_handler()`, `get_error_handler()`, and `register_shutdown_function(name, values...)`, as PHP runs them: the handler gets the level, the message, the file and the line, runs with no handler set, and PHP prints the warning too when it gives `false`; `E_USER_ERROR` ends the script unless a handler takes it; functions for the end run after the script ends, also after an error ends it, in the order they were given, and one can give another; a function the script declares, code from `eval` declares, or one of nphp's own | epic 16 (#126), story 3 |
-| Functions on numbers | `abs`, `ceil`, `floor`, `round(num, precision, mode)` (the mode as a number, `PHP_ROUND_HALF_UP` and the others; `RoundingMode` comes with enums), `sqrt`, `pow`, `fpow`, `intdiv`, `fmod`, `fdiv`, `exp`, `log(num, base)`, `log10`, `pi`, `hypot`, `deg2rad`, `rad2deg`, `min` and `max` of several values (of an array's from epic 18), `is_finite`, `is_infinite`, `is_nan`; `bindec`, `decbin`, `hexdec`, `dechex`, `octdec`, `decoct`, `base_convert`; `mt_rand`, `rand`, `mt_srand`, `srand`, `random_int`, `random_bytes`, `getrandmax`, `mt_getrandmax`, `lcg_value`; the constants `M_PI`, `M_E` and the other `M_` ones ([below](#functions-on-numbers)) | epic 20 (#130), story 6 |
+| Functions on numbers | `abs`, `ceil`, `floor`, `round(num, precision, mode)` (the mode as a number, `PHP_ROUND_HALF_UP` and the others; `RoundingMode` comes with enums), `sqrt`, `pow`, `fpow`, `intdiv`, `fmod`, `fdiv`, `exp`, `log(num, base)`, `log10`, `pi`, `hypot`, `deg2rad`, `rad2deg`, `min` and `max` of several values or of a list, `is_finite`, `is_infinite`, `is_nan`; `bindec`, `decbin`, `hexdec`, `dechex`, `octdec`, `decoct`, `base_convert`; `mt_rand`, `rand`, `mt_srand`, `srand`, `random_int`, `random_bytes`, `getrandmax`, `mt_getrandmax`, `lcg_value`; the constants `M_PI`, `M_E` and the other `M_` ones ([below](#functions-on-numbers)) | epic 20 (#130), story 6 |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | epic 13 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | epic 12 |
 | Files found while the script runs | `include`, `include_once`, `require` and `require_once` of any expression, with or without parentheses; a path that is not absolute is looked for in the folder of the file that includes (subfolders and `..` too); `return value;` at a file's top level ends it and its `include` gives a copy of the value (in the script's own file it ends the script); the `_once` words run a file once, by any path to it, and give `true` after. A fixed name, or `__DIR__` (or `__FILE__`) joined with fixed texts, is read before the script runs, and compiled into the program; a worked-out path is read when its `include` runs, also by a compiled program, which looks in [the place it runs in](#what-a-compiled-program-reads-when-it-runs) | epic 15, story 6; `__DIR__ . '/name.php'` compiled in from epic 16, story 1 |
@@ -378,7 +378,8 @@ name worked out while it runs.
   there.
 - **Random numbers.** After `mt_srand` or `srand`, `mt_rand` and `rand`
   give PHP's own row of numbers for the seed
-  (`crates/nphp/src/seeded_source.rs`). With no seed they take nphp's own
+  (`crates/nphp/src/seeded_source.rs`), made ready 624 at a time as PHP
+  makes them; a compiled program takes each with no call. With no seed they take nphp's own
   random numbers, as `rand` did before. `random_int` and `random_bytes`
   ask the system for each number, as PHP does, and never follow a seed.
 - **Not there yet.** `sin`, `cos`, `tan`, `asin`, `acos`, `atan`,
@@ -1631,12 +1632,12 @@ A script added to the folder is checked from then on.
 
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
-the core's folders, PHP 8.5.13 passes **12,883** here, and nphp passes
-**@@** of them in both modes (60 after epic 17, story 1; 131 at its end;
-146 after epic 18, story 2; @@ with the
+the core's folders, PHP 8.5.13 passes **12,879** here, and nphp passes
+**151** of them in both modes (60 after epic 17, story 1; 131 at its end;
+146 after epic 18, story 2; 151 with the
 functions on numbers of epic 20). Most of the others it refuses (`not
 supported`): they use classes or functions nphp doesn't have yet. Every
-later epic makes the @@ more.
+later epic makes the 151 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.
