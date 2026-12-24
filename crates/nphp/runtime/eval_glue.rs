@@ -26,11 +26,13 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 
+use crate::array_blocks::ArrayValue;
 use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
 use crate::function_names::{find_function_record, find_table_function, find_table_place};
 use crate::named_arguments::check_required_arguments;
 use crate::native_layout::{
-    DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_STATE_ADDRESS,
+    DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS,
+    EVAL_STATE_ADDRESS,
     FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, ARRAY_TAG, TEXT_TAG, UNSET_TAG,
 };
 use crate::php_messages::{ReportHead, ThrownClass, write_fatal_report, write_lossy_path};
@@ -286,7 +288,7 @@ impl EvalHost for CompiledHost {
         self.visit_scope_cells(shared_slots, |slot_index, variable_cell| {
             if read_tag(variable_cell) != UNSET_TAG {
                 // Safety: the cell has a value (its tag is not unset).
-                slot_cells[slot_index] = unsafe { read_cell_value(variable_cell)? };
+                slot_cells[slot_index] = unsafe { take_cell_value(variable_cell)? };
             }
             Ok(())
         })
@@ -318,7 +320,7 @@ impl EvalHost for CompiledHost {
                 if read_tag(variable_cell) == UNSET_TAG || read_result.is_err() {
                     return;
                 }
-                read_result = read_cell_value(variable_cell).map(|variable_value| {
+                read_result = take_cell_value(variable_cell).map(|variable_value| {
                     named_values.insert(variable_name.into(), variable_value);
                 });
             });
@@ -338,7 +340,7 @@ impl EvalHost for CompiledHost {
         unsafe {
             match find_stored_cell(self.store_cell, variable_name) {
                 Some(variable_cell) if read_tag(variable_cell) != UNSET_TAG => {
-                    read_cell_value(variable_cell).map(Some)
+                    take_cell_value(variable_cell).map(Some)
                 }
                 _ => Ok(None),
             }
@@ -569,6 +571,36 @@ pub unsafe extern "C" fn nphp_find_eval_function(name_start: *const u8, name_len
         return -1;
     }
     find_eval_index(lower_name)
+}
+
+/// Where the function code from `eval` declared of this name (any case)
+/// is declared, for the compiled code; nothing is written when there is
+/// none.
+///
+/// # Safety
+/// The name's bytes are readable, and `eval_place` is writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_find_eval_place(
+    name_start: *const u8,
+    name_length: u64,
+    eval_place: *mut crate::function_names::EvalPlace,
+) {
+    // Safety: the piece for names passes the bytes of a name it holds.
+    let lower_name =
+        unsafe { core::slice::from_raw_parts(name_start, name_length as usize) }.to_ascii_lowercase();
+    let declared_place = find_eval_state().shared_world.borrow().find_eval_place(&lower_name);
+    if let Some((declared_path, declared_line)) = declared_place {
+        // The script stops with it: it is never let go of.
+        let path_bytes = declared_path.into_bytes().leak();
+        // Safety: the caller's place is writable.
+        unsafe {
+            *eval_place = crate::function_names::EvalPlace {
+                path_start: path_bytes.as_ptr(),
+                path_length: path_bytes.len() as u64,
+                declared_line: u64::from(declared_line),
+            };
+        }
+    }
 }
 
 /// The number the compiled code calls a function code from `eval`
@@ -842,6 +874,7 @@ fn find_eval_state() -> &'static EvalState {
             *(EVAL_FIND_ADDRESS as *mut u64) = nphp_find_eval_function as crate::function_names::EvalFindRoutine as usize as u64;
             *(EVAL_PARAMETER_ADDRESS as *mut u64) = nphp_find_eval_parameter as crate::named_arguments::EvalParameterRoutine as usize as u64;
             *(EVAL_CALL_ADDRESS as *mut u64) = nphp_call_eval_function as crate::function_names::EvalCallRoutine as usize as u64;
+            *(EVAL_PLACE_ADDRESS as *mut u64) = nphp_find_eval_place as crate::function_names::EvalPlaceRoutine as usize as u64;
         }
         &**state_field
     }
@@ -1221,6 +1254,23 @@ unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, I
         // The program's own block in both.
         ValueView::ArrayItems(array_view) => ScriptValue::ArrayItems(array_view.share_array()),
     })
+}
+
+/// The value of a variable, for code that gives it back when it ends: an
+/// array is moved, so that the code changes it where it is, with no copy.
+///
+/// # Safety
+/// As [`read_cell_value`].
+unsafe fn take_cell_value(value_cell: *mut ValueCell) -> Result<ScriptValue, InstructionFailure> {
+    // Safety: the caller's promise; the array's use goes with it.
+    unsafe {
+        if read_tag(value_cell) == ARRAY_TAG {
+            let taken_array = ArrayValue::from_address((*value_cell).cell_payload);
+            *value_cell = create_unset_cell();
+            return Ok(ScriptValue::ArrayItems(taken_array));
+        }
+        read_cell_value(value_cell)
+    }
 }
 
 /// `target = value`, for the compiled code: a string gets a block of

@@ -224,12 +224,20 @@ pub fn allocate_bytes(byte_count: usize) -> *mut u8 {
     block_address
 }
 
-/// Memory of [`allocate_bytes`] made larger, with its bytes; null, with
-/// the memory as it was, past the limit.
+/// Memory of [`allocate_bytes`] made larger or smaller, with its bytes;
+/// null, with the memory as it was, past the limit.
 pub fn resize_bytes(block_address: *mut u8, old_count: usize, new_count: usize) -> *mut u8 {
     let (Some(old_layout), Some(_)) = (find_layout(old_count), find_layout(new_count)) else {
         return core::ptr::null_mut();
     };
+    if new_count < old_count {
+        // Safety: as below.
+        let new_address = unsafe { realloc(block_address, old_layout, new_count) };
+        if !new_address.is_null() {
+            release_block_bytes((old_count - new_count) as u64);
+        }
+        return new_address;
+    }
     let added_count = (new_count - old_count) as u64;
     if !reserve_block_bytes(added_count) {
         return core::ptr::null_mut();

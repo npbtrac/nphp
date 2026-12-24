@@ -7,7 +7,7 @@ function one_way($a = 1, $b = 2, $c = 3) { return func_num_args() . ":$a $b $c;"
 function two_way($b, $a = 7 * 2) { $b .= '!'; return "two $b $a;"; }
 function other_way($q, $z = 1) { return "other $q $z;"; }
 function kept($a, $b = [1]) { $b[] = $a; return count($b) . $b[0]; }
-function chosen($a, $b = 'd') { return "ch $a $b;"; }
+if (rand(1, 1) == 1) { function chosen($a, $b = 'd') { return "ch $a $b;"; } } else { function chosen($b) { return 'no'; } }
 $list = [1, 2, 3];
 for ($i = 0; $i < 25; $i++) {
   $name = $i % 3 == 0 ? 'One_Way' : ($i % 3 == 1 ? 'two_way' : 'chosen');

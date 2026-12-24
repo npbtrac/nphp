@@ -14,7 +14,8 @@
 //! The messages are those of interpreter mode: both write them with
 //! `value_rules.rs`.
 
-use crate::native_layout::{INTEGER_TAG, NULL_TAG, STORE_TAG, TEXT_TAG, UNSET_TAG};
+use crate::array_blocks::ArrayValue;
+use crate::native_layout::{ARRAY_TAG, INTEGER_TAG, NULL_TAG, STORE_TAG, TEXT_TAG, UNSET_TAG};
 use crate::php_messages::{E_WARNING, NoticeList};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
@@ -223,10 +224,41 @@ unsafe fn keep_site_cell(
     site_cache.next_index = (entry_index as u64 + 1) % SITE_ENTRY_COUNT as u64;
 }
 
+/// `$$name` is read with no warning.
+const QUIET_FLAG: u64 = 1;
+
+/// An array `$$name` reads is taken out of its variable, to be given back
+/// once it is changed.
+const TAKEN_FLAG: u64 = 2;
+
+/// Moves the array of the variable at `found_cell` to `target_cell`, or
+/// copies a value of another type.
+///
+/// # Safety
+/// Both are cells, the variable's with a value.
+#[inline(never)]
+unsafe fn take_found_cell(target_cell: *mut ValueCell, found_cell: *mut ValueCell) {
+    // Safety: the caller's promise; the variable's use of its array goes
+    // to the target, and the empty array needs no count.
+    unsafe {
+        if read_tag(found_cell) == ARRAY_TAG {
+            release_value(target_cell);
+            *target_cell = ValueCell {
+                cell_payload: (*found_cell).cell_payload,
+                cell_tag: u64::from(ARRAY_TAG),
+            };
+            (*found_cell).cell_payload = ArrayValue::create_empty().into_address();
+        } else {
+            copy_cell(target_cell, found_cell);
+        }
+    }
+}
+
 /// `target = $$name`: the variable of the frame at `frame_base`, whose
 /// names are in `name_table`, named by the text of `name_cell`. 0 (one
-/// with no value is `null`, and its warning is kept unless `is_quiet`
-/// is 1), or the message's length.
+/// with no value is `null`, and its warning is kept unless `read_flags`
+/// has [`QUIET_FLAG`]), or the message's length. With [`TAKEN_FLAG`] an
+/// array is moved, and the variable has `[]`.
 ///
 /// # Safety
 /// `target_cell` and `name_cell` are cells, the name has a value;
@@ -237,7 +269,7 @@ pub unsafe extern "C" fn nphp_read_by_name(
     name_cell: *const ValueCell,
     frame_base: *mut ValueCell,
     name_table: *const u8,
-    is_quiet: u64,
+    read_flags: u64,
     site_cache: *mut NameSiteCache,
 ) -> u64 {
     // Safety: the compiled code passes the name's cell and its place's
@@ -247,14 +279,18 @@ pub unsafe extern "C" fn nphp_read_by_name(
             && let Some(found_cell) = find_site_cell(site_cache, site_key, frame_base)
             && read_tag(found_cell) != UNSET_TAG
         {
-            copy_cell(target_cell, found_cell);
+            if read_flags & TAKEN_FLAG != 0 {
+                take_found_cell(target_cell, found_cell);
+            } else {
+                copy_cell(target_cell, found_cell);
+            }
             return 0;
         }
         read_by_name_slowly(
             target_cell,
             name_cell,
             (frame_base, name_table),
-            is_quiet,
+            read_flags,
             site_cache,
         )
     }
@@ -269,7 +305,7 @@ unsafe fn read_by_name_slowly(
     target_cell: *mut ValueCell,
     name_cell: *const ValueCell,
     (frame_base, name_table): (*mut ValueCell, *const u8),
-    is_quiet: u64,
+    read_flags: u64,
     site_cache: *mut NameSiteCache,
 ) -> u64 {
     let mut value_buffer = ValueBuffer::default();
@@ -298,7 +334,7 @@ unsafe fn read_by_name_slowly(
         }
     };
     if found_cell.is_null() || read_tag(found_cell) == UNSET_TAG {
-        if is_quiet == 0 {
+        if read_flags & QUIET_FLAG == 0 {
             keep_message(E_WARNING, |message_writer| {
                 NameFailure::UnsetName(name_bytes).write_message(message_writer)
             });
@@ -321,7 +357,13 @@ unsafe fn read_by_name_slowly(
     }
     // Safety: both are cells with values; `copy_cell` counts the string
     // once more before letting go of the target's, so they may be the same.
-    unsafe { copy_cell(target_cell, found_cell) };
+    unsafe {
+        if read_flags & TAKEN_FLAG != 0 {
+            take_found_cell(target_cell, found_cell);
+        } else {
+            copy_cell(target_cell, found_cell);
+        }
+    }
     0
 }
 
