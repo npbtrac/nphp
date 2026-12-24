@@ -148,6 +148,23 @@ they are. Older code is renamed when it is touched, not in bulk.
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test
 ```
 
+After a change to the code interpreter mode spends its time in (its
+loops of steps, arrays, strings, calls), write the build's profile again
+and commit it with the change:
+
+```bash
+rustup component add llvm-tools   # once
+sh crates/nphp/write_build_profile.sh
+```
+
+It builds nphp so that it counts the branches it takes, runs every
+script of `comparison/` in interpreter mode and writes
+`crates/nphp/build_profile.profdata`, which every build then reads
+(`.cargo/config.toml`). A function changed after the profile was written
+is built with no profile: nothing breaks, it is only laid out as it was
+before there was one, so measure a change on a build whose profile was
+written after it.
+
 ## What CI checks
 
 Every pull request runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml)

@@ -118,6 +118,56 @@ unsafe fn write_item(target_cell: *mut ValueCell, item_value: ItemValue) {
     }
 }
 
+/// Before the string at `new_block`, which the program has just counted
+/// one use more of, is stored in the element at `element_cell`, which
+/// holds a string: 1 when the element is done, 0 when it holds nothing
+/// any more and the program stores the string.
+///
+/// A short string that the variable alone holds is written into the
+/// block of the element's string, when nothing else uses that and it is
+/// one of the two smallest sizes of blocks with room for the string
+/// ([`text_heap::resize_kept_text`]): the use just counted is taken back, so
+/// the variable's string stays its own, and the next string made for the
+/// variable is written where this one is. A loop that keeps what it
+/// makes in a variable and in an element then asks for no memory, where
+/// sharing the string frees a block and takes another on each turn. The
+/// element's block is not given back, as it would be if the string were
+/// shared: no more memory than before the statement, but not less.
+///
+/// It stands with [`nphp_release_cell`] in the program's file, whose
+/// place it takes: few scripts reach it, and code that is used far from
+/// the rest has Linux map 64 KiB more of the file.
+///
+/// # Safety
+/// `element_cell` is a cell with a string, and `new_block` a live block.
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.nphp_release_cell")]
+pub unsafe extern "C" fn nphp_replace_text(
+    element_cell: *mut ValueCell,
+    new_block: *mut TextBlock,
+) -> u64 {
+    // Safety: the caller's promise; a block used once is the element's
+    // alone, and never the new one, which has two uses.
+    unsafe {
+        let old_block = (*element_cell).cell_payload as *mut TextBlock;
+        if (*new_block).reference_count == 2 && (*old_block).reference_count == 1 {
+            let new_length = (*new_block).text_length;
+            if text_heap::resize_kept_text(find_heap_state(), old_block, new_length) {
+                runtime_support::copy_text_part(
+                    text_heap::find_text_bytes(old_block),
+                    text_heap::find_text_bytes(new_block),
+                    new_length as usize,
+                );
+                (*new_block).reference_count = 1;
+                return 1;
+            }
+        }
+        release_value(element_cell);
+        (*element_cell).cell_tag = u64::from(UNSET_TAG);
+        0
+    }
+}
+
 /// Lets go of the value in a cell (a string may be freed) and leaves the
 /// cell with no value.
 ///
@@ -1127,6 +1177,46 @@ pub unsafe extern "C" fn nphp_set_place(
     }
 }
 
+/// Makes the array of `kept_cell` ready to be written over as a new copy
+/// of the array written in the script at `written_block`: its block's
+/// address, when nothing else uses it and it has that array's keys at the
+/// same places and no other, with the values written in the script back
+/// in their places and `null` in those of `filled_places` (a bit each),
+/// which the program writes next. 0, with nothing done, for any other
+/// cell: the program then takes a copy of the array as it is written.
+///
+/// # Safety
+/// `kept_cell` is a cell; the address is that of a live array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_refill_array(
+    kept_cell: *mut ValueCell,
+    written_block: u64,
+    filled_places: u64,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let written_view = ArrayView::from_address(written_block);
+        let place_count = written_view.count_places();
+        if place_count > 64 || (place_count < 64 && filled_places >> place_count != 0) {
+            return 0;
+        }
+        let Some(kept_array) = (*(kept_cell as *mut ItemValue)).find_array_mut() else {
+            return 0;
+        };
+        let Some(kept_items) = kept_array.find_refilled_items(written_view) else {
+            return 0;
+        };
+        for (place_index, kept_item) in kept_items.iter_mut().enumerate() {
+            if filled_places >> place_index & 1 != 0 {
+                kept_item.write_over(ItemValue::NULL_VALUE);
+            } else if let Some(written_item) = written_view.find_place_value(place_index) {
+                kept_item.write_over(written_item.clone());
+            }
+        }
+        (*kept_cell).cell_payload
+    }
+}
+
 /// The address of the element with this key of the array at `block_address`,
 /// or 0.
 ///
@@ -1151,10 +1241,36 @@ pub unsafe extern "C" fn nphp_find_text_item(block_address: u64, text_block: *mu
             text_heap::find_text_bytes(text_block),
             (*text_block).text_length as usize,
         );
-        find_item_address(
-            ArrayView::from_address(block_address),
-            value_rules::find_text_key(key_bytes),
-        )
+        // A key found where one like it was found last: no table has a
+        // whole number's string as a key, so nothing else is looked at.
+        if let Some(item_value) = ArrayView::from_address(block_address).find_hinted_text(key_bytes)
+        {
+            return item_value.find_cell() as u64;
+        }
+        find_text_item_slowly(block_address, text_block)
+    }
+}
+
+/// [`nphp_find_text_item`] by the key's hash, or as the whole number the
+/// string is.
+///
+/// # Safety
+/// As [`nphp_find_text_item`].
+#[inline(never)]
+unsafe fn find_text_item_slowly(block_address: u64, text_block: *mut TextBlock) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        let key_bytes = core::slice::from_raw_parts(
+            text_heap::find_text_bytes(text_block),
+            (*text_block).text_length as usize,
+        );
+        let array_view = ArrayView::from_address(block_address);
+        match value_rules::find_text_key(key_bytes) {
+            ArrayKey::TextKey(key_bytes) => array_view
+                .find_text_quickly(key_bytes)
+                .map_or(0, |item_value| item_value.find_cell() as u64),
+            array_key => find_item_address(array_view, array_key),
+        }
     }
 }
 
@@ -1177,6 +1293,10 @@ pub unsafe extern "C" fn nphp_find_written_item(
             (*text_block).text_length as usize,
         );
         let array_view = ArrayView::from_address(block_address);
+        // No string is a key of a list, or of a table of whole numbers.
+        if array_view.lacks_text_keys() {
+            return 0;
+        }
         let Some(place_index) = array_view.find_key_place(ArrayKey::TextKey(key_bytes)) else {
             return 0;
         };
@@ -1201,9 +1321,116 @@ pub unsafe extern "C" fn nphp_open_item(
     key_payload: u64,
     is_text: u64,
 ) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        let container_tag = value_cells::read_tag(container_cell);
+        // A whole number in a table of the cell's own: one walk, or none
+        // in a table of a few places.
+        if is_text == 0
+            && container_tag == ARRAY_TAG
+            && let Some(item_address) = (*(container_cell as *mut ArrayValue))
+                .open_number_item(key_payload as i64)
+        {
+            return (*item_address.as_ptr()).find_cell_mut() as u64;
+        }
+        if is_text != 0 && container_tag == ARRAY_TAG {
+            return open_text_item(container_cell, key_payload);
+        }
+        // An array of this key alone, made and freed before: taken as it
+        // was kept, when the key is the very string. The cell holds
+        // nothing to let go of.
+        if (container_tag == UNSET_TAG || container_tag == NULL_TAG) && is_text != 0 {
+            let text_block = key_payload as *mut TextBlock;
+            if let Ok(kept_array) = ArrayValue::create_from_kept(
+                &*(&raw const text_block as *const KeyText),
+                ItemValue::NULL_VALUE,
+            ) {
+                let block_address = kept_array.into_address();
+                *container_cell = ValueCell {
+                    cell_payload: block_address,
+                    cell_tag: u64::from(ARRAY_TAG),
+                };
+                return block_address + crate::array_blocks::ARRAY_HEADER_SIZE as u64;
+            }
+        }
+        open_item_slowly(container_cell, key_payload, is_text)
+    }
+}
+
+/// [`nphp_open_item`] for a string in a cell that holds an array. A
+/// string that is no whole number (none starts with any other byte than
+/// a digit or `-`) in a table of the cell's own is found where it was
+/// found last, or by its hash once, and added when it isn't there.
+///
+/// # Safety
+/// As [`nphp_open_item`]; the cell holds an array and the key is a string.
+#[inline(never)]
+unsafe fn open_text_item(container_cell: *mut ValueCell, key_payload: u64) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let text_block = key_payload as *mut TextBlock;
+        let key_bytes = core::slice::from_raw_parts(
+            text_heap::find_text_bytes(text_block),
+            (*text_block).text_length as usize,
+        );
+        let array_value = &mut *(container_cell as *mut ArrayValue);
+        if array_value.is_unshared()
+            && let Some(item_value) = array_value.find_view().find_hinted_text(key_bytes)
+        {
+            return item_value.find_cell() as u64;
+        }
+        open_text_slowly(container_cell, key_payload)
+    }
+}
+
+/// [`open_text_item`] by the key's hash.
+///
+/// # Safety
+/// As [`open_text_item`].
+#[inline(never)]
+unsafe fn open_text_slowly(container_cell: *mut ValueCell, key_payload: u64) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let text_block = key_payload as *mut TextBlock;
+        let key_bytes = core::slice::from_raw_parts(
+            text_heap::find_text_bytes(text_block),
+            (*text_block).text_length as usize,
+        );
+        let array_value = &mut *(container_cell as *mut ArrayValue);
+        if let Some(&first_byte) = key_bytes.first()
+            && !first_byte.is_ascii_digit()
+            && first_byte != b'-'
+            && let Some(found_item) = array_value.find_own_text(key_bytes)
+        {
+            let item_address = match found_item {
+                Some(item_address) => item_address.as_ptr(),
+                None => {
+                    let Ok(place_index) = array_value.insert_item(
+                        ArrayKey::TextKey(key_bytes),
+                        Some(KeyText::share_block(text_block)),
+                        ItemValue::NULL_VALUE,
+                    ) else {
+                        return 0;
+                    };
+                    array_value.find_place_mut(place_index) as *mut ItemValue
+                }
+            };
+            return (*item_address).find_cell_mut() as u64;
+        }
+        open_item_slowly(container_cell, key_payload, 1)
+    }
+}
+
+/// [`nphp_open_item`] for all it does not do at once.
+///
+/// # Safety
+/// As [`nphp_open_item`].
+#[inline(never)]
+unsafe fn open_item_slowly(container_cell: *mut ValueCell, key_payload: u64, is_text: u64) -> u64 {
     // Safety: the caller's promise; a cell is an item's.
     unsafe {
         let container_tag = value_cells::read_tag(container_cell);
+        let text_block = key_payload as *mut TextBlock;
         if container_tag == UNSET_TAG || container_tag == NULL_TAG {
             let empty_item = ItemValue::create_array(ArrayValue::create_empty());
             write_item(container_cell, empty_item);
@@ -1211,7 +1438,12 @@ pub unsafe extern "C" fn nphp_open_item(
         let Some(array_value) = (*(container_cell as *mut ItemValue)).find_array_mut() else {
             return 0;
         };
-        let text_block = key_payload as *mut TextBlock;
+        // A whole number in a table of the cell's own: one walk.
+        if is_text == 0
+            && let Some(item_address) = array_value.open_number_item(key_payload as i64)
+        {
+            return (*item_address.as_ptr()).find_cell_mut() as u64;
+        }
         let array_key = if is_text == 0 {
             ArrayKey::WholeNumber(key_payload as i64)
         } else {
@@ -1250,13 +1482,261 @@ pub unsafe extern "C" fn nphp_make_list_room(container_cell: *mut ValueCell) -> 
     unsafe {
         let container_tag = value_cells::read_tag(container_cell);
         if container_tag == UNSET_TAG || container_tag == NULL_TAG {
-            let empty_item = ItemValue::create_array(ArrayValue::create_empty());
-            write_item(container_cell, empty_item);
+            // The cell holds nothing to let go of.
+            let Some(new_array) = ArrayValue::create_list_room() else {
+                return 0;
+            };
+            let block_address = new_array.into_address();
+            *container_cell = ValueCell {
+                cell_payload: block_address,
+                cell_tag: u64::from(ARRAY_TAG),
+            };
+            return block_address;
         }
         let has_room = (*(container_cell as *mut ItemValue))
             .find_array_mut()
             .is_some_and(|array_value| array_value.make_next_room());
         if has_room { (*container_cell).cell_payload } else { 0 }
+    }
+}
+
+/// The longest string written in the script that [`nphp_find_joined_item`]
+/// joins a number to.
+pub const MOST_JOINED_KEY: usize = 24;
+
+/// The element whose key is the string written in the script at
+/// `left_record` joined with a whole number, in the array at
+/// `block_address`: its address, or 0. No string is made. The record is
+/// the string's length in 8 bytes, then [`MOST_JOINED_KEY`] bytes that
+/// begin with the string; the string has a byte at least and begins with
+/// no digit and no `-`, so the key is never a whole number.
+///
+/// # Safety
+/// The address is that of a live array; the record is such a one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_find_joined_item(
+    block_address: u64,
+    left_record: *const u64,
+    right_number: i64,
+) -> u64 {
+    // Safety: the caller's promise.
+    let array_view = unsafe { ArrayView::from_address(block_address) };
+    if array_view.has_number_keys() {
+        return 0;
+    }
+    let mut key_bytes = [0u8; MOST_JOINED_KEY + 20];
+    // Safety: the caller's promise; the room is longer than the record's
+    // bytes.
+    let left_length = unsafe {
+        core::ptr::copy_nonoverlapping(
+            left_record.add(1) as *const [u8; MOST_JOINED_KEY],
+            key_bytes.as_mut_ptr() as *mut [u8; MOST_JOINED_KEY],
+            1,
+        );
+        (*left_record as usize).min(MOST_JOINED_KEY)
+    };
+    let digit_start = left_length + usize::from(right_number < 0);
+    let left_number = right_number.unsigned_abs();
+    let mut digit_count = 1;
+    let mut digit_limit = 10;
+    while left_number >= digit_limit && digit_count < 20 {
+        digit_count += 1;
+        digit_limit = digit_limit.saturating_mul(10);
+    }
+    key_bytes[left_length] = b'-';
+    let mut left_number = left_number;
+    for digit_place in (digit_start..digit_start + digit_count).rev() {
+        key_bytes[digit_place] = b'0' + (left_number % 10) as u8;
+        left_number /= 10;
+    }
+    let key_bytes = &key_bytes[..digit_start + digit_count];
+    array_view
+        .find_text_quickly(key_bytes)
+        .map_or(0, |item_value| item_value.find_cell() as u64)
+}
+
+/// The four slots a loop of one step on a list names, each as its
+/// distance in cells from the loop's counter ([`nphp_append_turns`]).
+#[inline(always)]
+fn read_turn_offsets(slot_offsets: u64) -> [isize; 4] {
+    [0, 16, 32, 48].map(|bit_shift| (slot_offsets >> bit_shift) as i16 as isize)
+}
+
+/// Where a loop of one step on a list ends: the number in the slot
+/// `limit_offset` cells from the counter, or `limit_number` when it is 0.
+/// `None` for a slot that holds no whole number.
+///
+/// # Safety
+/// `key_cell` is a slot, and so is the cell at that distance.
+#[inline(always)]
+unsafe fn read_turn_limit(
+    key_cell: *const ValueCell,
+    limit_offset: isize,
+    limit_number: i64,
+) -> Option<i64> {
+    if limit_offset == 0 {
+        return Some(limit_number);
+    }
+    // Safety: the caller's promise.
+    unsafe {
+        let limit_cell = key_cell.offset(limit_offset);
+        (value_cells::read_tag(limit_cell) == INTEGER_TAG).then(|| (*limit_cell).cell_payload as i64)
+    }
+}
+
+/// Writes a whole number over a temporary value.
+///
+/// # Safety
+/// `target_cell` is a slot.
+#[inline(always)]
+unsafe fn write_turn_number(target_cell: *mut ValueCell, whole_number: i64) {
+    // Safety: the caller's promise; what the slot held is let go of.
+    unsafe {
+        if value_cells::read_tag(target_cell) >= TEXT_TAG {
+            value_cells::release_value(target_cell);
+        }
+        *target_cell = ValueCell {
+            cell_payload: whole_number as u64,
+            cell_tag: u64::from(INTEGER_TAG),
+        };
+    }
+}
+
+/// The turns of `for (...; $key < <limit>; $key++) { $list[] = $added +
+/// $key; }` that are usual ones, at once: whole numbers, put at the end
+/// of a list of the variable's own for as long as it has room. The
+/// counter is stepped for each, and the temporary value holds the last
+/// sum. 1 when the loop is over; 0, with the turns left for the loop's
+/// own code (none done, when nothing was usual), when it is not.
+/// `slot_offsets`: where the list, `$added`, the temporary value and the
+/// limit are ([`read_turn_offsets`]).
+///
+/// # Safety
+/// `key_cell` is a slot, and so are the cells at those distances.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_append_turns(
+    key_cell: *mut ValueCell,
+    slot_offsets: u64,
+    limit_number: i64,
+) -> u64 {
+    let [list_offset, added_offset, target_offset, limit_offset] = read_turn_offsets(slot_offsets);
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let added_cell = key_cell.offset(added_offset);
+        let list_cell = key_cell.offset(list_offset);
+        if value_cells::read_tag(key_cell) != INTEGER_TAG
+            || value_cells::read_tag(added_cell) != INTEGER_TAG
+        {
+            return 0;
+        }
+        let Some(limit_value) = read_turn_limit(key_cell, limit_offset, limit_number) else {
+            return 0;
+        };
+        let key_number = (*key_cell).cell_payload as i64;
+        let Some(first_number) = ((*added_cell).cell_payload as i64).checked_add(key_number) else {
+            return 0;
+        };
+        let wanted_count = match limit_value.checked_sub(key_number) {
+            Some(wanted_count) if wanted_count > 0 => wanted_count as usize,
+            _ => return 0,
+        };
+        let Some(array_value) = (*(list_cell as *mut ItemValue)).find_array_mut() else {
+            return 0;
+        };
+        let done_count = array_value.append_number_run(first_number, wanted_count);
+        if done_count == 0 {
+            return 0;
+        }
+        (*key_cell).cell_payload = (key_number + done_count as i64) as u64;
+        write_turn_number(
+            key_cell.offset(target_offset),
+            first_number + (done_count as i64 - 1),
+        );
+        u64::from(done_count == wanted_count)
+    }
+}
+
+/// The turns of `for (...; $key < <limit>; $key++) { $total +=
+/// $list[$key]; }` that are usual ones, at once: whole numbers read from
+/// a list one after the other, for as long as the total stays one. As
+/// [`nphp_append_turns`]; `slot_offsets` names the list, `$total`, the
+/// temporary value (which holds the last element read) and the limit.
+///
+/// # Safety
+/// `key_cell` is a slot, and so are the cells at those distances.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_add_turns(
+    key_cell: *mut ValueCell,
+    slot_offsets: u64,
+    limit_number: i64,
+) -> u64 {
+    let [list_offset, total_offset, target_offset, limit_offset] = read_turn_offsets(slot_offsets);
+    // Safety: the caller's promise; the list is not changed while its
+    // elements are read.
+    unsafe {
+        let total_cell = key_cell.offset(total_offset);
+        let list_cell = key_cell.offset(list_offset);
+        if value_cells::read_tag(key_cell) != INTEGER_TAG
+            || value_cells::read_tag(total_cell) != INTEGER_TAG
+            || value_cells::read_tag(list_cell) != ARRAY_TAG
+        {
+            return 0;
+        }
+        let Some(limit_value) = read_turn_limit(key_cell, limit_offset, limit_number) else {
+            return 0;
+        };
+        let Some(list_items) = ArrayView::from_address((*list_cell).cell_payload).read_list_items()
+        else {
+            return 0;
+        };
+        let first_key = (*key_cell).cell_payload as i64;
+        if first_key < 0 {
+            return 0;
+        }
+        let end_place = list_items.len().min(limit_value.max(0) as usize);
+        let Some(turn_items) = list_items.get(first_key as usize..end_place) else {
+            return 0;
+        };
+        let mut done_count = 0;
+        let mut total_number = (*total_cell).cell_payload as i64;
+        let mut last_number = 0;
+        for turn_item in turn_items {
+            let Some(item_number) = turn_item.read_whole() else {
+                break;
+            };
+            let Some(new_total) = total_number.checked_add(item_number) else {
+                break;
+            };
+            total_number = new_total;
+            last_number = item_number;
+            done_count += 1;
+        }
+        if done_count == 0 {
+            return 0;
+        }
+        let key_number = first_key + done_count;
+        (*key_cell).cell_payload = key_number as u64;
+        (*total_cell).cell_payload = total_number as u64;
+        write_turn_number(key_cell.offset(target_offset), last_number);
+        u64::from(key_number >= limit_value)
+    }
+}
+
+/// `$list = []` for the list of a cell, when it is the cell's own and
+/// small: 1, with its values let go of and its room kept
+/// ([`ArrayValue::empty_list`]). 0, with nothing done, for any other cell.
+///
+/// # Safety
+/// `list_cell` is a cell.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_empty_list(list_cell: *mut ValueCell) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        u64::from(
+            (*(list_cell as *mut ItemValue))
+                .find_array_mut()
+                .is_some_and(ArrayValue::empty_list),
+        )
     }
 }
 
@@ -1279,6 +1759,9 @@ pub unsafe extern "C" fn nphp_remove_own_item(block_address: u64, key_payload: u
     unsafe {
         let mut array_value = core::mem::ManuallyDrop::new(ArrayValue::from_address(block_address));
         let array_key = if is_text == 0 {
+            if array_value.remove_number_item(key_payload as i64) {
+                return;
+            }
             ArrayKey::WholeNumber(key_payload as i64)
         } else {
             let text_block = key_payload as *mut TextBlock;
@@ -1752,8 +2235,9 @@ unsafe fn join_any_values(
 
 /// `target = '<text>' . <number>`, written over the string the target
 /// holds when nothing else uses it and its block is the size a new one
-/// would be (since improvement 14.4; one digit alone in 15.2): 0. 1, with
-/// nothing done, otherwise: the join runs as written.
+/// would be (since improvement 14.4; one digit alone in 15.2), in a new
+/// string otherwise (since improvement 18.1): 0. 1, with nothing done,
+/// past a memory limit: the join runs as written, and says so.
 ///
 /// # Safety
 /// `target_cell` is a cell; `left_part` is the left text's length (8
@@ -1764,63 +2248,101 @@ pub unsafe extern "C" fn nphp_join_number(
     left_part: *const u64,
     right_number: i64,
 ) -> u64 {
-    if value_cells::read_tag(target_cell) != TEXT_TAG {
-        return 1;
-    }
-    // Safety: the tag says the payload is a live block; the left part is
-    // constant data, never in it.
+    // Safety: a string's tag says the payload is a live block; the left
+    // part is constant data, never in it.
     unsafe {
-        let text_block = (*target_cell).cell_payload as *mut TextBlock;
-        if (*text_block).reference_count != 1 {
-            return 1;
+        // A number of four digits at most over the short string the
+        // target holds alone, of the same length or of another its block
+        // has room for: the bytes change, the length is counted, and
+        // nothing is called (most numbers of a loop have as many digits
+        // as the one before, or one more or less; which, a processor
+        // can't guess, so both go one way).
+        if (right_number as u64) < 10_000 && value_cells::read_tag(target_cell) == TEXT_TAG {
+            let text_block = (*target_cell).cell_payload as *mut TextBlock;
+            if (*text_block).reference_count == 1 {
+                let left_length = *left_part;
+                let (digit_bytes, digit_count) =
+                    value_rules::pack_short_number(right_number as u32);
+                let joined_length = left_length + digit_count as u64;
+                if text_heap::resize_kept_text(find_heap_state(), text_block, joined_length) {
+                    runtime_support::copy_text_part(
+                        text_heap::find_text_bytes(text_block),
+                        left_part.add(1) as *const u8,
+                        left_length as usize,
+                    );
+                    write_last_digits(text_block, left_length as usize, digit_bytes, digit_count);
+                    return 0;
+                }
+            }
         }
-        // One digit in place of another, as names made in a loop often
-        // end with: nothing but the bytes changes.
+        join_number_slowly(target_cell, left_part, right_number)
+    }
+}
+
+/// [`nphp_join_number`] for a string of another length, or a new one.
+///
+/// # Safety
+/// As [`nphp_join_number`].
+#[inline(never)]
+unsafe fn join_number_slowly(
+    target_cell: *mut ValueCell,
+    left_part: *const u64,
+    right_number: i64,
+) -> u64 {
+    // Safety: as [`nphp_join_number`].
+    unsafe {
         let left_length = *left_part;
-        if right_number as u64 <= 9 && (*text_block).text_length == left_length + 1 {
-            let joined_bytes = text_heap::find_text_bytes(text_block);
-            runtime_support::copy_text_part(
-                joined_bytes,
-                left_part.add(1) as *const u8,
-                left_length as usize,
-            );
-            *joined_bytes.add(left_length as usize) = b'0' + right_number as u8;
-            return 0;
+        let left_bytes = left_part.add(1) as *const u8;
+        let mut held_block = core::ptr::null_mut();
+        if value_cells::read_tag(target_cell) == TEXT_TAG {
+            let text_block = (*target_cell).cell_payload as *mut TextBlock;
+            if (*text_block).reference_count == 1 {
+                held_block = text_block;
+                // One digit in place of another, as names made in a loop
+                // often end with: nothing but the bytes changes.
+                if right_number as u64 <= 9 && (*text_block).text_length == left_length + 1 {
+                    let joined_bytes = text_heap::find_text_bytes(text_block);
+                    runtime_support::copy_text_part(joined_bytes, left_bytes, left_length as usize);
+                    *joined_bytes.add(left_length as usize) = b'0' + right_number as u8;
+                    return 0;
+                }
+            }
         }
         let left_length = left_length as usize;
         // Up to four digits: the bytes after the last one, 0 and inside
         // the block's own room, are nobody's.
         if (right_number as u64) < 10_000 {
             let (digit_bytes, digit_count) = value_rules::pack_short_number(right_number as u32);
-            let text_block = text_heap::reuse_text(
-                find_heap_state(),
-                text_block,
-                (left_length + digit_count) as u64,
-            );
+            let joined_length = (left_length + digit_count) as u64;
+            // As long as the string it holds alone: the bytes change,
+            // and nothing else (most numbers of a loop have as many
+            // digits as the one before).
+            let text_block = if !held_block.is_null() && (*held_block).text_length == joined_length
+            {
+                held_block
+            } else {
+                take_joined_block(target_cell, held_block, joined_length)
+            };
             if text_block.is_null() {
                 return 1;
             }
             let joined_bytes = text_heap::find_text_bytes(text_block);
-            runtime_support::copy_text_part(
-                joined_bytes,
-                left_part.add(1) as *const u8,
-                left_length,
-            );
+            runtime_support::copy_text_part(joined_bytes, left_bytes, left_length);
             write_last_digits(text_block, left_length, digit_bytes, digit_count);
             return 0;
         }
         let mut integer_buffer = [0; 20];
         let number_bytes = value_rules::format_integer(right_number, &mut integer_buffer);
-        let text_block = text_heap::reuse_text(
-            find_heap_state(),
-            text_block,
+        let text_block = take_joined_block(
+            target_cell,
+            held_block,
             (left_length + number_bytes.len()) as u64,
         );
         if text_block.is_null() {
             return 1;
         }
         let joined_bytes = text_heap::find_text_bytes(text_block);
-        runtime_support::copy_text_part(joined_bytes, left_part.add(1) as *const u8, left_length);
+        runtime_support::copy_text_part(joined_bytes, left_bytes, left_length);
         runtime_support::copy_text_part(
             joined_bytes.add(left_length),
             number_bytes.as_ptr(),
@@ -1828,6 +2350,43 @@ pub unsafe extern "C" fn nphp_join_number(
         );
     }
     0
+}
+
+/// The block [`nphp_join_number`] writes a string of `joined_length`
+/// bytes in, the target's when it is done: the one it holds alone
+/// (`held_block`, or null) when that is the size a new one would be, else
+/// a new one, put in the target in place of what it held. Null, with
+/// nothing done, past a memory limit.
+///
+/// # Safety
+/// `target_cell` is a cell; `held_block` is null or the block of the
+/// string it holds, used once, whose bytes the caller no longer needs.
+#[inline(never)]
+unsafe fn take_joined_block(
+    target_cell: *mut ValueCell,
+    held_block: *mut TextBlock,
+    joined_length: u64,
+) -> *mut TextBlock {
+    let heap_state = find_heap_state();
+    // Safety: the caller's promise; a new block is the target's alone.
+    unsafe {
+        if !held_block.is_null() {
+            let reused_block = text_heap::reuse_text(heap_state, held_block, joined_length);
+            if !reused_block.is_null() {
+                return reused_block;
+            }
+        }
+        let text_block = text_heap::allocate_text(heap_state, joined_length);
+        if text_block.is_null() {
+            return text_block;
+        }
+        release_value(target_cell);
+        (*target_cell) = ValueCell {
+            cell_payload: text_block as u64,
+            cell_tag: u64::from(TEXT_TAG),
+        };
+        text_block
+    }
 }
 
 /// A part of a join as text: a string's bytes and a whole number's digits
@@ -2265,6 +2824,52 @@ pub unsafe extern "C" fn nphp_compare_parts(
             return u64::from(is_same != is_negated);
         }
         compare_long_parts(other_bytes, first_slot, joined_parts, is_negated)
+    }
+}
+
+/// The longest string written in the script that
+/// [`nphp_compare_number_join`] compares.
+pub const MOST_COMPARED_TEXT: usize = 24;
+
+/// Whether the string at `text_block` is the string written in the
+/// script at `left_record` joined with a whole number: 1 or 0. The record
+/// is the string's length in 8 bytes, then [`MOST_COMPARED_TEXT`] bytes
+/// that begin with the string. No string is made.
+///
+/// # Safety
+/// The block is a live string's; the record is such a one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_compare_number_join(
+    text_block: *const TextBlock,
+    left_record: *const u64,
+    right_number: i64,
+) -> u64 {
+    // Safety: the caller's promise; the digits compared are inside the
+    // string, as its length says.
+    unsafe {
+        let left_length = (*left_record as usize).min(MOST_COMPARED_TEXT);
+        let text_length = (*text_block).text_length as usize;
+        let text_bytes = text_heap::find_text_bytes(text_block as *mut TextBlock) as *const u8;
+        if text_length <= left_length
+            || !runtime_support::is_same_text(text_bytes, left_record.add(1) as *const u8, left_length)
+        {
+            return 0;
+        }
+        let digit_count = text_length - left_length;
+        let digit_start = text_bytes.add(left_length);
+        if (right_number as u64) < 10_000 {
+            let (digit_bytes, short_count) = value_rules::pack_short_number(right_number as u32);
+            return u64::from(
+                short_count == digit_count
+                    && runtime_support::is_same_text(digit_start, digit_bytes.as_ptr(), digit_count),
+            );
+        }
+        let mut integer_buffer = [0; 20];
+        let number_bytes = value_rules::format_integer(right_number, &mut integer_buffer);
+        u64::from(
+            number_bytes.len() == digit_count
+                && runtime_support::is_same_text(digit_start, number_bytes.as_ptr(), digit_count),
+        )
     }
 }
 

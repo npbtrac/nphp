@@ -1046,6 +1046,10 @@ struct BlockCompiler {
     by_name_function_items: Vec<Option<String>>,
     /// Whether the block being compiled is a function's body.
     is_compiling_body: bool,
+    /// The variable an array written in the script is being compiled
+    /// for, in a statement that only gives it that array
+    /// ([`Self::compile_template`]).
+    kept_array_slot: Option<u32>,
     /// [`BytecodeProgram::may_limit_time`], so far.
     may_limit_time: bool,
     /// The variables of the block being compiled that surely have a value
@@ -2151,6 +2155,7 @@ impl BlockCompiler {
             unset_scope: UnsetScope::default(),
             by_name_function_items: Vec::new(),
             is_compiling_body: false,
+            kept_array_slot: None,
             may_limit_time: false,
         }
     }
@@ -3351,7 +3356,11 @@ impl BlockCompiler {
                 assigned_value,
                 line_number,
             } => {
+                if let ScriptExpression::ArrayLiteral { .. } = **assigned_value {
+                    self.kept_array_slot = Some(*variable_slot as u32);
+                }
                 self.compile_assigned(assigned_value, *variable_slot as u32, *line_number);
+                self.kept_array_slot = None;
                 self.mark_slot_set(*variable_slot as u32);
             }
             ScriptExpression::AssignByName {
@@ -4544,7 +4553,12 @@ impl BlockCompiler {
         // Made aside: its values may read what the target holds.
         let array_slot = self.allocate_temporary();
         if let Some((array_template, written_places)) = self.create_array_template(element_items) {
-            self.compile_template(element_items, (array_template, &written_places), array_slot);
+            let is_kept = self.kept_array_slot.take() == Some(target_slot);
+            self.compile_template(
+                element_items,
+                (array_template, &written_places),
+                (array_slot, is_kept),
+            );
             self.emit_instruction(
                 CodeInstruction::MoveValue {
                     target_slot,
@@ -4631,14 +4645,51 @@ impl BlockCompiler {
     }
 
     /// Makes an array from its template ([`Self::create_array_template`]):
-    /// a copy, then each value that isn't written, in its place.
+    /// a copy, then each value that isn't written, in its place. For an
+    /// array a variable keeps (`is_kept`), the values are worked out
+    /// first, so that nothing comes between the copy and the step that
+    /// moves it: the interpreter and a compiled program then write over
+    /// the array the variable holds, when they can. A variable read
+    /// before a value that is worked out is copied where PHP reads it:
+    /// what comes after may change it, or warn.
     fn compile_template(
         &mut self,
         element_items: &[ArrayElement],
         (array_template, written_places): (ScriptConstant, &[bool]),
-        array_slot: u32,
+        (array_slot, is_kept): (u32, bool),
     ) {
         let source_operand = self.add_constant(array_template);
+        let filled_elements = element_items
+            .iter()
+            .enumerate()
+            .filter(|(place_index, _)| !written_places[*place_index]);
+        let is_read_later = |array_element: &ArrayElement| {
+            matches!(
+                array_element.element_value,
+                ScriptExpression::VariableRead { .. } | ScriptExpression::ConstantValue(_)
+            )
+        };
+        let mut compiled_elements = Vec::new();
+        if is_kept {
+            let last_worked = filled_elements
+                .clone()
+                .filter(|(_, array_element)| !is_read_later(array_element))
+                .map(|(place_index, _)| place_index)
+                .next_back();
+            for (place_index, array_element) in filled_elements.clone() {
+                let element_value = &array_element.element_value;
+                let source_compiled = match element_value {
+                    ScriptExpression::VariableRead { .. }
+                        if last_worked.is_some_and(|worked_place| place_index < worked_place) =>
+                    {
+                        let read_compiled = self.compile_value(element_value);
+                        self.copy_read_value(read_compiled, read_compiled.read_line)
+                    }
+                    _ => self.compile_value(element_value),
+                };
+                compiled_elements.push(source_compiled);
+            }
+        }
         self.emit_instruction(
             CodeInstruction::CopyValue {
                 target_slot: array_slot,
@@ -4646,11 +4697,11 @@ impl BlockCompiler {
             },
             InstructionPlace::default(),
         );
-        for (place_index, array_element) in element_items.iter().enumerate() {
-            if written_places[place_index] {
-                continue;
-            }
-            let source_compiled = self.compile_value(&array_element.element_value);
+        for (element_index, (place_index, array_element)) in filled_elements.enumerate() {
+            let source_compiled = match compiled_elements.get(element_index) {
+                Some(&source_compiled) => source_compiled,
+                None => self.compile_value(&array_element.element_value),
+            };
             let element_line = array_element.line_number;
             self.emit_instruction(
                 CodeInstruction::SetPlace {
@@ -6225,6 +6276,83 @@ fn create_place(instruction_line: u32, operand_lines: [u32; 2]) -> InstructionPl
     }
 }
 
+/// What follows the copy of an array written in the script when a
+/// variable keeps the array and each value that is worked out comes from
+/// a slot ([`find_array_refill`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrayRefill {
+    /// The variable the array is moved to.
+    pub kept_slot: u32,
+    /// How many [`CodeInstruction::SetPlace`] follow the copy.
+    pub fill_count: usize,
+    /// The places they write, a bit each.
+    pub filled_places: u64,
+}
+
+/// The most places [`ArrayRefill::filled_places`] has a bit for.
+pub const MOST_REFILLED_PLACES: u32 = 64;
+
+/// The [`ArrayRefill`] of the instructions after the copy at `copy_index`:
+/// each a value of a slot in a place of the copy, up to the one that
+/// moves the array to a variable none of them reads. A compiled program
+/// then writes the values over the array the variable holds, when that
+/// is the array an earlier turn made of the same one and nothing else
+/// uses it. `None` for any other instructions.
+pub fn find_array_refill(
+    instruction_items: &[CodeInstruction],
+    copy_index: usize,
+) -> Option<ArrayRefill> {
+    let CodeInstruction::CopyValue {
+        target_slot: written_slot,
+        source_operand: ValueOperand::ConstantItem(_),
+    } = *instruction_items.get(copy_index)?
+    else {
+        return None;
+    };
+    let first_index = copy_index + 1;
+    let mut filled_places = 0u64;
+    let mut move_index = first_index;
+    let kept_slot = loop {
+        match *instruction_items.get(move_index)? {
+            CodeInstruction::SetPlace {
+                target_slot,
+                source_operand: ValueOperand::SlotValue(source_slot),
+                place_index,
+                ..
+            } if target_slot == written_slot
+                && source_slot != written_slot
+                && place_index < MOST_REFILLED_PLACES =>
+            {
+                filled_places |= 1 << place_index;
+            }
+            CodeInstruction::MoveValue {
+                target_slot,
+                source_slot,
+            } if source_slot == written_slot && target_slot != written_slot => break target_slot,
+            _ => return None,
+        }
+        move_index += 1;
+    };
+    // A value of the variable itself would be read from the array that
+    // is being written.
+    let reads_kept = instruction_items[first_index..move_index]
+        .iter()
+        .any(|fill_instruction| {
+            matches!(
+                fill_instruction,
+                CodeInstruction::SetPlace {
+                    source_operand: ValueOperand::SlotValue(source_slot),
+                    ..
+                } if *source_slot == kept_slot
+            )
+        });
+    (move_index > first_index && !reads_kept).then_some(ArrayRefill {
+        kept_slot,
+        fill_count: move_index - first_index,
+        filled_places,
+    })
+}
+
 /// An instruction's operands, in order.
 pub fn list_operands(
     code_instruction: CodeInstruction,
@@ -6466,6 +6594,131 @@ pub fn replace_operand(
         *operand_place = new_operand;
     }
     code_instruction
+}
+
+/// `(int)` of a string made just before from a whole number, into a
+/// temporary slot nothing else reads ([`find_once_read_texts`]): the
+/// number itself when the slot holds a whole number, with no string made.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WholeCast {
+    pub target_slot: u32,
+    pub whole_slot: u32,
+}
+
+/// The [`WholeCast`] at `text_index`: `(int) (string) $slot`, or `(int)`
+/// of `$slot` joined with strings written in the script, the first of
+/// which can't go on a number (`(int) ($slot . ' pieces')`).
+pub fn find_whole_cast(
+    instruction_items: &[CodeInstruction],
+    constant_items: &[ScriptConstant],
+    text_index: usize,
+) -> Option<WholeCast> {
+    // Whether the constant is a string that leaves a number before it as
+    // it is: a digit, `.`, `e` or `E` would make another number of it.
+    let ends_number =
+        |constant_index: usize, may_be_empty: bool| match constant_items.get(constant_index) {
+            Some(ScriptConstant::TextBytes(text_bytes)) => match text_bytes.first() {
+                Some(&first_byte) => {
+                    !first_byte.is_ascii_digit() && !matches!(first_byte, b'.' | b'e' | b'E')
+                }
+                None => may_be_empty,
+            },
+            _ => false,
+        };
+    let (text_slot, whole_slot) = match *instruction_items.get(text_index)? {
+        CodeInstruction::CastValue {
+            cast_kind: CastKind::TextBytes,
+            target_slot,
+            source_operand: ValueOperand::SlotValue(whole_slot),
+        } => (target_slot, whole_slot),
+        CodeInstruction::JoinValues {
+            target_slot,
+            left_operand: ValueOperand::SlotValue(whole_slot),
+            right_operand: ValueOperand::ConstantItem(constant_index),
+        } if ends_number(constant_index as usize, true) => (target_slot, whole_slot),
+        CodeInstruction::JoinParts {
+            target_slot,
+            part_items,
+        } => {
+            let whole_slot = part_items[0].find_slot()?;
+            // The string right after the number is not empty: the one
+            // after an empty one could go on the number.
+            let is_ended = part_items[1].find_operand().is_some_and(|part_operand| {
+                matches!(part_operand, ValueOperand::ConstantItem(constant_index)
+                    if ends_number(constant_index as usize, false))
+            });
+            let has_other_texts = part_items[2..].iter().all(|part_operand| {
+                *part_operand == PartOperand::NO_PART
+                    || matches!(
+                        part_operand.find_operand(),
+                        Some(ValueOperand::ConstantItem(constant_index))
+                            if matches!(
+                                constant_items.get(constant_index as usize),
+                                Some(ScriptConstant::TextBytes(_))
+                            )
+                    )
+            });
+            if !is_ended || !has_other_texts {
+                return None;
+            }
+            (target_slot, whole_slot)
+        }
+        _ => return None,
+    };
+    let CodeInstruction::CastValue {
+        cast_kind: CastKind::IntegerNumber,
+        target_slot,
+        source_operand: ValueOperand::SlotValue(source_slot),
+    } = *instruction_items.get(text_index + 1)?
+    else {
+        return None;
+    };
+    (source_slot == text_slot && whole_slot != text_slot).then_some(WholeCast {
+        target_slot,
+        whole_slot,
+    })
+}
+
+/// The joins and casts to a string into a temporary slot (from
+/// `temporary_start`) whose value one instruction reads, by index: one
+/// pass from the end, which counts the reads of each slot up to the
+/// instruction that writes it next. An instruction whose writes aren't
+/// known counts as writing none, which counts more reads, never fewer.
+pub fn find_once_read_texts(
+    instruction_items: &[CodeInstruction],
+    temporary_start: u32,
+) -> Vec<bool> {
+    let mut once_read_items = vec![false; instruction_items.len()];
+    // By slot, as long as the highest slot read so far.
+    let mut read_counts: Vec<u32> = Vec::new();
+    for (instruction_index, &code_instruction) in instruction_items.iter().enumerate().rev() {
+        if let Some(written_slot) = find_written_slot(code_instruction) {
+            let read_count = read_counts
+                .get_mut(written_slot as usize)
+                .map_or(0, core::mem::take);
+            once_read_items[instruction_index] = written_slot >= temporary_start
+                && read_count == 1
+                && matches!(
+                    code_instruction,
+                    CodeInstruction::JoinParts { .. }
+                        | CodeInstruction::JoinValues { .. }
+                        | CodeInstruction::CastValue {
+                            cast_kind: CastKind::TextBytes,
+                            ..
+                        }
+                );
+        }
+        for value_operand in list_operands(code_instruction).into_iter().flatten() {
+            if let ValueOperand::SlotValue(slot_index) = value_operand {
+                let slot_index = slot_index as usize;
+                if slot_index >= read_counts.len() {
+                    read_counts.resize(slot_index + 1, 0);
+                }
+                read_counts[slot_index] += 1;
+            }
+        }
+    }
+    once_read_items
 }
 
 #[cfg(test)]

@@ -10,17 +10,17 @@
 
 use super::*;
 use crate::array_blocks::{
-    ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, BLOCK_FORM_OFFSET, NEXT_KEY_OFFSET, ROOM_COUNT_OFFSET,
-    USED_COUNT_OFFSET,
+    ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, BLOCK_FORM_OFFSET, ELEMENT_COUNT_OFFSET, NEXT_KEY_BITS,
+    NEXT_KEY_OFFSET, ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
+use crate::native_layout::{NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_SIZE_OFFSET};
 use crate::value_rules::{OffsetReadKind, StepDirection, find_text_key};
 
 /// `mov r64, [base + disp8]` and the like, for
 /// [`CodeAssembler::emit_base_operation`].
 const LOAD_WORD: &[u8] = &[0x48, 0x8B];
 const STORE_WORD: &[u8] = &[0x48, 0x89];
-const COMPARE_WORD: &[u8] = &[0x48, 0x3B];
 const LOAD_HALF: &[u8] = &[0x8B];
 const COMPARE_HALF: &[u8] = &[0x3B];
 /// With the operation in the register's place: `inc` 0, `cmp` 7.
@@ -29,6 +29,10 @@ const STEP_HALF: &[u8] = &[0xFF];
 const CONSTANT_BYTE: &[u8] = &[0x80];
 const CONSTANT_HALF: &[u8] = &[0x83];
 const CONSTANT_WORD: &[u8] = &[0x48, 0x83];
+const COMPARE_WORD: &[u8] = &[0x48, 0x3B];
+const LOAD_ADDRESS: &[u8] = &[0x48, 0x8D];
+/// `mov qword [base + offset], imm32`, with the operation number 0.
+const CONSTANT_STORE: &[u8] = &[0x48, 0xC7];
 const COMPARE_NUMBER: RegisterCode = 7;
 const STEP_NUMBER: RegisterCode = 0;
 
@@ -36,6 +40,223 @@ const TAG_OFFSET: u8 = CELL_TAG_OFFSET as u8;
 /// The largest key written in the script whose place in a list is worked
 /// out when compiling.
 const MOST_WRITTEN_PLACE: i64 = 1 << 24;
+/// The largest block of a string that waits in a temporary slot for the
+/// next one made there ([`NativeCompiler::emit_item_store`]): the two
+/// smallest sizes of blocks.
+const SWAPPED_BLOCK_SIZE: u8 = 64;
+
+/// A loop whose turn is one step on a list, as
+/// `for (...; $key < <limit>; $key++) { $list[] = $other + $key; }` or
+/// `{ $total += $list[$key]; }`: its usual turns are the runtime's, at
+/// once ([`NativeCompiler::emit_list_turns`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ListTurns {
+    /// The runtime's routine for these turns.
+    routine_address: u64,
+    key_slot: u32,
+    /// Where the list, `$other` or `$total`, the temporary value and the
+    /// limit are, each as its distance in slots from the counter, 16 bits
+    /// each; the limit's is 0 when it is a number.
+    slot_offsets: u64,
+    limit_number: i64,
+    /// The instruction after the loop.
+    pub(super) end_index: usize,
+}
+
+impl ListTurns {
+    /// The loop that begins at `head_index`, when it is such a one.
+    pub(super) fn find_turns(
+        instruction_items: &[CodeInstruction],
+        head_index: usize,
+    ) -> Option<ListTurns> {
+        let (routine_address, turn_slots, step_index) = match (
+            *instruction_items.get(head_index)?,
+            *instruction_items.get(head_index + 1)?,
+            *instruction_items.get(head_index + 2)?,
+        ) {
+            (
+                CodeInstruction::ArithmeticValue {
+                    arithmetic_operator: ArithmeticOperator::AddOperator,
+                    target_slot,
+                    left_operand: ValueOperand::SlotValue(left_slot),
+                    right_operand: ValueOperand::SlotValue(right_slot),
+                },
+                CodeInstruction::ChangePath {
+                    result_slot: NO_RESULT_SLOT,
+                    container_slot,
+                    stored_operand: StoredOperand::SlotValue(stored_slot),
+                    path_action: PathAction::StoreValue,
+                    key_count: 1,
+                    ..
+                },
+                CodeInstruction::PathKey { key_operand: None },
+            ) if stored_slot == target_slot => (
+                NPHP_APPEND_TURNS_ADDRESS,
+                [container_slot, left_slot, right_slot, target_slot],
+                head_index + 3,
+            ),
+            (
+                CodeInstruction::ReadOffset {
+                    target_slot,
+                    container_operand: ValueOperand::SlotValue(container_slot),
+                    key_operand: ValueOperand::SlotValue(key_slot),
+                    read_kind: OffsetReadKind::PlainRead,
+                    is_compared: false,
+                },
+                CodeInstruction::ArithmeticValue {
+                    arithmetic_operator: ArithmeticOperator::AddOperator,
+                    target_slot: total_slot,
+                    left_operand: ValueOperand::SlotValue(left_slot),
+                    right_operand: ValueOperand::SlotValue(right_slot),
+                },
+                _,
+            ) if (left_slot == total_slot && right_slot == target_slot)
+                || (left_slot == target_slot && right_slot == total_slot) =>
+            {
+                (
+                    NPHP_ADD_TURNS_ADDRESS,
+                    [container_slot, total_slot, key_slot, target_slot],
+                    head_index + 2,
+                )
+            }
+            _ => return None,
+        };
+        let (
+            CodeInstruction::StepSlot {
+                variable_slot: key_slot,
+                step_direction: StepDirection::StepUp,
+            },
+            CodeInstruction::JumpIfLess {
+                left_operand: ValueOperand::SlotValue(compared_slot),
+                right_operand,
+                target_index,
+            },
+        ) = (
+            *instruction_items.get(step_index)?,
+            *instruction_items.get(step_index + 1)?,
+        )
+        else {
+            return None;
+        };
+        // The counter is one of the two a sum of the first kind adds.
+        let [list_slot, first_slot, second_slot, target_slot] = turn_slots;
+        let other_slot = match (first_slot == key_slot, second_slot == key_slot) {
+            (true, false) => second_slot,
+            (false, true) => first_slot,
+            _ => return None,
+        };
+        let (limit_slot, limit_number) = match right_operand {
+            ValueOperand::ConstantValue(limit_number) => (None, limit_number),
+            ValueOperand::SlotValue(limit_slot) => (Some(limit_slot), 0),
+            ValueOperand::ConstantItem(_) => return None,
+        };
+        let is_other_named = [list_slot, target_slot, other_slot]
+            .iter()
+            .any(|&named_slot| named_slot == key_slot || Some(named_slot) == limit_slot);
+        if compared_slot != key_slot
+            || target_index as usize != head_index
+            || is_other_named
+            || list_slot == target_slot
+            || list_slot == other_slot
+            || target_slot == other_slot
+        {
+            return None;
+        }
+        let mut slot_offsets = 0;
+        for (place_index, named_slot) in [
+            Some(list_slot),
+            Some(other_slot),
+            Some(target_slot),
+            limit_slot,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Some(named_slot) = named_slot else {
+                continue;
+            };
+            let slot_offset = i16::try_from(i64::from(named_slot) - i64::from(key_slot)).ok()?;
+            slot_offsets |= u64::from(slot_offset as u16) << (16 * place_index);
+        }
+        Some(ListTurns {
+            routine_address,
+            key_slot,
+            slot_offsets,
+            limit_number,
+            end_index: step_index + 2,
+        })
+    }
+}
+
+/// The longest string written in the script that a [`JoinedKeyRead`] joins
+/// a number to: the runtime's `MOST_JOINED_KEY`.
+const MOST_JOINED_KEY: usize = 24;
+
+/// `target = $container['<text>' . $right]`: a join of a string written
+/// in the script and a slot, into a temporary slot that
+/// [`find_once_read_texts`] found read only by the read of an element
+/// right after, as its key ([`NativeCompiler::emit_joined_key_read`]).
+#[derive(Debug, Clone)]
+pub(super) struct JoinedKeyRead {
+    target_slot: u32,
+    container_slot: u32,
+    right_slot: u32,
+    read_kind: OffsetReadKind,
+    left_bytes: Vec<u8>,
+}
+
+impl JoinedKeyRead {
+    /// The [`JoinedKeyRead`] at `join_index`.
+    pub(super) fn find_read(
+        bytecode_program: &BytecodeProgram,
+        instruction_items: &[CodeInstruction],
+        join_index: usize,
+    ) -> Option<JoinedKeyRead> {
+        let (
+            CodeInstruction::JoinValues {
+                target_slot: join_slot,
+                left_operand: ValueOperand::ConstantItem(constant_index),
+                right_operand: ValueOperand::SlotValue(right_slot),
+            },
+            CodeInstruction::ReadOffset {
+                target_slot,
+                container_operand: ValueOperand::SlotValue(container_slot),
+                key_operand: ValueOperand::SlotValue(key_slot),
+                read_kind,
+                is_compared: false,
+            },
+        ) = (
+            *instruction_items.get(join_index)?,
+            *instruction_items.get(join_index + 1)?,
+        )
+        else {
+            return None;
+        };
+        if key_slot != join_slot
+            || right_slot == join_slot
+            || container_slot == join_slot
+            || target_slot == join_slot
+        {
+            return None;
+        }
+        let crate::value_rules::ValueView::TextBytes(left_bytes) =
+            view_constant(&bytecode_program.constant_items[constant_index as usize])
+        else {
+            return None;
+        };
+        // A key that begins so is never a whole number (`'8'` is 8).
+        let is_text_key = left_bytes
+            .first()
+            .is_some_and(|&first_byte| !first_byte.is_ascii_digit() && first_byte != b'-');
+        (is_text_key && left_bytes.len() <= MOST_JOINED_KEY).then(|| JoinedKeyRead {
+            target_slot,
+            container_slot,
+            right_slot,
+            read_kind,
+            left_bytes: left_bytes.to_vec(),
+        })
+    }
+}
 
 /// The key of an element.
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +352,36 @@ impl NativeCompiler<'_> {
                 general_label,
             );
         }
+        // A plain read's value stays in rax and rcx for an instruction
+        // that takes it from there.
+        let held_value = (read_kind == OffsetReadKind::PlainRead)
+            .then(|| {
+                self.plan_held_value(
+                    bytecode_program,
+                    self.current_block,
+                    target_slot,
+                    Some(RCX_REGISTER),
+                )
+            })
+            .flatten();
+        self.emit_found_read(
+            (target_slot, held_value),
+            read_kind,
+            (missing_label, general_label),
+        );
+        Some(general_label)
+    }
+
+    /// `target =` the element at rdx, as a read of this kind gives it; a
+    /// quiet read's `missing_label` is placed, where `null` is given.
+    /// `held_value` is what the next instruction takes from rax and rcx
+    /// ([`NativeCompiler::plan_held_value`]).
+    fn emit_found_read(
+        &mut self,
+        (target_slot, held_value): (u32, Option<HeldValue>),
+        read_kind: OffsetReadKind,
+        (missing_label, general_label): (CodeLabel, CodeLabel),
+    ) {
         let assembler = &mut self.code_assembler;
         let ready_label = assembler.create_label();
         assembler.emit_base_operation(LOAD_WORD, RCX_REGISTER, RDX_REGISTER, TAG_OFFSET);
@@ -148,12 +399,105 @@ impl NativeCompiler<'_> {
             assembler.emit_jump(ready_label);
             assembler.end_cold_code();
         }
-        self.emit_pair_release(target_slot, (RAX_REGISTER, RCX_REGISTER));
+        if held_value.is_none_or(|held_value| held_value.is_stored) {
+            self.emit_pair_release(target_slot, (RAX_REGISTER, RCX_REGISTER));
+            let slot_base = self.slot_base;
+            let assembler = &mut self.code_assembler;
+            assembler.emit_store_memory(find_cell_field(slot_base, target_slot), RAX_REGISTER);
+            assembler.emit_store_memory(find_tag_field(slot_base, target_slot), RCX_REGISTER);
+        }
+        if held_value.is_some() {
+            self.held_value = held_value;
+        }
+    }
+
+    /// `target =` the element whose address the instruction before left
+    /// in rdx ([`NativeCompiler::plan_held_element`]), which has a value:
+    /// nothing is looked for. What the read does itself otherwise is at
+    /// `ordinary_label`.
+    pub(super) fn emit_held_read(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        target_slot: u32,
+        read_kind: OffsetReadKind,
+        ordinary_label: CodeLabel,
+    ) {
+        let missing_label = if read_kind.is_quiet() {
+            self.code_assembler.create_label()
+        } else {
+            ordinary_label
+        };
+        let held_value = (read_kind == OffsetReadKind::PlainRead)
+            .then(|| {
+                self.plan_held_value(
+                    bytecode_program,
+                    self.current_block,
+                    target_slot,
+                    Some(RCX_REGISTER),
+                )
+            })
+            .flatten();
+        self.emit_found_read(
+            (target_slot, held_value),
+            read_kind,
+            (missing_label, ordinary_label),
+        );
+    }
+
+    /// `target = $container['<text>' . $right]` when the key is joined
+    /// for this read alone ([`JoinedKeyRead`]) and `$right` is a whole
+    /// number: the runtime looks for the key by its bytes, with no string
+    /// made, then on to `after_label` past both instructions; on to the
+    /// join and the read, as written, for anything else.
+    pub(super) fn emit_joined_key_read(
+        &mut self,
+        key_read: &JoinedKeyRead,
+        after_label: CodeLabel,
+    ) {
+        // The left part's length, then its bytes in as many as the
+        // runtime copies.
+        self.align_constants();
+        let left_offset = self.add_constant(&(key_read.left_bytes.len() as u64).to_le_bytes());
+        let mut record_bytes = [0; MOST_JOINED_KEY];
+        record_bytes[..key_read.left_bytes.len()].copy_from_slice(&key_read.left_bytes);
+        self.add_constant(&record_bytes);
+        let general_label = self.code_assembler.create_label();
+        let read_kind = key_read.read_kind;
+        let missing_label = if read_kind.is_quiet() {
+            self.code_assembler.create_label()
+        } else {
+            general_label
+        };
         let slot_base = self.slot_base;
         let assembler = &mut self.code_assembler;
-        assembler.emit_store_memory(find_cell_field(slot_base, target_slot), RAX_REGISTER);
-        assembler.emit_store_memory(find_tag_field(slot_base, target_slot), RCX_REGISTER);
-        Some(general_label)
+        assembler.emit_compare_byte(find_tag_field(slot_base, key_read.right_slot), INTEGER_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_compare_byte(
+            find_tag_field(slot_base, key_read.container_slot),
+            ARRAY_TAG,
+        );
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_load_memory(
+            RDI_REGISTER,
+            find_cell_field(slot_base, key_read.container_slot),
+        );
+        assembler.emit_load_address(RSI_REGISTER, left_offset);
+        assembler.emit_load_memory(
+            RDX_REGISTER,
+            find_cell_field(slot_base, key_read.right_slot),
+        );
+        assembler.emit_call_address(NPHP_FIND_JOINED_ITEM_ADDRESS);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
+        assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
+        self.emit_found_read(
+            (key_read.target_slot, None),
+            read_kind,
+            (missing_label, general_label),
+        );
+        let assembler = &mut self.code_assembler;
+        assembler.emit_jump(after_label);
+        assembler.place_label(general_label);
     }
 
     /// Writes, steps or takes out an element whose arrays are all there and
@@ -244,7 +588,10 @@ impl NativeCompiler<'_> {
                     general_label,
                 );
                 self.emit_source_load(bytecode_program, source_operand, is_moved, general_label);
-                self.emit_item_store();
+                self.emit_item_store(checked_slot.filter(|_| is_moved));
+                // The element's address stays in rdx for a read of it.
+                self.held_value =
+                    self.plan_held_element(bytecode_program, container_slot, key_items);
             }
             (_, Some(item_key)) => {
                 self.emit_item_search(
@@ -289,8 +636,146 @@ impl NativeCompiler<'_> {
         general_label
     }
 
+    /// [`NativeCompiler::emit_array_refill`] with no call, for an array
+    /// of a few places: with the block of the array written in the script
+    /// in rax and that of the variable's array in rdx, goes on with rdx
+    /// ready to be written over (as `nphp_refill_array` leaves it) when
+    /// nothing else uses it and it has the written array's header and
+    /// keys: the values written in the script are back in their places,
+    /// and the places the program writes next hold no array, and no
+    /// string but in those of `swapped_places`, where
+    /// [`Self::emit_place_store`] gives the string a place to wait. On to
+    /// `call_label`, where the runtime looks, for any other array. rsi
+    /// and rdi are used; rax and rdx are as they were.
+    pub(super) fn emit_refill_look(
+        &mut self,
+        (place_count, is_list): (u32, bool),
+        (filled_places, swapped_places): (u64, u64),
+        call_label: CodeLabel,
+    ) {
+        let assembler = &mut self.code_assembler;
+        let item_field =
+            |place_index: u32| ARRAY_HEADER_SIZE as u32 + ARRAY_ITEM_SIZE as u32 * place_index;
+        let key_start = item_field(place_count);
+        let hash_start = key_start + 8 * place_count;
+        // Its use count, and its form.
+        emit_block_operation(assembler, CONSTANT_HALF, COMPARE_NUMBER, RDX_REGISTER, 0);
+        assembler.emit_bytes(&[1]);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+        emit_block_operation(
+            assembler,
+            CONSTANT_BYTE,
+            COMPARE_NUMBER,
+            RDX_REGISTER,
+            BLOCK_FORM_OFFSET as u32,
+        );
+        assembler.emit_bytes(&[if is_list { LIST_FORM } else { WRITTEN_FORM }]);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+        // Its counts, its room and pointer, its next key; a table's keys
+        // and their hashes, two at a time.
+        let mut word_fields = vec![
+            ELEMENT_COUNT_OFFSET as u32,
+            ROOM_COUNT_OFFSET as u32,
+            NEXT_KEY_OFFSET as u32,
+        ];
+        if !is_list {
+            word_fields.extend((0..place_count).map(|place_index| key_start + 8 * place_index));
+            word_fields.extend((0..place_count / 2).map(|pair_index| hash_start + 8 * pair_index));
+        }
+        for word_field in word_fields {
+            emit_block_operation(assembler, LOAD_WORD, RSI_REGISTER, RAX_REGISTER, word_field);
+            emit_block_operation(
+                assembler,
+                COMPARE_WORD,
+                RSI_REGISTER,
+                RDX_REGISTER,
+                word_field,
+            );
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+        }
+        if !is_list && place_count % 2 == 1 {
+            let hash_field = hash_start + 4 * (place_count - 1);
+            emit_block_operation(assembler, LOAD_HALF, RSI_REGISTER, RAX_REGISTER, hash_field);
+            emit_block_operation(
+                assembler,
+                COMPARE_HALF,
+                RSI_REGISTER,
+                RDX_REGISTER,
+                hash_field,
+            );
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+        }
+        for place_index in 0..place_count {
+            let cell_field = item_field(place_index);
+            let tag_field = cell_field + u32::from(TAG_OFFSET);
+            let is_filled = filled_places >> place_index & 1 != 0;
+            let release_label = assembler.create_label();
+            let ready_label = assembler.create_label();
+            emit_block_operation(
+                assembler,
+                CONSTANT_BYTE,
+                COMPARE_NUMBER,
+                RDX_REGISTER,
+                tag_field,
+            );
+            assembler.emit_bytes(&[TEXT_TAG]);
+            // A string stays where one is moved to next.
+            let is_swapped = is_filled && swapped_places >> place_index & 1 != 0;
+            assembler.emit_jump_if(
+                if is_swapped {
+                    ABOVE_CONDITION
+                } else {
+                    ABOVE_EQUAL_CONDITION
+                },
+                release_label,
+            );
+            assembler.place_label(ready_label);
+            assembler.begin_cold_code();
+            assembler.place_label(release_label);
+            assembler.emit_bytes(&[0x50, 0x52]); // push rax; push rdx
+            emit_block_operation(
+                assembler,
+                LOAD_ADDRESS,
+                RDI_REGISTER,
+                RDX_REGISTER,
+                cell_field,
+            );
+            assembler.emit_call_address(NPHP_RELEASE_CELL_ADDRESS);
+            assembler.emit_bytes(&[0x5A, 0x58]); // pop rdx; pop rax
+            if is_filled {
+                // `null` until the program writes it.
+                emit_block_operation(assembler, CONSTANT_STORE, 0, RDX_REGISTER, tag_field);
+                assembler.emit_bytes(&u32::from(NULL_TAG).to_le_bytes());
+            }
+            assembler.emit_jump(ready_label);
+            assembler.end_cold_code();
+            if !is_filled {
+                // A value written in the script, never counted.
+                for word_field in [cell_field, tag_field] {
+                    emit_block_operation(
+                        assembler,
+                        LOAD_WORD,
+                        RSI_REGISTER,
+                        RAX_REGISTER,
+                        word_field,
+                    );
+                    emit_block_operation(
+                        assembler,
+                        STORE_WORD,
+                        RSI_REGISTER,
+                        RDX_REGISTER,
+                        word_field,
+                    );
+                }
+            }
+        }
+    }
+
     /// The element at a place of an array being made from a template
-    /// ([`CodeInstruction::SetPlace`]), whose value is `null` until then.
+    /// ([`CodeInstruction::SetPlace`]), whose value is `null` until then,
+    /// or the string an earlier turn put there when the array is written
+    /// again ([`Self::emit_refill_look`]): that one changes places with
+    /// the string moved in ([`Self::emit_item_store`]).
     pub(super) fn emit_place_store(
         &mut self,
         bytecode_program: &BytecodeProgram,
@@ -304,7 +789,12 @@ impl NativeCompiler<'_> {
         emit_own_check(&mut self.code_assembler, general_label);
         emit_place_address(&mut self.code_assembler, i64::from(place_index));
         self.emit_source_load(bytecode_program, source_operand, is_moved, general_label);
-        emit_value_store(&mut self.code_assembler);
+        match source_operand {
+            ValueOperand::SlotValue(source_slot) if is_moved => {
+                self.emit_item_store(Some(source_slot));
+            }
+            _ => emit_value_store(&mut self.code_assembler),
+        }
         general_label
     }
 
@@ -476,10 +966,11 @@ impl NativeCompiler<'_> {
                 }
                 assembler.begin_cold_code();
                 assembler.place_label(table_label);
+                assembler.emit_load_constant(RSI_REGISTER, key_number);
+                emit_hint_search(assembler, found_label);
                 if is_opening {
                     assembler.emit_jump(missing_label);
                 }
-                assembler.emit_load_constant(RSI_REGISTER, key_number);
                 emit_search_call(
                     assembler,
                     NPHP_FIND_NUMBER_ITEM_ADDRESS,
@@ -510,6 +1001,7 @@ impl NativeCompiler<'_> {
                 assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x30, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rsi+32]
                 assembler.begin_cold_code();
                 assembler.place_label(table_label);
+                emit_hint_search(assembler, found_label);
                 if is_opening {
                     assembler.emit_jump(missing_label);
                 }
@@ -653,17 +1145,68 @@ impl NativeCompiler<'_> {
     }
 
     /// The value rax of the type rcx in the place of the element at rdx,
-    /// which is let go of.
-    fn emit_item_store(&mut self) {
+    /// which is let go of. A string moved from `moved_slot`, a temporary
+    /// value, changes places with a string the element held in one of the
+    /// two smallest blocks: the old one waits in the slot, where the next
+    /// string made is written in its block when nothing else uses it, so
+    /// a loop that names an element again on each turn asks for no
+    /// memory. A longer string is let go of at once, as it was. A string
+    /// that is not moved, over a string, is the runtime's to store or to
+    /// write into the element's block (`nphp_replace_text`).
+    fn emit_item_store(&mut self, moved_slot: Option<u32>) {
+        let slot_base = self.slot_base;
         let assembler = &mut self.code_assembler;
         let release_label = assembler.create_label();
         let store_label = assembler.create_label();
+        let done_label = assembler.create_label();
         emit_tag_compare(assembler, RDX_REGISTER, TEXT_TAG);
         assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, release_label);
         assembler.place_label(store_label);
         emit_value_store(assembler);
+        assembler.place_label(done_label);
         assembler.begin_cold_code();
         assembler.place_label(release_label);
+        if moved_slot.is_none() {
+            let plain_label = assembler.create_label();
+            assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, imm8
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, plain_label);
+            emit_tag_compare(assembler, RDX_REGISTER, TEXT_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, plain_label);
+            for register_code in [RAX_REGISTER, RCX_REGISTER, RDX_REGISTER, RDX_REGISTER] {
+                assembler.emit_push(register_code);
+            }
+            assembler.emit_register_operation(MOV_OPCODE, RDI_REGISTER, RDX_REGISTER);
+            assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
+            assembler.emit_call_address(NPHP_REPLACE_TEXT_ADDRESS);
+            // The pops leave the flags as they are.
+            assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+            for register_code in [RDX_REGISTER, RDX_REGISTER, RCX_REGISTER, RAX_REGISTER] {
+                assembler.emit_pop(register_code);
+            }
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
+            assembler.emit_jump(store_label);
+            assembler.place_label(plain_label);
+        }
+        if let Some(moved_slot) = moved_slot {
+            let plain_label = assembler.create_label();
+            assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, imm8
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, plain_label);
+            emit_tag_compare(assembler, RDX_REGISTER, TEXT_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, plain_label);
+            assembler.emit_base_operation(LOAD_WORD, RDI_REGISTER, RDX_REGISTER, 0);
+            assembler.emit_base_operation(
+                CONSTANT_WORD,
+                COMPARE_NUMBER,
+                RDI_REGISTER,
+                TEXT_SIZE_OFFSET as u8,
+            );
+            assembler.emit_bytes(&[SWAPPED_BLOCK_SIZE]);
+            assembler.emit_jump_if(ABOVE_CONDITION, plain_label);
+            assembler.emit_store_memory(find_cell_field(slot_base, moved_slot), RDI_REGISTER);
+            assembler.emit_store_tag(find_tag_field(slot_base, moved_slot), TEXT_TAG);
+            assembler.emit_jump(store_label);
+            assembler.place_label(plain_label);
+        }
         // Twice, to keep the stack aligned for the call.
         for register_code in [RAX_REGISTER, RCX_REGISTER, RDX_REGISTER, RDX_REGISTER] {
             assembler.emit_push(register_code);
@@ -714,14 +1257,20 @@ impl NativeCompiler<'_> {
             ROOM_COUNT_OFFSET as u8,
         );
         assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, full_label);
-        // A list whose last elements were taken off may have another key.
+        // A list whose last elements were taken off may have another key;
+        // one with no element and no key yet has all but its first bit 0.
+        const _: () = assert!(NEXT_KEY_BITS == i64::MAX);
+        assembler.emit_base_operation(LOAD_WORD, RCX_REGISTER, RAX_REGISTER, NEXT_KEY_OFFSET as u8);
+        assembler.emit_bytes(&[0x48, 0x0F, 0xBA, 0xF1, 0x3F]); // btr rcx, 63
+        assembler.emit_register_operation(CMP_OPCODE, RCX_REGISTER, RDX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        // The key as a number, for the step below.
         assembler.emit_base_operation(
-            COMPARE_WORD,
-            RDX_REGISTER,
+            STORE_WORD,
+            RCX_REGISTER,
             RAX_REGISTER,
             NEXT_KEY_OFFSET as u8,
         );
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
         assembler.place_label(roomy_label);
         assembler.emit_bytes(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
         assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x10, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rdx+32]
@@ -741,6 +1290,21 @@ impl NativeCompiler<'_> {
                 count_offset as u8,
             );
         }
+    }
+
+    /// At the head of a loop of one step on a list: the runtime does its
+    /// usual turns at once, and the loop's own code the others, one at a
+    /// time (the first one of a list with no room, which makes it). To
+    /// `end_label`, the instruction after the loop, when the loop is over.
+    pub(super) fn emit_list_turns(&mut self, list_turns: ListTurns, end_label: CodeLabel) {
+        let key_field = find_cell_field(self.slot_base, list_turns.key_slot);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_effective(RDI_REGISTER, key_field);
+        assembler.emit_load_constant(RSI_REGISTER, list_turns.slot_offsets as i64);
+        assembler.emit_load_constant(RDX_REGISTER, list_turns.limit_number);
+        assembler.emit_call_address(list_turns.routine_address);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, end_label);
     }
 
     /// `unset` of an element of the array rax points at.
@@ -863,6 +1427,28 @@ fn emit_place_address(assembler: &mut CodeAssembler, place_index: i64) {
     assembler.emit_bytes(&(place_offset as u32).to_le_bytes());
 }
 
+/// [`CodeAssembler::emit_base_operation`] with any offset in a block.
+fn emit_block_operation(
+    assembler: &mut CodeAssembler,
+    operation_bytes: &[u8],
+    register_code: RegisterCode,
+    base_register: RegisterCode,
+    block_offset: u32,
+) {
+    if let Ok(base_offset) = i8::try_from(block_offset) {
+        assembler.emit_base_operation(
+            operation_bytes,
+            register_code,
+            base_register,
+            base_offset as u8,
+        );
+    } else {
+        assembler.emit_bytes(operation_bytes);
+        assembler.emit_bytes(&[0x80 | (register_code << 3) | base_register]);
+        assembler.emit_bytes(&block_offset.to_le_bytes());
+    }
+}
+
 /// The cell at rdx = rax, of the type rcx.
 fn emit_value_store(assembler: &mut CodeAssembler) {
     assembler.emit_base_operation(STORE_WORD, RAX_REGISTER, RDX_REGISTER, 0);
@@ -900,6 +1486,55 @@ fn emit_block_use(
         assembler.emit_jump(ready_label);
     }
     assembler.end_cold_code();
+}
+
+/// rdx = the element of the table rax whose key is the whole number rsi,
+/// and on to `found_label`, when it is at the place kept for such a key
+/// of this table (`ArrayView::find_place_hint`, which the runtime's
+/// searches write); the code goes on here otherwise, with rax and rsi as
+/// they were. rcx and rdi are used.
+fn emit_hint_search(assembler: &mut CodeAssembler, found_label: CodeLabel) {
+    const _: () = assert!(NUMBER_HINT_COUNT == 2048);
+    let other_label = assembler.create_label();
+    assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RAX_REGISTER);
+    // The place of the block and the key, mixed as `find_place_hint`
+    // mixes them.
+    assembler.emit_bytes(&[0x48, 0xC1, 0xE9, 0x04]); // shr rcx, 4
+    assembler.emit_bytes(&[0x48, 0x89, 0xF7]); // mov rdi, rsi
+    assembler.emit_bytes(&[0x48, 0xC1, 0xE7, 0x05]); // shl rdi, 5
+    assembler.emit_bytes(&[0x48, 0x31, 0xF7]); // xor rdi, rsi
+    assembler.emit_bytes(&[0x48, 0x31, 0xF9]); // xor rcx, rdi
+    assembler.emit_bytes(&[0x81, 0xE1, 0xFF, 0x07, 0x00, 0x00]); // and ecx, 2047
+    assembler.emit_bytes(&[0x0F, 0xB7, 0x8C, 0x4B]); // movzx ecx, word [rbx+rcx*2+disp32]
+    assembler.emit_bytes(&NUMBER_HINTS_FIELD.to_le_bytes());
+    assembler.emit_base_operation(
+        COMPARE_HALF,
+        RCX_REGISTER,
+        RAX_REGISTER,
+        USED_COUNT_OFFSET as u8,
+    );
+    assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, other_label);
+    assembler.emit_base_operation(
+        LOAD_HALF,
+        RDI_REGISTER,
+        RAX_REGISTER,
+        ROOM_COUNT_OFFSET as u8,
+    );
+    assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RDI_REGISTER);
+    assembler.emit_bytes(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+    assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x10, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rdx+32]
+    assembler.emit_bytes(&[0x48, 0x3B, 0x34, 0xCA]); // cmp rsi, [rdx+rcx*8]
+    assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+    // A string whose block is at that number has the first bit of its
+    // hash.
+    assembler.emit_bytes(&[0x48, 0x8D, 0x14, 0xFA]); // lea rdx, [rdx+rdi*8]
+    assembler.emit_bytes(&[0x83, 0x3C, 0x8A, 0x00]); // cmp dword [rdx+rcx*4], 0
+    assembler.emit_jump_if(SIGN_CONDITION, other_label);
+    assembler.emit_bytes(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+    assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x08, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rcx+32]
+    emit_tag_compare(assembler, RDX_REGISTER, UNSET_TAG);
+    assembler.emit_jump_if(NOT_EQUAL_CONDITION, found_label);
+    assembler.place_label(other_label);
 }
 
 /// Calls a search of the runtime for the array rax and what rsi and rdx

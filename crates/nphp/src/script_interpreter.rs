@@ -43,8 +43,9 @@ use crate::scope_names::{ScopeNames, find_name_key};
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeInstruction, FRAME_MEMORY_SIZE, JOINED_PART_COUNT,
     MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, StoredOperand, ValueOperand, compile_bytecode,
-    find_character_jump, find_jump_target, find_written_slot, has_turned_sides, list_operands,
-    read_direct_program, replace_operand, view_constant,
+    find_character_jump, find_jump_target, find_once_read_texts, find_whole_cast,
+    find_written_slot, has_turned_sides, list_operands, read_direct_program, replace_operand,
+    view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{IncludeKind, NameMap, ScriptConstant, ScriptProgram};
@@ -84,12 +85,16 @@ use crate::value_rules::{
 #[path = "item_steps.rs"]
 mod item_steps;
 use item_steps::{
-    KnownKey, add_known_keys, append_number, count_slot_items, find_slot_append, read_known_item,
-    read_list_number, read_slot_item, run_item_quickly, write_known_item,
+    KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number, append_number,
+    append_number_turns, cast_to_list, change_path_at, change_path_quickly, count_slot_items,
+    find_slot_append, give_written_item, read_joined_item, read_known_item, read_nearby_keyed,
+    read_nearby_known, read_path_at, read_path_quickly, read_slot_item, remove_quick_number,
+    run_item_quickly, store_keyed_number, write_keyed_item, write_known_item, write_nearby_keyed,
+    write_nearby_known,
 };
 #[path = "number_steps.rs"]
 mod number_steps;
-use number_steps::{NumberProgramList, mark_number_loops, run_number_steps};
+use number_steps::{NumberProgramList, WholeCastPlace, mark_number_loops, run_number_steps};
 
 /// Why a run stopped early.
 #[derive(Debug)]
@@ -668,6 +673,75 @@ fn prepare_program(mut script_program: ScriptProgram) -> PreparedProgram {
     prepare_bytecode(script_program, bytecode_program)
 }
 
+/// Gives each array written in the program the program's own string for
+/// each of its keys that the program also has as a string
+/// (`$pair['first']` next to `['first' => ...]`): the step that reads such
+/// a key then knows it by where it is in memory, with no bytes compared
+/// ([`KnownKey`]), and the key is in memory once.
+#[cfg(not(nphp_runtime))]
+fn share_constant_keys(mut constant_values: Vec<ScriptValue>) -> Vec<ScriptValue> {
+    let has_tables = constant_values.iter().any(|constant_value| {
+        matches!(constant_value, ScriptValue::ArrayItems(array_value) if !array_value.find_view().is_list())
+    });
+    if !has_tables {
+        return constant_values;
+    }
+    // Where each string of the program is, by its hash: a small table,
+    // half empty at least.
+    const NO_CONSTANT: u32 = u32::MAX;
+    let hash_seed = crate::array_items::find_hash_seed();
+    let table_size = (constant_values.len() * 2).next_power_of_two();
+    let mut constant_places = vec![NO_CONSTANT; table_size];
+    for (constant_index, constant_value) in constant_values.iter().enumerate() {
+        let ScriptValue::TextString(text_value) = constant_value else {
+            continue;
+        };
+        let text_key = ArrayKey::TextKey(text_value.find_bytes());
+        let mut table_place =
+            crate::array_blocks::hash_array_key(hash_seed, text_key) as usize & (table_size - 1);
+        while constant_places[table_place] != NO_CONSTANT {
+            table_place = (table_place + 1) & (table_size - 1);
+        }
+        constant_places[table_place] = constant_index as u32;
+    }
+    for array_index in 0..constant_values.len() {
+        let ScriptValue::ArrayItems(array_value) = &constant_values[array_index] else {
+            continue;
+        };
+        let place_count = array_value.find_view().count_places();
+        for place_index in 0..place_count {
+            let ScriptValue::ArrayItems(array_value) = &constant_values[array_index] else {
+                break;
+            };
+            let ArrayKey::TextKey(key_bytes) = array_value.find_view().find_place_key(place_index)
+            else {
+                continue;
+            };
+            let mut table_place =
+                crate::array_blocks::hash_array_key(hash_seed, ArrayKey::TextKey(key_bytes))
+                    as usize
+                    & (table_size - 1);
+            let shared_text = loop {
+                let Some(ScriptValue::TextString(text_value)) =
+                    constant_values.get(constant_places[table_place] as usize)
+                else {
+                    break None;
+                };
+                if text_value.find_bytes() == key_bytes {
+                    break Some(text_value.clone());
+                }
+                table_place = (table_place + 1) & (table_size - 1);
+            };
+            if let (Some(shared_text), ScriptValue::ArrayItems(array_value)) =
+                (shared_text, &mut constant_values[array_index])
+            {
+                array_value.share_place_key(place_index, shared_text);
+            }
+        }
+    }
+    constant_values
+}
+
 /// [`prepare_program`], once a program is turned into instructions.
 fn prepare_bytecode(
     script_program: ScriptProgram,
@@ -687,7 +761,10 @@ fn prepare_bytecode(
         // The last is what a value that isn't there counts as.
         .chain([ScriptValue::NullValue])
         .collect::<Vec<_>>();
+    #[cfg(not(nphp_runtime))]
+    let constant_values = share_constant_keys(constant_values);
     let direct_call_items = find_direct_calls(&script_program, &bytecode_program);
+    let mut whole_cast_places = Vec::new();
     let run_block_items = bytecode_program
         .block_items
         .iter()
@@ -723,6 +800,18 @@ fn prepare_bytecode(
                     variable_count,
                     &joined_range,
                 );
+                mark_moved_keys(
+                    &mut run_instruction_items,
+                    instruction_items,
+                    variable_count,
+                    &joined_range,
+                );
+                mark_joined_compares(
+                    &mut run_instruction_items,
+                    instruction_items,
+                    variable_count,
+                    &joined_range,
+                );
                 add_known_keys(&mut run_instruction_items, &bytecode_program.constant_items);
                 add_character_jumps(
                     &mut run_instruction_items,
@@ -730,6 +819,14 @@ fn prepare_bytecode(
                     &bytecode_program.constant_items,
                 );
                 add_known_compares(&mut run_instruction_items, &bytecode_program.constant_items);
+                list_whole_casts(
+                    &mut whole_cast_places,
+                    block_index,
+                    instruction_items,
+                    &bytecode_program.constant_items,
+                    variable_count,
+                    &joined_range,
+                );
                 // Once each step is what it stays.
                 mark_number_loops(&mut run_instruction_items, &joined_range);
             }
@@ -754,7 +851,10 @@ fn prepare_bytecode(
     PreparedProgram {
         script_program: Rc::new(script_program),
         bytecode_program,
-        number_program_list: NumberProgramList::create_list(run_block_items.len()),
+        number_program_list: NumberProgramList::create_list(
+            run_block_items.len(),
+            whole_cast_places.into_boxed_slice(),
+        ),
         run_block_items,
         direct_call_items,
         light_program,
@@ -2732,11 +2832,15 @@ enum RunInstruction {
         read_kind: OffsetReadKind,
     },
     /// `target = $text[$offset]`, as [`RunInstruction::ReadCharacterAt`].
+    /// `is_key_moved`: the offset is a temporary value that the step just
+    /// before joined from its parts and that nothing else reads
+    /// ([`mark_moved_keys`]).
     ReadCharacterSlot {
         target_slot: u32,
         container_slot: u32,
         offset_slot: u32,
         read_kind: OffsetReadKind,
+        is_key_moved: bool,
     },
     /// `if ($text[<key>] === '<byte>')`: the character is compared where it
     /// is ([`find_character_jump`]). When there is no such character, the
@@ -2992,6 +3096,8 @@ enum RunInstruction {
     CompareSlotsInto {
         comparison_operator: ComparisonOperator,
         true_mask: u8,
+        /// See [`mark_joined_compares`].
+        is_side_joined: bool,
         target_slot: u32,
         left_slot: u32,
         right_slot: u32,
@@ -6790,6 +6896,7 @@ impl<'run> ScriptInterpreter<'run> {
                     target_slot,
                     left_slot,
                     right_slot,
+                    ..
                 } => match read_number_pair(
                     &self.slot_cells[left_slot as usize],
                     &self.slot_cells[right_slot as usize],
@@ -7300,6 +7407,7 @@ impl<'run> ScriptInterpreter<'run> {
                     container_slot,
                     offset_slot,
                     read_kind,
+                    ..
                 } if matches!(
                     self.slot_cells[container_slot as usize],
                     ScriptValue::ArrayItems(_)
@@ -7791,6 +7899,7 @@ impl<'run> ScriptInterpreter<'run> {
                 container_slot,
                 offset_slot,
                 read_kind,
+                ..
             } => match self
                 .read_integer(offset_slot)
                 .and_then(|offset_value| self.read_character(container_slot, offset_value))
@@ -13222,6 +13331,24 @@ fn pack_known_parts(
     Some(packed_text)
 }
 
+/// Whether `$compared` is the very string these parts are when joined,
+/// with no string made; `None` where [`pack_known_parts`] gives none, and
+/// for a value that is no string.
+#[inline(never)]
+fn compare_joined_parts(
+    slot_cells: &[ScriptValue],
+    constant_values: &[ScriptValue],
+    part_items: &[PartOperand],
+    compared_slot: u16,
+) -> Option<bool> {
+    let ScriptValue::TextString(compared_text) = slot_cells.get(usize::from(compared_slot))? else {
+        return None;
+    };
+    let packed_text = pack_known_parts(slot_cells, constant_values, part_items)?;
+    let (packed_bytes, joined_length) = packed_text.read_bytes();
+    Some(packed_bytes.get(..joined_length)? == compared_text.find_bytes())
+}
+
 /// [`join_known_parts`] for parts of any length and type. The string the
 /// target holds gives its memory to the new one, unless it is one of the
 /// parts.
@@ -13535,6 +13662,14 @@ fn copy_constant_into(
     if let (ScriptValue::TextString(held_text), ScriptValue::TextString(copied_text)) =
         (&*target_cell, copied_value)
         && held_text.is_same_block(copied_text)
+    {
+        return;
+    }
+    // `$list = []`: a list of its own keeps its room.
+    if let (ScriptValue::ArrayItems(held_array), ScriptValue::ArrayItems(copied_array)) =
+        (&mut *target_cell, copied_value)
+        && copied_array.find_view().count_places() == 0
+        && held_array.empty_list()
     {
         return;
     }
@@ -14134,18 +14269,10 @@ fn add_number_constants(
     }
 }
 
-/// Two steps of floats in a row whose middle value nothing else reads
-/// ([`RunInstruction::FloatConstantTwice`],
-/// [`RunInstruction::FloatSlotsThen`]): both in one step. The second
-/// stays after it, for values that are not numbers.
-fn join_float_pairs(
-    run_instruction_items: &mut [RunInstruction],
-    instruction_items: &[CodeInstruction],
-    variable_count: u32,
-    joined_range: &Range<usize>,
-) {
-    // A temporary value read by one instruction alone: the reads of each
-    // counted once, in the whole block.
+/// How many instructions of a block read each temporary value: the reads
+/// of each counted once, in the whole block, by its slot less
+/// `variable_count`.
+fn count_slot_reads(instruction_items: &[CodeInstruction], variable_count: u32) -> Vec<u8> {
     let mut read_counts: Vec<u8> = Vec::new();
     for &code_instruction in instruction_items {
         for value_operand in list_operands(code_instruction) {
@@ -14160,6 +14287,117 @@ fn join_float_pairs(
             }
         }
     }
+    read_counts
+}
+
+/// Marks each read of an element whose key the step just before joins from
+/// its parts into a temporary value that nothing else reads
+/// (`$items['key' . $number]`): the loop of numbers then looks for the
+/// element by the key's bytes, and makes no string.
+fn mark_moved_keys(
+    run_instruction_items: &mut [RunInstruction],
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let mut read_counts = None;
+    for read_index in joined_range.start + 1..joined_range.end {
+        let (
+            Some(
+                &RunInstruction::JoinTextSlot { target_slot, .. }
+                | &RunInstruction::JoinTwoParts { target_slot, .. }
+                | &RunInstruction::JoinParts {
+                    target_slot,
+                    is_target_read: false,
+                    ..
+                },
+            ),
+            Some(&RunInstruction::ReadCharacterSlot { offset_slot, .. }),
+        ) = (
+            run_instruction_items.get(read_index - 1),
+            run_instruction_items.get(read_index),
+        )
+        else {
+            continue;
+        };
+        if target_slot != offset_slot || offset_slot < variable_count {
+            continue;
+        }
+        let read_counts =
+            read_counts.get_or_insert_with(|| count_slot_reads(instruction_items, variable_count));
+        if read_counts.get((offset_slot - variable_count) as usize) == Some(&1)
+            && let Some(RunInstruction::ReadCharacterSlot { is_key_moved, .. }) =
+                run_instruction_items.get_mut(read_index)
+        {
+            *is_key_moved = true;
+        }
+    }
+}
+
+/// Marks each `===` and `!==` one side of which the step just before
+/// joins from its parts into a temporary value that nothing else reads
+/// (`$label === 'label ' . $number`): the loop of numbers then compares
+/// the other side with the parts' bytes, and makes no string.
+fn mark_joined_compares(
+    run_instruction_items: &mut [RunInstruction],
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let mut read_counts = None;
+    for compare_index in joined_range.start + 1..joined_range.end {
+        let (
+            Some(
+                &RunInstruction::JoinTextSlot { target_slot, .. }
+                | &RunInstruction::JoinTwoParts { target_slot, .. }
+                | &RunInstruction::JoinParts {
+                    target_slot,
+                    is_target_read: false,
+                    ..
+                },
+            ),
+            Some(&RunInstruction::CompareSlotsInto {
+                comparison_operator:
+                    ComparisonOperator::IsIdentical | ComparisonOperator::NotIdentical,
+                left_slot,
+                right_slot,
+                ..
+            }),
+        ) = (
+            run_instruction_items.get(compare_index - 1),
+            run_instruction_items.get(compare_index),
+        )
+        else {
+            continue;
+        };
+        // One side alone, and a temporary value.
+        if (left_slot == target_slot) == (right_slot == target_slot) || target_slot < variable_count
+        {
+            continue;
+        }
+        let read_counts =
+            read_counts.get_or_insert_with(|| count_slot_reads(instruction_items, variable_count));
+        if read_counts.get((target_slot - variable_count) as usize) == Some(&1)
+            && let Some(RunInstruction::CompareSlotsInto { is_side_joined, .. }) =
+                run_instruction_items.get_mut(compare_index)
+        {
+            *is_side_joined = true;
+        }
+    }
+}
+
+/// Two steps of floats in a row whose middle value nothing else reads
+/// ([`RunInstruction::FloatConstantTwice`],
+/// [`RunInstruction::FloatSlotsThen`]): both in one step. The second
+/// stays after it, for values that are not numbers.
+fn join_float_pairs(
+    run_instruction_items: &mut [RunInstruction],
+    instruction_items: &[CodeInstruction],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    // A temporary value read by one instruction alone.
+    let read_counts = count_slot_reads(instruction_items, variable_count);
     let is_read_once = |middle_slot: u32| {
         middle_slot >= variable_count
             && read_counts.get((middle_slot - variable_count) as usize) == Some(&1)
@@ -15918,6 +16156,33 @@ fn create_run_block(
     run_instruction_items.into()
 }
 
+/// Adds a block's [`WholeCastPlace`]s: each `(int)` of a string made just
+/// before from a whole number, into a temporary slot that only the cast
+/// reads ([`find_once_read_texts`], [`find_whole_cast`]). The steps stay
+/// as they are for the interpreter's loop: a step of its own there laid
+/// the loop's code out anew, and `echo-values` of epics 15 and 16, which
+/// have no cast, took 4 to 6% longer.
+fn list_whole_casts(
+    whole_cast_places: &mut Vec<WholeCastPlace>,
+    block_index: usize,
+    instruction_items: &[CodeInstruction],
+    constant_items: &[ScriptConstant],
+    variable_count: u32,
+    joined_range: &Range<usize>,
+) {
+    let once_read_items = find_once_read_texts(instruction_items, variable_count);
+    let text_range = joined_range.start..joined_range.end.saturating_sub(1);
+    for text_index in text_range {
+        if once_read_items.get(text_index) == Some(&true)
+            && let Some(whole_cast) = find_whole_cast(instruction_items, constant_items, text_index)
+            && let Some(whole_place) =
+                WholeCastPlace::create_place(block_index, text_index, whole_cast)
+        {
+            whole_cast_places.push(whole_place);
+        }
+    }
+}
+
 /// A string joined and then only compared with a constant string
 /// ([`RunInstruction::JumpJoinedText`]): both in one step. The comparison
 /// stays after it, for a join of other values.
@@ -17267,6 +17532,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
         } => RunInstruction::CompareSlotsInto {
             comparison_operator,
             true_mask: create_jump_mask(comparison_operator, true),
+            is_side_joined: false,
             target_slot,
             left_slot,
             right_slot,
@@ -17404,6 +17670,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             container_slot,
             offset_slot,
             read_kind,
+            is_key_moved: false,
         },
         CodeInstruction::WriteOffset {
             result_slot: NO_RESULT_SLOT,
