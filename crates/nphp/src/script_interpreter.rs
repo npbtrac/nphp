@@ -1302,13 +1302,13 @@ const KEPT_SETTING_NAMES: usize = 8;
 #[derive(Debug, Clone)]
 enum FoundSetting {
     /// One of nphp's own settings, whose value changes.
-    OwnValue(OwnSetting),
+    OwnSetting(OwnSetting),
     /// What `ini_get` gives for a setting of PHP's nphp doesn't have
     /// (its built-in value, which a script can't change), or for no
     /// setting (`false`).
     FixedValue(ScriptValue),
     /// One of an extension's, read the long way.
-    ExtensionValue,
+    ExtensionSetting,
 }
 
 #[cfg(not(nphp_runtime))]
@@ -1796,8 +1796,8 @@ impl SharedWorld {
             return Some(found_setting.clone());
         }
         let found_setting = match OwnSetting::find_own_setting(name_bytes) {
-            Some(own_setting) => FoundSetting::OwnValue(own_setting),
-            None if find_setting(name_bytes).is_some() => FoundSetting::ExtensionValue,
+            Some(own_setting) => FoundSetting::OwnSetting(own_setting),
+            None if find_setting(name_bytes).is_some() => FoundSetting::ExtensionSetting,
             None => {
                 FoundSetting::FixedValue(match crate::php_settings::find_php_setting(name_bytes) {
                     Some(php_setting) => ScriptValue::TextString(TextValue::create_joined(
@@ -13146,13 +13146,13 @@ impl<'run> ScriptInterpreter<'run> {
                 let mut shared_world = self.shared_world.borrow_mut();
                 match shared_world.find_named_setting(&name_text) {
                     Some(FoundSetting::FixedValue(fixed_value)) => fixed_value,
-                    Some(FoundSetting::OwnValue(own_setting)) => {
+                    Some(FoundSetting::OwnSetting(own_setting)) => {
                         match shared_world.read_own_text(own_setting) {
                             Some(own_text) => ScriptValue::TextString(own_text),
                             None => return false,
                         }
                     }
-                    Some(FoundSetting::ExtensionValue) | None => return false,
+                    Some(FoundSetting::ExtensionSetting) | None => return false,
                 }
             }
             (
@@ -13169,7 +13169,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let mut shared_world = self.shared_world.borrow_mut();
                 // `memory_limit` may be refused, with warnings; PHP's
                 // settings stop nphp when they change.
-                let Some(FoundSetting::OwnValue(own_setting)) =
+                let Some(FoundSetting::OwnSetting(own_setting)) =
                     shared_world.find_named_setting(&name_text)
                 else {
                     return false;
@@ -13187,11 +13187,11 @@ impl<'run> ScriptInterpreter<'run> {
                 let name_text = name_text.clone();
                 let mut shared_world = self.shared_world.borrow_mut();
                 match shared_world.find_named_setting(&name_text) {
-                    Some(FoundSetting::OwnValue(own_setting)) => {
+                    Some(FoundSetting::OwnSetting(own_setting)) => {
                         shared_world.restore_own_value(own_setting);
                     }
                     Some(FoundSetting::FixedValue(_)) => {}
-                    Some(FoundSetting::ExtensionValue) | None => return false,
+                    Some(FoundSetting::ExtensionSetting) | None => return false,
                 }
                 ScriptValue::NullValue
             }

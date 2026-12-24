@@ -556,11 +556,16 @@ fn carry_the_piece_only_when_needed() {
     .expect("test file");
     std::fs::write(
         test_folder.join("named.php"),
+        "<?php function f($a) { return $a; } echo call_user_func('f', 1);",
+    )
+    .expect("test file");
+    std::fs::write(
+        test_folder.join("found.php"),
         "<?php function f($a) { return $a; } $n = 'f'; echo $n(1);",
     )
     .expect("test file");
     let mut header_counts = Vec::new();
-    for script_name in ["plain", "named"] {
+    for script_name in ["plain", "named", "found"] {
         let compile_output = run_nphp_in(
             &test_folder,
             &["compile", &format!("{script_name}.php"), "-o", script_name],
@@ -572,7 +577,9 @@ fn carry_the_piece_only_when_needed() {
     }
     let _ = std::fs::remove_dir_all(&test_folder);
     // The constant data of the piece and its code have a header each.
-    assert_eq!(header_counts, [3, 5]);
+    // A name in a variable could be one of an extension's: here `Core`'s,
+    // whose piece comes too (dev-docs/10-extensions.md).
+    assert_eq!(header_counts, [3, 5, 7]);
 }
 
 /// Compiled programs keep the functions the last 8 calls by name found:

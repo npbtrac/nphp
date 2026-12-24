@@ -100,11 +100,10 @@ impl ExtensionNeeds {
         match found_operand {
             ValueOperand::ConstantValue(_) => {}
             ValueOperand::ConstantItem(constant_index) => {
-                match constant_items.get(constant_index as usize) {
-                    Some(ScriptConstant::TextBytes(name_bytes)) => {
-                        self.note_function_name(name_bytes);
-                    }
-                    _ => {}
+                if let Some(ScriptConstant::TextBytes(name_bytes)) =
+                    constant_items.get(constant_index as usize)
+                {
+                    self.note_function_name(name_bytes);
                 }
             }
             ValueOperand::SlotValue(_) => self.finds_functions = true,
