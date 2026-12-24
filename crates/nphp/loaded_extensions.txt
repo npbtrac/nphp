@@ -1,0 +1,42 @@
+# What get_loaded_extensions, extension_loaded and get_extension_funcs know:
+# PHP's extensions, in the order PHP 8.5.13 gives them, and for those PHP
+# can't be built without, the functions nphp itself has of them, in PHP's
+# order. nphp says it has an extension when it has one of these functions,
+# or when the extension is in extensions.txt (its functions come from its
+# own description then).
+# A test compares the order with PHP's.
+Core: exit die func_num_args func_get_arg error_reporting define defined function_exists trigger_error user_error set_error_handler restore_error_handler get_error_handler get_loaded_extensions extension_loaded get_extension_funcs
+date
+lexbor
+openssl
+pcre
+sqlite3
+zlib
+ctype
+curl
+uri
+json
+fileinfo
+filter
+hash
+iconv
+SPL
+mbstring
+Zend OPcache
+session
+standard: set_time_limit count sizeof end prev next reset current pos key constant get_cfg_var error_log call_user_func register_shutdown_function ini_get ini_set ini_alter ini_restore ini_parse_quantity php_ini_scanned_files php_ini_loaded_file is_callable memory_get_usage memory_get_peak_usage memory_reset_peak_usage
+PDO
+pdo_sqlite
+Phar
+posix
+random: rand
+readline
+Reflection
+libxml
+SimpleXML
+tokenizer
+dom
+xml
+xmlreader
+xmlwriter
+mysqlnd

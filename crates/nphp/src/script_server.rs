@@ -75,7 +75,10 @@ pub fn serve_folder(
         let worker_folder = folder_path.to_path_buf();
         std::thread::Builder::new()
             .stack_size(WORKER_STACK_SIZE)
-            .spawn(move || run_worker(&worker_receiver, &worker_folder))?;
+            .spawn(move || {
+                crate::extension_place::note_script_stack(WORKER_STACK_SIZE);
+                run_worker(&worker_receiver, &worker_folder)
+            })?;
     }
     let open_count = Arc::new(AtomicUsize::new(0));
     loop {

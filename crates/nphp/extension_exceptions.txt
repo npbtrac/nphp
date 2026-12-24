@@ -1,0 +1,6 @@
+# What an extension does outside the interface, which the build refuses
+# otherwise (extension_checks.rs), a line for each:
+#
+#   <extension>: <what the check says> -- <the reason>
+#
+# The owner approves each line. None now.

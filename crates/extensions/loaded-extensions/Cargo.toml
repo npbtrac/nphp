@@ -1,0 +1,17 @@
+[package]
+name = "nphp-loaded-extensions"
+description = "The functions of PHP's core that say which extensions there are"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "nphp_loaded_extensions"
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+nphp-extension = { path = "../../nphp-extension" }

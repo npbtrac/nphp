@@ -5,3 +5,34 @@ version = 4
 [[package]]
 name = "nphp"
 version = "0.1.0"
+dependencies = [
+ "nphp-extension",
+ "nphp-loaded-extensions",
+ "nphp-test-probe",
+ "nphp-test-twins",
+]
+
+[[package]]
+name = "nphp-extension"
+version = "0.1.0"
+
+[[package]]
+name = "nphp-loaded-extensions"
+version = "0.1.0"
+dependencies = [
+ "nphp-extension",
+]
+
+[[package]]
+name = "nphp-test-probe"
+version = "0.1.0"
+dependencies = [
+ "nphp-extension",
+]
+
+[[package]]
+name = "nphp-test-twins"
+version = "0.1.0"
+dependencies = [
+ "nphp-extension",
+]

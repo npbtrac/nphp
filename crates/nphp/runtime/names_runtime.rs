@@ -37,6 +37,9 @@ mod php_messages;
 #[path = "../src/php_settings.rs"]
 #[allow(dead_code)]
 mod php_settings;
+#[path = "extension_links.rs"]
+#[allow(dead_code)]
+mod extension_links;
 #[path = "program_settings.rs"]
 #[allow(dead_code)]
 mod program_settings;

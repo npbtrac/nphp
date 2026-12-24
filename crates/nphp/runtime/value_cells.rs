@@ -496,6 +496,37 @@ pub fn keep_message_bytes(error_level: i64, message_bytes: &[u8]) {
     }
 }
 
+/// Takes the messages that wait, for code that keeps its own.
+#[allow(dead_code)]
+#[cold]
+pub fn take_pending_messages(mut take_message: impl FnMut(i64, &[u8])) {
+    // Safety: the field is null or holds a block `keep_message_bytes`
+    // made, with its used length, its size, then the entries, each on 8
+    // bytes; it is taken off the field, so let go of once.
+    unsafe {
+        let pending_block = core::ptr::replace(
+            PENDING_ADDRESS as *mut *mut TextBlock,
+            core::ptr::null_mut(),
+        );
+        if pending_block.is_null() {
+            return;
+        }
+        let block_bytes = text_heap::find_text_bytes(pending_block);
+        let entries_end = 16 + *(block_bytes as *const u64) as usize;
+        let mut entry_offset = 16;
+        while entry_offset + 16 <= entries_end {
+            let error_level = *(block_bytes.add(entry_offset) as *const i64);
+            let message_length = *(block_bytes.add(entry_offset + 8) as *const u64) as usize;
+            take_message(
+                error_level,
+                core::slice::from_raw_parts(block_bytes.add(entry_offset + 16), message_length),
+            );
+            entry_offset += (16 + message_length).next_multiple_of(8);
+        }
+        release_uncounted(pending_block);
+    }
+}
+
 /// The kind byte of a failure PHP may throw.
 pub fn find_stop_kind(thrown_class: Option<ThrownClass>) -> u8 {
     match thrown_class {

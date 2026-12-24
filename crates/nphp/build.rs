@@ -13,15 +13,37 @@
 //! some programs carry are in two parts, mapped apart: what the measured
 //! scripts run, and the rest (`create_linker_script`).
 //!
-//! It needs `ld`, `objcopy` and `nm` (binutils, which a Linux machine
+//! It needs `ld`, `objcopy`, `nm`, `ar` and `objdump` (binutils, which a Linux machine
 //! that builds Rust has).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod build_extensions;
+mod extension_checks;
 #[path = "src/native_layout.rs"]
 #[allow(dead_code)]
 mod native_layout;
+
+/// How every library of the runtime is compiled.
+const RUNTIME_OPTIONS: [&str; 16] = [
+    "--target",
+    "x86_64-unknown-linux-gnu",
+    "--cfg",
+    "nphp_runtime",
+    "-C",
+    "panic=abort",
+    "-C",
+    "opt-level=3",
+    "-C",
+    "relocation-model=static",
+    "-C",
+    "code-model=small",
+    "-C",
+    "codegen-units=1",
+    "-C",
+    "debuginfo=0",
+];
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_runtime)");
@@ -66,6 +88,10 @@ fn main() {
         println!("cargo::rerun-if-changed={watched_path}");
     }
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let extension_items = build_extensions::read_extension_list();
+    build_extensions::write_extension_lists(&extension_items, &output_folder);
+    let library_items =
+        build_extensions::build_extension_libraries(&extension_items, &output_folder);
     let mut symbol_text = String::from("// Written by build.rs.\n");
     for (piece_name, piece_address, module_names, is_in_parts) in [
         (
@@ -100,10 +126,20 @@ fn main() {
     ] {
         build_runtime_piece(
             (piece_name, piece_address, module_names, is_in_parts),
+            // Code from `eval` needs the names the extensions have.
+            if piece_name == "eval_runtime" {
+                &library_items
+            } else {
+                &[]
+            },
             &output_folder,
             &mut symbol_text,
         );
     }
+    let extension_text =
+        build_extensions::build_extension_pieces(&extension_items, &library_items, &output_folder);
+    std::fs::write(output_folder.join("extension_pieces.rs"), extension_text)
+        .expect("OUT_DIR is writable");
     std::fs::write(output_folder.join("native_runtime_symbols.rs"), symbol_text)
         .expect("OUT_DIR is writable");
 }
@@ -115,32 +151,30 @@ fn main() {
 /// (`is_in_parts`) where the first ends and the second starts.
 fn build_runtime_piece(
     (piece_name, piece_address, module_names, is_in_parts): (&str, u64, &[&str], bool),
+    linked_items: &[(String, PathBuf)],
     output_folder: &Path,
     symbol_text: &mut String,
 ) {
     let rust_compiler = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let library_path = output_folder.join(format!("lib{piece_name}.a"));
-    run_tool(
-        Command::new(&rust_compiler)
-            .args(["--edition", "2024", "--crate-type", "staticlib"])
-            .args(["--crate-name", piece_name])
-            .args(["--target", "x86_64-unknown-linux-gnu"])
-            .args(["--cfg", "nphp_runtime"])
-            .args(["-C", "panic=abort", "-C", "opt-level=3"])
-            .args(["-C", "relocation-model=static", "-C", "code-model=small"])
-            .args([
-                "-C",
-                "codegen-units=1",
-                "-C",
-                "lto=fat",
-                "-C",
-                "debuginfo=0",
-            ])
-            .arg(format!("runtime/{piece_name}.rs"))
-            .arg("-o")
-            .arg(&library_path),
-    );
-    let exported_names: Vec<String> = std::iter::once(piece_name)
+    // Those of the extensions have one source.
+    let source_name = if piece_name.starts_with(build_extensions::PIECE_PREFIX) {
+        build_extensions::PIECE_SOURCE
+    } else {
+        piece_name
+    };
+    let mut library_command = Command::new(&rust_compiler);
+    library_command
+        .args(["--edition", "2024", "--crate-type", "staticlib"])
+        .args(["--crate-name", piece_name])
+        .args(RUNTIME_OPTIONS)
+        .args(["-C", "lto=fat"])
+        .arg(format!("runtime/{source_name}.rs"))
+        .arg("-o")
+        .arg(&library_path);
+    build_extensions::add_linked_libraries(&mut library_command, linked_items);
+    run_tool(&mut library_command);
+    let exported_names: Vec<String> = std::iter::once(source_name)
         .chain(module_names.iter().copied())
         .flat_map(|source_name| list_exported_names(&format!("runtime/{source_name}.rs")))
         .collect();
@@ -259,7 +293,7 @@ SECTIONS {{
     )
 }
 
-/// The names of the routines a piece of the runtime exports.
+/// The names of the routines and tables a piece of the runtime exports.
 fn list_exported_names(source_path: &str) -> Vec<String> {
     let source_text = std::fs::read_to_string(source_path).expect("the runtime's source");
     source_text
@@ -267,6 +301,12 @@ fn list_exported_names(source_path: &str) -> Vec<String> {
         .skip(1)
         .filter_map(|after_text| after_text.split('(').next())
         .filter(|routine_name| routine_name.starts_with("nphp_"))
+        .chain(
+            source_text
+                .split("#[unsafe(no_mangle)]\npub static ")
+                .skip(1)
+                .filter_map(|after_text| after_text.split(':').next()),
+        )
         .map(str::to_string)
         .collect()
 }

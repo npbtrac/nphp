@@ -73,8 +73,11 @@ unsafe fn find_parameter_place(
     let function_record = unsafe { find_function_record(function_table, function_number)? };
     let parameter_index = function_record
         .list_parameters()
-        .position(|(_, parameter_name)| parameter_name == argument_name)?;
-    Some(ParameterPlace::KnownParameter(parameter_index as u32))
+        .position(|(_, parameter_name)| parameter_name == argument_name);
+    match parameter_index {
+        Some(parameter_index) => Some(ParameterPlace::KnownParameter(parameter_index as u32)),
+        None => function_record.takes_rest().then_some(ParameterPlace::RestValue),
+    }
 }
 
 /// Where the first names of a call are in the list of the function's
@@ -295,7 +298,9 @@ pub unsafe extern "C" fn nphp_place_arguments(
         unsafe { fill_own_defaults(function_number, place_cells, argument_count, (&left_values, rest_count)) }
     } else if function_number < EVAL_FUNCTION_BASE {
         // Safety: as this function's contract; the cells are the block's.
-        unsafe { check_required_arguments(function_table, function_number, place_cells, argument_count as u64) }
+        unsafe {
+            check_table_call(function_table, function_number, (place_cells, argument_count), (&left_values, rest_count))
+        }
     } else {
         0
     };
@@ -409,22 +414,72 @@ unsafe fn fill_own_defaults(
             };
         }
     }
+    // Safety: as above, and the cells have values now.
+    unsafe {
+        refuse_extra_names((own_name, place_cells, argument_count), (left_values, rest_count), |argument_name| {
+            find_own_place(function_number, argument_name)
+        })
+    }
+}
+
+/// [`check_required_arguments`] of a function of the program's table, or
+/// names left that a function of an extension doesn't take.
+///
+/// # Safety
+/// As it; the call has a cell with a value for each name.
+unsafe fn check_table_call(
+    function_table: *const u8,
+    function_number: i64,
+    (place_cells, argument_count): (*mut ValueCell, usize),
+    (left_values, rest_count): (&LeftValues, usize),
+) -> u64 {
+    // Safety: as this function's contract.
+    unsafe {
+        match find_function_record(function_table, function_number) {
+            // Its piece says what else is wrong with the call.
+            Some(function_record) if function_record.is_extension() => {
+                let function_name = core::str::from_utf8_unchecked(function_record.function_name);
+                refuse_extra_names(
+                    (function_name, place_cells, argument_count),
+                    (left_values, rest_count),
+                    |argument_name| find_parameter_place(function_table, function_number, argument_name),
+                )
+            }
+            _ => check_required_arguments(function_table, function_number, place_cells, argument_count as u64),
+        }
+    }
+}
+
+/// PHP's error when a call of a function that takes `...$values` gives
+/// `rest_count` of them names: the length of its message, 0 for none.
+///
+/// # Safety
+/// The function's values are in the `argument_count` cells at
+/// `place_cells`; the call has a cell with a value for each name.
+unsafe fn refuse_extra_names(
+    (function_name, place_cells, argument_count): (&'static str, *mut ValueCell, usize),
+    (left_values, rest_count): (&LeftValues, usize),
+    find_place: impl Fn(&[u8]) -> Option<ParameterPlace>,
+) -> u64 {
     if rest_count == 0 {
         return 0;
     }
+    // Safety: the caller gives that many cells; one left out is shown as
+    // null.
+    let list_views = || (0..argument_count).map(|cell_index| unsafe { view_cell(place_cells.add(cell_index)) });
     let list_rest_names = || {
         left_values.list_name_indexes().filter(|&name_index| {
             let argument_name = left_values.name_list.find_name(name_index);
             !matches!(
-                find_own_place(function_number, argument_name),
+                find_place(argument_name),
                 Some(ParameterPlace::KnownParameter(_))
             )
         })
     };
-    let message_length = write_name_failure(FunctionFailure::ExtraNames(own_name));
+    let message_length = write_name_failure(FunctionFailure::ExtraNames(function_name));
     append_frame_text(message_length, |frame_writer| {
         write_named_frame(
-            own_name.as_bytes(),
+            function_name.as_bytes(),
             // Safety: the call has a cell with a value for each name.
             list_views().chain(
                 list_rest_names()

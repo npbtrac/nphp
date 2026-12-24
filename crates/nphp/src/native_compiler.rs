@@ -31,16 +31,19 @@ use crate::array_blocks::{
     WRITTEN_SEED, hash_array_key, is_text_hash,
 };
 use crate::array_items::create_table_index;
+use crate::extension_pieces::{CarriedExtension, CarriedExtensions};
+use crate::extension_registry::FunctionIndex;
 use crate::native_layout::{
-    ARRAY_TAG, BUILT_IN_MEMORY_LIMIT, CALL_RULE_FIELD, CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS,
-    CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD, EVAL_LINKS_SIZE,
-    EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG,
-    GIVEN_COUNT_SLOT, HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD,
-    INTEGER_TAG, INTERNAL_PLACE_FLAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS,
-    NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE,
-    RUNTIME_ADDRESS, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT,
-    STORE_TAG, STRICT_PLACE_FLAG, TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD,
-    TRACE_TABLE_FIELD, TRUE_TAG, TYPES_RUNTIME_ADDRESS, UNSET_TAG,
+    ARRAY_TAG, BUILT_IN_MEMORY_LIMIT, CALL_RULE_FIELD, CALL_TRACE_SIZE, CELL_SIZE, CELL_TAG_OFFSET,
+    CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD,
+    EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, EXTENSION_RECORD_LINE,
+    EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG, GIVEN_COUNT_SLOT,
+    HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD, INTEGER_TAG,
+    INTERNAL_PLACE_FLAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG,
+    OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS,
+    SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, STORE_TAG,
+    STRICT_PLACE_FLAG, TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG,
+    TYPES_RUNTIME_ADDRESS, UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
@@ -48,10 +51,10 @@ use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, ChangedCopy, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout,
     InlineSite, InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand,
-    PlaceItem, SetVariableMap, StoredOperand, ValueOperand, WholeCast, compile_bytecode,
-    find_array_refill, find_changed_copy, find_character_jump, find_jump_target,
-    find_once_read_texts, find_set_variables, find_whole_cast, find_written_slot, list_operands,
-    list_shown_slots, replace_operand, view_constant,
+    PlaceItem, SHORT_ARGUMENT_COUNT, STRICT_CALL_BIT, SetVariableMap, StoredOperand, ValueOperand,
+    WholeCast, compile_bytecode, find_array_refill, find_changed_copy, find_character_jump,
+    find_jump_target, find_once_read_texts, find_set_variables, find_whole_cast, find_written_slot,
+    list_operands, list_shown_slots, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{NameMap, ScriptConstant, ScriptProgram};
@@ -720,8 +723,14 @@ const ELF_HEADER_SIZE: u32 = 64;
 const PROGRAM_HEADER_SIZE: u32 = 56;
 /// The program headers: the runtime, code and constant data; the
 /// memory; the stack; then the two parts of each piece of the runtime the
-/// program uses.
-const MAX_PROGRAM_HEADERS: u32 = 3 + 2 * RUNTIME_PIECE_COUNT as u32;
+/// program uses, and each extension it carries.
+const FIRST_HEADER_COUNT: u32 = 3;
+const _: () = assert!(
+    (ELF_HEADER_SIZE + PROGRAM_HEADER_SIZE * (FIRST_HEADER_COUNT + 2 * RUNTIME_PIECE_COUNT as u32))
+        as u64
+        + PROGRAM_HEADER_SIZE as u64 * crate::native_layout::MOST_EXTENSIONS
+        <= RUNTIME_FILE_OFFSET
+);
 /// The pieces of the runtime that only some programs carry: for names,
 /// for types and for `eval`.
 const RUNTIME_PIECE_COUNT: usize = 3;
@@ -781,6 +790,13 @@ const FAILURE_EXIT_CODE: i64 = 255;
 /// allows too.
 const SCRIPT_STACK_SIZE: u64 = FRAME_MEMORY_SIZE;
 
+/// A program's file, and what `nphp compile` says of it.
+pub struct CompiledProgram {
+    pub program_bytes: Vec<u8>,
+    /// The extensions it carries, each with the bytes its code takes.
+    pub extension_sizes: Vec<(&'static str, usize)>,
+}
+
 /// Compiles `script_program` into the bytes of a Linux x86-64 program,
 /// which names each file by the part of its path below `site_root` (the
 /// site's root when compiling, with every link followed).
@@ -788,7 +804,7 @@ pub fn compile_native_program(
     script_program: &mut ScriptProgram,
     site_root: &str,
     start_settings: &crate::setting_files::StartSettings,
-) -> Result<Vec<u8>, ScriptError> {
+) -> Result<CompiledProgram, ScriptError> {
     let mut bytecode_program = compile_bytecode(script_program);
     let extra_room_items = add_extra_rooms(&mut bytecode_program, script_program);
     let script_program = &*script_program;
@@ -847,6 +863,15 @@ pub fn compile_native_program(
     let place_hint_field = data_size.next_multiple_of(4);
     let place_hint_count = native_arrays::count_place_hints(&bytecode_program);
     let data_size = place_hint_field + 4 * u64::from(place_hint_count);
+    // Then what each extension the program carries has.
+    let carried_indexes = bytecode_program.extension_needs.list_carried();
+    let extension_field = data_size.next_multiple_of(8);
+    let data_size = match carried_indexes.len() as u64 {
+        0 => data_size,
+        carried_count => {
+            extension_field + u64::from(crate::native_layout::EXTENSION_PLACE_SIZE) * carried_count
+        }
+    };
     // A function's frame is on the stack: far smaller than it.
     let is_frame_too_large = bytecode_program.frame_items.iter().any(|frame_layout| {
         u64::from(CELL_SIZE) * u64::from(frame_layout.slot_count) > SCRIPT_STACK_SIZE / 16
@@ -933,6 +958,12 @@ pub fn compile_native_program(
         place_hint_field: place_hint_field as u32,
         place_hint_count,
         used_hint_count: 0,
+        carried_extensions: CarriedExtensions::create_items(
+            &carried_indexes,
+            DATA_ADDRESS + extension_field,
+            script_program.function_items.len() as u32,
+        ),
+        extension_table_offset: 0,
         static_text_map: HashMap::new(),
         place_table: create_place_table(&bytecode_program.place_path_items, site_root),
         start_settings: create_start_fields(start_settings),
@@ -943,6 +974,11 @@ pub fn compile_native_program(
                     .as_deref(),
             ) > 0,
     };
+    if bytecode_program.extension_needs.calls_back {
+        // The function it calls is called by its number.
+        let found_label = native_compiler.code_assembler.create_label();
+        native_compiler.call_found_label = Some(found_label);
+    }
     native_compiler.create_runtime_labels();
     native_compiler.emit_entry_point();
     native_compiler.emit_runtime_routines();
@@ -997,8 +1033,10 @@ pub fn compile_native_program(
     if native_compiler.eval_labels.is_some() {
         native_compiler.emit_eval_routines(&bytecode_program);
     }
+    native_compiler.fill_extension_table(&bytecode_program);
     native_compiler.emit_error_stubs();
     let NativeCompiler {
+        carried_extensions,
         code_assembler,
         mut constant_bytes,
         text_payload_offsets,
@@ -1069,7 +1107,7 @@ pub fn compile_native_program(
     }
     #[cfg(test)]
     native_compiler_tests::keep_code_size(code_bytes.len());
-    Ok(write_elf_file(
+    let program_bytes = write_elf_file(
         &code_bytes,
         &constant_bytes,
         data_size,
@@ -1078,7 +1116,12 @@ pub fn compile_native_program(
             uses_types_runtime,
             eval_labels.is_some(),
         ],
-    ))
+        &carried_extensions,
+    );
+    Ok(CompiledProgram {
+        program_bytes,
+        extension_sizes: carried_extensions.list_sizes(),
+    })
 }
 
 /// Where the code written here starts in the file: after the runtime,
@@ -1285,6 +1328,9 @@ struct NativeCompiler<'program> {
     /// Whether the instruction being written runs one of PHP's functions,
     /// which then calls an error handler itself.
     runs_own_function: bool,
+    carried_extensions: CarriedExtensions,
+    /// Where the table of them is ([`Self::emit_extension_link`]).
+    extension_table_offset: u32,
     /// Whether each call by name keeps whose rules it follows
     /// ([`Self::emit_call_rule`]).
     keeps_call_rule: bool,
@@ -1562,6 +1608,7 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_load_label_address(RAX_REGISTER, handler_label);
         assembler.emit_store_memory(HANDLER_CALL_FIELD, RAX_REGISTER);
+        self.emit_extension_link();
         // The settings it was compiled with (epic 16, story 4), when they
         // are not PHP's built-in ones.
         let start_fields = self.start_settings.take();
@@ -3206,7 +3253,11 @@ impl NativeCompiler<'_> {
             let warning_label = self.add_warning_stub(
                 block_index,
                 slot_index,
-                instruction_place.operand_lines[operand_index],
+                instruction_place
+                    .operand_lines
+                    .get(operand_index)
+                    .copied()
+                    .unwrap_or(instruction_place.instruction_line),
                 return_label,
             );
             self.code_assembler.emit_jump(warning_label);
@@ -3242,8 +3293,33 @@ impl NativeCompiler<'_> {
             CodeInstruction::CallFound { .. }
                 | CodeInstruction::CallNamed { .. }
                 | CodeInstruction::RandomInto { .. }
+                | CodeInstruction::CallExtension { .. }
+                | CodeInstruction::CallExtensionSlots { .. }
         );
         match code_instruction {
+            CodeInstruction::CallExtension {
+                target_slot,
+                function_index,
+                argument_count,
+                call_bits,
+                argument_items,
+            } => self.emit_extension_call(
+                bytecode_program,
+                (block_index, instruction_line),
+                (function_index, target_slot),
+                (&argument_items[..usize::from(argument_count)], call_bits),
+            ),
+            CodeInstruction::CallExtensionSlots {
+                target_slot,
+                function_index,
+                is_strict,
+                argument_slot,
+                argument_count,
+            } => self.emit_slots_call(
+                (block_index, instruction_line),
+                (function_index, target_slot, is_strict),
+                (argument_slot, argument_count),
+            ),
             CodeInstruction::SilenceStart { saved_slot } => {
                 // The field holds the level xor E_ALL; `@` leaves on only
                 // the errors that end a script.
@@ -4744,8 +4820,12 @@ impl NativeCompiler<'_> {
         if let Some(table_offset) = self.function_table_offset {
             return table_offset;
         }
-        let table_bytes =
-            create_function_table(self.script_program, bytecode_program, &self.site_part_items);
+        let table_bytes = create_function_table(
+            self.script_program,
+            bytecode_program,
+            &self.site_part_items,
+            &self.carried_extensions,
+        );
         let table_offset = self.add_constant(&table_bytes);
         self.function_table_offset = Some(table_offset);
         table_offset
@@ -5392,7 +5472,8 @@ impl NativeCompiler<'_> {
         // A function of the script (a number below their count, which the
         // others aren't, unsigned) needs nothing worked out first.
         let function_count = bytecode_program.function_block_items.len() as i32;
-        assembler.emit_compare_constant(RAX_REGISTER, function_count);
+        let extension_count = self.carried_extensions.count_functions() as i32;
+        assembler.emit_compare_constant(RAX_REGISTER, function_count + extension_count);
         assembler.emit_jump_if(BELOW_CONDITION, direct_label);
         // The call's state, which the runtime works out, on the stack
         // (which is then aligned for calls).
@@ -5442,6 +5523,11 @@ impl NativeCompiler<'_> {
         if let Some(eval_labels) = self.eval_labels {
             assembler.place_label(eval_labels.function_dispatch);
         }
+        let extension_label = assembler.create_label();
+        if extension_count > 0 {
+            assembler.emit_compare_constant(RAX_REGISTER, function_count);
+            assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, extension_label);
+        }
         emit_number_search(assembler, &function_index_items, &entrance_labels);
         for (&function_index, &entrance_label) in function_index_items.iter().zip(&entrance_labels)
         {
@@ -5452,7 +5538,296 @@ impl NativeCompiler<'_> {
                 block_labels,
             );
         }
+        if extension_count > 0 {
+            self.code_assembler.place_label(extension_label);
+            self.emit_extension_entrances();
+        }
         self.uses_names_runtime = true;
+    }
+
+    /// The entrances of the extensions' functions for calls by name (rax =
+    /// the number, rsi = the first of the values' cells, rdx = how many;
+    /// the stack as call_found found it): one for all those of an
+    /// extension, but for a function that calls the script, which a stack
+    /// trace must find. Each gives what call_found gives.
+    fn emit_extension_entrances(&mut self) {
+        let carried_extensions = std::mem::take(&mut self.carried_extensions);
+        for (carried_index, carried_extension) in
+            carried_extensions.carried_items.iter().enumerate()
+        {
+            let next_label = self.code_assembler.create_label();
+            let extension_facts = carried_extension.extension_facts;
+            let first_number = carried_extension.first_number;
+            if carried_index + 1 < carried_extensions.carried_items.len() {
+                let end_number = first_number + extension_facts.function_count as u32;
+                let assembler = &mut self.code_assembler;
+                assembler.emit_compare_constant(RAX_REGISTER, end_number as i32);
+                assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, next_label);
+            }
+            for function_index in 0..extension_facts.function_count {
+                let function_facts = crate::extension_registry::find_entry(
+                    (extension_facts.first_function + function_index) as FunctionIndex,
+                )
+                .function_facts;
+                if !function_facts.calls_script {
+                    continue;
+                }
+                let other_label = self.code_assembler.create_label();
+                let assembler = &mut self.code_assembler;
+                assembler.emit_compare_constant(
+                    RAX_REGISTER,
+                    (first_number + function_index as u32) as i32,
+                );
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+                let frame_size = CALL_TRACE_SIZE - CELL_SIZE;
+                self.emit_extension_entrance(
+                    carried_extension,
+                    Some((function_facts.function_name, frame_size)),
+                );
+                self.code_assembler.place_label(other_label);
+            }
+            self.emit_extension_entrance(carried_extension, None);
+            self.code_assembler.place_label(next_label);
+        }
+        self.carried_extensions = carried_extensions;
+    }
+
+    /// One entrance; `traced_call` is the name of a function that calls
+    /// the script and the size its frame has for a stack trace.
+    fn emit_extension_entrance(
+        &mut self,
+        carried_extension: &CarriedExtension,
+        traced_call: Option<(&str, u32)>,
+    ) {
+        let compiled_piece = carried_extension.compiled_piece;
+        let keeps_call_rule = self.keeps_call_rule;
+        let assembler = &mut self.code_assembler;
+        let stack_size = 8 + traced_call.map_or(0, |_| CALL_TRACE_SIZE);
+        let return_label = assembler.create_label();
+        // 8 bytes, so the stack is aligned for calls.
+        assembler.emit_move_stack(stack_size, false);
+        assembler.emit_bytes(&[0x48, 0x8D, 0xB8]); // lea rdi, [rax + disp32]
+        assembler.emit_bytes(&(-(carried_extension.first_number as i32)).to_le_bytes());
+        if keeps_call_rule {
+            // Whether code with `strict_types` calls, on the count.
+            const _: () = assert!(CallRule::StrictCode as u64 == 2);
+            assembler.emit_load_memory(RAX_REGISTER, CALL_RULE_FIELD);
+            assembler.emit_bytes(&[0x48, 0xD1, 0xE8]); // shr rax, 1
+            assembler.emit_bytes(&[0x48, 0xC1, 0xE0, 32]); // shl rax, 32
+            const _: () = assert!(crate::extension_calls::STRICT_CALL_FLAG == 1 << 32);
+            assembler.emit_bytes(&[0x48, 0x09, 0xC2]); // or rdx, rax
+        }
+        assembler.emit_load_constant(RCX_REGISTER, carried_extension.place_address as i64);
+        if traced_call.is_some() {
+            Self::emit_call_trace(assembler, return_label);
+        } else {
+            assembler.emit_bytes(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+        }
+        assembler.emit_call_address(compiled_piece.slots_address);
+        assembler.place_label(return_label);
+        if let Some((function_name, frame_size)) = traced_call {
+            let call_record = self.add_named_record(None, function_name, (0, frame_size, 0));
+            self.trace_entry_items
+                .push((return_label, ENTRANCE_KIND, call_record));
+        }
+        let assembler = &mut self.code_assembler;
+        let failed_label = assembler.create_label();
+        assembler.emit_move_stack(stack_size, true);
+        assembler.emit_bytes(&[0x83, 0xFA, FAILED_CALL_TAG]); // cmp edx, imm8
+        assembler.emit_jump_if(EQUAL_CONDITION, failed_label);
+        assembler.emit_store_memory(RETURN_CELL_FIELD, RAX_REGISTER);
+        assembler.emit_store_memory(RETURN_CELL_FIELD + CELL_TAG_OFFSET, RDX_REGISTER);
+        assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
+        assembler.place_label(failed_label);
+        assembler.emit_return();
+    }
+
+    /// What a function that calls the script has on the stack for a stack
+    /// trace (`runtime/extension_place.rs`), at the bottom of the stack: r8
+    /// is its address.
+    fn emit_call_trace(assembler: &mut CodeAssembler, return_label: CodeLabel) {
+        assembler.emit_load_label_address(RAX_REGISTER, return_label);
+        assembler.emit_stack_operation(MOV_OPCODE, RAX_REGISTER, 0);
+        assembler.emit_stack_operation(MOV_OPCODE, RBP_REGISTER, 8);
+        assembler.emit_bytes(&[0x49, 0x89, 0xE0]); // mov r8, rsp
+    }
+
+    /// A call of an extension's function whose values are looked at where
+    /// they are: its short entry in the extension's piece, with the cells'
+    /// addresses in the first registers.
+    fn emit_extension_call(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        (block_index, line_number): (usize, u32),
+        (function_index, target_slot): (FunctionIndex, u32),
+        (argument_items, call_bits): (&[PartOperand], u8),
+    ) {
+        const ARGUMENT_REGISTERS: [RegisterCode; SHORT_ARGUMENT_COUNT] =
+            [RDI_REGISTER, RSI_REGISTER, RDX_REGISTER, RCX_REGISTER];
+        let mut moved_slots = Vec::new();
+        for (argument_index, part_operand) in argument_items.iter().enumerate() {
+            let value_operand = part_operand
+                .find_operand()
+                .expect("a call has an operand for each value");
+            if let ValueOperand::SlotValue(slot_index) = value_operand
+                && call_bits & 1 << argument_index != 0
+            {
+                moved_slots.push(slot_index);
+            }
+            // One with no value was replaced before.
+            self.emit_operand_address(
+                bytecode_program,
+                ARGUMENT_REGISTERS[argument_index],
+                value_operand,
+                block_index,
+                0,
+            );
+        }
+        let (carried_extension, _) = self.carried_extensions.find_function(function_index);
+        let place_address = carried_extension.place_address;
+        let entry_address = self.carried_extensions.find_short_entry(function_index);
+        let assembler = &mut self.code_assembler;
+        let argument_count = argument_items.len() as u32;
+        if call_bits & STRICT_CALL_BIT != 0 {
+            let call_facts = crate::extension_calls::STRICT_CALL_FLAG | u64::from(argument_count);
+            assembler.emit_bytes(&[0x49, 0xB8]); // mov r8, imm64
+            assembler.emit_bytes(&call_facts.to_le_bytes());
+        } else {
+            assembler.emit_load_extended_constant(0, argument_count);
+        }
+        assembler.emit_load_extended_constant(1, place_address as u32);
+        assembler.emit_call_address(entry_address);
+        self.emit_extension_value((block_index, line_number), target_slot, &moved_slots);
+    }
+
+    /// A call of an extension's function with its values in slots of their
+    /// own.
+    fn emit_slots_call(
+        &mut self,
+        (block_index, line_number): (usize, u32),
+        (function_index, target_slot, is_strict): (FunctionIndex, u32, bool),
+        (argument_slot, argument_count): (u32, u32),
+    ) {
+        let (carried_extension, function_entry) =
+            self.carried_extensions.find_function(function_index);
+        let function_facts = function_entry.function_facts;
+        let place_address = carried_extension.place_address;
+        let slots_address = carried_extension.compiled_piece.slots_address;
+        let mut call_facts = u64::from(argument_count);
+        if is_strict {
+            call_facts |= crate::extension_calls::STRICT_CALL_FLAG;
+        }
+        let first_field = find_cell_field(self.slot_base, argument_slot);
+        let assembler = &mut self.code_assembler;
+        let return_label = assembler.create_label();
+        if function_facts.calls_script {
+            assembler.emit_move_stack(CALL_TRACE_SIZE, false);
+            Self::emit_call_trace(assembler, return_label);
+        } else {
+            assembler.emit_bytes(&[0x45, 0x31, 0xC0]); // xor r8d, r8d
+        }
+        assembler.emit_load_constant(RDI_REGISTER, i64::from(function_entry.function_index));
+        assembler.emit_load_effective(RSI_REGISTER, first_field);
+        assembler.emit_load_constant(RDX_REGISTER, call_facts as i64);
+        assembler.emit_load_constant(RCX_REGISTER, place_address as i64);
+        assembler.emit_call_address(slots_address);
+        assembler.place_label(return_label);
+        if function_facts.calls_script {
+            assembler.emit_move_stack(CALL_TRACE_SIZE, true);
+            let place_offset = self.add_place_record(block_index, line_number);
+            let call_record =
+                self.add_named_record(Some(place_offset), function_facts.function_name, (0, 0, 0));
+            self.trace_entry_items
+                .push((return_label, CALL_KIND, call_record));
+        }
+        let moved_slots: Vec<u32> = (argument_slot..argument_slot + argument_count).collect();
+        self.emit_extension_value((block_index, line_number), target_slot, &moved_slots);
+    }
+
+    /// After a call of an extension's function: its warnings, its error, or
+    /// its value (rax, with its tag in rdx) in `target_slot`; then the
+    /// arrays among the temporary values it was given are let go of.
+    fn emit_extension_value(
+        &mut self,
+        (block_index, line_number): (usize, u32),
+        target_slot: u32,
+        moved_slots: &[u32],
+    ) {
+        self.emit_notice_check(block_index);
+        let stub_label = self.add_runtime_stub(block_index, line_number);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_bytes(&[0x83, 0xFA, FAILED_CALL_TAG]); // cmp edx, imm8
+        assembler.emit_jump_if(EQUAL_CONDITION, stub_label);
+        self.emit_pair_release(target_slot, (RAX_REGISTER, RDX_REGISTER));
+        let assembler = &mut self.code_assembler;
+        assembler.emit_store_memory(find_cell_field(self.slot_base, target_slot), RAX_REGISTER);
+        assembler.emit_store_memory(find_tag_field(self.slot_base, target_slot), RDX_REGISTER);
+        let mut keeps_registers = true;
+        for &moved_slot in moved_slots {
+            if moved_slot != target_slot && !self.is_text_free(moved_slot) {
+                self.emit_array_release(moved_slot, 1);
+                keeps_registers = false;
+            }
+        }
+        if self.allows_held && keeps_registers {
+            self.held_value = Some(HeldValue {
+                slot_index: target_slot,
+                tag_register: Some(RDX_REGISTER),
+                is_stored: true,
+                is_element: false,
+            });
+        }
+    }
+
+    /// The program's table of the extensions it carries
+    /// (`runtime/extension_links.rs`), whose address the program writes
+    /// when it starts.
+    fn emit_extension_link(&mut self) {
+        if self.carried_extensions.carried_items.is_empty() {
+            return;
+        }
+        self.align_constants();
+        let mut table_words = vec![
+            self.carried_extensions.carried_items.len() as u64,
+            self.script_program.function_items.len() as u64,
+            0,
+            0,
+            0,
+            0,
+        ];
+        for carried_extension in &self.carried_extensions.carried_items {
+            table_words.push(carried_extension.compiled_piece.ask_address);
+            table_words.push(carried_extension.place_address);
+        }
+        let table_bytes: Vec<u8> = table_words
+            .iter()
+            .flat_map(|table_word| table_word.to_le_bytes())
+            .collect();
+        self.extension_table_offset = self.add_constant(&table_bytes);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_address(RAX_REGISTER, self.extension_table_offset);
+        assembler.emit_store_memory(EXTENSION_TABLE_FIELD, RAX_REGISTER);
+    }
+
+    /// Adds to that table what a function that calls the script needs, in
+    /// a program that finds functions by name.
+    fn fill_extension_table(&mut self, bytecode_program: &BytecodeProgram) {
+        if self.carried_extensions.carried_items.is_empty() || self.call_found_label.is_none() {
+            return;
+        }
+        let table_start = self.extension_table_offset as usize;
+        let function_table = self.find_function_table(bytecode_program);
+        self.text_payload_offsets
+            .push(self.extension_table_offset + 16);
+        for (word_index, word_value) in [
+            (2, u64::from(function_table)),
+            (3, DATA_ADDRESS + u64::from(self.switch_field)),
+            (4, NPHP_FIND_FUNCTION_ADDRESS),
+            (5, NPHP_PRINT_NOTICES_ADDRESS),
+        ] {
+            self.constant_bytes[table_start + 8 * word_index..][..8]
+                .copy_from_slice(&word_value.to_le_bytes());
+        }
     }
 
     /// A function's entrance for a call by name (rsi = the first of the
@@ -9871,11 +10246,20 @@ impl NativeCompiler<'_> {
         &mut self,
         place_offset: Option<u32>,
         function_index: u32,
+        call_shape: (u32, u32, u32),
+    ) -> u32 {
+        let script_program = self.script_program;
+        let function_name = &script_program.function_items[function_index as usize].function_name;
+        self.add_named_record(place_offset, function_name, call_shape)
+    }
+
+    /// [`Self::add_call_record`] of a function of this name.
+    fn add_named_record(
+        &mut self,
+        place_offset: Option<u32>,
+        function_name: &str,
         (shown_count, frame_size, count_slot): (u32, u32, u32),
     ) -> u32 {
-        let function_name = self.script_program.function_items[function_index as usize]
-            .function_name
-            .clone();
         self.align_constants();
         let record_offset = match place_offset {
             Some(place_offset) => {
@@ -10228,6 +10612,7 @@ fn create_function_table(
     script_program: &ScriptProgram,
     bytecode_program: &BytecodeProgram,
     site_part_items: &[String],
+    carried_extensions: &CarriedExtensions,
 ) -> Vec<u8> {
     let function_index_items: Vec<u32> = (0..bytecode_program.function_block_items.len() as u32)
         .filter(|&function_index| find_frame_size(bytecode_program, function_index).is_some())
@@ -10238,9 +10623,10 @@ fn create_function_table(
         })
         .collect();
     let mut table_bytes = Vec::new();
-    table_bytes.extend_from_slice(&(function_index_items.len() as u32).to_le_bytes());
+    let entry_count = function_index_items.len() + carried_extensions.count_functions();
+    table_bytes.extend_from_slice(&(entry_count as u32).to_le_bytes());
     let mut name_bytes = Vec::new();
-    let names_start = 4 + 20 * function_index_items.len();
+    let names_start = 4 + 20 * entry_count;
     for &function_index in &function_index_items {
         let lower_name = script_program.function_items[function_index as usize]
             .function_name
@@ -10253,6 +10639,19 @@ fn create_function_table(
         // Where its record is, written once the names are in.
         table_bytes.extend_from_slice(&0u32.to_le_bytes());
         name_bytes.extend_from_slice(lower_name.as_bytes());
+    }
+    // The extensions' functions, after the script's.
+    for (function_number, function_facts) in carried_extensions.list_functions() {
+        for entry_field in [
+            (names_start + name_bytes.len()) as u32,
+            function_facts.function_name.len() as u32,
+            function_number,
+            1,
+            0,
+        ] {
+            table_bytes.extend_from_slice(&entry_field.to_le_bytes());
+        }
+        name_bytes.extend_from_slice(function_facts.function_name.as_bytes());
     }
     table_bytes.extend_from_slice(&name_bytes);
     for (entry_index, &function_index) in function_index_items.iter().enumerate() {
@@ -10291,6 +10690,28 @@ fn create_function_table(
             .flat_map(|function_body| function_body.list_parameter_names());
         for (parameter_name, parameter_line) in parameter_names.zip(parameter_lines) {
             table_bytes.extend_from_slice(&parameter_line.to_le_bytes());
+            table_bytes.extend_from_slice(&(parameter_name.len() as u32).to_le_bytes());
+            table_bytes.extend_from_slice(parameter_name.as_bytes());
+        }
+    }
+    for (extension_order, (_, function_facts)) in carried_extensions.list_functions().enumerate() {
+        let entry_index = function_index_items.len() + extension_order;
+        let record_start = table_bytes.len() as u32;
+        table_bytes[4 + 20 * entry_index + 16..][..4].copy_from_slice(&record_start.to_le_bytes());
+        let single_items = &function_facts.parameter_items[..function_facts.count_single()];
+        for record_field in [
+            EXTENSION_RECORD_LINE,
+            0,
+            function_facts.function_name.len() as u32,
+            single_items.len() as u32,
+            u32::from(function_facts.has_rest()),
+        ] {
+            table_bytes.extend_from_slice(&record_field.to_le_bytes());
+        }
+        table_bytes.extend_from_slice(function_facts.function_name.as_bytes());
+        for parameter_item in single_items {
+            let parameter_name = parameter_item.parameter_name;
+            table_bytes.extend_from_slice(&0u32.to_le_bytes());
             table_bytes.extend_from_slice(&(parameter_name.len() as u32).to_le_bytes());
             table_bytes.extend_from_slice(parameter_name.as_bytes());
         }
@@ -10614,6 +11035,19 @@ fn list_read_slots(
                 .filter_map(|part_operand| part_operand.find_operand().and_then(find_slot))
                 .collect();
         }
+        CodeInstruction::CallExtension { argument_items, .. } => {
+            return argument_items
+                .into_iter()
+                .filter_map(|part_operand| part_operand.find_operand().and_then(find_slot))
+                .collect();
+        }
+        CodeInstruction::CallExtensionSlots {
+            argument_slot,
+            argument_count,
+            ..
+        } => {
+            return (argument_slot..argument_slot.saturating_add(argument_count)).collect();
+        }
         // The function, then the values it is given, in the slots after
         // the first.
         CodeInstruction::CallFound {
@@ -10911,6 +11345,7 @@ fn write_elf_file(
     constant_bytes: &[u8],
     data_size: u64,
     is_piece_used: [bool; RUNTIME_PIECE_COUNT],
+    carried_extensions: &CarriedExtensions,
 ) -> Vec<u8> {
     let code_file_offset = find_code_file_offset();
     let file_size = code_file_offset + code_bytes.len() as u64 + constant_bytes.len() as u64;
@@ -10951,14 +11386,23 @@ fn write_elf_file(
             ]
         },
     )
+    // Those of the extensions, each mapped apart too.
+    .chain(
+        carried_extensions
+            .carried_items
+            .iter()
+            .map(|carried_extension| {
+                let compiled_piece = carried_extension.compiled_piece;
+                (compiled_piece.piece_bytes, compiled_piece.piece_address)
+            }),
+    )
     .map(|(piece_bytes, piece_address)| {
         let start_offset = piece_file_offset.next_multiple_of(0x1000);
         piece_file_offset = start_offset + piece_bytes.len() as u64;
         (start_offset, piece_bytes, piece_address)
     })
     .collect();
-    let program_header_count =
-        MAX_PROGRAM_HEADERS - (2 * RUNTIME_PIECE_COUNT - piece_items.len()) as u32;
+    let program_header_count = FIRST_HEADER_COUNT + piece_items.len() as u32;
     let mut file_bytes = Vec::with_capacity(file_size as usize);
     // e_ident: magic, 64-bit, little-endian, version 1, System V.
     file_bytes.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);

@@ -29,6 +29,7 @@ use crate::error_handlers::{
     call_level_handler, create_handler_state, find_handler_state, find_level_handler,
 };
 use crate::value_types::CallRule;
+use crate::native_layout::EXTENSION_RECORD_LINE;
 use crate::native_layout::{CALL_RULE_ADDRESS, 
     ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_PLACE_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
@@ -368,7 +369,8 @@ unsafe fn resolve_long_call(
     constant_cell: *mut ValueCell,
 ) -> u64 {
     let notice_list = NoticeList::default();
-    if call_state.function_number == USER_CALL_FUNCTION {
+    let is_user_call = call_state.function_number == USER_CALL_FUNCTION;
+    if is_user_call {
         // PHP makes the call that `call_user_func` asks for itself.
         // Safety: the field is in the program's memory.
         unsafe { *(CALL_RULE_ADDRESS as *mut u64) = CallRule::InternalCall as u64 };
@@ -402,6 +404,16 @@ unsafe fn resolve_long_call(
         call_state.argument_cells += core::mem::size_of::<ValueCell>() as u64;
         // check_own_count gave `call_user_func` at least one value.
         call_state.argument_count -= 1;
+    }
+    if is_user_call
+        // Safety: the table is the program's, and the number was found in it.
+        && unsafe { find_function_record(function_table, call_state.function_number) }
+            .is_some_and(|function_record| function_record.is_extension())
+    {
+        // Its piece shows the call of `call_user_func` too.
+        call_state.argument_count |= crate::native_layout::USER_CALL_FLAG;
+        keep_notices(&notice_list);
+        return 0;
     }
     let argument_cells = call_state.argument_cells as *const ValueCell;
     let has_array = (0..call_state.argument_count as usize)
@@ -1470,7 +1482,7 @@ unsafe fn give_shared_setting(call_state: &mut CallState, argument_cells: *const
         (INI_GET_FUNCTION, None) => match find_fixed_value(name_block) {
             FixedValue::GivenText(value_block) => give_value(call_state, value_block as u64, TEXT_TAG),
             FixedValue::NoSetting => give_value(call_state, 0, FALSE_TAG),
-            FixedValue::NoMemory => return false,
+            FixedValue::OtherSetting | FixedValue::NoMemory => return false,
         },
         (INI_SET_FUNCTION | INI_ALTER_FUNCTION, Some(own_setting))
             if own_setting != OwnSetting::MemoryLimit
@@ -2315,6 +2327,9 @@ pub(crate) unsafe fn find_table_place(
 ) -> Option<(&'static [u8], u32)> {
     // Safety: as this function's contract.
     let function_record = unsafe { find_function_record(function_table, function_number)? };
+    if function_record.is_extension() {
+        return None;
+    }
     Some((function_record.site_part, function_record.declared_line))
 }
 
@@ -2333,6 +2348,17 @@ pub(crate) struct FunctionRecord {
 }
 
 impl FunctionRecord {
+    /// Whether it is a function of an extension, whose piece looks at its
+    /// values.
+    pub(crate) fn is_extension(&self) -> bool {
+        self.declared_line == EXTENSION_RECORD_LINE
+    }
+
+    /// Whether it is one that takes `...$values`.
+    pub(crate) fn takes_rest(&self) -> bool {
+        self.is_extension() && self.required_count != 0
+    }
+
     /// The line and the name of each parameter.
     pub(crate) fn list_parameters(&self) -> impl Iterator<Item = (u32, &'static [u8])> {
         let mut parameter_offset = 0;

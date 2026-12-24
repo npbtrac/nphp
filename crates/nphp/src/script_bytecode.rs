@@ -18,6 +18,7 @@
 use crate::array_blocks::{ArrayKey, ArrayValue};
 use crate::array_items::ItemValue;
 use crate::array_paths::{PathAction, cast_to_array};
+use crate::extension_registry::FunctionIndex;
 use crate::php_messages::{E_NOTICE, NoticeList};
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
@@ -139,6 +140,13 @@ fn is_written_condition(script_expression: &ScriptExpression) -> bool {
 
 /// How many parts of a string [`CodeInstruction::JoinParts`] joins.
 pub const JOINED_PART_COUNT: usize = 8;
+
+/// The most values [`CodeInstruction::CallExtension`] gives.
+pub const SHORT_ARGUMENT_COUNT: usize = 4;
+
+/// In [`CodeInstruction::CallExtension`]: the call's file has
+/// `declare(strict_types=1)`.
+pub const STRICT_CALL_BIT: u8 = 1 << 7;
 
 /// One part of [`CodeInstruction::JoinParts`] in 4 bytes, so that as many
 /// as an instruction has room for are joined at once: a constant item
@@ -269,6 +277,28 @@ pub enum CodeInstruction {
     JoinParts {
         target_slot: u32,
         part_items: [PartOperand; JOINED_PART_COUNT],
+    },
+    /// A call of a function of an extension that the script names
+    /// (`extension_registry.rs`), which takes few values and doesn't call
+    /// the script: they are looked at where they are, none copied.
+    CallExtension {
+        target_slot: u32,
+        function_index: FunctionIndex,
+        argument_count: u8,
+        /// [`STRICT_CALL_BIT`], and a bit for each value that is a
+        /// temporary one, let go of after the call.
+        call_bits: u8,
+        argument_items: [PartOperand; SHORT_ARGUMENT_COUNT],
+    },
+    /// A call of any other function of an extension that the script names,
+    /// with its values in slots of their own; one with no value was left
+    /// out before one given by name.
+    CallExtensionSlots {
+        target_slot: u32,
+        function_index: FunctionIndex,
+        is_strict: bool,
+        argument_slot: u32,
+        argument_count: u32,
     },
     /// `target = container[key][key]...`, two keys or more: they are the
     /// `key_count` [`CodeInstruction::PathKey`]s that follow. The arrays
@@ -833,6 +863,8 @@ impl CodeInstruction {
             | CodeInstruction::CountItems { target_slot, .. }
             | CodeInstruction::UsePointer { target_slot, .. }
             | CodeInstruction::JoinParts { target_slot, .. }
+            | CodeInstruction::CallExtension { target_slot, .. }
+            | CodeInstruction::CallExtensionSlots { target_slot, .. }
             | CodeInstruction::JoinValues { target_slot, .. }
             | CodeInstruction::CompareValues { target_slot, .. }
             | CodeInstruction::CastValue { target_slot, .. }
@@ -1053,6 +1085,9 @@ pub struct BytecodeProgram {
     /// A compiled program whose script can't, and that starts with no
     /// limit, has no look for the time.
     pub may_limit_time: bool,
+    /// What a compiled program needs of nphp's extensions.
+    #[cfg(not(nphp_runtime))]
+    pub extension_needs: crate::extension_needs::ExtensionNeeds,
 }
 
 impl BytecodeProgram {
@@ -1308,6 +1343,8 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         inline_site_items: block_compiler.inline_site_items,
         named_call_items: block_compiler.named_call_items,
         may_limit_time: block_compiler.may_limit_time || script_program.uses_eval,
+        #[cfg(not(nphp_runtime))]
+        extension_needs: block_compiler.extension_needs,
     }
 }
 
@@ -1415,6 +1452,41 @@ fn is_own_name_right(
             .all(|earlier_name| earlier_name.argument_name != *argument_name)
 }
 
+/// The function of an extension that a name written in the script gives:
+/// always there, so it is found when the script is compiled.
+#[cfg(not(nphp_runtime))]
+fn find_extension_function(name_value: &ScriptExpression) -> Option<FunctionIndex> {
+    let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) = name_value else {
+        return None;
+    };
+    let bare_name = name_bytes.strip_prefix(b"\\").unwrap_or(name_bytes);
+    crate::extension_registry::find_lower_function(&bare_name.to_ascii_lowercase())
+}
+
+/// The parameter each value of a call of an extension's function goes to,
+/// when the names of the last values are right: then nothing is left to
+/// check when the call runs. `None` for a name PHP refuses.
+#[cfg(not(nphp_runtime))]
+fn place_extension_names(
+    function_index: FunctionIndex,
+    argument_count: usize,
+    name_items: &[ArgumentName],
+) -> Option<Vec<u32>> {
+    let positional_count = argument_count - name_items.len();
+    let mut place_items: Vec<u32> = (0..positional_count as u32).collect();
+    for argument_name in name_items {
+        let parameter_index = crate::extension_registry::find_parameter(
+            function_index,
+            argument_name.argument_name.as_bytes(),
+        )? as u32;
+        if place_items.contains(&parameter_index) {
+            return None;
+        }
+        place_items.push(parameter_index);
+    }
+    Some(place_items)
+}
+
 /// The number of one of nphp's own functions that a name written in the
 /// script gives (`define`, `call_user_func`), when it is one that a call
 /// by name finds as it is.
@@ -1422,6 +1494,11 @@ fn find_own_number(name_value: &ScriptExpression) -> Option<i64> {
     let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) = name_value else {
         return None;
     };
+    find_named_own(name_bytes)
+}
+
+/// The number of nphp's own function a call by name can call, by its name.
+pub fn find_named_own(name_bytes: &[u8]) -> Option<i64> {
     OWN_FUNCTION_ITEMS
         .iter()
         .find(|(own_name, own_number)| {
@@ -1570,6 +1647,8 @@ struct BlockCompiler {
     given_variable: Option<(usize, u32)>,
     /// [`BytecodeProgram::may_limit_time`], so far.
     may_limit_time: bool,
+    #[cfg(not(nphp_runtime))]
+    extension_needs: crate::extension_needs::ExtensionNeeds,
     /// The variables of the block being compiled that surely have a value
     /// where the next instruction runs: given one by a statement earlier
     /// on every path to it. A variable stays in it to the end of the
@@ -2037,6 +2116,14 @@ fn find_inline_bodies(
                 | CodeInstruction::JumpUnlessDeclared { .. }
                 | CodeInstruction::JumpUnlessArray { .. }
                 | CodeInstruction::WalkNext { .. } => false,
+                // Functions of the script it calls have the frame of its
+                // call in their stack traces, which a copy hasn't.
+                #[cfg(not(nphp_runtime))]
+                CodeInstruction::CallExtensionSlots { function_index, .. } => {
+                    !crate::extension_registry::find_entry(function_index)
+                        .function_facts
+                        .calls_script
+                }
                 _ if let Some(target_index) = find_jump_target(code_instruction) => {
                     target_index as usize <= instruction_count
                 }
@@ -2101,6 +2188,8 @@ fn find_inline_bodies(
                     }
                     | CodeInstruction::ReadOffset { target_slot, .. }
                     | CodeInstruction::ReadPath { target_slot, .. }
+                    | CodeInstruction::CallExtension { target_slot, .. }
+                    | CodeInstruction::CallExtensionSlots { target_slot, .. }
                         if target_slot < variable_count =>
                     {
                         Some(target_slot)
@@ -2166,6 +2255,8 @@ fn find_inline_bodies(
                         | CodeInstruction::CheckFunction { .. }
                         | CodeInstruction::ReadArgument { .. }
                         | CodeInstruction::RandomInto { .. }
+                        | CodeInstruction::CallExtension { .. }
+                        | CodeInstruction::CallExtensionSlots { .. }
                 )
             });
             Some(InlineBody {
@@ -2267,6 +2358,10 @@ fn list_read_slots(code_instruction: CodeInstruction) -> [Option<u32>; JOINED_PA
         CodeInstruction::JoinParts { part_items, .. } => {
             return part_items.map(|part_operand| part_operand.find_operand().and_then(read_slot));
         }
+        CodeInstruction::CallExtension { .. } => {
+            return list_operands(code_instruction)
+                .map(|argument_operand| argument_operand.and_then(read_slot));
+        }
         CodeInstruction::EchoValue {
             echo_operand: source_operand,
         }
@@ -2361,6 +2456,8 @@ pub fn find_written_slot(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::ArithmeticValue { target_slot, .. }
         | CodeInstruction::JoinValues { target_slot, .. }
         | CodeInstruction::JoinParts { target_slot, .. }
+        | CodeInstruction::CallExtension { target_slot, .. }
+        | CodeInstruction::CallExtensionSlots { target_slot, .. }
         | CodeInstruction::ReadOffset { target_slot, .. }
         | CodeInstruction::ReadPath { target_slot, .. }
         | CodeInstruction::CountItems { target_slot, .. }
@@ -2691,6 +2788,14 @@ fn change_target(code_instruction: CodeInstruction, target_slot: u32) -> Option<
             target_slot: own_target,
             ..
         }
+        | CodeInstruction::CallExtension {
+            target_slot: own_target,
+            ..
+        }
+        | CodeInstruction::CallExtensionSlots {
+            target_slot: own_target,
+            ..
+        }
         | CodeInstruction::ReadOffset {
             target_slot: own_target,
             ..
@@ -2859,6 +2964,33 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
         } => CodeInstruction::JoinParts {
             target_slot: target_slot + slot_offset,
             part_items: part_items.map(|part_operand| copied_call.move_part(part_operand)),
+        },
+        CodeInstruction::CallExtension {
+            target_slot,
+            function_index,
+            argument_count,
+            call_bits,
+            argument_items,
+        } => CodeInstruction::CallExtension {
+            target_slot: target_slot + slot_offset,
+            function_index,
+            argument_count,
+            call_bits,
+            argument_items: argument_items
+                .map(|argument_operand| copied_call.move_part(argument_operand)),
+        },
+        CodeInstruction::CallExtensionSlots {
+            target_slot,
+            function_index,
+            is_strict,
+            argument_slot,
+            argument_count,
+        } => CodeInstruction::CallExtensionSlots {
+            target_slot: target_slot + slot_offset,
+            function_index,
+            is_strict,
+            argument_slot: argument_slot + slot_offset,
+            argument_count,
         },
         CodeInstruction::ReadOffset {
             target_slot,
@@ -3388,6 +3520,7 @@ impl BlockCompiler {
                 matches!(
                     code_instruction,
                     CodeInstruction::JoinParts { .. }
+                        | CodeInstruction::CallExtension { .. }
                         | CodeInstruction::WriteOffset { .. }
                         | CodeInstruction::ChangePath { .. }
                 )
@@ -4072,6 +4205,23 @@ impl BlockCompiler {
             | CodeInstruction::LoadPlacePath { target_slot, .. } => {
                 known_slot(target_slot, TypeSet::TEXT_TYPE)
             }
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::CallExtension {
+                target_slot,
+                function_index,
+                ..
+            }
+            | CodeInstruction::CallExtensionSlots {
+                target_slot,
+                function_index,
+                ..
+            } => known_slot(
+                target_slot,
+                crate::extension_registry::find_entry(function_index).find_returned_types(),
+            ),
+            #[cfg(nphp_runtime)]
+            CodeInstruction::CallExtension { target_slot, .. }
+            | CodeInstruction::CallExtensionSlots { target_slot, .. } => unknown_slot(target_slot),
             CodeInstruction::StartArray { target_slot, .. }
             | CodeInstruction::AddElement { target_slot, .. }
             | CodeInstruction::SetPlace { target_slot, .. } => {
@@ -4675,7 +4825,21 @@ impl BlockCompiler {
         line_number: u32,
         target_slot: u32,
     ) {
+        #[cfg(not(nphp_runtime))]
+        if let Some(function_index) = find_extension_function(name_value)
+            && let Some(place_items) =
+                place_extension_names(function_index, argument_items.len(), name_items)
+        {
+            self.compile_extension_slots(
+                function_index,
+                (argument_items, &place_items),
+                line_number,
+                target_slot,
+            );
+            return;
+        }
         let own_number = find_own_number(name_value);
+        self.note_own_call(own_number, argument_items, true);
         if own_number == Some(USER_CALL_FUNCTION)
             && self.copy_user_call(argument_items, name_items, line_number, target_slot)
         {
@@ -4984,6 +5148,153 @@ impl BlockCompiler {
         end_jumps
     }
 
+    /// A call of a function of an extension that the script names, with
+    /// values that have no names. They are worked out in their order; a
+    /// variable is looked at where it is when nothing after it could
+    /// change it, or give a warning before its own.
+    #[cfg(not(nphp_runtime))]
+    fn compile_extension_call(
+        &mut self,
+        function_index: FunctionIndex,
+        argument_items: &[ScriptExpression],
+        line_number: u32,
+        target_slot: u32,
+    ) {
+        let function_entry = crate::extension_registry::find_entry(function_index);
+        if argument_items.len() > SHORT_ARGUMENT_COUNT
+            || function_entry.function_facts.short_routine.is_none()
+        {
+            let place_items: Vec<u32> = (0..argument_items.len() as u32).collect();
+            self.compile_extension_slots(
+                function_index,
+                (argument_items, &place_items),
+                line_number,
+                target_slot,
+            );
+            return;
+        }
+        let mut argument_operands = [PartOperand::NO_PART; SHORT_ARGUMENT_COUNT];
+        let mut operand_lines = [0; 2];
+        let mut call_bits = if self.is_strict_file() {
+            STRICT_CALL_BIT
+        } else {
+            0
+        };
+        for (argument_index, argument_value) in argument_items.iter().enumerate() {
+            let are_rest_plain = argument_items[argument_index + 1..]
+                .iter()
+                .all(|later_value| {
+                    matches!(
+                        later_value,
+                        ScriptExpression::VariableRead { .. } | ScriptExpression::ConstantValue(_)
+                    )
+                });
+            let mut argument_compiled = self.compile_value(argument_value);
+            let read_line = argument_compiled.read_line;
+            let is_variable = matches!(
+                argument_compiled.value_operand,
+                ValueOperand::SlotValue(slot_index) if slot_index < self.variable_count
+            ) || read_line > 0;
+            let has_line =
+                argument_index < operand_lines.len() || read_line == 0 || read_line == line_number;
+            if is_variable && !(are_rest_plain && has_line) {
+                argument_compiled = self.copy_read_value(argument_compiled, read_line);
+            } else if !is_variable && argument_compiled.is_moved() {
+                call_bits |= 1 << argument_index;
+            }
+            if let Some(operand_line) = operand_lines.get_mut(argument_index) {
+                *operand_line = argument_compiled.read_line;
+            }
+            if is_variable && argument_compiled.is_moved() {
+                call_bits |= 1 << argument_index;
+            }
+            argument_operands[argument_index] =
+                PartOperand::create_part(match argument_compiled.value_operand {
+                    ValueOperand::ConstantValue(integer_value) => ValueOperand::ConstantItem(
+                        self.find_constant_index(ScriptConstant::IntegerNumber(integer_value)),
+                    ),
+                    value_operand => value_operand,
+                })
+                .expect("a whole number is a constant item");
+        }
+        self.emit_instruction(
+            CodeInstruction::CallExtension {
+                target_slot,
+                function_index,
+                argument_count: argument_items.len() as u8,
+                call_bits,
+                argument_items: argument_operands,
+            },
+            create_place(line_number, operand_lines),
+        );
+    }
+
+    /// Any other call of a function of an extension that the script names:
+    /// each value in a slot of its own, that of the parameter
+    /// `place_items` says.
+    #[cfg(not(nphp_runtime))]
+    fn compile_extension_slots(
+        &mut self,
+        function_index: FunctionIndex,
+        (argument_items, place_items): (&[ScriptExpression], &[u32]),
+        line_number: u32,
+        target_slot: u32,
+    ) {
+        if crate::extension_registry::find_entry(function_index)
+            .function_facts
+            .calls_script
+        {
+            self.may_limit_time = true;
+        }
+        let argument_count = place_items
+            .iter()
+            .max()
+            .map_or(0, |&last_place| last_place + 1);
+        let argument_slot = self.slot_count;
+        for _ in 0..argument_count {
+            self.allocate_temporary();
+        }
+        for place_index in
+            (0..argument_count).filter(|place_index| !place_items.contains(place_index))
+        {
+            self.emit_instruction(
+                CodeInstruction::UnsetSlot {
+                    variable_slot: argument_slot + place_index,
+                    keeps_room: false,
+                },
+                InstructionPlace::default(),
+            );
+        }
+        for (argument_value, &place_index) in argument_items.iter().zip(place_items) {
+            self.compile_into(argument_value, argument_slot + place_index);
+        }
+        self.emit_instruction(
+            CodeInstruction::CallExtensionSlots {
+                target_slot,
+                function_index,
+                is_strict: self.is_strict_file(),
+                argument_slot,
+                argument_count,
+            },
+            create_place(line_number, [0, 0]),
+        );
+    }
+
+    /// A call of one of nphp's own functions, for the names it may look for.
+    #[cfg_attr(nphp_runtime, allow(unused_variables))]
+    fn note_own_call(
+        &mut self,
+        own_number: Option<i64>,
+        argument_items: &[ScriptExpression],
+        has_names: bool,
+    ) {
+        #[cfg(not(nphp_runtime))]
+        if let Some(own_number) = own_number {
+            self.extension_needs
+                .note_own_call(own_number, argument_items, has_names);
+        }
+    }
+
     /// The function a call by name calls, found before the call's values
     /// are worked out: the slot that keeps its number.
     fn compile_callee(
@@ -5172,6 +5483,8 @@ impl BlockCompiler {
             kept_array_slot: None,
             given_variable: None,
             may_limit_time: false,
+            #[cfg(not(nphp_runtime))]
+            extension_needs: crate::extension_needs::ExtensionNeeds::default(),
         }
     }
 
@@ -5331,6 +5644,9 @@ impl BlockCompiler {
         if self.known_types.is_watching {
             self.note_types(code_instruction);
         }
+        #[cfg(not(nphp_runtime))]
+        self.extension_needs
+            .note_instruction(code_instruction, &self.constant_items);
         self.instruction_items.push(code_instruction);
         self.place_items.push(instruction_place);
         self.instruction_items.len() - 1
@@ -7058,6 +7374,20 @@ impl BlockCompiler {
             {
                 self.compile_pointer_use(pointer_use, pointed_value, target_slot, *line_number);
             }
+            #[cfg(not(nphp_runtime))]
+            ScriptExpression::CallByName {
+                name_value,
+                argument_items,
+                line_number,
+                ..
+            } if let Some(function_index) = find_extension_function(name_value) => {
+                self.compile_extension_call(
+                    function_index,
+                    argument_items,
+                    *line_number,
+                    target_slot,
+                );
+            }
             ScriptExpression::CallByName {
                 name_value,
                 argument_items,
@@ -7066,6 +7396,7 @@ impl BlockCompiler {
             } => {
                 // The function is found first, then the values are worked
                 // out, one after the other, as PHP does.
+                self.note_own_call(find_own_number(name_value), argument_items, false);
                 let callee_slot = self.compile_callee(name_value, *find_kind, *line_number);
                 let argument_slot = self.slot_count;
                 for _ in argument_items {
@@ -9911,6 +10242,13 @@ pub fn list_operands(
         CodeInstruction::JoinParts { part_items, .. } => {
             return part_items.map(PartOperand::find_operand);
         }
+        CodeInstruction::CallExtension { argument_items, .. } => {
+            let mut operand_items = [None; JOINED_PART_COUNT];
+            for (operand_item, argument_operand) in operand_items.iter_mut().zip(argument_items) {
+                *operand_item = argument_operand.find_operand();
+            }
+            return operand_items;
+        }
         CodeInstruction::ArithmeticValue {
             left_operand,
             right_operand,
@@ -10040,6 +10378,12 @@ pub fn replace_operand(
     if let CodeInstruction::JoinParts { part_items, .. } = &mut code_instruction {
         if let Some(new_part) = PartOperand::create_part(new_operand) {
             part_items[operand_index] = new_part;
+        }
+        return code_instruction;
+    }
+    if let CodeInstruction::CallExtension { argument_items, .. } = &mut code_instruction {
+        if let Some(new_part) = PartOperand::create_part(new_operand) {
+            argument_items[operand_index] = new_part;
         }
         return code_instruction;
     }
