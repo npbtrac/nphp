@@ -542,11 +542,78 @@ impl<'array> ArrayView<'array> {
         (!item_value.is_unset()).then_some(item_value)
     }
 
+    /// What the next turn of a `foreach` is given: the first place with a
+    /// value from `place_index` on, that value, and its key, a whole
+    /// number or a string. `None` past the last place.
+    #[inline(always)]
+    pub fn find_walked_place(
+        self,
+        place_index: usize,
+    ) -> Option<(usize, &'array ItemValue, Result<i64, &'array KeyText>)> {
+        let array_header = self.find_header();
+        let place_count = array_header.used_count as usize;
+        let is_list = array_header.block_form == LIST_FORM;
+        let mut place_index = place_index;
+        // Safety: the places below the count of those used hold values,
+        // and in a table their keys and hashes; a key with the flag of a
+        // string that is not 0 is a string's block, as in
+        // [`Self::find_place_key`].
+        unsafe {
+            let item_address = self.find_items();
+            loop {
+                if place_index >= place_count {
+                    return None;
+                }
+                let item_value = &*item_address.add(place_index);
+                if !item_value.is_unset() {
+                    if is_list {
+                        return Some((place_index, item_value, Ok(place_index as i64)));
+                    }
+                    let key_address = self.find_keys().add(place_index);
+                    let key_number = *key_address;
+                    let is_number = *self.find_hashes().add(place_index) & TEXT_KEY_FLAG == 0
+                        || key_number == 0;
+                    let place_key = if is_number {
+                        Ok(key_number as i64)
+                    } else {
+                        Err(&*(key_address as *const KeyText))
+                    };
+                    return Some((place_index, item_value, place_key));
+                }
+                place_index += 1;
+            }
+        }
+    }
+
     /// The first place with a value from `place_index` on.
     #[inline(always)]
     pub fn find_next_place(self, place_index: usize) -> Option<usize> {
         (place_index..self.count_places())
             .find(|&place_index| self.find_place_value(place_index).is_some())
+    }
+
+    /// Where `current`, `next` and the others leave the array's own
+    /// pointer, where they are quick: in an array with an element in each
+    /// of its places, whose pointer is at one of them and stays at one,
+    /// and which nothing else uses when the pointer moves. `None` for any
+    /// other.
+    #[inline(always)]
+    pub fn find_moved_place(self, pointer_use: PointerUse) -> Option<usize> {
+        let array_header = self.find_header();
+        let used_count = array_header.used_count;
+        let old_place = array_header.pointer_place;
+        if array_header.element_count != used_count || old_place >= used_count {
+            return None;
+        }
+        let new_place = match pointer_use {
+            PointerUse::ReadValue | PointerUse::ReadPosition | PointerUse::ReadKey => old_place,
+            PointerUse::MoveNext => old_place + 1,
+            PointerUse::MovePrevious => old_place.checked_sub(1)?,
+            PointerUse::MoveFirst => 0,
+            PointerUse::MoveLast => used_count - 1,
+        };
+        (new_place < used_count && (new_place == old_place || array_header.use_count == 1))
+            .then_some(new_place as usize)
     }
 
     /// The place of the element the array's own pointer is at: the next one
@@ -1949,7 +2016,6 @@ impl ArrayValue {
             || own_header.element_count != own_header.used_count
             || own_header.element_count != other_header.element_count
             || own_header.used_count != other_header.used_count
-            || own_header.pointer_place != other_header.pointer_place
             // PHP's copy of an array whose pointer is past its end starts
             // again at its first element.
             || (other_header.pointer_place != 0
@@ -1958,6 +2024,7 @@ impl ArrayValue {
         {
             return None;
         }
+        let other_pointer = other_header.pointer_place;
         // Safety: both arrays have this many used places; a table has a
         // key of 8 bytes and a hash of 4 for each. The array is the
         // caller's own, and each of its used places holds a value.
@@ -1973,6 +2040,9 @@ impl ArrayValue {
                     }
                 }
             }
+            // The array's own pointer is where the copy's is, wherever
+            // `next` and the others left it since.
+            (*self.header_address.as_ptr()).pointer_place = other_pointer;
             Some(core::slice::from_raw_parts_mut(
                 own_view.find_items(),
                 used_count,
@@ -2113,6 +2183,31 @@ impl ArrayValue {
             self.make_own()?;
         }
         Ok(())
+    }
+
+    /// `current`, `next` and the others where they are quick
+    /// ([`ArrayView::find_moved_place`]): the place the pointer is at
+    /// then, moved there. `None`, with nothing done, for any other array,
+    /// which [`Self::move_pointer`] is for.
+    #[inline(always)]
+    pub fn move_pointer_quickly(&mut self, pointer_use: PointerUse) -> Option<usize> {
+        let new_place = self.find_view().find_moved_place(pointer_use)?;
+        self.set_pointer_place(new_place);
+        Some(new_place)
+    }
+
+    /// Puts the array's own pointer at a place [`ArrayView::find_moved_place`]
+    /// gave for it.
+    #[inline(always)]
+    pub fn set_pointer_place(&mut self, new_place: usize) {
+        // Safety: the header of an array, written only when the pointer
+        // moves, which is found for an array of the caller's own alone.
+        unsafe {
+            let array_header = self.header_address.as_ptr();
+            if (*array_header).pointer_place != new_place as u32 {
+                (*array_header).pointer_place = new_place as u32;
+            }
+        }
     }
 
     /// Moves the array's own pointer (`next`, `prev`, `reset`, `end`), in an

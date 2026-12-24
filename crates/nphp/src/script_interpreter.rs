@@ -86,12 +86,13 @@ use crate::value_rules::{
 #[path = "item_steps.rs"]
 mod item_steps;
 use item_steps::{
-    KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number, append_number,
-    append_number_turns, cast_to_list, change_path_at, change_path_quickly, count_slot_items,
-    create_number_item, find_plain_key, find_slot_append, give_written_item, read_joined_item,
-    read_known_item, read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly,
-    read_pointed_value, read_slot_item, remove_quick_number, run_item_quickly, store_keyed_number,
-    walk_to_next, write_keyed_item, write_known_item, write_nearby_keyed, write_nearby_known,
+    ComparedWalk, KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number,
+    append_number, append_number_turns, cast_to_list, change_path_at, change_path_quickly,
+    count_slot_items, create_number_item, find_plain_key, find_slot_append, give_written_item,
+    read_joined_item, read_known_item, read_nearby_keyed, read_nearby_known, read_path_at,
+    read_path_quickly, read_pointed_value, read_slot_item, remove_quick_number, run_item_quickly,
+    store_keyed_number, use_slot_pointer, walk_added_run, walk_to_compared, walk_to_next,
+    walk_whole_run, write_keyed_item, write_known_item, write_nearby_keyed, write_nearby_known,
 };
 #[path = "number_steps.rs"]
 mod number_steps;
@@ -2770,6 +2771,9 @@ enum RunInstruction {
         value_slot: u32,
         key_slot: u32,
         target_index: u32,
+        /// Whether the turns go to the loop of number steps
+        /// ([`mark_number_loops`]).
+        turns_numbers: bool,
     },
     /// `echo $variable`.
     EchoSlot { slot_index: u32 },
@@ -8037,8 +8041,10 @@ impl<'run> ScriptInterpreter<'run> {
                     value_slot,
                     key_slot,
                     target_index,
+                    turns_numbers,
                 } => match walk_to_next(&mut self.slot_cells, [list_slot, value_slot, key_slot]) {
-                    Some(is_found) => go_to_if!(is_found, target_index),
+                    Some(true) => turn_loop!(target_index, turns_numbers),
+                    Some(false) => go_next!(),
                     None => Err(create_text_failure()),
                 },
                 RunInstruction::ItemStep(code_instruction) => {
@@ -19279,6 +19285,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             value_slot,
             key_slot,
             target_index,
+            turns_numbers: false,
         },
         CodeInstruction::JumpIfPresent {
             checked_slot,

@@ -906,7 +906,9 @@ fn keep_small_program() {
         // Epic 19 adds arguments by name to stack traces (4 KB), and gives
         // the reports one copy of the code that writes their bytes, which
         // takes 9 KB away. Epic 18, story 4 adds `foreach` and the array's
-        // own pointer (1.4 KB; 230.1 KB in all).
+        // own pointer, with the loop over a list of whole numbers run in
+        // one call and the pointer's quick way (4.8 KB; 230.2 KB in all),
+        // of which this script runs none.
         program_bytes.len() < 231 * 1024,
         "the file is {} bytes",
         program_bytes.len()
@@ -951,8 +953,9 @@ fn keep_small_program() {
         // round adds those named above too (2.9 KB; 370.6 KB in all).
         // Epic 18, story 3 adds its code named above (371.6 KB with
         // the rounds before it, then 2.8 KB; 374.4 KB in all): address
-        // space again, of pages this script never reads.
-        memory_total < 376 * 1024,
+        // space again, of pages this script never reads. Epic 18, story
+        // 4 adds its code named above (377.4 KB in all), the same way.
+        memory_total < 378 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

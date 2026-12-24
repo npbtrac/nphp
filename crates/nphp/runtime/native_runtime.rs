@@ -69,7 +69,7 @@ mod stop_reports;
 
 use native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG, TRUE_TAG,
-    UNSET_TAG,
+    UNSET_TAG, WALK_ADDS_KEY, WALK_STEPS_DOWN,
 };
 use array_blocks::{ArrayKey, ArrayValue, ArrayView};
 use array_items::{ItemValue, KeyText};
@@ -1167,6 +1167,22 @@ pub unsafe extern "C" fn nphp_use_pointer(
             }
             return refuse_pointer_value(pointer_use, &*(source_cell as *const ItemValue));
         }
+        if let Some(array_value) = (*(source_cell as *mut ItemValue)).find_array_mut()
+            && let Some(item_place) = array_value.move_pointer_quickly(pointer_use)
+        {
+            let array_view = array_value.find_view();
+            let found_item = if pointer_use != PointerUse::ReadKey {
+                array_view.find_place_value(item_place).cloned()
+            } else if array_view.is_list() {
+                Some(ItemValue::create_number(NumberValue::IntegerNumber(item_place as i64)))
+            } else {
+                None
+            };
+            if let Some(found_item) = found_item {
+                write_item(target_cell, found_item);
+                return 0;
+            }
+        }
         if pointer_use.is_moving()
             && let Some(array_value) = (*(source_cell as *mut ItemValue)).find_array_mut()
             && let Err(array_failure) = array_value.move_pointer(pointer_use)
@@ -1214,31 +1230,6 @@ pub unsafe extern "C" fn nphp_start_walk(list_cell: *mut ValueCell, source_cell:
             cell_payload: 0,
             cell_tag: u64::from(INTEGER_TAG),
         };
-    }
-}
-
-/// The key of the element a `foreach` over a table has just come to.
-///
-/// # Safety
-/// `list_cell` is a cell of [`nphp_start_walk`]; `key_cell` is a cell.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nphp_give_walk_key(key_cell: *mut ValueCell, list_cell: *const ValueCell) {
-    // Safety: the caller's promise; the place is the one before the next.
-    unsafe {
-        let array_view = ArrayView::from_address((*list_cell).cell_payload);
-        let item_place = (*list_cell.add(1)).cell_payload as usize - 1;
-        let found_cell = match array_view.find_place_key(item_place) {
-            array_blocks::ArrayKey::WholeNumber(key_number) => ValueCell {
-                cell_payload: key_number as u64,
-                cell_tag: u64::from(INTEGER_TAG),
-            },
-            array_blocks::ArrayKey::TextKey(_) => match array_view.find_place_text(item_place) {
-                Some(key_text) => key_text.clone().into_cell(),
-                None => return,
-            },
-        };
-        release_value(key_cell);
-        *key_cell = found_cell;
     }
 }
 
@@ -1950,6 +1941,111 @@ pub unsafe extern "C" fn nphp_add_turns(
         (*total_cell).cell_payload = total_number as u64;
         write_turn_number(key_cell.offset(target_offset), last_number);
         u64::from(key_number >= limit_value)
+    }
+}
+
+/// The turns of `foreach ($list as $key => $value) { $total += $value; }`
+/// that are usual ones, at once, from the list's next place on: whole
+/// numbers of a list, for as long as the total stays one. The body may
+/// add the key instead, step a counter by one first, or begin with
+/// `if ($value < $limit) { break; }`. Every slot is left as the turns'
+/// own code leaves it. 1 when the last of them left the loop by its
+/// `break`; 0 when not, with the turns left (all, when nothing was
+/// usual) for the loop's own code.
+///
+/// `slot_offsets`: where the value, the key, the total and the counter
+/// are, each as its distance in cells from the list's ([`read_turn_offsets`];
+/// 0 for a key or a counter there is none of). `turn_shape`: the limit's
+/// distance in its lowest 16 bits (0 for none), then
+/// [`WALK_ADDS_KEY`] and [`WALK_STEPS_DOWN`].
+///
+/// # Safety
+/// `list_cell` is the slot of a `foreach` that began, the next its place,
+/// and the cells at those distances are slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_walk_turns(list_cell: *mut ValueCell, slot_offsets: u64, turn_shape: u64) -> u64 {
+    let [value_offset, key_offset, total_offset, count_offset] = read_turn_offsets(slot_offsets);
+    let limit_offset = turn_shape as i16 as isize;
+    // Safety: the caller's promise; the list is not changed while its
+    // elements are read.
+    unsafe {
+        let place_cell = list_cell.add(1);
+        let total_cell = list_cell.offset(total_offset);
+        if value_cells::read_tag(list_cell) != ARRAY_TAG
+            || value_cells::read_tag(place_cell) != INTEGER_TAG
+            || value_cells::read_tag(total_cell) != INTEGER_TAG
+        {
+            return 0;
+        }
+        let Some(list_items) = ArrayView::from_address((*list_cell).cell_payload).read_list_items() else {
+            return 0;
+        };
+        let limit_number = if limit_offset == 0 {
+            None
+        } else {
+            let limit_cell = list_cell.offset(limit_offset);
+            if value_cells::read_tag(limit_cell) != INTEGER_TAG {
+                return 0;
+            }
+            Some((*limit_cell).cell_payload as i64)
+        };
+        let count_step: i64 = if turn_shape & WALK_STEPS_DOWN != 0 { -1 } else { 1 };
+        let count_cell = list_cell.offset(count_offset);
+        if count_offset != 0 {
+            // The counter after every turn there can be: a whole number,
+            // or none of the turns run here.
+            let stays_whole = value_cells::read_tag(count_cell) == INTEGER_TAG
+                && ((*count_cell).cell_payload as i64)
+                    .checked_add(count_step * list_items.len() as i64)
+                    .is_some();
+            if !stays_whole {
+                return 0;
+            }
+        }
+        let first_place = (*place_cell).cell_payload as usize;
+        let mut place_index = first_place;
+        let mut total_number = (*total_cell).cell_payload as i64;
+        let mut last_number = 0;
+        let mut is_left = false;
+        while let Some(list_item) = list_items.get(place_index)
+            && let Some(item_number) = list_item.read_whole()
+        {
+            if let Some(limit_number) = limit_number
+                && item_number < limit_number
+            {
+                // The element is walked to, and the loop left.
+                last_number = item_number;
+                place_index += 1;
+                is_left = true;
+                break;
+            }
+            let added_number = if turn_shape & WALK_ADDS_KEY != 0 {
+                place_index as i64
+            } else {
+                item_number
+            };
+            let Some(new_total) = total_number.checked_add(added_number) else {
+                break;
+            };
+            total_number = new_total;
+            last_number = item_number;
+            place_index += 1;
+        }
+        let turn_count = place_index - first_place;
+        if turn_count == 0 {
+            return 0;
+        }
+        (*place_cell).cell_payload = place_index as u64;
+        (*total_cell).cell_payload = total_number as u64;
+        write_turn_number(list_cell.offset(value_offset), last_number);
+        if key_offset != 0 {
+            write_turn_number(list_cell.offset(key_offset), place_index as i64 - 1);
+        }
+        if count_offset != 0 {
+            // As many steps as turns: checked above for the most there are.
+            (*count_cell).cell_payload = ((*count_cell).cell_payload as i64 + count_step * turn_count as i64) as u64;
+        }
+        u64::from(is_left)
     }
 }
 

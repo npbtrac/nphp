@@ -15,12 +15,14 @@ use crate::array_blocks::{
     POINTER_PLACE_OFFSET, ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
-use crate::native_layout::{NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_SIZE_OFFSET};
-use crate::value_rules::{OffsetReadKind, StepDirection, find_text_key};
+use crate::native_layout::{
+    NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_SIZE_OFFSET, WALK_ADDS_KEY, WALK_STEPS_DOWN,
+};
+use crate::value_rules::{OffsetReadKind, PointerUse, StepDirection, find_text_key};
 
 /// `mov r64, [base + disp8]` and the like, for
 /// [`CodeAssembler::emit_base_operation`].
-const LOAD_WORD: &[u8] = &[0x48, 0x8B];
+pub(super) const LOAD_WORD: &[u8] = &[0x48, 0x8B];
 const STORE_WORD: &[u8] = &[0x48, 0x89];
 const LOAD_HALF: &[u8] = &[0x8B];
 const COMPARE_HALF: &[u8] = &[0x3B];
@@ -30,7 +32,7 @@ const STEP_HALF: &[u8] = &[0xFF];
 const CONSTANT_BYTE: &[u8] = &[0x80];
 const CONSTANT_HALF: &[u8] = &[0x83];
 const CONSTANT_WORD: &[u8] = &[0x48, 0x83];
-const COMPARE_WORD: &[u8] = &[0x48, 0x3B];
+pub(super) const COMPARE_WORD: &[u8] = &[0x48, 0x3B];
 const LOAD_ADDRESS: &[u8] = &[0x48, 0x8D];
 /// `mov qword [base + offset], imm32`, with the operation number 0.
 const CONSTANT_STORE: &[u8] = &[0x48, 0xC7];
@@ -189,6 +191,133 @@ impl ListTurns {
             slot_offsets,
             limit_number,
             end_index: step_index + 2,
+        })
+    }
+}
+
+/// `foreach ($list as $key => $value) { $total += $value; }`: its usual
+/// turns are the runtime's, at once ([`NativeCompiler::emit_walk_turns`]).
+/// The body may add the key instead, step a counter by one first, or
+/// begin with `if ($value < $limit) { break; }`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct WalkTurns {
+    list_slot: u32,
+    /// Where the value, the key, the total and the counter are, each as
+    /// its distance in slots from the list, 16 bits each; 0 for a key or
+    /// a counter there is none of.
+    slot_offsets: u64,
+    /// The limit's distance in its lowest 16 bits, 0 for none, then
+    /// [`WALK_ADDS_KEY`] and [`WALK_STEPS_DOWN`].
+    turn_shape: u64,
+    /// The instruction after the loop.
+    pub(super) end_index: usize,
+}
+
+impl WalkTurns {
+    /// The loop whose [`CodeInstruction::WalkNext`] is at `walk_index`,
+    /// when it is such a one.
+    pub(super) fn find_turns(
+        instruction_items: &[CodeInstruction],
+        walk_index: usize,
+    ) -> Option<WalkTurns> {
+        let CodeInstruction::WalkNext {
+            list_slot,
+            value_slot,
+            key_slot,
+            target_index,
+        } = *instruction_items.get(walk_index)?
+        else {
+            return None;
+        };
+        let body_index = target_index as usize;
+        let add_index = walk_index.checked_sub(1)?;
+        let CodeInstruction::ArithmeticValue {
+            arithmetic_operator: ArithmeticOperator::AddOperator,
+            target_slot: total_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::SlotValue(right_slot),
+        } = *instruction_items.get(add_index)?
+        else {
+            return None;
+        };
+        let added_slot = match (left_slot == total_slot, right_slot == total_slot) {
+            (true, false) => right_slot,
+            (false, true) => left_slot,
+            _ => return None,
+        };
+        let adds_key = added_slot == key_slot && key_slot != NO_RESULT_SLOT;
+        if !adds_key && added_slot != value_slot {
+            return None;
+        }
+        let (count_slot, limit_slot, steps_down) =
+            match *instruction_items.get(body_index..add_index)? {
+                [] => (None, None, false),
+                [
+                    CodeInstruction::StepSlot {
+                        variable_slot,
+                        step_direction,
+                    },
+                ] => (
+                    Some(variable_slot),
+                    None,
+                    step_direction == StepDirection::StepDown,
+                ),
+                // `if ($value < $limit) { break; }`.
+                [
+                    CodeInstruction::JumpIfCompare {
+                        comparison_operator: ComparisonOperator::IsLess,
+                        jump_when: false,
+                        left_operand: ValueOperand::SlotValue(compared_slot),
+                        right_operand: ValueOperand::SlotValue(limit_slot),
+                        target_index: other_index,
+                    },
+                    CodeInstruction::JumpTo {
+                        target_index: left_index,
+                    },
+                ] if compared_slot == value_slot
+                    && other_index as usize == add_index
+                    && left_index as usize == walk_index + 1 =>
+                {
+                    (None, Some(limit_slot), false)
+                }
+                _ => return None,
+            };
+        // Each of them is another slot.
+        let mut named_slots = vec![list_slot, list_slot.checked_add(1)?, value_slot, total_slot];
+        named_slots.extend([count_slot, limit_slot].into_iter().flatten());
+        if key_slot != NO_RESULT_SLOT {
+            named_slots.push(key_slot);
+        }
+        let is_apart = named_slots
+            .iter()
+            .enumerate()
+            .all(|(slot_place, named_slot)| !named_slots[..slot_place].contains(named_slot));
+        if !is_apart {
+            return None;
+        }
+        let find_offset = |named_slot: Option<u32>| match named_slot {
+            Some(named_slot) => i16::try_from(i64::from(named_slot) - i64::from(list_slot))
+                .ok()
+                .map(|slot_offset| u64::from(slot_offset as u16)),
+            None => Some(0),
+        };
+        let shown_key = (key_slot != NO_RESULT_SLOT).then_some(key_slot);
+        let slot_offsets = find_offset(Some(value_slot))?
+            | find_offset(shown_key)? << 16
+            | find_offset(Some(total_slot))? << 32
+            | find_offset(count_slot)? << 48;
+        let mut turn_shape = find_offset(limit_slot)?;
+        if adds_key {
+            turn_shape |= WALK_ADDS_KEY;
+        }
+        if steps_down {
+            turn_shape |= WALK_STEPS_DOWN;
+        }
+        Some(WalkTurns {
+            list_slot,
+            slot_offsets,
+            turn_shape,
+            end_index: walk_index + 1,
         })
     }
 }
@@ -860,9 +989,11 @@ impl NativeCompiler<'_> {
             assembler.emit_bytes(&[0x48, 0xFF, 0xC8]); // dec rax
             assembler.begin_cold_code();
             assembler.place_label(table_label);
-            assembler.emit_load_effective(RDI_REGISTER, find_cell_field(slot_base, key_slot));
-            assembler.emit_load_effective(RSI_REGISTER, list_field);
-            assembler.emit_call_address(NPHP_GIVE_WALK_KEY_ADDRESS);
+            self.emit_table_key(place_field);
+            self.emit_pair_release(key_slot, (RAX_REGISTER, RCX_REGISTER));
+            let assembler = &mut self.code_assembler;
+            assembler.emit_store_memory(find_cell_field(slot_base, key_slot), RAX_REGISTER);
+            assembler.emit_store_memory(find_tag_field(slot_base, key_slot), RCX_REGISTER);
             assembler.emit_jump(body_label);
             assembler.end_cold_code();
             self.emit_store_slot(key_slot, RAX_REGISTER);
@@ -870,6 +1001,43 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_jump(body_label);
         assembler.place_label(end_label);
+    }
+
+    /// rax = the key of the element before the place in `place_field`, of
+    /// the table rax points at, and rcx = its type: a whole number, or a
+    /// string, of which this is one use more.
+    fn emit_table_key(&mut self, place_field: u32) {
+        let assembler = &mut self.code_assembler;
+        let number_label = assembler.create_label();
+        let ready_label = assembler.create_label();
+        let room_offset = ROOM_COUNT_OFFSET as u8;
+        // The keys follow the room for the values, 8 bytes each, and the
+        // hashes the room for the keys, 4 bytes each.
+        const _: () = assert!(ARRAY_HEADER_SIZE == 32 && ARRAY_ITEM_SIZE == 16);
+        assembler.emit_base_operation(LOAD_HALF, RCX_REGISTER, RAX_REGISTER, room_offset);
+        assembler.emit_load_memory(RDX_REGISTER, place_field);
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
+        assembler.emit_bytes(&[0x48, 0x01, 0xC1]); // add rcx, rax
+        assembler.emit_bytes(&[0x48, 0x8B, 0x74, 0xD1, 0x18]); // mov rsi, [rcx+rdx*8+24]
+        assembler.emit_bytes(&[0x8B, 0x78, room_offset]); // mov edi, [rax+disp8]
+        assembler.emit_bytes(&[0x48, 0x8D, 0x0C, 0xF9]); // lea rcx, [rcx+rdi*8]
+        assembler.emit_bytes(&[0x8B, 0x4C, 0x91, 0x1C]); // mov ecx, [rcx+rdx*4+28]
+        assembler.emit_bytes(&[0x48, 0x89, 0xF0]); // mov rax, rsi
+        // A string's hash has its highest bit set; the key 0 is no block.
+        assembler.emit_bytes(&[0x85, 0xC9]); // test ecx, ecx
+        assembler.emit_jump_if(NOT_SIGN_CONDITION, number_label);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, number_label);
+        assembler.emit_load_constant(RCX_REGISTER, i64::from(TEXT_TAG));
+        const _: () = assert!(STATIC_COUNT == u64::MAX);
+        assembler.emit_base_operation(CONSTANT_WORD, COMPARE_NUMBER, RAX_REGISTER, 0);
+        assembler.emit_bytes(&[0xFF]);
+        assembler.emit_jump_if(EQUAL_CONDITION, ready_label);
+        assembler.emit_base_operation(STEP_WORD, STEP_NUMBER, RAX_REGISTER, 0);
+        assembler.emit_jump(ready_label);
+        assembler.place_label(number_label);
+        assembler.emit_load_constant(RCX_REGISTER, i64::from(INTEGER_TAG));
+        assembler.place_label(ready_label);
     }
 
     /// rax = the block of the array a slot has.
@@ -1492,6 +1660,108 @@ impl NativeCompiler<'_> {
         assembler.emit_call_address(list_turns.routine_address);
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, end_label);
+    }
+
+    /// Before the next turn of a `foreach` with a short body, when it is
+    /// its first: the runtime does its usual turns at once, and the
+    /// loop's own code the others, one at a time. To `end_label`, the
+    /// instruction after the loop, when a turn left it.
+    pub(super) fn emit_walk_turns(&mut self, walk_turns: WalkTurns, end_label: CodeLabel) {
+        let list_field = find_cell_field(self.slot_base, walk_turns.list_slot);
+        let place_field = find_cell_field(self.slot_base, walk_turns.list_slot + 1);
+        let assembler = &mut self.code_assembler;
+        let turns_label = assembler.create_label();
+        let walk_label = assembler.create_label();
+        assembler.emit_compare_memory_constant(place_field, 0);
+        assembler.emit_jump_if(EQUAL_CONDITION, turns_label);
+        assembler.begin_cold_code();
+        assembler.place_label(turns_label);
+        assembler.emit_load_effective(RDI_REGISTER, list_field);
+        assembler.emit_load_constant(RSI_REGISTER, walk_turns.slot_offsets as i64);
+        assembler.emit_load_constant(RDX_REGISTER, walk_turns.turn_shape as i64);
+        assembler.emit_call_address(NPHP_WALK_TURNS_ADDRESS);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, end_label);
+        assembler.emit_jump(walk_label);
+        assembler.end_cold_code();
+        assembler.place_label(walk_label);
+    }
+
+    /// `target = next($source)` and the others of an array's own pointer
+    /// ([`CodeInstruction::UsePointer`]) where they are quick: in an array
+    /// with an element in each of its places, whose pointer is at one of
+    /// them and stays at one, which nothing else uses when the pointer
+    /// moves, and for a value that is no string and no array (`key`: in a
+    /// list). On to the label this gives, with nothing done, for any
+    /// other, which the runtime does.
+    pub(super) fn emit_quick_pointer(
+        &mut self,
+        [target_slot, source_slot]: [u32; 2],
+        pointer_use: PointerUse,
+    ) -> CodeLabel {
+        let slot_base = self.slot_base;
+        let assembler = &mut self.code_assembler;
+        let call_label = assembler.create_label();
+        let pointer_offset = POINTER_PLACE_OFFSET as u8;
+        assembler.emit_compare_byte(find_tag_field(slot_base, source_slot), ARRAY_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+        assembler.emit_load_memory(RAX_REGISTER, find_cell_field(slot_base, source_slot));
+        assembler.emit_base_operation(
+            LOAD_HALF,
+            RCX_REGISTER,
+            RAX_REGISTER,
+            USED_COUNT_OFFSET as u8,
+        );
+        assembler.emit_base_operation(
+            COMPARE_HALF,
+            RCX_REGISTER,
+            RAX_REGISTER,
+            ELEMENT_COUNT_OFFSET as u8,
+        );
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+        assembler.emit_base_operation(LOAD_HALF, RSI_REGISTER, RAX_REGISTER, pointer_offset);
+        assembler.emit_bytes(&[0x39, 0xCE]); // cmp esi, ecx
+        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, call_label);
+        // esi = the place the pointer is at after it.
+        match pointer_use {
+            PointerUse::ReadValue | PointerUse::ReadPosition | PointerUse::ReadKey => {}
+            PointerUse::MoveNext => {
+                assembler.emit_bytes(&[0xFF, 0xC6]); // inc esi
+                assembler.emit_bytes(&[0x39, 0xCE]); // cmp esi, ecx
+                assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, call_label);
+            }
+            PointerUse::MovePrevious => {
+                assembler.emit_bytes(&[0x83, 0xEE, 0x01]); // sub esi, 1
+                assembler.emit_jump_if(BELOW_CONDITION, call_label);
+            }
+            PointerUse::MoveFirst => assembler.emit_bytes(&[0x31, 0xF6]), // xor esi, esi
+            PointerUse::MoveLast => assembler.emit_bytes(&[0x8D, 0x71, 0xFF]), // lea esi, [rcx-1]
+        }
+        if pointer_use.is_moving() {
+            emit_own_check(assembler, call_label);
+        }
+        if pointer_use == PointerUse::ReadKey {
+            emit_form_compare(assembler);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+            assembler.emit_bytes(&[0x89, 0xF0]); // mov eax, esi
+            self.emit_store_tagged(target_slot, RAX_REGISTER, INTEGER_TAG);
+            return call_label;
+        }
+        assembler.emit_bytes(&[0x89, 0xF2]); // mov edx, esi
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+        assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x10, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rdx+32]
+        assembler.emit_base_operation(LOAD_WORD, RCX_REGISTER, RDX_REGISTER, TAG_OFFSET);
+        assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, imm8
+        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, call_label);
+        if pointer_use.is_moving() {
+            assembler.emit_bytes(&[0x89, 0x70, pointer_offset]); // mov [rax+disp8], esi
+        }
+        assembler.emit_base_operation(LOAD_WORD, RAX_REGISTER, RDX_REGISTER, 0);
+        self.emit_pair_release(target_slot, (RAX_REGISTER, RCX_REGISTER));
+        let assembler = &mut self.code_assembler;
+        assembler.emit_store_memory(find_cell_field(slot_base, target_slot), RAX_REGISTER);
+        assembler.emit_store_memory(find_tag_field(slot_base, target_slot), RCX_REGISTER);
+        call_label
     }
 
     /// `unset` of an element of the array rax points at.

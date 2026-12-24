@@ -638,7 +638,7 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-15.php` | everything epic 15 built but `include`, in many cases: `$$name` and `${...}`, `$name()` and `call_user_func` in any case, `func_num_args`, `func_get_arg`, `function_exists`, `is_callable`, `define`, `defined`, `constant`, `eval` with new code in each turn and its `return`, `__FILE__`, `__DIR__`, `__LINE__` |
 | `script-epic-16.php` | everything epic 16 built, in many cases: PHP's own warning (a variable with no value) read with `@` and without, `trigger_error` and `user_error` at a level from `rand()`, `display_errors` set and read, deprecations printed, `error_reporting` read and changed, `set_error_handler` with and without a mask, `get_error_handler`, `restore_error_handler`, `register_shutdown_function`, `ini_get`, `ini_set`, `ini_alter`, `ini_restore`, `ini_parse_quantity`, `set_time_limit`, `memory_limit`, `memory_get_usage` and `memory_get_peak_usage`. What it prints after its totals is the function for the end's line |
 | `script-epic-17.php` | everything epic 17 built, in many cases: numbers in hex, binary, octal and with `_`, the operators on bits, `**`, every way to give a value, `? :`, `?:`, `??`, `<=>`, `xor`, strings with variables in them, heredoc, one character of a string read and changed, casts, `isset`, `empty`, `unset`, `switch`, `match`, `do ... while`, `break 2`, `continue 2`, `goto`, the forms with a colon, `print`, `<?=`, `const` and `__FUNCTION__` |
-| `script-epic-18.php` | what epic 18 has built, in many cases: arrays written with `[...]` and `array(...)`, a small array of labels written and read by its key, a list that grows, arrays in arrays made on the way, `isset`, `empty`, `??` and `unset` of a key, elements in a string, `count`, `sizeof`, an array as a condition, `(array)`, an array in a constant, an array given to a function that gives back a changed copy, `foreach` over the keys and values of a small array, and `next`, `end` and `key`. Its 1,000,000 turns are 10,000 passes of a `foreach` over a list of 100 values from `rand()`, made anew for each pass. Its time does not meet the limits yet ([08-benchmarks.md](08-benchmarks.md)), so the comparison test fails on it until it does; its memory meets them |
+| `script-epic-18.php` | what epic 18 has built, in many cases: arrays written with `[...]` and `array(...)`, a small array of labels written and read by its key, a list that grows, arrays in arrays made on the way, `isset`, `empty`, `??` and `unset` of a key, elements in a string, `count`, `sizeof`, an array as a condition, `(array)`, an array in a constant, an array given to a function that gives back a changed copy, `foreach` over the keys and values of a small array, and `next`, `end` and `key`. Its 1,000,000 turns are 10,000 passes of a `foreach` over a list of 100 values from `rand()`, made anew for each pass. Its time and its memory meet the limits ([08-benchmarks.md](08-benchmarks.md)) |
 | `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, names given to a function found by its name, to `call_user_func` and to `count`, and default values worked out at the call (a constant, and an array the function changes) |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
 | `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 19), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
@@ -978,6 +978,39 @@ What makes calls cheaper since improvement 14.2:
   itself (`TakeDefault`), fills a list and adds to it in one step
   (`RefillAppend`), and adds what `count` gives in one (`CountThenAdd`;
   since epic 19);
+- `foreach` and an array's own pointer have short ways of their own
+  (since epic 18, story 4), each for the usual case, with the long way
+  beside it for any other:
+  - a loop that only adds its values or its keys to a total, with or
+    without a count and a `break` on a limit, over a list of whole
+    numbers, runs all its turns in one step (`WalkTurns` and
+    `run_walk_turns` in interpreter mode, `emit_walk_turns` and
+    `nphp_walk_turns` in compiled programs), and stops before the first
+    element of another kind or a total too large for a whole number,
+    where the loop's own steps go on;
+  - in interpreter mode, the step to the next element is a step of the
+    loop of numbers (`WalkNext`, `StartWalk`), joined with the `+=`
+    before it (`AddThenWalk`) and with the key compared after it
+    (`WalkThenJumpEqual`, `AddWalkJumpEqual`: `if ($key === 7)` or
+    `=== 'name'`, by `walk_to_compared` and `walk_added_run`, which
+    read the element first and then write the variables). A loop that
+    is those two steps and nothing else (`if ($key === 7) { break; }
+    $total += $value;`) runs from its start in one call, with no array
+    held for the walk (`find_whole_walk`, `walk_whole_run`);
+  - in interpreter mode, `$list[] = rand(...)` is one step, which runs
+    the turns of a counting loop that is nothing else for as long as
+    the list has room (`RandomThenAppend`, `append_random_turns`);
+  - in compiled programs, a table's key is read in the program's own
+    code (`emit_table_key`), and `=== 'name'` and `=== 7` answer there
+    for a value of another type or a string of another length
+    (`emit_text_test`);
+  - `current`, `key`, `next`, `prev`, `reset` and `end` of an array with
+    an element in each place, whose pointer stays on one, read and move
+    with no call (`find_moved_place`; the `UsePointer` step in
+    interpreter mode, `emit_quick_pointer` in compiled programs), and an
+    array written again in each turn keeps its block whatever its
+    pointer was (`find_refilled_items`).
+  None of them keeps anything: no cache, no memory that was not held;
 - in interpreter mode, the usual call that is not copied (a function
   that calls itself) takes a frame kept from an earlier call and enters
   it in a few steps (`start_slot_call`), with values from slots or

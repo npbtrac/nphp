@@ -74,6 +74,7 @@ Zend/tests/match/041.phpt
 Zend/tests/match/047.phpt
 Zend/tests/match/match_of_phi_optimization.phpt
 Zend/tests/named_params/defaults.phpt
+Zend/tests/namespaces/ns_039.phpt
 Zend/tests/oct_overflow_char.phpt
 Zend/tests/offset_assign.phpt
 Zend/tests/offsets/gh20194.phpt

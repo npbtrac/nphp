@@ -91,8 +91,9 @@ interpreted (47.5% of PHP's 1,143 ms there) and 266 ms compiled
 (23.2%), after its eleventh 533 ms (46.6%) and 252 ms (22.0%), and
 after its twelfth 509 ms (44.5%) and 233 ms (20.3%), below both
 limits; with story 3's lines and what was done for them it takes 572
-ms (43.7% of PHP's 1,311 ms) and 273 ms (20.8%); this table's row waits
-for a run on the i5-10400. The nearest of the others is `include` compiled, at 9.8%
+ms (43.7% of PHP's 1,311 ms) and 273 ms (20.8%), and with story 4's
+653 ms (44.9% of PHP's 1,452 ms) and 323 ms (22.3%); this table's row,
+and those of story 4's three parts, wait for a run on the i5-10400. The nearest of the others is `include` compiled, at 9.8%
 of PHP's memory against 10%; in CI's image PHP holds more (about 24,700
 KiB), so there every limit has more room. Measured by
 `php_comparison_test` (3 rounds) after story 2 of epic 18; the last two
@@ -1902,6 +1903,107 @@ on this machine move by, so it is to be watched. `script-overall.php` is
 over 50% and 25% on this machine as before (56.8% and 26.5% before the
 merge); its limits are checked in CI.
 
+#### Epic 18, story 4 after improvement 18.2: `foreach` and the array's own pointer
+
+Story 4 made the turns of `script-epic-18.php` those of a `foreach`
+over a list of 100 values from `rand()`, made anew for each pass, gave
+each turn a `foreach` over a small array and `next`, `end` and `key`,
+and added three parts: `foreach-lists.php`, `foreach-tables.php` and
+`array-pointers.php`. Measured on Dec 24, 2026 on the same machine (the
+Xeon, PHP 8.5.13 as `php -n`, 10 rounds, in turn). "Before" is story 4
+brought up to date with main (improvement 18.2, story 3 and epic 19's
+first story) and nothing else.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `foreach-lists.php` | 33.4 ms, 24,324 KiB | 31.3 ms (**93.4%**), 1,960 KiB | 13.2 ms (39.3%), 2,082 KiB (8.6%) | 9.2 ms (**27.6%**), 224 KiB | 6.2 ms (18.7%), 228 KiB (0.9%) |
+| `foreach-tables.php` | 144 ms, 24,272 KiB | 144 ms (**99.6%**), 2,018 KiB | 48.1 ms (33.3%), 2,072 KiB (8.5%) | 43.0 ms (**29.8%**), 220 KiB | 30.6 ms (21.2%), 220 KiB (0.9%) |
+| `array-pointers.php` | 181 ms, 24,232 KiB | 150 ms (**82.7%**), 1,956 KiB | 59.4 ms (32.8%), 2,140 KiB (8.8%) | 45.3 ms (24.9%), 228 KiB | 21.4 ms (11.8%), 292 KiB (1.2%) |
+| `array-copies.php` | 158 ms, 24,300 KiB | 56.7 ms (35.7%), 2,092 KiB | 58.3 ms (36.8%), 2,088 KiB (8.6%) | 31.2 ms (19.6%), 294 KiB | 31.4 ms (19.8%), 296 KiB (1.2%) |
+| `array-literals.php` | 204 ms, 24,210 KiB | 95.2 ms (46.8%), 1,952 KiB | 93.5 ms (45.8%), 2,016 KiB (8.3%) | 30.6 ms (15.1%), 232 KiB | 30.7 ms (15.0%), 300 KiB (1.2%) |
+| `list-items.php` | 208 ms, 24,282 KiB | 44.0 ms (21.1%), 1,884 KiB | 44.3 ms (21.3%), 1,940 KiB (8.0%) | 22.3 ms (10.7%), 280 KiB | 22.2 ms (10.7%), 280 KiB (1.2%) |
+| `table-labels.php` | 160 ms, 24,264 KiB | 78.3 ms (48.9%), 2,140 KiB | 77.4 ms (48.5%), 2,076 KiB (8.6%) | 28.8 ms (18.0%), 226 KiB | 28.6 ms (17.9%), 226 KiB (0.9%) |
+| `nested-arrays.php` | 179 ms, 24,240 KiB | 89.3 ms (49.7%), 2,052 KiB | 90.8 ms (**50.8%**), 2,086 KiB (8.6%) | 40.9 ms (22.8%), 230 KiB | 40.8 ms (22.8%), 294 KiB (1.2%) |
+| `key-checks.php` | 140 ms, 24,290 KiB | 63.0 ms (45.1%), 2,044 KiB | 64.9 ms (46.5%), 2,140 KiB (8.8%) | 23.4 ms (16.7%), 220 KiB | 23.3 ms (16.7%), 224 KiB (0.9%) |
+| `text-offsets.php` | 220 ms, 24,356 KiB | 91.8 ms (41.6%), 2,080 KiB | 91.2 ms (41.4%), 2,136 KiB (8.8%) | 40.0 ms (18.1%), 216 KiB | 39.9 ms (18.1%), 216 KiB (0.9%) |
+| `item-counts.php` | 90.0 ms, 24,268 KiB | 37.9 ms (41.3%), 2,016 KiB | 38.7 ms (43.0%), 1,944 KiB (8.0%) | 16.6 ms (18.1%), 424 KiB | 16.3 ms (18.2%), 424 KiB (1.7%) |
+| `script-epic-18.php` | 1,452 ms, 24,340 KiB | 951 ms (**65.4%**), 2,420 KiB | 653 ms (44.9%), 2,392 KiB (9.8%) | 378 ms (**26.0%**), 644 KiB | 323 ms (22.3%), 644 KiB (2.6%) |
+| `script-overall.php` | 2,656 ms, 24,382 KiB | 1,543 ms (58.5%), 2,420 KiB | 1,542 ms (58.0%), 2,520 KiB (10.3%) | 715 ms (27.1%), 696 KiB | 694 ms (26.1%), 694 KiB (2.8%) |
+
+Story 4's three parts and `script-epic-18.php` are below their goals in
+both modes. One part is not, and it is listed as missed until it has
+room: **`nested-arrays.php` interpreted, 50.8%** in this run. Its code
+is not story 4's, and what it measures has not changed: in 15 more
+rounds of that part with four builds in turn it took 49.3% with main's
+build, 50.1% with story 4 as it was brought up to date, and 50.1% and
+50.7% with two builds of this work, which run 5% fewer instructions for
+it than main's (1,717 against 1,796 a turn). The part sits at its limit
+on main too, and moves by a point from one build to the next as the
+loop of numbers, which grew by story 4's steps, is laid out. The
+nearest after it is `table-labels.php` interpreted (48.5%, 48.9%
+before). `script-overall.php` is over 50% and 25% on this machine, as
+before story 4 and as on main; its limits are checked in CI, where its
+PHP takes four times as long.
+
+Memory: nothing is kept that was not, and there is no cache. The steps
+added make nphp's file 49 KiB larger than story 4's was (6,338 KiB),
+and a compiled program's 4.8 KiB larger than main's (230.2 KiB for the
+smallest; `keep_small_program` records it). A part holds what it held,
+or 60 to 100 KiB more or less from one run of all parts to the next, as
+in the tables above (`array-pointers.php` 1,956 and 2,140 KiB
+interpreted, `item-counts.php` 2,016 and 1,944 KiB).
+
+What changed, by instructions a turn (PHP: 2,157 for
+`foreach-tables.php`, 2,944 for `array-pointers.php`, 20,654 for
+`script-epic-18.php`):
+
+| | `foreach-tables.php` | `array-pointers.php` | `script-epic-18.php` |
+|---|---|---|---|
+| Interpreter mode, story 4 up to date with main | 3,072 | 3,231 | 16,388 |
+| Interpreter mode, after | 1,096 | 1,349 | 11,942 |
+| Compiler mode, story 4 up to date with main | 772 | 1,045 | 6,083 |
+| Compiler mode, after | 565 | 496 | 5,316 |
+
+In interpreter mode:
+
+- the step to a `foreach`'s next element and the start of the walk are
+  steps of the loop of numbers, and the six functions of the pointer
+  too, which read a whole number where it is;
+- a turn that only adds its values or keys to a total, with or without
+  a count and a `break` on a limit, runs all its turns over a list of
+  whole numbers in one step (`foreach-lists.php`: 93.4% to 39.3%);
+- the walk is joined with the `+=` before it and with the comparison of
+  the key after it (`if ($key === 7)`, `=== 'name'`), and a loop that is
+  those two steps and nothing else runs from its start in one call,
+  with no array held for the walk (`foreach-tables.php`: 99.6% to
+  33.3%);
+- an array written again in each turn keeps its block whatever its
+  pointer was moved to, where it was copied before
+  (`array-pointers.php`: 82.7% to 32.8%);
+- `$list[] = rand(...)` is one step, which runs the turns of a counting
+  loop that is nothing else for as long as the list has room (the list
+  each pass of `script-epic-18.php` makes: 154 instructions for each
+  value to 96).
+
+In compiled programs:
+
+- the same loop over a list of whole numbers runs in one call of the
+  runtime (`foreach-lists.php`: 27.6% to 18.7%);
+- a table's key is read in the program's own code, and `=== 'name'` and
+  `=== 7` answer there for a value of another type or a string of
+  another length, with no call (`foreach-tables.php`: 29.8% to 21.2%);
+- the pointer's functions read and move in the program's own code where
+  the array has an element in each place and the value is no string and
+  no array (`array-pointers.php`: 24.9% to 11.8%).
+
+`script-epic-18.php` went from 65.4% to 44.9% interpreted and from
+26.0% to 22.3% compiled. With main's build its script before story 4
+takes 44.1% and 21.2% on this machine the same day, so the turns of
+story 4 cost what the others do. In CI the runners differ: main's
+script was measured at 44.5%, 49.2% and 50.8% interpreted on three of
+their processors, so a run of the comparison check can fail there on a
+slow one with nothing changed.
+
 ### Epic 19: functions (`comparison/parts-epic-19/`)
 
 Measured in a cloud container with PHP 8.5.13 on Dec 24, 2026, after
@@ -1945,7 +2047,15 @@ bring to every script.
    `script-overall.php` runs in the interpreter's own loop of steps,
    where each of epic 17's lines costs a step: its loop is left for the
    loop of numbers only where a turn starts.
-1. **Arrays** (improvement 18.1, #231): every part is below its time
+1. **Arrays** (improvement 18.1, #231): **`nested-arrays.php`
+   interpreted is at its limit** (49.3% with main's build, 50.1% to
+   50.8% with story 4's, the same day on the Xeon): each of its turns
+   makes and frees three arrays and walks four paths of two or three
+   keys, about 60 instructions for each key and 70 for each array, in
+   code that has no step left to join. It needs a shorter way for a
+   path of keys the script names, or for arrays made and freed in one
+   turn. `table-labels.php` interpreted is next (48.5%). Every other
+   part is below its time
    goal in both modes since improvement 18.2's tenth round, each by 2.4
    points or more after story 3 (the nearest is compiled
    `nested-arrays.php`, at 22.6%; `array-copies.php` takes 39.4% and
