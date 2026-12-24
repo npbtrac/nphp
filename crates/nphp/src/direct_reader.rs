@@ -63,7 +63,7 @@ pub fn read_direct_program(
     )?;
     let variable_count = scope_names.count_names() as u32;
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
-    let unset_scope = find_unset_scope(&direct_tokens)?;
+    let mut unset_scope = find_unset_scope(&direct_tokens)?;
     block_compiler.unset_scope = unset_scope.clone();
     // Most tokens are a mark or a value of an instruction.
     let token_count = direct_tokens.token_items.len();
@@ -93,6 +93,8 @@ pub fn read_direct_program(
         function_items,
         ..
     } = direct_reader;
+    // The one way this reader knows is `.=`, noted when it is read.
+    unset_scope.changes_in_place = block_compiler.unset_scope.changes_in_place;
     let code_block = block_compiler.take_block(0, 0);
     let name_store_slot = Some(block_compiler.allocate_temporary());
     let function_count = function_items.len();
@@ -1023,6 +1025,9 @@ impl DirectReader<'_> {
                                 (Some(plain_value), _) => plain_value,
                                 (None, right_value) => self.finish_value(right_value?)?,
                             };
+                            if combine_operator == CombineOperator::JoinText {
+                                self.block_compiler.unset_scope.changes_in_place = true;
+                            }
                             self.block_compiler.emit_variable_combine(
                                 variable_slot,
                                 combine_operator,
