@@ -866,6 +866,20 @@ pub struct InlineSite {
     /// Where each parameter's value is: its own slot, or the value it
     /// reads where it is.
     pub parameter_operands: Vec<ValueOperand>,
+    /// The call of `call_user_func` that makes this one, when it gives
+    /// values by name: a trace shows it too.
+    pub user_call: Option<Box<UserCall>>,
+}
+
+/// A call of `call_user_func` that names its function in the script and
+/// gives values by name, as a stack trace shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserCall {
+    /// The function's name, as the call writes it.
+    pub callback_name: Vec<u8>,
+    /// The parameter each of its other values is for, by index, and the
+    /// value's name (empty for none), in the order they are written.
+    pub value_items: Vec<(u32, String)>,
 }
 
 /// One file's instructions, or one function's.
@@ -1146,6 +1160,7 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
                     .collect(),
                 returned_type: function_body.returned_type,
                 required_count: function_body.count_required(),
+                is_on_from_start: script_function.is_on_from_start(),
             })
         })
         .collect();
@@ -1568,6 +1583,9 @@ struct CalledFunction {
     returned_type: Option<TypeSet>,
     /// How many of the first ones a call must give a value.
     required_count: usize,
+    /// Whether the function exists from the script's start: whatever else
+    /// declares its name stops the script.
+    is_on_from_start: bool,
 }
 
 /// Where a call's values go: the parameter of each, by its place in the
@@ -1595,6 +1613,7 @@ struct ArgumentPlaces {
 #[derive(Debug, Clone)]
 struct InlineBody {
     function_index: u32,
+    function_name: Box<str>,
     instruction_items: Vec<CodeInstruction>,
     place_items: Vec<InstructionPlace>,
     /// The function's slots: its parameters first.
@@ -1787,7 +1806,8 @@ const MAX_INLINE_SIZE: usize = 16;
 const MAX_COPIED_CHECKS: usize = 8;
 
 /// How many functions of one name a call looks at before it finds the
-/// function by its name, at most.
+/// function by its name, and how many a call by a worked-out name compares
+/// what it found with, at most.
 const MAX_LOOKED_BODIES: usize = 4;
 /// How many functions may have a parameter of the first name a call by
 /// name gives, at most, for the call to try those it may find: each such
@@ -1990,6 +2010,7 @@ fn find_inline_bodies(
             Some(InlineBody {
                 rule_file_index: follows_rule.then_some(function_body.file_index),
                 function_index: function_index as u32,
+                function_name: script_function.function_name.as_str().into(),
                 instruction_items: code_block.instruction_items,
                 place_items: code_block.place_items,
                 slot_count: block_compiler.slot_count,
@@ -2892,6 +2913,7 @@ impl BlockCompiler {
         (argument_items, argument_places): (&[ScriptExpression], &ArgumentPlaces),
         call_line: u32,
         target_slot: u32,
+        user_call: Option<Box<UserCall>>,
     ) {
         let slot_offset = self.slot_count;
         self.slot_count += inline_body.slot_count;
@@ -3013,6 +3035,7 @@ impl BlockCompiler {
             call_line,
             slot_offset,
             parameter_operands: Vec::new(),
+            user_call,
         });
         // A stack trace shows the values up to the last one given.
         let shown_count = parameter_count.min(argument_places.argument_count as usize);
@@ -3054,6 +3077,8 @@ impl BlockCompiler {
                     call_line,
                     slot_offset,
                     parameter_operands: shown_operands,
+                    // Its values are never checked in a copy.
+                    user_call: None,
                 });
                 let check_site = self.inline_site_items.len() as u32;
                 self.check_copied_type(
@@ -4238,6 +4263,7 @@ impl BlockCompiler {
                 (argument_items, &argument_places),
                 line_number,
                 target_slot,
+                None,
             );
             return;
         }
@@ -4293,8 +4319,13 @@ impl BlockCompiler {
         line_number: u32,
         target_slot: u32,
     ) {
-        let callee_slot = self.compile_callee(name_value, FindKind::VariableCall, line_number);
         let own_number = find_own_number(name_value);
+        if own_number == Some(USER_CALL_FUNCTION)
+            && self.copy_user_call(argument_items, name_items, line_number, target_slot)
+        {
+            return;
+        }
+        let callee_slot = self.compile_callee(name_value, FindKind::VariableCall, line_number);
         let positional_count = argument_items.len() - name_items.len();
         let known_jumps = if own_number.is_none() {
             self.compile_likely_calls(
@@ -4380,6 +4411,103 @@ impl BlockCompiler {
         for end_jump in known_jumps.into_iter().chain(count_jump) {
             self.patch_jump(end_jump, end_index);
         }
+    }
+
+    /// `call_user_func('name', size: 1)`, whose function the script names:
+    /// that function's body copied here, when it can be and no other
+    /// function can have the name. The body must
+    /// leave the values as they are, since a stack trace shows them twice:
+    /// as the function has them and as `call_user_func` got them.
+    fn copy_user_call(
+        &mut self,
+        argument_items: &[ScriptExpression],
+        name_items: &[ArgumentName],
+        line_number: u32,
+        target_slot: u32,
+    ) -> bool {
+        let Some((
+            ScriptExpression::ConstantValue(ScriptConstant::TextBytes(callback_name)),
+            value_items,
+        )) = argument_items.split_first()
+        else {
+            return false;
+        };
+        if self.current_file_index != 0 || value_items.len() < name_items.len() {
+            return false;
+        }
+        let Some(first_name) = name_items.first() else {
+            return false;
+        };
+        let searched_name = callback_name.strip_prefix(b"\\").unwrap_or(callback_name);
+        let Some(inline_body) = self
+            .parameter_function_map
+            .get_or_insert_with(|| list_parameter_functions(&self.called_function_items))
+            .get(&first_name.argument_name)
+            .into_iter()
+            .flatten()
+            .take(MAX_NAMED_FUNCTIONS)
+            .filter_map(|&function_index| {
+                self.inline_body_items
+                    .get(function_index as usize)?
+                    .as_ref()
+            })
+            .find(|inline_body| {
+                inline_body
+                    .function_name
+                    .as_bytes()
+                    .eq_ignore_ascii_case(searched_name)
+            })
+        else {
+            return false;
+        };
+        let Some(called_function) =
+            &self.called_function_items[inline_body.function_index as usize]
+        else {
+            return false;
+        };
+        // `call_user_func` converts values as a file without `strict_types`
+        // does, whatever the script's says, and an error of a type names no
+        // place it was called in.
+        if self.count_checked_parameters(inline_body.function_index) != 0 {
+            return false;
+        }
+        let argument_places = called_function.place_arguments(value_items.len(), name_items);
+        if !called_function.is_on_from_start
+            || !argument_places.is_complete()
+            || !inline_body.has_defaults_for(&argument_places)
+            || argument_places
+                .position_items
+                .iter()
+                .any(|&parameter_index| {
+                    inline_body.written_parameter_items[parameter_index as usize]
+                })
+        {
+            return false;
+        }
+        let inline_body = inline_body.clone();
+        let positional_count = value_items.len() - name_items.len();
+        let user_call = UserCall {
+            callback_name: callback_name.clone(),
+            value_items: argument_places
+                .position_items
+                .iter()
+                .enumerate()
+                .map(|(value_index, &parameter_index)| {
+                    let argument_name = value_index
+                        .checked_sub(positional_count)
+                        .map(|name_index| name_items[name_index].argument_name.clone());
+                    (parameter_index, argument_name.unwrap_or_default())
+                })
+                .collect(),
+        };
+        self.compile_inline_call(
+            &inline_body,
+            (value_items, &argument_places),
+            line_number,
+            target_slot,
+            Some(Box::new(user_call)),
+        );
+        true
     }
 
     /// The calls of the functions that the call by name found in
@@ -9337,6 +9465,40 @@ mod script_bytecode_tests {
     use crate::script_program::ScriptConstant;
     use crate::script_reader::read_script_source;
     use crate::value_rules::{ArithmeticOperator, StepDirection};
+
+    /// `call_user_func` with values by name copies the function the script
+    /// names, and a trace still shows both calls; one whose body changes a
+    /// value it gets stays a call.
+    #[test]
+    fn copies_user_calls() {
+        let mut script_program = read_script_source(
+            b"<?php\nfunction add_step($size, $step = 3) { return $size + $step; }
+function change_size($size) { $size = $size * 2; return $size; }
+echo call_user_func('ADD_step', step: 1, size: 2);
+echo call_user_func('change_size', size: 2);
+",
+            "user_calls.php",
+        )
+        .expect("valid");
+        let bytecode_program = compile_bytecode(&mut script_program);
+        let call_count = bytecode_program.block_items[0]
+            .instruction_items
+            .iter()
+            .filter(|code_instruction| {
+                matches!(code_instruction, CodeInstruction::CallNamed { .. })
+            })
+            .count();
+        assert_eq!(call_count, 1);
+        let [inline_site] = &bytecode_program.inline_site_items[..] else {
+            panic!("one call is copied");
+        };
+        let user_call = inline_site.user_call.as_ref().expect("by call_user_func");
+        assert_eq!(user_call.callback_name, b"ADD_step");
+        assert_eq!(
+            user_call.value_items,
+            [(1, "step".to_string()), (0, "size".to_string())]
+        );
+    }
 
     /// The small calls of `every_feature.php` are copied into its loop.
     #[test]

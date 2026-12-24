@@ -70,6 +70,16 @@ other programs running (a browser, an editor), against PHP 8.5.14 run as
 | `script-epic-18.php` | 1,937 ms, 17,044 KiB | 1,932 ms (**99.7%**), 2,507 KiB (14.7%) | 1,014 ms (**52.4%**), 460 KiB (2.7%) |
 | `script-overall.php` | 4,990 ms, 17,208 KiB | 2,098 ms (42.0%), 2,675 KiB (15.5%) | 918 ms (18.4%), 531 KiB (3.1%) |
 
+`script-epic-19.php` is not in the table: it was measured in a cloud
+container, not on the i5-10400. With PHP 8.5.13 there it takes 358 ms
+interpreted, 38.4% of PHP's 932 ms, and 154 ms compiled (16.5%), with
+2,544 KiB (10.9%) and 429 KiB (1.8%) of memory: below every limit
+(`php_comparison_test`, 3 rounds, Dec 24, 2026, after stories 1 and 6 of
+epic 19). The table's row of `script-overall.php` is from before epic 19's
+lines were in it. In that container the script met every limit too, but
+PHP needs four times as long there for the scripts that print in each
+turn, so their shares there say little.
+
 The table's row of `script-epic-18.php` is as story 2 of epic 18 left
 it, on the i5-10400: over both its time limits. Improvements 18.1
 (#231) and 18.2 (#240) were measured on another machine (the Xeon, see
@@ -1609,14 +1619,47 @@ instructions than before, so it is where the code lies and what the
 processor guesses, and still meet their goals (24.6%, 40.2%, 15.1%).
 `echo-call` takes 6% less. Compiled, `nested-arrays` takes 3% longer, the
 others measured this way within 2%.
+Measured on Dec 24, 2026, after stories 1 and 6 of epic 19 (#129), in a
+cloud container of 4 processors against PHP 8.5.13 of the pinned image
+(`php -n`), 10 rounds each: PHP holds more memory there than on the
+machine of the other tables, so compare the shares, not the times. Every
+part meets every goal; the nearest is `worked-defaults.php` interpreted.
 
-Against the build before epic 19, in turn, 25 rounds each: interpreted,
-`typed-returns` takes 5% longer (107 against 102 ms), with as many
-instructions; `recursive-calls`, `inner-returns` and `calls-by-name` take
-as long as before in both modes. Compiled, `recursive-calls` took 6%
-longer for a while, as a larger runtime moved the start of the code: a
-compiled program's code now starts on a multiple of 256 bytes, whatever
-the runtime's size.
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| default values written in the script (`default-values.php`) | 90.5 ms, 23,320 KiB | 19.4 ms (21.5%), 2,016 KiB (8.6%) | 4.5 ms (5.0%), 124 KiB (0.5%) |
+| values given by name (`named-arguments.php`) | 207.8 ms, 23,380 KiB | 54.7 ms (26.3%), 2,160 KiB (9.2%) | 29.7 ms (14.3%), 132 KiB (0.6%) |
+| values given by name in calls by name (`found-names.php`) | 266.2 ms, 23,358 KiB | 103.4 ms (38.8%), 2,212 KiB (9.5%) | 44.4 ms (16.7%), 344 KiB (1.5%) |
+| default values that are worked out (`worked-defaults.php`) | 138.1 ms, 23,440 KiB | 57.3 ms (41.5%), 2,160 KiB (9.2%) | 23.3 ms (16.9%), 348 KiB (1.5%) |
+| functions declared in some runs (`conditional-functions.php`) | 91.5 ms, 23,368 KiB | 22.9 ms (25.0%), 2,096 KiB (9.0%) | 5.2 ms (5.7%), 280 KiB (1.2%) |
+| functions with a body in each branch (`chosen-functions.php`) | 125.1 ms, 23,364 KiB | 42.0 ms (33.6%), 2,100 KiB (9.0%) | 22.2 ms (17.7%), 268 KiB (1.1%) |
+
+Before their own speed work, `found-names.php` took 95.6% interpreted
+and 64.7% compiled, `worked-defaults.php` 138.9% and 56.8%, and
+`chosen-functions.php` 52.3% and 23.7%. What did it:
+
+- the body of a function that a call finds by its name, or that
+  `call_user_func` names, is copied where the call is;
+- a default value worked out once is kept while it can't change;
+- a small list is filled, added to and emptied where it is, with no call;
+- a compiled program joins and compares a number of up to four digits one
+  way whatever its sign: half of `chosen-functions`' numbers are below 0
+  and took the long way, after a branch no processor can guess (compiled,
+  from 23.3% to 17.5%).
+
+What it cost, against the build before epic 19, in turn, 21 to 41 rounds
+each: interpreted, `numeric-strings`, epic 16's `echo-values` and
+`script-messages` take 3 to 12% longer from one run to the next, with 1
+to 3% more instructions: the compiler keeps the place of the next step of
+the interpreter's own loop on the stack, where it was in a register. All
+still meet their goals. Three things were tried and dropped, as they
+didn't take less time: the build profile from before story 6, moving the
+code that shows messages to other cache lines (28 times fewer misses in
+`script-messages`, the same time), and a loop that keeps only the place
+of the step that runs (`numeric-strings` 14% slower). The other parts are level, within what runs vary
+by. The code between two steps of that loop, and of the loop of numbers,
+had also moved across the end of a 64-byte line, which cost `whole-calls`
+5%: `hot_functions.txt` starts both where it doesn't.
 
 The cost of nphp before a script does anything:
 

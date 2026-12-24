@@ -10,9 +10,13 @@
 //!   there (8; 0 for none), then the path's bytes;
 //! - a call copied into its caller: the call's line (4), the length of
 //!   the function's name (4), how many parameters (4), the length of the
-//!   caller's file's path (4), for each parameter where its value is
-//!   (16: a kind, then a value; see [`read_parameter_view`]), then the
-//!   name's bytes and the path's;
+//!   caller's file's path (4), one more than how many values
+//!   `call_user_func` gave when it made the call (8, 0 for none:
+//!   [`INLINE_HEADER_SIZE`] bytes in all), for each parameter where its
+//!   value is (16: a kind, then a value; see [`read_parameter_view`]),
+//!   then the name's bytes and the path's, and what the frame of
+//!   `call_user_func` shows: its function's name, then for each value its
+//!   parameter (4) and its name, each name after its length (4);
 //! - a call by name: [`FoundRecord`];
 //! - a call: the address of its place (8; 0 for none), the length of the
 //!   function's name (4), how many parameters (4), the size of the
@@ -33,6 +37,9 @@ use crate::native_layout::{
     DATA_ADDRESS, INTERNAL_PLACE_FLAG, PLACE_LENGTH_MASK, STRICT_PLACE_FLAG, TRACE_TABLE_FIELD,
 };
 use crate::value_cells::ValueCell;
+
+/// The bytes of a copied call's record before its parameters.
+pub const INLINE_HEADER_SIZE: usize = 24;
 
 /// Marks the start and the end of a path below the site's root in a text
 /// nphp wrote when it compiled.
@@ -220,7 +227,7 @@ pub unsafe fn read_inline_place<'record>(inline_record: *const u8) -> (&'record 
         let name_length = *(inline_record.add(4) as *const u32) as usize;
         let parameter_count = *(inline_record.add(8) as *const u32) as usize;
         let part_length = *(inline_record.add(12) as *const u32) as usize;
-        let part_start = inline_record.add(16 + 16 * parameter_count + name_length);
+        let part_start = inline_record.add(INLINE_HEADER_SIZE + 16 * parameter_count + name_length);
         (core::slice::from_raw_parts(part_start, part_length), call_line)
     }
 }

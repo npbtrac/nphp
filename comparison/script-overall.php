@@ -3,6 +3,7 @@
 // Each epic adds its lines. Every number comes from rand(). include has
 // a script of its own: a file is slowest the first time, and a loop would
 // only show the times after it.
+const BASE_NUMBER = 7;
 $number_total = 0;
 $number_check = 0;
 $turn_count = 0;
@@ -125,8 +126,9 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $item_total += $kept_items[$item_number]['last'] + ("$item_list[name]" === $form_text);
     $item_total += isset($item_list['none']) ? 1 : $item_list['none'] ?? 2;
     $item_check += $form_number + 3;
-    // Epic 19: a default value used and not, arguments by name, and a
-    // function declared inside an if, with types.
+    // Epic 19: a default value used and not, arguments by name, to a
+    // function found by its name too, default values worked out when the
+    // call needs them, and a function declared inside an if, with types.
     $step_number = rand(1, 9);
     $default_total += add_step($item_number) + add_step($item_number, $step_number);
     $default_total += add_step(step_number: $form_kind, some_number: $step_number);
@@ -134,6 +136,11 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $given_number = rand(-1000, 1000);
     $shifted_total += shift_number($given_number, $step_number);
     $shifted_check += $given_number + $step_number;
+    $step_name = $name_number ? 'add_numbers' : 'ADD_NUMBERS';
+    $default_total += $step_name(second_number: $item_number, first_number: $step_number);
+    $default_check += $item_number + $step_number;
+    $default_total += grow_sum($item_number);
+    $default_check += 2 * BASE_NUMBER + $item_number + 4;
 }
 
 function add_numbers($first_number, $second_number) {
@@ -141,6 +148,10 @@ function add_numbers($first_number, $second_number) {
 }
 function add_step(int $some_number, int $step_number = 3): int {
     return $some_number + $step_number;
+}
+function grow_sum($some_number, $base_number = BASE_NUMBER * 2, $number_pair = [1, 2]) {
+    $number_pair[] = $some_number;
+    return $some_number + $base_number + $number_pair[0] + count($number_pair);
 }
 function count_down($call_number) {
     if ($call_number <= 0) {

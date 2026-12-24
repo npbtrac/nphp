@@ -92,10 +92,10 @@ mod item_steps;
 use item_steps::{
     KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number, append_number,
     append_number_turns, cast_to_list, change_path_at, change_path_quickly, count_slot_items,
-    find_slot_append, give_written_item, read_joined_item, read_known_item, read_nearby_keyed,
-    read_nearby_known, read_path_at, read_path_quickly, read_slot_item, remove_quick_number,
-    run_item_quickly, store_keyed_number, write_keyed_item, write_known_item, write_nearby_keyed,
-    write_nearby_known,
+    create_number_item, find_slot_append, give_written_item, read_joined_item, read_known_item,
+    read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly, read_slot_item,
+    remove_quick_number, run_item_quickly, store_keyed_number, write_keyed_item, write_known_item,
+    write_nearby_keyed, write_nearby_known,
 };
 #[path = "number_steps.rs"]
 mod number_steps;
@@ -3575,15 +3575,6 @@ enum RunInstruction {
     /// [`CodeInstruction::PassArgument`]s of a call a
     /// [`RunInstruction::CallDirect`] makes at its FinishCall.
     SkipStep,
-    /// The [`CodeInstruction::StartCall`] of a function that isn't on from
-    /// the script's start, before the [`RunInstruction::CallDirect`] that
-    /// makes the call: stops the script when its declaration has not run.
-    CheckDeclared { function_index: u32 },
-    /// [`CodeInstruction::JumpUnlessDeclared`].
-    JumpUnlessDeclared {
-        function_index: u32,
-        target_index: u32,
-    },
     /// The [`CodeInstruction::PassArgument`] of a variable past the
     /// parameters of a call a [`RunInstruction::CallDirect`] makes at its
     /// FinishCall: dropped, after PHP's warning when it has no value.
@@ -4728,7 +4719,7 @@ struct DirectCall {
     /// parameters are kept at the frame's end.
     kept_count_slot: Option<u32>,
     /// Whether it exists from the script's start. A call of any other
-    /// checks its switch first ([`RunInstruction::CheckDeclared`]).
+    /// checks its switch first ([`CodeInstruction::CheckDeclared`]).
     is_on_from_start: bool,
 }
 
@@ -8422,21 +8413,6 @@ impl<'run> ScriptInterpreter<'run> {
                     self.write_by_name(name_operand, source_operand, frame_index)
                 }
                 RunInstruction::SkipStep => go_next!(),
-                RunInstruction::CheckDeclared { function_index } => {
-                    if self.function_switch_items[function_index as usize] {
-                        go_next!()
-                    }
-                    Err(InstructionFailure::CallFailed(
-                        CallFailure::UndefinedFunction,
-                    ))
-                }
-                RunInstruction::JumpUnlessDeclared {
-                    function_index,
-                    target_index,
-                } => go_to_if!(
-                    !self.function_switch_items[function_index as usize],
-                    target_index
-                ),
                 RunInstruction::CheckArgument { slot_index } => {
                     if matches!(self.slot_cells[slot_index as usize], ScriptValue::NoValue) {
                         let pass_index = find_next_index!() - 1;
@@ -14161,23 +14137,24 @@ impl<'run> ScriptInterpreter<'run> {
             // An error handler may be called from a copied body.
             fatal_report
                 .frame_items
-                .extend(shown_item.and_then(|shown_item| {
+                .extend(shown_item.into_iter().flat_map(|shown_item| {
                     self.describe_inline_frame(shown_item, &call_record.caller_cells)
                 }));
         }
     }
 
     /// The call whose body was copied to an instruction, as a stack trace
-    /// shows it. `frame_cells` are the slots of the frame it runs in.
+    /// shows it, then that of `call_user_func` when it made the call.
+    /// `frame_cells` are the slots of the frame it runs in.
     fn describe_inline_frame(
         &self,
         (block_index, instruction_index): (usize, usize),
         frame_cells: &[ScriptValue],
-    ) -> Option<TraceFrame> {
+    ) -> Vec<TraceFrame> {
         let code_block = &self.bytecode_program.block_items[block_index];
         let inline_site = code_block.place_items[instruction_index].inline_site;
         if inline_site == 0 {
-            return None;
+            return Vec::new();
         }
         let inline_call = &self.bytecode_program.inline_site_items[inline_site as usize - 1];
         let parameter_values: Vec<ScriptValue> = inline_call
@@ -14196,19 +14173,37 @@ impl<'run> ScriptInterpreter<'run> {
                 }
             })
             .collect();
-        Some(TraceFrame {
-            call_place: Some((
-                self.script_program.file_items[code_block.file_index]
-                    .canonical_path
-                    .clone(),
-                inline_call.call_line,
-            )),
-            call_text: create_call_frame(
-                &self.script_program.function_items[inline_call.function_index as usize]
-                    .function_name,
-                &parameter_values,
-            ),
-        })
+        let call_place = Some((
+            self.script_program.file_items[code_block.file_index]
+                .canonical_path
+                .clone(),
+            inline_call.call_line,
+        ));
+        let call_text = create_call_frame(
+            &self.script_program.function_items[inline_call.function_index as usize].function_name,
+            &parameter_values,
+        );
+        let Some(user_call) = &inline_call.user_call else {
+            return vec![TraceFrame {
+                call_place,
+                call_text,
+            }];
+        };
+        let mut user_values = vec![create_text_value(&user_call.callback_name)];
+        let mut argument_names = Vec::new();
+        for (parameter_index, argument_name) in &user_call.value_items {
+            user_values.push(parameter_values[*parameter_index as usize].clone());
+            if !argument_name.is_empty() {
+                argument_names.push(argument_name.clone());
+            }
+        }
+        vec![
+            TraceFrame::create_internal(call_text),
+            TraceFrame {
+                call_place,
+                call_text: create_named_frame("call_user_func", &user_values, &argument_names),
+            },
+        ]
     }
 
     /// The call of `call_user_func` that `code_instruction` makes, when it
@@ -14276,7 +14271,8 @@ impl<'run> ScriptInterpreter<'run> {
         ))
     }
 
-    /// The real path of an instruction's file, and its line.
+    /// The real path of an instruction's file, and its line: that of the
+    /// value it reads when it has none, as a copy (`$a = $b`) hasn't.
     fn find_instruction_place(
         &self,
         block_index: usize,
@@ -14286,7 +14282,7 @@ impl<'run> ScriptInterpreter<'run> {
             self.bytecode_program.block_items[block_index].place_items[instruction_index];
         (
             String::from(self.find_place_file(block_index, instruction_place.inline_site)),
-            instruction_place.instruction_line,
+            instruction_place.find_step_line(),
         )
     }
 
@@ -18017,7 +18013,7 @@ fn create_run_block(
             {
                 RunInstruction::SkipStep
             } else {
-                RunInstruction::CheckDeclared { function_index }
+                RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { function_index })
             };
             if found_call.is_worked_out {
                 run_instruction_items[found_call.start_index] = start_step;
@@ -20218,16 +20214,6 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_index,
         ),
         CodeInstruction::JumpTo { target_index } => RunInstruction::JumpAlways { target_index },
-        CodeInstruction::JumpUnlessDeclared {
-            function_index,
-            target_index,
-        } => RunInstruction::JumpUnlessDeclared {
-            function_index,
-            target_index,
-        },
-        CodeInstruction::CheckDeclared { function_index } => {
-            RunInstruction::CheckDeclared { function_index }
-        }
         CodeInstruction::JumpIfPresent {
             checked_slot,
             jump_when,

@@ -2236,6 +2236,15 @@ unsafe fn join_any_values(
     unsafe { write_joined_text(target_cell, &[left_text, right_text], joined_length, is_target_read) }
 }
 
+/// A whole number of four digits at most, without its sign, and how many
+/// bytes its sign takes: with no branch on the sign, which a processor
+/// can't guess when numbers of both come one after the other.
+#[inline(always)]
+fn split_short_number(whole_number: i64) -> Option<(u32, usize)> {
+    let number_size = whole_number.unsigned_abs();
+    (number_size < 10_000).then_some((number_size as u32, usize::from(whole_number < 0)))
+}
+
 /// `target = '<text>' . <number>`, written over the string the target
 /// holds when nothing else uses it and its block is the size a new one
 /// would be (since improvement 14.4; one digit alone in 15.2), in a new
@@ -2254,26 +2263,30 @@ pub unsafe extern "C" fn nphp_join_number(
     // Safety: a string's tag says the payload is a live block; the left
     // part is constant data, never in it.
     unsafe {
-        // A number of four digits at most over the short string the
+        // A number of four digits at most, with its sign, over the short string the
         // target holds alone, of the same length or of another its block
         // has room for: the bytes change, the length is counted, and
         // nothing is called (most numbers of a loop have as many digits
         // as the one before, or one more or less; which, a processor
-        // can't guess, so both go one way).
-        if (right_number as u64) < 10_000 && value_cells::read_tag(target_cell) == TEXT_TAG {
+        // can't guess, so both go one way, and so do both signs).
+        if let Some((number_size, sign_count)) = split_short_number(right_number)
+            && value_cells::read_tag(target_cell) == TEXT_TAG
+        {
             let text_block = (*target_cell).cell_payload as *mut TextBlock;
             if (*text_block).reference_count == 1 {
                 let left_length = *left_part;
-                let (digit_bytes, digit_count) =
-                    value_rules::pack_short_number(right_number as u32);
-                let joined_length = left_length + digit_count as u64;
+                let (digit_bytes, digit_count) = value_rules::pack_short_number(number_size);
+                let digit_start = left_length as usize + sign_count;
+                let joined_length = (digit_start + digit_count) as u64;
                 if text_heap::resize_kept_text(find_heap_state(), text_block, joined_length) {
                     runtime_support::copy_text_part(
                         text_heap::find_text_bytes(text_block),
                         left_part.add(1) as *const u8,
                         left_length as usize,
                     );
-                    write_last_digits(text_block, left_length as usize, digit_bytes, digit_count);
+                    // The first digit is written over a sign that isn't there.
+                    *text_heap::find_text_bytes(text_block).add(left_length as usize) = b'-';
+                    write_last_digits(text_block, digit_start, digit_bytes, digit_count);
                     return 0;
                 }
             }
@@ -2499,19 +2512,6 @@ const GATHERED_TEXT_SIZE: usize = 256;
 /// than the text, as [`runtime_support::copy_next_part`] writes them.
 type GatheredText = core::mem::MaybeUninit<[u8; GATHERED_TEXT_SIZE + 32]>;
 
-/// Writes a number below 10,000 in decimal, with no branch on how many
-/// digits it has: that many.
-///
-/// # Safety
-/// Four bytes at `target_bytes` are the caller's.
-#[inline(always)]
-unsafe fn write_short_number(target_bytes: *mut u8, short_number: u64) -> usize {
-    let (digit_bytes, digit_count) = value_rules::pack_short_number(short_number as u32);
-    // Safety: the caller's four bytes.
-    unsafe { target_bytes.cast::<[u8; 4]>().write_unaligned(digit_bytes) };
-    digit_count
-}
-
 /// A part of [`gather_parts`] that is no string and no short number: the
 /// length of its text, or `None`, as there.
 ///
@@ -2602,11 +2602,19 @@ unsafe fn gather_parts(
                         (*text_block).text_length as usize,
                     )
                 } else if cell_tag == INTEGER_TAG
-                    && cell_payload < 10_000
-                    && gathered_length <= GATHERED_TEXT_SIZE - 4
+                    && let Some((number_size, sign_count)) =
+                        split_short_number(cell_payload as i64)
+                    && gathered_length <= GATHERED_TEXT_SIZE - 5
                 {
-                    gathered_length +=
-                        write_short_number(gathered_bytes.add(gathered_length), cell_payload);
+                    let (digit_bytes, digit_count) = value_rules::pack_short_number(number_size);
+                    // The first digit is written over a sign that isn't there.
+                    let number_bytes = gathered_bytes.add(gathered_length);
+                    *number_bytes = b'-';
+                    number_bytes
+                        .add(sign_count)
+                        .cast::<[u8; 4]>()
+                        .write_unaligned(digit_bytes);
+                    gathered_length += sign_count + digit_count;
                     continue;
                 } else {
                     gathered_length +=

@@ -621,9 +621,9 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-16.php` | everything epic 16 built, in many cases: PHP's own warning (a variable with no value) read with `@` and without, `trigger_error` and `user_error` at a level from `rand()`, `display_errors` set and read, deprecations printed, `error_reporting` read and changed, `set_error_handler` with and without a mask, `get_error_handler`, `restore_error_handler`, `register_shutdown_function`, `ini_get`, `ini_set`, `ini_alter`, `ini_restore`, `ini_parse_quantity`, `set_time_limit`, `memory_limit`, `memory_get_usage` and `memory_get_peak_usage`. What it prints after its totals is the function for the end's line |
 | `script-epic-17.php` | everything epic 17 built, in many cases: numbers in hex, binary, octal and with `_`, the operators on bits, `**`, every way to give a value, `? :`, `?:`, `??`, `<=>`, `xor`, strings with variables in them, heredoc, one character of a string read and changed, casts, `isset`, `empty`, `unset`, `switch`, `match`, `do ... while`, `break 2`, `continue 2`, `goto`, the forms with a colon, `print`, `<?=`, `const` and `__FUNCTION__` |
 | `script-epic-18.php` | what epic 18 has built, in many cases: arrays written with `[...]` and `array(...)`, a small array of labels written and read by its key, a list that grows, arrays in arrays made on the way, `isset`, `empty`, `??` and `unset` of a key, elements in a string, `count`, `sizeof`, an array as a condition, `(array)`, and an array in a constant. Its time does not meet the limits yet ([08-benchmarks.md](08-benchmarks.md)), so the comparison test fails on it until it does; its memory meets them |
-| `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, a function declared inside `if (!function_exists(...))`, and functions with a body in each branch, all with types of parameters and of the returned value |
+| `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, names given to a function found by its name, to `call_user_func` and to `count`, default values worked out at the call (a constant, and an array the function changes), a function declared inside `if (!function_exists(...))`, and functions with a body in each branch, most with types of parameters and of the returned value |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
-| `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 19), in its loop, with the values the other parts give it (epic 19 has more, `found-names.php` and `worked-defaults.php`, which its script doesn't have until they meet the goals of a part); measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
+| `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 19), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
 
 Every epic since epic 12 gets its own script, one at a time, with its own
 ticket for speed ("Improvement 12.1" is epic 12's). Until improvement 12.1
@@ -930,6 +930,18 @@ What makes calls cheaper since improvement 14.2:
   too: the extra values are worked out in order and dropped, and a
   variable among them is copied into a slot of its own, for PHP's
   warning and for a stack trace, which shows every value passed;
+- `call_user_func('name', size: 1)`, whose function the script names, is
+  copied too (since epic 19) when the body changes none of the values it
+  gets: its `InlineSite` keeps what a stack trace shows of the call of
+  `call_user_func` (`UserCall`);
+- in compiled programs, a list of up to 4 plain values written in the
+  script goes into the room of the list a slot holds, and a copied body's
+  list is emptied at its end, with no call of the runtime
+  (`emit_list_refill`, since epic 19);
+- in interpreter mode, the loop of steps takes a kept default value
+  itself (`TakeDefault`), fills a list and adds to it in one step
+  (`RefillAppend`), and adds what `count` gives in one (`CountThenAdd`;
+  since epic 19);
 - in interpreter mode, the usual call that is not copied (a function
   that calls itself) takes a frame kept from an earlier call and enters
   it in a few steps (`start_slot_call`), with values from slots or
@@ -1578,15 +1590,16 @@ every cast of every kind of value, `isset`, `empty` and `unset` (story 6:
 `array_values.php` and `array_loops.php`), default values and arguments
 given by name (epic 19, story 1: `default_values.php`; of functions
 declared only in some runs: `conditional_defaults.php` and
-`chosen_functions.php`; of calls whose
-body is copied: `copied_calls.php`; of functions found by their names:
-`found_calls.php` and `named_found_calls.php`; of parameters left out
-before the last value: `skipped_defaults.php`), the sides of `*`, `&`,
-`|` and `^` in functions (`turned_sides.php`), an error handler that
-fails inside a copied body (`stopped_copies.php`), types (epic 19, story 2: `typed_parameters.php`,
-`typed_returns.php` and `strict_types.php`; in loops:
-`loop_conversions.php`; arrays written in the script and changed in
-loops and in copied bodies: `kept_lists.php`),
+`chosen_functions.php`; of calls whose body is copied:
+`copied_calls.php`; of functions found by their names: `found_calls.php`
+and `named_found_calls.php`; of parameters left out before the last
+value: `skipped_defaults.php`), the sides of `*`, `&`, `|` and `^` in
+functions (`turned_sides.php`), an error handler that fails inside a
+copied body (`stopped_copies.php`), types (epic 19, story 2:
+`typed_parameters.php`, `typed_returns.php` and `strict_types.php`; in
+loops: `loop_conversions.php`; arrays written in the script and changed
+in loops and in copied bodies: `kept_lists.php`; of any values compared
+in loops: `loop_comparisons.php`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's

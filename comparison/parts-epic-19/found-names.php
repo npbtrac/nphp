@@ -1,8 +1,8 @@
 <?php
-// Arguments given by name to a function found by its name, to
-// call_user_func and to one of nphp's own functions, in a loop of
-// 1,000,000 turns. Not in script-epic-19.php yet: it doesn't meet the goals
-// of a part. comparison/compare_parts.py measures it.
+// One part of script-epic-19.php alone, in its loop of 1,000,000 turns:
+// arguments given by name to a function found by its name, to
+// call_user_func and to one of nphp's own functions. The numbers are in
+// dev-docs/08-benchmarks.md; comparison/compare_parts.py measures them.
 $found_total = 0;
 $found_check = 0;
 $turn_count = 0;
