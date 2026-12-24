@@ -655,17 +655,19 @@ impl WrittenParameter {
         if let Some(default_constant) = default_constant {
             let default_view = view_constant(&default_constant);
             if !type_set.has_types(TypeSet::find_value_type(default_view)) {
+                if reads_constant {
+                    // Known when a call takes it, for PHP: a whole number
+                    // is made a float there too, after the checks of the
+                    // parameters before it.
+                    function_parameter.declared_type = Some(type_set);
+                    return Ok(WrittenParameter {
+                        function_parameter,
+                        takes_null_silently: false,
+                    });
+                }
                 let (ValueView::IntegerNumber(integer_value), true) =
                     (default_view, type_set.has_types(TypeSet::FLOAT_TYPE))
                 else {
-                    if reads_constant {
-                        // Known when a call takes it, for PHP.
-                        function_parameter.declared_type = Some(type_set);
-                        return Ok(WrittenParameter {
-                            function_parameter,
-                            takes_null_silently: false,
-                        });
-                    }
                     let mut type_text = String::new();
                     let _ = type_set.write_text(&mut type_text);
                     return Err(format!(
