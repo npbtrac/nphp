@@ -22,8 +22,8 @@ use super::{
 use crate::direct_lexer::{DirectKind, DirectToken, DirectTokens, read_direct_tokens};
 use crate::scope_names::ScopeNames;
 use crate::script_program::{
-    CombineOperator, IncludeKind, LogicOperator, ScriptConstant, ScriptFile, ScriptFunction,
-    ScriptProgram, UnsetScope,
+    AssignTarget, CombineOperator, IncludeKind, LogicOperator, ScriptConstant, ScriptFile,
+    ScriptFunction, ScriptProgram, UnsetScope,
 };
 use crate::script_reader::{find_folder_path, is_php_constant, is_php_function};
 use crate::source_words::{MarkKind, WordKind, mark, word};
@@ -897,6 +897,8 @@ impl DirectReader<'_> {
                     read_line: 0,
                 },
             };
+            self.block_compiler
+                .release_walks(self.switch_level_items.len());
             self.block_compiler.emit_instruction(
                 CodeInstruction::ReturnFromFile {
                     return_operand: compiled_value.value_operand,
@@ -915,6 +917,7 @@ impl DirectReader<'_> {
         }
         let is_loop = word_kind == word!("for")
             || word_kind == word!("while")
+            || word_kind == word!("foreach")
             || word_kind == word!("do")
             || word_kind == word!("switch");
         if is_loop {
@@ -925,6 +928,8 @@ impl DirectReader<'_> {
                 self.read_for_loop(line_number)?;
             } else if word_kind == word!("while") {
                 self.read_while_loop(line_number)?;
+            } else if word_kind == word!("foreach") {
+                self.read_array_walk()?;
             } else if word_kind == word!("do") {
                 self.read_do_loop(line_number)?;
             } else {
@@ -1286,6 +1291,49 @@ impl DirectReader<'_> {
         Some(())
     }
 
+    /// After `foreach`: `(<value> as $key => $value)`, or with no key, and
+    /// the body. What isn't a variable is the other reader's.
+    fn read_array_walk(&mut self) -> Option<()> {
+        self.expect_mark(mark!("("))?;
+        let line_number = self.peek_token().line_number;
+        let walked_value = self.read_expression(None)?;
+        if self.peek_token().word_kind != word!("as") {
+            return None;
+        }
+        self.skip_token();
+        let mut value_target = self.take_walk_target()?;
+        let mut key_target = None;
+        if self.is_mark_next(mark!("=>")) {
+            self.skip_token();
+            key_target = Some(core::mem::replace(
+                &mut value_target,
+                self.take_walk_target()?,
+            ));
+        }
+        self.expect_mark(mark!(")"))?;
+        let walked_compiled = self.finish_value(walked_value)?;
+        let array_walk = self.block_compiler.start_walk(
+            walked_compiled,
+            &value_target,
+            key_target.as_ref(),
+            line_number,
+        );
+        self.read_body()?;
+        self.block_compiler.finish_walk(array_walk);
+        Some(())
+    }
+
+    fn take_walk_target(&mut self) -> Option<AssignTarget> {
+        let variable_token = self.peek_token();
+        if variable_token.token_kind != DirectKind::VariableSlot {
+            return None;
+        }
+        self.skip_token();
+        Some(AssignTarget::VariableSlot(
+            variable_token.token_number as usize,
+        ))
+    }
+
     /// Effects with `,` between them, up to a `;` or `)`; or none.
     fn read_effect_list(&mut self) -> Option<()> {
         if self.is_mark_next(mark!(";")) || self.is_mark_next(mark!(")")) {
@@ -1367,6 +1415,7 @@ impl DirectReader<'_> {
             return None;
         }
         self.expect_mark(mark!(";"))?;
+        self.block_compiler.release_walks(level_count - 1);
         let jump_index = self.block_compiler.emit_jump();
         let level_jumps = self.block_compiler.find_level(level_count as u32);
         if is_continue {
@@ -2484,6 +2533,17 @@ impl DirectReader<'_> {
             ));
         }
         if word_kind == word!("func_num_args") || word_kind == word!("func_get_arg") {
+            return None;
+        }
+        // An array's own pointer: the other reader's.
+        if word_kind == word!("current")
+            || word_kind == word!("pos")
+            || word_kind == word!("key")
+            || word_kind == word!("next")
+            || word_kind == word!("prev")
+            || word_kind == word!("reset")
+            || word_kind == word!("end")
+        {
             return None;
         }
         let is_size_name = word_kind == word!("sizeof");

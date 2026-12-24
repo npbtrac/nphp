@@ -17,7 +17,7 @@ use crate::php_messages::{E_WARNING, NoticeList, ValueNotice};
 use crate::script_bytecode::{CodeInstruction, ValueOperand};
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_rules::{
-    ILLEGAL_KEY_PARTS, OffsetReadKind, OperationFailure, ValueView, find_text_offset,
+    ILLEGAL_KEY_PARTS, OffsetReadKind, OperationFailure, PointerUse, ValueView, find_text_offset,
     warn_other_container, write_missing_key,
 };
 
@@ -87,6 +87,19 @@ impl<'value> FoundValue<'value> {
     }
 }
 
+/// Why a change along a path stops the script.
+pub enum SlotFailure {
+    FailedOperation(OperationFailure),
+    /// `next` and the others of this value, which is no array: PHP's trace
+    /// shows the call.
+    RefusedPointer(PointerUse, ScriptValue),
+}
+
+#[cold]
+fn fail_memory() -> SlotFailure {
+    SlotFailure::FailedOperation(crate::script_memory::find_text_failure())
+}
+
 /// What [`change_path`] asks of the interpreter.
 struct SlotReader<'value, 'notices> {
     slot_source: SlotSource<'value>,
@@ -116,7 +129,7 @@ impl<'value> SlotReader<'value, '_> {
 }
 
 impl<'value> PathReader<'value> for SlotReader<'value, '_> {
-    type PathFailure = OperationFailure;
+    type PathFailure = SlotFailure;
 
     #[inline(always)]
     fn find_notices(&self) -> &NoticeList {
@@ -128,8 +141,16 @@ impl<'value> PathReader<'value> for SlotReader<'value, '_> {
         keep_waiting_notices(self.notice_list, self.message_items);
     }
 
-    fn fail_operation(&mut self, operation_failure: OperationFailure) -> OperationFailure {
-        operation_failure
+    fn fail_operation(&mut self, operation_failure: OperationFailure) -> SlotFailure {
+        SlotFailure::FailedOperation(operation_failure)
+    }
+
+    #[cold]
+    fn refuse_pointer(&mut self, pointer_use: PointerUse, given_item: &ItemValue) -> SlotFailure {
+        match read_item(given_item) {
+            Some(given_value) => SlotFailure::RefusedPointer(pointer_use, given_value),
+            None => SlotFailure::FailedOperation(crate::script_memory::find_text_failure()),
+        }
     }
 
     #[inline(always)]
@@ -189,19 +210,20 @@ impl<'value> PathReader<'value> for SlotReader<'value, '_> {
     }
 
     #[inline(always)]
-    fn give_result(&mut self, result_item: &ItemValue) -> Result<(), OperationFailure> {
+    fn give_result(&mut self, result_item: &ItemValue) -> Result<(), SlotFailure> {
         if self.takes_result {
-            self.result_value =
-                Some(read_item(result_item).ok_or_else(crate::script_memory::find_text_failure)?);
+            self.result_value = Some(read_item(result_item).ok_or_else(fail_memory)?);
         }
         Ok(())
     }
 
-    fn give_character(&mut self, text_byte: Option<u8>) -> Result<(), OperationFailure> {
+    fn give_character(&mut self, text_byte: Option<u8>) -> Result<(), SlotFailure> {
         self.result_value = match text_byte {
             _ if !self.takes_result => None,
             None => Some(ScriptValue::NullValue),
-            Some(text_byte) => Some(create_character(text_byte)?),
+            Some(text_byte) => {
+                Some(create_character(text_byte).map_err(SlotFailure::FailedOperation)?)
+            }
         };
         Ok(())
     }
@@ -247,11 +269,10 @@ pub fn change_slot_path(
     (constant_values, key_items): (&[ScriptValue], &[CodeInstruction]),
     slot_change: &SlotChange,
     (notice_list, message_items): (&NoticeList, &mut Vec<WaitingMessage>),
-) -> Result<Option<ScriptValue>, OperationFailure> {
+) -> Result<Option<ScriptValue>, SlotFailure> {
     let container_index = slot_change.container_slot as usize;
     let root_value = core::mem::replace(&mut slot_cells[container_index], ScriptValue::NoValue);
-    let mut root_item =
-        create_item(root_value).ok_or_else(crate::script_memory::find_text_failure)?;
+    let mut root_item = create_item(root_value).ok_or_else(fail_memory)?;
     let mut slot_reader = SlotReader {
         slot_source: SlotSource {
             slot_cells,
@@ -273,8 +294,7 @@ pub fn change_slot_path(
     );
     slot_reader.keep_notices();
     let result_value = slot_reader.result_value;
-    slot_cells[container_index] =
-        take_item(root_item).ok_or_else(crate::script_memory::find_text_failure)?;
+    slot_cells[container_index] = take_item(root_item).ok_or_else(fail_memory)?;
     change_result.map(|()| result_value)
 }
 

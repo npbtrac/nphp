@@ -1,4 +1,4 @@
-Missing in nphp: 646 functions, 173 classes, 550 constants, 11 settings
+Missing in nphp: 640 functions, 173 classes, 550 constants, 11 settings
 Core:
   function class_alias: 23 files, first vendor/laravel/framework/src/Illuminate/Foundation/AliasLoader.php:74
   function class_exists: 230 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:249
@@ -186,13 +186,11 @@ standard:
   function copy: 9 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:351
   function count_chars: 5 files, first vendor/brick/math/src/BigInteger.php:175
   function crc32: 1 file, first vendor/league/flysystem/src/UrlGeneration/ShardedPrefixPublicUrlGenerator.php:35
-  function current: 16 files, first vendor/egulias/email-validator/src/Result/MultipleErrors.php:38
   function decbin: 1 file, first vendor/ramsey/uuid/src/Rfc4122/VariantTrait.php:81
   function dechex: 16 files, first vendor/guzzlehttp/psr7/src/Rfc3986.php:212
   function decoct: 2 files, first vendor/league/uri-interfaces/IPv4/Converter.php:185
   function dirname: 66 files, first bootstrap/app.php:8
   function dns_get_record: 3 files, first vendor/egulias/email-validator/src/Validation/DNSGetRecordWrapper.php:23
-  function end: 65 files, first vendor/guzzlehttp/guzzle/src/HostIdentity.php:141
   function error_clear_last: 1 file, first vendor/league/flysystem-local/LocalFilesystemAdapter.php:125
   function error_get_last: 11 files, first vendor/guzzlehttp/promises/src/TaskQueue.php:34
   function escapeshellarg: 13 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:367
@@ -295,7 +293,6 @@ standard:
   function is_uploaded_file: 1 file, first vendor/symfony/http-foundation/File/UploadedFile.php:173
   function is_writable: 12 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:547
   function join: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/FirePHPHandler.php:71
-  function key: 24 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:879
   function krsort: 10 files, first vendor/guzzlehttp/guzzle/src/Cookie/CookieJar.php:421
   function ksort: 33 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamTlsSessionCache.php:478
   function lcfirst: 12 files, first vendor/doctrine/inflector/src/Inflector.php:263
@@ -318,7 +315,6 @@ standard:
   function mkdir: 23 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:689
   function move_uploaded_file: 2 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:149
   function natcasesort: 4 files, first vendor/psy/psysh/src/Command/ListCommand/ClassEnumerator.php:113
-  function next: 3 files, first vendor/guzzlehttp/promises/src/EachPromise.php:134
   function nl2br: 1 file, first vendor/symfony/error-handler/Resources/views/exception.html.php:35
   function number_format: 14 files, first vendor/guzzlehttp/guzzle/src/Client.php:1695
   function ob_end_clean: 9 files, first vendor/laravel/framework/src/Illuminate/Console/View/Components/Component.php:62
@@ -347,7 +343,6 @@ standard:
   function pfsockopen: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SocketHandler.php:245
   function phpversion: 6 files, first vendor/laravel/framework/src/Illuminate/Cache/RedisStore.php:501
   function pow: 4 files, first vendor/nesbot/carbon/src/Carbon/Traits/Rounding.php:135
-  function prev: 1 file, first vendor/symfony/http-kernel/DataCollector/ConfigDataCollector.php:295
   function print_r: 5 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/ConfigShowCommand.php:126
   function printf: 1 file, first vendor/psy/psysh/src/Shell.php:2416
   function proc_close: 10 files, first vendor/laravel/prompts/src/Terminal.php:133
@@ -365,7 +360,6 @@ standard:
   function realpath: 42 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamTlsSessionCache.php:485
   function rename: 16 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:148
   function request_parse_body: 1 file, first vendor/symfony/http-foundation/Request.php:370
-  function reset: 29 files, first vendor/guzzlehttp/promises/src/EachPromise.php:130
   function rewind: 17 files, first vendor/laravel/framework/src/Illuminate/Filesystem/LockableFile.php:118
   function rewinddir: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:346
   function rmdir: 11 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:796

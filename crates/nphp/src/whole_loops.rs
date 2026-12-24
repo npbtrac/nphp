@@ -126,6 +126,7 @@ fn find_slot_effect(
         | CodeInstruction::ReturnValue { .. }
         | CodeInstruction::ReturnFromFile { .. }
         | CodeInstruction::StopUnmatched { .. }
+        | CodeInstruction::RefuseReference { .. }
         | CodeInstruction::SilenceEnd { .. }
         | CodeInstruction::CheckName { .. }
         | CodeInstruction::StopName { .. }
@@ -176,6 +177,30 @@ fn find_slot_effect(
         CodeInstruction::UnsetSlot { variable_slot, .. }
         | CodeInstruction::StepSlot { variable_slot, .. } => vec![variable_slot],
         CodeInstruction::SilenceStart { saved_slot } => vec![saved_slot],
+        CodeInstruction::UsePointer {
+            target_slot,
+            source_operand,
+            pointer_use,
+            ..
+        } => match source_operand {
+            ValueOperand::SlotValue(array_slot) if pointer_use.is_moving() => {
+                vec![target_slot, array_slot]
+            }
+            _ => vec![target_slot],
+        },
+        CodeInstruction::StartWalk { list_slot, .. } => vec![list_slot, list_slot + 1],
+        CodeInstruction::WalkNext {
+            list_slot,
+            value_slot,
+            key_slot,
+            ..
+        } => {
+            let mut written_slots = vec![list_slot + 1, value_slot];
+            if key_slot != NO_RESULT_SLOT {
+                written_slots.push(key_slot);
+            }
+            written_slots
+        }
         CodeInstruction::StepInto {
             target_slot,
             variable_slot,

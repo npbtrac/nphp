@@ -51,7 +51,7 @@ use crate::value_cells::{
     write_failure, write_stop,
 };
 use crate::value_rules::{
-    ArgumentSpot, CALLABLE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, SIZE_FUNCTION, count_items,
+    ArgumentSpot, CALLABLE_FUNCTION, PointerUse, CONSTANT_FUNCTION, COUNT_FUNCTION, SIZE_FUNCTION, count_items,
     refuse_array_argument, CallFailure, DEFINE_FUNCTION,
     CONFIG_VALUE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, EXIT_FUNCTION, ExitRequest,
     convert_exit_argument, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
@@ -817,6 +817,33 @@ unsafe fn resolve_own_call(
             }
             call_state.argument_cells = bound_items[0] as u64;
             call_state.argument_count = bound_items[1] as u64;
+        }
+        function_number if let Some(pointer_use) = PointerUse::find_use(function_number) => {
+            // A call of the script's own is compiled another way: this one
+            // is by `call_user_func`, which gives a copy.
+            if pointer_use.is_moving() {
+                crate::value_cells::keep_message(E_WARNING, |message_writer| {
+                    pointer_use.write_value_warning(message_writer)
+                });
+            }
+            // Safety: check_own_count gives it 1 value; the array stays
+            // the cell's, and one use more is this function's.
+            unsafe {
+                if crate::value_cells::read_tag(argument_cells) != ARRAY_TAG {
+                    return crate::pointer_uses::refuse_pointer_value(
+                        pointer_use,
+                        &*(argument_cells as *const crate::array_items::ItemValue),
+                    );
+                }
+                let mut own_array =
+                    crate::array_blocks::ArrayView::from_address((*argument_cells).cell_payload).share_array();
+                if let Err(array_failure) = own_array.move_pointer(pointer_use) {
+                    return crate::value_cells::write_failure(array_failure.into());
+                }
+                let pointed_cell =
+                    crate::pointer_uses::read_pointed_item(own_array.find_view(), pointer_use).into_cell();
+                give_value(call_state, pointed_cell.cell_payload, pointed_cell.cell_tag as u8);
+            }
         }
         COUNT_FUNCTION | SIZE_FUNCTION => {
             // Safety: check_own_count gives `count` 1 or 2 values.
@@ -2119,6 +2146,16 @@ unsafe fn find_looked_function(
         |bare_name| unsafe { find_switched_function(bare_name, function_table, switch_base) },
         notice_list,
     )
+    .and_then(|found_number| {
+        match found_number.and_then(PointerUse::find_use) {
+            Some(pointer_use)
+                if find_kind == FindKind::VariableCall && pointer_use.is_moving() =>
+            {
+                Err(pointer_use.refuse_dynamic_call())
+            }
+            _ => Ok(found_number),
+        }
+    })
     .map_err(|function_failure| {
         let message_length = write_function_failure(function_failure);
         match function_failure {

@@ -1,4 +1,4 @@
-Missing in nphp: 498 functions, 53 classes, 181 constants, 2 settings
+Missing in nphp: 492 functions, 53 classes, 181 constants, 2 settings
 Core:
   function class_alias: 36 files, first wp-includes/Requests/src/Autoload.php:181
   function class_exists: 173 files, first wp-admin/includes/ajax-actions.php:1611
@@ -129,13 +129,11 @@ standard:
   function count_chars: 1 file, first wp-includes/class-wp-text-diff-renderer-table.php:500
   function crc32: 2 files, first wp-admin/includes/class-pclzip.php:2688
   function crypt: 1 file, first wp-includes/class-phpass.php:225
-  function current: 17 files, first wp-admin/includes/ajax-actions.php:1796
   function decbin: 2 files, first wp-includes/ID3/getid3.lib.php:205
   function dechex: 12 files, first wp-content/themes/twentynineteen/inc/helper-functions.php:165
   function decoct: 3 files, first wp-admin/includes/class-ftp.php:316
   function dir: 2 files, first wp-admin/includes/class-wp-filesystem-direct.php:665
   function dirname: 78 files, first wp-admin/admin-ajax.php:22
-  function end: 21 files, first wp-admin/includes/revision.php:312
   function error_get_last: 8 files, first wp-admin/admin-header.php:222
   function escapeshellarg: 5 files, first wp-admin/includes/class-wp-filesystem-ssh2.php:397
   function escapeshellcmd: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1933
@@ -221,7 +219,6 @@ standard:
   function is_writable: 15 files, first wp-admin/includes/class-wp-filesystem-direct.php:495
   function is_writeable: 1 file, first wp-admin/includes/class-pclzip.php:3755
   function join: 5 files, first wp-admin/includes/deprecated.php:266
-  function key: 14 files, first wp-admin/includes/ajax-actions.php:1709
   function krsort: 1 file, first wp-includes/functions.php:4967
   function ksort: 29 files, first wp-admin/includes/class-wp-screen.php:582
   function lcfirst: 1 file, first wp-includes/interactivity-api/class-wp-interactivity-api.php:1000
@@ -238,7 +235,6 @@ standard:
   function move_uploaded_file: 2 files, first wp-admin/includes/file.php:1021
   function natcasesort: 1 file, first wp-admin/includes/template.php:737
   function natsort: 1 file, first wp-admin/includes/class-wp-site-icon.php:161
-  function next: 6 files, first wp-admin/includes/class-pclzip.php:1799
   function number_format: 11 files, first wp-admin/includes/dashboard.php:1677
   function ob_clean: 2 files, first wp-admin/includes/plugin.php:2537
   function ob_end_clean: 14 files, first wp-admin/includes/ajax-actions.php:2471
@@ -263,7 +259,6 @@ standard:
   function phpversion: 3 files, first wp-admin/includes/class-wp-debug-data.php:659
   function popen: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1941
   function pow: 4 files, first wp-includes/ID3/getid3.lib.php:240
-  function prev: 4 files, first wp-admin/includes/revision.php:314
   function print_r: 1 file, first wp-includes/PHPMailer/POP3.php:440
   function printf: 246 files, first wp-activate.php:149
   function quoted_printable_decode: 1 file, first wp-mail.php:204
@@ -275,7 +270,6 @@ standard:
   function readfile: 2 files, first wp-includes/ms-files.php:99
   function realpath: 21 files, first wp-admin/includes/class-file-upload-upgrader.php:135
   function rename: 4 files, first wp-admin/includes/class-pclzip.php:5659
-  function reset: 59 files, first wp-admin/includes/ajax-actions.php:1581
   function rewind: 3 files, first wp-admin/includes/class-pclzip.php:2202
   function rmdir: 2 files, first wp-admin/includes/class-wp-filesystem-direct.php:414
   function round: 36 files, first wp-admin/includes/class-wp-debug-data.php:506
