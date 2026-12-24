@@ -4569,11 +4569,13 @@ impl BlockCompiler {
         };
         // `call_user_func` converts values as a file without `strict_types`
         // does, whatever the script's says, and an error of a type names no
-        // place it was called in.
-        if self.count_checked_parameters(inline_body.function_index) != 0 {
+        // place it was called in: no value may need a check.
+        let argument_places = called_function.place_arguments(value_items.len(), name_items);
+        if self.count_checked_parameters(inline_body.function_index) != 0
+            && !self.are_surely_fitting(inline_body, (value_items, &argument_places))
+        {
             return false;
         }
-        let argument_places = called_function.place_arguments(value_items.len(), name_items);
         if !called_function.is_on_from_start
             || !argument_places.is_complete()
             || !inline_body.has_defaults_for(&argument_places)
@@ -4610,6 +4612,46 @@ impl BlockCompiler {
             Some(Box::new(user_call)),
         );
         true
+    }
+
+    /// Whether each parameter with a type surely gets a value of it from
+    /// these values of a call, or from its default value.
+    fn are_surely_fitting(
+        &self,
+        inline_body: &InlineBody,
+        (value_items, argument_places): (&[ScriptExpression], &ArgumentPlaces),
+    ) -> bool {
+        if value_items.iter().any(is_changing_variables) {
+            return false;
+        }
+        (0..inline_body.parameter_count as usize).all(|parameter_index| {
+            let Some(type_set) =
+                self.find_checked_type((inline_body.function_index, parameter_index))
+            else {
+                return true;
+            };
+            let given_value = argument_places
+                .position_items
+                .iter()
+                .position(|&position_index| position_index as usize == parameter_index)
+                .and_then(|value_index| value_items.get(value_index));
+            let value_types = match given_value {
+                Some(ScriptExpression::ConstantValue(script_constant)) => {
+                    TypeSet::find_value_type(view_constant(script_constant))
+                }
+                Some(&ScriptExpression::VariableRead { variable_slot, .. }) => {
+                    self.known_types.find_slot_types(variable_slot as u32)
+                }
+                Some(_) => TypeSet::MIXED_TYPE,
+                None => match inline_body.default_items.get(parameter_index) {
+                    Some(&InlineDefault::WrittenValue(default_operand)) => {
+                        self.find_operand_types(default_operand)
+                    }
+                    _ => TypeSet::MIXED_TYPE,
+                },
+            };
+            type_set.has_types(value_types)
+        })
     }
 
     /// The calls of the functions that the call by name found in
