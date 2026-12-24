@@ -2837,6 +2837,7 @@ impl ArrayValue {
     }
 
     /// Writes an element, new or not.
+    #[cfg(not(nphp_runtime))]
     #[inline(always)]
     pub fn set_item(
         &mut self,
@@ -2876,6 +2877,90 @@ impl ArrayValue {
         };
         self.insert_item(array_key, key_text, item_value)
             .map(|_| ())
+    }
+
+    /// [`Self::set_item`] in a compiled program's runtime, where the
+    /// search and the writing of a string key are functions of their own
+    /// ([`Self::write_own_text`], [`Self::add_own_text`]): in every
+    /// caller's own code they made a program that carries `eval` or
+    /// `include` 18 KB larger, memory it holds while it runs.
+    #[cfg(nphp_runtime)]
+    #[inline(always)]
+    pub fn set_item(
+        &mut self,
+        array_key: ArrayKey<'_>,
+        create_text: impl FnOnce() -> Option<KeyText>,
+        item_value: ItemValue,
+    ) -> Result<(), ArrayFailure> {
+        let item_value = match array_key {
+            ArrayKey::TextKey(key_bytes) => match self.write_own_text(key_bytes, item_value) {
+                Ok(()) => return Ok(()),
+                Err((Some(missed_key), item_value)) => {
+                    let key_text = create_text().ok_or(ArrayFailure::MemoryShortage)?;
+                    // Safety: what the search just gave, of this array,
+                    // with nothing of it changed since.
+                    return unsafe {
+                        self.add_own_text(array_key, missed_key, key_text, item_value)
+                    };
+                }
+                Err((None, item_value)) => item_value,
+            },
+            ArrayKey::WholeNumber(_) => item_value,
+        };
+        if let Some(place_index) = self.find_view().find_key_place(array_key) {
+            return self.replace_item(place_index, item_value);
+        }
+        let key_text = match array_key {
+            ArrayKey::TextKey(_) => create_text(),
+            ArrayKey::WholeNumber(_) => None,
+        };
+        self.insert_item(array_key, key_text, item_value)
+            .map(|_| ())
+    }
+
+    /// Writes over the element of a string key in a table nothing else
+    /// uses ([`Self::search_own_text`]). The value back when it is not
+    /// written: with what the search knows of the key when the table has
+    /// no such key, with `None` for any other array.
+    #[cfg(nphp_runtime)]
+    #[inline(never)]
+    fn write_own_text(
+        &mut self,
+        key_bytes: &[u8],
+        item_value: ItemValue,
+    ) -> Result<(), (Option<MissedKey>, ItemValue)> {
+        match self.search_own_text(key_bytes) {
+            Some(Ok(item_address)) => {
+                // Safety: the element of an array of the caller's own.
+                unsafe { (*item_address.as_ptr()).write_over(item_value) };
+                Ok(())
+            }
+            Some(Err(missed_key)) => Err((Some(missed_key), item_value)),
+            None => Err((None, item_value)),
+        }
+    }
+
+    /// Adds the element of a string key [`Self::write_own_text`] did not
+    /// find: where the table has room for it, or with more room made.
+    ///
+    /// # Safety
+    /// As [`Self::add_missed_text`].
+    #[cfg(nphp_runtime)]
+    #[inline(never)]
+    unsafe fn add_own_text(
+        &mut self,
+        array_key: ArrayKey<'_>,
+        missed_key: MissedKey,
+        key_text: KeyText,
+        item_value: ItemValue,
+    ) -> Result<(), ArrayFailure> {
+        // Safety: the caller's promise.
+        match unsafe { self.add_missed_text(missed_key, key_text, item_value) } {
+            Ok(_) => Ok(()),
+            Err((key_text, item_value)) => self
+                .insert_item(array_key, Some(key_text), item_value)
+                .map(|_| ()),
+        }
     }
 
     /// Writes over the element at a place that has one.

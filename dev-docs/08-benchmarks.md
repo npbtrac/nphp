@@ -1827,14 +1827,34 @@ The small parts, the same way (the peak, not the array's own):
   by their least run (9.1 against 8.9 ms, 45.8 against 44.7 ms, 65.8
   against 64.5 ms, 20.7 against 20.7 ms). The whole script takes 1.8%
   less interpreted and 1.1% less compiled.
-- **A compiled program's file is 1.3 KiB larger** (231.4 KiB for a
-  loop of numbers) and asks for 2.0 KiB more address space (379.4
+- **A compiled program's file is 0.5 KiB larger** (230.7 KiB for a
+  loop of numbers) and asks for 1.2 KiB more address space (378.6
   KiB): the heap's code and its 68 lists, the removal of a string key
-  and the 32 recent places. **One that carries `eval` is 57 KiB
-  larger** (2,033 KiB): its copy of the interpreter has the search of
-  a large table beside the one of a small table in each step that
-  reads or writes an element (17 KiB in `run_item_quickly` alone).
-  `compiler_mode_test` holds both sizes.
+  and the 32 recent places. **One that carries `eval` or `include` is
+  38 KiB larger** (2,014 KiB): the searches of a large table, the
+  removal of a string key, and a string's block counted with no second
+  count, which the build copies into more of the front end's code. It
+  was 57 KiB: the writing of a string key was copied whole into each
+  step that writes an element (`run_item_quickly` had 42 KiB where
+  `main` has 24). In a compiled program's pieces it is now two
+  functions of its own (`write_own_text`, `add_own_text`; 28 KiB),
+  as the search of a string key already was; interpreter mode's own
+  code is the same, byte for byte, so its profile and its times stand,
+  and the compiled times above did not move (7 rounds in turn, one
+  build against the other). `compiler_mode_test` holds the sizes.
+- **The compiled `script-epic-12-include.php` holds 64 KiB more**
+  (1,788 KiB against 1,720 KiB on `main`), and `script-epic-15.php`
+  36 KiB more (1,308 against 1,272 KiB). None of it is the heap: of
+  the piece a program carries for `eval` and `include`, 896 KiB are in
+  memory where 832 KiB were, and Linux reads a program's code in
+  steps of 64 KiB, so the code this improvement adds there reaches
+  one step more. Here that is 10.4% of what PHP 8.5.14 holds (17,132
+  KiB) against a limit of 10%, where `main` is at 10.04%; in CI's
+  image, where PHP holds about 24,700 KiB, it is 7.2%. On the commit
+  this improvement started from the same change left that script 60
+  KiB below (1,568 against 1,628 KiB), so which side of a step the
+  code falls on decides it. **Still to do:** the code of that piece
+  that a script with `include` runs, laid out to fit in fewer steps.
 - The header's byte `key_marks` now has a table's two marks in its
   low bits and, for a list, the room PHP has for it (story 3's) in
   the six bits above them, where story 3 had it from the second bit.

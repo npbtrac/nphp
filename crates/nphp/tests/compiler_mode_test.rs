@@ -877,11 +877,14 @@ fn keep_eval_program() {
     assert_eq!(String::from_utf8_lossy(&run_output.stdout), "ok");
     assert!(
         // 1,976 KiB after epic 18, story 4: the piece for `eval` is
-        // 1,492 KiB of it. Improvement 18.3 adds 57 KiB (2,033 KiB in
-        // all): the search of a large table beside the one of a small
-        // table, in each step of the interpreter that reads or writes
-        // an element (17 KiB in `run_item_quickly` alone).
-        program_size < 2_048 * 1024,
+        // 1,492 KiB of it. Improvement 18.3 adds 38 KiB (2,014 KiB in
+        // all): the searches of a large table, the removal of a string
+        // key, and a string's block counted with no second count, which
+        // the build copies into more of the front end's code. The
+        // writing of a string key is a function of its own here
+        // (`ArrayValue::write_own_text`): in each step that writes an
+        // element it was 19 KiB more.
+        program_size < 2_030 * 1024,
         "the file is {program_size} bytes"
     );
 }
@@ -957,9 +960,9 @@ fn keep_small_program() {
         // of which this script runs none. Improvement 18.3 adds a heap
         // with four sizes of blocks for each doubling that gives the
         // pages of large blocks back, and a table's own removal of a
-        // string key and search past its 32 recent places (1.3 KB;
-        // 231.4 KB in all), of which this script runs none.
-        program_bytes.len() < 232 * 1024,
+        // string key and search past its 32 recent places (0.5 KB;
+        // 230.7 KB in all), of which this script runs none.
+        program_bytes.len() < 231 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -1005,11 +1008,11 @@ fn keep_small_program() {
         // the rounds before it, then 2.8 KB; 374.4 KB in all): address
         // space again, of pages this script never reads. Epic 18, story
         // 4 adds its code named above (377.4 KB in all), the same way.
-        // Improvement 18.3 adds its code named above (1.3 KB) and, in
+        // Improvement 18.3 adds its code named above (0.5 KB) and, in
         // the program's fixed memory, the heap's 68 lists of free
         // blocks where it had 16 and the 32 recent places of large
-        // tables (0.7 KB; 379.4 KB in all).
-        memory_total < 380 * 1024,
+        // tables (0.7 KB; 378.6 KB in all).
+        memory_total < 379 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }
