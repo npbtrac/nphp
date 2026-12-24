@@ -1,0 +1,18 @@
+[package]
+name = "nphp-test-probe"
+description = "An extension only nphp's tests have (dev-docs/10-extensions.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "nphp_test_probe"
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+nphp-extension = { path = "../../nphp-extension" }
