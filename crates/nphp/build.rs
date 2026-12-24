@@ -9,7 +9,9 @@
 //! `--cfg nphp_runtime`), then linked by `ld` at its
 //! address, and turned into the bytes nphp copies into a program
 //! (`<piece>.bin` in OUT_DIR). The addresses of their routines go to
-//! `native_runtime_symbols.rs`, which nphp includes.
+//! `native_runtime_symbols.rs`, which nphp includes. The pieces that only
+//! some programs carry are in two parts, mapped apart: what the measured
+//! scripts run, and the rest (`create_linker_script`).
 //!
 //! It needs `ld`, `objcopy` and `nm` (binutils, which a Linux machine
 //! that builds Rust has).
@@ -65,11 +67,12 @@ fn main() {
     }
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let mut symbol_text = String::from("// Written by build.rs.\n");
-    for (piece_name, piece_address, module_names) in [
+    for (piece_name, piece_address, module_names, is_in_parts) in [
         (
             "native_runtime",
             native_layout::RUNTIME_ADDRESS,
             &["site_places", "stop_reports"][..],
+            false,
         ),
         (
             "names_runtime",
@@ -80,20 +83,23 @@ fn main() {
                 "named_arguments",
                 "constant_names",
             ][..],
+            true,
         ),
         (
             "types_runtime",
             native_layout::TYPES_RUNTIME_ADDRESS,
             &["type_checks"][..],
+            true,
         ),
         (
             "eval_runtime",
             native_layout::EVAL_RUNTIME_ADDRESS,
             &["eval_glue"][..],
+            true,
         ),
     ] {
         build_runtime_piece(
-            (piece_name, piece_address, module_names),
+            (piece_name, piece_address, module_names, is_in_parts),
             &output_folder,
             &mut symbol_text,
         );
@@ -105,9 +111,10 @@ fn main() {
 /// Builds one piece of the runtime, `runtime/<piece_name>.rs` (whose
 /// routines are in it and in `runtime/<module_name>.rs` for each of
 /// `module_names`), linked at `piece_address`, into `<piece_name>.bin`;
-/// adds its routines' addresses to `symbol_text`.
+/// adds its routines' addresses to `symbol_text`, and for one in parts
+/// (`is_in_parts`) where the first ends and the second starts.
 fn build_runtime_piece(
-    (piece_name, piece_address, module_names): (&str, u64, &[&str]),
+    (piece_name, piece_address, module_names, is_in_parts): (&str, u64, &[&str], bool),
     output_folder: &Path,
     symbol_text: &mut String,
 ) {
@@ -142,7 +149,7 @@ fn build_runtime_piece(
     let script_path = output_folder.join(format!("{piece_name}.ld"));
     std::fs::write(
         &script_path,
-        create_linker_script(&exported_names[0], piece_address, &used_text),
+        create_linker_script(&exported_names[0], piece_address, &used_text, is_in_parts),
     )
     .expect("OUT_DIR is writable");
     let linked_path = output_folder.join(format!("{piece_name}.elf"));
@@ -170,8 +177,22 @@ fn build_runtime_piece(
             .arg(&linked_path)
             .arg(&image_path),
     );
-    add_symbol_lines(&linked_path, &exported_names, symbol_text);
+    add_symbol_lines(&linked_path, &exported_names, "ADDRESS", symbol_text);
+    if is_in_parts {
+        let part_names = [USED_END_NAME, RARE_START_NAME].map(String::from);
+        add_symbol_lines(
+            &linked_path,
+            &part_names,
+            &piece_name.to_uppercase(),
+            symbol_text,
+        );
+    }
 }
+
+/// In the linker's script: where the first part of a piece ends, and where
+/// its second starts.
+const USED_END_NAME: &str = "nphp_used_end";
+const RARE_START_NAME: &str = "nphp_rare_start";
 
 /// Everything at `piece_address`, in one piece read and run: the
 /// constant data, then the code. The runtime has no data it writes (its
@@ -187,11 +208,37 @@ fn build_runtime_piece(
 /// processor's unit of code: otherwise where each starts, and with it its
 /// time, changes with the constants and the functions before it (compiled
 /// `string-joins` took 1% more).
-fn create_linker_script(entry_name: &str, piece_address: u64, used_text: &str) -> String {
-    let used_sections: String = list_used_functions(used_text)
-        // One marked cold is in a section of another name.
-        .map(|symbol_name| format!("*(.text.{symbol_name} .text.unlikely.{symbol_name}) "))
-        .collect();
+///
+/// The functions the list has after its line `# rare`, which no measured
+/// script runs, come after those, with those no script of comparison/
+/// runs: 0.9 of the 1.4 MiB of the piece for `eval`. In a piece
+/// `is_in_parts` they are a part of their own, which a program maps apart:
+/// some machines hold the whole of what is mapped once a page of it is
+/// used. A page is left out between the two parts, as Linux joins two maps
+/// of a file that go on from each other.
+fn create_linker_script(
+    entry_name: &str,
+    piece_address: u64,
+    used_text: &str,
+    is_in_parts: bool,
+) -> String {
+    let (measured_text, rare_text) = used_text.split_once("\n# rare").unwrap_or((used_text, ""));
+    let list_sections = |list_text: &str| -> String {
+        list_used_functions(list_text)
+            // One marked cold is in a section of another name.
+            .map(|symbol_name| format!("*(.text.{symbol_name} .text.unlikely.{symbol_name}) "))
+            .collect()
+    };
+    let used_sections = list_sections(measured_text);
+    // The end of the mark's own line isn't a name.
+    let rare_sections = list_sections(rare_text.split_once('\n').map_or("", |(_, rest)| rest));
+    // In the piece every program carries, the rare functions take less room:
+    // two of them may share a 64-byte line.
+    let (part_gap, rare_alignment) = if is_in_parts {
+        ("ALIGN(4096) + 4096", 64)
+    } else {
+        ("ALIGN(64)", 32)
+    };
     let used_values: String = list_used_functions(used_text)
         .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
         .collect();
@@ -201,6 +248,10 @@ SECTIONS {{
   . = {piece_address:#x};
   .rodata : {{ {used_values}*(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
   .used_text ALIGN(4096) : SUBALIGN(64) {{ {used_sections}}}
+  {USED_END_NAME} = .;
+  . = {part_gap};
+  {RARE_START_NAME} = .;
+  .rare_text : SUBALIGN({rare_alignment}) {{ {rare_sections}}}
   .text : {{ *(.text .text.*) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
@@ -220,9 +271,14 @@ fn list_exported_names(source_path: &str) -> Vec<String> {
         .collect()
 }
 
-/// `pub const NPHP_..._ADDRESS: u64 = ...;` for each exported routine
-/// of a piece.
-fn add_symbol_lines(linked_path: &Path, exported_names: &[String], file_text: &mut String) {
+/// `pub const NPHP_..._<name_end>: u64 = ...;` for each exported routine
+/// of a piece, or another symbol of it.
+fn add_symbol_lines(
+    linked_path: &Path,
+    exported_names: &[String],
+    name_end: &str,
+    file_text: &mut String,
+) {
     let symbol_output = Command::new("nm")
         .arg(linked_path)
         .output()
@@ -239,7 +295,7 @@ fn add_symbol_lines(linked_path: &Path, exported_names: &[String], file_text: &m
             })
             .unwrap_or_else(|| panic!("the runtime exports {exported_name}"));
         file_text.push_str(&format!(
-            "pub const {}_ADDRESS: u64 = 0x{symbol_address};\n",
+            "pub const {}_{name_end}: u64 = 0x{symbol_address};\n",
             exported_name.to_uppercase()
         ));
     }

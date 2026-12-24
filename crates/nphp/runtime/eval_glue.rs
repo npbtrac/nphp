@@ -1199,8 +1199,18 @@ fn write_begun_report(fatal_report: &FatalReport) -> u64 {
         &mut head_text,
     );
     // The head ends with "Stack trace:\n#0 {main}\n"; the tail follows.
-    let (head_part, tail_part) = match head_text.find("#0 {main}\n") {
-        Some(main_offset) => (&head_text[..main_offset], &head_text[main_offset + 10..]),
+    // Looked for byte by byte: Rust's own search for a string would come to
+    // this piece for it.
+    let main_line = b"#0 {main}\n";
+    let main_offset = head_text
+        .as_bytes()
+        .windows(main_line.len())
+        .position(|head_bytes| head_bytes == main_line);
+    let (head_part, tail_part) = match main_offset {
+        Some(main_offset) => (
+            &head_text[..main_offset],
+            &head_text[main_offset + main_line.len()..],
+        ),
         None => (head_text.as_str(), ""),
     };
     let mut report_bytes = Vec::new();

@@ -114,7 +114,8 @@ use native_runtime_symbols::{
     NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
     NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_MARK_USER_CALL_ADDRESS,
     NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS,
-    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
+    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_RARE_START_EVAL_RUNTIME,
+    NPHP_RARE_START_NAMES_RUNTIME, NPHP_RARE_START_TYPES_RUNTIME, NPHP_READ_ARGUMENT_ADDRESS,
     NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
     NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
     NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS,
@@ -125,6 +126,7 @@ use native_runtime_symbols::{
     NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS,
     NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
     NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS,
+    NPHP_USED_END_EVAL_RUNTIME, NPHP_USED_END_NAMES_RUNTIME, NPHP_USED_END_TYPES_RUNTIME,
     NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_TURNS_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
     NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
     NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
@@ -717,8 +719,9 @@ const MAX_CODE_SIZE: u64 = CODE_END_ADDRESS - CODE_ADDRESS;
 const ELF_HEADER_SIZE: u32 = 64;
 const PROGRAM_HEADER_SIZE: u32 = 56;
 /// The program headers: the runtime, code and constant data; the
-/// memory; the stack; then each piece of the runtime the program uses.
-const MAX_PROGRAM_HEADERS: u32 = 3 + RUNTIME_PIECE_COUNT as u32;
+/// memory; the stack; then the two parts of each piece of the runtime the
+/// program uses.
+const MAX_PROGRAM_HEADERS: u32 = 3 + 2 * RUNTIME_PIECE_COUNT as u32;
 /// The pieces of the runtime that only some programs carry: for names,
 /// for types and for `eval`.
 const RUNTIME_PIECE_COUNT: usize = 3;
@@ -10901,8 +10904,8 @@ fn find_tag_field(slot_base: u32, slot_index: u32) -> u32 {
 
 /// The ELF file: its header, three program headers (the runtime, code
 /// and constant data, read and run; the memory, read and write, all
-/// zeros; a stack that can't run code), the runtime, the code, the
-/// constant data.
+/// zeros; a stack that can't run code) and two for each piece of the
+/// runtime it uses, the runtime, the code, the constant data, the pieces.
 fn write_elf_file(
     code_bytes: &[u8],
     constant_bytes: &[u8],
@@ -10912,24 +10915,50 @@ fn write_elf_file(
     let code_file_offset = find_code_file_offset();
     let file_size = code_file_offset + code_bytes.len() as u64 + constant_bytes.len() as u64;
     // Each piece of the runtime it uses: on a page of its own after the
-    // constant data.
+    // constant data. Then the piece's other part, which no measured script
+    // runs: mapped apart, it takes memory only once the program runs some
+    // of it, on a machine that holds the whole of what is mapped too.
     let mut piece_file_offset = file_size;
     let piece_items: Vec<(u64, &[u8], u64)> = [
-        (NAMES_RUNTIME_BYTES, NAMES_RUNTIME_ADDRESS),
-        (TYPES_RUNTIME_BYTES, TYPES_RUNTIME_ADDRESS),
-        (EVAL_RUNTIME_BYTES, EVAL_RUNTIME_ADDRESS),
+        (
+            NAMES_RUNTIME_BYTES,
+            NAMES_RUNTIME_ADDRESS,
+            [NPHP_USED_END_NAMES_RUNTIME, NPHP_RARE_START_NAMES_RUNTIME],
+        ),
+        (
+            TYPES_RUNTIME_BYTES,
+            TYPES_RUNTIME_ADDRESS,
+            [NPHP_USED_END_TYPES_RUNTIME, NPHP_RARE_START_TYPES_RUNTIME],
+        ),
+        (
+            EVAL_RUNTIME_BYTES,
+            EVAL_RUNTIME_ADDRESS,
+            [NPHP_USED_END_EVAL_RUNTIME, NPHP_RARE_START_EVAL_RUNTIME],
+        ),
     ]
     .into_iter()
     .zip(is_piece_used)
     .filter(|&(_, is_used)| is_used)
-    .map(|((piece_bytes, piece_address), _)| {
+    .flat_map(
+        |((piece_bytes, piece_address, [used_end, rare_start]), _)| {
+            let rare_offset = (rare_start - piece_address) as usize;
+            [
+                (
+                    &piece_bytes[..(used_end - piece_address) as usize],
+                    piece_address,
+                ),
+                (&piece_bytes[rare_offset..], rare_start),
+            ]
+        },
+    )
+    .map(|(piece_bytes, piece_address)| {
         let start_offset = piece_file_offset.next_multiple_of(0x1000);
         piece_file_offset = start_offset + piece_bytes.len() as u64;
         (start_offset, piece_bytes, piece_address)
     })
     .collect();
     let program_header_count =
-        MAX_PROGRAM_HEADERS - (RUNTIME_PIECE_COUNT - piece_items.len()) as u32;
+        MAX_PROGRAM_HEADERS - (2 * RUNTIME_PIECE_COUNT - piece_items.len()) as u32;
     let mut file_bytes = Vec::with_capacity(file_size as usize);
     // e_ident: magic, 64-bit, little-endian, version 1, System V.
     file_bytes.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);

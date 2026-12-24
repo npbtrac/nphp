@@ -13537,8 +13537,14 @@ impl<'run> ScriptInterpreter<'run> {
                 .map(|(call_file, call_line)| (call_file.as_str(), *call_line)),
         );
         if has_place_mark {
-            // The mark stands for the line too.
-            error_message = error_message.replace(&format!("{place_mark} on line 0"), &place_mark);
+            // The mark stands for the line too. A search for a string would
+            // bring Rust's own for one to the runtime's piece.
+            let mark_index = error_message
+                .bytes()
+                .position(|message_byte| message_byte == CALL_PLACE_MARK);
+            if let Some(mark_index) = mark_index {
+                error_message.drain(mark_index + 1..mark_index + 1 + " on line 0".len());
+            }
         }
         (error_message, has_place_mark)
     }
