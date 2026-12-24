@@ -535,29 +535,34 @@ What improvement 16.1 changed, in the parts of epic 16 (10 rounds before,
 
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
-Measured on Dec 24, 2026 with `compare_parts.py`, 10 rounds, on the
+Measured on Dec 24, 2026 with `compare_parts.py`, 5 rounds, on the
 i5-10400, against PHP 8.5.14, nphp run from a copy outside `target/`.
-Every part meets the memory goals. `float-functions` misses both time
-goals, and `number-bases`, `whole-division` (by less than its runs
-differ) and the whole script the compiled one.
+Every part and both scripts meet the four goals.
 
-| Part | PHP | Interpreter mode | Compiler mode | Goals |
-|---|---|---|---|---|
-| `intdiv`, `abs` (`whole-division.php`) | 142 ms, 16,902 KiB | 53.6 ms (37.7%), 2,140 KiB (12.7%) | 36.2 ms (**25.4%**), 136 KiB (0.8%) | compiled time at the edge |
-| `round`, `floor`, `ceil`, `sqrt` (`number-rounding.php`) | 382 ms, 16,970 KiB | 147 ms (38.5%), 2,168 KiB (12.8%) | 86.4 ms (22.6%), 304 KiB (1.8%) | compiled time at the edge |
-| `min`, `max` (`least-greatest.php`) | 229 ms, 16,942 KiB | 106 ms (46.3%), 2,234 KiB (13.2%) | 46.0 ms (20.1%), 228 KiB (1.3%) | met |
-| `exp`, `log`, `pow`, `fmod`, `hypot` (`float-functions.php`) | 334 ms, 17,128 KiB | 184 ms (**55.2%**), 2,350 KiB (13.7%) | 127 ms (**37.9%**), 300 KiB (1.8%) | both times missed |
-| `dechex`, `hexdec`, `base_convert` (`number-bases.php`) | 394 ms, 16,914 KiB | 179 ms (45.5%), 2,282 KiB (13.5%) | 107 ms (**27.3%**), 288 KiB (1.7%) | compiled time missed |
-| `mt_srand`, `mt_rand`, `rand` (`seeded-numbers.php`) | 123 ms, 16,894 KiB | 46.1 ms (37.5%), 2,252 KiB (13.3%) | 29.4 ms (23.9%), 284 KiB (1.7%) | compiled time at the edge |
-| `script-epic-20.php` | 1,623 ms, 17,190 KiB | 772 ms (47.6%), 2,546 KiB (14.8%) | 495 ms (**30.5%**), 384 KiB (2.2%) | interpreted time at the edge, compiled time missed |
-| `script-overall.php` | 3,912 ms, 17,078 KiB | 2,052 ms (**52.5%**), 2,524 KiB (14.8%) | 692 ms (17.7%), 756 KiB (4.4%) | interpreted time missed |
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `intdiv`, `abs` (`whole-division.php`) | 148 ms, 16,940 KiB | 50.5 ms (34.2%), 2,232 KiB (13.2%) | 17.8 ms (12.0%), 128 KiB (0.8%) |
+| `round`, `floor`, `ceil`, `sqrt` (`number-rounding.php`) | 387 ms, 17,016 KiB | 142 ms (36.7%), 2,220 KiB (13.0%) | 51.6 ms (13.3%), 284 KiB (1.7%) |
+| `min`, `max` (`least-greatest.php`) | 228 ms, 17,012 KiB | 111 ms (48.5%), 2,248 KiB (13.2%) | 40.6 ms (17.8%), 216 KiB (1.3%) |
+| `exp`, `log`, `pow`, `fmod`, `hypot` (`float-functions.php`) | 359 ms, 17,116 KiB | 170 ms (47.5%), 2,268 KiB (13.3%) | 78.9 ms (22.0%), 280 KiB (1.6%) |
+| `dechex`, `hexdec`, `base_convert` (`number-bases.php`) | 400 ms, 16,932 KiB | 175 ms (43.7%), 2,344 KiB (13.8%) | 94.4 ms (23.6%), 220 KiB (1.3%) |
+| `mt_srand`, `mt_rand`, `rand` (`seeded-numbers.php`) | 127 ms, 16,912 KiB | 46.9 ms (36.9%), 2,240 KiB (13.2%) | 29.4 ms (23.1%), 280 KiB (1.7%) |
+| `script-epic-20.php` | 1,708 ms, 17,172 KiB | 731 ms (42.8%), 2,544 KiB (14.8%) | 329 ms (19.3%), 324 KiB (1.9%) |
+| `script-overall.php` | 4,112 ms, 17,148 KiB | 1,805 ms (43.9%), 2,676 KiB (15.6%) | 728 ms (17.7%), 756 KiB (4.4%) |
 
-**Compiled `float-functions` can't reach 25% this way.** A C program
-with the same loop and nothing but glibc's own `exp`, `log`, `pow`,
-`log10`, `fmod`, `hypot` and `round`, built with `-O2 -march=native`,
-takes 74 ms, 22% of PHP's time. nphp's own versions of them, which have
-to take glibc's steps to give PHP's last bit, take about as long (75 of
-the 127 ms). The goal is 84 ms.
+What brought them there, with no cache:
+
+- **Compiled**: `slot_types.rs` works out before the program is written
+  what kinds and sizes of values each variable can hold; checks that can
+  only pass are left out, divisions that fit 32 bits use them, and a
+  float goes from one step to the next in a register. `float-functions`
+  went from 127 to 79 ms, `whole-division` from 36 to 18.
+- **Both modes**: digits of bases 2 and 16 are read eight at a time.
+- **Interpreted**: a float function's usual numbers are worked out in
+  its own routine with no nested call (`compute_usual_call`), and a turn
+  that left the loop of numbers for an `echo` comes back to it at a text
+  or a random number with 24 number steps or more after it
+  (`mark_number_loops`): `script-overall.php` went from 55% to 44%.
 
 `php_comparison_test` (3 rounds) gives `script-epic-20.php` 47.1%
 interpreted and 30.3% compiled, and `script-overall.php` 40.2% (2,132 of
@@ -579,11 +584,10 @@ of them meet their goals.
 Ordered by how far each part is from its goal, or by how much it would
 bring to every script.
 
-0. **Epic 20's functions on numbers.** Compiled, `number-bases` is 9 ms
-   from its goal: each call lets go of a string or writes over one, and
-   the memory limit is counted again whenever its length changes.
-   `float-functions` spends most of its time in glibc's steps (above):
-   interpreted, it is 17 ms from its goal.
+0. **Epic 20's functions on numbers.** All goals are met, three of them
+   within 2.5 points: interpreted `least-greatest` and `float-functions`,
+   and compiled `number-bases`, where each call lets go of a string or
+   writes over one.
 0. **Epic 17's parts.** Improvement 17.1 has to be measured on the
    i5-10400 first: by its estimate every part meets the interpreted
    goal, four of them within 5 points (`number-forms`, `value-choices`,
@@ -597,7 +601,8 @@ bring to every script.
    `true` and `false` too would keep them in it. In interpreter mode
    `script-overall.php` runs in the interpreter's own loop of steps,
    where each of epic 17's lines costs a step: its loop is left for the
-   loop of numbers only where a turn starts.
+   loop of numbers only where a turn starts, or at a text or a random
+   number with 24 number steps or more after it.
 1. **Calls that can't be put in their caller.** Since improvement 14.4
    every part of epic 14 meets its goals. Since improvement 14.2 every
    function of up to 16 instructions that calls no other is put in its

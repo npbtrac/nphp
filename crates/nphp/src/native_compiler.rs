@@ -2615,6 +2615,23 @@ impl NativeCompiler<'_> {
                 self.instruction_index = None;
                 continue;
             }
+            // Before the whole form: the number of `constant` or `defined`,
+            // written into its call's slot, has one.
+            if let Some(constant_read) = find_named_constant_read(
+                bytecode_program,
+                instruction_items,
+                self.frame_variable_count,
+                instruction_index,
+            ) && self.unjumped_items[instruction_index + 1]
+                && self.unjumped_items[instruction_index + 2]
+            {
+                self.held_slot = None;
+                self.emit_named_constant_read(
+                    block_index,
+                    constant_read,
+                    copy_labels[instruction_index + 3],
+                );
+            }
             if has_whole_form(code_instruction, whole_slots) {
                 self.whole_slots = whole_slots.clone();
                 self.emit_whole_form(
@@ -2691,20 +2708,6 @@ impl NativeCompiler<'_> {
                     self.emit_place_compare(
                         place_compare,
                         (target_label, copy_labels[instruction_index + 2]),
-                    );
-                }
-                if let Some(constant_read) = find_named_constant_read(
-                    bytecode_program,
-                    instruction_items,
-                    self.frame_variable_count,
-                    instruction_index,
-                ) && self.unjumped_items[instruction_index + 1]
-                    && self.unjumped_items[instruction_index + 2]
-                {
-                    self.emit_named_constant_read(
-                        block_index,
-                        constant_read,
-                        copy_labels[instruction_index + 3],
                     );
                 }
                 self.emit_instruction(
@@ -9336,6 +9339,49 @@ mod native_compiler_tests {
             .collect();
         script_items.sort();
         script_items
+    }
+
+    /// How many times the code of a script calls a routine of the runtime.
+    fn count_routine_calls(source_text: &str, routine_address: u64) -> usize {
+        let mut script_program =
+            crate::script_reader::read_script_source(source_text.as_bytes(), "calls.php")
+                .expect("valid");
+        let program_bytes =
+            super::compile_native_program(&mut script_program, "/", crate::find_start_settings())
+                .expect("compiled");
+        let code_offset = super::find_code_file_offset() as usize;
+        (code_offset..code_offset + CODE_SIZE.get() - 4)
+            .filter(|&call_offset| {
+                let distance_bytes = program_bytes[call_offset + 1..call_offset + 5]
+                    .try_into()
+                    .expect("four bytes");
+                let next_address = super::CODE_ADDRESS + call_offset as u64 + 5;
+                program_bytes[call_offset] == 0xE8
+                    && next_address.wrapping_add_signed(i32::from_le_bytes(distance_bytes).into())
+                        == routine_address
+            })
+            .count()
+    }
+
+    /// `constant` and `defined` of a name in a variable are read with no
+    /// call in both copies of a loop: the ordinary one and the one for
+    /// whole numbers.
+    #[test]
+    fn read_named_constants_in_both_copies() {
+        for (call_text, call_count) in [
+            ("$sum = $sum + constant($name);", 2),
+            ("if (defined($name)) { $sum++; }", 2),
+            ("$sum++;", 0),
+        ] {
+            let source_text = format!(
+                "<?php\ndefine('LIMIT', 3);\n$name = 'LIMIT';\n$sum = 0;\nfor ($i = 0; $i < 9; $i++) {{ {call_text} }}\necho $sum;\n"
+            );
+            assert_eq!(
+                count_routine_calls(&source_text, super::NPHP_READ_CONSTANT_NAMED_ADDRESS),
+                call_count,
+                "{call_text}"
+            );
+        }
     }
 
     /// The count of uses of a block is changed by a plain addition, in

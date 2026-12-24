@@ -870,9 +870,12 @@ What was tried there and left:
   (`$a === 'n' . $b`), part by part with no string made, in interpreter
   mode: 11% fewer instructions in `string-forms`, yet 7 to 14% more time
   (150 against 160 to 172 ms on an Intel Xeon); why was not found;
-- going back into the loop of numbers in the middle of a turn, after a
+- going back into the loop of numbers in the middle of a turn after every
   step it leaves for: each entry costs about what three steps do, and
-  the interpreter's own loop runs a simple step as fast.
+  the interpreter's own loop runs a simple step as fast. Since story 6 of
+  epic 20 (#130) it goes back only where that pays: at a text or a random
+  number with 24 number steps or more after it (`LEAST_STEPS_TO_LEAVE`,
+  `mark_number_loops`).
 
 What makes the first `include` of a file fast (improvement 12.1):
 
