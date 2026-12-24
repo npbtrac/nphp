@@ -25,14 +25,17 @@ use crate::value_cells::{
 };
 use crate::value_rules::{
     MAX_NAMED_VARIABLES, NameFailure, OperationFailure, ValueBuffer, check_special_name,
-    compare_name_bytes, find_filter_places, format_value, hash_name_bytes, is_same_name,
+    NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE, SPECIAL_NAME_FLAG, format_value,
+    hash_name_bytes, is_same_name,
 };
 
 /// The bytes before a name table's entries: how many, the hidden
-/// cell's slot, and the filter of its names (128 bits).
-const TABLE_HEADER_SIZE: usize = 24;
-/// A name table's entry: the name's offset and length, the slot.
-const TABLE_ENTRY_SIZE: usize = 12;
+/// cell's slot, then where its index is, the shift that gives a hash's
+/// place in it and the mask of its places.
+const TABLE_HEADER_SIZE: usize = NAME_TABLE_HEADER_SIZE;
+/// A name table's entry: the name's offset and length, the slot, and the
+/// highest half of the name's hash.
+const TABLE_ENTRY_SIZE: usize = NAME_TABLE_ENTRY_SIZE;
 /// The places of a new hash table; a power of two.
 const FIRST_CAPACITY: u64 = 8;
 
@@ -662,7 +665,7 @@ fn read_table_entry(name_table: *const u8, entry_index: usize) -> (&'static [u8]
     let entry_name = unsafe {
         core::slice::from_raw_parts(
             name_table.add(read_table_number(name_table, entry_offset) as usize),
-            read_table_number(name_table, entry_offset + 4) as usize,
+            (read_table_number(name_table, entry_offset + 4) & !SPECIAL_NAME_FLAG) as usize,
         )
     };
     (entry_name, read_table_number(name_table, entry_offset + 8))
@@ -1004,36 +1007,53 @@ pub(crate) fn find_table_slot(name_bytes: &[u8], name_table: *const u8) -> Optio
     find_hashed_slot(name_bytes, hash_name(name_bytes), name_table)
 }
 
-/// [`find_table_slot`], with the name's hash: the table's filter says at
-/// once that it has none of most names it doesn't have.
+/// The slot of the variable a name table has for `name_bytes`, when the
+/// name is a plain one (`is_plain_name` of the rules): `extract` has
+/// nothing more to check of it.
+pub(crate) fn find_plain_slot(name_bytes: &[u8], name_table: *const u8) -> Option<u32> {
+    let entry_offset = find_hashed_entry(name_bytes, hash_name(name_bytes), name_table)?;
+    (read_table_number(name_table, entry_offset + 4) & SPECIAL_NAME_FLAG == 0)
+        .then(|| read_table_number(name_table, entry_offset + 8))
+}
+
+/// [`find_table_slot`], with the name's hash.
 #[inline(always)]
 fn find_hashed_slot(name_bytes: &[u8], name_hash: u64, name_table: *const u8) -> Option<u32> {
-    // Safety: the filter is the 16 bytes after the table's count and slot.
-    let name_filter = unsafe { core::ptr::read_unaligned(name_table.add(8) as *const u128) };
-    let (first_place, second_place) = find_filter_places(name_hash);
-    if name_filter >> first_place & name_filter >> second_place & 1 == 0 {
-        return None;
-    }
-    let (mut low_index, mut high_index) = (0usize, read_table_number(name_table, 0) as usize);
-    while low_index < high_index {
-        let middle_index = low_index + (high_index - low_index) / 2;
-        let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * middle_index;
-        // Safety: as in [`list_table_variables`].
-        let entry_name = unsafe {
-            core::slice::from_raw_parts(
-                name_table.add(read_table_number(name_table, entry_offset) as usize),
-                read_table_number(name_table, entry_offset + 4) as usize,
-            )
-        };
-        match compare_name_bytes(entry_name, name_bytes) {
-            core::cmp::Ordering::Less => low_index = middle_index + 1,
-            core::cmp::Ordering::Greater => high_index = middle_index,
-            core::cmp::Ordering::Equal => {
-                return Some(read_table_number(name_table, entry_offset + 8));
+    find_hashed_entry(name_bytes, name_hash, name_table)
+        .map(|entry_offset| read_table_number(name_table, entry_offset + 8))
+}
+
+/// Where the entry of `name_bytes` is in a name table: the hash gives a
+/// place of the table's index, which has an entry's number, or 0 for
+/// none; a name that isn't one of the table's is told at once at most
+/// places, and by the half of its hash an entry keeps at the others.
+#[inline(always)]
+fn find_hashed_entry(name_bytes: &[u8], name_hash: u64, name_table: *const u8) -> Option<usize> {
+    let index_offset = read_table_number(name_table, 8) as usize;
+    let index_mask = read_table_number(name_table, 16) as usize;
+    let mut index_place = (name_hash >> read_table_number(name_table, 12)) as usize & index_mask;
+    loop {
+        let entry_number = read_table_number(name_table, index_offset + 4 * index_place) as usize;
+        if entry_number == 0 {
+            return None;
+        }
+        let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * (entry_number - 1);
+        if read_table_number(name_table, entry_offset + 12) == (name_hash >> 32) as u32 {
+            let name_length =
+                (read_table_number(name_table, entry_offset + 4) & !SPECIAL_NAME_FLAG) as usize;
+            // Safety: as in [`read_table_entry`].
+            let entry_name = unsafe {
+                core::slice::from_raw_parts(
+                    name_table.add(read_table_number(name_table, entry_offset) as usize),
+                    name_length,
+                )
+            };
+            if is_same_name(entry_name, name_bytes) {
+                return Some(entry_offset);
             }
         }
+        index_place = (index_place + 1) & index_mask;
     }
-    None
 }
 
 /// A name's hash, for the tables of names and the hash tables.

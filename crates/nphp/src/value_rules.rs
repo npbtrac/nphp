@@ -5309,44 +5309,20 @@ pub fn is_same_name(left_name: &[u8], right_name: &[u8]) -> bool {
     read_piece(left_name, byte_count - 8) == read_piece(right_name, byte_count - 8)
 }
 
-/// The two bits, of 128, that a name with this hash sets in the filter
-/// of a frame's table of names.
-pub fn find_filter_places(name_hash: u64) -> (u32, u32) {
-    (
-        (name_hash >> 40) as u32 & 127,
-        (name_hash >> 52) as u32 & 127,
-    )
-}
+/// The bytes before the entries of a frame's table of names, in a
+/// compiled program: how many names, the slot of the frame's hidden
+/// store, where the table's index is, the shift that gives a hash's place
+/// in the index, the mask of the index's places, and four spare bytes.
+pub const NAME_TABLE_HEADER_SIZE: usize = 24;
 
-/// The order of two names' bytes, as `[u8]`'s: eight bytes at a time,
-/// read with the first byte highest, so the numbers' order is the bytes'.
-#[inline]
-#[cfg_attr(not(nphp_runtime), allow(dead_code))]
-pub fn compare_name_bytes(left_name: &[u8], right_name: &[u8]) -> core::cmp::Ordering {
-    let shared_length = left_name.len().min(right_name.len());
-    let mut byte_offset = 0;
-    while byte_offset + 8 <= shared_length {
-        let read_piece = |name_bytes: &[u8]| {
-            u64::from_be_bytes(
-                name_bytes[byte_offset..byte_offset + 8]
-                    .try_into()
-                    .expect("8 bytes"),
-            )
-        };
-        let (left_piece, right_piece) = (read_piece(left_name), read_piece(right_name));
-        if left_piece != right_piece {
-            return left_piece.cmp(&right_piece);
-        }
-        byte_offset += 8;
-    }
-    while byte_offset < shared_length {
-        if left_name[byte_offset] != right_name[byte_offset] {
-            return left_name[byte_offset].cmp(&right_name[byte_offset]);
-        }
-        byte_offset += 1;
-    }
-    left_name.len().cmp(&right_name.len())
-}
+/// An entry of such a table: where the name's bytes are from the table's
+/// start, their length (with [`SPECIAL_NAME_FLAG`]), the variable's slot
+/// and the highest half of the name's hash.
+pub const NAME_TABLE_ENTRY_SIZE: usize = 16;
+
+/// In an entry's length: the name is no plain one (`is_plain_name` of the
+/// scope's rules).
+pub const SPECIAL_NAME_FLAG: u32 = 1 << 31;
 
 /// Whether a name as written (any case) is `lower_name`, which is in
 /// lower case: a short one in a few steps, eight bytes at a time.
@@ -5620,30 +5596,6 @@ mod value_rules_tests {
                         seen_numbers.insert(read_short_piece(&changed_piece)),
                         "{changed_piece:?}"
                     );
-                }
-            }
-        }
-    }
-
-    /// Names are put in the order of their bytes, eight at a time as
-    /// one at a time: every byte at every place, every length to 20.
-    #[test]
-    fn orders_names_as_bytes() {
-        for left_length in 0..=20 {
-            for right_length in [0, 1, 7, 8, 9, 16, 17, 20] {
-                for byte_place in 0..left_length.max(1) {
-                    for placed_byte in [0, 1, b'a', b'b', 127, 128, 255] {
-                        let mut left_name = vec![b'a'; left_length];
-                        if byte_place < left_length {
-                            left_name[byte_place] = placed_byte;
-                        }
-                        let right_name = vec![b'a'; right_length];
-                        assert_eq!(
-                            compare_name_bytes(&left_name, &right_name),
-                            left_name.cmp(&right_name),
-                            "{left_name:?} {right_name:?}"
-                        );
-                    }
                 }
             }
         }

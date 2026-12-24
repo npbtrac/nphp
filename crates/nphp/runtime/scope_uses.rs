@@ -6,7 +6,7 @@
 use crate::array_blocks::{ArrayFailure, ArrayValue};
 use crate::array_items::{ItemValue, KeyText, create_text_key};
 use crate::function_names::write_function_failure;
-use crate::native_layout::{ARRAY_TAG, INTEGER_TAG, UNSET_TAG};
+use crate::native_layout::{ARRAY_TAG, INTEGER_TAG, STORE_TAG, UNSET_TAG};
 use crate::php_messages::{E_WARNING, NoticeList};
 use crate::scope_rules::{
     ScopeFailure, ScopeVariables, VariableState, add_named_item, check_scope_name, collect_names,
@@ -18,7 +18,8 @@ use crate::value_cells::{
 };
 use crate::value_rules::{MAX_NAMED_VARIABLES, NameFailure, ScopeUse, ValueView, find_text_key};
 use crate::variable_names::{
-    StoreFailure, find_store_slot, find_stored_cell, find_table_slot, make_stored_cell,
+    StoreFailure, find_plain_slot, find_store_slot, find_stored_cell, find_table_slot,
+    make_stored_cell,
     visit_scope_variables,
 };
 
@@ -116,6 +117,26 @@ impl ScopeVariables for FrameScope {
     fn join_name(name_parts: [&[u8]; 3]) -> Result<KeyText, ScopeFailure> {
         KeyText::create_joined(name_parts).ok_or(ScopeFailure::MemoryShortage)
     }
+
+    fn find_named_place(&mut self, name_bytes: &[u8]) -> Option<usize> {
+        find_plain_slot(name_bytes, self.name_table).map(|variable_slot| variable_slot as usize)
+    }
+
+    fn has_place_value(&self, variable_place: usize) -> bool {
+        // Safety: the place is a slot of the frame's table, a cell of the
+        // frame.
+        read_tag(unsafe { self.frame_base.add(variable_place) }) != UNSET_TAG
+    }
+
+    fn write_place(
+        &mut self,
+        variable_place: usize,
+        item_value: &ItemValue,
+    ) -> Result<(), ScopeFailure> {
+        // Safety: both are cells, the source with a value.
+        unsafe { copy_cell(self.frame_base.add(variable_place), item_value.find_cell()) };
+        Ok(())
+    }
 }
 
 /// `compact`, `extract` or `get_defined_vars` (`scope_use` a
@@ -151,6 +172,13 @@ pub unsafe extern "C" fn nphp_use_scope(
         return 0;
     };
     let given_cell = match scope_use_kind {
+        ScopeUse::ListVariables
+            if let Some(listed_cell) =
+                // Safety: the caller's promises.
+                unsafe { fill_name_template(argument_view(0), argument_cells, &frame_scope) } =>
+        {
+            listed_cell
+        }
         ScopeUse::ListVariables => {
             // Safety: the caller's promises.
             match unsafe {
@@ -283,6 +311,46 @@ pub unsafe extern "C" fn nphp_compact_slot(
             Ok(()) => 0,
             Err(array_failure) => write_failure(array_failure.into()),
         }
+    }
+}
+
+/// `get_defined_vars()` from the array of a function's names, the call's
+/// value (`find_name_template` of the bytecode): a copy with each
+/// variable's value in its place. `None` when there is no such array, a
+/// variable has no value, or one was made by name.
+///
+/// # Safety
+/// `template_cell` is the cell `template_view` is of; the frame is as
+/// [`nphp_use_scope`]'s.
+unsafe fn fill_name_template(
+    template_view: Option<ValueView<'_>>,
+    template_cell: *const ValueCell,
+    frame_scope: &FrameScope,
+) -> Option<ValueCell> {
+    let ValueView::ArrayItems(name_template) = template_view? else {
+        return None;
+    };
+    let variable_count = name_template.count_places();
+    // Safety: the array has a place for each of the frame's variables,
+    // which are its first cells; the hidden cell is one of the frame's.
+    unsafe {
+        if read_tag(frame_scope.find_store_cell()) == STORE_TAG
+            || (0..variable_count)
+                .any(|variable_slot| read_tag(frame_scope.frame_base.add(variable_slot)) == UNSET_TAG)
+        {
+            return None;
+        }
+        let mut listed_item = ItemValue::copy_from(template_cell);
+        let listed_array = listed_item.find_array_mut()?;
+        for variable_slot in 0..variable_count {
+            listed_array
+                .replace_item(
+                    variable_slot,
+                    ItemValue::copy_from(frame_scope.frame_base.add(variable_slot)),
+                )
+                .ok()?;
+        }
+        Some(listed_item.into_cell())
     }
 }
 

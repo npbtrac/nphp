@@ -720,8 +720,8 @@ impl ScriptProgram {
         }
         let mut later_file_items: Vec<Vec<(u32, usize)>> =
             self.file_items.iter().map(|_| Vec::new()).collect();
-        for function_index in 0..self.function_items.len() {
-            if !is_listed_items[function_index]
+        for (function_index, &is_listed) in is_listed_items.iter().enumerate() {
+            if !is_listed
                 && let Some((file_index, declared_line)) = self.find_declared_spot(function_index)
                 && let Some(later_items) = later_file_items.get_mut(file_index)
             {

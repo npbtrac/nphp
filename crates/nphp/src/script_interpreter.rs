@@ -45,7 +45,7 @@ use crate::scope_names::{ScopeNames, find_name_key};
 use crate::scope_rules::{
     CompactNotice, FUNCTION_FLAG_MESSAGE, ScopeFailure, ScopeVariables, VariableState,
     add_listed_text, add_named_item, check_scope_name, collect_names, extract_variables,
-    list_constants, list_functions, read_flag_argument,
+    is_plain_name, list_constants, list_functions, read_flag_argument,
 };
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeBlock, CodeInstruction, FRAME_MEMORY_SIZE, GLOBAL_FRAME,
@@ -2031,6 +2031,34 @@ impl ScopeVariables for FrameScope<'_, '_> {
     fn join_name(name_parts: [&[u8]; 3]) -> Result<Vec<u8>, ScopeFailure> {
         Ok(name_parts.concat())
     }
+
+    fn find_named_place(&mut self, name_bytes: &[u8]) -> Option<usize> {
+        if !is_plain_name(name_bytes) {
+            return None;
+        }
+        self.script_interpreter
+            .find_frame_names(self.frame_index)
+            .find_slot_by_bytes(name_bytes)
+            .map(|variable_slot| variable_slot as usize)
+    }
+
+    fn has_place_value(&self, variable_place: usize) -> bool {
+        !matches!(
+            self.script_interpreter.slot_cells[variable_place],
+            ScriptValue::NoValue
+        )
+    }
+
+    fn write_place(
+        &mut self,
+        variable_place: usize,
+        item_value: &ItemValue,
+    ) -> Result<(), ScopeFailure> {
+        let new_value = read_item(item_value).ok_or(ScopeFailure::MemoryShortage)?;
+        self.script_interpreter
+            .write_slot(variable_place as u32, new_value);
+        Ok(())
+    }
 }
 
 impl FrameScope<'_, '_> {
@@ -2040,6 +2068,29 @@ impl FrameScope<'_, '_> {
             .ok()
             .flatten()
     }
+}
+
+/// `get_defined_vars()` from the array of a function's names
+/// (`find_name_template` of the bytecode): a copy with each variable's
+/// value in its place; `None` when a variable has no value.
+fn fill_name_template(
+    name_template: &ArrayValue,
+    frame_cells: &[ScriptValue],
+) -> Option<ArrayValue> {
+    let variable_cells = frame_cells.get(..name_template.find_view().count_places())?;
+    if variable_cells
+        .iter()
+        .any(|variable_cell| matches!(variable_cell, ScriptValue::NoValue))
+    {
+        return None;
+    }
+    let mut listed_array = name_template.clone();
+    for (place_index, variable_cell) in variable_cells.iter().enumerate() {
+        listed_array
+            .replace_item(place_index, create_item(variable_cell.clone())?)
+            .ok()?;
+    }
+    Some(listed_array)
 }
 
 /// The script's functions, by name in lower case.
@@ -11223,6 +11274,16 @@ impl<'run> ScriptInterpreter<'run> {
                     .named_scope_items
                     .last()
                     .filter(|named_scope| named_scope.call_depth == call_depth);
+                // Every variable has a value and none was made by name:
+                // a copy of the array of the names, each value in its
+                // place.
+                if let Some(ScriptValue::ArrayItems(name_template)) = argument_values.first()
+                    && named_scope.is_none()
+                    && let Some(listed_array) = fill_name_template(name_template, &self.slot_cells)
+                {
+                    self.write_slot(target_slot, ScriptValue::ArrayItems(listed_array));
+                    return self.check_messages();
+                }
                 let mut result_array = ArrayValue::create_empty();
                 Self::visit_frame_values(
                     &frame_names,

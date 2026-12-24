@@ -73,6 +73,29 @@ pub trait ScopeVariables {
         item_value: &ItemValue,
     ) -> Result<(), ScopeFailure>;
     fn join_name(name_parts: [&[u8]; 3]) -> Result<Self::JoinedName, ScopeFailure>;
+    /// The place of the variable the scope's code names `name_bytes`,
+    /// when the name is a plain one ([`is_plain_name`]): nothing more is
+    /// to check of it. `None` for any other name, and for a variable
+    /// made by name.
+    fn find_named_place(&mut self, name_bytes: &[u8]) -> Option<usize>;
+    /// Whether the variable at a place [`Self::find_named_place`] gave
+    /// has a value.
+    fn has_place_value(&self, variable_place: usize) -> bool;
+    /// Gives the variable at such a place a copy of the value.
+    fn write_place(
+        &mut self,
+        variable_place: usize,
+        item_value: &ItemValue,
+    ) -> Result<(), ScopeFailure>;
+}
+
+/// Whether a name is one PHP lets a variable be made with, and has no
+/// meaning of its own: neither `this`, `GLOBALS` nor a superglobal.
+pub fn is_plain_name(name_bytes: &[u8]) -> bool {
+    is_variable_name(name_bytes)
+        && name_bytes != b"this"
+        && name_bytes != GLOBALS_NAME
+        && check_special_name(name_bytes, true).is_ok()
 }
 
 impl From<ArrayFailure> for ScopeFailure {
@@ -339,6 +362,37 @@ fn extract_items<Scope: ScopeVariables>(
                 (format_integer(key_number, &mut digit_buffer), true)
             }
         };
+        // A variable the scope's code names, by a plain name: it is
+        // found once, and nothing more is to check of its name.
+        let named_place = match extract_mode {
+            _ if is_number => None,
+            ExtractMode::OverwriteValue
+            | ExtractMode::SkipExisting
+            | ExtractMode::IfExists
+            | ExtractMode::PrefixInvalid => scope_variables.find_named_place(key_bytes),
+            ExtractMode::PrefixAll
+                if has_short_prefix
+                    && !key_bytes.is_empty()
+                    && prefix_length + key_bytes.len() <= SHORT_NAME_SIZE =>
+            {
+                let name_length = prefix_length + key_bytes.len();
+                short_name[prefix_length..name_length].copy_from_slice(key_bytes);
+                scope_variables.find_named_place(&short_name[..name_length])
+            }
+            _ => None,
+        };
+        if let Some(variable_place) = named_place {
+            let is_written = match extract_mode {
+                ExtractMode::SkipExisting => !scope_variables.has_place_value(variable_place),
+                ExtractMode::IfExists => scope_variables.has_place_value(variable_place),
+                _ => true,
+            };
+            if is_written {
+                scope_variables.write_place(variable_place, item_value)?;
+                variable_count += 1;
+            }
+            continue;
+        }
         let is_this = !is_number && key_bytes == b"this";
         let is_valid = !is_number && is_variable_name(key_bytes);
         // Whether the element's variable has the prefix; `None`: it has

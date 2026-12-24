@@ -7644,6 +7644,35 @@ impl BlockCompiler {
                 self.compile_compact(&name_items, (*line_number, target_slot));
             }
             ScriptExpression::UseScope {
+                scope_use: ScopeUse::ListVariables,
+                argument_items,
+                line_number,
+            } if argument_items.is_empty()
+                && let Some(name_template) = self.find_name_template() =>
+            {
+                // The array of the names goes with the step, which fills
+                // it when every variable has a value.
+                let template_slot = self.allocate_temporary();
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot: template_slot,
+                        source_operand: name_template,
+                    },
+                    InstructionPlace::default(),
+                );
+                self.emit_instruction(
+                    CodeInstruction::UseScope {
+                        target_slot,
+                        scope_use: ScopeUse::ListVariables,
+                        argument_slot: template_slot,
+                        argument_count: 1,
+                        frame_index: self.current_frame_index,
+                    },
+                    create_place(*line_number, [0, 0]),
+                );
+                self.release_temporary(template_slot);
+            }
+            ScriptExpression::UseScope {
                 scope_use,
                 argument_items,
                 line_number,
@@ -8621,6 +8650,49 @@ impl BlockCompiler {
         for argument_index in 0..argument_items.len() as u32 {
             self.release_temporary(argument_slot + argument_index);
         }
+    }
+
+    /// For `get_defined_vars()` in a function: an array with each of the
+    /// function's variables as a key, in the order of their slots, and
+    /// `null` at each. What runs the call fills a copy of it when every
+    /// variable has a value and none was made by name, and adds the
+    /// variables one by one otherwise. `None` for the script's own scope,
+    /// which has more than its variables, and for names no such array has.
+    fn find_name_template(&mut self) -> Option<ValueOperand> {
+        let written_names = self.written_names.clone()?;
+        let variable_count = written_names.count_names();
+        if self.current_frame_index == 0
+            || variable_count == 0
+            || variable_count > MOST_LISTED_NAMES
+            || variable_count != self.variable_count as usize
+        {
+            return None;
+        }
+        let mut element_items = Vec::with_capacity(variable_count);
+        // Every slot has its name when as many names are listed.
+        for variable_name in written_names.list_names() {
+            if variable_name == "this"
+                || !matches!(
+                    crate::value_rules::find_text_key(variable_name.as_bytes()),
+                    ArrayKey::TextKey(_)
+                )
+            {
+                return None;
+            }
+            element_items.push(ArrayElement {
+                key_value: Some(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(
+                    variable_name.as_bytes().to_vec(),
+                ))),
+                element_value: ScriptExpression::ConstantValue(ScriptConstant::NullValue),
+                is_spread: false,
+                line_number: 0,
+            });
+        }
+        if element_items.len() != variable_count {
+            return None;
+        }
+        let (array_template, _) = self.create_array_template(&element_items)?;
+        Some(self.add_constant(array_template))
     }
 
     /// The variables `compact` is given, each with its slot, when every
@@ -10333,6 +10405,10 @@ fn add_constant_element(
         .set_item(array_key, create_text, element_item)
         .ok()
 }
+
+/// The most variables of a function `get_defined_vars()` lists from an
+/// array of their names made when the script is compiled.
+const MOST_LISTED_NAMES: usize = 64;
 
 /// The most elements of a literal made from a template: a longer one has
 /// each of its values added in turn, with no second copy of it kept.

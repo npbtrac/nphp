@@ -60,11 +60,12 @@ use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArithmeticOperator, CONSTANT_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind,
     ComparisonOperator, DEFINED_FUNCTION, ERROR_REPORTING_FUNCTION, FunctionFailure,
     GET_HANDLER_FUNCTION, GIVEN_VALUE, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
-    LIST_ARGUMENTS_FUNCTION, NameFailure, NumberValue, OffsetReadKind, PARSE_QUANTITY_FUNCTION,
-    PointerUse, RAND_FUNCTION, READ_ARGUMENT_FUNCTION, RESTORE_HANDLER_FUNCTION,
-    SET_HANDLER_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
-    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, find_own_name, format_value,
-    read_plain_number, write_missing_argument,
+    LIST_ARGUMENTS_FUNCTION, NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE, NameFailure,
+    NumberValue, OffsetReadKind, PARSE_QUANTITY_FUNCTION, PointerUse, RAND_FUNCTION,
+    READ_ARGUMENT_FUNCTION, RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION, SPECIAL_NAME_FLAG,
+    StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
+    USER_ERROR_FUNCTION, ValueBuffer, ValueView, find_own_name, format_value, read_plain_number,
+    write_missing_argument,
 };
 use crate::whole_loops::{
     SlotSet, WholeLoop, find_whole_loops, has_whole_form, list_written_slots,
@@ -10120,36 +10121,52 @@ fn emit_number_search(
 }
 
 /// A frame's table of names, for the runtime's piece for variables
-/// found by name (`runtime/variable_names.rs`): how many names, the slot
-/// of the frame's hidden store, a filter of 128 bits (two of them for
-/// each name, from its hash), then for each name, sorted by its bytes,
-/// where its bytes are from the table's start, their length and its
-/// slot; then the names' bytes.
+/// found by name (`runtime/variable_names.rs`): a header
+/// ([`NAME_TABLE_HEADER_SIZE`]), an entry for each name
+/// ([`NAME_TABLE_ENTRY_SIZE`]), the index, then the names' bytes. The
+/// index has at least twice as many places as there are names, each the
+/// number of an entry counted from 1, or 0: a name's hash gives its place,
+/// or the next free one after it.
 fn create_name_table(variable_names: &ScopeNames, store_slot: u32) -> Vec<u8> {
-    let mut sorted_names: Vec<(&[u8], u32)> = variable_names
+    let name_items: Vec<(&[u8], u32)> = variable_names
         .list_names()
         .enumerate()
         .map(|(variable_slot, variable_name)| (variable_name.as_bytes(), variable_slot as u32))
         .collect();
-    sorted_names.sort_unstable();
+    let index_size = (name_items.len() * 2).next_power_of_two().max(4);
+    let index_shift = 64 - index_size.trailing_zeros();
+    let index_offset = NAME_TABLE_HEADER_SIZE + NAME_TABLE_ENTRY_SIZE * name_items.len();
     let mut table_bytes = Vec::new();
-    table_bytes.extend_from_slice(&(sorted_names.len() as u32).to_le_bytes());
+    table_bytes.extend_from_slice(&(name_items.len() as u32).to_le_bytes());
     table_bytes.extend_from_slice(&store_slot.to_le_bytes());
-    let mut name_filter = 0u128;
-    for &(name_bytes, _) in &sorted_names {
-        let (first_place, second_place) =
-            crate::value_rules::find_filter_places(crate::value_rules::hash_name_bytes(name_bytes));
-        name_filter |= 1 << first_place | 1 << second_place;
-    }
-    table_bytes.extend_from_slice(&name_filter.to_le_bytes());
-    let mut name_offset = 24 + 12 * sorted_names.len();
-    for &(name_bytes, variable_slot) in &sorted_names {
+    table_bytes.extend_from_slice(&(index_offset as u32).to_le_bytes());
+    table_bytes.extend_from_slice(&index_shift.to_le_bytes());
+    table_bytes.extend_from_slice(&(index_size as u32 - 1).to_le_bytes());
+    table_bytes.extend_from_slice(&0u32.to_le_bytes());
+    let mut index_items = vec![0u32; index_size];
+    let mut name_offset = index_offset + 4 * index_size;
+    for (entry_index, &(name_bytes, variable_slot)) in name_items.iter().enumerate() {
+        let name_hash = crate::value_rules::hash_name_bytes(name_bytes);
+        let special_flag = if crate::scope_rules::is_plain_name(name_bytes) {
+            0
+        } else {
+            SPECIAL_NAME_FLAG
+        };
         table_bytes.extend_from_slice(&(name_offset as u32).to_le_bytes());
-        table_bytes.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+        table_bytes.extend_from_slice(&(name_bytes.len() as u32 | special_flag).to_le_bytes());
         table_bytes.extend_from_slice(&variable_slot.to_le_bytes());
+        table_bytes.extend_from_slice(&((name_hash >> 32) as u32).to_le_bytes());
         name_offset += name_bytes.len();
+        let mut index_place = (name_hash >> index_shift) as usize & (index_size - 1);
+        while index_items[index_place] != 0 {
+            index_place = (index_place + 1) & (index_size - 1);
+        }
+        index_items[index_place] = entry_index as u32 + 1;
     }
-    for &(name_bytes, _) in &sorted_names {
+    for index_item in index_items {
+        table_bytes.extend_from_slice(&index_item.to_le_bytes());
+    }
+    for &(name_bytes, _) in &name_items {
         table_bytes.extend_from_slice(name_bytes);
     }
     table_bytes
