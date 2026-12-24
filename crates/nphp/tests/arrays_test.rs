@@ -214,6 +214,14 @@ const STOPPED_LINES: &[(&str, &str)] = &[
         "\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, null given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
     (
+        "echo count(true);",
+        "\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, true given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo count(false);",
+        "\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, false given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
         "echo sizeof('x');",
         "\nFatal error: Uncaught TypeError: sizeof(): Argument #1 ($value) must be of type Countable|array, string given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),

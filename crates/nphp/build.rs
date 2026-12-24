@@ -73,7 +73,12 @@ fn main() {
         (
             "names_runtime",
             native_layout::NAMES_RUNTIME_ADDRESS,
-            &["variable_names", "function_names", "constant_names"][..],
+            &[
+                "variable_names",
+                "function_names",
+                "named_arguments",
+                "constant_names",
+            ][..],
         ),
         (
             "eval_runtime",

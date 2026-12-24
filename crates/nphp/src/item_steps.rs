@@ -1245,6 +1245,12 @@ fn read_slot_slowly(
     )
 }
 
+/// A whole number as an element of an array.
+#[inline(always)]
+pub(super) fn create_number_item(whole_number: i64) -> ItemValue {
+    ItemValue::create_number(NumberValue::IntegerNumber(whole_number))
+}
+
 /// `$container[] = <whole number>` where the list has room: `false`, with
 /// nothing done, for any other.
 #[inline(always)]
@@ -1259,9 +1265,7 @@ pub(super) fn append_number(
         return false;
     };
     array_value
-        .append_quickly(ItemValue::create_number(NumberValue::IntegerNumber(
-            added_number,
-        )))
+        .append_quickly(create_number_item(added_number))
         .is_none()
 }
 

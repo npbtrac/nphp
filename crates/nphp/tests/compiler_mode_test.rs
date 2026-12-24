@@ -903,6 +903,9 @@ fn keep_small_program() {
         // for when an array is a list, by which `$list[] = ...` takes
         // PHP's key after elements were taken out, add 1.4 KB (228.7 KB
         // in all).
+        // Epic 19 adds arguments by name to stack traces (4 KB), and gives
+        // the reports one copy of the code that writes their bytes, which
+        // takes 9 KB away.
         program_bytes.len() < 229 * 1024,
         "the file is {} bytes",
         program_bytes.len()

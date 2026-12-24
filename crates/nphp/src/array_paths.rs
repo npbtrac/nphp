@@ -161,7 +161,7 @@ pub fn add_arrays(
     // element is a new array with its next key, to which the elements of
     // the right one are added one by one. For a plain list that makes
     // the list itself, which is shared, not copied.
-    if right_view.is_plain_list() {
+    if right_view.is_fresh_list() {
         let mut sum_array = right_view.share_array();
         sum_array.split_unequal_copy()?;
         return Ok(sum_array);

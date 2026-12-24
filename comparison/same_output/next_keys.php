@@ -347,3 +347,59 @@ unset($long_list[8]);
 unset($long_list[7]);
 $long_list[7] = 9;
 show_keys('half empty again', $long_list);
+
+// An array written in the script and given to a variable is a new array:
+// nothing stays of the long list the variable held before, whose last
+// elements were taken out, also in a loop and in a function.
+function make_long_list() {
+    $long_list = [];
+    for ($item_index = 0; $item_index < 20; $item_index++) {
+        $long_list[] = $item_index;
+    }
+    for ($item_index = 19; $item_index >= 3; $item_index--) {
+        unset($long_list[$item_index]);
+    }
+    return $long_list;
+}
+function fill_list($turn_count, $far_key) {
+    $own_list = [1, 2];
+    $own_list[$far_key] = $turn_count;
+    unset($own_list[$far_key]);
+    $own_list[3] = 1;
+    return $own_list;
+}
+for ($turn_index = 0; $turn_index < 3; $turn_index++) {
+    $kept_list = make_long_list();
+    $kept_list = [1, 2];
+    $kept_list[9] = 1;
+    unset($kept_list[9]);
+    $kept_list[3] = 1;
+    show_keys('written again, turn ' . $turn_index, $kept_list);
+    $kept_list = make_long_list();
+    $kept_list = [1, 2];
+    $kept_list[] = 3;
+    $kept_list[10] = 4;
+    unset($kept_list[10]);
+    $kept_list[5] = 4;
+    show_keys('written and added to, turn ' . $turn_index, $kept_list);
+    $kept_list = make_long_list();
+    $kept_list = [$turn_index];
+    $kept_list[12] = 1;
+    unset($kept_list[12]);
+    $kept_list[2] = 1;
+    show_keys('one value, turn ' . $turn_index, $kept_list);
+    $kept_list = make_long_list();
+    $kept_list = [5 => 1, 2];
+    $kept_list[] = 3;
+    unset($kept_list[7], $kept_list[6]);
+    $kept_list[6] = 4;
+    show_keys('written with a key, turn ' . $turn_index, $kept_list);
+    $kept_list = make_long_list();
+    $kept_list = [];
+    $kept_list[] = 1;
+    $kept_list[8] = 1;
+    unset($kept_list[8]);
+    $kept_list[2] = 1;
+    show_keys('emptied, turn ' . $turn_index, $kept_list);
+    show_keys('in a function, turn ' . $turn_index, fill_list($turn_index, 9 + $turn_index));
+}

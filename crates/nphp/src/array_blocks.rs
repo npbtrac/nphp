@@ -68,7 +68,7 @@ const MOST_BYTE_ROOM: u32 = 128;
 /// by its index.
 const MOST_SCANNED_PLACES: u32 = 4;
 /// What an array with no key has as its next one.
-const NO_NEXT_KEY: i64 = i64::MIN;
+pub const NO_NEXT_KEY: i64 = i64::MIN;
 /// The bits of a list's next key that are its next place when `[] = ...`
 /// writes there: all but the first, so that [`NO_NEXT_KEY`] is the place
 /// 0 of a list with no element. (A list's next key is never below 0
@@ -88,7 +88,10 @@ const FIRST_PHP_KEY: i64 = FIRST_PHP_ROOM as i64;
 
 /// The most room of a list that [`ArrayValue::empty_list`] keeps: 1,056
 /// bytes with its header.
-const MOST_KEPT_ROOM: u32 = 64;
+pub const MOST_KEPT_ROOM: u32 = 64;
+/// The most values [`ArrayValue::refill_list`] copies: past them, sharing
+/// the array until it is changed costs less.
+pub const MOST_REFILLED_VALUES: u32 = 8;
 
 pub const ARRAY_HEADER_SIZE: usize = 32;
 pub const ARRAY_ITEM_SIZE: usize = 16;
@@ -100,7 +103,9 @@ pub const ELEMENT_COUNT_OFFSET: usize = 8;
 pub const USED_COUNT_OFFSET: usize = 12;
 /// Where the rest of what the compiled code reads is.
 pub const BLOCK_FORM_OFFSET: usize = 5;
+pub const KEY_MARKS_OFFSET: usize = 6;
 pub const ROOM_COUNT_OFFSET: usize = 16;
+pub const POINTER_PLACE_OFFSET: usize = 20;
 pub const NEXT_KEY_OFFSET: usize = 24;
 
 /// How an array's block starts.
@@ -136,7 +141,9 @@ const _: () = {
     assert!(core::mem::offset_of!(ArrayHeader, element_count) == ELEMENT_COUNT_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, used_count) == USED_COUNT_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, block_form) == BLOCK_FORM_OFFSET);
+    assert!(core::mem::offset_of!(ArrayHeader, key_marks) == KEY_MARKS_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, room_count) == ROOM_COUNT_OFFSET);
+    assert!(core::mem::offset_of!(ArrayHeader, pointer_place) == POINTER_PLACE_OFFSET);
     assert!(core::mem::offset_of!(ArrayHeader, next_key) == NEXT_KEY_OFFSET);
 };
 
@@ -438,7 +445,7 @@ impl<'array> ArrayView<'array> {
     /// whose next key is its next place, and for which PHP has no more
     /// room than such a list takes: what adding its elements one by one
     /// to a new array makes.
-    pub fn is_plain_list(self) -> bool {
+    pub fn is_fresh_list(self) -> bool {
         let array_header = self.find_header();
         let used_count = array_header.used_count;
         array_header.block_form == LIST_FORM
@@ -492,6 +499,18 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn is_list(self) -> bool {
         self.find_header().block_form == LIST_FORM
+    }
+
+    /// Whether it is a list as `[1, 2]` makes one: every place has its
+    /// element, `[] = ...` writes after the last, and the array's own
+    /// pointer is at the first.
+    #[inline(always)]
+    pub fn is_plain_list(self) -> bool {
+        let array_header = self.find_header();
+        array_header.block_form == LIST_FORM
+            && array_header.element_count == array_header.used_count
+            && array_header.pointer_place == 0
+            && array_header.next_key & NEXT_KEY_BITS == i64::from(array_header.used_count)
     }
 
     /// The whole number at a list's place; `None` for anything else.
@@ -1785,6 +1804,72 @@ impl ArrayValue {
             }
         }
         true
+    }
+
+    /// `$list = [1, 2]`, an array written in the script, for a list as
+    /// [`Self::empty_list`] takes it with room for the new values: they go
+    /// where the old ones were, as the script most often adds to them next
+    /// and the copy that would be made then is not. `false`, with nothing
+    /// done, for any other array and for more than [`MOST_REFILLED_VALUES`]
+    /// values.
+    #[inline(always)]
+    pub fn refill_list(&mut self, written_view: ArrayView<'_>) -> bool {
+        self.refill_then_add(written_view, None) != 0
+    }
+
+    /// [`Self::refill_list`], then `$list[] = <item>` where the list has
+    /// room for that one too: how many of the two are done.
+    #[inline(always)]
+    pub fn refill_then_add(
+        &mut self,
+        written_view: ArrayView<'_>,
+        added_item: Option<ItemValue>,
+    ) -> usize {
+        let written_count = written_view.find_header().used_count;
+        let room_count = self.find_view().find_header().room_count;
+        if written_count > MOST_REFILLED_VALUES
+            // One written with keys may have places with no element.
+            || !written_view.is_plain_list()
+            || room_count < written_count
+            || !self.empty_list()
+        {
+            return 0;
+        }
+        if written_count == 0 && added_item.is_none() {
+            return 1;
+        }
+        // Safety: the header of an array of its own, which has no place
+        // used and room for as many as are written.
+        unsafe {
+            let (item_start, written_start) =
+                (self.find_view().find_items(), written_view.find_items());
+            for place_index in 0..written_count as usize {
+                let (new_item, written_item) =
+                    (item_start.add(place_index), written_start.add(place_index));
+                if (*written_item).is_block() {
+                    new_item.write((*written_item).clone());
+                } else {
+                    // A plain value is its bytes.
+                    new_item.copy_from_nonoverlapping(written_item, 1);
+                }
+            }
+            let mut new_count = written_count;
+            let mut done_count = 1;
+            if let Some(added_item) = added_item
+                && written_count < room_count
+            {
+                item_start.add(written_count as usize).write(added_item);
+                new_count += 1;
+                done_count = 2;
+            }
+            if new_count != 0 {
+                let array_header = self.header_address.as_ptr();
+                (*array_header).element_count = new_count;
+                (*array_header).used_count = new_count;
+                (*array_header).next_key = i64::from(new_count);
+            }
+            done_count
+        }
     }
 
     /// Makes a list nothing else uses the list of `item_value` alone, in
