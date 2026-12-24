@@ -30,6 +30,7 @@ use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, OWN_FUNCTION_ITEMS, OffsetReadKind,
     StepDirection, ValueView, find_named_number, find_number_constant, is_number_function,
+    reads_values_late,
 };
 use alloc::boxed::Box;
 use alloc::rc::Rc;
@@ -2367,7 +2368,7 @@ impl DirectReader<'_> {
         );
         let argument_count = self.count_arguments();
         self.skip_token();
-        self.read_call_values(callee_slot, argument_count, line_number)
+        self.read_call_values(callee_slot, argument_count, false, line_number)
     }
 
     fn emit_found_name(
@@ -2391,8 +2392,11 @@ impl DirectReader<'_> {
         &mut self,
         callee_slot: u32,
         argument_count: u32,
+        reads_late: bool,
         line_number: u32,
     ) -> Option<PendingValue> {
+        // A first value that is read after the second one.
+        let mut late_value: Option<CompiledValue> = None;
         let argument_slot = self.block_compiler.slot_count;
         self.block_compiler.slot_count += argument_count;
         for argument_index in 0..argument_count {
@@ -2403,14 +2407,40 @@ impl DirectReader<'_> {
                 return None;
             }
             let target_slot = argument_slot + argument_index;
+            let mut emit_late = |direct_reader: &mut Self| {
+                if let Some(first_value) = late_value.take() {
+                    direct_reader.emit_copy(
+                        (first_value.value_operand, first_value.read_line),
+                        argument_slot,
+                    );
+                }
+            };
             if let Some(plain_value) = self.take_plain_value() {
-                self.emit_copy(
-                    (plain_value.value_operand, plain_value.read_line),
-                    target_slot,
-                );
+                emit_late(self);
+                if reads_late && argument_index == 0 && plain_value.read_line > 0 {
+                    late_value = Some(plain_value);
+                } else {
+                    self.emit_copy(
+                        (plain_value.value_operand, plain_value.read_line),
+                        target_slot,
+                    );
+                }
             } else {
                 let argument_value = self.read_expression(Some(target_slot))?;
-                self.finish_into(argument_value, target_slot)?;
+                if let Some(first_value) = argument_value.find_variable()
+                    && reads_late
+                    && argument_index == 0
+                {
+                    late_value = Some(first_value);
+                } else {
+                    if argument_value.find_written().is_some()
+                        || argument_value.find_variable().is_some()
+                    {
+                        emit_late(self);
+                    }
+                    self.finish_into(argument_value, target_slot)?;
+                    emit_late(self);
+                }
             }
             if self.is_mark_next(mark!(",")) {
                 self.skip_token();
@@ -2490,7 +2520,7 @@ impl DirectReader<'_> {
             if self.is_mark_next(mark!(",")) {
                 self.skip_token();
             }
-            return self.read_call_values(callee_slot, argument_count - 1, line_number);
+            return self.read_call_values(callee_slot, argument_count - 1, false, line_number);
         }
         let own_number = find_named_number(find_word_number(word_kind)?, argument_count);
         // A function on numbers is written right before the call, after its
@@ -2499,7 +2529,12 @@ impl DirectReader<'_> {
         if !is_late {
             self.emit_copy((ValueOperand::ConstantValue(own_number), 0), callee_slot);
         }
-        let call_value = self.read_call_values(callee_slot, argument_count, line_number)?;
+        let call_value = self.read_call_values(
+            callee_slot,
+            argument_count,
+            reads_values_late(own_number),
+            line_number,
+        )?;
         if is_late {
             self.emit_copy((ValueOperand::ConstantValue(own_number), 0), callee_slot);
         }

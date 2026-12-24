@@ -92,3 +92,16 @@ function count_bytes($checked_text) {
     while (isset($checked_text[$byte_count])) { $byte_count++; }
     return $byte_count;
 }
+// `min` and `max` of two values read a variable once the other value is
+// worked out, as operators do; the others copy it first.
+function read_late($first_number) {
+    echo min($first_number, $first_number = 5), ' ', max($first_number, $first_number++), ' ';
+    echo max($first_number, 2.5), ' ', min($first_number, -7), ' ', min($first_number, ($first_number)), ' ';
+    echo min($first_number, $first_number = 50, 70), ' ', pow($first_number, $first_number = 2), ' ';
+    echo min($first_number, $first_number *= 10), ' ', call_user_func('min', $first_number, $first_number = 1), "\n";
+}
+read_late(1);
+read_late(9);
+echo min($unset_number, (float) $other_unset), ' ', max($unset_number, $other_unset + 1), ' ', max($unset_number, $other_unset), "\n";
+$late_number = 1;
+echo min($late_number, $late_number = 5), ' ', max($late_number, $late_number++), ' ', eval('return min($late_number, $late_number = 3);'), "\n";

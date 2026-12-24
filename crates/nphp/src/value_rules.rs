@@ -2910,6 +2910,17 @@ pub fn find_named_number(function_number: i64, argument_count: u32) -> i64 {
     }
 }
 
+/// Whether a function reads a variable given to it only once its other
+/// value is worked out: `min($a, $a = 5)` is 5. PHP calls `min` and `max`
+/// of two values with an instruction of their own, as an operator.
+#[inline]
+pub fn reads_values_late(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION
+    )
+}
+
 /// Whether a name in lower case is a number function's.
 pub fn is_number_name(lower_name: &str) -> bool {
     lower_name == "rand"

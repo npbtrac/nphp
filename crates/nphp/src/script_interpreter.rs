@@ -2484,7 +2484,12 @@ enum RunInstruction {
     /// Text outside the tags, or `echo` of a string written in the script:
     /// from the number of the first ones on, a constant's index
     /// ([`add_text_echoes`]).
-    PrintText { text_index: u32 },
+    PrintText {
+        text_index: u32,
+        /// Whether many steps of the loop of numbers come next
+        /// ([`mark_number_loops`]).
+        turns_numbers: bool,
+    },
     /// `$$name`, read: with no step through [`CodeInstruction`]s'.
     ReadByName {
         target_slot: u32,
@@ -2599,6 +2604,8 @@ enum RunInstruction {
         target_slot: u32,
         low_value: i64,
         range_size: u64,
+        /// As [`RunInstruction::PrintText`]'s.
+        turns_numbers: bool,
     },
     /// `$name < <whole number>` and a jump.
     JumpIfBelow {
@@ -5569,9 +5576,13 @@ impl<'run> ScriptInterpreter<'run> {
                     target_slot,
                     low_value,
                     range_size,
+                    turns_numbers,
                 } => {
                     let picked_number = self.random_source.pick_random(low_value, range_size);
                     self.write_slot(target_slot, ScriptValue::IntegerNumber(picked_number));
+                    if turns_numbers {
+                        turn_loop!(find_next_index!() as u32, true);
+                    }
                     go_next!()
                 }
                 RunInstruction::AddSlots {
@@ -5925,7 +5936,12 @@ impl<'run> ScriptInterpreter<'run> {
                 } => {
                     let right_number = match self.slot_cells[right_slot as usize] {
                         ScriptValue::IntegerNumber(right_number) => Some(right_number),
-                        ScriptValue::BooleanValue(is_true) => Some(i64::from(is_true)),
+                        // `8 <=> true` asks whether both count as true.
+                        ScriptValue::BooleanValue(is_true)
+                            if arithmetic_operator != ArithmeticOperator::OrderOperator =>
+                        {
+                            Some(i64::from(is_true))
+                        }
                         _ => None,
                     };
                     match right_number.and_then(|right_number| {
@@ -7302,7 +7318,13 @@ impl<'run> ScriptInterpreter<'run> {
                         ))
                     }
                 }
-                RunInstruction::PrintText { text_index } => self.print_text(text_index),
+                RunInstruction::PrintText {
+                    text_index,
+                    turns_numbers,
+                } => match self.print_text(text_index) {
+                    Ok(()) if turns_numbers => turn_loop!(find_next_index!() as u32, true),
+                    print_result => print_result,
+                },
                 RunInstruction::ReadByName {
                     target_slot,
                     name_operand,
@@ -14021,7 +14043,10 @@ fn add_text_echoes(
             && let Some(ScriptConstant::TextBytes(_)) = constant_items.get(constant_index as usize)
             && let Some(text_index) = text_count.checked_add(constant_index)
         {
-            *run_instruction = RunInstruction::PrintText { text_index };
+            *run_instruction = RunInstruction::PrintText {
+                text_index,
+                turns_numbers: false,
+            };
         }
     }
 }
@@ -17071,6 +17096,7 @@ fn add_joined_steps(run_instruction_items: &mut [RunInstruction], joined_range: 
                     target_slot: random_slot,
                     low_value,
                     range_size,
+                    ..
                 },
                 RunInstruction::AddSlots {
                     target_slot,
@@ -17686,6 +17712,7 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
                 target_slot,
                 low_value,
                 range_size: measure_range(low_value, high_value),
+                turns_numbers: false,
             }
         }
         CodeInstruction::JumpIfLess {
@@ -17757,7 +17784,10 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
         CodeInstruction::EchoValue {
             echo_operand: ValueOperand::SlotValue(slot_index),
         } => RunInstruction::EchoSlot { slot_index },
-        CodeInstruction::PrintText { text_index } => RunInstruction::PrintText { text_index },
+        CodeInstruction::PrintText { text_index } => RunInstruction::PrintText {
+            text_index,
+            turns_numbers: false,
+        },
         CodeInstruction::ReadByName {
             target_slot,
             name_operand,
@@ -18097,6 +18127,37 @@ echo $even_count, ' ', $float_total, ' ', $last_label, "\n";
             .as_deref(),
             Ok("e0o1e2o3e2o3e-2e0o3")
         );
+    }
+
+    /// A turn that left the loop of numbers goes back to it at a text or
+    /// a random number that many number steps come after, inside a loop
+    /// only.
+    #[test]
+    fn marks_places_to_return() {
+        let mark_places = |sum_count: usize| {
+            let sum_lines = "$sum = $sum * 3 - $i;\n".repeat(sum_count);
+            let source_text = format!(
+                "<?php\n$sum = 0;\n$i = 0;\n?>before <?php\n{sum_lines}for ($i = 0; $i < 9; $i++) {{\n?>in <?php\n{sum_lines}echo $sum;\n$sum = rand(1, 3);\n{sum_lines}}}\n?>after <?php\n{sum_lines}"
+            );
+            let mut script_program =
+                read_script_source(source_text.as_bytes(), "t.php").expect("valid");
+            let bytecode_program = compile_bytecode(&mut script_program);
+            create_joined_block(
+                &bytecode_program.block_items[0].instruction_items,
+                bytecode_program.frame_items[0].variable_count,
+                &[],
+            )
+            .iter()
+            .filter_map(|run_instruction| match *run_instruction {
+                RunInstruction::PrintText { turns_numbers, .. }
+                | RunInstruction::RandomFrom { turns_numbers, .. } => Some(turns_numbers),
+                _ => None,
+            })
+            .collect::<Vec<bool>>()
+        };
+        let long_places = mark_places(20);
+        assert_eq!(long_places, [false, true, true, false]);
+        assert_eq!(mark_places(3), [false, false, false, false]);
     }
 
     /// A loop of random numbers runs as three steps: rand() with its range

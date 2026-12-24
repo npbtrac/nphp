@@ -743,44 +743,70 @@ impl NumberProgramList {
 /// loop.
 fn find_number_range(step_items: &[RunInstruction]) -> Option<core::ops::Range<usize>> {
     let mut number_range: Option<core::ops::Range<usize>> = None;
-    for (step_index, run_instruction) in step_items.iter().enumerate() {
-        if let RunInstruction::IncrementJumpIfBelow {
+    let mut add_range = |range_start: usize, range_end: usize| {
+        number_range = Some(match &number_range {
+            Some(known_range) => known_range.start.min(range_start)..known_range.end.max(range_end),
+            None => range_start..range_end,
+        });
+    };
+    // From the last step on: a loop's end comes before what is in it.
+    let (mut outer_start, mut outer_end) = (usize::MAX, 0);
+    for (step_index, run_instruction) in step_items.iter().enumerate().rev() {
+        if let Some((target_index, last_index, turns_numbers)) = read_loop_end(run_instruction) {
+            let loop_end = (step_index + 1).max((last_index as usize + 1).min(step_items.len()));
+            if turns_numbers {
+                add_range(target_index as usize, loop_end);
+            }
+            if step_index < outer_start {
+                (outer_start, outer_end) = (target_index as usize, loop_end);
+            }
+            outer_start = outer_start.min(target_index as usize);
+        }
+        if let RunInstruction::RandomFrom {
+            turns_numbers: true,
+            ..
+        }
+        | RunInstruction::PrintText {
+            turns_numbers: true,
+            ..
+        } = run_instruction
+        {
+            add_range(step_index, outer_end);
+        }
+    }
+    number_range
+}
+
+/// Of a loop's end that may go to the loop of numbers: the step a turn
+/// starts at, the comparison it joins, and whether it goes there.
+fn read_loop_end(run_instruction: &RunInstruction) -> Option<(u32, u32, bool)> {
+    match *run_instruction {
+        RunInstruction::IncrementJumpIfBelow {
             target_index,
             compare_index: last_index,
-            turns_numbers: true,
+            turns_numbers,
             ..
         }
         | RunInstruction::IncrementJumpSlots {
             target_index,
             compare_index: last_index,
-            turns_numbers: true,
+            turns_numbers,
             ..
         }
         | RunInstruction::StepThenLoop {
             target_index,
             compare_index: last_index,
-            turns_numbers: true,
+            turns_numbers,
             ..
         }
         | RunInstruction::AddTwiceLoop {
             target_index,
             end_index: last_index,
-            turns_numbers: true,
+            turns_numbers,
             ..
-        } = *run_instruction
-        {
-            let (range_start, range_end) = number_range.map_or((usize::MAX, 0), |number_range| {
-                (number_range.start, number_range.end)
-            });
-            number_range = Some(
-                range_start.min(target_index as usize)
-                    ..range_end
-                        .max(step_index + 1)
-                        .max((last_index as usize + 1).min(step_items.len())),
-            );
-        }
+        } => Some((target_index, last_index, turns_numbers)),
+        _ => None,
     }
-    number_range
 }
 
 /// A slot's number, when it fits a [`NumberStep`].
@@ -920,6 +946,12 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
                 is_turning: false,
                 ..
             }
+            | RunInstruction::CopyIfMissing { .. }
+            | RunInstruction::GeneralStep(CodeInstruction::CompareValues {
+                left_operand: ValueOperand::SlotValue(_),
+                right_operand: ValueOperand::ConstantItem(_),
+                ..
+            })
     )
 }
 
@@ -1193,6 +1225,7 @@ fn find_number_step(
             target_slot,
             low_value,
             range_size,
+            ..
         } => {
             let [target_slot] = find_slots([target_slot])?;
             NumberStep::RandomFrom {
@@ -2609,33 +2642,51 @@ const LEAST_STEPS_TO_LEAVE: usize = 24;
 const MOST_READ_STEPS: usize = 64;
 
 /// Marks the ends of the loops whose turns start with many steps of
-/// [`run_number_steps`]'s kinds: they go there.
+/// [`run_number_steps`]'s kinds: they go there. In those turns it marks the
+/// random numbers and the texts that many such steps come after, which go
+/// there too: a turn that had to leave comes back.
 pub(super) fn mark_number_loops(
     step_items: &mut [RunInstruction],
     joined_range: &core::ops::Range<usize>,
 ) {
-    for end_index in joined_range.clone() {
-        let (RunInstruction::IncrementJumpIfBelow { target_index, .. }
-        | RunInstruction::IncrementJumpSlots { target_index, .. }
-        | RunInstruction::StepThenLoop { target_index, .. }
-        | RunInstruction::AddTwiceLoop { target_index, .. }) = step_items[end_index]
-        else {
-            continue;
-        };
-        let is_long = starts_with_numbers(step_items, target_index as usize);
-        if let RunInstruction::IncrementJumpIfBelow { turns_numbers, .. }
-        | RunInstruction::IncrementJumpSlots { turns_numbers, .. }
-        | RunInstruction::StepThenLoop { turns_numbers, .. }
-        | RunInstruction::AddTwiceLoop { turns_numbers, .. } = &mut step_items[end_index]
+    // From the last step on: a loop's end comes before what is in it.
+    let mut loop_start = usize::MAX;
+    for step_index in joined_range.clone().rev() {
+        if let Some((target_index, _, _)) = read_loop_end(&step_items[step_index]) {
+            let is_long =
+                starts_with_numbers(step_items, target_index as usize, LEAST_NUMBER_STEPS);
+            if let RunInstruction::IncrementJumpIfBelow { turns_numbers, .. }
+            | RunInstruction::IncrementJumpSlots { turns_numbers, .. }
+            | RunInstruction::StepThenLoop { turns_numbers, .. }
+            | RunInstruction::AddTwiceLoop { turns_numbers, .. } = &mut step_items[step_index]
+            {
+                *turns_numbers = is_long;
+            }
+            if step_index < loop_start {
+                loop_start = usize::MAX;
+            }
+            loop_start = loop_start.min(target_index as usize);
+        }
+        if step_index >= loop_start
+            && let RunInstruction::RandomFrom { .. } | RunInstruction::PrintText { .. } =
+                step_items[step_index]
+            && starts_with_numbers(step_items, step_index + 1, LEAST_STEPS_TO_LEAVE)
+            && let RunInstruction::RandomFrom { turns_numbers, .. }
+            | RunInstruction::PrintText { turns_numbers, .. } = &mut step_items[step_index]
         {
-            *turns_numbers = is_long;
+            *turns_numbers = true;
         }
     }
 }
 
 /// Whether the turn that starts at `start_index` has enough steps of this
-/// loop's kinds, up to a loop's end or the first step of another kind.
-fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> bool {
+/// loop's kinds, up to a loop's end or the first step of another kind:
+/// `least_count` when none of them takes as long there.
+fn starts_with_numbers(
+    step_items: &[RunInstruction],
+    start_index: usize,
+    least_count: usize,
+) -> bool {
     let mut step_index = start_index;
     let (mut number_count, mut aside_count) = (0, 0);
     let mut has_slow_steps = false;
@@ -2647,7 +2698,7 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
         if number_step == NumberStep::LeaveLoop {
             return number_count >= LEAST_STEPS_TO_LEAVE;
         }
-        if number_count >= LEAST_NUMBER_STEPS && !has_slow_steps {
+        if number_count >= least_count && !has_slow_steps {
             return true;
         }
         has_slow_steps |=
@@ -2660,7 +2711,11 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
         step_index = match number_step {
             NumberStep::TurnBelowNumber { .. }
             | NumberStep::TurnBelowSlot { .. }
-            | NumberStep::StepThenTurn { .. } => return 2 * aside_count < number_count,
+            | NumberStep::StepThenTurn { .. } => {
+                // A whole turn is worth going there however short it is.
+                return 2 * aside_count < number_count
+                    && (least_count == LEAST_NUMBER_STEPS || number_count >= least_count);
+            }
             NumberStep::RandomAdd { .. }
             | NumberStep::AddTwiceTo { .. }
             | NumberStep::CopyTwoSlots { .. } => step_index + 2,
@@ -2909,6 +2964,40 @@ fn run_aside_step(
             };
             slot_cells[target_slot as usize] = ScriptValue::BooleanValue(is_false);
             return Some(step_index + 1);
+        }
+        RunInstruction::GeneralStep(CodeInstruction::CompareValues {
+            comparison_operator,
+            target_slot,
+            left_operand: ValueOperand::SlotValue(left_slot),
+            right_operand: ValueOperand::ConstantItem(constant_index),
+        }) => {
+            let is_true = compare_any_cells(
+                comparison_operator,
+                slot_cells.get(left_slot as usize)?,
+                constant_values.get(constant_index as usize)?,
+            )?;
+            replace_value(
+                slot_cells.get_mut(target_slot as usize)?,
+                ScriptValue::BooleanValue(is_true),
+            );
+            return Some(step_index + 1);
+        }
+        RunInstruction::CopyIfMissing {
+            checked_slot,
+            target_slot,
+            source_slot,
+            present_index,
+            missing_index,
+        } => {
+            let is_missing = matches!(
+                slot_cells.get(checked_slot as usize)?,
+                ScriptValue::NoValue | ScriptValue::NullValue
+            );
+            if is_missing {
+                let copied_value = super::view_set_value(slot_cells.get(source_slot as usize)?)?;
+                *slot_cells.get_mut(target_slot as usize)? = copied_value;
+            }
+            (is_missing, missing_index as usize, present_index as usize)
         }
         // Past the comparison it joins, as the next.
         RunInstruction::JumpJoinedText {

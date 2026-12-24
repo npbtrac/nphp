@@ -28,7 +28,8 @@ use crate::value_rules::{
     NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, OffsetRefusal, READ_ARGUMENT_FUNCTION,
     StepDirection, TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, UnsetStep, ValueBuffer, ValueView,
     cast_value, combine_text_bytes, compare_values, compute_arithmetic, find_named_number,
-    format_value, is_number_function, is_text_operation, measure_text_operation, test_condition,
+    format_value, is_number_function, is_text_operation, measure_text_operation, reads_values_late,
+    test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use alloc::boxed::Box;
@@ -3645,8 +3646,23 @@ impl BlockCompiler {
                 for _ in argument_items {
                     self.allocate_temporary();
                 }
-                for (argument_index, argument_value) in argument_items.iter().enumerate() {
-                    self.compile_into(argument_value, argument_slot + argument_index as u32);
+                let reads_first_late = late_number.is_some_and(reads_values_late)
+                    && matches!(
+                        &argument_items[..],
+                        [ScriptExpression::VariableRead { .. }, second_value]
+                            if !matches!(
+                                second_value,
+                                ScriptExpression::VariableRead { .. }
+                                    | ScriptExpression::ConstantValue(_)
+                            )
+                    );
+                if reads_first_late {
+                    self.compile_into(&argument_items[1], argument_slot + 1);
+                    self.compile_into(&argument_items[0], argument_slot);
+                } else {
+                    for (argument_index, argument_value) in argument_items.iter().enumerate() {
+                        self.compile_into(argument_value, argument_slot + argument_index as u32);
+                    }
                 }
                 if let Some(own_number) = late_number {
                     self.emit_own_number(own_number, callee_slot);
