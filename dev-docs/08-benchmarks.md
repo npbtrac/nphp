@@ -1620,7 +1620,10 @@ What it cost and brought elsewhere, against the build of stories 1 and 6
 in turn, 9 rounds of each part of epics 12 to 18, then 21 of those that
 took longer. Interpreted, `function-checks` takes 5% longer (4% more
 instructions) and `float-numbers` 8% (4% more than main, with 0.3% more
-instructions); no other part takes over 5% longer. `typed-returns` of
+instructions); no other part takes over 5% longer. Against PHP on this
+machine, 41 rounds, both are just over the 50% goal interpreted:
+`function-checks` takes 53.5% (52.2% on main, so it was over before) and
+`float-numbers` 50.6% (49.7% on main). `typed-returns` of
 epic 14 takes 12% less interpreted and 32% less compiled, and
 `value-comparisons` 22% less compiled. How many steps the joined
 operation above was had first been a field of the steps that check
