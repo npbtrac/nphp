@@ -1589,12 +1589,16 @@ and 64.7% compiled, `worked-defaults.php` 138.9% and 56.8%, and
   and took the long way, after a branch no processor can guess (compiled,
   from 23.3% to 17.5%).
 
-What it cost, against the build before epic 19, in turn, 21 to 25 rounds
+What it cost, against the build before epic 19, in turn, 21 to 41 rounds
 each: interpreted, `numeric-strings`, epic 16's `echo-values` and
 `script-messages` take 3 to 12% longer from one run to the next, with 1
 to 3% more instructions: the compiler keeps the place of the next step of
 the interpreter's own loop on the stack, where it was in a register. All
-still meet their goals. The other parts are level, within what runs vary
+still meet their goals. Three things were tried and dropped, as they
+didn't take less time: the build profile from before story 6, moving the
+code that shows messages to other cache lines (28 times fewer misses in
+`script-messages`, the same time), and a loop that keeps only the place
+of the step that runs (`numeric-strings` 14% slower). The other parts are level, within what runs vary
 by. The code between two steps of that loop, and of the loop of numbers,
 had also moved across the end of a 64-byte line, which cost `whole-calls`
 5%: `hot_functions.txt` starts both where it doesn't.
