@@ -7705,6 +7705,45 @@ impl BlockCompiler {
             ScriptExpression::NamedCall(named_call) => {
                 self.compile_named_call(named_call, target_slot);
             }
+            // `count(get_defined_vars())`: the variables are counted
+            // where they are, with no array made of them. The step is
+            // `get_defined_vars`'s own, given a number.
+            ScriptExpression::CallByName {
+                name_value,
+                argument_items,
+                line_number,
+                find_kind,
+            } if let [
+                ScriptExpression::UseScope {
+                    scope_use: ScopeUse::ListVariables,
+                    argument_items: listed_items,
+                    ..
+                },
+            ] = &argument_items[..]
+                && listed_items.is_empty()
+                && *find_kind == FindKind::VariableCall
+                && let Some(COUNT_FUNCTION | SIZE_FUNCTION) = find_own_number(name_value) =>
+            {
+                let mark_slot = self.allocate_temporary();
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot: mark_slot,
+                        source_operand: ValueOperand::ConstantValue(0),
+                    },
+                    InstructionPlace::default(),
+                );
+                self.emit_instruction(
+                    CodeInstruction::UseScope {
+                        target_slot,
+                        scope_use: ScopeUse::ListVariables,
+                        argument_slot: mark_slot,
+                        argument_count: 1,
+                        frame_index: self.current_frame_index,
+                    },
+                    create_place(*line_number, [0, 0]),
+                );
+                self.release_temporary(mark_slot);
+            }
             ScriptExpression::CallByName {
                 name_value,
                 argument_items,

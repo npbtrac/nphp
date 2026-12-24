@@ -191,6 +191,21 @@ pub unsafe extern "C" fn nphp_use_scope(
         return 0;
     };
     let given_cell = match scope_use_kind {
+        // `count(get_defined_vars())`: the step is given a number, and
+        // gives how many variables have a value.
+        ScopeUse::ListVariables if let Some(ValueView::IntegerNumber(_)) = argument_view(0) => {
+            let mut variable_count = 0;
+            // Safety: the caller's promises.
+            let is_listed =
+                unsafe { visit_scope_variables(frame_base, name_table, |_, _| variable_count += 1) };
+            if !is_listed {
+                return write_failure(ArrayFailure::MemoryShortage.into());
+            }
+            ValueCell {
+                cell_payload: variable_count,
+                cell_tag: u64::from(INTEGER_TAG),
+            }
+        }
         ScopeUse::ListVariables
             if let Some(listed_cell) =
                 // Safety: the caller's promises.

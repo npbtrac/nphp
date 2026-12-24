@@ -11286,6 +11286,29 @@ impl<'run> ScriptInterpreter<'run> {
         (argument_slot, argument_count): (u32, u32),
         frame_index: u32,
     ) -> Result<(), InstructionFailure> {
+        // `count(get_defined_vars())`: the step is given a number, and
+        // gives how many variables have a value.
+        if scope_use == ScopeUse::ListVariables
+            && argument_count == 1
+            && matches!(
+                self.slot_cells[argument_slot as usize],
+                ScriptValue::IntegerNumber(_)
+            )
+        {
+            let frame_names = Rc::clone(self.find_frame_names(frame_index));
+            let call_depth = self.call_depth;
+            let named_scope = self
+                .named_scope_items
+                .last()
+                .filter(|named_scope| named_scope.call_depth == call_depth);
+            let mut variable_count = 0;
+            Self::visit_frame_values(&frame_names, &self.slot_cells, named_scope, |_, _| {
+                variable_count += 1;
+                Ok(())
+            })?;
+            self.write_slot(target_slot, ScriptValue::IntegerNumber(variable_count));
+            return Ok(());
+        }
         // They are the call's own, read for the last time.
         let mut short_values = [const { ScriptValue::NoValue }; 3];
         let mut long_values = Vec::new();
