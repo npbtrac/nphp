@@ -65,7 +65,7 @@ use crate::value_rules::{
     TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView,
     find_own_name, format_value, is_text_operation, read_plain_number, write_missing_argument,
 };
-use crate::value_types::{CallRule, RefusedValue, TypeSet, write_type_refusal};
+use crate::value_types::{CallRule, RefusedValue, StrictRule, TypeSet, write_type_refusal};
 use crate::whole_loops::{
     SlotSet, WholeLoop, find_whole_loops, has_whole_form, list_written_slots,
 };
@@ -4283,7 +4283,7 @@ impl NativeCompiler<'_> {
                     bytecode_program,
                     (block_index, instruction_line, operand_lines[0]),
                     (target_slot, source_operand, is_moved),
-                    (type_set, record_offset),
+                    (type_set, strict_rule, record_offset),
                 );
             }
             CodeInstruction::CheckGiven {
@@ -4850,13 +4850,15 @@ impl NativeCompiler<'_> {
     /// A check of a type ([`CodeInstruction::CheckType`]): a value of one
     /// of the types passes one test and is copied, if it isn't in place;
     /// any other is out of the way of the code that runs, where a whole
-    /// number becomes a float and the runtime does the rest.
+    /// number becomes a float or, without `strict_types`, a string, a
+    /// float with no fraction a whole number, and the runtime does the
+    /// rest.
     fn emit_type_check(
         &mut self,
         bytecode_program: &BytecodeProgram,
         (block_index, instruction_line, read_line): (usize, u32, u32),
         (target_slot, source_operand, is_moved): (u32, ValueOperand, bool),
-        (type_set, record_offset): (TypeSet, u32),
+        (type_set, strict_rule, record_offset): (TypeSet, StrictRule, u32),
     ) {
         let is_in_place = source_operand == ValueOperand::SlotValue(target_slot);
         let fits_label = self.code_assembler.create_label();
@@ -4942,6 +4944,15 @@ impl NativeCompiler<'_> {
             self.emit_store_tagged(target_slot, RAX_REGISTER, FLOAT_TAG);
             self.code_assembler.emit_jump(done_label);
             self.code_assembler.place_label(general_label);
+        } else if strict_rule == StrictRule::NeverStrict {
+            if type_set.has_types(TypeSet::INTEGER_TYPE) && !type_set.has_types(TypeSet::FLOAT_TYPE)
+            {
+                self.emit_whole_check(source_slot, target_slot, done_label);
+            }
+            if type_set.has_types(TypeSet::TEXT_TYPE) && !type_set.has_types(TypeSet::INTEGER_TYPE)
+            {
+                self.emit_number_join(target_slot, source_slot, b"", done_label);
+            }
         }
         self.emit_general_check(
             bytecode_program,
@@ -4952,6 +4963,29 @@ impl NativeCompiler<'_> {
         );
         self.code_assembler.emit_jump(done_label);
         self.code_assembler.end_cold_code();
+    }
+
+    /// A float that is a whole number, for a type with `int`: the number
+    /// it is, then on to `done_label`. On to the runtime's check
+    /// otherwise: the number, as a float again, has other bytes for a
+    /// float with a fraction or past 64 bits, for `NAN` and for `-0.0`.
+    fn emit_whole_check(&mut self, source_slot: u32, target_slot: u32, done_label: CodeLabel) {
+        let source_field = find_cell_field(self.slot_base, source_slot);
+        let source_tag = find_tag_field(self.slot_base, source_slot);
+        let general_label = self.code_assembler.create_label();
+        let assembler = &mut self.code_assembler;
+        assembler.emit_compare_byte(source_tag, FLOAT_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_load_float(0, source_field);
+        assembler.emit_bytes(&[0xF2, 0x48, 0x0F, 0x2C, 0xC0]); // cvttsd2si rax, xmm0
+        assembler.emit_float_from_register(0, RAX_REGISTER);
+        assembler.emit_float_bits(RCX_REGISTER);
+        assembler.emit_load_memory(RDX_REGISTER, source_field);
+        assembler.emit_register_operation(CMP_OPCODE, RCX_REGISTER, RDX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        self.emit_store_tagged(target_slot, RAX_REGISTER, INTEGER_TAG);
+        self.code_assembler.emit_jump(done_label);
+        self.code_assembler.place_label(general_label);
     }
 
     /// The check of a value of none of the types, by the runtime: it is

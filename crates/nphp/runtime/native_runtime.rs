@@ -3255,6 +3255,14 @@ pub unsafe extern "C" fn nphp_is_identical(left_cell: *const ValueCell, right_ce
         // Safety: both come from view_text_pair.
         return u64::from(unsafe { is_same_view(left_bytes, right_bytes) });
     }
+    // Two values of one tag that says all of them, or of two tags.
+    let (left_tag, right_tag) = (value_cells::read_tag(left_cell), value_cells::read_tag(right_cell));
+    if left_tag != right_tag {
+        return 0;
+    }
+    if matches!(left_tag, NULL_TAG | FALSE_TAG | TRUE_TAG) {
+        return 1;
+    }
     // Safety: as above.
     unsafe { check_identical_generally(left_cell, right_cell) }
 }
