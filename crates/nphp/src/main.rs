@@ -10,6 +10,11 @@
 
 extern crate alloc;
 
+// Shared with the runtime, which uses other parts of it.
+#[allow(dead_code)]
+mod array_blocks;
+mod array_items;
+mod array_paths;
 mod direct_lexer;
 mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
@@ -37,6 +42,7 @@ mod script_allocator;
 #[allow(dead_code)]
 mod script_value;
 mod setting_files;
+mod slot_paths;
 mod small_blocks;
 // A compiled program finds paths and the time with it too.
 #[allow(dead_code)]

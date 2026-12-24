@@ -10,15 +10,17 @@
 //! messages, the functions a script sets for them and for the end,
 //! settings, and the limits on memory and time),
 //! `comparison/script-epic-17.php` (everything epic 17 built: the other
-//! operators, ways to give a value, strings, casts and statements) and
+//! operators, ways to give a value, strings, casts and statements),
+//! `comparison/script-epic-18.php` (what epic 18 has built of arrays) and
 //! `comparison/script-overall.php` (some of what each epic built), run
-//! by `php -n` and by nphp in both of its modes, in 3 rounds. Each round runs PHP once, then each mode. Only the averages
-//! decide: over the 3 rounds nphp takes at most 50% of PHP's time and 20%
-//! of its memory in interpreter mode, 25% and 10% in compiler mode: the
-//! standard of each part (`dev-docs/08-benchmarks.md`), for every script
-//! since Dec 22, 2026. The script of `include` may take 70% of the time in
-//! interpreter mode and 30% in compiler mode ([`INCLUDE_LIMITS`]), as the
-//! owner set for `eval` and `include`, with the same memory; `eval` is in
+//! by `php -n` and by nphp in both of its modes, in 3 rounds. Each round
+//! runs PHP once, then each mode. Only the averages decide: over the 3
+//! rounds nphp takes at most 50% of PHP's time and 20% of its memory in
+//! interpreter mode, 25% and 10% in compiler mode: the standard of each
+//! part (`dev-docs/08-benchmarks.md`), for every script since Dec 22,
+//! 2026. The script of `include` may take 70% of the time in interpreter
+//! mode and 30% in compiler mode ([`INCLUDE_LIMITS`]), as the owner set
+//! for `eval` and `include`, with the same memory; `eval` is in
 //! `script-epic-15.php`, among other parts, which has the others' limits.
 //!
 //! An `include` takes far longer than a loop of numbers, and so does
@@ -518,6 +520,13 @@ fn compare_scripts_with_php() {
             TURN_COUNT,
         ),
         (
+            "script-epic-18.php",
+            ScriptPart::WholeScript,
+            "",
+            "script-epic-18.php",
+            TURN_COUNT,
+        ),
+        (
             "script-overall.php",
             ScriptPart::WholeScript,
             "",
@@ -552,10 +561,9 @@ fn compare_scripts_with_php() {
             "{}",
             String::from_utf8_lossy(&compile_output.stderr)
         );
-        let script_limits = if source_name == "script-epic-12-include.php" {
-            &INCLUDE_LIMITS
-        } else {
-            &SCRIPT_LIMITS
+        let script_limits = match source_name {
+            "script-epic-12-include.php" => &INCLUDE_LIMITS,
+            _ => &SCRIPT_LIMITS,
         };
         failure_items.extend(compare_script(
             &format!("{source_name}{part_label}"),

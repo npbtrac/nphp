@@ -3,5 +3,18 @@
 # mode's memory (from about 2.6 MB to 1.3 MB for Script 1) and saves
 # start-up time. It needs glibc's static library (libc.a), which comes
 # with libc6-dev (build-essential) on Debian and Ubuntu.
+#
+# nphp is also built with a profile of itself (profile-guided
+# optimisation): crates/nphp/build_profile.profdata says how often each
+# branch was taken while interpreter mode ran the comparison scripts, and
+# the compiler lays the paths taken most out together and keeps their
+# values in the processor's registers. The code is the same; interpreter
+# mode takes about a tenth less time. crates/nphp/write_build_profile.sh
+# writes the file again; a function changed since then is built with no
+# profile, and says nothing of it.
 [target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "profile-use=crates/nphp/build_profile.profdata",
+    "-C", "llvm-args=-no-pgo-warn-mismatch",
+]

@@ -42,6 +42,18 @@ mod site_places;
 #[path = "error_handlers.rs"]
 #[allow(dead_code)]
 mod error_handlers;
+#[path = "../src/array_blocks.rs"]
+#[allow(dead_code)]
+mod array_blocks;
+#[path = "../src/array_paths.rs"]
+#[allow(dead_code)]
+mod array_paths;
+#[path = "array_items.rs"]
+#[allow(dead_code)]
+mod array_items;
+#[path = "../src/name_hasher.rs"]
+#[allow(dead_code)]
+mod name_hasher;
 #[path = "value_cells.rs"]
 #[allow(dead_code)]
 mod value_cells;

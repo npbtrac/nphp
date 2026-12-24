@@ -33,9 +33,10 @@ the same table.
 A string is a block: how many places use it, its length, and its bytes.
 Assigning a string to another variable shares the block and counts one
 more use. Giving the variable another value, of any type, counts one use
-less. The last use frees the block. There are no arrays or objects, so no
-value can point back at itself, and counting uses is enough: a loop that
-makes a new string on every turn uses no more memory on its last turn
+less. The last use frees the block. Arrays (epic 18) are blocks counted
+the same way ([how they are kept](06-memory-design.md)). There are no
+references or objects yet, so no value can point back at itself, and
+counting uses is enough: a loop that makes a new string on every turn uses no more memory on its last turn
 than on its first.
 
 - **Interpreter mode:** `TextValue`, an `Rc` of the bytes. A string of

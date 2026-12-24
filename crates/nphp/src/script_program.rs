@@ -14,6 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use crate::array_blocks::ArrayValue;
 use crate::scope_names::ScopeNames;
 use crate::source_files::FileCheck;
 use crate::source_lexer::SourceNotice;
@@ -307,6 +308,18 @@ pub enum ScriptConstant {
     IntegerNumber(i64),
     FloatNumber(f64),
     TextBytes(Vec<u8>),
+    /// An array whose keys and values are all written in the script: made
+    /// once, when its code is compiled.
+    ArrayItems(ArrayValue),
+}
+
+/// `<key> => <value>` or `<value>` between `[` and `]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrayElement {
+    pub key_value: Option<ScriptExpression>,
+    pub element_value: ScriptExpression,
+    /// Where the value starts: the line PHP names.
+    pub line_number: u32,
 }
 
 /// A condition and the statements it runs.
@@ -379,6 +392,11 @@ pub enum CombineOperator {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptExpression {
     ConstantValue(ScriptConstant),
+    /// `[<value>, <key> => <value>]` or `array(...)`.
+    ArrayLiteral {
+        element_items: Vec<ArrayElement>,
+        line_number: u32,
+    },
     /// `__FILE__` or `__DIR__`: the full path of a file of the site, or
     /// its folder, then `added_bytes`. Interpreter mode gives
     /// `place_text`; a compiled program gives the root of the place it
@@ -463,14 +481,14 @@ pub enum ScriptExpression {
     JoinParts {
         part_items: Vec<TemplatePart>,
     },
-    /// `<container>[<key>]`: a string's character.
+    /// `<container>[<key>]`: an array's element or a string's character.
     ReadOffset {
         container_value: Box<ScriptExpression>,
         key_value: Box<ScriptExpression>,
         line_number: u32,
     },
-    /// `$text[<key>] = <value>`: the value is the character written, or
-    /// `null` when the string has no such place.
+    /// `$list[<key>] = <value>`: the value is what is written; of a
+    /// string, the character, or `null` when it has no such place.
     AssignOffset {
         assign_target: AssignTarget,
         assigned_value: Box<ScriptExpression>,
@@ -714,9 +732,21 @@ impl ScriptExpression {
                 key_value,
                 ..
             } => {
-                container_value.find_fixed_kind()?;
+                let container_kind = container_value.find_fixed_kind()?;
                 key_value.find_fixed_kind()?;
-                Some(FixedKind::TextBytes)
+                Some(match container_kind {
+                    FixedKind::TextBytes => FixedKind::TextBytes,
+                    _ => FixedKind::OtherValue,
+                })
+            }
+            ScriptExpression::ArrayLiteral { element_items, .. } => {
+                for array_element in element_items {
+                    if let Some(key_value) = &array_element.key_value {
+                        key_value.find_fixed_kind()?;
+                    }
+                    array_element.element_value.find_fixed_kind()?;
+                }
+                Some(FixedKind::OtherValue)
             }
             ScriptExpression::ChooseValue {
                 condition_value,
@@ -807,9 +837,26 @@ impl ScriptExpression {
                 left_value.settle_constant_form(line_number)
                     && right_value.settle_constant_form(line_number)
             }
+            // PHP refuses `(array)` there only for what isn't written out.
             ScriptExpression::NotValue(inner_value)
             | ScriptExpression::CastValue { inner_value, .. } => {
                 inner_value.settle_constant_form(line_number)
+            }
+            ScriptExpression::ArrayLiteral {
+                element_items,
+                line_number: value_line,
+            } => {
+                *value_line = line_number;
+                element_items.iter_mut().all(|array_element| {
+                    array_element.line_number = line_number;
+                    array_element
+                        .key_value
+                        .as_mut()
+                        .is_none_or(|key_value| key_value.settle_constant_form(line_number))
+                        && array_element
+                            .element_value
+                            .settle_constant_form(line_number)
+                })
             }
             ScriptExpression::ChooseValue {
                 condition_value,

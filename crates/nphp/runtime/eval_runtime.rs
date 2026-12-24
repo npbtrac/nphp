@@ -71,6 +71,22 @@ mod script_interpreter;
 #[path = "error_handlers.rs"]
 #[allow(dead_code)]
 mod error_handlers;
+#[path = "../src/array_blocks.rs"]
+#[allow(dead_code)]
+mod array_blocks;
+#[path = "../src/array_paths.rs"]
+#[allow(dead_code)]
+mod array_paths;
+#[path = "array_items.rs"]
+#[allow(dead_code)]
+mod array_items;
+#[path = "item_crossing.rs"]
+mod item_crossing;
+#[path = "../src/name_hasher.rs"]
+#[allow(dead_code)]
+mod name_hasher;
+#[path = "../src/slot_paths.rs"]
+mod slot_paths;
 #[path = "value_cells.rs"]
 #[allow(dead_code)]
 mod value_cells;

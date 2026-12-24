@@ -432,6 +432,8 @@ const WORD_ITEMS: &[(&str, u8)] = &[
     ("php_ini_scanned_files", IS_OWN_CALL),
     ("ini_parse_quantity", IS_OWN_CALL),
     ("memory_get_usage", IS_OWN_CALL),
+    ("count", IS_OWN_CALL),
+    ("sizeof", IS_OWN_CALL),
     ("memory_get_peak_usage", IS_OWN_CALL),
     ("memory_reset_peak_usage", IS_OWN_CALL),
     ("set_time_limit", IS_OWN_CALL),

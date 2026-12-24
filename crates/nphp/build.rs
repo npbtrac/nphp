@@ -28,6 +28,11 @@ fn main() {
     for watched_path in [
         "runtime",
         "src/native_layout.rs",
+        "src/array_blocks.rs",
+        "src/array_paths.rs",
+        "src/item_steps.rs",
+        "src/slot_paths.rs",
+        "src/name_hasher.rs",
         "src/value_rules.rs",
         "src/float_power.rs",
         "src/php_messages.rs",

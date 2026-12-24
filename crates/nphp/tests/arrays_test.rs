@@ -1,0 +1,464 @@
+//! Arrays, epic 18 (#128), in both modes: what stops a script that uses
+//! one, the lines of the warnings, and the limits. Each answer is what
+//! `php -n` 8.5.14 gives; the values are in
+//! `comparison/same_output/array_values.php`.
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+mod common;
+use common::RunLimit;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const FAILURE_EXIT_CODE: i32 = 255;
+
+fn run_nphp_in(working_folder: &Path, argument_items: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_nphp"))
+        // No ini file of the machine: the tests set what they read.
+        .env_remove("PHPRC")
+        .env_remove("PHP_INI_SCAN_DIR")
+        .current_dir(working_folder)
+        .args(argument_items)
+        .output_within_limit()
+        .expect("nphp runs")
+}
+
+fn create_test_folder(test_name: &str) -> PathBuf {
+    let test_folder =
+        std::env::temp_dir().join(format!("nphp-array-{}-{test_name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&test_folder);
+    std::fs::create_dir_all(&test_folder).expect("test folder");
+    test_folder
+}
+
+/// What a run gave: exit code, output, error output.
+#[derive(Debug, PartialEq)]
+struct RunAnswer {
+    exit_code: Option<i32>,
+    output_text: String,
+    error_text: String,
+}
+
+fn describe_output(script_output: Output) -> RunAnswer {
+    RunAnswer {
+        exit_code: script_output.status.code(),
+        output_text: String::from_utf8_lossy(&script_output.stdout).into_owned(),
+        error_text: String::from_utf8_lossy(&script_output.stderr).into_owned(),
+    }
+}
+
+/// Writes the files, runs `main.php` in interpreter mode and, when it
+/// compiles, as a compiled program, and checks that both give the same
+/// answer; gives it. A script that is refused must be refused by `nphp
+/// compile` with the same message, and give no program.
+fn run_both_modes(test_name: &str, file_items: &[(&str, &str)]) -> RunAnswer {
+    let test_folder = create_test_folder(test_name);
+    for (file_name, file_text) in file_items {
+        std::fs::write(test_folder.join(file_name), file_text).expect("test file");
+    }
+    let interpreter_answer = describe_output(run_nphp_in(&test_folder, &["main.php"]));
+    let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
+    let program_answer = if compile_output.status.success() {
+        describe_output(
+            Command::new(test_folder.join("main"))
+                .current_dir(&test_folder)
+                .output_within_limit()
+                .expect("the program runs"),
+        )
+    } else {
+        assert!(!test_folder.join("main").exists(), "{test_name}");
+        describe_output(compile_output)
+    };
+    let _ = std::fs::remove_dir_all(&test_folder);
+    let folder_text = test_folder.to_string_lossy().into_owned();
+    let (interpreter_answer, program_answer) = (
+        hide_test_folder(interpreter_answer, &folder_text),
+        hide_test_folder(program_answer, &folder_text),
+    );
+    assert_eq!(program_answer, interpreter_answer, "{test_name}");
+    program_answer
+}
+
+/// The test's folder, in a run's output, as `ROOT`: PHP's messages name
+/// files by their full paths.
+fn hide_test_folder(run_answer: RunAnswer, folder_text: &str) -> RunAnswer {
+    RunAnswer {
+        output_text: run_answer.output_text.replace(folder_text, "ROOT"),
+        error_text: run_answer.error_text.replace(folder_text, "ROOT"),
+        ..run_answer
+    }
+}
+
+fn check_answer(
+    test_name: &str,
+    file_items: &[(&str, &str)],
+    (exit_code, output_text, error_text): (i32, &str, &str),
+) {
+    let run_answer = run_both_modes(test_name, file_items);
+    assert_eq!(
+        run_answer,
+        RunAnswer {
+            exit_code: Some(exit_code),
+            output_text: output_text.to_string(),
+            error_text: error_text.to_string(),
+        },
+        "{test_name}"
+    );
+}
+
+/// What stops a script that uses an array, one line each: the line, and
+/// what PHP prints for it.
+const STOPPED_LINES: &[(&str, &str)] = &[
+    (
+        "$item_list = [1]; echo $item_list[[]];",
+        "\nFatal error: Uncaught TypeError: Cannot access offset of type array on array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = [1]; echo isset($item_list[[]]);",
+        "\nFatal error: Uncaught TypeError: Cannot access offset of type array in isset or empty in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = [1]; unset($item_list[[]]);",
+        "\nFatal error: Uncaught TypeError: Cannot unset offset of type array on array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = 'str'; echo $item_list[[]];",
+        "\nFatal error: Uncaught TypeError: Cannot access offset of type array on string in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = 'str'; unset($item_list[0]);",
+        "\nFatal error: Uncaught Error: Cannot unset string offsets in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = 'str'; $item_list[] = 'x';",
+        "\nFatal error: Uncaught Error: [] operator not supported for strings in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = 'str'; $item_list['x'] = 'x';",
+        "\nFatal error: Uncaught TypeError: Cannot access offset of type string on string in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = 'str'; $item_list[0]['x'] = 'x';",
+        "\nFatal error: Uncaught Error: Cannot use string offset as an array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = 5; $item_list[] = 1;",
+        "\nFatal error: Uncaught Error: Cannot use a scalar value as an array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = [9223372036854775807 => 1]; $item_list[] = 2;",
+        "\nFatal error: Uncaught Error: Cannot add element to the array as the next element is already occupied in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = 5; unset($item_list[1]); echo 'ok';",
+        "\nFatal error: Uncaught Error: Cannot unset offset in a non-array variable in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = ['n' => [1]]; $item_list['n']++;",
+        "\nFatal error: Uncaught TypeError: Cannot increment array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = ['n' => [1]]; $item_list['n'] += 5;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array + int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = ['n' => 6]; $item_list['n'] %= 0;",
+        "\nFatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = [1,2]; echo $item_list[] ?? 5;",
+        "\nFatal error: Cannot use [] for reading in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "$quiet_value = 'abc'; $quiet_value[1] .= 'z'; echo $quiet_value;",
+        "\nFatal error: Uncaught Error: Cannot use assign-op operators with string offsets in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$quiet_value = 'abc'; $quiet_value[1]++; echo $quiet_value;",
+        "\nFatal error: Uncaught Error: Cannot increment/decrement string offsets in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$quiet_value = 'abc'; $quiet_value[$item_index] = $inner_index;",
+        "\nWarning: Undefined variable $item_index in ROOT/main.php on line 2\n\nWarning: String offset cast occurred in ROOT/main.php on line 2\n\nWarning: Undefined variable $inner_index in ROOT/main.php on line 2\n\nFatal error: Uncaught Error: Cannot assign an empty string to a string offset in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo -[];",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array * int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo 1 - [];",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int - array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = [1]; echo ~$item_list;",
+        "\nFatal error: Uncaught TypeError: Cannot perform bitwise not on array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = [1]; --$item_list;",
+        "\nFatal error: Uncaught TypeError: Cannot decrement array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = [1]; echo $item_list % 2;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array % int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = [1]; echo $item_list << 2;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array << int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo count(5);",
+        "\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, int given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo count(null);",
+        "\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, null given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo sizeof('x');",
+        "\nFatal error: Uncaught TypeError: sizeof(): Argument #1 ($value) must be of type Countable|array, string given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo count();",
+        "\nFatal error: Uncaught ArgumentCountError: count() expects at least 1 argument, 0 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): count()\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo count([1], 5);",
+        "\nFatal error: Uncaught ValueError: count(): Argument #2 ($mode) must be either COUNT_NORMAL or COUNT_RECURSIVE in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): count(Array, 5)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo count([1], []);",
+        "\nFatal error: Uncaught TypeError: count(): Argument #2 ($mode) must be of type int, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): count(Array, Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "const LA = [1,2]; LA[0] = 5;",
+        "\nFatal error: Cannot use temporary expression in write context in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "$item_list = 5; $item_list += [5];",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int + array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = null; $item_list += [5]; echo $item_list;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: null + array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo match([1]) { [1] => 'arr', default => 'd' }; echo match([1]) { [2] => 'arr' };",
+        "arr\nFatal error: Uncaught UnhandledMatchError: Unhandled match case of type array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = [1]; echo $item_list, \"\\n\"; exit($item_list);",
+        "\nWarning: Array to string conversion in ROOT/main.php on line 2\nArray\n\nFatal error: Uncaught TypeError: exit(): Argument #1 ($status) must be of type string|int, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): exit(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$function_name = ['a','b']; $function_name();",
+        "\nFatal error: Uncaught Error: Class \"a\" not found in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$function_name = [1]; $function_name();",
+        "\nFatal error: Uncaught Error: Array callback must have exactly two elements in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$function_name = ['a','b','c']; call_user_func($function_name);",
+        "\nFatal error: Uncaught TypeError: call_user_func(): Argument #1 ($callback) must be a valid callback, array callback must have exactly two members in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "call_user_func(['a', 'b'], 1);",
+        "\nFatal error: Uncaught TypeError: call_user_func(): Argument #1 ($callback) must be a valid callback, class \"a\" not found in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo function_exists([]);",
+        "\nFatal error: Uncaught TypeError: function_exists(): Argument #1 ($function) must be of type string, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): function_exists(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo define([], 1);",
+        "\nFatal error: Uncaught TypeError: define(): Argument #1 ($constant_name) must be of type string, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): define(Array, 1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo defined([]);",
+        "\nFatal error: Uncaught TypeError: defined(): Argument #1 ($constant_name) must be of type string, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): defined(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo constant([]);",
+        "\nFatal error: Uncaught TypeError: constant(): Argument #1 ($name) must be of type string, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): constant(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo ini_set('precision', []);",
+        "\nFatal error: Uncaught TypeError: ini_set(): Argument #2 ($value) must be of type string|int|float|bool|null in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): ini_set('precision', Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo ini_get([]);",
+        "\nFatal error: Uncaught TypeError: ini_get(): Argument #1 ($option) must be of type string, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): ini_get(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo error_reporting([]);",
+        "\nFatal error: Uncaught TypeError: error_reporting(): Argument #1 ($error_level) must be of type ?int, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): error_reporting(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "trigger_error([]);",
+        "\nFatal error: Uncaught TypeError: trigger_error(): Argument #1 ($message) must be of type string, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): trigger_error(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "trigger_error('x', []);",
+        "\nFatal error: Uncaught TypeError: trigger_error(): Argument #2 ($error_level) must be of type int, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): trigger_error('x', Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "set_error_handler([]);",
+        "\nFatal error: Uncaught TypeError: set_error_handler(): Argument #1 ($callback) must be a valid callback or null, array callback must have exactly two members in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): set_error_handler(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "set_error_handler(['a', 'b']);",
+        "\nFatal error: Uncaught TypeError: set_error_handler(): Argument #1 ($callback) must be a valid callback or null, class \"a\" not found in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): set_error_handler(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo rand([], 1);",
+        "\nFatal error: Uncaught TypeError: rand(): Argument #1 ($min) must be of type int, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): rand(Array, 1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo rand(1, []);",
+        "\nFatal error: Uncaught TypeError: rand(): Argument #2 ($max) must be of type int, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): rand(1, Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "error_log([]);",
+        "\nFatal error: Uncaught TypeError: error_log(): Argument #1 ($message) must be of type string, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): error_log(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "set_time_limit([]);",
+        "\nFatal error: Uncaught TypeError: set_time_limit(): Argument #1 ($seconds) must be of type int, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): set_time_limit(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$item_list = [1, , 2];",
+        "\nFatal error: Cannot use empty array elements in arrays in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "if (false) { $item_list = [[] => 1]; } echo 1;",
+        "\nFatal error: Illegal offset type in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "$other_list=[1]; echo '' * $other_list;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array * string in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$other_list=[1]; echo 1.5 * $other_list;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array * float in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$other_list=[1]; echo 1 | $other_list;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array | int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$other_list=[1]; echo 1 & $other_list;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array & int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$other_list=[1]; echo null ^ $other_list;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array ^ null in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$other_list=[1]; echo 1 ** $other_list;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int ** array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo 1 * [2];",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int * array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$first_value=\"b\"; echo \"5a\" * $first_value;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: string * string in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo 1.5 * [1] * 2;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: float * array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$first_value=[1]; echo true & $first_value;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array & bool in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$first_value=[1]; echo 5 % $first_value;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int % array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$first_value=[1]; echo 5 << $first_value;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int << array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$second_value=1; $first_value=[1]; echo ($second_value+1) ^ $first_value;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array ^ int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$second_value=1; $first_value=[1]; echo ($second_value == 1) * $first_value;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array * bool in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$second_value=1; $first_value=[1]; $key_value='y'; echo $$key_value * $first_value;",
+        "\nWarning: Undefined variable $y in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: Unsupported operand types: array * null in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+];
+
+#[test]
+fn stop_like_php_with_arrays() {
+    for (line_index, (script_line, expected_output)) in STOPPED_LINES.iter().enumerate() {
+        check_answer(
+            &format!("stop-{line_index}"),
+            &[("main.php", &format!("<?php\n{script_line}\n"))],
+            (FAILURE_EXIT_CODE, expected_output, ""),
+        );
+    }
+}
+
+/// Each warning at the line of the value it is about, and an element read
+/// and written in code from `eval` and in an included file.
+#[test]
+fn give_messages_at_their_lines() {
+    check_answer(
+        "lines",
+        &[
+            (
+                "main.php",
+                "<?php\n$name_items = ['first' => 1];\necho $name_items['none']\n  . $name_items[7];\neval('$name_items[] = 5; echo $name_items[9];');\ninclude 'part.php';\necho $name_items;\necho count($name_items), \"\\n\";\n",
+            ),
+            (
+                "part.php",
+                "<?php\n\n$name_items['part'] = 'p';\necho $name_items[0], $name_items['gone'];\n",
+            ),
+        ],
+        (
+            0,
+            "\nWarning: Undefined array key \"none\" in ROOT/main.php on line 3\n\nWarning: Undefined array key 7 in ROOT/main.php on line 4\n\nWarning: Undefined array key 9 in ROOT/main.php(5) : eval()'d code on line 1\n5\nWarning: Undefined array key \"gone\" in ROOT/part.php on line 4\n\nWarning: Array to string conversion in ROOT/main.php on line 7\nArray3\n",
+            "",
+        ),
+    );
+}
+
+/// An array counts against `memory_limit`, whose message is PHP's but for
+/// the sizes.
+#[test]
+fn stop_at_the_memory_limit() {
+    let run_answer = run_both_modes(
+        "memory",
+        &[(
+            "main.php",
+            "<?php\nini_set('memory_limit', '8M');\n$number_list = [];\nwhile (true) {\n    $number_list[] = 1;\n}\n",
+        )],
+    );
+    assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE));
+    assert!(
+        run_answer.output_text.starts_with(
+            "\nFatal error: Allowed memory size of 8388608 bytes exhausted (tried to allocate "
+        ),
+        "{run_answer:?}"
+    );
+}
+
+/// Arrays a million deep are let go of without running out of stack.
+#[test]
+fn let_go_of_deep_arrays() {
+    check_answer(
+        "deep",
+        &[(
+            "main.php",
+            "<?php\n$deep_list = [];\nfor ($step_index = 0; $step_index < 1000000; $step_index++) {\n    $deep_list = [$deep_list];\n}\necho count($deep_list), \"\\n\";\n$deep_list = null;\necho \"gone\\n\";\n",
+        )],
+        (0, "1\ngone\n", ""),
+    );
+}

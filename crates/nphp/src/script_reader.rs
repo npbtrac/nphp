@@ -28,11 +28,12 @@ use core::cell::RefCell;
 use crate::path_store::FolderStore;
 use crate::php_messages::{E_DEPRECATED, E_WARNING};
 use crate::scope_names::ScopeNames;
+use crate::script_bytecode::find_refused_key;
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    AssignTarget, CombineOperator, ConditionBranch, FixedKind, FunctionBody, IncludeKind,
-    LogicOperator, MatchArm, NameMap, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction,
-    ScriptProgram, ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
+    ArrayElement, AssignTarget, CombineOperator, ConditionBranch, FixedKind, FunctionBody,
+    IncludeKind, LogicOperator, MatchArm, NameMap, ScriptConstant, ScriptExpression, ScriptFile,
+    ScriptFunction, ScriptProgram, ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
 };
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::source_lexer::{
@@ -936,7 +937,7 @@ impl<'reader> FileParser<'reader> {
                         .insert(*variable_slot);
                 }
                 AssignTarget::NamedVariable { .. } => self.program_reader.mark_any_unset(),
-                // Only a character, which PHP refuses to take out.
+                // The variable itself stays.
                 AssignTarget::TextOffset { .. } => {}
             }
             statement_list.push(ScriptStatement::UnsetVariable {
@@ -2697,6 +2698,9 @@ impl<'reader> FileParser<'reader> {
                 self.expect_mark(mark!(")"))?;
                 Ok(inner_value)
             }
+            TokenKind::PunctuationMark(mark!("[")) => {
+                self.parse_array_literal(line_number, mark!("]"))
+            }
             TokenKind::PunctuationMark(mark!("$")) => self.parse_variable_by_name(line_number),
             TokenKind::PunctuationMark(mark!("++")) => {
                 self.parse_prefix_step(StepDirection::StepUp)
@@ -2762,6 +2766,12 @@ impl<'reader> FileParser<'reader> {
             TokenKind::NameWord(_) if find_include_kind(word_kind).is_some() => {
                 let include_kind = find_include_kind(word_kind).expect("checked just above");
                 self.parse_include(line_number, include_kind)
+            }
+            TokenKind::NameWord(_)
+                if word_kind == word!("array") && self.is_mark_next(mark!("(")) =>
+            {
+                self.skip_token();
+                self.parse_array_literal(line_number, mark!(")"))
             }
             TokenKind::NameWord(_)
                 if word_kind == word!("isset") && self.is_mark_next(mark!("(")) =>
@@ -2856,7 +2866,9 @@ impl<'reader> FileParser<'reader> {
                         ValueView::TextBytes(text_bytes) => {
                             ScriptConstant::TextBytes(text_bytes.to_vec())
                         }
-                        ValueView::NullValue | ValueView::BooleanValue(_) => {
+                        ValueView::NullValue
+                        | ValueView::BooleanValue(_)
+                        | ValueView::ArrayItems(_) => {
                             unreachable!("no constant of numbers is one")
                         }
                     }));
@@ -2879,6 +2891,85 @@ impl<'reader> FileParser<'reader> {
                 Err(self.create_unexpected_error(source_token, "a value"))
             }
         }
+    }
+
+    /// After `[` or `array(`: the elements, up to `close_mark`.
+    fn parse_array_literal(
+        &mut self,
+        line_number: u32,
+        close_mark: MarkKind,
+    ) -> Result<ScriptExpression, ScriptError> {
+        self.enter_nesting(line_number)?;
+        let mut element_items: Vec<ArrayElement> = Vec::new();
+        while !self.is_mark_next(close_mark) {
+            let element_token = self.peek_token();
+            let refused_text = match &element_token.token_kind {
+                TokenKind::PunctuationMark(mark!(",")) => {
+                    return Err(self.create_error(
+                        ErrorKind::DeclarationMistake,
+                        "Cannot use empty array elements in arrays".to_string(),
+                        // PHP's line: that of the last one before it.
+                        element_items
+                            .last()
+                            .map_or(element_token.line_number, |last_element| {
+                                last_element.line_number
+                            }),
+                    ));
+                }
+                TokenKind::UnknownOperator("...") => Some("\"...\" in an array"),
+                _ => None,
+            };
+            if let Some(refused_text) = refused_text {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    refused_text.to_string(),
+                    element_token.line_number,
+                ));
+            }
+            let mut element_line = element_token.line_number;
+            let mut element_value = self.parse_expression()?;
+            let mut key_value = None;
+            if self.is_mark_next(mark!("=>")) {
+                self.skip_token();
+                element_line = self.peek_token().line_number;
+                key_value = Some(core::mem::replace(
+                    &mut element_value,
+                    self.parse_expression()?,
+                ));
+            }
+            element_items.push(ArrayElement {
+                key_value,
+                element_value,
+                line_number: element_line,
+            });
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+            } else if !self.is_mark_next(close_mark) {
+                return Err(
+                    self.create_unexpected_error(self.peek_token(), "\",\" or the array's end")
+                );
+            }
+        }
+        self.skip_token();
+        self.leave_nesting();
+        if self.is_mark_next(mark!("=")) {
+            return Err(self.create_error(
+                ErrorKind::NotSupported,
+                "taking an array apart".to_string(),
+                line_number,
+            ));
+        }
+        if let Some(key_line) = find_refused_key(&element_items) {
+            return Err(self.create_error(
+                ErrorKind::DeclarationMistake,
+                "Illegal offset type".to_string(),
+                key_line,
+            ));
+        }
+        Ok(ScriptExpression::ArrayLiteral {
+            element_items,
+            line_number,
+        })
     }
 
     /// After `match`: `(<subject>) { <value>, <value> => <result>, ... }`.
@@ -3447,7 +3538,9 @@ impl<'reader> FileParser<'reader> {
                 | "memory_get_usage"
                 | "memory_get_peak_usage"
                 | "memory_reset_peak_usage"
-                | "set_time_limit",
+                | "set_time_limit"
+                | "count"
+                | "sizeof",
                 _,
             ) => Ok(call_by_name(argument_items)),
             ("func_num_args", 0) => {

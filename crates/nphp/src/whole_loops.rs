@@ -119,6 +119,7 @@ fn find_slot_effect(
         | CodeInstruction::JumpIfLess { .. }
         | CodeInstruction::StartCall { .. }
         | CodeInstruction::PassArgument { .. }
+        | CodeInstruction::PathKey { .. }
         | CodeInstruction::ReturnValue { .. }
         | CodeInstruction::ReturnFromFile { .. }
         | CodeInstruction::StopUnmatched { .. }
@@ -126,6 +127,12 @@ fn find_slot_effect(
         CodeInstruction::CopyValue { target_slot, .. }
         | CodeInstruction::ArithmeticValue { target_slot, .. }
         | CodeInstruction::ReadOffset { target_slot, .. }
+        | CodeInstruction::ReadPath { target_slot, .. }
+        | CodeInstruction::CountItems { target_slot, .. }
+        | CodeInstruction::StartArray { target_slot, .. }
+        | CodeInstruction::AddElement { target_slot, .. }
+        | CodeInstruction::SetPlace { target_slot, .. }
+        | CodeInstruction::MoveValue { target_slot, .. }
         | CodeInstruction::JoinParts { target_slot, .. }
         | CodeInstruction::JoinValues { target_slot, .. }
         | CodeInstruction::CompareValues { target_slot, .. }
@@ -162,6 +169,11 @@ fn find_slot_effect(
             ..
         } => vec![target_slot, variable_slot],
         CodeInstruction::WriteOffset {
+            result_slot,
+            container_slot,
+            ..
+        }
+        | CodeInstruction::ChangePath {
             result_slot,
             container_slot,
             ..
