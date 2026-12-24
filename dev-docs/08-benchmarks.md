@@ -16,7 +16,7 @@ be greedy"); the rules are in
 
 Until then the whole scripts had 80% and 50% of PHP's time and 25% of its
 memory, but for `script-overall.php`. The tables were recorded on
-Dec 23, 2026, after story 2 of epic 18 (#128), on an Intel i5-10400 with
+Dec 23, 2026, after stories 2 and 3 of epic 18 (#128), on an Intel i5-10400 with
 other programs running (a browser, an editor), against PHP 8.5.14 run as
 `php -n` (no OPcache, no JIT). Output goes to `/dev/null`.
 
@@ -67,8 +67,8 @@ other programs running (a browser, an editor), against PHP 8.5.14 run as
 | `script-epic-15.php` | 6,770 ms, 16,944 KiB | 1,383 ms (20.4%), 2,867 KiB (16.9%) | 1,049 ms (15.5%), 1,244 KiB (7.3%) |
 | `script-epic-16.php` | 9,132 ms, 16,932 KiB | 1,888 ms (20.7%), 2,611 KiB (15.4%) | 829 ms (9.1%), 501 KiB (3.0%) |
 | `script-epic-17.php` | 3,954 ms, 17,024 KiB | 1,308 ms (33.1%), 2,761 KiB (16.2%) | 565 ms (14.3%), 625 KiB (3.7%) |
-| `script-epic-18.php` | 1,937 ms, 17,044 KiB | 1,932 ms (**99.7%**), 2,507 KiB (14.7%) | 1,014 ms (**52.4%**), 460 KiB (2.7%) |
-| `script-overall.php` | 4,990 ms, 17,208 KiB | 2,098 ms (42.0%), 2,675 KiB (15.5%) | 918 ms (18.4%), 531 KiB (3.1%) |
+| `script-epic-18.php` | 2,391 ms, 17,032 KiB | 2,405 ms (**100.6%**), 2,613 KiB (15.3%) | 1,309 ms (**54.8%**), 473 KiB (2.8%) |
+| `script-overall.php` | 5,794 ms, 17,113 KiB | 2,548 ms (44.0%), 2,667 KiB (15.6%) | 1,178 ms (20.3%), 532 KiB (3.1%) |
 
 `script-epic-19.php` is not in the table: it was measured in a cloud
 container, not on the i5-10400. With PHP 8.5.13 there it takes 358 ms
@@ -87,11 +87,14 @@ their rounds below): after 18.2's tenth round the script takes 543 ms
 interpreted (47.5% of PHP's 1,143 ms there) and 266 ms compiled
 (23.2%), after its eleventh 533 ms (46.6%) and 252 ms (22.0%), and
 after its twelfth 509 ms (44.5%) and 233 ms (20.3%), below both
-limits; this table's row waits for a run on the
-i5-10400. The nearest of the others is `include` compiled, at 9.8%
+limits; with story 3's lines and what was done for them it takes 572
+ms (43.7% of PHP's 1,311 ms) and 273 ms (20.8%); this table's row waits
+for a run on the i5-10400. The nearest of the others is `include` compiled, at 9.8%
 of PHP's memory against 10%; in CI's image PHP holds more (about 24,700
 KiB), so there every limit has more room. Measured by
-`php_comparison_test` (3 rounds) after story 2 of epic 18. Before
+`php_comparison_test` (3 rounds) after story 2 of epic 18; the last two
+rows after story 3, which gave both scripts more to do, on a day other
+programs kept the machine busy (PHP and nphp both took about 10% longer). Before
 improvement 16.1, `script-epic-16.php` took 5,341 ms in interpreter
 mode against PHP's 6,354 ms (84.0%), over its limit, and 2,918 ms
 compiled (45.9%); its lines in `script-overall.php` took it from 2,017
@@ -105,8 +108,8 @@ but measures neither time nor memory.
 
 In each table a share in **bold** misses its goal; "at the edge" is a
 time within 3 points of its goal, which one run on this machine can
-cross. Of 49 parts, 28 meet every goal, 7 meet them at the edge and 14
-miss one: all 7 of epic 18 (arrays), 6 of epic 17, and `calls-by-name` of
+cross. Of 50 parts, 28 meet every goal, 7 meet them at the edge and 15
+miss one: all 8 of epic 18 (arrays), 6 of epic 17, and `calls-by-name` of
 epic 15, whose compiled time went from 23.5% to 25.0% (25%) with story 2
 of epic 18. Of epic 17, interpreted, `number-forms`, `assign-forms`,
 `colon-forms`, `value-casts` and `loop-jumps` take 50 to 54% of PHP's time
@@ -115,7 +118,8 @@ Improvement 17.1 made epic 17's parts faster since, and the first round
 of improvement 18.1 some of epic 18's, but both were measured on another
 machine: their numbers are under each epic's table, which waits for a
 run on the i5-10400. All were
-measured on Dec 23, 2026, after story 2 of epic 18, with
+measured on Dec 23, 2026, after story 2 of epic 18 (`array-copies.php`
+after story 3), with
 nphp run from a copy outside `target/` (see below), 10 rounds each. A part no
 improvement touched used to move by up to 7%
 from one build to the next, as the code was laid out anew: on Dec 21,
@@ -378,6 +382,20 @@ against 63.8 ms, `if-branches` 43.8 against 47.1 ms.
 | `isset`, `empty`, `??`, `unset` of a key (`key-checks.php`) | 201 ms, 16,942 KiB | 202 ms (**100.3%**), 1,942 KiB (11.5%) | 111 ms (**55.3%**), 188 KiB (1.1%) | interpreted time missed, compiled time missed |
 | elements and characters in a string (`text-offsets.php`) | 351 ms, 16,936 KiB | 233 ms (**66.4%**), 2,086 KiB (12.3%) | 136 ms (**38.6%**), 180 KiB (1.1%) | interpreted time missed, compiled time missed |
 | `count`, `sizeof`, an array as a condition (`item-counts.php`) | 139 ms, 16,918 KiB | 130 ms (**93.5%**), 2,130 KiB (12.6%) | 70.5 ms (**50.9%**), 380 KiB (2.2%) | interpreted time missed, compiled time missed |
+| an array given to a function that gives back a changed copy (`array-copies.php`) | 256 ms, 16,966 KiB | 241 ms (**94.0%**), 2,220 KiB (13.1%) | 132 ms (**51.4%**), 200 KiB (1.2%) | interpreted time missed, compiled time missed |
+
+Before story 3, a write through a name, from `eval` or after
+`call_user_func` copied the whole array: 145 to 590 microseconds for each
+write to a list of 100,000 numbers, where it now takes less than one. No
+other part moved by more than the 5% a new build moves them by.
+`array-copies.php`'s row is as story 3 first left it, on the i5-10400;
+what was done for it since, measured on the Xeon, is under "Epic 18,
+story 3 after improvement 18.2" below: 39.4% interpreted and 19.7%
+compiled there.
+
+A list of 1,000,000 whole numbers, made by `$list[] = $number`: PHP
+32,692 KiB, interpreter mode 17,728 KiB (54.2%), compiled 16,858 KiB
+(51.6%).
 
 #### Improvement 18.1 (#231), first round: an array written again, a list emptied
 
@@ -1846,6 +1864,166 @@ What improvement 16.1 changed, in the parts of epic 16 (10 rounds before,
 | `own-warnings.php` | 55.5%, 17.1% | 56.1%, 16.8% |
 | `script-messages.php` | 58.9%, 24.8% | 52.9%, 24.7% |
 
+#### Epic 18, story 3 after improvement 18.2: a changed copy written over the array a variable holds
+
+Story 3 gave `script-epic-18.php` and `script-overall.php` more to do
+in every turn (an array given to a function that gives back a changed
+copy, then compared with the first), and added `array-copies.php`.
+Measured on Dec 24, 2026 on the same machine (the Xeon, PHP 8.5.13 as
+`php -n`, 10 rounds, in turn). "Before" is story 3 brought up to date
+with improvement 18.2's twelfth round and nothing else; for the seven
+parts story 3 left as they were it is that round's table.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-copies.php` | 158 ms, 24,336 KiB | 125 ms (**79.6%**), 1,958 KiB | 62.2 ms (39.4%), 2,056 KiB (8.4%) | 83.5 ms (**53.2%**), 224 KiB | 31.0 ms (19.7%), 288 KiB (1.2%) |
+| `array-literals.php` | 203 ms, 24,234 KiB | 91.0 ms (44.8%), 2,040 KiB | 91.0 ms (44.8%), 2,062 KiB (8.5%) | 30.3 ms (14.9%), 230 KiB | 30.4 ms (15.0%), 230 KiB (0.9%) |
+| `list-items.php` | 207 ms, 24,320 KiB | 43.1 ms (20.7%), 1,948 KiB | 42.8 ms (20.7%), 1,968 KiB (8.1%) | 23.0 ms (11.1%), 212 KiB | 22.7 ms (11.0%), 276 KiB (1.1%) |
+| `table-labels.php` | 159 ms, 24,326 KiB | 74.4 ms (46.7%), 2,100 KiB | 74.6 ms (46.9%), 2,126 KiB (8.7%) | 28.9 ms (18.1%), 216 KiB | 28.6 ms (18.0%), 220 KiB (0.9%) |
+| `nested-arrays.php` | 178 ms, 24,270 KiB | 83.3 ms (46.5%), 1,980 KiB | 82.5 ms (46.3%), 2,120 KiB (8.7%) | 40.2 ms (22.5%), 286 KiB | 40.3 ms (22.6%), 262 KiB (1.1%) |
+| `key-checks.php` | 139 ms, 24,322 KiB | 62.4 ms (44.8%), 1,980 KiB | 62.1 ms (44.6%), 2,070 KiB (8.5%) | 23.1 ms (16.6%), 212 KiB | 23.1 ms (16.6%), 216 KiB (0.9%) |
+| `text-offsets.php` | 219 ms, 24,356 KiB | 90.6 ms (41.2%), 2,090 KiB | 90.6 ms (41.3%), 2,048 KiB (8.4%) | 39.8 ms (18.1%), 208 KiB | 40.0 ms (18.2%), 214 KiB (0.9%) |
+| `item-counts.php` | 90.3 ms, 24,384 KiB | 37.6 ms (41.7%), 1,978 KiB | 39.2 ms (43.4%), 2,062 KiB (8.5%) | 16.3 ms (18.1%), 424 KiB | 16.3 ms (18.0%), 424 KiB (1.7%) |
+| `script-epic-18.php` | 1,311 ms, 24,400 KiB | 674 ms (**51.6%**), 2,202 KiB | 572 ms (43.7%), 2,286 KiB (9.4%) | 341 ms (**26.1%**), 540 KiB | 273 ms (20.8%), 578 KiB (2.4%) |
+| `script-overall.php` | 2,241 ms, 24,512 KiB | 1,312 ms (58.7%), 2,272 KiB | 1,284 ms (57.3%), 2,300 KiB (9.4%) | 655 ms (29.3%), 604 KiB | 604 ms (27.0%), 668 KiB (2.7%) |
+
+Every part of epic 18 and `script-epic-18.php` are below their goals in
+both modes; the nearest are `table-labels.php` interpreted (46.9%) and
+`nested-arrays.php` compiled (22.6%), as before. `script-overall.php`
+is over 50% and 25% on this machine, as it was before story 3 (53.4%
+and 26.6% with improvement 18.2's twelfth round, which CI measured at
+20.6% and 11.6%: its PHP takes about 9,100 ms for that script, four
+times this machine's); its limits are checked in CI.
+
+Memory: the code added makes nphp's file 29 KiB larger and a compiled
+program's 2.8 KiB; a script holds 20 to 30 KiB more in interpreter mode
+(the parts of epics 14, 15 and 17 went from 1,910–2,296 KiB to
+1,934–2,264 KiB, each within 50 KiB of what it held), which is also
+what moves from one build to the next as its code is laid out. A
+compiled part holds what it held, or 64 KiB more or less from one run
+of all parts to the next (`list-items.php` 212 and 276 KiB,
+`nested-arrays.php` 286 and 262 KiB, `array-copies.php` 224 and 288
+KiB). Nothing is kept that was not: the copy written over is the array
+the variable held.
+
+What changed, by instructions a turn of `array-copies.php` (PHP: 3,198):
+
+| | Interpreter mode | Compiler mode |
+|---|---|---|
+| Story 3 with improvement 18.2 | 2,565 | 1,430 |
+| `change_copy`'s body copied where it is called, its array moved to the variable; two lists compared place by place | 1,776 | 926 |
+| The changed copy written over the array the variable holds | 1,168 | 601 |
+| Whole numbers compared eight places at a time, with no jump on what they hold | 1,245 | 686 |
+
+The last step runs more instructions and takes less time: where two
+lists first differ depends on a random number, and the processor guessed
+it wrong in most turns (6.6 ms of the compiled part's 36.1 ms; with one
+value in every turn it took 29.5 ms). Compiled, the part went from 36.1
+to 31.0 ms; interpreted it stayed at 62.2 ms.
+
+The parts of epics 14, 15 and 17 were run with the build before and the
+build after, 6 rounds each: none moved by more than 1.4 points of PHP's
+time in either mode, but `print-values.php` interpreted (13.2% to
+11.3%). A write through a name that may warn (`$$name[...] = value`
+with an array or `NAN` as the name) now runs one more step, which
+`variables-by-name.php` does not show (47.8% and 47.3% interpreted,
+31.1% and 31.4% compiled, both as before on this machine).
+
+#### Epic 18, story 3: an array is a list exactly where PHP's is, for the key `$list[] = ...` takes
+
+A fix, not a round of speed work: after a script took out the last
+elements of a list and wrote one back by its key, `$list[] = ...` took
+another key than in PHP
+([how arrays are kept](06-memory-design.md#an-array)). It changes when
+an array is a list and when a table, so every part was measured again,
+on Dec 24, 2026 on the same machine (the Xeon, PHP 8.5.13 as `php -n`,
+10 rounds, in turn). "Before" is the table above.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `array-copies.php` | 157 ms, 24,378 KiB | 62.2 ms (39.4%), 2,056 KiB | 62.8 ms (40.0%), 2,188 KiB (9.0%) | 31.0 ms (19.7%), 288 KiB | 30.4 ms (19.4%), 292 KiB (1.2%) |
+| `array-literals.php` | 203 ms, 24,314 KiB | 91.0 ms (44.8%), 2,062 KiB | 91.6 ms (45.3%), 2,070 KiB (8.5%) | 30.4 ms (15.0%), 230 KiB | 29.9 ms (14.8%), 232 KiB (1.0%) |
+| `list-items.php` | 208 ms, 24,266 KiB | 42.8 ms (20.7%), 1,968 KiB | 42.7 ms (20.6%), 2,038 KiB (8.4%) | 22.7 ms (11.0%), 276 KiB | 22.5 ms (10.8%), 280 KiB (1.2%) |
+| `table-labels.php` | 164 ms, 24,366 KiB | 74.6 ms (46.9%), 2,126 KiB | 74.0 ms (45.1%), 2,132 KiB (8.7%) | 28.6 ms (18.0%), 220 KiB | 28.6 ms (17.4%), 224 KiB (0.9%) |
+| `nested-arrays.php` | 179 ms, 24,298 KiB | 82.5 ms (46.3%), 2,120 KiB | 83.7 ms (46.8%), 2,070 KiB (8.5%) | 40.3 ms (22.6%), 262 KiB | 40.2 ms (22.5%), 236 KiB (1.0%) |
+| `key-checks.php` | 139 ms, 24,378 KiB | 62.1 ms (44.6%), 2,070 KiB | 62.6 ms (45.0%), 2,072 KiB (8.5%) | 23.1 ms (16.6%), 216 KiB | 23.5 ms (16.9%), 220 KiB (0.9%) |
+| `text-offsets.php` | 226 ms, 24,310 KiB | 90.6 ms (41.3%), 2,048 KiB | 91.8 ms (40.7%), 2,050 KiB (8.4%) | 40.0 ms (18.2%), 214 KiB | 40.4 ms (17.9%), 214 KiB (0.9%) |
+| `item-counts.php` | 90.2 ms, 24,362 KiB | 39.2 ms (43.4%), 2,062 KiB | 37.6 ms (41.7%), 2,066 KiB (8.5%) | 16.3 ms (18.0%), 424 KiB | 16.3 ms (18.0%), 424 KiB (1.7%) |
+| `script-epic-18.php` | 1,310 ms, 24,408 KiB | 572 ms (43.7%), 2,286 KiB | 572 ms (43.7%), 2,300 KiB (9.4%) | 273 ms (20.8%), 578 KiB | 273 ms (20.9%), 576 KiB (2.4%) |
+| `script-overall.php` | 2,248 ms, 24,490 KiB | 1,284 ms (57.3%), 2,300 KiB | 1,276 ms (56.8%), 2,302 KiB (9.4%) | 604 ms (27.0%), 668 KiB | 595 ms (26.5%), 668 KiB (2.7%) |
+
+No part moved by more than the spread of the runs (1.3 ms at most), and
+every part of epic 18 and `script-epic-18.php` are below their goals in
+both modes, as before; `script-overall.php`'s limits are checked in CI,
+as said above.
+
+Memory: nothing more is held. The room PHP has for a list is kept in
+one byte of the array's header that was spare, and only when a list
+that had more than 8 places is made shorter. `array-copies.php` holds
+130 KiB more in interpreter mode in this run and `nested-arrays.php`
+50 KiB less; a part moves by that much from one build to the next as
+its code is laid out (the table above says the same of the build
+before). The code added makes a compiled program's file 1.4 KiB larger
+(`keep_small_program` records it).
+
+#### Epic 18, story 3 with epic 19, story 1
+
+Story 3 brought up to date with main once epic 19's first story was in
+it. Measured on Dec 24, 2026 on the same machine (the Xeon, PHP 8.5.13
+as `php -n`, 10 rounds, in turn).
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `array-copies.php` | 158 ms, 24,246 KiB | 57.3 ms (36.3%), 2,084 KiB (8.6%) | 30.7 ms (19.4%), 224 KiB (0.9%) |
+| `array-literals.php` | 203 ms, 24,228 KiB | 94.8 ms (46.6%), 2,076 KiB (8.6%) | 30.6 ms (15.0%), 228 KiB (0.9%) |
+| `item-counts.php` | 90.9 ms, 24,342 KiB | 37.5 ms (41.2%), 2,008 KiB (8.2%) | 16.2 ms (17.8%), 426 KiB (1.8%) |
+| `key-checks.php` | 140 ms, 24,320 KiB | 62.7 ms (45.0%), 2,078 KiB (8.5%) | 23.2 ms (16.7%), 216 KiB (0.9%) |
+| `list-items.php` | 208 ms, 24,224 KiB | 43.7 ms (21.0%), 1,874 KiB (7.7%) | 22.2 ms (10.7%), 212 KiB (0.9%) |
+| `nested-arrays.php` | 180 ms, 24,224 KiB | 83.5 ms (46.5%), 2,016 KiB (8.3%) | 40.7 ms (22.7%), 224 KiB (0.9%) |
+| `table-labels.php` | 159 ms, 24,238 KiB | 77.5 ms (48.6%), 2,072 KiB (8.5%) | 28.8 ms (18.1%), 218 KiB (0.9%) |
+| `text-offsets.php` | 221 ms, 24,346 KiB | 91.3 ms (41.4%), 2,070 KiB (8.5%) | 40.0 ms (18.1%), 212 KiB (0.9%) |
+| `script-epic-18.php` | 1,312 ms, 24,344 KiB | 592 ms (45.1%), 2,328 KiB (9.6%) | 274 ms (20.9%), 564 KiB (2.3%) |
+| `script-epic-19.php` | 600 ms, 24,344 KiB | 250 ms (41.7%), 2,248 KiB (9.2%) | 86.9 ms (14.5%), 404 KiB (1.7%) |
+| `script-overall.php` | 2,505 ms, 24,414 KiB | 1,420 ms (56.7%), 2,364 KiB (9.7%) | 646 ms (25.8%), 628 KiB (2.6%) |
+| `default-values.php` | 76.1 ms, 24,216 KiB | 16.8 ms (22.1%), 1,940 KiB (8.0%) | 3.7 ms (4.8%), 144 KiB (0.6%) |
+| `found-names.php` | 223 ms, 24,212 KiB | 90.9 ms (40.8%), 2,140 KiB (8.8%) | 37.3 ms (16.7%), 360 KiB (1.5%) |
+| `named-arguments.php` | 173 ms, 24,326 KiB | 46.6 ms (26.9%), 2,082 KiB (8.6%) | 22.7 ms (13.1%), 148 KiB (0.6%) |
+| `worked-defaults.php` | 111 ms, 24,246 KiB | 51.1 ms (46.1%), 2,076 KiB (8.6%) | 18.1 ms (16.3%), 362 KiB (1.5%) |
+
+Every part of epics 18 and 19 and both epics' scripts are below their
+goals. The nearest is `table-labels.php` interpreted, 48.6% where it was
+45.1% before epic 19 (whose own table says that part runs 4% more
+instructions with it): 1.4 points from the goal, which is less than runs
+on this machine move by, so it is to be watched. `script-overall.php` is
+over 50% and 25% on this machine as before (56.8% and 26.5% before the
+merge); its limits are checked in CI.
+
+#### Epic 19, stories 1 and 6, with story 3 of epic 18
+
+Story 6 with main merged into it once story 3 of epic 18 (#233) was
+there. Measured on Dec 24, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10
+rounds, in turn.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `conditional-functions.php` | 75.9 ms, 24,232 KiB | 19.8 ms (26.0%), 2,032 KiB (8.4%) | 4.0 ms (5.3%), 292 KiB (1.2%) |
+| `chosen-functions.php` | 104 ms, 24,198 KiB | 34.7 ms (33.3%), 1,980 KiB (8.2%) | 18.6 ms (17.9%), 284 KiB (1.2%) |
+| `default-values.php` | 77.8 ms, 24,238 KiB | 16.9 ms (21.8%), 1,896 KiB (7.8%) | 3.7 ms (4.7%), 144 KiB (0.6%) |
+| `named-arguments.php` | 174 ms, 24,312 KiB | 46.5 ms (26.7%), 2,104 KiB (8.7%) | 23.4 ms (13.5%), 148 KiB (0.6%) |
+| `found-names.php` | 223 ms, 24,278 KiB | 90.9 ms (40.8%), 2,096 KiB (8.6%) | 37.0 ms (16.6%), 360 KiB (1.5%) |
+| `worked-defaults.php` | 114 ms, 24,322 KiB | 50.8 ms (44.8%), 2,156 KiB (8.9%) | 18.2 ms (16.1%), 360 KiB (1.5%) |
+| `script-epic-19.php` | 759 ms, 24,392 KiB | 296 ms (39.0%), 2,236 KiB (9.2%) | 118 ms (15.6%), 444 KiB (1.8%) |
+| `script-epic-18.php` | 1,316 ms, 24,314 KiB | 583 ms (44.3%), 2,284 KiB (9.4%) | 273 ms (20.8%), 568 KiB (2.3%) |
+| `script-overall.php` | 2,562 ms, 24,392 KiB | 1,414 ms (55.2%), 2,448 KiB (10.0%) | 650 ms (25.4%), 628 KiB (2.6%) |
+
+Every part of epic 19 is below its goals, and so is each of epic 18's
+eight with this build: the nearest are `table-labels.php` (48.1%) and
+`nested-arrays.php` (46.9%) interpreted, and `nested-arrays.php` (22.6%)
+compiled, where story 3 alone had 48.6%, 46.5% and 22.7%.
+`script-overall.php` is over 50% and 25% on this machine, as it is on
+main (56.7% and 25.8%); its limits are checked in CI, whose PHP takes
+four times as long for that script.
+
 ## What to look at next
 
 Ordered by how far each part is from its goal, or by how much it would
@@ -1866,11 +2044,13 @@ bring to every script.
    where each of epic 17's lines costs a step: its loop is left for the
    loop of numbers only where a turn starts.
 1. **Arrays** (improvement 18.1, #231): every part is below its time
-   goal in both modes since improvement 18.2's tenth round, each by 2.5
-   points or more after its twelfth (the nearest is compiled
-   `nested-arrays.php`, at 22.5%); and
-   `script-epic-18.php` (44.5% interpreted and 20.3% compiled after
-   improvement 18.2's twelfth round, on the Xeon; 46.6% and 22.0%
+   goal in both modes since improvement 18.2's tenth round, each by 2.4
+   points or more after story 3 (the nearest is compiled
+   `nested-arrays.php`, at 22.6%; `array-copies.php` takes 39.4% and
+   19.7%); and
+   `script-epic-18.php` (43.7% interpreted and 20.8% compiled after
+   story 3, which gave it more to do, on the Xeon; 44.5% and 20.3% after
+   improvement 18.2's twelfth round; 46.6% and 22.0%
    after its eleventh, which CI measured at 49.2% and 23.4%; 47.5% and
    23.2% after its tenth, which CI measured at 43.3% and 23.6%, with
    every check passing since then; 50.7% and

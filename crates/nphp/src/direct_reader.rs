@@ -2220,6 +2220,7 @@ impl DirectReader<'_> {
                                 ),
                                 frame_index: 0,
                                 is_quiet: false,
+                                is_taken: false,
                             },
                             create_place(line_number, [name_token.line_number, 0]),
                         ),
