@@ -13471,7 +13471,8 @@ impl<'run> ScriptInterpreter<'run> {
         ))
     }
 
-    /// The real path of an instruction's file, and its line.
+    /// The real path of an instruction's file, and its line: that of the
+    /// value it reads when it has none, as a copy (`$a = $b`) hasn't.
     fn find_instruction_place(
         &self,
         block_index: usize,
@@ -13481,7 +13482,7 @@ impl<'run> ScriptInterpreter<'run> {
             self.bytecode_program.block_items[block_index].place_items[instruction_index];
         (
             String::from(self.find_place_file(block_index, instruction_place.inline_site)),
-            instruction_place.instruction_line,
+            instruction_place.find_step_line(),
         )
     }
 
