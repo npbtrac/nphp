@@ -6,10 +6,10 @@
 //! they run already made.
 
 use super::{
-    ArithmeticOperator, CharacterKey, CodeInstruction, ComparedValue, ComparisonOperator, KnownKey,
-    MAX_CHAIN_SLOTS, NO_RESULT_SLOT, OffsetReadKind, PartOperand, PathAction, QuickKey,
-    RandomSource, RunInstruction, ScriptValue, SmallStep, StepDirection, StoredOperand,
-    ValueOperand, add_list_turns, add_path_number, add_slot_numbers, add_to_slot,
+    ArithmeticOperator, CharacterKey, CodeInstruction, CompareTest, ComparedValue,
+    ComparisonOperator, KnownKey, MAX_CHAIN_SLOTS, NO_RESULT_SLOT, OffsetReadKind, PartOperand,
+    PathAction, QuickKey, RandomSource, RunInstruction, ScriptValue, SmallStep, StepDirection,
+    StoredOperand, ValueOperand, add_list_turns, add_path_number, add_slot_numbers, add_to_slot,
     append_known_part, append_number, append_number_turns, cast_to_list, change_path_at,
     change_path_quickly, compare_joined_parts, compare_joined_text, compare_present_cells,
     compare_text_values, compute_all_integers, compute_floats, copy_constant_into,
@@ -712,9 +712,21 @@ enum NumberStep {
         below_index: u32,
         other_index: u32,
     },
+    /// To `equal_index` when `$left == $right`, or `===` (`is_identical`),
+    /// else `other_index`: the same for two whole numbers.
     JumpEqualSlot {
+        is_identical: bool,
         left_slot: u16,
         right_slot: u16,
+        equal_index: u32,
+        other_index: u32,
+    },
+    /// The same with a value written in the script that is no whole number
+    /// (`$found === null`, `$label == 'n5'`).
+    JumpEqualConstant {
+        is_identical: bool,
+        left_slot: u16,
+        constant_index: u32,
         equal_index: u32,
         other_index: u32,
     },
@@ -921,36 +933,54 @@ impl NumberProgramList {
     }
 }
 
-/// The steps from the first one a marked loop turns to
-/// ([`mark_number_loops`]) to the last loop's end; `None` with no such
-/// loop.
+/// The steps from the first one a marked loop, or one with a marked call,
+/// turns to ([`mark_number_loops`]) to the last such loop's end; `None`
+/// with no such loop.
 fn find_number_range(step_items: &[RunInstruction]) -> Option<core::ops::Range<usize>> {
     let mut number_range: Option<core::ops::Range<usize>> = None;
+    // The last call whose steps after it go there ([`mark_found_calls`]).
+    let mut marked_call = None;
     for (step_index, run_instruction) in step_items.iter().enumerate() {
+        if let RunInstruction::CopyThenCallFound {
+            turns_numbers: true,
+            ..
+        }
+        | RunInstruction::CallFoundSlots {
+            turns_numbers: true,
+            ..
+        }
+        | RunInstruction::CallNamedSlots {
+            turns_numbers: true,
+            ..
+        } = run_instruction
+        {
+            marked_call = Some(step_index);
+        }
         if let RunInstruction::IncrementJumpIfBelow {
             target_index,
             compare_index: last_index,
-            turns_numbers: true,
+            turns_numbers,
             ..
         }
         | RunInstruction::IncrementJumpSlots {
             target_index,
             compare_index: last_index,
-            turns_numbers: true,
+            turns_numbers,
             ..
         }
         | RunInstruction::StepThenLoop {
             target_index,
             compare_index: last_index,
-            turns_numbers: true,
+            turns_numbers,
             ..
         }
         | RunInstruction::AddTwiceLoop {
             target_index,
             end_index: last_index,
-            turns_numbers: true,
+            turns_numbers,
             ..
         } = *run_instruction
+            && (turns_numbers || marked_call >= Some(target_index as usize))
         {
             let (range_start, range_end) = number_range.map_or((usize::MAX, 0), |number_range| {
                 (number_range.start, number_range.end)
@@ -1432,11 +1462,22 @@ fn find_number_step(
             target_slot: find_slots([target_slot])?[0],
             part_operand: PartOperand::create_part(right_operand)?,
         },
-        RunInstruction::JumpCompareText { target_index, .. }
-            if target_index as usize > step_index =>
-        {
-            NumberStep::CompareText
-        }
+        RunInstruction::JumpCompareText {
+            comparison_operator,
+            jump_when,
+            left_slot,
+            constant_index,
+            target_index,
+        } if target_index as usize > step_index => create_value_jump(
+            CompareTest {
+                comparison_operator,
+                jump_mask: create_jump_mask(comparison_operator, jump_when),
+            },
+            left_slot,
+            ComparedValue::ConstantText(constant_index),
+            [find_index(target_index), next_index],
+        )
+        .unwrap_or(NumberStep::CompareText),
         RunInstruction::NotSlot {
             target_slot,
             source_slot,
@@ -1657,7 +1698,7 @@ fn find_number_step(
             target_index,
             ..
         } if target_index as usize > step_index => create_value_jump(
-            first_test.jump_mask,
+            first_test,
             first_left,
             first_right,
             [
@@ -1991,6 +2032,7 @@ fn find_number_step(
                     right_slot,
                     equal_index,
                     other_index,
+                    ..
                 }) = find_number_step(step_items, next_index as usize, first_index)
                     && ![left_slot, right_slot].contains(&target_slot)
                     && equal_index > compare_index
@@ -2079,13 +2121,17 @@ fn find_number_step(
             [find_index(target_index), next_index],
         )?,
         RunInstruction::JumpCompareSlots {
+            comparison_operator,
             jump_mask,
             left_slot,
             right_slot,
             target_index,
             ..
         } => create_value_jump(
-            jump_mask,
+            CompareTest {
+                comparison_operator,
+                jump_mask,
+            },
             left_slot,
             ComparedValue::SlotValue(right_slot),
             [find_index(target_index), next_index],
@@ -2096,7 +2142,7 @@ fn find_number_step(
             right_value,
             test_index,
         } => create_value_jump(
-            compare_test.jump_mask,
+            compare_test,
             left_slot,
             right_value,
             [next_index, find_index(test_index + 1)],
@@ -2112,7 +2158,7 @@ fn find_number_step(
             else_index,
             loop_end_index,
         } => create_value_jump(
-            compare_test.jump_mask,
+            compare_test,
             left_slot,
             right_value,
             [
@@ -2208,7 +2254,7 @@ fn choose_loop(
         return (true, joined_steps);
     }
     for number_step in &mut number_steps {
-        if is_wide_step(number_step) {
+        if is_wide_step(number_step) && !matches!(number_step, NumberStep::JoinParts { .. }) {
             *number_step = NumberStep::RunAside;
         }
     }
@@ -2603,6 +2649,11 @@ fn skip_jumps(number_steps: &mut [NumberStep], step_index: usize) {
             ..
         }
         | NumberStep::JumpEqualSlot {
+            equal_index: first_index,
+            other_index,
+            ..
+        }
+        | NumberStep::JumpEqualConstant {
             equal_index: first_index,
             other_index,
             ..
@@ -3091,6 +3142,7 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                 right_slot,
                 equal_index,
                 other_index,
+                ..
             }) = number_steps.get(known_index as usize)
                 && ![left_slot, right_slot].contains(&target_slot)
                 && equal_index > known_index
@@ -3382,15 +3434,22 @@ fn create_constant_step(
 }
 
 /// A jump on `$left <operator> <value>`, to the first index when
-/// `jump_mask` has the answer ([`super::create_jump_mask`]), else to the
-/// second. One of two comparisons, `<` and `==`, does for all six: the
+/// the mask of `compare_test` has the answer
+/// ([`super::create_jump_mask`]), else to the second. One of two comparisons, `<` and `==`, does for all six: the
 /// others turn the sides or the indexes round.
 fn create_value_jump(
-    jump_mask: u8,
+    CompareTest {
+        comparison_operator,
+        jump_mask,
+    }: CompareTest,
     left_slot: u32,
     right_value: ComparedValue,
     [taken_index, other_index]: [u32; 2],
 ) -> Option<NumberStep> {
+    let is_identical = matches!(
+        comparison_operator,
+        ComparisonOperator::IsIdentical | ComparisonOperator::NotIdentical
+    );
     let right_slot = match right_value {
         ComparedValue::SlotValue(right_slot) => right_slot,
         ComparedValue::WholeNumber(right_number) => {
@@ -3401,7 +3460,20 @@ fn create_value_jump(
                 [taken_index, other_index],
             );
         }
-        ComparedValue::ConstantText(_) => return None,
+        ComparedValue::ConstantText(constant_index) => {
+            let (equal_index, other_index) = match jump_mask & 0b111 {
+                0b010 => (taken_index, other_index),
+                0b101 => (other_index, taken_index),
+                _ => return None,
+            };
+            return Some(NumberStep::JumpEqualConstant {
+                is_identical,
+                left_slot: find_slots([left_slot])?[0],
+                constant_index,
+                equal_index,
+                other_index,
+            });
+        }
     };
     let [left_slot, right_slot] = find_slots([left_slot, right_slot])?;
     let create_below = |left_slot, right_slot, below_index, other_index| {
@@ -3414,6 +3486,7 @@ fn create_value_jump(
     };
     let create_equal = |equal_index, other_index| {
         Some(NumberStep::JumpEqualSlot {
+            is_identical,
             left_slot,
             right_slot,
             equal_index,
@@ -3498,6 +3571,38 @@ pub(super) fn mark_number_loops(
         | RunInstruction::IncrementJumpSlots { turns_numbers, .. }
         | RunInstruction::StepThenLoop { turns_numbers, .. }
         | RunInstruction::AddTwiceLoop { turns_numbers, .. } = &mut step_items[end_index]
+        {
+            *turns_numbers = is_long;
+        }
+    }
+    mark_found_calls(step_items, joined_range);
+}
+
+/// Marks the calls by a worked-out name in a loop that have many such
+/// steps after them: a turn that leaves [`run_number_steps`] for the call
+/// goes back there.
+fn mark_found_calls(step_items: &mut [RunInstruction], joined_range: &core::ops::Range<usize>) {
+    // Where the loops that end further on start, the first of them.
+    let mut loop_start = usize::MAX;
+    for step_index in joined_range.clone().rev() {
+        let return_index = match step_items[step_index] {
+            RunInstruction::IncrementJumpIfBelow { target_index, .. }
+            | RunInstruction::IncrementJumpSlots { target_index, .. }
+            | RunInstruction::StepThenLoop { target_index, .. }
+            | RunInstruction::AddTwiceLoop { target_index, .. } => {
+                loop_start = loop_start.min(target_index as usize);
+                continue;
+            }
+            RunInstruction::CopyThenCallFound { .. } => step_index + 2,
+            RunInstruction::CallFoundSlots { .. } | RunInstruction::CallNamedSlots { .. } => {
+                step_index + 1
+            }
+            _ => continue,
+        };
+        let is_long = loop_start <= step_index && starts_with_numbers(step_items, return_index);
+        if let RunInstruction::CopyThenCallFound { turns_numbers, .. }
+        | RunInstruction::CallFoundSlots { turns_numbers, .. }
+        | RunInstruction::CallNamedSlots { turns_numbers, .. } = &mut step_items[step_index]
         {
             *turns_numbers = is_long;
         }
@@ -4227,10 +4332,50 @@ fn take_constant(
     );
 }
 
+/// [`NumberStep::JoinParts`], as [`join_known_parts`] does it.
+#[inline(never)]
+fn join_step_parts(
+    slot_cells: &mut [ScriptValue],
+    aside_source: &AsideSource<'_>,
+    number_step: &NumberStep,
+) -> bool {
+    let NumberStep::JoinParts {
+        part_count,
+        target_slot,
+        part_items,
+        ..
+    } = number_step
+    else {
+        return false;
+    };
+    join_known_parts(
+        slot_cells,
+        aside_source.constant_values,
+        u32::from(*target_slot),
+        part_items
+            .get(..usize::from(*part_count))
+            .unwrap_or_default(),
+    )
+}
+
 /// [`unset_slot_value`], out of the loop.
 #[inline(never)]
 fn unset_body_slot(slot_cell: &mut ScriptValue, keeps_room: bool) {
     unset_slot_value(slot_cell, keeps_room);
+}
+
+/// [`copy_other_value`] of a [`NumberStep::CopySlot`].
+#[inline(never)]
+fn copy_step_value(slot_cells: &mut [ScriptValue], number_step: &NumberStep) -> Option<()> {
+    let &NumberStep::CopySlot {
+        target_slot,
+        source_slot,
+        ..
+    } = number_step
+    else {
+        return None;
+    };
+    copy_other_value(slot_cells, target_slot, source_slot)
 }
 
 /// A copy of a value that is no number: `None` for a variable with no
@@ -4359,6 +4504,93 @@ fn compare_any_cells(
         )),
         _ => compare_present_cells(comparison_operator, left_cell, right_cell),
     }
+}
+
+/// [`jump_equal_step`] on two values that are not plain ones of one kind.
+#[inline(never)]
+fn jump_any_equal(
+    is_identical: bool,
+    (left_cell, right_cell): (&ScriptValue, &ScriptValue),
+    (equal_index, other_index): (u32, u32),
+) -> Option<usize> {
+    let comparison_operator = if is_identical {
+        ComparisonOperator::IsIdentical
+    } else {
+        ComparisonOperator::IsEqual
+    };
+    if compare_any_cells(comparison_operator, left_cell, right_cell)? {
+        return Some(equal_index as usize);
+    }
+    core::hint::cold_path();
+    Some(other_index as usize)
+}
+
+/// Where a [`NumberStep::JumpEqualSlot`] or a
+/// [`NumberStep::JumpEqualConstant`] goes on, on values of any kinds;
+/// `None` when one is a variable with no value, which warns. It is given
+/// the step and gives the next one, as the loop has both at hand: its own
+/// values stay in registers.
+#[inline(never)]
+fn jump_equal_step(
+    slot_cells: &[ScriptValue],
+    aside_source: &AsideSource<'_>,
+    number_step: &NumberStep,
+) -> Option<usize> {
+    let (is_identical, left_slot, right_cell, equal_index, other_index) = match *number_step {
+        NumberStep::JumpEqualSlot {
+            is_identical,
+            left_slot,
+            right_slot,
+            equal_index,
+            other_index,
+        } => (
+            is_identical,
+            left_slot,
+            slot_cells.get(usize::from(right_slot))?,
+            equal_index,
+            other_index,
+        ),
+        NumberStep::JumpEqualConstant {
+            is_identical,
+            left_slot,
+            constant_index,
+            equal_index,
+            other_index,
+        } => (
+            is_identical,
+            left_slot,
+            aside_source.constant_values.get(constant_index as usize)?,
+            equal_index,
+            other_index,
+        ),
+        _ => return None,
+    };
+    let left_cell = slot_cells.get(usize::from(left_slot))?;
+    // Most values compared are plain; strings and values of two kinds go to
+    // a function of their own, so that these need no register saved.
+    let is_equal = match (left_cell, right_cell) {
+        (&ScriptValue::FloatNumber(left_float), &ScriptValue::FloatNumber(right_float)) => {
+            left_float == right_float
+        }
+        (&ScriptValue::BooleanValue(is_left), &ScriptValue::BooleanValue(is_right)) => {
+            is_left == is_right
+        }
+        (ScriptValue::NullValue, ScriptValue::NullValue) => true,
+        _ => {
+            return jump_any_equal(
+                is_identical,
+                (left_cell, right_cell),
+                (equal_index, other_index),
+            );
+        }
+    };
+    // A branch, not a choice of two numbers, which the processor would wait
+    // for before it knows the step that comes next.
+    if is_equal {
+        return Some(equal_index as usize);
+    }
+    core::hint::cold_path();
+    Some(other_index as usize)
 }
 
 /// The quotient, rounded toward zero, and the remainder, which has the
@@ -4594,6 +4826,13 @@ fn turn_number_steps<const IS_WIDE: bool>(
         macro_rules! run_aside {
             () => {{
                 step_index = unwrap_number!(run_aside_step(slot_cells, aside_source, step_index));
+                go_on!();
+            }};
+        }
+        /// To where [`jump_equal_step`] says, or out of the loop.
+        macro_rules! jump_equal {
+            () => {{
+                step_index = unwrap_number!(jump_equal_step(slot_cells, aside_source, number_step));
                 go_on!();
             }};
         }
@@ -5443,10 +5682,9 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     Some(&ScriptValue::FloatNumber(copied_float)) => {
                         write_float!(target_slot, copied_float);
                     }
-                    _ if IS_WIDE => {
-                        unwrap_number!(copy_other_value(slot_cells, target_slot, source_slot));
+                    _ => {
+                        unwrap_number!(copy_step_value(slot_cells, number_step));
                     }
-                    _ => break,
                 }
                 step_index = next_index as usize;
                 go_on!();
@@ -5488,20 +5726,8 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 };
                 write_truth!(target_slot, !is_true);
             }
-            NumberStep::JoinParts {
-                part_count,
-                step_count,
-                target_slot,
-                ref part_items,
-            } if IS_WIDE => {
-                if !join_known_parts(
-                    slot_cells,
-                    aside_source.constant_values,
-                    u32::from(target_slot),
-                    part_items
-                        .get(..usize::from(part_count))
-                        .unwrap_or_default(),
-                ) {
+            NumberStep::JoinParts { step_count, .. } => {
+                if !join_step_parts(slot_cells, aside_source, number_step) {
                     break;
                 }
                 step_index += usize::from(step_count);
@@ -6521,6 +6747,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 right_slot,
                 equal_index,
                 other_index,
+                ..
             } => {
                 check_time!();
                 let is_equal = if let Some(&ScriptValue::IntegerNumber(left_number)) =
@@ -6529,21 +6756,14 @@ fn turn_number_steps<const IS_WIDE: bool>(
                         slot_cells.get(usize::from(right_slot))
                 {
                     left_number == right_number
-                } else if IS_WIDE
-                    && let Some(&ScriptValue::BooleanValue(is_left)) =
-                        slot_cells.get(usize::from(left_slot))
-                    && let Some(&ScriptValue::BooleanValue(is_right)) =
-                        slot_cells.get(usize::from(right_slot))
-                {
-                    is_left == is_right
                 } else {
-                    if IS_WIDE {
-                        compare_aside!()
-                    } else {
-                        run_aside!()
-                    }
+                    jump_equal!()
                 };
                 go_to_either!(is_equal, equal_index, other_index)
+            }
+            NumberStep::JumpEqualConstant { .. } => {
+                check_time!();
+                jump_equal!()
             }
             NumberStep::JumpEqualRemainder {
                 right_number,
