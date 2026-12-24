@@ -522,6 +522,13 @@ impl CodeAssembler {
         self.emit_bytes(&displacement.to_le_bytes());
     }
 
+    /// `movsd [memory], xmm0`.
+    pub fn emit_store_first_float(&mut self, memory_offset: u32) {
+        let (base_register, displacement) = split_memory_offset(memory_offset);
+        self.emit_bytes(&[0xF2, 0x0F, 0x11, 0x80 | base_register]);
+        self.emit_bytes(&displacement.to_le_bytes());
+    }
+
     /// `addsd`, `subsd`, `mulsd` or `divsd` (`FLOAT_*_OPCODE`) `xmm0, xmm1`.
     pub fn emit_float_operation(&mut self, operation_opcode: u8) {
         self.emit_bytes(&[0xF2, 0x0F, operation_opcode, 0xC1]);

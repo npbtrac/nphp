@@ -42,6 +42,7 @@ mod seeded_source;
 mod setting_files;
 mod small_blocks;
 // A compiled program finds paths and the time with it too.
+mod slot_types;
 #[allow(dead_code)]
 #[path = "../runtime/source_files.rs"]
 mod source_files;

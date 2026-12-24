@@ -28,10 +28,12 @@ use crate::native_layout::{
     EXIT_STATUS_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG, HANDLER_CALL_FIELD, HEAP_STATE_FIELD,
     HEAP_STATE_SIZE, INCLUDE_TOP_FIELD, INTEGER_TAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD,
     NAMES_RUNTIME_ADDRESS, NULL_TAG, NUMBER_CALL_FIELD, NUMBERS_RUNTIME_ADDRESS, OUTPUT_LINK_FIELD,
-    PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SEEDED_STATE_FIELD,
-    SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, STORE_TAG,
-    TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
+    PENDING_FIELD, POWER_PATH_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS,
+    SEEDED_STATE_FIELD, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT,
+    STORE_TAG, TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG,
+    UNSET_TAG,
 };
+use crate::number_functions::BELOW_HALF_BITS;
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
 use crate::scope_names::ScopeNames;
@@ -44,6 +46,8 @@ use crate::script_bytecode::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{ScriptConstant, ScriptProgram};
+use crate::slot_types::{SlotFact, SlotTypes, TypeSet};
+use crate::value_rules::float_power::PATH_FUSED;
 use crate::value_rules::{
     ABSOLUTE_FUNCTION, ArithmeticOperator, COMMON_LOG_FUNCTION, CONSTANT_FUNCTION,
     CONVERT_BASE_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind, ComparisonOperator,
@@ -902,10 +906,13 @@ pub fn compile_native_program(
         trace_link_offset: 0,
         checked_slots: [None; 2],
         set_variable_map: SetVariableMap::default(),
-        boolean_slot_items: Vec::new(),
+        slot_types: SlotTypes::default(),
+        fixed_tag_items: Vec::new(),
+        unstored_slot: None,
+        allows_handing: false,
+        block_index: 0,
         instruction_index: None,
         whole_slots: SlotSet::default(),
-        text_free_items: Vec::new(),
         fresh_slot_items: Vec::new(),
         held_value: None,
         held_float: None,
@@ -970,9 +977,15 @@ pub fn compile_native_program(
         );
         native_compiler.variable_names =
             bytecode_program.find_variable_names(script_program, code_block.frame_index);
-        native_compiler.text_free_items = find_text_free_slots(&bytecode_program, block_index);
         native_compiler.fresh_slot_items = find_fresh_slots(&bytecode_program, block_index);
-        native_compiler.boolean_slot_items = find_boolean_slots(&bytecode_program, block_index);
+        native_compiler.slot_types = SlotTypes::create_types(
+            &bytecode_program,
+            block_index,
+            &find_own_callee,
+            &gives_float,
+        );
+        native_compiler.fixed_tag_items =
+            find_fixed_tags(&bytecode_program, block_index, &native_compiler.slot_types);
         native_compiler.emit_block(
             &bytecode_program,
             block_index,
@@ -1269,9 +1282,20 @@ struct NativeCompiler<'program> {
     /// The variables of the block being written that surely have a value
     /// when each of its instructions starts: reading them needs no look.
     set_variable_map: SetVariableMap,
-    /// The temporary slots of the block's frame that only ever hold `true`
-    /// or `false`, by index ([`find_boolean_slots`]).
-    boolean_slot_items: Vec<bool>,
+    /// The types the slots of the block being written can hold.
+    slot_types: SlotTypes,
+    /// The temporary slots of that block whose type is written once, where
+    /// the block starts ([`find_fixed_tags`]), by index: the type.
+    fixed_tag_items: Vec<Option<u8>>,
+    /// The slot whose float the instruction just written left in xmm0
+    /// alone, for the next one: nothing else reads it.
+    unstored_slot: Option<u32>,
+    /// Whether an instruction may leave its float only in xmm0
+    /// ([`Self::is_float_handed`]): in the block's own instructions, once
+    /// each, not in a loop's second copy.
+    allows_handing: bool,
+    /// The block being written, by index.
+    block_index: usize,
     /// The instruction of the block being written, by index; `None`
     /// outside the block's instructions.
     instruction_index: Option<usize>,
@@ -1283,10 +1307,6 @@ struct NativeCompiler<'program> {
     whole_slots: SlotSet,
     /// In that copy, the slot whose whole number rax holds too.
     held_slot: Option<u32>,
-    /// The temporary slots of the function being written that never hold
-    /// a string ([`find_text_free_slots`]), by index: writing one lets go
-    /// of nothing, and its end has nothing to let go of there.
-    text_free_items: Vec<bool>,
     /// The temporary slots of the function being written that one
     /// instruction writes, at most once a call ([`find_fresh_slots`]):
     /// they hold nothing when it does.
@@ -2230,6 +2250,12 @@ impl NativeCompiler<'_> {
             self.code_assembler
                 .emit_store_byte(self.include_field + self.include_place_items[0], 1);
         }
+        for (slot_index, value_tag) in (0..).zip(self.fixed_tag_items.clone()) {
+            if let Some(value_tag) = value_tag {
+                self.code_assembler
+                    .emit_store_tag(find_tag_field(self.slot_base, slot_index), value_tag);
+            }
+        }
         self.function_end_label = self.code_assembler.create_label();
         let mut instruction_labels: Vec<CodeLabel> = (0..=instruction_items.len())
             .map(|_| self.code_assembler.create_label())
@@ -2265,9 +2291,16 @@ impl NativeCompiler<'_> {
         self.allows_held = self.slot_base == FRAME_OFFSET_FLAG;
         self.held_value = None;
         self.held_float = None;
+        self.block_index = block_index;
+        self.allows_handing = true;
+        // The jump an instruction before it was written with.
+        let mut joined_index = None;
         for (instruction_index, (&code_instruction, &instruction_place)) in
             instruction_items.iter().zip(place_items).enumerate()
         {
+            if joined_index == Some(instruction_index) {
+                continue;
+            }
             self.own_callee = find_own_callee(instruction_items, instruction_index);
             if let Some(held_value) = self.held_value.take()
                 && self.has_held_form(code_instruction, held_value, instruction_index)
@@ -2286,6 +2319,9 @@ impl NativeCompiler<'_> {
                 let next_held = self.held_value.take();
                 // The ordinary form, for the slower ways of the one before.
                 self.allows_held = false;
+                self.allows_handing = false;
+                // The usual way here has its value in rax, not in xmm0.
+                self.held_float = None;
                 self.code_assembler.begin_cold_code();
                 self.code_assembler
                     .place_label(instruction_labels[instruction_index]);
@@ -2301,6 +2337,8 @@ impl NativeCompiler<'_> {
                     .emit_jump(instruction_labels[instruction_index + 1]);
                 self.code_assembler.end_cold_code();
                 self.allows_held = true;
+                self.allows_handing = true;
+                self.held_float = None;
                 self.held_value = next_held;
                 self.instruction_index = None;
                 continue;
@@ -2319,6 +2357,18 @@ impl NativeCompiler<'_> {
             self.current_line = instruction_place.instruction_line;
             self.next_label = instruction_labels[instruction_index + 1];
             self.instruction_index = Some(instruction_index);
+            if self.is_unread_callee(instruction_items, instruction_index) {
+                // Nothing is written, so xmm0 is as it was.
+                self.held_float = self
+                    .find_held_float()
+                    .map(|held_slot| (held_slot, instruction_index + 1));
+                continue;
+            }
+            if self.emit_tested_call(instruction_items, &instruction_labels) {
+                joined_index = Some(instruction_index + 1);
+                self.instruction_index = None;
+                continue;
+            }
             if let Some((text_byte, jumps_on_equal, target_index)) = find_character_jump(
                 instruction_items,
                 instruction_index,
@@ -2444,6 +2494,7 @@ impl NativeCompiler<'_> {
             self.instruction_index = None;
         }
         self.allows_held = false;
+        self.allows_handing = false;
         self.held_value = None;
         self.held_float = None;
         self.code_assembler
@@ -2516,10 +2567,19 @@ impl NativeCompiler<'_> {
             }
         }
         let once_read_items = find_once_read_texts(instruction_items, self.frame_variable_count);
+        // A float the next instruction takes from xmm0 is never whole, so
+        // that instruction has no form that goes to the ordinary code.
+        self.held_float = None;
+        self.allows_handing = true;
+        let mut joined_index = None;
         for instruction_index in loop_range.clone() {
+            if joined_index == Some(instruction_index) {
+                continue;
+            }
             let copy_label = copy_labels[instruction_index];
             self.code_assembler.place_label(copy_label);
             let Some(whole_slots) = whole_loop.find_whole_slots(instruction_index) else {
+                assert_eq!(self.unstored_slot, None, "nothing else takes the float");
                 self.code_assembler
                     .emit_jump(ordinary_labels[instruction_index]);
                 continue;
@@ -2541,6 +2601,20 @@ impl NativeCompiler<'_> {
             self.current_line = instruction_place.instruction_line;
             self.next_label = copy_labels[instruction_index + 1];
             self.instruction_index = Some(instruction_index);
+            if self.is_unread_callee(instruction_items, instruction_index) {
+                self.held_float = self
+                    .find_held_float()
+                    .map(|held_slot| (held_slot, instruction_index + 1));
+                self.instruction_index = None;
+                continue;
+            }
+            self.own_callee = find_own_callee(instruction_items, instruction_index);
+            if self.emit_tested_call(instruction_items, &copy_labels) {
+                self.held_slot = None;
+                joined_index = Some(instruction_index + 1);
+                self.instruction_index = None;
+                continue;
+            }
             if has_whole_form(code_instruction, whole_slots) {
                 self.whole_slots = whole_slots.clone();
                 self.emit_whole_form(
@@ -2633,8 +2707,6 @@ impl NativeCompiler<'_> {
                         copy_labels[instruction_index + 3],
                     );
                 }
-                self.own_callee = find_own_callee(instruction_items, instruction_index);
-                self.held_float = None;
                 self.emit_instruction(
                     bytecode_program,
                     block_index,
@@ -2646,6 +2718,9 @@ impl NativeCompiler<'_> {
             }
             self.instruction_index = None;
         }
+        assert_eq!(self.unstored_slot, None, "nothing else takes the float");
+        self.allows_handing = false;
+        self.held_float = None;
         self.held_slot = None;
         self.code_assembler
             .emit_jump(ordinary_labels[whole_loop.end_index + 1]);
@@ -3034,8 +3109,10 @@ impl NativeCompiler<'_> {
         }
         // Code follows the instruction here: nothing is held past it.
         let saved_allows = self.allows_held;
+        let saved_handing = self.allows_handing;
         if !checked_items.is_empty() {
             self.allows_held = false;
+            self.allows_handing = false;
         }
         let saved_slots = self.checked_slots;
         self.checked_slots = [
@@ -3085,6 +3162,7 @@ impl NativeCompiler<'_> {
         }
         self.code_assembler.end_cold_code();
         self.allows_held = saved_allows;
+        self.allows_handing = saved_handing;
         self.held_value = None;
         self.held_float = None;
     }
@@ -3099,38 +3177,307 @@ impl NativeCompiler<'_> {
         .then_some(held_slot)
     }
 
-    /// For the copy of the number of a function on numbers into the slot of
-    /// the call right after it: that call's index. The compiled call names
-    /// the function itself, so nothing reads the slot.
-    fn find_unread_callee(
+    /// Whether an instruction copies the number of a function on numbers
+    /// into the slot of the call right after it, which names the function
+    /// itself: nothing reads the slot.
+    fn is_unread_callee(
         &self,
-        bytecode_program: &BytecodeProgram,
-        block_index: usize,
-        code_instruction: CodeInstruction,
-    ) -> Option<usize> {
-        let call_index = self.instruction_index? + 1;
-        let CodeInstruction::CopyValue {
-            target_slot,
-            source_operand: ValueOperand::ConstantValue(function_number),
-        } = code_instruction
+        instruction_items: &[CodeInstruction],
+        instruction_index: usize,
+    ) -> bool {
+        let call_index = instruction_index + 1;
+        let (
+            Some(&CodeInstruction::CopyValue {
+                target_slot,
+                source_operand: ValueOperand::ConstantValue(function_number),
+            }),
+            Some(&CodeInstruction::CallFound {
+                callee_slot,
+                argument_count,
+                ..
+            }),
+        ) = (
+            instruction_items.get(instruction_index),
+            instruction_items.get(call_index),
+        )
         else {
-            return None;
+            return false;
         };
-        let instruction_items = &bytecode_program.block_items[block_index].instruction_items;
+        callee_slot == target_slot
+            && target_slot >= self.frame_variable_count
+            && is_number_function(function_number, argument_count)
+            && self.unjumped_items.get(call_index) == Some(&true)
+            && find_own_callee(instruction_items, call_index) == Some(function_number)
+    }
+
+    /// Whether the call at `call_index` is of a function on numbers whose
+    /// code here ([`Self::emit_quick_number`]) does for every value its
+    /// arguments can have: it has no other way to go.
+    fn is_exact_call(&self, instruction_items: &[CodeInstruction], call_index: usize) -> bool {
         let Some(&CodeInstruction::CallFound {
-            callee_slot,
+            argument_slot,
             argument_count,
             ..
         }) = instruction_items.get(call_index)
         else {
-            return None;
+            return false;
         };
-        (callee_slot == target_slot
-            && target_slot >= self.frame_variable_count
-            && is_number_function(function_number, argument_count)
-            && self.unjumped_items.get(call_index) == Some(&true)
-            && find_own_callee(instruction_items, call_index) == Some(function_number))
-        .then_some(call_index)
+        let Some(own_number) = find_own_callee(instruction_items, call_index) else {
+            return false;
+        };
+        let find_fact = |argument_index: u32| {
+            self.slot_types
+                .find_slot_fact(call_index, argument_slot + argument_index)
+        };
+        match (own_number, argument_count) {
+            (
+                ROUND_FUNCTION | ROUND_DOWN_FUNCTION | ROUND_UP_FUNCTION | SQUARE_ROOT_FUNCTION
+                | EXPONENTIAL_FUNCTION | NATURAL_LOG_FUNCTION | COMMON_LOG_FUNCTION
+                | IS_NAN_FUNCTION | IS_INFINITE_FUNCTION | IS_FINITE_FUNCTION,
+                1,
+            ) => find_fact(0).is_number(),
+            (
+                HYPOTENUSE_FUNCTION
+                | REMAINDER_FUNCTION
+                | RAISE_FLOAT_FUNCTION
+                | DIVIDE_FLOAT_FUNCTION,
+                2,
+            ) => find_fact(0).is_number() && find_fact(1).is_number(),
+            (LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION, 2) => {
+                find_fact(0).is_whole() && find_fact(1).is_whole()
+            }
+            (ABSOLUTE_FUNCTION, 1) => find_fact(0).is_within(i64::MIN + 1, i64::MAX),
+            (DIVIDE_WHOLE_FUNCTION, 2) => {
+                find_fact(0).is_whole()
+                    && (find_fact(1).is_within(1, i64::MAX) || find_fact(1).is_within(i64::MIN, -2))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the float the instruction being written puts in
+    /// `target_slot` is only read by the next one, which takes it from
+    /// xmm0 whatever its other value is: the slot's memory is then left as
+    /// it is.
+    fn is_float_handed(&self, bytecode_program: &BytecodeProgram, target_slot: u32) -> bool {
+        let Some(instruction_index) = self.instruction_index else {
+            return false;
+        };
+        let instruction_items = &bytecode_program.block_items[self.block_index].instruction_items;
+        if !self.allows_handing || !self.is_text_free(target_slot) {
+            return false;
+        }
+        let Some(reader_index) = self.slot_types.find_sole_reader(
+            instruction_items,
+            &self.unjumped_items,
+            instruction_index,
+            target_slot,
+        ) else {
+            return false;
+        };
+        let is_next = reader_index == instruction_index + 1
+            || (reader_index == instruction_index + 2
+                && self.is_unread_callee(instruction_items, instruction_index + 1));
+        if !is_next {
+            return false;
+        }
+        match instruction_items[reader_index] {
+            CodeInstruction::CallFound {
+                argument_slot,
+                argument_count,
+                ..
+            } => {
+                argument_slot + argument_count - 1 == target_slot
+                    && !matches!(
+                        find_own_callee(instruction_items, reader_index),
+                        Some(ABSOLUTE_FUNCTION | LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION)
+                    )
+                    && self.is_exact_call(instruction_items, reader_index)
+            }
+            CodeInstruction::ArithmeticValue {
+                arithmetic_operator,
+                left_operand,
+                right_operand,
+                ..
+            } => {
+                let target_operand = ValueOperand::SlotValue(target_slot);
+                let is_left = left_operand == target_operand;
+                let other_operand = if is_left { right_operand } else { left_operand };
+                let other_fact =
+                    self.find_number_fact(bytecode_program, reader_index, other_operand);
+                other_operand != target_operand
+                    && other_fact.is_number()
+                    && match arithmetic_operator {
+                        ArithmeticOperator::AddOperator
+                        | ArithmeticOperator::SubtractOperator
+                        | ArithmeticOperator::MultiplyOperator => true,
+                        ArithmeticOperator::DivideOperator => {
+                            is_left
+                                && other_fact
+                                    .find_written_float()
+                                    .is_some_and(|written_float| {
+                                        written_float != 0.0 && !written_float.is_nan()
+                                    })
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    /// What an operand of the instruction at `instruction_index` holds,
+    /// when it is a number; nothing is known of a constant of another type.
+    fn find_number_fact(
+        &self,
+        bytecode_program: &BytecodeProgram,
+        instruction_index: usize,
+        value_operand: ValueOperand,
+    ) -> SlotFact {
+        match value_operand {
+            ValueOperand::ConstantValue(_) => self.find_operand_fact(value_operand),
+            ValueOperand::ConstantItem(constant_index) => bytecode_program
+                .constant_items
+                .get(constant_index as usize)
+                .map(view_constant)
+                .and_then(|constant_view| match constant_view {
+                    crate::value_rules::ValueView::FloatNumber(float_value) => {
+                        Some(SlotFact::create_float(float_value))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(SlotFact::ANY_VALUE),
+            ValueOperand::SlotValue(slot_index) => self
+                .slot_types
+                .find_slot_fact(instruction_index, slot_index),
+        }
+    }
+
+    /// Whether the number written in the script that the instruction being
+    /// written copies into `target_slot` is only read by a call that has it
+    /// in its code: the slot's memory is then left as it is.
+    fn is_constant_handed(&self, bytecode_program: &BytecodeProgram, target_slot: u32) -> bool {
+        let Some(instruction_index) = self.instruction_index else {
+            return false;
+        };
+        let instruction_items = &bytecode_program.block_items[self.block_index].instruction_items;
+        self.is_text_free(target_slot)
+            && self
+                .slot_types
+                .find_sole_reader(
+                    instruction_items,
+                    &self.unjumped_items,
+                    instruction_index,
+                    target_slot,
+                )
+                .is_some_and(|reader_index| {
+                    self.slot_types
+                        .find_slot_fact(reader_index, target_slot)
+                        .find_written_float()
+                        .is_some()
+                        && !matches!(
+                            find_own_callee(instruction_items, reader_index),
+                            Some(ABSOLUTE_FUNCTION)
+                        )
+                        && self.is_exact_call(instruction_items, reader_index)
+                })
+    }
+
+    /// `is_nan(...)`, `is_infinite(...)` or `is_finite(...)` of a number,
+    /// for certain, that only the jump right after it tests: compared and
+    /// jumped on at once. `false`, with nothing written, for any other
+    /// instruction.
+    fn emit_tested_call(
+        &mut self,
+        instruction_items: &[CodeInstruction],
+        instruction_labels: &[CodeLabel],
+    ) -> bool {
+        let Some(call_index) = self.instruction_index else {
+            return false;
+        };
+        let (
+            CodeInstruction::CallFound {
+                target_slot,
+                argument_slot,
+                ..
+            },
+            Some(&CodeInstruction::JumpIfValue {
+                condition_operand,
+                jump_when,
+                target_index,
+            }),
+            Some(own_number @ (IS_NAN_FUNCTION | IS_INFINITE_FUNCTION | IS_FINITE_FUNCTION)),
+        ) = (
+            instruction_items[call_index],
+            instruction_items.get(call_index + 1),
+            self.own_callee,
+        )
+        else {
+            return false;
+        };
+        if condition_operand != ValueOperand::SlotValue(target_slot)
+            || target_index as usize <= call_index
+            || !self.is_text_free(target_slot)
+            || !self.is_exact_call(instruction_items, call_index)
+            || self.slot_types.find_sole_reader(
+                instruction_items,
+                &self.unjumped_items,
+                call_index,
+                target_slot,
+            ) != Some(call_index + 1)
+        {
+            return false;
+        }
+        let general_label = self.code_assembler.create_label();
+        let condition_code = self.emit_kind_compare(own_number, argument_slot, general_label);
+        self.code_assembler.place_label(general_label);
+        self.code_assembler.emit_jump_if(
+            if jump_when {
+                condition_code
+            } else {
+                condition_code ^ 1
+            },
+            instruction_labels[target_index as usize],
+        );
+        true
+    }
+
+    /// Compares the bits of the number in `argument_slot`, with no sign,
+    /// with those of INF (a NAN's are more); gives the condition for what
+    /// `is_nan`, `is_infinite` or `is_finite` asks.
+    fn emit_kind_compare(
+        &mut self,
+        own_number: i64,
+        argument_slot: u32,
+        general_label: CodeLabel,
+    ) -> u8 {
+        if !self.take_held_float(argument_slot) {
+            self.emit_load_number(0, ValueOperand::SlotValue(argument_slot), general_label);
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_float_bits(RAX_REGISTER);
+        assembler.emit_register_operation(ADD_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_load_constant(RCX_REGISTER, INFINITE_BITS as i64);
+        assembler.emit_register_operation(CMP_OPCODE, RAX_REGISTER, RCX_REGISTER);
+        match own_number {
+            IS_NAN_FUNCTION => ABOVE_CONDITION,
+            IS_INFINITE_FUNCTION => EQUAL_CONDITION,
+            _ => BELOW_CONDITION,
+        }
+    }
+
+    /// Whether xmm0 holds the float of `slot_index` here, which the
+    /// instruction being written then takes from there.
+    fn take_held_float(&mut self, slot_index: u32) -> bool {
+        let is_held = self.find_held_float() == Some(slot_index);
+        if self.unstored_slot == Some(slot_index) {
+            assert!(
+                is_held,
+                "a float handed on is taken by the next instruction"
+            );
+            self.unstored_slot = None;
+        }
+        is_held
     }
 
     /// Says that the instruction being written ends with a float in
@@ -3249,14 +3596,7 @@ impl NativeCompiler<'_> {
                 target_slot,
                 source_operand,
             } => {
-                if self.find_held_float().is_some()
-                    && let Some(called_index) =
-                        self.find_unread_callee(bytecode_program, block_index, code_instruction)
-                {
-                    // Nothing is written, so xmm0 is as it was.
-                    self.held_float = self
-                        .find_held_float()
-                        .map(|held_slot| (held_slot, called_index));
+                if self.is_constant_handed(bytecode_program, target_slot) {
                     return;
                 }
                 self.emit_copy(
@@ -3332,6 +3672,34 @@ impl NativeCompiler<'_> {
                 jump_when,
                 target_index,
             } => {
+                let condition_fact = self.find_operand_fact(condition_operand);
+                if let ValueOperand::SlotValue(condition_slot) = condition_operand
+                    && (condition_fact.is_boolean() || condition_fact.is_whole())
+                {
+                    // The flags are "equal" for true, or for 0.
+                    let is_boolean = condition_fact.is_boolean();
+                    let assembler = &mut self.code_assembler;
+                    if is_boolean {
+                        assembler.emit_compare_byte(
+                            find_tag_field(self.slot_base, condition_slot),
+                            TRUE_TAG,
+                        );
+                    } else {
+                        assembler.emit_compare_memory_constant(
+                            find_cell_field(self.slot_base, condition_slot),
+                            0,
+                        );
+                    }
+                    assembler.emit_jump_if(
+                        if jump_when == is_boolean {
+                            EQUAL_CONDITION
+                        } else {
+                            NOT_EQUAL_CONDITION
+                        },
+                        instruction_labels[target_index as usize],
+                    );
+                    return;
+                }
                 self.emit_operand_address(
                     bytecode_program,
                     RDI_REGISTER,
@@ -4124,10 +4492,33 @@ impl NativeCompiler<'_> {
     ) {
         if is_number_function(own_number, argument_count) {
             let general_label = self.code_assembler.create_label();
+            let instruction_items = &bytecode_program.block_items[block_index].instruction_items;
+            let is_exact = self
+                .instruction_index
+                .is_some_and(|call_index| self.is_exact_call(instruction_items, call_index));
             if !self.emit_quick_number(own_number, (argument_slot, argument_count), general_label) {
                 self.code_assembler.place_label(general_label);
                 self.emit_number_call(own_number, target_slot, (argument_slot, argument_count));
                 return self.emit_own_result(block_index, line_number, target_slot);
+            }
+            if is_exact {
+                self.code_assembler.place_label(general_label);
+                if gives_float(own_number) {
+                    self.emit_store_float(bytecode_program, target_slot);
+                } else if matches!(
+                    own_number,
+                    IS_NAN_FUNCTION | IS_INFINITE_FUNCTION | IS_FINITE_FUNCTION
+                ) {
+                    self.emit_pair_store(target_slot);
+                } else {
+                    self.emit_store_slot(target_slot, RAX_REGISTER);
+                }
+                return;
+            }
+            if gives_float(own_number) || own_number == RAISE_FUNCTION {
+                let assembler = &mut self.code_assembler;
+                assembler.emit_float_bits(RAX_REGISTER);
+                assembler.emit_load_constant(RDX_REGISTER, i64::from(FLOAT_TAG));
             }
             // Values of other types, and errors: out of the way.
             let ready_label = self.code_assembler.create_label();
@@ -4192,8 +4583,9 @@ impl NativeCompiler<'_> {
     }
 
     /// rax = what a function on numbers gives for the types it usually
-    /// gets, rdx = its tag: worked out here, or by an entry that takes
-    /// floats in registers. Other types, and what may warn or be an error,
+    /// gets, rdx = its tag, or xmm0 = the float it gives ([`gives_float`],
+    /// and `pow`): worked out here, or by an entry that takes floats in
+    /// registers. Other types, and what may warn or be an error,
     /// go to `general_label`; `false`, with nothing written, for a function
     /// that has no such code.
     fn emit_quick_number(
@@ -4247,8 +4639,23 @@ impl NativeCompiler<'_> {
         };
         // The last value may still be in xmm0, a float for certain.
         let last_slot = argument_slot + argument_count - 1;
-        let holds_last = self.find_held_float() == Some(last_slot);
-        if own_number == RAISE_FUNCTION && !holds_last {
+        if matches!(
+            own_number,
+            IS_NAN_FUNCTION | IS_INFINITE_FUNCTION | IS_FINITE_FUNCTION
+        ) {
+            let condition_code = self.emit_kind_compare(own_number, argument_slot, general_label);
+            let assembler = &mut self.code_assembler;
+            assembler.emit_set_if(condition_code);
+            assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
+            assembler.emit_add_small(RDX_REGISTER, FALSE_TAG as i8);
+            assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
+            return true;
+        }
+        let holds_last = self.take_held_float(last_slot);
+        let has_float_power = self
+            .find_operand_fact(ValueOperand::SlotValue(last_slot))
+            .is_float();
+        if own_number == RAISE_FUNCTION && !holds_last && !has_float_power {
             // Two whole numbers have rules of their own, and so has 0.
             let tag_field = find_tag_field(self.slot_base, argument_slot + 1);
             let assembler = &mut self.code_assembler;
@@ -4265,6 +4672,38 @@ impl NativeCompiler<'_> {
         }
         let assembler = &mut self.code_assembler;
         match own_number {
+            ROUND_FUNCTION | ROUND_DOWN_FUNCTION | ROUND_UP_FUNCTION => {
+                // `roundsd` where the processor has it for certain: found
+                // at the first call of the runtime's function.
+                let call_label = assembler.create_label();
+                let done_label = assembler.create_label();
+                assembler.emit_compare_byte(POWER_PATH_FIELD, PATH_FUSED);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, call_label);
+                let round_kind = match own_number {
+                    ROUND_DOWN_FUNCTION => 9,
+                    ROUND_UP_FUNCTION => 10,
+                    _ => {
+                        // xmm1 = the largest float below a half, with the
+                        // sign of xmm0, added to it.
+                        assembler.emit_load_constant(RAX_REGISTER, i64::MIN);
+                        assembler.emit_float_from_bits(1, RAX_REGISTER);
+                        assembler.emit_bytes(&[0x66, 0x0F, 0x54, 0xC8]); // andpd xmm1, xmm0
+                        assembler.emit_load_constant(RAX_REGISTER, BELOW_HALF_BITS as i64);
+                        assembler.emit_float_from_bits(2, RAX_REGISTER);
+                        assembler.emit_bytes(&[0x66, 0x0F, 0x56, 0xCA]); // orpd xmm1, xmm2
+                        assembler.emit_float_operation(FLOAT_ADD_OPCODE);
+                        11
+                    }
+                };
+                // roundsd xmm0, xmm0, round_kind
+                assembler.emit_bytes(&[0x66, 0x0F, 0x3A, 0x0B, 0xC0, round_kind]);
+                assembler.place_label(done_label);
+                assembler.begin_cold_code();
+                assembler.place_label(call_label);
+                assembler.emit_call_address(entry_address);
+                assembler.emit_jump(done_label);
+                assembler.end_cold_code();
+            }
             RAISE_FUNCTION => {
                 assembler.emit_float_bits(RAX_REGISTER);
                 assembler.emit_register_operation(ADD_OPCODE, RAX_REGISTER, RAX_REGISTER);
@@ -4275,26 +4714,8 @@ impl NativeCompiler<'_> {
                 assembler.emit_bytes(&[0xF2, 0x0F, 0x51, 0xC0]); // sqrtsd xmm0, xmm0
             }
             DIVIDE_FLOAT_FUNCTION => assembler.emit_float_operation(FLOAT_DIVIDE_OPCODE),
-            IS_NAN_FUNCTION | IS_INFINITE_FUNCTION | IS_FINITE_FUNCTION => {
-                // The bits with no sign: those of INF, more for NAN.
-                assembler.emit_float_bits(RAX_REGISTER);
-                assembler.emit_register_operation(ADD_OPCODE, RAX_REGISTER, RAX_REGISTER);
-                assembler.emit_load_constant(RCX_REGISTER, INFINITE_BITS as i64);
-                assembler.emit_register_operation(CMP_OPCODE, RAX_REGISTER, RCX_REGISTER);
-                assembler.emit_set_if(match own_number {
-                    IS_NAN_FUNCTION => ABOVE_CONDITION,
-                    IS_INFINITE_FUNCTION => EQUAL_CONDITION,
-                    _ => BELOW_CONDITION,
-                });
-                assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
-                assembler.emit_add_small(RDX_REGISTER, FALSE_TAG as i8);
-                assembler.emit_bytes(&[0x31, 0xC0]); // xor eax, eax
-                return true;
-            }
             _ => assembler.emit_call_address(entry_address),
         }
-        assembler.emit_float_bits(RAX_REGISTER);
-        assembler.emit_load_constant(RDX_REGISTER, i64::from(FLOAT_TAG));
         true
     }
 
@@ -4306,33 +4727,33 @@ impl NativeCompiler<'_> {
         general_label: CodeLabel,
     ) {
         let pick_label = self.find_label(self.runtime_labels.pick_number);
-        let [first_field, second_field] =
-            [0, 1].map(|index| find_cell_field(self.slot_base, argument_slot + index));
+        let [first_operand, second_operand] =
+            [0, 1].map(|index| ValueOperand::SlotValue(argument_slot + index));
+        let (first_register, second_register) = match own_number {
+            MERSENNE_RAND_FUNCTION => (RDI_REGISTER, RSI_REGISTER),
+            _ => (RAX_REGISTER, RCX_REGISTER),
+        };
+        self.emit_load_integer(first_register, first_operand);
+        self.emit_load_integer(second_register, second_operand);
+        let (first_fact, second_fact) = (
+            self.find_operand_fact(first_operand),
+            self.find_operand_fact(second_operand),
+        );
         let assembler = &mut self.code_assembler;
         match own_number {
             MERSENNE_RAND_FUNCTION => {
                 // `rand`'s own numbers; a minimum above the maximum is an
                 // error for this one.
-                assembler.emit_load_memory(RDI_REGISTER, first_field);
-                assembler.emit_load_memory(RSI_REGISTER, second_field);
                 assembler.emit_register_operation(CMP_OPCODE, RSI_REGISTER, RDI_REGISTER);
                 assembler.emit_jump_if(LESS_CONDITION, general_label);
                 assembler.emit_call(pick_label);
             }
             DIVIDE_WHOLE_FUNCTION => {
                 // 0 is an error, and so may be -1.
-                assembler.emit_load_memory(RCX_REGISTER, second_field);
-                assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RCX_REGISTER);
-                assembler.emit_add_small(RSI_REGISTER, 1);
-                assembler.emit_compare_constant(RSI_REGISTER, 1);
-                assembler.emit_jump_if(BELOW_EQUAL_CONDITION, general_label);
-                assembler.emit_load_memory(RAX_REGISTER, first_field);
-                assembler.emit_sign_extend();
-                assembler.emit_signed_divide(RCX_REGISTER);
+                self.emit_divisor_check(second_fact, general_label);
+                self.emit_whole_division(first_fact, second_fact);
             }
             _ => {
-                assembler.emit_load_memory(RAX_REGISTER, first_field);
-                assembler.emit_load_memory(RCX_REGISTER, second_field);
                 assembler.emit_register_operation(CMP_OPCODE, RCX_REGISTER, RAX_REGISTER);
                 // cmovl or cmovg rax, rcx
                 let move_opcode = if own_number == LEAST_PAIR_FUNCTION {
@@ -4343,13 +4764,59 @@ impl NativeCompiler<'_> {
                 assembler.emit_bytes(&[0x48, 0x0F, move_opcode, 0xC1]);
             }
         }
-        assembler.emit_load_constant(RDX_REGISTER, i64::from(INTEGER_TAG));
+        self.code_assembler
+            .emit_load_constant(RDX_REGISTER, i64::from(INTEGER_TAG));
+    }
+
+    /// Goes to `general_label` when the divisor in rcx is 0 (an error) or
+    /// -1 (which may overflow); rsi changes.
+    fn emit_divisor_check(&mut self, divisor_fact: SlotFact, general_label: CodeLabel) {
+        if divisor_fact.is_within(1, i64::MAX) || divisor_fact.is_within(i64::MIN, -2) {
+            return;
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RCX_REGISTER);
+        assembler.emit_add_small(RSI_REGISTER, 1);
+        assembler.emit_compare_constant(RSI_REGISTER, 1);
+        assembler.emit_jump_if(BELOW_EQUAL_CONDITION, general_label);
+    }
+
+    /// rax = rax / rcx and rdx = the remainder, of whole numbers whose
+    /// quotient fits. Numbers of 32 bits are divided as such, which takes
+    /// a processor less than half the time.
+    fn emit_whole_division(&mut self, left_fact: SlotFact, right_fact: SlotFact) {
+        const CONVERT_AND_DIVIDE: [u8; 3] = [0x99, 0xF7, 0xF9]; // cdq; idiv ecx
+        const EXTEND_BOTH: [u8; 5] = [0x48, 0x98, 0x48, 0x63, 0xD2]; // cdqe; movsxd rdx, edx
+        let is_short =
+            |slot_fact: SlotFact| slot_fact.is_within(i64::from(i32::MIN) + 1, i64::from(i32::MAX));
+        let assembler = &mut self.code_assembler;
+        if is_short(left_fact) && is_short(right_fact) {
+            assembler.emit_bytes(&CONVERT_AND_DIVIDE);
+            assembler.emit_bytes(&EXTEND_BOTH);
+            return;
+        }
+        let wide_label = assembler.create_label();
+        let done_label = assembler.create_label();
+        // Both from 0 to 2^32 - 1.
+        assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
+        assembler.emit_register_operation(OR_OPCODE, RDX_REGISTER, RCX_REGISTER);
+        assembler.emit_shift_right(RDX_REGISTER, 32);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, wide_label);
+        assembler.emit_bytes(&[0xF7, 0xF1]); // div ecx, with edx 0
+        assembler.place_label(done_label);
+        assembler.begin_cold_code();
+        assembler.place_label(wide_label);
+        assembler.emit_sign_extend();
+        assembler.emit_signed_divide(RCX_REGISTER);
+        assembler.emit_jump(done_label);
+        assembler.end_cold_code();
     }
 
     /// [`Self::emit_quick_number`] of `abs`: of a whole number a whole
     /// number, of a float a float.
     fn emit_quick_absolute(&mut self, argument_slot: u32, general_label: CodeLabel) {
         let argument_operand = ValueOperand::SlotValue(argument_slot);
+        let is_whole = self.find_operand_fact(argument_operand).is_whole();
         let float_label = self.code_assembler.create_label();
         let done_label = self.code_assembler.create_label();
         self.emit_integer_check(argument_operand, float_label);
@@ -4364,6 +4831,10 @@ impl NativeCompiler<'_> {
         assembler.emit_bytes(&[0x48, 0x0F, 0x48, 0xC1]); // cmovs rax, rcx
         assembler.emit_load_constant(RDX_REGISTER, i64::from(INTEGER_TAG));
         assembler.place_label(done_label);
+        if is_whole {
+            assembler.place_label(float_label);
+            return;
+        }
         assembler.begin_cold_code();
         assembler.place_label(float_label);
         assembler.emit_compare_byte(tag_field, FLOAT_TAG);
@@ -5640,7 +6111,7 @@ impl NativeCompiler<'_> {
             assembler.emit_call_address(NPHP_RELEASE_STORE_ADDRESS);
         }
         for slot_index in 0..frame_layout.slot_count {
-            if self.text_free_items.get(slot_index as usize) == Some(&true) {
+            if self.is_text_free(slot_index) {
                 continue;
             }
             let assembler = &mut self.code_assembler;
@@ -5948,16 +6419,11 @@ impl NativeCompiler<'_> {
         assembler.place_label(other_label);
     }
 
-    /// Whether an operand is a slot that only ever holds `true` or `false`
-    /// ([`find_boolean_slots`]).
+    /// Whether an operand is a slot that holds `true` or `false`, for
+    /// certain.
     fn is_boolean_operand(&self, value_operand: ValueOperand) -> bool {
-        match value_operand {
-            ValueOperand::SlotValue(slot_index) => self
-                .boolean_slot_items
-                .get(slot_index as usize)
-                .is_some_and(|&is_boolean| is_boolean),
-            _ => false,
-        }
+        matches!(value_operand, ValueOperand::SlotValue(_))
+            && self.find_operand_fact(value_operand).is_boolean()
     }
 
     /// rax = 1 when the value at rdi counts as true, 0 when not; NAN stops
@@ -6096,13 +6562,37 @@ impl NativeCompiler<'_> {
             }
             ValueOperand::SlotValue(source_slot) => {
                 self.emit_value_check(source_slot, block_index, read_line);
+                let source_fact = self.find_operand_fact(source_operand);
+                if source_fact.is_whole() || source_fact.is_float() {
+                    self.code_assembler.emit_load_memory(
+                        RAX_REGISTER,
+                        find_cell_field(self.slot_base, source_slot),
+                    );
+                    let value_tag = if source_fact.is_whole() {
+                        INTEGER_TAG
+                    } else {
+                        FLOAT_TAG
+                    };
+                    self.emit_store_tagged(target_slot, RAX_REGISTER, value_tag);
+                    return;
+                }
+                let has_text_source = source_fact.type_set.may_be(TypeSet::TEXT_BYTES);
+                let has_text_target = !self.holds_no_text(target_slot);
                 let general_label = self.code_assembler.create_label();
                 let done_label = self.code_assembler.create_label();
                 let assembler = &mut self.code_assembler;
-                assembler.emit_compare_byte(find_tag_field(self.slot_base, source_slot), TEXT_TAG);
-                assembler.emit_jump_if(EQUAL_CONDITION, general_label);
-                assembler.emit_compare_byte(find_tag_field(self.slot_base, target_slot), TEXT_TAG);
-                assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+                for (value_slot, has_text) in [
+                    (source_slot, has_text_source),
+                    (target_slot, has_text_target),
+                ] {
+                    if has_text {
+                        assembler.emit_compare_byte(
+                            find_tag_field(self.slot_base, value_slot),
+                            TEXT_TAG,
+                        );
+                        assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+                    }
+                }
                 assembler
                     .emit_load_memory(RAX_REGISTER, find_cell_field(self.slot_base, source_slot));
                 assembler
@@ -6111,6 +6601,11 @@ impl NativeCompiler<'_> {
                     .emit_store_memory(find_cell_field(self.slot_base, target_slot), RAX_REGISTER);
                 assembler
                     .emit_store_memory(find_tag_field(self.slot_base, target_slot), RCX_REGISTER);
+                if !has_text_source && !has_text_target {
+                    assembler.place_label(general_label);
+                    assembler.place_label(done_label);
+                    return;
+                }
                 assembler.emit_jump(done_label);
                 assembler.place_label(general_label);
                 self.emit_runtime_copy(bytecode_program, block_index, target_slot, source_operand);
@@ -6284,22 +6779,20 @@ impl NativeCompiler<'_> {
             ValueOperand,
         ),
         general_label: CodeLabel,
-    ) -> bool {
-        let Some(held_operand) = self.find_held_float().map(ValueOperand::SlotValue) else {
-            return false;
-        };
+    ) -> Option<bool> {
+        let held_operand = self.find_held_float().map(ValueOperand::SlotValue)?;
         let operation_opcode = match arithmetic_operator {
             ArithmeticOperator::AddOperator => FLOAT_ADD_OPCODE,
             ArithmeticOperator::SubtractOperator => FLOAT_SUBTRACT_OPCODE,
             ArithmeticOperator::MultiplyOperator => FLOAT_MULTIPLY_OPCODE,
             ArithmeticOperator::DivideOperator => FLOAT_DIVIDE_OPCODE,
-            _ => return false,
+            _ => return None,
         };
         let is_held_right = right_operand == held_operand;
         let other_operand = match (left_operand == held_operand, is_held_right) {
             (true, false) => right_operand,
             (false, true) => left_operand,
-            _ => return false,
+            _ => return None,
         };
         let written_float = match other_operand {
             ValueOperand::ConstantValue(_) => None,
@@ -6312,12 +6805,28 @@ impl NativeCompiler<'_> {
                     Some(crate::value_rules::ValueView::FloatNumber(float_value)) => {
                         Some(float_value)
                     }
-                    _ => return false,
+                    _ => return None,
                 }
             }
-            ValueOperand::SlotValue(_) if self.is_boolean_operand(other_operand) => return false,
+            ValueOperand::SlotValue(_) if self.is_boolean_operand(other_operand) => return None,
             ValueOperand::SlotValue(_) => None,
         };
+        let other_fact = self.find_operand_fact(other_operand);
+        let is_exact = match arithmetic_operator {
+            ArithmeticOperator::DivideOperator => {
+                !is_held_right
+                    && written_float
+                        .or(other_fact.find_written_float())
+                        .is_some_and(|divisor_float| {
+                            divisor_float != 0.0 && !divisor_float.is_nan()
+                        })
+            }
+            _ => written_float.is_some() || other_fact.is_number(),
+        };
+        self.take_held_float(match held_operand {
+            ValueOperand::SlotValue(held_slot) => held_slot,
+            _ => unreachable!("a slot"),
+        });
         if is_held_right {
             self.code_assembler.emit_copy_float();
         }
@@ -6329,6 +6838,11 @@ impl NativeCompiler<'_> {
                 assembler.emit_float_from_bits(other_register, RAX_REGISTER);
             }
             None => self.emit_load_number(other_register, other_operand, general_label),
+        }
+        if is_exact {
+            self.code_assembler.emit_float_operation(operation_opcode);
+            self.emit_store_float(bytecode_program, target_slot);
+            return Some(true);
         }
         let assembler = &mut self.code_assembler;
         if arithmetic_operator == ArithmeticOperator::DivideOperator {
@@ -6345,7 +6859,7 @@ impl NativeCompiler<'_> {
         {
             self.hold_float(target_slot);
         }
-        true
+        Some(false)
     }
 
     /// `target = left <operator> right`: `+`, `-` and `*` on two whole
@@ -6364,7 +6878,19 @@ impl NativeCompiler<'_> {
         instruction_place: InstructionPlace,
     ) {
         let general_label = self.code_assembler.create_label();
-        if self.emit_held_float(
+        if self
+            .instruction_index
+            .is_some_and(|division_index| self.slot_types.is_float_division(division_index))
+        {
+            self.emit_load_number(0, left_operand, general_label);
+            self.emit_load_number(1, right_operand, general_label);
+            self.code_assembler.place_label(general_label);
+            self.code_assembler
+                .emit_float_operation(FLOAT_DIVIDE_OPCODE);
+            self.emit_store_float(bytecode_program, target_slot);
+            return;
+        }
+        if let Some(is_exact) = self.emit_held_float(
             bytecode_program,
             (
                 arithmetic_operator,
@@ -6374,6 +6900,10 @@ impl NativeCompiler<'_> {
             ),
             general_label,
         ) {
+            if is_exact {
+                self.code_assembler.place_label(general_label);
+                return;
+            }
             self.code_assembler.begin_cold_code();
             self.code_assembler.place_label(general_label);
             let next_label = self.code_assembler.create_label();
@@ -6454,11 +6984,53 @@ impl NativeCompiler<'_> {
             ));
         let number_pair = find_number(left_operand)
             .zip(find_number(right_operand))
-            .filter(|_| !is_refused);
+            .filter(|_| !is_refused)
+            // `false / -6` is the whole number 0, not the float -0.
+            .filter(|&((fast_left, _), (fast_right, _))| {
+                arithmetic_operator != ArithmeticOperator::DivideOperator
+                    || !(self.is_boolean_operand(fast_left) || self.is_boolean_operand(fast_right))
+            });
         let mut has_boolean_first = false;
+        // Whether both sides are numbers, for certain, and the operation is
+        // done here whatever they are.
+        let mut is_exact = false;
         if let Some(((fast_left, left_float), (fast_right, right_float))) = number_pair {
             let float_label = self.code_assembler.create_label();
-            let has_integer_path = left_float.is_none() && right_float.is_none();
+            let (left_fact, right_fact) = (
+                self.find_operand_fact(fast_left),
+                self.find_operand_fact(fast_right),
+            );
+            is_exact = (left_float.is_some() || left_fact.is_number())
+                && (right_float.is_some() || right_fact.is_number())
+                && match arithmetic_operator {
+                    ArithmeticOperator::AddOperator
+                    | ArithmeticOperator::SubtractOperator
+                    | ArithmeticOperator::MultiplyOperator => true,
+                    ArithmeticOperator::DivideOperator => {
+                        right_float.or(right_fact.find_written_float()).is_some_and(
+                            |divisor_float| divisor_float != 0.0 && !divisor_float.is_nan(),
+                        ) && (left_float.is_some() || left_fact.is_float())
+                    }
+                    _ => false,
+                };
+            let has_integer_path = left_float.is_none()
+                && right_float.is_none()
+                && !left_fact.is_float()
+                && !right_fact.is_float();
+            if is_exact && !has_integer_path {
+                self.emit_float_pair(
+                    arithmetic_operator,
+                    (fast_left, left_float),
+                    (fast_right, right_float),
+                );
+                self.emit_store_float(bytecode_program, target_slot);
+                self.code_assembler.place_label(float_label);
+                self.code_assembler.place_label(general_label);
+                if !holds_result {
+                    self.code_assembler.place_label(done_label);
+                }
+                return;
+            }
             // A side that only ever holds `true` or `false` (`$count + ($a <
             // $b)`): booleans are looked at before floats. Other values
             // look at floats first, which booleans then follow.
@@ -6528,7 +7100,9 @@ impl NativeCompiler<'_> {
         }
         let has_fast_path = number_pair.is_some();
         self.code_assembler.place_label(general_label);
-        if let Some(((fast_left, None), (fast_right, None))) = number_pair
+        if is_exact {
+            // Every way was written above.
+        } else if let Some(((fast_left, None), (fast_right, None))) = number_pair
             && matches!(
                 arithmetic_operator,
                 ArithmeticOperator::AddOperator
@@ -6545,20 +7119,24 @@ impl NativeCompiler<'_> {
             );
             self.code_assembler.place_label(runtime_label);
         }
-        self.emit_general_arithmetic(
-            bytecode_program,
-            block_index,
-            (
-                arithmetic_operator,
-                target_slot,
-                left_operand,
-                right_operand,
-            ),
-            instruction_place,
-        );
+        if !is_exact {
+            self.emit_general_arithmetic(
+                bytecode_program,
+                block_index,
+                (
+                    arithmetic_operator,
+                    target_slot,
+                    left_operand,
+                    right_operand,
+                ),
+                instruction_place,
+            );
+        }
         let assembler = &mut self.code_assembler;
         if has_fast_path {
-            assembler.emit_jump(done_label);
+            if !is_exact {
+                assembler.emit_jump(done_label);
+            }
             assembler.end_cold_code();
         }
         if holds_result && has_fast_path {
@@ -6982,13 +7560,15 @@ impl NativeCompiler<'_> {
             }
             ArithmeticOperator::ModuloOperator | ArithmeticOperator::DivideOperator => {
                 // 0 is an error, and -1 may overflow: the runtime's.
-                assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RCX_REGISTER);
-                assembler.emit_add_small(RSI_REGISTER, 1);
-                assembler.emit_compare_constant(RSI_REGISTER, 1);
-                assembler.emit_jump_if(BELOW_EQUAL_CONDITION, general_label);
-                assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
-                assembler.emit_sign_extend();
-                assembler.emit_signed_divide(RCX_REGISTER);
+                let (left_fact, right_fact) = (
+                    self.find_operand_fact(left_operand),
+                    self.find_operand_fact(right_operand),
+                );
+                self.emit_divisor_check(right_fact, general_label);
+                self.code_assembler
+                    .emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
+                self.emit_whole_division(left_fact, right_fact);
+                let assembler = &mut self.code_assembler;
                 if arithmetic_operator == ArithmeticOperator::ModuloOperator {
                     self.emit_store_slot(target_slot, RDX_REGISTER);
                 } else {
@@ -7058,6 +7638,11 @@ impl NativeCompiler<'_> {
         (left_float, right_float): (Option<f64>, Option<f64>),
         general_label: CodeLabel,
     ) {
+        let is_divisor_set = right_float.is_some_and(|right_float| right_float != 0.0)
+            || self
+                .find_operand_fact(right_operand)
+                .find_written_float()
+                .is_some_and(|right_float| right_float != 0.0);
         let operation_opcode = match arithmetic_operator {
             ArithmeticOperator::AddOperator => FLOAT_ADD_OPCODE,
             ArithmeticOperator::SubtractOperator => FLOAT_SUBTRACT_OPCODE,
@@ -7082,13 +7667,41 @@ impl NativeCompiler<'_> {
             }
         }
         let assembler = &mut self.code_assembler;
-        if arithmetic_operator == ArithmeticOperator::DivideOperator {
+        if arithmetic_operator == ArithmeticOperator::DivideOperator && !is_divisor_set {
             assembler.emit_compare_float_zero();
             assembler.emit_jump_if(EQUAL_CONDITION, general_label);
         }
         assembler.emit_float_operation(operation_opcode);
         assembler.emit_float_bits(RAX_REGISTER);
         self.emit_store_tagged(target_slot, RAX_REGISTER, FLOAT_TAG);
+    }
+
+    /// xmm0 = `left <operator> right` of two numbers, for certain, as
+    /// floats: `+`, `-`, `*`, or `/` by another than 0.
+    fn emit_float_pair(
+        &mut self,
+        arithmetic_operator: ArithmeticOperator,
+        left_item: (ValueOperand, Option<f64>),
+        right_item: (ValueOperand, Option<f64>),
+    ) {
+        let other_label = self.code_assembler.create_label();
+        for (float_register, (value_operand, written_float)) in [(0, left_item), (1, right_item)] {
+            if let Some(written_float) = written_float {
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_constant(RAX_REGISTER, written_float.to_bits() as i64);
+                assembler.emit_float_from_bits(float_register, RAX_REGISTER);
+            } else {
+                self.emit_load_number(float_register, value_operand, other_label);
+            }
+        }
+        self.code_assembler.place_label(other_label);
+        self.code_assembler
+            .emit_float_operation(match arithmetic_operator {
+                ArithmeticOperator::AddOperator => FLOAT_ADD_OPCODE,
+                ArithmeticOperator::SubtractOperator => FLOAT_SUBTRACT_OPCODE,
+                ArithmeticOperator::MultiplyOperator => FLOAT_MULTIPLY_OPCODE,
+                _ => FLOAT_DIVIDE_OPCODE,
+            });
     }
 
     /// xmm`float_register` = an operand that holds a float or a whole
@@ -7100,12 +7713,15 @@ impl NativeCompiler<'_> {
         other_label: CodeLabel,
     ) {
         let is_boolean = self.is_boolean_operand(value_operand);
+        let operand_fact = self.find_operand_fact(value_operand);
         let assembler = &mut self.code_assembler;
+        if let Some(written_float) = operand_fact.find_written_float() {
+            assembler.emit_load_constant(RAX_REGISTER, written_float.to_bits() as i64);
+            assembler.emit_float_from_bits(float_register, RAX_REGISTER);
+            return;
+        }
         match value_operand {
-            ValueOperand::ConstantValue(constant_value) => {
-                assembler.emit_load_constant(RAX_REGISTER, constant_value);
-                assembler.emit_float_from_register(float_register, RAX_REGISTER);
-            }
+            ValueOperand::ConstantValue(_) => unreachable!("a number written in the script"),
             ValueOperand::ConstantItem(_) => assembler.emit_jump(other_label),
             // Only ever `true` or `false`: 1 or 0.
             ValueOperand::SlotValue(slot_index) if is_boolean => {
@@ -7113,6 +7729,13 @@ impl NativeCompiler<'_> {
                 assembler.emit_add_small(RAX_REGISTER, -(FALSE_TAG as i8));
                 assembler.emit_float_from_register(float_register, RAX_REGISTER);
             }
+            ValueOperand::SlotValue(slot_index) if operand_fact.is_float() => assembler
+                .emit_load_float(float_register, find_cell_field(self.slot_base, slot_index)),
+            ValueOperand::SlotValue(slot_index) if operand_fact.is_whole() => assembler
+                .emit_float_from_memory(
+                    float_register,
+                    find_cell_field(self.slot_base, slot_index),
+                ),
             ValueOperand::SlotValue(slot_index) => {
                 let integer_label = assembler.create_label();
                 let loaded_label = assembler.create_label();
@@ -7122,9 +7745,11 @@ impl NativeCompiler<'_> {
                     .emit_load_float(float_register, find_cell_field(self.slot_base, slot_index));
                 assembler.emit_jump(loaded_label);
                 assembler.place_label(integer_label);
-                assembler
-                    .emit_compare_byte(find_tag_field(self.slot_base, slot_index), INTEGER_TAG);
-                assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+                if !operand_fact.is_number() {
+                    assembler
+                        .emit_compare_byte(find_tag_field(self.slot_base, slot_index), INTEGER_TAG);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+                }
                 assembler.emit_float_from_memory(
                     float_register,
                     find_cell_field(self.slot_base, slot_index),
@@ -7146,6 +7771,27 @@ impl NativeCompiler<'_> {
         line_number: u32,
     ) {
         self.emit_value_check(variable_slot, block_index, line_number);
+        if self
+            .find_operand_fact(ValueOperand::SlotValue(variable_slot))
+            .is_float()
+        {
+            let variable_field = find_cell_field(self.slot_base, variable_slot);
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_float(0, variable_field);
+            // The value before, for the target, which may be the variable.
+            assembler.emit_float_bits(RCX_REGISTER);
+            assembler.emit_load_constant(RAX_REGISTER, 1.0f64.to_bits() as i64);
+            assembler.emit_float_from_bits(1, RAX_REGISTER);
+            assembler.emit_float_operation(match step_direction {
+                StepDirection::StepUp => FLOAT_ADD_OPCODE,
+                StepDirection::StepDown => FLOAT_SUBTRACT_OPCODE,
+            });
+            assembler.emit_store_first_float(variable_field);
+            if let Some(target_slot) = target_slot {
+                self.emit_store_tagged(target_slot, RCX_REGISTER, FLOAT_TAG);
+            }
+            return;
+        }
         let general_label = self.code_assembler.create_label();
         let done_label = self.code_assembler.create_label();
         self.emit_integer_check(ValueOperand::SlotValue(variable_slot), general_label);
@@ -7294,6 +7940,9 @@ impl NativeCompiler<'_> {
             ValueOperand::ConstantValue(_) => {}
             ValueOperand::ConstantItem(_) => self.code_assembler.emit_jump(other_label),
             ValueOperand::SlotValue(slot_index) => {
+                if self.find_operand_fact(value_operand).is_whole() {
+                    return;
+                }
                 self.code_assembler
                     .emit_compare_byte(find_tag_field(self.slot_base, slot_index), INTEGER_TAG);
                 self.code_assembler
@@ -7310,6 +7959,12 @@ impl NativeCompiler<'_> {
                     .emit_load_constant(register_code, constant_value);
             }
             ValueOperand::SlotValue(slot_index) => {
+                let slot_fact = self.find_operand_fact(value_operand);
+                if slot_fact.is_whole() && slot_fact.low_value == slot_fact.high_value {
+                    self.code_assembler
+                        .emit_load_constant(register_code, slot_fact.low_value);
+                    return;
+                }
                 self.code_assembler
                     .emit_load_memory(register_code, find_cell_field(self.slot_base, slot_index));
             }
@@ -7437,10 +8092,34 @@ impl NativeCompiler<'_> {
     /// A variable with no value gives PHP's warning, then holds `null`
     /// (as `$i++` makes it); one its instruction checked first
     /// ([`Self::emit_instruction`]) is not checked again.
-    /// Whether a slot of the function being written never holds a string.
+    /// Whether a slot of the block being written never holds a string:
+    /// writing it lets go of nothing.
     fn is_text_free(&self, slot_index: u32) -> bool {
-        self.slot_base == FRAME_OFFSET_FLAG
-            && self.text_free_items.get(slot_index as usize) == Some(&true)
+        !self
+            .slot_types
+            .find_slot_set(slot_index)
+            .may_be(TypeSet::TEXT_BYTES)
+    }
+
+    /// What an operand of the instruction being written holds when it
+    /// starts.
+    fn find_operand_fact(&self, value_operand: ValueOperand) -> SlotFact {
+        match value_operand {
+            ValueOperand::ConstantValue(constant_value) => {
+                SlotFact::create_range(constant_value, constant_value)
+            }
+            ValueOperand::ConstantItem(_) => SlotFact::ANY_VALUE,
+            ValueOperand::SlotValue(slot_index) => {
+                let slot_fact = self
+                    .slot_types
+                    .find_slot_fact(self.instruction_index.unwrap_or(usize::MAX - 1), slot_index);
+                if self.whole_slots.has_slot(slot_index) && !slot_fact.is_whole() {
+                    SlotFact::create_range(i64::MIN, i64::MAX)
+                } else {
+                    slot_fact
+                }
+            }
+        }
     }
 
     fn emit_value_check(&mut self, slot_index: u32, block_index: usize, line_number: u32) {
@@ -7511,9 +8190,50 @@ impl NativeCompiler<'_> {
             return;
         }
         self.emit_release_check(slot_index, register_code);
-        let assembler = &mut self.code_assembler;
-        assembler.emit_store_memory(find_cell_field(self.slot_base, slot_index), register_code);
-        assembler.emit_store_tag(find_tag_field(self.slot_base, slot_index), value_tag);
+        self.code_assembler
+            .emit_store_memory(find_cell_field(self.slot_base, slot_index), register_code);
+        if !self.holds_tag(slot_index, value_tag) {
+            self.code_assembler
+                .emit_store_tag(find_tag_field(self.slot_base, slot_index), value_tag);
+        }
+    }
+
+    /// Whether the memory of a slot has the type `value_tag` already,
+    /// before the instruction being written writes the slot.
+    fn holds_tag(&self, slot_index: u32, value_tag: u8) -> bool {
+        if let Some(&Some(fixed_tag)) = self.fixed_tag_items.get(slot_index as usize) {
+            debug_assert_eq!(fixed_tag, value_tag);
+            return true;
+        }
+        // A variable's writes are never left out.
+        slot_index < self.frame_variable_count && {
+            let slot_fact = self.find_operand_fact(ValueOperand::SlotValue(slot_index));
+            match value_tag {
+                INTEGER_TAG => slot_fact.is_whole(),
+                FLOAT_TAG => slot_fact.is_float(),
+                _ => false,
+            }
+        }
+    }
+
+    /// The float of xmm0 into `target_slot`, for the next instruction to
+    /// take from xmm0 too: only there when that one alone reads it
+    /// ([`Self::is_float_handed`]).
+    fn emit_store_float(&mut self, bytecode_program: &BytecodeProgram, target_slot: u32) {
+        if self.is_float_handed(bytecode_program, target_slot) {
+            self.unstored_slot = Some(target_slot);
+        } else if self.holds_no_text(target_slot) {
+            self.code_assembler
+                .emit_store_first_float(find_cell_field(self.slot_base, target_slot));
+            if !self.holds_tag(target_slot, FLOAT_TAG) {
+                self.code_assembler
+                    .emit_store_tag(find_tag_field(self.slot_base, target_slot), FLOAT_TAG);
+            }
+        } else {
+            self.code_assembler.emit_float_bits(RAX_REGISTER);
+            self.emit_store_tagged(target_slot, RAX_REGISTER, FLOAT_TAG);
+        }
+        self.hold_float(target_slot);
     }
 
     /// An error nphp knows when it compiles, that ends the script at
@@ -8336,109 +9056,62 @@ fn find_condition_code(comparison_operator: ComparisonOperator) -> u8 {
     }
 }
 
-/// The temporary slots of a function's frame that never hold a string,
-/// by index: every instruction of its block that writes one gives a
-/// number or `true` or `false` (`+`, a comparison, `!`, `rand()`), and
-/// none may write any slot. Empty for the script's own frame, and for a
-/// frame another block uses too.
-fn find_text_free_slots(bytecode_program: &BytecodeProgram, block_index: usize) -> Vec<bool> {
+/// The temporary slots a loop of the block writes that only ever hold
+/// whole numbers, or only floats, in every block of the frame: the block
+/// writes the type once, where it starts, and every instruction only the
+/// value. (Another block of the frame writes the same type.)
+fn find_fixed_tags(
+    bytecode_program: &BytecodeProgram,
+    block_index: usize,
+    slot_types: &SlotTypes,
+) -> Vec<Option<u8>> {
     let code_block = &bytecode_program.block_items[block_index];
     let frame_layout = &bytecode_program.frame_items[code_block.frame_index];
-    let is_own_frame = bytecode_program
-        .block_items
-        .iter()
-        .filter(|other_block| other_block.frame_index == code_block.frame_index)
-        .count()
-        == 1;
-    if frame_layout.function_index.is_none() || !is_own_frame {
-        return Vec::new();
+    let instruction_items = &code_block.instruction_items;
+    let mut fixed_tag_items = vec![None; frame_layout.slot_count as usize];
+    let mut loop_starts = vec![usize::MAX; instruction_items.len()];
+    for (instruction_index, &code_instruction) in instruction_items.iter().enumerate() {
+        if let Some(target_index) = find_jump_target(code_instruction)
+            && target_index as usize <= instruction_index
+        {
+            loop_starts[instruction_index] = target_index as usize;
+        }
     }
-    let mut text_free_items: Vec<bool> = (0..frame_layout.slot_count)
-        .map(|slot_index| slot_index >= frame_layout.variable_count)
-        .collect();
-    for &code_instruction in &code_block.instruction_items {
-        let Some(written_slots) = list_written_slots(bytecode_program, code_instruction) else {
-            return Vec::new();
-        };
-        let gives_number = matches!(
-            code_instruction,
-            CodeInstruction::ArithmeticValue { .. }
-                | CodeInstruction::CompareValues { .. }
-                | CodeInstruction::NotValue { .. }
-                | CodeInstruction::RandomInto { .. }
-        );
-        if !gives_number {
-            for written_slot in written_slots {
-                if let Some(text_free) = text_free_items.get_mut(written_slot as usize) {
-                    *text_free = false;
-                }
+    // The first instruction a jump back from here on goes to.
+    let mut first_start = usize::MAX;
+    for (instruction_index, &code_instruction) in instruction_items.iter().enumerate().rev() {
+        first_start = first_start.min(loop_starts[instruction_index]);
+        if instruction_index < first_start {
+            continue;
+        }
+        for slot_index in list_written_slots(bytecode_program, code_instruction).unwrap_or_default()
+        {
+            if slot_index < frame_layout.variable_count {
+                continue;
+            }
+            let slot_set = slot_types.find_slot_set(slot_index);
+            let value_tag = [
+                (TypeSet::WHOLE_NUMBER, INTEGER_TAG),
+                (TypeSet::FLOAT_NUMBER, FLOAT_TAG),
+            ]
+            .into_iter()
+            .find(|&(type_set, _)| {
+                slot_set.may_be(type_set)
+                    && slot_set.is_only(type_set.join_set(TypeSet::UNWRITTEN_SLOT))
+            });
+            if let Some((_, value_tag)) = value_tag {
+                fixed_tag_items[slot_index as usize] = Some(value_tag);
             }
         }
     }
-    for kept_slot in [
-        frame_layout.name_store_slot,
-        frame_layout.argument_list_slot,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        for slot_index in kept_slot..frame_layout.slot_count {
-            text_free_items[slot_index as usize] = false;
-        }
-    }
-    text_free_items
-}
-
-/// The temporary slots of a block's frame that every instruction writing
-/// them, in every block of that frame, gives `true` or `false`: a
-/// comparison, `!`, `(bool)`, or a copy of `true` or `false`. Empty when
-/// an instruction may write any slot.
-fn find_boolean_slots(bytecode_program: &BytecodeProgram, block_index: usize) -> Vec<bool> {
-    let frame_index = bytecode_program.block_items[block_index].frame_index;
-    let frame_layout = &bytecode_program.frame_items[frame_index];
-    let mut boolean_slot_items: Vec<bool> = (0..frame_layout.slot_count)
-        .map(|slot_index| slot_index >= frame_layout.variable_count)
-        .collect();
-    let is_boolean_constant = |value_operand| match value_operand {
-        ValueOperand::ConstantItem(constant_index) => matches!(
-            bytecode_program.constant_items.get(constant_index as usize),
-            Some(ScriptConstant::BooleanValue(_))
-        ),
-        _ => false,
-    };
-    for code_block in bytecode_program
-        .block_items
-        .iter()
-        .filter(|code_block| code_block.frame_index == frame_index)
-    {
-        for &code_instruction in &code_block.instruction_items {
-            let Some(written_slots) = list_written_slots(bytecode_program, code_instruction) else {
-                return Vec::new();
-            };
-            let gives_boolean = match code_instruction {
-                CodeInstruction::CompareValues { .. } | CodeInstruction::NotValue { .. } => true,
-                CodeInstruction::CastValue { cast_kind, .. } => cast_kind == CastKind::BooleanValue,
-                CodeInstruction::CopyValue { source_operand, .. } => {
-                    is_boolean_constant(source_operand)
-                }
-                _ => false,
-            };
-            if !gives_boolean {
-                for written_slot in written_slots {
-                    if let Some(is_boolean) = boolean_slot_items.get_mut(written_slot as usize) {
-                        *is_boolean = false;
-                    }
-                }
-            }
-        }
-    }
-    boolean_slot_items
+    fixed_tag_items
 }
 
 /// The temporary slots of a function's frame that one instruction of its
 /// block writes, outside every loop, by index: each call writes them at
 /// most once, so they hold nothing then and their release check can go.
-/// Empty where [`find_text_free_slots`] is.
+/// Empty for the script's own frame, for a frame another block uses too,
+/// and where an instruction may write any slot.
 fn find_fresh_slots(bytecode_program: &BytecodeProgram, block_index: usize) -> Vec<bool> {
     let code_block = &bytecode_program.block_items[block_index];
     let frame_layout = &bytecode_program.frame_items[code_block.frame_index];
