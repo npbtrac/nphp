@@ -1,0 +1,1562 @@
+Missing in nphp: 646 functions, 173 classes, 550 constants, 11 settings
+Core:
+  function class_alias: 23 files, first vendor/laravel/framework/src/Illuminate/Foundation/AliasLoader.php:74
+  function class_exists: 230 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:249
+  function debug_backtrace: 25 files, first vendor/guzzlehttp/psr7/src/ErrorScope.php:72
+  function enum_exists: 5 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Concerns/HasAttributes.php:1912
+  function extension_loaded: 74 files, first config/database.php:62
+  function func_get_args: 112 files, first vendor/laravel/framework/src/Illuminate/Auth/Access/Gate.php:127
+  function gc_collect_cycles: 1 file, first vendor/laravel/framework/src/Illuminate/Support/Benchmark.php:22
+  function gc_disable: 1 file, first vendor/symfony/var-dumper/Cloner/AbstractCloner.php:323
+  function gc_enable: 1 file, first vendor/symfony/var-dumper/Cloner/AbstractCloner.php:329
+  function gc_enabled: 1 file, first vendor/symfony/var-dumper/Cloner/AbstractCloner.php:322
+  function gc_mem_caches: 1 file, first vendor/symfony/routing/Loader/AttributeFileLoader.php:59
+  function get_class: 49 files, first vendor/guzzlehttp/guzzle/src/Handler/HostValidator.php:102
+  function get_class_methods: 8 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Concerns/HasAttributes.php:2641
+  function get_class_vars: 3 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Model.php:616
+  function get_declared_classes: 8 files, first vendor/psy/psysh/src/CodeCleaner/ImplicitUsePass.php:271
+  function get_declared_interfaces: 6 files, first vendor/psy/psysh/src/CodeCleaner/ImplicitUsePass.php:272
+  function get_declared_traits: 6 files, first vendor/psy/psysh/src/CodeCleaner/ImplicitUsePass.php:273
+  function get_defined_constants: 13 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:700
+  function get_defined_functions: 5 files, first vendor/psy/psysh/src/Command/ListCommand/FunctionEnumerator.php:72
+  function get_defined_vars: 6 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Concerns/HasAttributes.php:448
+  function get_exception_handler: 2 files, first vendor/laravel/framework/src/Illuminate/Foundation/Bootstrap/HandleExceptions.php:340
+  function get_included_files: 2 files, first vendor/psy/psysh/src/ExecutionLoop/RunkitReloader.php:77
+  function get_object_vars: 15 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:1470
+  function get_parent_class: 20 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Concerns/HasEvents.php:63
+  function get_resource_id: 1 file, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:1224
+  function get_resource_type: 15 files, first vendor/laravel/framework/src/Illuminate/Http/Client/Factory.php:224
+  function interface_exists: 31 files, first vendor/laravel/framework/src/Illuminate/Redis/Connectors/PredisConnector.php:111
+  function is_a: 41 files, first vendor/carbonphp/carbon-doctrine-types/src/Carbon/Doctrine/CarbonTypeConverter.php:86
+  function is_subclass_of: 42 files, first vendor/laravel/framework/src/Illuminate/Auth/Access/Gate.php:672
+  function method_exists: 210 files, first vendor/guzzlehttp/guzzle/src/Client.php:876
+  function property_exists: 33 files, first vendor/laravel/framework/src/Illuminate/Broadcasting/BroadcastEvent.php:73
+  function restore_exception_handler: 7 files, first vendor/laravel/framework/src/Illuminate/Foundation/Bootstrap/HandleExceptions.php:341
+  function set_exception_handler: 8 files, first vendor/laravel/framework/src/Illuminate/Foundation/Bootstrap/HandleExceptions.php:55
+  function strcasecmp: 18 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1692
+  function strcmp: 17 files, first vendor/brick/math/src/Internal/Calculator/NativeCalculator.php:587
+  function strlen: 350 files, first vendor/brick/math/src/BigDecimal.php:901
+  function strncasecmp: 1 file, first vendor/symfony/string/ByteString.php:391
+  function strncmp: 18 files, first vendor/guzzlehttp/guzzle/src/Handler/HostValidator.php:126
+  function trait_exists: 13 files, first vendor/laravel/framework/src/Illuminate/Testing/Concerns/RunsInParallel.php:164
+  class AllowDynamicProperties: 2 files, first vendor/guzzlehttp/psr7/src/FnStream.php:15
+  class ArgumentCountError: 2 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:901
+  class ArrayAccess: 44 files, first vendor/dflydev/dot-access-data/src/Data.php:24
+  class BackedEnum: 57 files, first vendor/laravel/framework/src/Illuminate/Collections/Traits/EnumeratesValues.php:490
+  class Closure: 413 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:804
+  class Countable: 40 files, first vendor/guzzlehttp/guzzle/src/Cookie/CookieJarInterface.php:22
+  class Deprecated: 14 files, first vendor/league/uri-interfaces/Contracts/QueryInterface.php:261
+  class DivisionByZeroError: 2 files, first vendor/symfony/polyfill-php84/Php84.php:302
+  class Error: 33 files, first vendor/guzzlehttp/guzzle/src/Idn.php:123
+  class ErrorException: 20 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:322
+  class Exception: 165 files, first vendor/carbonphp/carbon-doctrine-types/src/Carbon/Doctrine/CarbonTypeConverter.php:99
+  class Fiber: 2 files, first vendor/monolog/monolog/src/Monolog/Logger.php:347
+  class Generator: 26 files, first vendor/guzzlehttp/guzzle/src/Pool.php:151
+  class Iterator: 27 files, first vendor/guzzlehttp/guzzle/src/Client.php:872
+  class IteratorAggregate: 54 files, first vendor/guzzlehttp/guzzle/src/Cookie/CookieJarInterface.php:22
+  class NoDiscard: 3 files, first vendor/monolog/monolog/src/Monolog/Handler/TestHandler.php:83
+  class Override: 40 files, first vendor/brick/math/src/BigDecimal.php:919
+  class ParseError: 3 files, first vendor/laravel/framework/src/Illuminate/View/Compilers/BladeCompiler.php:637
+  class RequestParseBodyException: 1 file, first vendor/symfony/http-foundation/Request.php:371
+  class ReturnTypeWillChange: 21 files, first vendor/dflydev/dot-access-data/src/Data.php:209
+  class SensitiveParameter: 93 files, first vendor/guzzlehttp/guzzle/src/Auth/DigestAuth.php:48
+  class Serializable: 4 files, first vendor/ramsey/uuid/src/Fields/FieldsInterface.php:25
+  class Stringable: 161 files, first vendor/brick/math/src/BigNumber.php:42
+  class Throwable: 366 files, first vendor/brick/math/src/BigInteger.php:1466
+  class Traversable: 48 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:70
+  class TypeError: 41 files, first vendor/guzzlehttp/guzzle/src/Cookie/SetCookie.php:329
+  class UnitEnum: 42 files, first vendor/doctrine/lexer/src/AbstractLexer.php:162
+  class ValueError: 43 files, first vendor/laravel/framework/src/Illuminate/Collections/LazyCollection.php:901
+  class WeakMap: 28 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:495
+  class WeakReference: 9 files, first vendor/laravel/framework/src/Illuminate/Support/Once.php:71
+  class stdClass: 24 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:315
+  constant DEBUG_BACKTRACE_IGNORE_ARGS: 21 files, first vendor/guzzlehttp/psr7/src/ErrorScope.php:72
+  constant DEBUG_BACKTRACE_PROVIDE_OBJECT: 5 files, first vendor/guzzlehttp/psr7/src/ErrorScope.php:72
+  constant PHP_BINARY: 1 file, first vendor/symfony/process/PhpExecutableFinder.php:50
+  constant PHP_BINDIR: 1 file, first vendor/symfony/process/PhpExecutableFinder.php:68
+  constant PHP_INT_SIZE: 28 files, first vendor/brick/math/src/BigDecimal.php:191
+  constant PHP_MAJOR_VERSION: 2 files, first vendor/nikic/php-parser/lib/PhpParser/PhpVersion.php:53
+  constant PHP_MAXPATHLEN: 1 file, first vendor/laravel/framework/src/Illuminate/View/FileViewFinder.php:134
+  constant PHP_MINOR_VERSION: 2 files, first vendor/nikic/php-parser/lib/PhpParser/PhpVersion.php:53
+  constant PHP_OS: 3 files, first vendor/psy/psysh/src/functions.php:158
+  constant PHP_OS_FAMILY: 13 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2792
+  constant PHP_OUTPUT_HANDLER_CLEAN: 1 file, first vendor/psy/psysh/src/Shell.php:1781
+  constant PHP_OUTPUT_HANDLER_CLEANABLE: 1 file, first vendor/symfony/http-foundation/Response.php:1318
+  constant PHP_OUTPUT_HANDLER_END: 1 file, first vendor/psy/psysh/src/Shell.php:1773
+  constant PHP_OUTPUT_HANDLER_FLUSHABLE: 1 file, first vendor/symfony/http-foundation/Response.php:1318
+  constant PHP_OUTPUT_HANDLER_REMOVABLE: 1 file, first vendor/symfony/http-foundation/Response.php:1318
+  constant PHP_OUTPUT_HANDLER_START: 1 file, first vendor/psy/psysh/src/Shell.php:1775
+  constant PHP_SAPI: 37 files, first vendor/guzzlehttp/guzzle/src/Client.php:913
+  constant PHP_VERSION: 9 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1664
+  constant PHP_VERSION_ID: 84 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:241
+  constant PHP_WINDOWS_VERSION_BUILD: 1 file, first vendor/symfony/var-dumper/Dumper/CliDumper.php:663
+  constant PHP_WINDOWS_VERSION_MAJOR: 1 file, first vendor/symfony/var-dumper/Dumper/CliDumper.php:661
+  constant PHP_WINDOWS_VERSION_MINOR: 1 file, first vendor/symfony/var-dumper/Dumper/CliDumper.php:662
+  constant STDERR: 7 files, first vendor/nikic/php-parser/bin/php-parse:42
+  constant STDIN: 17 files, first vendor/laravel/prompts/src/Prompt.php:111
+  constant STDOUT: 11 files, first vendor/laravel/framework/src/Illuminate/Console/Scheduling/Event.php:237
+  constant UPLOAD_ERR_CANT_WRITE: 2 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:21
+  constant UPLOAD_ERR_EXTENSION: 2 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:22
+  constant UPLOAD_ERR_FORM_SIZE: 2 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:17
+  constant UPLOAD_ERR_INI_SIZE: 3 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:16
+  constant UPLOAD_ERR_NO_FILE: 3 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:19
+  constant UPLOAD_ERR_NO_TMP_DIR: 2 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:20
+  constant UPLOAD_ERR_OK: 4 files, first vendor/guzzlehttp/psr7/src/HttpFactory.php:31
+  constant UPLOAD_ERR_PARTIAL: 2 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:18
+  setting default_mimetype: 1 file, first vendor/symfony/http-foundation/Response.php:269
+  setting serialize_precision: 1 file, first vendor/brick/math/src/BigDecimal.php:291
+  setting zend.assertions: 1 file, first vendor/symfony/error-handler/Debug.php:32
+standard:
+  function abs: 28 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:380
+  function addcslashes: 9 files, first vendor/nikic/php-parser/lib/PhpParser/PrettyPrinter/Standard.php:1099
+  function addslashes: 3 files, first vendor/laravel/framework/src/Illuminate/Database/Schema/Grammars/MySqlGrammar.php:1313
+  function array_all: 14 files, first vendor/laravel/framework/src/Illuminate/Auth/Access/Gate.php:129
+  function array_any: 28 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:636
+  function array_change_key_case: 6 files, first vendor/laravel/framework/src/Illuminate/Database/Query/Builder.php:3836
+  function array_chunk: 8 files, first vendor/laravel/framework/src/Illuminate/Cache/DatabaseStore.php:299
+  function array_column: 28 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Relations/Concerns/InteractsWithPivotTable.php:609
+  function array_combine: 30 files, first vendor/laravel/framework/src/Illuminate/Cache/MemcachedStore.php:90
+  function array_diff: 51 files, first vendor/guzzlehttp/guzzle/src/Cookie/SetCookie.php:164
+  function array_diff_assoc: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:327
+  function array_diff_key: 33 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:350
+  function array_diff_uassoc: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:339
+  function array_diff_ukey: 2 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:362
+  function array_fill: 14 files, first vendor/guzzlehttp/psr7/src/Rfc3986.php:336
+  function array_fill_keys: 11 files, first vendor/laravel/framework/src/Illuminate/Cache/DatabaseStore.php:88
+  function array_filter: 254 files, first config/app.php:103
+  function array_find_key: 2 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:338
+  function array_first: 15 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:316
+  function array_flip: 41 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:788
+  function array_intersect: 20 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:691
+  function array_intersect_assoc: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:714
+  function array_intersect_key: 23 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:788
+  function array_intersect_uassoc: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:726
+  function array_intersect_ukey: 1 file, first vendor/symfony/process/Process.php:1812
+  function array_is_list: 39 files, first vendor/brick/math/src/BigNumber.php:173
+  function array_key_exists: 193 files, first vendor/dflydev/dot-access-data/src/Data.php:127
+  function array_key_first: 14 files, first vendor/laravel/framework/src/Illuminate/Collections/helpers.php:115
+  function array_key_last: 22 files, first vendor/laravel/framework/src/Illuminate/Collections/helpers.php:117
+  function array_keys: 214 files, first vendor/dflydev/dot-access-data/src/Util.php:32
+  function array_last: 10 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:364
+  function array_map: 334 files, first vendor/brick/math/src/BigInteger.php:388
+  function array_merge: 360 files, first vendor/dflydev/dot-access-data/src/Util.php:49
+  function array_merge_recursive: 12 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:930
+  function array_pad: 18 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1958
+  function array_pop: 126 files, first vendor/dflydev/dot-access-data/src/Data.php:53
+  function array_push: 20 files, first vendor/guzzlehttp/guzzle/src/Handler/HeaderProcessor.php:304
+  function array_reduce: 27 files, first vendor/laravel/framework/src/Illuminate/Foundation/Cloud/Events.php:129
+  function array_replace: 24 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:332
+  function array_replace_recursive: 381 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1056
+  function array_reverse: 50 files, first vendor/dragonmantank/cron-expression/src/Cron/CronExpression.php:524
+  function array_search: 44 files, first vendor/dragonmantank/cron-expression/src/Cron/AbstractField.php:245
+  function array_shift: 79 files, first vendor/guzzlehttp/guzzle/src/AuthMiddleware.php:488
+  function array_slice: 110 files, first vendor/guzzlehttp/guzzle/src/Handler/HeaderProcessor.php:362
+  function array_splice: 32 files, first vendor/guzzlehttp/guzzle/src/HandlerStack.php:265
+  function array_sum: 11 files, first vendor/laravel/framework/src/Illuminate/Database/Query/Processors/SQLiteProcessor.php:12
+  function array_udiff: 4 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:316
+  function array_udiff_assoc: 1 file, first vendor/symfony/routing/Generator/UrlGenerator.php:332
+  function array_uintersect: 2 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:703
+  function array_unique: 114 files, first vendor/laravel/framework/src/Illuminate/Broadcasting/Broadcasters/MercureBroadcaster.php:97
+  function array_unshift: 53 files, first vendor/doctrine/inflector/src/GenericLanguageInflectorFactory.php:44
+  function array_values: 258 files, first vendor/dflydev/dot-access-data/src/Util.php:76
+  function array_walk: 6 files, first vendor/laravel/framework/src/Illuminate/Cache/TagSet.php:39
+  function array_walk_recursive: 9 files, first vendor/laravel/framework/src/Illuminate/Routing/RouteUrlGenerator.php:291
+  function arsort: 4 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1608
+  function asort: 3 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1593
+  function assert: 53 files, first vendor/brick/math/src/BigDecimal.php:301
+  function base64_decode: 30 files, first vendor/laravel/framework/src/Illuminate/Auth/Passwords/PasswordBrokerManager.php:82
+  function base64_encode: 47 files, first vendor/guzzlehttp/guzzle/src/AuthMiddleware.php:173
+  function base_convert: 3 files, first vendor/nikic/php-parser/lib/PhpParser/PrettyPrinter/Standard.php:229
+  function basename: 36 files, first vendor/guzzlehttp/psr7/src/MultipartStream.php:195
+  function bin2hex: 45 files, first vendor/brick/math/src/BigInteger.php:235
+  function bindec: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Node/Scalar/Float_.php:59
+  function call_user_func_array: 9 files, first vendor/laravel/framework/src/Illuminate/Collections/Traits/EnumeratesValues.php:899
+  function ceil: 25 files, first vendor/guzzlehttp/guzzle/src/Handler/DeadlineSourceStream.php:79
+  function chdir: 3 files, first vendor/psy/psysh/bin/psysh:50
+  function chgrp: 2 files, first vendor/psy/psysh/src/Readline/Hoa/FileGeneric.php:314
+  function chmod: 14 files, first vendor/guzzlehttp/guzzle/src/Cookie/FileCookieJar.php:115
+  function chown: 2 files, first vendor/psy/psysh/src/Readline/Hoa/FileGeneric.php:330
+  function chr: 29 files, first vendor/brick/math/src/BigDecimal.php:224
+  function chunk_split: 2 files, first vendor/symfony/mime/Crypto/DkimSigner.php:135
+  function clearstatcache: 9 files, first vendor/guzzlehttp/psr7/src/Stream.php:124
+  function closedir: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:293
+  function closelog: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SyslogHandler.php:52
+  function compact: 7 files, first vendor/laravel/framework/src/Illuminate/Database/MariaDbConnection.php:138
+  function connection_aborted: 3 files, first vendor/laravel/framework/src/Illuminate/Routing/ResponseFactory.php:143
+  function copy: 9 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:351
+  function count_chars: 5 files, first vendor/brick/math/src/BigInteger.php:175
+  function crc32: 1 file, first vendor/league/flysystem/src/UrlGeneration/ShardedPrefixPublicUrlGenerator.php:35
+  function current: 16 files, first vendor/egulias/email-validator/src/Result/MultipleErrors.php:38
+  function decbin: 1 file, first vendor/ramsey/uuid/src/Rfc4122/VariantTrait.php:81
+  function dechex: 16 files, first vendor/guzzlehttp/psr7/src/Rfc3986.php:212
+  function decoct: 2 files, first vendor/league/uri-interfaces/IPv4/Converter.php:185
+  function dirname: 66 files, first bootstrap/app.php:8
+  function dns_get_record: 3 files, first vendor/egulias/email-validator/src/Validation/DNSGetRecordWrapper.php:23
+  function end: 65 files, first vendor/guzzlehttp/guzzle/src/HostIdentity.php:141
+  function error_clear_last: 1 file, first vendor/league/flysystem-local/LocalFilesystemAdapter.php:125
+  function error_get_last: 11 files, first vendor/guzzlehttp/promises/src/TaskQueue.php:34
+  function escapeshellarg: 13 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:367
+  function escapeshellcmd: 2 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/DocsCommand.php:377
+  function exec: 4 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:367
+  function explode: 344 files, first config/app.php:104
+  function extract: 9 files, first vendor/laravel/framework/src/Illuminate/Console/View/Components/Component.php:55
+  function fclose: 47 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:464
+  function feof: 22 files, first vendor/guzzlehttp/psr7/src/Stream.php:158
+  function fflush: 10 files, first vendor/laravel/framework/src/Illuminate/Filesystem/LockableFile.php:106
+  function fgetc: 8 files, first vendor/psy/psysh/src/ExecutionLoop/ProcessForker.php:375
+  function fgetcsv: 1 file, first vendor/symfony/translation/Loader/CsvFileLoader.php:35
+  function fgets: 16 files, first vendor/laravel/prompts/src/Task.php:187
+  function file: 4 files, first vendor/laravel/framework/src/Illuminate/Foundation/Exceptions/Renderer/Frame.php:139
+  function file_exists: 110 files, first public/index.php:9
+  function file_get_contents: 79 files, first vendor/guzzlehttp/guzzle/src/Cookie/FileCookieJar.php:130
+  function file_put_contents: 36 files, first vendor/guzzlehttp/guzzle/src/Cookie/FileCookieJar.php:109
+  function fileatime: 1 file, first vendor/psy/psysh/src/Readline/Hoa/FileGeneric.php:92
+  function filectime: 1 file, first vendor/psy/psysh/src/Readline/Hoa/FileGeneric.php:100
+  function filegroup: 1 file, first vendor/psy/psysh/src/Readline/Hoa/FileGeneric.php:116
+  function fileinode: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/StreamHandler.php:296
+  function filemtime: 8 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:502
+  function fileowner: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/DeduplicationHandler.php:167
+  function fileperms: 3 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:300
+  function filesize: 6 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:491
+  function filetype: 2 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:469
+  function floatval: 1 file, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Casts/AsVector.php:40
+  function flock: 10 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:101
+  function floor: 42 files, first vendor/guzzlehttp/guzzle/src/Exception/RequestException.php:54
+  function flush: 4 files, first vendor/laravel/framework/src/Illuminate/Routing/ResponseFactory.php:166
+  function fmod: 6 files, first vendor/guzzlehttp/guzzle/src/HostIdentity.php:193
+  function fopen: 47 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1182
+  function fpassthru: 1 file, first vendor/laravel/framework/src/Illuminate/Filesystem/FilesystemAdapter.php:371
+  function fprintf: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2442
+  function fputcsv: 2 files, first vendor/symfony/http-kernel/Profiler/FileProfilerStorage.php:195
+  function fread: 24 files, first vendor/guzzlehttp/psr7/src/Stream.php:216
+  function fscanf: 5 files, first vendor/psy/psysh/src/Readline/Hoa/ConsoleProcessus.php:564
+  function fseek: 11 files, first vendor/guzzlehttp/psr7/src/Stream.php:193
+  function fsockopen: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SocketHandler.php:255
+  function fstat: 8 files, first vendor/guzzlehttp/psr7/src/Stream.php:127
+  function ftell: 10 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:271
+  function ftruncate: 11 files, first vendor/laravel/framework/src/Illuminate/Filesystem/LockableFile.php:120
+  function fwrite: 51 files, first vendor/guzzlehttp/guzzle/src/Handler/MockHandler.php:174
+  function get_debug_type: 98 files, first vendor/brick/math/src/Exception/RandomSourceException.php:47
+  function get_include_path: 1 file, first vendor/psy/psysh/src/CodeCleaner/RequirePass.php:133
+  function getcwd: 21 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamTlsSessionCache.php:422
+  function getenv: 34 files, first vendor/guzzlehttp/guzzle/src/Client.php:913
+  function gethostbynamel: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1466
+  function gethostname: 7 files, first vendor/guzzlehttp/guzzle/src/MessageFormatter.php:158
+  function getimagesize: 3 files, first vendor/laravel/framework/src/Illuminate/Http/FileHelpers.php:64
+  function getimagesizefromstring: 2 files, first vendor/laravel/framework/src/Illuminate/Image/Image.php:509
+  function getmypid: 13 files, first vendor/laravel/framework/src/Illuminate/Queue/Worker.php:1120
+  function getmyuid: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/DeduplicationHandler.php:65
+  function gettimeofday: 1 file, first vendor/ramsey/uuid/src/Provider/Time/SystemTimeProvider.php:29
+  function gettype: 45 files, first vendor/guzzlehttp/psr7/src/Utils.php:719
+  function glob: 8 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:607
+  function header: 8 files, first vendor/monolog/monolog/src/Monolog/Handler/ChromePHPHandler.php:171
+  function header_remove: 2 files, first vendor/symfony/http-foundation/Response.php:362
+  function headers_list: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/BrowserConsoleHandler.php:140
+  function headers_sent: 10 files, first vendor/monolog/monolog/src/Monolog/ErrorHandler.php:224
+  function hex2bin: 16 files, first vendor/brick/math/src/BigInteger.php:1370
+  function hexdec: 29 files, first vendor/guzzlehttp/guzzle/src/Handler/ChunkedBodyStream.php:297
+  function highlight_file: 1 file, first vendor/symfony/error-handler/ErrorRenderer/HtmlErrorRenderer.php:398
+  function hrtime: 6 files, first vendor/guzzlehttp/guzzle/src/Handler/Clock.php:21
+  function html_entity_decode: 10 files, first vendor/laravel/framework/src/Illuminate/Mail/Markdown.php:139
+  function htmlentities: 2 files, first vendor/laravel/framework/src/Illuminate/Cache/RateLimiter.php:290
+  function htmlspecialchars: 23 files, first vendor/guzzlehttp/guzzle/src/Handler/UriDiagnostic.php:70
+  function htmlspecialchars_decode: 1 file, first vendor/nette/utils/src/Utils/Strings.php:44
+  function http_build_query: 16 files, first vendor/guzzlehttp/guzzle/src/Client.php:1608
+  function http_response_code: 3 files, first vendor/laravel/framework/src/Illuminate/Foundation/Bootstrap/LoadEnvironmentVariables.php:104
+  function ignore_user_abort: 1 file, first vendor/symfony/http-foundation/BinaryFileResponse.php:334
+  function implode: 476 files, first vendor/dflydev/dot-access-data/src/Data.php:284
+  function in_array: 415 files, first vendor/brick/math/src/BigDecimal.php:688
+  function inet_ntop: 4 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1512
+  function inet_pton: 5 files, first vendor/guzzlehttp/guzzle/src/ProxyOptions.php:595
+  function ini_get_all: 1 file, first vendor/symfony/process/PhpSubprocess.php:128
+  function intdiv: 33 files, first vendor/brick/math/src/BigDecimal.php:675
+  function intval: 10 files, first vendor/guzzlehttp/psr7/src/Rfc3986.php:356
+  function ip2long: 1 file, first vendor/symfony/http-foundation/IpUtils.php:157
+  function is_array: 534 files, first vendor/dflydev/dot-access-data/src/Data.php:65
+  function is_bool: 79 files, first vendor/guzzlehttp/guzzle/src/Client.php:1009
+  function is_countable: 7 files, first vendor/laravel/framework/src/Illuminate/Support/Pluralizer.php:47
+  function is_dir: 63 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2907
+  function is_executable: 5 files, first vendor/psy/psysh/src/ConfigPaths.php:333
+  function is_file: 57 files, first vendor/laravel/framework/src/Illuminate/Console/Scheduling/Event.php:486
+  function is_finite: 19 files, first vendor/guzzlehttp/guzzle/src/Client.php:1161
+  function is_float: 57 files, first vendor/guzzlehttp/guzzle/src/Client.php:1161
+  function is_infinite: 6 files, first vendor/brick/math/src/BigDecimal.php:181
+  function is_int: 163 files, first vendor/brick/math/src/BigNumber.php:692
+  function is_iterable: 27 files, first vendor/laravel/framework/src/Illuminate/Bus/PendingBatch.php:85
+  function is_link: 9 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2909
+  function is_nan: 11 files, first vendor/brick/math/src/BigDecimal.php:178
+  function is_null: 307 files, first vendor/dragonmantank/cron-expression/src/Cron/MinutesField.php:44
+  function is_numeric: 94 files, first vendor/dragonmantank/cron-expression/src/Cron/AbstractField.php:285
+  function is_object: 158 files, first vendor/carbonphp/carbon-doctrine-types/src/Carbon/Doctrine/CarbonTypeConverter.php:86
+  function is_readable: 14 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:536
+  function is_resource: 58 files, first vendor/guzzlehttp/guzzle/src/AuthMiddleware.php:814
+  function is_scalar: 57 files, first vendor/guzzlehttp/guzzle/src/Client.php:1146
+  function is_string: 474 files, first vendor/brick/math/src/BigInteger.php:1471
+  function is_uploaded_file: 1 file, first vendor/symfony/http-foundation/File/UploadedFile.php:173
+  function is_writable: 12 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:547
+  function join: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/FirePHPHandler.php:71
+  function key: 24 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:879
+  function krsort: 10 files, first vendor/guzzlehttp/guzzle/src/Cookie/CookieJar.php:421
+  function ksort: 33 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamTlsSessionCache.php:478
+  function lcfirst: 12 files, first vendor/doctrine/inflector/src/Inflector.php:263
+  function lchgrp: 1 file, first vendor/psy/psysh/src/Readline/Hoa/FileLink.php:77
+  function lchown: 1 file, first vendor/psy/psysh/src/Readline/Hoa/FileLink.php:85
+  function levenshtein: 6 files, first vendor/nette/utils/src/Utils/Helpers.php:85
+  function linkinfo: 1 file, first vendor/psy/psysh/src/Readline/Hoa/FileLink.php:143
+  function localeconv: 1 file, first vendor/guzzlehttp/uri-template/src/UriTemplate.php:664
+  function log: 3 files, first vendor/symfony/console/Input/File/InputFile.php:279
+  function log10: 1 file, first vendor/laravel/framework/src/Illuminate/Support/Number.php:294
+  function long2ip: 1 file, first vendor/league/uri-interfaces/IPv4/Converter.php:147
+  function lstat: 2 files, first vendor/psy/psysh/src/Readline/Hoa/FileLink.php:69
+  function ltrim: 102 files, first vendor/brick/math/src/BigInteger.php:117
+  function mail: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/NativeMailerHandler.php:177
+  function max: 141 files, first vendor/brick/math/src/BigDecimal.php:332
+  function md5: 7 files, first vendor/laravel/framework/src/Illuminate/Database/DatabaseManager.php:138
+  function md5_file: 1 file, first vendor/laravel/framework/src/Illuminate/Foundation/Vite.php:1019
+  function microtime: 40 files, first artisan:7
+  function min: 115 files, first vendor/brick/math/src/BigRational.php:465
+  function mkdir: 23 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:689
+  function move_uploaded_file: 2 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:149
+  function natcasesort: 4 files, first vendor/psy/psysh/src/Command/ListCommand/ClassEnumerator.php:113
+  function next: 3 files, first vendor/guzzlehttp/promises/src/EachPromise.php:134
+  function nl2br: 1 file, first vendor/symfony/error-handler/Resources/views/exception.html.php:35
+  function number_format: 14 files, first vendor/guzzlehttp/guzzle/src/Client.php:1695
+  function ob_end_clean: 9 files, first vendor/laravel/framework/src/Illuminate/Console/View/Components/Component.php:62
+  function ob_end_flush: 4 files, first vendor/psy/psysh/src/ExecutionClosure.php:55
+  function ob_flush: 2 files, first vendor/laravel/framework/src/Illuminate/Routing/ResponseFactory.php:163
+  function ob_get_clean: 14 files, first vendor/laravel/framework/src/Illuminate/Http/Testing/FileFactory.php:95
+  function ob_get_contents: 1 file, first vendor/laravel/framework/src/Illuminate/Console/View/Components/Component.php:61
+  function ob_get_level: 9 files, first vendor/laravel/framework/src/Illuminate/Routing/ResponseFactory.php:162
+  function ob_get_status: 1 file, first vendor/symfony/http-foundation/Response.php:1316
+  function ob_start: 20 files, first vendor/laravel/framework/src/Illuminate/Console/View/Components/Component.php:57
+  function octdec: 4 files, first vendor/league/flysystem-local/LocalFilesystemAdapter.php:226
+  function opendir: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:311
+  function openlog: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/SyslogHandler.php:60
+  function ord: 53 files, first vendor/brick/math/src/BigInteger.php:228
+  function pack: 11 files, first vendor/brick/math/src/BigDecimal.php:186
+  function parse_ini_file: 1 file, first vendor/symfony/translation/Loader/IniFileLoader.php:25
+  function parse_ini_string: 1 file, first vendor/symfony/process/PhpSubprocess.php:127
+  function parse_str: 19 files, first vendor/laravel/framework/src/Illuminate/Http/Client/PendingRequest.php:1407
+  function parse_url: 36 files, first config/mail.php:49
+  function passthru: 2 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/DevCommand.php:81
+  function password_get_info: 1 file, first vendor/laravel/framework/src/Illuminate/Hashing/AbstractHasher.php:17
+  function password_hash: 2 files, first vendor/laravel/framework/src/Illuminate/Hashing/ArgonHasher.php:65
+  function password_needs_rehash: 2 files, first vendor/laravel/framework/src/Illuminate/Hashing/ArgonHasher.php:117
+  function password_verify: 2 files, first vendor/laravel/framework/src/Illuminate/Hashing/AbstractHasher.php:33
+  function pathinfo: 19 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3075
+  function pfsockopen: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SocketHandler.php:245
+  function phpversion: 6 files, first vendor/laravel/framework/src/Illuminate/Cache/RedisStore.php:501
+  function pow: 4 files, first vendor/nesbot/carbon/src/Carbon/Traits/Rounding.php:135
+  function prev: 1 file, first vendor/symfony/http-kernel/DataCollector/ConfigDataCollector.php:295
+  function print_r: 5 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/ConfigShowCommand.php:126
+  function printf: 1 file, first vendor/psy/psysh/src/Shell.php:2416
+  function proc_close: 10 files, first vendor/laravel/prompts/src/Terminal.php:133
+  function proc_get_status: 4 files, first vendor/nette/utils/src/Utils/Process.php:193
+  function proc_open: 10 files, first vendor/laravel/prompts/src/Terminal.php:122
+  function proc_terminate: 3 files, first vendor/nette/utils/src/Utils/Process.php:243
+  function putenv: 8 files, first vendor/laravel/framework/src/Illuminate/Concurrency/Console/InvokeSerializedClosureCommand.php:96
+  function quoted_printable_decode: 1 file, first vendor/laravel/framework/src/Illuminate/Mail/Transport/LogTransport.php:72
+  function quoted_printable_encode: 1 file, first vendor/symfony/mime/Encoder/QpContentEncoder.php:36
+  function range: 19 files, first vendor/dragonmantank/cron-expression/src/Cron/AbstractField.php:47
+  function rawurldecode: 30 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1776
+  function rawurlencode: 25 files, first vendor/guzzlehttp/psr7/src/Query.php:94
+  function readdir: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:334
+  function readlink: 3 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2910
+  function realpath: 42 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamTlsSessionCache.php:485
+  function rename: 16 files, first vendor/guzzlehttp/psr7/src/UploadedFile.php:148
+  function request_parse_body: 1 file, first vendor/symfony/http-foundation/Request.php:370
+  function reset: 29 files, first vendor/guzzlehttp/promises/src/EachPromise.php:130
+  function rewind: 17 files, first vendor/laravel/framework/src/Illuminate/Filesystem/LockableFile.php:118
+  function rewinddir: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:346
+  function rmdir: 11 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:796
+  function round: 33 files, first vendor/laravel/framework/src/Illuminate/Bus/Batch.php:234
+  function rsort: 4 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:1204
+  function rtrim: 140 files, first config/filesystems.php:44
+  function sapi_windows_cp_conv: 1 file, first vendor/symfony/console/Helper/QuestionHelper.php:653
+  function sapi_windows_cp_get: 2 files, first vendor/symfony/console/Helper/QuestionHelper.php:624
+  function sapi_windows_cp_set: 2 files, first vendor/symfony/console/Helper/QuestionHelper.php:648
+  function sapi_windows_set_ctrl_handler: 1 file, first vendor/laravel/framework/src/Illuminate/Foundation/Console/DevCommand.php:172
+  function sapi_windows_vt100_support: 3 files, first vendor/symfony/console/Output/StreamOutput.php:124
+  function scandir: 5 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/ApiInstallCommand.php:129
+  function serialize: 42 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2126
+  function setcookie: 1 file, first vendor/symfony/http-foundation/Session/Storage/Handler/AbstractSessionHandler.php:147
+  function setlocale: 5 files, first vendor/nesbot/carbon/src/Carbon/AbstractTranslator.php:349
+  function settype: 1 file, first vendor/nette/schema/src/Schema/Helpers.php:203
+  function sha1: 14 files, first vendor/laravel/framework/src/Illuminate/Auth/Notifications/VerifyEmail.php:90
+  function shell_exec: 18 files, first vendor/laravel/prompts/src/Terminal.php:203
+  function similar_text: 1 file, first vendor/laravel/framework/src/Illuminate/Foundation/Console/DocsCommand.php:261
+  function sleep: 7 files, first vendor/laravel/framework/src/Illuminate/Queue/Listener.php:87
+  function sort: 37 files, first vendor/dragonmantank/cron-expression/src/Cron/AbstractField.php:227
+  function sprintf: 755 files, first vendor/brick/math/src/Exception/IntegerOverflowException.php:39
+  function sqrt: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ConsoleCursor.php:566
+  function sscanf: 5 files, first vendor/laravel/framework/src/Illuminate/Support/Stringable.php:856
+  function stat: 2 files, first vendor/laravel/serializable-closure/src/Support/ClosureStream.php:105
+  function str_contains: 229 files, first vendor/brick/math/src/BigNumber.php:717
+  function str_ends_with: 87 files, first vendor/guzzlehttp/guzzle/src/Handler/HostValidator.php:81
+  function str_getcsv: 3 files, first vendor/laravel/framework/src/Illuminate/Validation/ValidationRuleParser.php:325
+  function str_ireplace: 3 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:1326
+  function str_pad: 45 files, first vendor/brick/math/src/Internal/Calculator/NativeCalculator.php:465
+  function str_repeat: 96 files, first vendor/brick/math/src/BigDecimal.php:101
+  function str_replace: 298 files, first vendor/dflydev/dot-access-data/src/Data.php:266
+  function str_split: 16 files, first vendor/dragonmantank/cron-expression/src/Cron/DayOfWeekField.php:141
+  function str_starts_with: 212 files, first vendor/guzzlehttp/guzzle/src/AuthMiddleware.php:615
+  function str_word_count: 1 file, first vendor/laravel/framework/src/Illuminate/Support/Str.php:2058
+  function strcoll: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1701
+  function strcspn: 20 files, first vendor/guzzlehttp/guzzle/src/Handler/ChunkedBodyStream.php:403
+  function stream_context_create: 7 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1158
+  function stream_context_get_options: 2 files, first vendor/guzzlehttp/psr7/src/StreamWrapper.php:79
+  function stream_context_get_params: 2 files, first vendor/psy/psysh/src/Readline/Hoa/StreamContext.php:131
+  function stream_context_set_option: 1 file, first vendor/psy/psysh/src/Readline/Hoa/StreamContext.php:106
+  function stream_context_set_params: 1 file, first vendor/psy/psysh/src/Readline/Hoa/StreamContext.php:115
+  function stream_copy_to_stream: 6 files, first vendor/guzzlehttp/psr7/src/Utils.php:729
+  function stream_filter_append: 3 files, first vendor/guzzlehttp/guzzle/src/Handler/ChunkedBodyStream.php:187
+  function stream_filter_remove: 1 file, first vendor/symfony/mime/Encoder/Base64ContentEncoder.php:38
+  function stream_get_contents: 30 files, first vendor/guzzlehttp/psr7/src/Utils.php:853
+  function stream_get_line: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1291
+  function stream_get_meta_data: 24 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1197
+  function stream_get_transports: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2115
+  function stream_get_wrappers: 1 file, first vendor/guzzlehttp/psr7/src/StreamWrapper.php:72
+  function stream_is_local: 7 files, first vendor/nette/utils/src/Utils/FileSystem.php:44
+  function stream_isatty: 12 files, first vendor/laravel/framework/src/Illuminate/Console/Concerns/ConfiguresPrompts.php:39
+  function stream_resolve_include_path: 1 file, first vendor/psy/psysh/src/CodeCleaner/RequirePass.php:98
+  function stream_select: 17 files, first vendor/monolog/monolog/src/Monolog/Handler/ProcessHandler.php:154
+  function stream_set_blocking: 15 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:956
+  function stream_set_chunk_size: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/SocketHandler.php:292
+  function stream_set_timeout: 5 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1216
+  function stream_set_write_buffer: 1 file, first vendor/psy/psysh/src/Readline/Hoa/Stream.php:406
+  function stream_socket_accept: 1 file, first vendor/symfony/var-dumper/Server/DumpServer.php:102
+  function stream_socket_client: 6 files, first vendor/laravel/framework/src/Illuminate/Console/Scheduling/Event.php:237
+  function stream_socket_enable_crypto: 1 file, first vendor/symfony/mailer/Transport/Smtp/Stream/SocketStream.php:174
+  function stream_socket_pair: 2 files, first vendor/laravel/prompts/src/Task.php:127
+  function stream_socket_sendto: 1 file, first vendor/symfony/var-dumper/Server/Connection.php:67
+  function stream_socket_server: 1 file, first vendor/symfony/var-dumper/Server/DumpServer.php:48
+  function stream_socket_shutdown: 1 file, first vendor/symfony/var-dumper/Server/Connection.php:71
+  function stream_wrapper_register: 3 files, first vendor/guzzlehttp/psr7/src/StreamWrapper.php:73
+  function strip_tags: 22 files, first vendor/laravel/framework/src/Illuminate/Console/Concerns/InteractsWithIO.php:393
+  function stripcslashes: 5 files, first vendor/psy/psysh/src/Input/ShellInput.php:95
+  function stripos: 27 files, first vendor/laravel/framework/src/Illuminate/Database/Grammar.php:61
+  function stripslashes: 1 file, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:1485
+  function strnatcasecmp: 3 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1690
+  function strnatcmp: 3 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1698
+  function strpbrk: 27 files, first vendor/guzzlehttp/guzzle/src/Client.php:1732
+  function strpos: 179 files, first vendor/brick/math/src/Internal/Calculator.php:409
+  function strrchr: 11 files, first vendor/laravel/framework/src/Illuminate/Validation/Validator.php:1409
+  function strrev: 5 files, first vendor/brick/math/src/Internal/Calculator.php:453
+  function strripos: 4 files, first vendor/laravel/framework/src/Illuminate/Database/Concerns/BuildsQueries.php:587
+  function strrpos: 73 files, first vendor/egulias/email-validator/src/Parser/DomainLiteral.php:130
+  function strspn: 28 files, first vendor/guzzlehttp/guzzle/src/Auth/DigestAuth.php:465
+  function strstr: 13 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1768
+  function strtok: 5 files, first vendor/laravel/framework/src/Illuminate/Database/Query/Processors/SQLiteProcessor.php:37
+  function strtolower: 207 files, first vendor/brick/math/src/Internal/Calculator.php:344
+  function strtoupper: 49 files, first vendor/doctrine/inflector/src/Rules/Substitutions.php:49
+  function strtr: 87 files, first vendor/doctrine/inflector/src/Inflector.php:346
+  function strval: 9 files, first vendor/laravel/framework/src/Illuminate/JsonSchema/Deserializer.php:175
+  function substr: 415 files, first vendor/brick/math/src/BigDecimal.php:224
+  function substr_compare: 13 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1757
+  function substr_count: 32 files, first vendor/dragonmantank/cron-expression/src/Cron/AbstractField.php:293
+  function substr_replace: 37 files, first vendor/guzzlehttp/guzzle/src/Cookie/SetCookie.php:523
+  function symlink: 2 files, first vendor/psy/psysh/src/Readline/Hoa/FileLink.php:147
+  function sys_get_temp_dir: 20 files, first vendor/laravel/framework/src/Illuminate/Foundation/Testing/Concerns/InteractsWithViews.php:35
+  function syslog: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/SyslogHandler.php:61
+  function tempnam: 15 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:231
+  function tmpfile: 4 files, first vendor/laravel/framework/src/Illuminate/Http/Testing/FileFactory.php:28
+  function touch: 7 files, first vendor/laravel/framework/src/Illuminate/Database/Console/Migrations/MigrateCommand.php:214
+  function trim: 278 files, first vendor/carbonphp/carbon-doctrine-types/src/Carbon/Doctrine/CarbonTypeConverter.php:59
+  function uasort: 5 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1592
+  function ucfirst: 41 files, first vendor/laravel/framework/src/Illuminate/Auth/AuthManager.php:99
+  function ucwords: 7 files, first vendor/doctrine/inflector/src/Inflector.php:255
+  function uksort: 4 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1780
+  function umask: 8 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:237
+  function uniqid: 5 files, first vendor/laravel/framework/src/Illuminate/Cache/TagSet.php:50
+  function unlink: 31 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:317
+  function unpack: 16 files, first vendor/brick/math/src/BigDecimal.php:194
+  function unserialize: 40 files, first vendor/laravel/framework/src/Illuminate/Auth/Recaller.php:24
+  function urldecode: 4 files, first vendor/guzzlehttp/psr7/src/Query.php:42
+  function urlencode: 3 files, first vendor/guzzlehttp/psr7/src/Query.php:98
+  function usleep: 23 files, first vendor/guzzlehttp/guzzle/src/Handler/Clock.php:28
+  function usort: 22 files, first vendor/dragonmantank/cron-expression/src/Cron/CronExpression.php:520
+  function var_dump: 1 file, first vendor/nikic/php-parser/bin/php-parse:88
+  function var_export: 42 files, first vendor/guzzlehttp/psr7/src/Stream.php:195
+  function version_compare: 29 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1471
+  function vsprintf: 8 files, first vendor/laravel/framework/src/Illuminate/Database/Query/Grammars/PostgresGrammar.php:348
+  function wordwrap: 6 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:2073
+  class RoundingMode: 3 files, first vendor/brick/math/src/RoundingMode.php:134
+  class __PHP_Incomplete_Class: 8 files, first vendor/laravel/framework/src/Illuminate/Cache/Repository.php:948
+  constant ARRAY_FILTER_USE_BOTH: 6 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:1302
+  constant ARRAY_FILTER_USE_KEY: 13 files, first vendor/laravel/framework/src/Illuminate/Auth/DatabaseUserProvider.php:99
+  constant CASE_LOWER: 2 files, first vendor/symfony/http-foundation/AcceptHeader.php:313
+  constant DIRECTORY_SEPARATOR: 89 files, first vendor/laravel/framework/src/Illuminate/Console/CacheCommandMutex.php:109
+  constant DNS_A: 2 files, first vendor/egulias/email-validator/src/Validation/DNSCheckValidation.php:148
+  constant DNS_AAAA: 3 files, first vendor/egulias/email-validator/src/Validation/DNSCheckValidation.php:158
+  constant DNS_MX: 1 file, first vendor/egulias/email-validator/src/Validation/DNSCheckValidation.php:148
+  constant ENT_COMPAT: 3 files, first vendor/guzzlehttp/guzzle/src/Handler/UriDiagnostic.php:70
+  constant ENT_HTML5: 3 files, first vendor/league/commonmark/src/Util/Html5EntityDecoder.php:41
+  constant ENT_IGNORE: 1 file, first vendor/nette/utils/src/Utils/Strings.php:44
+  constant ENT_NOQUOTES: 7 files, first vendor/laravel/framework/src/Illuminate/Support/EncodedHtmlString.php:47
+  constant ENT_QUOTES: 16 files, first vendor/laravel/framework/src/Illuminate/Mail/Markdown.php:139
+  constant ENT_SUBSTITUTE: 8 files, first vendor/guzzlehttp/guzzle/src/Handler/UriDiagnostic.php:70
+  constant EXTR_OVERWRITE: 1 file, first vendor/laravel/serializable-closure/src/Serializers/Native.php:191
+  constant EXTR_REFS: 1 file, first vendor/laravel/serializable-closure/src/Serializers/Native.php:191
+  constant EXTR_SKIP: 3 files, first vendor/laravel/framework/src/Illuminate/Database/Connectors/PostgresConnector.php:65
+  constant FILE_APPEND: 3 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:284
+  constant FILE_IGNORE_NEW_LINES: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/DeduplicationHandler.php:88
+  constant FILE_SKIP_EMPTY_LINES: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/DeduplicationHandler.php:88
+  constant GLOB_NOESCAPE: 1 file, first vendor/nette/utils/src/Utils/Finder.php:488
+  constant GLOB_NOSORT: 4 files, first vendor/nette/utils/src/Utils/Finder.php:488
+  constant GLOB_ONLYDIR: 3 files, first vendor/laravel/framework/src/Illuminate/Foundation/Support/Providers/EventServiceProvider.php:199
+  constant IMAGETYPE_BMP: 1 file, first vendor/nette/utils/src/Utils/ImageType.php:22
+  constant IMAGETYPE_GIF: 1 file, first vendor/nette/utils/src/Utils/ImageType.php:19
+  constant IMAGETYPE_JPEG: 1 file, first vendor/nette/utils/src/Utils/ImageType.php:17
+  constant IMAGETYPE_PNG: 1 file, first vendor/nette/utils/src/Utils/ImageType.php:18
+  constant IMAGETYPE_WEBP: 1 file, first vendor/nette/utils/src/Utils/ImageType.php:20
+  constant INFO_GENERAL: 1 file, first vendor/symfony/process/Process.php:1488
+  constant LC_CTYPE: 1 file, first vendor/symfony/string/AbstractUnicodeString.php:140
+  constant LC_NUMERIC: 3 files, first vendor/psy/psysh/src/CodeCleaner.php:282
+  constant LC_TIME: 1 file, first vendor/nesbot/carbon/src/Carbon/AbstractTranslator.php:349
+  constant LOCK_EX: 12 files, first vendor/guzzlehttp/guzzle/src/Cookie/FileCookieJar.php:109
+  constant LOCK_NB: 4 files, first vendor/laravel/framework/src/Illuminate/Filesystem/LockableFile.php:135
+  constant LOCK_SH: 4 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:101
+  constant LOCK_UN: 9 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:106
+  constant LOG_AUTH: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:30
+  constant LOG_AUTHPRIV: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:31
+  constant LOG_CRON: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:32
+  constant LOG_DAEMON: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:33
+  constant LOG_ERR: 1 file, first vendor/symfony/error-handler/ErrorHandler.php:529
+  constant LOG_KERN: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:34
+  constant LOG_LOCAL0: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:59
+  constant LOG_LOCAL1: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:60
+  constant LOG_LOCAL2: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:61
+  constant LOG_LOCAL3: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:62
+  constant LOG_LOCAL4: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:63
+  constant LOG_LOCAL5: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:64
+  constant LOG_LOCAL6: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:65
+  constant LOG_LOCAL7: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:66
+  constant LOG_LPR: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:35
+  constant LOG_MAIL: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:36
+  constant LOG_NEWS: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:37
+  constant LOG_PID: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SyslogHandler.php:39
+  constant LOG_SYSLOG: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:38
+  constant LOG_USER: 7 files, first config/logging.php:119
+  constant LOG_UUCP: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/AbstractSyslogHandler.php:40
+  constant PASSWORD_ARGON2I: 1 file, first vendor/laravel/framework/src/Illuminate/Hashing/ArgonHasher.php:84
+  constant PASSWORD_ARGON2ID: 1 file, first vendor/laravel/framework/src/Illuminate/Hashing/Argon2IdHasher.php:51
+  constant PASSWORD_BCRYPT: 1 file, first vendor/laravel/framework/src/Illuminate/Hashing/BcryptHasher.php:63
+  constant PATHINFO_BASENAME: 1 file, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:417
+  constant PATHINFO_DIRNAME: 1 file, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:428
+  constant PATHINFO_EXTENSION: 16 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3075
+  constant PATHINFO_FILENAME: 3 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:406
+  constant PATH_SEPARATOR: 3 files, first vendor/psy/psysh/src/CodeCleaner/RequirePass.php:132
+  constant PHP_QUERY_RFC1738: 3 files, first vendor/guzzlehttp/psr7/src/Query.php:40
+  constant PHP_QUERY_RFC3986: 9 files, first vendor/guzzlehttp/guzzle/src/Client.php:1651
+  constant PHP_URL_FRAGMENT: 1 file, first vendor/laravel/framework/src/Illuminate/Routing/RouteUrlGenerator.php:389
+  constant PHP_URL_HOST: 7 files, first config/mail.php:49
+  constant PHP_URL_PATH: 5 files, first vendor/laravel/framework/src/Illuminate/Broadcasting/Broadcasters/MercureBroadcaster.php:423
+  constant PHP_URL_QUERY: 1 file, first vendor/symfony/http-foundation/UriSigner.php:222
+  constant PHP_URL_SCHEME: 9 files, first vendor/laravel/framework/src/Illuminate/Broadcasting/Mercure/CreatesMercureDrivers.php:46
+  constant SEEK_CUR: 4 files, first vendor/guzzlehttp/psr7/src/CachingStream.php:74
+  constant SEEK_END: 5 files, first vendor/guzzlehttp/psr7/src/CachingStream.php:76
+  constant SEEK_SET: 20 files, first vendor/guzzlehttp/guzzle/src/Handler/ChunkedBodyStream.php:150
+  constant SORT_FLAG_CASE: 5 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1688
+  constant SORT_LOCALE_STRING: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1665
+  constant SORT_NATURAL: 6 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1689
+  constant SORT_NUMERIC: 3 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1696
+  constant SORT_REGULAR: 8 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:1188
+  constant SORT_STRING: 6 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamTlsSessionCache.php:580
+  constant STREAM_CLIENT_CONNECT: 2 files, first vendor/laravel/framework/src/Illuminate/Foundation/Cloud/Events.php:163
+  constant STREAM_CLIENT_PERSISTENT: 1 file, first vendor/laravel/framework/src/Illuminate/Foundation/Cloud/Events.php:163
+  constant STREAM_CRYPTO_METHOD_TLS_CLIENT: 1 file, first vendor/symfony/mailer/Transport/Smtp/Stream/SocketStream.php:149
+  constant STREAM_CRYPTO_METHOD_TLSv1_0_CLIENT: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3338
+  constant STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT: 3 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3342
+  constant STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT: 7 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3290
+  constant STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT: 3 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3299
+  constant STREAM_CRYPTO_PROTO_TLSv1_0: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/TlsVersion.php:75
+  constant STREAM_CRYPTO_PROTO_TLSv1_1: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/TlsVersion.php:78
+  constant STREAM_CRYPTO_PROTO_TLSv1_2: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1528
+  constant STREAM_CRYPTO_PROTO_TLSv1_3: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1556
+  constant STREAM_FILTER_READ: 3 files, first vendor/guzzlehttp/guzzle/src/Handler/ChunkedBodyStream.php:187
+  constant STREAM_IPPROTO_IP: 2 files, first vendor/laravel/prompts/src/Task.php:127
+  constant STREAM_META_ACCESS: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:179
+  constant STREAM_META_GROUP: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:174
+  constant STREAM_META_GROUP_NAME: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:173
+  constant STREAM_META_OWNER: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:168
+  constant STREAM_META_OWNER_NAME: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:167
+  constant STREAM_META_TOUCH: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:154
+  constant STREAM_MKDIR_RECURSIVE: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:359
+  constant STREAM_NOTIFY_AUTH_REQUIRED: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2425
+  constant STREAM_NOTIFY_AUTH_RESULT: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2426
+  constant STREAM_NOTIFY_COMPLETED: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2432
+  constant STREAM_NOTIFY_CONNECT: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2424
+  constant STREAM_NOTIFY_FAILURE: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2431
+  constant STREAM_NOTIFY_FILE_SIZE_IS: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2428
+  constant STREAM_NOTIFY_MIME_TYPE_IS: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2427
+  constant STREAM_NOTIFY_PROGRESS: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2394
+  constant STREAM_NOTIFY_REDIRECTED: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2429
+  constant STREAM_NOTIFY_RESOLVE: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:2433
+  constant STREAM_PF_UNIX: 2 files, first vendor/laravel/prompts/src/Task.php:127
+  constant STREAM_SHUT_RDWR: 1 file, first vendor/symfony/var-dumper/Server/Connection.php:71
+  constant STREAM_SOCK_STREAM: 2 files, first vendor/laravel/prompts/src/Task.php:127
+  constant STREAM_URL_STAT_LINK: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:446
+  constant STREAM_URL_STAT_QUIET: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:436
+  constant STREAM_USE_PATH: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:205
+  constant STR_PAD_BOTH: 6 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:994
+  constant STR_PAD_LEFT: 42 files, first vendor/brick/math/src/Internal/Calculator/NativeCalculator.php:465
+  constant STR_PAD_RIGHT: 8 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:1020
+  setting assert.active: 1 file, first vendor/symfony/error-handler/Debug.php:33
+  setting assert.exception: 1 file, first vendor/symfony/error-handler/Debug.php:34
+  setting default_socket_timeout: 1 file, first vendor/psy/psysh/src/ExecutionLoop/ProcessForker.php:109
+  setting from: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1176
+bcmath:
+  function bcadd: 2 files, first vendor/brick/math/src/Internal/Calculator/BcMathCalculator.php:29
+  function bccomp: 1 file, first vendor/league/uri-interfaces/IPv4/BCMathCalculator.php:58
+  function bcdiv: 3 files, first vendor/brick/math/src/Internal/Calculator/BcMathCalculator.php:47
+  function bcmod: 3 files, first vendor/brick/math/src/Internal/Calculator/BcMathCalculator.php:53
+  function bcmul: 2 files, first vendor/brick/math/src/Internal/Calculator/BcMathCalculator.php:41
+  function bcpow: 2 files, first vendor/brick/math/src/Internal/Calculator/BcMathCalculator.php:82
+  function bcpowmod: 1 file, first vendor/brick/math/src/Internal/Calculator/BcMathCalculator.php:91
+  function bcscale: 1 file, first vendor/symfony/polyfill-php84/Php84.php:304
+  function bcsqrt: 1 file, first vendor/brick/math/src/Internal/Calculator/BcMathCalculator.php:97
+  function bcsub: 2 files, first vendor/brick/math/src/Internal/Calculator/BcMathCalculator.php:35
+curl:
+  function curl_errno: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlHandler.php:129
+  function curl_error: 3 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1492
+  function curl_exec: 3 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlHandler.php:114
+  function curl_getinfo: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1175
+  function curl_init: 9 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:387
+  function curl_multi_add_handle: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:661
+  function curl_multi_close: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:638
+  function curl_multi_exec: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:1166
+  function curl_multi_info_read: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:1596
+  function curl_multi_init: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:1696
+  function curl_multi_remove_handle: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:1455
+  function curl_multi_select: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:831
+  function curl_multi_setopt: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:1705
+  function curl_multi_strerror: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:672
+  function curl_reset: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1020
+  function curl_setopt: 9 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:426
+  function curl_setopt_array: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/SlackWebhookHandler.php:110
+  function curl_share_init_persistent: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlShareHandleState.php:193
+  class CurlHandle: 4 files, first vendor/monolog/monolog/src/Monolog/Handler/CubeHandler.php:28
+  class CurlShareHandle: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:245
+  constant CURLAUTH_NTLM: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:603
+  constant CURLE_ABORTED_BY_CALLBACK: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1607
+  constant CURLE_COULDNT_CONNECT: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/Curl/Util.php:26
+  constant CURLE_COULDNT_RESOLVE_HOST: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/Curl/Util.php:25
+  constant CURLE_HTTP_NOT_FOUND: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/Curl/Util.php:27
+  constant CURLE_HTTP_POST_ERROR: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/Curl/Util.php:30
+  constant CURLE_OPERATION_TIMEOUTED: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1632
+  constant CURLE_READ_ERROR: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/Curl/Util.php:28
+  constant CURLE_SSL_CONNECT_ERROR: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/Curl/Util.php:31
+  constant CURLE_TOO_MANY_REDIRECTS: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1453
+  constant CURLINFO_APPCONNECT_TIME: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1269
+  constant CURLINFO_HEADER_SIZE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1414
+  constant CURLINFO_HTTP_CODE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3541
+  constant CURLINFO_REDIRECT_TIME: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1175
+  constant CURLINFO_SIZE_UPLOAD: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1485
+  constant CURLMOPT_PIPELINING: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:221
+  constant CURLMSG_DONE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:1601
+  constant CURLM_CALL_MULTI_PERFORM: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:845
+  constant CURLM_OK: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:663
+  constant CURLOPT_CAINFO: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2893
+  constant CURLOPT_CAPATH: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2914
+  constant CURLOPT_CONNECTTIMEOUT_MS: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2465
+  constant CURLOPT_CUSTOMREQUEST: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2461
+  constant CURLOPT_ENCODING: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2922
+  constant CURLOPT_FAILONERROR: 1 file, first vendor/psy/psysh/src/VersionUpdater/Downloader/CurlDownloader.php:49
+  constant CURLOPT_FILE: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2591
+  constant CURLOPT_FOLLOWLOCATION: 1 file, first vendor/psy/psysh/src/VersionUpdater/Downloader/CurlDownloader.php:51
+  constant CURLOPT_FORBID_REUSE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:519
+  constant CURLOPT_FRESH_CONNECT: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:515
+  constant CURLOPT_HEADER: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2464
+  constant CURLOPT_HEADERFUNCTION: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:371
+  constant CURLOPT_HTTPAUTH: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:571
+  constant CURLOPT_HTTPHEADER: 8 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1902
+  constant CURLOPT_HTTP_VERSION: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:384
+  constant CURLOPT_INFILE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2592
+  constant CURLOPT_INFILESIZE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2789
+  constant CURLOPT_IPRESOLVE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3006
+  constant CURLOPT_MAXREDIRS: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:574
+  constant CURLOPT_NOBODY: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2587
+  constant CURLOPT_NOPROGRESS: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3129
+  constant CURLOPT_NOPROXY: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3037
+  constant CURLOPT_NOSIGNAL: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3023
+  constant CURLOPT_POST: 5 files, first vendor/monolog/monolog/src/Monolog/Handler/IFTTTHandler.php:66
+  constant CURLOPT_POSTFIELDS: 8 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2628
+  constant CURLOPT_PROGRESSFUNCTION: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1114
+  constant CURLOPT_PROTOCOLS: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2471
+  constant CURLOPT_PROXY: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1886
+  constant CURLOPT_PROXYTYPE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2067
+  constant CURLOPT_READFUNCTION: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1112
+  constant CURLOPT_RETURNTRANSFER: 8 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2463
+  constant CURLOPT_SSLCERT: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3079
+  constant CURLOPT_SSLCERTPASSWD: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3063
+  constant CURLOPT_SSLCERTTYPE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3050
+  constant CURLOPT_SSLKEY: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3111
+  constant CURLOPT_SSLKEYPASSWD: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3097
+  constant CURLOPT_SSLKEYTYPE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3085
+  constant CURLOPT_SSLVERSION: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3330
+  constant CURLOPT_SSL_OPTIONS: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:680
+  constant CURLOPT_SSL_VERIFYHOST: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2894
+  constant CURLOPT_SSL_VERIFYPEER: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2895
+  constant CURLOPT_STDERR: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3172
+  constant CURLOPT_TIMEOUT: 1 file, first vendor/psy/psysh/src/VersionUpdater/Downloader/CurlDownloader.php:52
+  constant CURLOPT_TIMEOUT_MS: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3000
+  constant CURLOPT_UNIX_SOCKET_PATH: 1 file, first vendor/laravel/framework/src/Illuminate/Foundation/Cloud/Queue.php:374
+  constant CURLOPT_UPLOAD: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2633
+  constant CURLOPT_URL: 8 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2462
+  constant CURLOPT_VERBOSE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3173
+  constant CURLOPT_WRITEFUNCTION: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1113
+  constant CURLPROTO_HTTP: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2547
+  constant CURLPROTO_HTTPS: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2551
+  constant CURL_HTTP_VERSION_1_0: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2520
+  constant CURL_HTTP_VERSION_1_1: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:2498
+  constant CURL_HTTP_VERSION_2_0: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:384
+  constant CURL_IPRESOLVE_V4: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3006
+  constant CURL_IPRESOLVE_V6: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3008
+  constant CURL_SSLVERSION_DEFAULT: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3323
+  constant CURL_SSLVERSION_TLSv1_0: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3339
+  constant CURL_SSLVERSION_TLSv1_1: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3343
+  constant CURL_SSLVERSION_TLSv1_2: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3347
+  constant CURL_SSLVERSION_TLSv1_3: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:3358
+date:
+  function checkdate: 4 files, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:675
+  function date: 17 files, first vendor/guzzlehttp/guzzle/src/MessageFormatter.php:131
+  function date_default_timezone_get: 19 files, first vendor/dragonmantank/cron-expression/src/Cron/CronExpression.php:589
+  function date_default_timezone_set: 2 files, first vendor/laravel/framework/src/Illuminate/Foundation/Bootstrap/LoadConfiguration.php:64
+  function date_parse: 7 files, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:673
+  function date_parse_from_format: 2 files, first vendor/symfony/console/ArgumentResolver/ValueResolver/DateTimeValueResolver.php:129
+  function gmdate: 4 files, first vendor/guzzlehttp/guzzle/src/Cookie/SetCookie.php:184
+  function idate: 1 file, first vendor/symfony/http-kernel/EventListener/CacheAttributeListener.php:435
+  function strtotime: 8 files, first vendor/guzzlehttp/guzzle/src/Cookie/SetCookie.php:350
+  function time: 36 files, first vendor/guzzlehttp/guzzle/src/Cookie/SetCookie.php:171
+  function timezone_identifiers_list: 2 files, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:3195
+  function timezone_name_from_abbr: 2 files, first vendor/nesbot/carbon/src/Carbon/CarbonTimeZone.php:215
+  class DateInterval: 25 files, first vendor/dragonmantank/cron-expression/src/Cron/DayOfMonthField.php:124
+  class DateInvalidTimeZoneException: 1 file, first vendor/symfony/clock/DatePoint.php:165
+  class DateMalformedStringException: 3 files, first vendor/nesbot/carbon/src/Carbon/Traits/Creator.php:190
+  class DatePeriod: 8 files, first vendor/laravel/framework/src/Illuminate/Database/Query/Builder.php:1702
+  class DateRangeError: 2 files, first vendor/symfony/clock/DatePoint.php:172
+  class DateTime: 18 files, first vendor/dragonmantank/cron-expression/src/Cron/CronExpression.php:289
+  class DateTimeImmutable: 66 files, first vendor/dragonmantank/cron-expression/src/Cron/CronExpression.php:335
+  class DateTimeInterface: 119 files, first vendor/carbonphp/carbon-doctrine-types/src/Carbon/Doctrine/CarbonTypeConverter.php:71
+  class DateTimeZone: 40 files, first vendor/dragonmantank/cron-expression/src/Cron/AbstractField.php:325
+  constant DATE_ATOM: 2 files, first vendor/psy/psysh/src/ManualUpdater/IntervalChecker.php:124
+  constant DATE_RFC3339_EXTENDED: 2 files, first vendor/symfony/error-handler/Resources/views/logs.html.php:87
+  constant DATE_RFC822: 1 file, first vendor/symfony/http-kernel/DataCollector/RequestDataCollector.php:525
+  constant DATE_W3C: 1 file, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:416
+dba:
+  function dba_list: 1 file, first vendor/symfony/var-dumper/Caster/ResourceCaster.php:34
+  class Dba\Connection: 1 file, first vendor/symfony/var-dumper/Caster/ResourceCaster.php:27
+dom:
+  function dom_import_simplexml: 1 file, first vendor/symfony/translation/Loader/XliffFileLoader.php:323
+  class DOMAttr: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:141
+  class DOMCharacterData: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:136
+  class DOMComment: 1 file, first vendor/nunomaduro/termwind/src/ValueObjects/Node.php:52
+  class DOMDocument: 11 files, first vendor/nunomaduro/termwind/src/HtmlRenderer.php:34
+  class DOMDocumentType: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:156
+  class DOMElement: 5 files, first vendor/nunomaduro/termwind/src/ValueObjects/Node.php:84
+  class DOMEntity: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:166
+  class DOMException: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:68
+  class DOMImplementation: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:83
+  class DOMNameSpaceNode: 2 files, first vendor/symfony/var-dumper/Caster/DOMCaster.php:98
+  class DOMNode: 5 files, first vendor/nunomaduro/termwind/src/ValueObjects/Node.php:17
+  class DOMNotation: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:161
+  class DOMProcessingInstruction: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:171
+  class DOMText: 2 files, first vendor/nunomaduro/termwind/src/ValueObjects/Node.php:44
+  class DOMXPath: 3 files, first vendor/symfony/translation/Loader/QtFileLoader.php:60
+  class Dom\Attr: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:141
+  class Dom\CharacterData: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:136
+  class Dom\DocumentType: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:156
+  class Dom\Element: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:146
+  class Dom\Entity: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:166
+  class Dom\HTMLDocument: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:127
+  class Dom\Implementation: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:83
+  class Dom\Node: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:93
+  class Dom\Notation: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:161
+  class Dom\ProcessingInstruction: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:171
+  class Dom\Text: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:151
+  class Dom\XMLDocument: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:115
+  class Dom\XPath: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:176
+  constant DOMSTRING_SIZE_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:30
+  constant DOM_HIERARCHY_REQUEST_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:31
+  constant DOM_INDEX_SIZE_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:29
+  constant DOM_INUSE_ATTRIBUTE_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:38
+  constant DOM_INVALID_ACCESS_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:43
+  constant DOM_INVALID_CHARACTER_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:33
+  constant DOM_INVALID_MODIFICATION_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:41
+  constant DOM_INVALID_STATE_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:39
+  constant DOM_NAMESPACE_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:42
+  constant DOM_NOT_FOUND_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:36
+  constant DOM_NOT_SUPPORTED_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:37
+  constant DOM_NO_DATA_ALLOWED_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:34
+  constant DOM_NO_MODIFICATION_ALLOWED_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:35
+  constant DOM_SYNTAX_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:40
+  constant DOM_VALIDATION_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:44
+  constant DOM_WRONG_DOCUMENT_ERR: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:32
+  constant XML_ATTRIBUTE_DECL_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:63
+  constant XML_ATTRIBUTE_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:49
+  constant XML_CDATA_SECTION_NODE: 2 files, first vendor/symfony/translation/Loader/XliffFileLoader.php:330
+  constant XML_COMMENT_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:55
+  constant XML_DOCUMENT_FRAG_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:58
+  constant XML_DOCUMENT_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:56
+  constant XML_DOCUMENT_TYPE_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:57
+  constant XML_DTD_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:61
+  constant XML_ELEMENT_DECL_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:62
+  constant XML_ELEMENT_NODE: 2 files, first vendor/symfony/translation/Loader/XliffFileLoader.php:335
+  constant XML_ENTITY_DECL_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:64
+  constant XML_ENTITY_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:53
+  constant XML_ENTITY_REF_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:52
+  constant XML_HTML_DOCUMENT_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:60
+  constant XML_NAMESPACE_DECL_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:65
+  constant XML_NOTATION_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:59
+  constant XML_PI_NODE: 1 file, first vendor/symfony/var-dumper/Caster/DOMCaster.php:54
+  constant XML_TEXT_NODE: 2 files, first vendor/symfony/translation/Loader/XliffFileLoader.php:330
+FFI:
+  class FFI: 1 file, first vendor/symfony/var-dumper/Caster/FFICaster.php:41
+  class FFI\CData: 1 file, first vendor/symfony/var-dumper/Caster/FFICaster.php:35
+  class FFI\CType: 1 file, first vendor/symfony/var-dumper/Caster/FFICaster.php:35
+fileinfo:
+  function finfo_file: 1 file, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:480
+  function finfo_open: 1 file, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:480
+  class finfo: 6 files, first vendor/laravel/framework/src/Illuminate/Image/Drivers/InterventionDriver.php:84
+  constant FILEINFO_MIME: 1 file, first vendor/league/uri/Uri.php:504
+  constant FILEINFO_MIME_TYPE: 7 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:480
+filter:
+  function filter_var: 56 files, first vendor/brick/math/src/BigInteger.php:1246
+  constant FILTER_CALLBACK: 3 files, first vendor/laravel/framework/src/Illuminate/View/ComponentSlot.php:91
+  constant FILTER_DEFAULT: 3 files, first vendor/symfony/http-foundation/InputBag.php:143
+  constant FILTER_FLAG_EMAIL_UNICODE: 1 file, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/FilterEmailValidation.php:29
+  constant FILTER_FLAG_HOSTNAME: 1 file, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:173
+  constant FILTER_FLAG_IPV4: 10 files, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:2070
+  constant FILTER_FLAG_IPV6: 13 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1772
+  constant FILTER_FORCE_ARRAY: 2 files, first vendor/symfony/http-foundation/InputBag.php:152
+  constant FILTER_NULL_ON_FAILURE: 11 files, first vendor/laravel/framework/src/Illuminate/Support/Traits/InteractsWithData.php:303
+  constant FILTER_REQUIRE_ARRAY: 3 files, first vendor/symfony/http-foundation/InputBag.php:152
+  constant FILTER_REQUIRE_SCALAR: 4 files, first vendor/symfony/http-foundation/InputBag.php:92
+  constant FILTER_VALIDATE_BOOL: 14 files, first vendor/symfony/console/Command/CompleteCommand.php:123
+  constant FILTER_VALIDATE_BOOLEAN: 11 files, first vendor/laravel/framework/src/Illuminate/Filesystem/ReceiveFile.php:47
+  constant FILTER_VALIDATE_DOMAIN: 1 file, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:173
+  constant FILTER_VALIDATE_EMAIL: 2 files, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/FilterEmailValidation.php:38
+  constant FILTER_VALIDATE_FLOAT: 4 files, first vendor/laravel/framework/src/Illuminate/Cache/Repository.php:315
+  constant FILTER_VALIDATE_INT: 18 files, first vendor/brick/math/src/BigInteger.php:1246
+  constant FILTER_VALIDATE_IP: 19 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1460
+  constant FILTER_VALIDATE_MAC: 1 file, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:2094
+  constant FILTER_VALIDATE_REGEXP: 1 file, first vendor/symfony/http-kernel/Controller/ArgumentResolver/QueryParameterValueResolver.php:109
+  constant FILTER_VALIDATE_URL: 3 files, first vendor/laravel/framework/src/Illuminate/Queue/SqsQueue.php:685
+gd:
+  function gd_info: 1 file, first vendor/nette/utils/src/Utils/Image.php:524
+  function imagealphablending: 1 file, first vendor/nette/utils/src/Utils/Image.php:609
+  function imagecolorallocatealpha: 1 file, first vendor/nette/utils/src/Utils/Image.php:612
+  function imagecolorat: 1 file, first vendor/nette/utils/src/Utils/Image.php:618
+  function imagecolorresolvealpha: 1 file, first vendor/nette/utils/src/Utils/Image.php:831
+  function imageconvolution: 1 file, first vendor/nette/utils/src/Utils/Image.php:576
+  function imagecopy: 1 file, first vendor/nette/utils/src/Utils/Image.php:529
+  function imagecopyresampled: 1 file, first vendor/nette/utils/src/Utils/Image.php:425
+  function imagecreatefromstring: 1 file, first vendor/nette/utils/src/Utils/Image.php:796
+  function imagecreatetruecolor: 2 files, first vendor/nette/utils/src/Utils/Image.php:242
+  function imagecrop: 1 file, first vendor/nette/utils/src/Utils/Image.php:525
+  function imagefilledrectangle: 1 file, first vendor/nette/utils/src/Utils/Image.php:612
+  function imageflip: 1 file, first vendor/nette/utils/src/Utils/Image.php:441
+  function imageistruecolor: 1 file, first vendor/symfony/var-dumper/Caster/GdCaster.php:26
+  function imagepng: 1 file, first vendor/nette/utils/src/Utils/Image.php:795
+  function imagesavealpha: 1 file, first vendor/nette/utils/src/Utils/Image.php:364
+  function imagesetpixel: 1 file, first vendor/nette/utils/src/Utils/Image.php:620
+  function imagesx: 2 files, first vendor/nette/utils/src/Utils/Image.php:374
+  function imagesy: 2 files, first vendor/nette/utils/src/Utils/Image.php:384
+  function imagettfbbox: 1 file, first vendor/nette/utils/src/Utils/Image.php:655
+  function imagetypes: 1 file, first vendor/nette/utils/src/Utils/Image.php:327
+  class GdImage: 2 files, first vendor/nette/utils/src/Utils/Image.php:144
+  constant IMG_AVIF: 1 file, first vendor/nette/utils/src/Utils/Image.php:332
+  constant IMG_BMP: 1 file, first vendor/nette/utils/src/Utils/Image.php:333
+  constant IMG_FLIP_BOTH: 1 file, first vendor/nette/utils/src/Utils/Image.php:441
+  constant IMG_FLIP_HORIZONTAL: 1 file, first vendor/nette/utils/src/Utils/Image.php:441
+  constant IMG_FLIP_VERTICAL: 1 file, first vendor/nette/utils/src/Utils/Image.php:441
+  constant IMG_GIF: 1 file, first vendor/nette/utils/src/Utils/Image.php:330
+  constant IMG_JPG: 1 file, first vendor/nette/utils/src/Utils/Image.php:328
+  constant IMG_PNG: 1 file, first vendor/nette/utils/src/Utils/Image.php:329
+  constant IMG_WEBP: 1 file, first vendor/nette/utils/src/Utils/Image.php:331
+gmp:
+  function gmp_add: 2 files, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:41
+  function gmp_and: 1 file, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:134
+  function gmp_cmp: 1 file, first vendor/league/uri-interfaces/IPv4/GMPCalculator.php:43
+  function gmp_div_q: 2 files, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:59
+  function gmp_div_qr: 1 file, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:71
+  function gmp_div_r: 1 file, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:65
+  function gmp_gcd: 1 file, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:110
+  function gmp_init: 2 files, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:122
+  function gmp_invert: 1 file, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:92
+  function gmp_lcm: 1 file, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:116
+  function gmp_mod: 1 file, first vendor/league/uri-interfaces/IPv4/GMPCalculator.php:58
+  function gmp_mul: 2 files, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:53
+  function gmp_or: 1 file, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:140
+  function gmp_pow: 2 files, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:86
+  function gmp_powm: 1 file, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:104
+  function gmp_root: 1 file, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:162
+  function gmp_sqrt: 1 file, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:152
+  function gmp_strval: 2 files, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:41
+  function gmp_sub: 2 files, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:47
+  function gmp_xor: 1 file, first vendor/brick/math/src/Internal/Calculator/GmpCalculator.php:146
+  class GMP: 2 files, first vendor/league/uri-interfaces/IPv4/GMPCalculator.php:31
+  constant GMP_ROUND_MINUSINF: 1 file, first vendor/league/uri-interfaces/IPv4/GMPCalculator.php:53
+hash:
+  function hash: 34 files, first vendor/guzzlehttp/guzzle/src/Auth/DigestAuth.php:107
+  function hash_algos: 1 file, first vendor/guzzlehttp/guzzle/src/Auth/DigestAuth.php:322
+  function hash_equals: 15 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamTlsSessionCache.php:268
+  function hash_file: 3 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:200
+  function hash_final: 3 files, first vendor/guzzlehttp/psr7/src/Utils.php:260
+  function hash_hkdf: 1 file, first vendor/laravel/framework/src/Illuminate/Broadcasting/Mercure/ChannelEncrypter.php:83
+  function hash_hmac: 14 files, first vendor/guzzlehttp/guzzle/src/AuthMiddleware.php:603
+  function hash_init: 3 files, first vendor/guzzlehttp/psr7/src/Utils.php:250
+  function hash_update: 2 files, first vendor/guzzlehttp/psr7/src/Utils.php:257
+  function hash_update_stream: 1 file, first vendor/league/flysystem/src/CalculateChecksumFromStream.php:18
+iconv:
+  function iconv: 6 files, first vendor/nette/utils/src/Utils/Strings.php:219
+  function iconv_mime_decode: 1 file, first vendor/symfony/polyfill-mbstring/Mbstring.php:242
+  function iconv_strlen: 2 files, first vendor/symfony/polyfill-mbstring/Mbstring.php:626
+  function iconv_substr: 2 files, first vendor/symfony/polyfill-mbstring/Mbstring.php:755
+intl:
+  function intl_get_error_code: 1 file, first vendor/symfony/translation/Formatter/IntlFormatter.php:44
+  function intl_get_error_message: 1 file, first vendor/symfony/translation/Formatter/IntlFormatter.php:44
+  function intl_is_failure: 2 files, first vendor/symfony/translation/Loader/IcuDatFileLoader.php:46
+  function locale_compose: 1 file, first vendor/symfony/translation/LocaleFallbackProvider.php:60
+  function transliterator_create: 1 file, first vendor/voku/portable-ascii/src/voku/helper/ASCII.php:1203
+  function transliterator_transliterate: 1 file, first vendor/voku/portable-ascii/src/voku/helper/ASCII.php:1207
+  class Collator: 4 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1700
+  class IntlBreakIterator: 4 files, first vendor/symfony/polyfill-php86/Php86.php:68
+  class IntlCalendar: 2 files, first vendor/symfony/var-dumper/Caster/IntlCaster.php:130
+  class IntlDateFormatter: 2 files, first vendor/symfony/var-dumper/Caster/IntlCaster.php:147
+  class IntlException: 6 files, first vendor/guzzlehttp/guzzle/src/Idn.php:117
+  class IntlTimeZone: 2 files, first vendor/symfony/var-dumper/Caster/IntlCaster.php:113
+  class Locale: 9 files, first vendor/symfony/polyfill-php85/Php85.php:106
+  class MessageFormatter: 3 files, first vendor/symfony/translation/Formatter/IntlFormatter.php:42
+  class NumberFormatter: 2 files, first vendor/laravel/framework/src/Illuminate/Support/Number.php:58
+  class ResourceBundle: 2 files, first vendor/symfony/translation/Loader/IcuDatFileLoader.php:39
+  class Spoofchecker: 2 files, first vendor/egulias/email-validator/src/Validation/Extra/SpoofCheckValidation.php:27
+  class Transliterator: 4 files, first vendor/symfony/string/AbstractUnicodeString.php:105
+json:
+  function json_decode: 69 files, first vendor/guzzlehttp/guzzle/src/Cookie/FileCookieJar.php:141
+  function json_encode: 95 files, first vendor/brick/math/src/BigDecimal.php:294
+  function json_last_error: 16 files, first vendor/laravel/framework/src/Illuminate/Encryption/Encrypter.php:130
+  function json_last_error_msg: 12 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Casts/AsArrayObject.php:46
+  function json_validate: 4 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:625
+  class JsonException: 12 files, first vendor/guzzlehttp/guzzle/src/Client.php:1623
+  class JsonSerializable: 52 files, first vendor/brick/math/src/BigNumber.php:42
+  constant JSON_BIGINT_AS_STRING: 3 files, first vendor/nette/utils/src/Utils/Json.php:72
+  constant JSON_ERROR_CTRL_CHAR: 2 files, first vendor/monolog/monolog/src/Monolog/Utils.php:227
+  constant JSON_ERROR_DEPTH: 3 files, first vendor/monolog/monolog/src/Monolog/Utils.php:225
+  constant JSON_ERROR_INF_OR_NAN: 1 file, first vendor/laravel/framework/src/Illuminate/Http/JsonResponse.php:111
+  constant JSON_ERROR_NONE: 11 files, first vendor/laravel/framework/src/Illuminate/Encryption/Encrypter.php:130
+  constant JSON_ERROR_RECURSION: 1 file, first vendor/laravel/framework/src/Illuminate/Http/JsonResponse.php:110
+  constant JSON_ERROR_STATE_MISMATCH: 2 files, first vendor/monolog/monolog/src/Monolog/Utils.php:226
+  constant JSON_ERROR_SYNTAX: 1 file, first vendor/symfony/translation/Loader/JsonFileLoader.php:51
+  constant JSON_ERROR_UNSUPPORTED_TYPE: 1 file, first vendor/laravel/framework/src/Illuminate/Http/JsonResponse.php:112
+  constant JSON_ERROR_UTF8: 2 files, first vendor/monolog/monolog/src/Monolog/Utils.php:190
+  constant JSON_FORCE_OBJECT: 3 files, first vendor/nette/utils/src/Utils/Json.php:49
+  constant JSON_HEX_AMP: 4 files, first vendor/laravel/framework/src/Illuminate/Support/Js.php:31
+  constant JSON_HEX_APOS: 4 files, first vendor/laravel/framework/src/Illuminate/Support/Js.php:30
+  constant JSON_HEX_QUOT: 4 files, first vendor/laravel/framework/src/Illuminate/Support/Js.php:32
+  constant JSON_HEX_TAG: 6 files, first vendor/guzzlehttp/guzzle/src/Cookie/FileCookieJar.php:104
+  constant JSON_INVALID_UTF8_SUBSTITUTE: 6 files, first vendor/laravel/framework/src/Illuminate/Foundation/Cloud/Events.php:72
+  constant JSON_NUMERIC_CHECK: 1 file, first vendor/symfony/http-foundation/StreamedJsonResponse.php:71
+  constant JSON_OBJECT_AS_ARRAY: 1 file, first vendor/nette/utils/src/Utils/Json.php:23
+  constant JSON_PARTIAL_OUTPUT_ON_ERROR: 3 files, first vendor/laravel/framework/src/Illuminate/Http/JsonResponse.php:108
+  constant JSON_PRESERVE_ZERO_FRACTION: 4 files, first vendor/laravel/framework/src/Illuminate/Foundation/Cloud/Events.php:134
+  constant JSON_PRETTY_PRINT: 33 files, first vendor/guzzlehttp/promises/src/RejectionException.php:34
+  constant JSON_THROW_ON_ERROR: 23 files, first vendor/guzzlehttp/guzzle/src/Client.php:1622
+  constant JSON_UNESCAPED_SLASHES: 18 files, first vendor/laravel/framework/src/Illuminate/Encryption/Encrypter.php:128
+  constant JSON_UNESCAPED_UNICODE: 22 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Concerns/HasAttributes.php:1445
+libxml:
+  function libxml_clear_errors: 4 files, first vendor/symfony/translation/Command/XliffLintCommand.php:154
+  function libxml_get_errors: 1 file, first vendor/symfony/translation/Util/XliffUtils.php:63
+  function libxml_use_internal_errors: 5 files, first vendor/symfony/translation/Command/XliffLintCommand.php:124
+  constant LIBXML_COMPACT: 1 file, first vendor/nunomaduro/termwind/src/HtmlRenderer.php:41
+  constant LIBXML_ERR_WARNING: 1 file, first vendor/symfony/translation/Util/XliffUtils.php:93
+  constant LIBXML_HTML_NODEFDTD: 1 file, first vendor/nunomaduro/termwind/src/HtmlRenderer.php:41
+  constant LIBXML_NOBLANKS: 1 file, first vendor/nunomaduro/termwind/src/HtmlRenderer.php:41
+  constant LIBXML_NOERROR: 1 file, first vendor/nunomaduro/termwind/src/HtmlRenderer.php:41
+  constant LIBXML_NONET: 2 files, first vendor/symfony/translation/Command/XliffLintCommand.php:127
+  constant LIBXML_NOXMLDECL: 1 file, first vendor/nunomaduro/termwind/src/HtmlRenderer.php:41
+mbstring:
+  function mb_strcut: 3 files, first vendor/laravel/framework/src/Illuminate/Foundation/Exceptions/Renderer/Listener.php:70
+  function mb_strimwidth: 4 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:784
+  constant MB_CASE_FOLD: 3 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:385
+  constant MB_CASE_FOLD_SIMPLE: 3 files, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:1129
+mysqli:
+  class mysqli_driver: 1 file, first vendor/symfony/var-dumper/Caster/MysqliCaster.php:23
+openssl:
+  function openssl_cipher_iv_length: 1 file, first vendor/laravel/framework/src/Illuminate/Encryption/Encrypter.php:110
+  function openssl_csr_get_subject: 1 file, first vendor/symfony/var-dumper/Caster/OpenSSLCaster.php:63
+  function openssl_decrypt: 1 file, first vendor/laravel/framework/src/Illuminate/Encryption/Encrypter.php:185
+  function openssl_encrypt: 1 file, first vendor/laravel/framework/src/Illuminate/Encryption/Encrypter.php:112
+  function openssl_error_string: 3 files, first vendor/symfony/mime/Crypto/DkimSigner.php:130
+  function openssl_pkcs7_encrypt: 1 file, first vendor/symfony/mime/Crypto/SMimeEncrypter.php:51
+  function openssl_pkcs7_sign: 1 file, first vendor/symfony/mime/Crypto/SMimeSigner.php:59
+  function openssl_pkey_get_details: 1 file, first vendor/symfony/var-dumper/Caster/OpenSSLCaster.php:30
+  function openssl_pkey_get_public: 1 file, first vendor/symfony/var-dumper/Caster/OpenSSLCaster.php:29
+  function openssl_sign: 1 file, first vendor/symfony/mime/Crypto/DkimSigner.php:129
+  function openssl_x509_fingerprint: 1 file, first vendor/symfony/var-dumper/Caster/OpenSSLCaster.php:40
+  function openssl_x509_parse: 1 file, first vendor/symfony/var-dumper/Caster/OpenSSLCaster.php:27
+  class OpenSSLAsymmetricKey: 2 files, first vendor/symfony/mime/Crypto/DkimSigner.php:34
+  class OpenSSLCertificate: 1 file, first vendor/symfony/var-dumper/Caster/OpenSSLCaster.php:24
+  class OpenSSLCertificateSigningRequest: 1 file, first vendor/symfony/var-dumper/Caster/OpenSSLCaster.php:61
+  constant OPENSSL_ALGO_SHA256: 1 file, first vendor/symfony/mime/Crypto/DkimSigner.php:129
+pcntl:
+  function pcntl_alarm: 2 files, first vendor/laravel/framework/src/Illuminate/Queue/Worker.php:374
+  function pcntl_async_signals: 10 files, first vendor/laravel/framework/src/Illuminate/Queue/Worker.php:1002
+  function pcntl_fork: 3 files, first vendor/laravel/prompts/src/Spinner.php:66
+  function pcntl_signal: 13 files, first vendor/laravel/framework/src/Illuminate/Console/Signals.php:97
+  function pcntl_signal_dispatch: 2 files, first vendor/psy/psysh/src/ExecutionLoop/ProcessForker.php:295
+  function pcntl_signal_get_handler: 7 files, first vendor/laravel/framework/src/Illuminate/Console/Signals.php:81
+  function pcntl_waitpid: 3 files, first vendor/laravel/prompts/src/Spinner.php:160
+  function pcntl_wexitstatus: 1 file, first vendor/psy/psysh/src/ExecutionLoop/ProcessForker.php:161
+  constant SIGALRM: 3 files, first vendor/laravel/framework/src/Illuminate/Queue/Worker.php:335
+  constant SIGCONT: 1 file, first vendor/laravel/framework/src/Illuminate/Queue/Worker.php:1020
+  constant SIGHUP: 3 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/ServeCommand.php:209
+  constant SIGINT: 12 files, first vendor/laravel/framework/src/Illuminate/Console/Scheduling/ScheduleWorkCommand.php:123
+  constant SIGKILL: 3 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/ServeCommand.php:240
+  constant SIGQUIT: 6 files, first vendor/laravel/framework/src/Illuminate/Console/Scheduling/ScheduleWorkCommand.php:123
+  constant SIGTERM: 6 files, first vendor/laravel/framework/src/Illuminate/Console/Scheduling/ScheduleWorkCommand.php:123
+  constant SIGUSR1: 2 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/ServeCommand.php:209
+  constant SIGUSR2: 3 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/ServeCommand.php:209
+  constant SIGWINCH: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ConsoleWindow.php:512
+  constant SIG_BLOCK: 1 file, first vendor/symfony/process/Process.php:400
+  constant SIG_DFL: 10 files, first vendor/laravel/framework/src/Illuminate/Console/Signals.php:97
+  constant SIG_IGN: 2 files, first vendor/psy/psysh/src/Command/EditCommand.php:175
+  constant SIG_SETMASK: 2 files, first vendor/symfony/process/Process.php:413
+pcre:
+  function preg_filter: 1 file, first vendor/laravel/framework/src/Illuminate/Foundation/Console/VendorPublishCommand.php:170
+  function preg_grep: 2 files, first vendor/egulias/email-validator/src/Parser/DomainLiteral.php:118
+  function preg_last_error: 17 files, first vendor/guzzlehttp/uri-template/src/UriTemplate.php:1421
+  function preg_last_error_msg: 26 files, first vendor/brick/math/src/Exception/PlatformException.php:62
+  function preg_match: 393 files, first vendor/brick/math/src/BigInteger.php:131
+  function preg_match_all: 72 files, first vendor/guzzlehttp/psr7/src/MessageParser.php:70
+  function preg_quote: 73 files, first vendor/brick/math/src/BigInteger.php:183
+  function preg_replace: 186 files, first vendor/carbonphp/carbon-doctrine-types/src/Carbon/Doctrine/CarbonTypeConverter.php:54
+  function preg_replace_callback: 75 files, first vendor/guzzlehttp/guzzle/src/MessageFormatter.php:77
+  function preg_split: 85 files, first vendor/doctrine/lexer/src/AbstractLexer.php:271
+  constant PCRE_VERSION: 3 files, first vendor/symfony/polyfill-intl-grapheme/Grapheme.php:14
+  constant PCRE_VERSION_MAJOR: 1 file, first vendor/symfony/string/AbstractUnicodeString.php:46
+  constant PCRE_VERSION_MINOR: 1 file, first vendor/symfony/string/AbstractUnicodeString.php:46
+  constant PREG_BACKTRACK_LIMIT_ERROR: 4 files, first vendor/symfony/http-foundation/RequestMatcher/AttributesRequestMatcher.php:42
+  constant PREG_BAD_UTF8_ERROR: 2 files, first vendor/guzzlehttp/uri-template/src/UriTemplate.php:1421
+  constant PREG_BAD_UTF8_OFFSET_ERROR: 1 file, first vendor/symfony/polyfill-php80/Php80.php:76
+  constant PREG_GREP_INVERT: 2 files, first vendor/egulias/email-validator/src/Parser/DomainLiteral.php:118
+  constant PREG_INTERNAL_ERROR: 3 files, first vendor/nette/schema/src/Schema/Helpers.php:178
+  constant PREG_JIT_STACKLIMIT_ERROR: 4 files, first vendor/symfony/http-foundation/RequestMatcher/AttributesRequestMatcher.php:42
+  constant PREG_NO_ERROR: 4 files, first vendor/guzzlehttp/uri-template/src/UriTemplate.php:1437
+  constant PREG_OFFSET_CAPTURE: 27 files, first vendor/guzzlehttp/uri-template/src/UriTemplate.php:1435
+  constant PREG_PATTERN_ORDER: 5 files, first vendor/nette/utils/src/Utils/Strings.php:640
+  constant PREG_RECURSION_LIMIT_ERROR: 4 files, first vendor/symfony/http-foundation/RequestMatcher/AttributesRequestMatcher.php:42
+  constant PREG_SET_ORDER: 26 files, first vendor/guzzlehttp/psr7/src/MessageParser.php:70
+  constant PREG_SPLIT_DELIM_CAPTURE: 24 files, first vendor/doctrine/lexer/src/AbstractLexer.php:270
+  constant PREG_SPLIT_NO_EMPTY: 26 files, first vendor/doctrine/lexer/src/AbstractLexer.php:270
+  constant PREG_SPLIT_OFFSET_CAPTURE: 4 files, first vendor/doctrine/lexer/src/AbstractLexer.php:270
+  constant PREG_UNMATCHED_AS_NULL: 5 files, first vendor/brick/math/src/BigNumber.php:719
+PDO:
+  class PDO: 26 files, first vendor/laravel/framework/src/Illuminate/Database/Capsule/Manager.php:46
+  class PDOException: 13 files, first vendor/laravel/framework/src/Illuminate/Database/ConcurrencyErrorDetector.php:17
+  class PDOStatement: 3 files, first vendor/laravel/framework/src/Illuminate/Database/Connection.php:537
+pdo_mysql:
+  class Pdo\Mysql: 3 files, first vendor/laravel/framework/src/Illuminate/Database/Schema/MySqlSchemaState.php:120
+pgsql:
+  function pg_affected_rows: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:128
+  function pg_client_encoding: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:107
+  function pg_connection_busy: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:85
+  function pg_connection_status: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:83
+  function pg_dbname: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:97
+  function pg_field_is_null: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:138
+  function pg_field_name: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:135
+  function pg_field_prtlen: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:140
+  function pg_field_size: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:139
+  function pg_field_table: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:136
+  function pg_field_type: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:137
+  function pg_field_type_oid: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:137
+  function pg_get_pid: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:92
+  function pg_host: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:95
+  function pg_last_error: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:93
+  function pg_last_notice: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:94
+  function pg_last_oid: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:129
+  function pg_lo_tell: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:76
+  function pg_num_fields: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:131
+  function pg_num_rows: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:115
+  function pg_options: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:98
+  function pg_parameter_status: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:102
+  function pg_port: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:96
+  function pg_result_error_field: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:124
+  function pg_result_status: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:116
+  function pg_transaction_status: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:87
+  function pg_version: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:99
+  constant PGSQL_BAD_RESPONSE: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:54
+  constant PGSQL_COMMAND_OK: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:50
+  constant PGSQL_CONNECTION_OK: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:84
+  constant PGSQL_COPY_IN: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:53
+  constant PGSQL_COPY_OUT: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:52
+  constant PGSQL_DIAG_CONTEXT: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:68
+  constant PGSQL_DIAG_INTERNAL_POSITION: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:66
+  constant PGSQL_DIAG_INTERNAL_QUERY: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:67
+  constant PGSQL_DIAG_MESSAGE_DETAIL: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:63
+  constant PGSQL_DIAG_MESSAGE_HINT: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:64
+  constant PGSQL_DIAG_MESSAGE_PRIMARY: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:62
+  constant PGSQL_DIAG_SEVERITY: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:60
+  constant PGSQL_DIAG_SOURCE_FILE: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:69
+  constant PGSQL_DIAG_SOURCE_FUNCTION: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:71
+  constant PGSQL_DIAG_SOURCE_LINE: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:70
+  constant PGSQL_DIAG_SQLSTATE: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:61
+  constant PGSQL_DIAG_STATEMENT_POSITION: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:65
+  constant PGSQL_EMPTY_QUERY: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:49
+  constant PGSQL_FATAL_ERROR: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:56
+  constant PGSQL_NONFATAL_ERROR: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:55
+  constant PGSQL_STATUS_STRING: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:120
+  constant PGSQL_TRANSACTION_ACTIVE: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:42
+  constant PGSQL_TRANSACTION_IDLE: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:41
+  constant PGSQL_TRANSACTION_INERROR: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:44
+  constant PGSQL_TRANSACTION_INTRANS: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:43
+  constant PGSQL_TRANSACTION_UNKNOWN: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:45
+  constant PGSQL_TUPLES_OK: 1 file, first vendor/symfony/var-dumper/Caster/PgSqlCaster.php:51
+Phar:
+  class Phar: 7 files, first vendor/psy/psysh/src/CodeCleaner/RequirePass.php:111
+  class PharData: 2 files, first vendor/psy/psysh/src/ManualUpdater/Installer.php:58
+posix:
+  function posix_getpid: 2 files, first vendor/psy/psysh/src/ExecutionLoop/ProcessForker.php:324
+  function posix_isatty: 3 files, first vendor/psy/psysh/src/ExecutionLoop/ProcessForker.php:231
+  function posix_kill: 8 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/ServeCommand.php:234
+random:
+  function mt_rand: 5 files, first vendor/laravel/framework/src/Illuminate/Broadcasting/Broadcasters/RedisBroadcaster.php:139
+  function random_bytes: 28 files, first vendor/brick/math/src/BigInteger.php:1462
+  function random_int: 11 files, first vendor/laravel/framework/src/Illuminate/Cache/DatabaseLock.php:88
+  class Random\Engine: 2 files, first vendor/symfony/polyfill-deepclone/DeepClone.php:1400
+  class Random\RandomException: 1 file, first vendor/symfony/polyfill-php82/Random/Engine/Secure.php:32
+  class Random\Randomizer: 4 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:1029
+readline:
+  function readline: 1 file, first vendor/psy/psysh/src/Readline/GNUReadline.php:109
+  function readline_add_history: 1 file, first vendor/psy/psysh/src/Readline/GNUReadline.php:66
+  function readline_clear_history: 1 file, first vendor/psy/psysh/src/Readline/GNUReadline.php:78
+  function readline_completion_function: 1 file, first vendor/psy/psysh/src/TabCompletion/AutoCompleter.php:61
+  function readline_info: 3 files, first vendor/psy/psysh/src/Readline/GNUReadline.php:49
+  function readline_list_history: 1 file, first vendor/psy/psysh/src/Readline/GNUReadline.php:90
+  function readline_read_history: 1 file, first vendor/psy/psysh/src/Readline/GNUReadline.php:98
+  function readline_redisplay: 1 file, first vendor/psy/psysh/src/Readline/GNUReadline.php:117
+  function readline_write_history: 1 file, first vendor/psy/psysh/src/Readline/GNUReadline.php:128
+  setting cli.pager: 1 file, first vendor/psy/psysh/src/Configuration.php:1962
+Reflection:
+  class PropertyHookType: 2 files, first vendor/symfony/polyfill-deepclone/DeepClone.php:1897
+  class Reflection: 2 files, first vendor/psy/psysh/src/Formatter/SignatureFormatter.php:129
+  class ReflectionAttribute: 11 files, first vendor/laravel/framework/src/Illuminate/Container/Container.php:1451
+  class ReflectionClass: 143 files, first vendor/doctrine/lexer/src/AbstractLexer.php:306
+  class ReflectionClassConstant: 12 files, first vendor/league/uri-interfaces/Idna/Option.php:43
+  class ReflectionEnum: 8 files, first vendor/laravel/framework/src/Illuminate/Reflection/Reflector.php:213
+  class ReflectionException: 52 files, first vendor/laravel/framework/src/Illuminate/Auth/AuthManager.php:279
+  class ReflectionExtension: 3 files, first vendor/monolog/monolog/src/Monolog/SignalHandler.php:80
+  class ReflectionFunction: 59 files, first vendor/laravel/framework/src/Illuminate/Auth/Access/Gate.php:515
+  class ReflectionFunctionAbstract: 22 files, first vendor/laravel/framework/src/Illuminate/Routing/ResolvesRouteDependencies.php:38
+  class ReflectionGenerator: 3 files, first vendor/psy/psysh/src/Command/ReflectingCommand.php:305
+  class ReflectionIntersectionType: 6 files, first vendor/laravel/framework/src/Illuminate/Reflection/Traits/ReflectsClosures.php:109
+  class ReflectionMethod: 64 files, first vendor/laravel/framework/src/Illuminate/Cache/MemcachedStore.php:46
+  class ReflectionNamedType: 34 files, first vendor/laravel/framework/src/Illuminate/Container/Util.php:61
+  class ReflectionObject: 12 files, first vendor/laravel/serializable-closure/src/Serializers/Native.php:268
+  class ReflectionParameter: 22 files, first vendor/laravel/framework/src/Illuminate/Container/Attributes/RequestAttribute.php:25
+  class ReflectionProperty: 53 files, first vendor/laravel/framework/src/Illuminate/Broadcasting/BroadcastEvent.php:125
+  class ReflectionReference: 7 files, first vendor/guzzlehttp/uri-template/src/UriTemplate.php:229
+  class ReflectionType: 16 files, first vendor/nesbot/carbon/src/Carbon/Callback.php:96
+  class ReflectionUnionType: 13 files, first vendor/laravel/framework/src/Illuminate/Reflection/Reflector.php:137
+  class ReflectionZendExtension: 1 file, first vendor/symfony/var-dumper/Caster/ReflectionCaster.php:344
+  class Reflector: 25 files, first vendor/nette/utils/src/Utils/ObjectHelpers.php:181
+session:
+  function session_abort: 1 file, first vendor/symfony/http-kernel/EventListener/AbstractSessionListener.php:294
+  function session_create_id: 11 files, first vendor/laravel/framework/src/Illuminate/Session/ArraySessionHandler.php:50
+  function session_get_cookie_params: 2 files, first vendor/symfony/http-foundation/Session/Storage/Handler/AbstractSessionHandler.php:145
+  function session_id: 3 files, first vendor/symfony/http-foundation/Session/Storage/NativeSessionStorage.php:146
+  function session_name: 2 files, first vendor/symfony/http-foundation/Session/Storage/NativeSessionStorage.php:117
+  function session_regenerate_id: 1 file, first vendor/symfony/http-foundation/Session/Storage/NativeSessionStorage.php:200
+  function session_set_save_handler: 1 file, first vendor/symfony/http-foundation/Session/Storage/NativeSessionStorage.php:365
+  function session_start: 1 file, first vendor/symfony/http-foundation/Session/Storage/NativeSessionStorage.php:150
+  function session_status: 3 files, first vendor/symfony/http-foundation/Session/Storage/NativeSessionStorage.php:109
+  function session_unset: 1 file, first vendor/symfony/http-kernel/EventListener/AbstractSessionListener.php:297
+  function session_write_close: 1 file, first vendor/symfony/http-foundation/Session/Storage/NativeSessionStorage.php:228
+  class SessionHandler: 4 files, first vendor/symfony/http-foundation/Session/Storage/Handler/NativeFileSessionHandler.php:19
+  class SessionHandlerInterface: 18 files, first vendor/laravel/framework/src/Illuminate/Session/ArraySessionHandler.php:9
+  class SessionUpdateTimestampHandlerInterface: 5 files, first vendor/symfony/http-foundation/Session/Storage/Handler/AbstractSessionHandler.php:23
+  constant PHP_SESSION_ACTIVE: 3 files, first vendor/symfony/http-foundation/Session/Storage/NativeSessionStorage.php:109
+  setting session.cookie_lifetime: 1 file, first vendor/symfony/http-foundation/Session/Storage/NativeSessionStorage.php:192
+  setting session.save_handler: 1 file, first vendor/symfony/http-foundation/Session/Storage/Handler/NativeFileSessionHandler.php:55
+  setting session.save_path: 1 file, first vendor/symfony/http-foundation/Session/Storage/Handler/NativeFileSessionHandler.php:52
+SimpleXML:
+  function simplexml_import_dom: 1 file, first vendor/symfony/translation/Loader/XliffFileLoader.php:122
+  class SimpleXMLElement: 2 files, first vendor/symfony/translation/Loader/XliffFileLoader.php:261
+soap:
+  class SoapFault: 2 files, first vendor/monolog/monolog/src/Monolog/Formatter/LineFormatter.php:294
+sockets:
+  function socket_addrinfo_explain: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1479
+  function socket_atmark: 1 file, first vendor/symfony/var-dumper/Caster/SocketCaster.php:38
+  function socket_close: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SyslogUdp/UdpSocket.php:49
+  function socket_create: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/SyslogUdp/UdpSocket.php:69
+  function socket_export_stream: 1 file, first vendor/symfony/var-dumper/Caster/SocketCaster.php:27
+  function socket_getsockname: 1 file, first vendor/symfony/var-dumper/Caster/SocketCaster.php:26
+  function socket_last_error: 1 file, first vendor/symfony/var-dumper/Caster/SocketCaster.php:47
+  function socket_send: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/CubeHandler.php:146
+  function socket_sendto: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SyslogUdp/UdpSocket.php:79
+  function socket_strerror: 1 file, first vendor/symfony/var-dumper/Caster/SocketCaster.php:58
+  class AddressInfo: 1 file, first vendor/symfony/var-dumper/Caster/AddressInfoCaster.php:56
+  class Socket: 3 files, first vendor/monolog/monolog/src/Monolog/Handler/CubeHandler.php:27
+  constant AF_INET: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/SyslogUdp/UdpSocket.php:61
+  constant AF_INET6: 2 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1478
+  constant AF_UNIX: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SyslogUdp/UdpSocket.php:65
+  constant IPPROTO_IP: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SyslogUdp/UdpSocket.php:66
+  constant SOCK_DGRAM: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/SyslogUdp/UdpSocket.php:69
+  constant SOCK_STREAM: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1478
+  constant SOL_UDP: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SyslogUdp/UdpSocket.php:62
+sodium:
+  function sodium_crypto_shorthash: 1 file, first vendor/symfony/uid/Uuid47Transformer.php:102
+SPL:
+  function class_implements: 16 files, first vendor/laravel/framework/src/Illuminate/Events/Dispatcher.php:459
+  function class_parents: 8 files, first vendor/laravel/framework/src/Illuminate/Collections/Traits/TransformsToResourceCollection.php:89
+  function class_uses: 3 files, first vendor/laravel/framework/src/Illuminate/Queue/SerializesAndRestoresModelIdentifiers.php:92
+  function iterator_count: 3 files, first vendor/laravel/framework/src/Illuminate/Collections/LazyCollection.php:1883
+  function iterator_to_array: 32 files, first vendor/laravel/framework/src/Illuminate/Cache/Repository.php:500
+  function spl_autoload_functions: 4 files, first vendor/psy/psysh/src/TabCompletion/AutoloadWarmer/ComposerAutoloadWarmer.php:210
+  function spl_autoload_register: 3 files, first vendor/laravel/framework/src/Illuminate/Foundation/AliasLoader.php:171
+  function spl_autoload_unregister: 2 files, first vendor/laravel/tinker/src/ClassAliasAutoloader.php:120
+  function spl_object_hash: 2 files, first vendor/laravel/serializable-closure/src/Serializers/Native.php:138
+  function spl_object_id: 26 files, first vendor/laravel/framework/src/Illuminate/Container/Container.php:1170
+  class AppendIterator: 2 files, first vendor/psy/psysh/src/Readline/Hoa/FileFinder.php:522
+  class ArrayIterator: 32 files, first vendor/guzzlehttp/guzzle/src/Cookie/CookieJar.php:255
+  class ArrayObject: 11 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Casts/ArrayObject.php:16
+  class BadMethodCallException: 57 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1039
+  class CachingIterator: 3 files, first vendor/laravel/framework/src/Illuminate/Collections/Enumerable.php:1339
+  class CallbackFilterIterator: 2 files, first vendor/psy/psysh/src/Readline/Hoa/FileFinder.php:110
+  class DirectoryIterator: 3 files, first vendor/league/flysystem-local/LocalFilesystemAdapter.php:467
+  class DomainException: 3 files, first vendor/symfony/http-foundation/Session/Storage/Handler/MarshallingSessionHandler.php:70
+  class EmptyIterator: 2 files, first vendor/phpoption/phpoption/src/PhpOption/None.php:132
+  class FilesystemIterator: 14 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:726
+  class FilterIterator: 8 files, first vendor/symfony/finder/Iterator/CustomFilterIterator.php:24
+  class GlobIterator: 1 file, first vendor/psy/psysh/src/Readline/Hoa/FileFinder.php:111
+  class InvalidArgumentException: 389 files, first vendor/brick/math/src/Exception/InvalidArgumentException.php:12
+  class IteratorIterator: 8 files, first vendor/guzzlehttp/promises/src/Create.php:115
+  class LogicException: 178 files, first vendor/brick/math/src/BigDecimal.php:1159
+  class OutOfBoundsException: 6 files, first vendor/guzzlehttp/guzzle/src/Handler/MockHandler.php:101
+  class OutOfRangeException: 2 files, first vendor/dragonmantank/cron-expression/src/Cron/AbstractField.php:153
+  class OuterIterator: 1 file, first vendor/symfony/var-dumper/Caster/SplCaster.php:211
+  class OverflowException: 8 files, first vendor/guzzlehttp/guzzle/src/Handler/ChunkedBodyStream.php:353
+  class RangeException: 1 file, first vendor/nikic/php-parser/lib/PhpParser/ParserAbstract.php:289
+  class RecursiveCallbackFilterIterator: 2 files, first vendor/symfony/routing/Loader/AttributeDirectoryLoader.php:38
+  class RecursiveDirectoryIterator: 14 files, first vendor/league/flysystem-local/LocalFilesystemAdapter.php:184
+  class RecursiveIterator: 2 files, first vendor/symfony/console/Helper/TreeHelper.php:23
+  class RecursiveIteratorIterator: 15 files, first vendor/league/flysystem-local/LocalFilesystemAdapter.php:159
+  class RecursiveTreeIterator: 2 files, first vendor/symfony/console/Helper/TreeHelper.php:94
+  class RuntimeException: 353 files, first vendor/brick/math/src/Exception/DivisionByZeroException.php:12
+  class SplDoublyLinkedList: 1 file, first vendor/symfony/var-dumper/Caster/SplCaster.php:53
+  class SplFileInfo: 28 files, first vendor/laravel/framework/src/Illuminate/Foundation/Bootstrap/LoadConfiguration.php:181
+  class SplFileObject: 6 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/ModelInspector.php:179
+  class SplObjectStorage: 14 files, first vendor/laravel/serializable-closure/src/Support/ClosureScope.php:7
+  class SplQueue: 1 file, first vendor/guzzlehttp/promises/src/TaskQueue.php:24
+  class SplTempFileObject: 1 file, first vendor/symfony/http-foundation/BinaryFileResponse.php:39
+  class UnexpectedValueException: 36 files, first vendor/egulias/email-validator/src/EmailLexer.php:187
+sqlite3:
+  class SQLite3Result: 1 file, first vendor/symfony/var-dumper/Caster/SqliteCaster.php:23
+tokenizer:
+  function token_get_all: 17 files, first vendor/laravel/framework/src/Illuminate/View/Compilers/BladeCompiler.php:255
+  function token_name: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:58
+  class PhpToken: 3 files, first vendor/nette/utils/src/Utils/Reflection.php:230
+  constant TOKEN_PARSE: 1 file, first vendor/nette/utils/src/Utils/Reflection.php:230
+  constant T_ABSTRACT: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:226
+  constant T_AMPERSAND_FOLLOWED_BY_VAR_OR_VARARG: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Lexer.php:98
+  constant T_AMPERSAND_NOT_FOLLOWED_BY_VAR_OR_VARARG: 1 file, first vendor/nikic/php-parser/lib/PhpParser/Lexer.php:99
+  constant T_ARRAY: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:232
+  constant T_AS: 5 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:1182
+  constant T_ATTRIBUTE: 1 file, first vendor/nikic/php-parser/lib/PhpParser/Lexer/TokenEmulator/AttributeEmulator.php:24
+  constant T_BAD_CHARACTER: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Lexer.php:86
+  constant T_BOOLEAN_AND: 2 files, first vendor/psy/psysh/src/Completion/Refiner/PartialInputRefiner.php:281
+  constant T_BOOLEAN_OR: 2 files, first vendor/psy/psysh/src/Completion/Refiner/PartialInputRefiner.php:282
+  constant T_BREAK: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:232
+  constant T_CALLABLE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:232
+  constant T_CASE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:231
+  constant T_CATCH: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:229
+  constant T_CLASS: 7 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:515
+  constant T_CLASS_C: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:403
+  constant T_CLONE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:228
+  constant T_CLOSE_TAG: 5 files, first vendor/laravel/framework/src/Illuminate/View/Compilers/BladeCompiler.php:238
+  constant T_COALESCE: 2 files, first vendor/psy/psysh/src/Completion/Refiner/PartialInputRefiner.php:286
+  constant T_COMMENT: 18 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:147
+  constant T_CONST: 3 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:1167
+  constant T_CONSTANT_ENCAPSED_STRING: 5 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenStream.php:230
+  constant T_CONTINUE: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:230
+  constant T_CURLY_OPEN: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:199
+  constant T_DECLARE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:229
+  constant T_DEFAULT: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:231
+  constant T_DIR: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:397
+  constant T_DNUMBER: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Lexer/TokenEmulator/ExplicitOctalEmulator.php:38
+  constant T_DO: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:228
+  constant T_DOC_COMMENT: 16 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:288
+  constant T_DOLLAR_OPEN_CURLY_BRACES: 3 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:200
+  constant T_DOUBLE_ARROW: 5 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:245
+  constant T_DOUBLE_COLON: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:468
+  constant T_ECHO: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:228
+  constant T_ELLIPSIS: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Lexer.php:96
+  constant T_ELSE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:228
+  constant T_ELSEIF: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:228
+  constant T_EMPTY: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:230
+  constant T_ENCAPSED_AND_WHITESPACE: 9 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenStream.php:230
+  constant T_ENDDECLARE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:229
+  constant T_ENDFOR: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:229
+  constant T_ENDFOREACH: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:229
+  constant T_ENDIF: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:228
+  constant T_ENDSWITCH: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:231
+  constant T_ENDWHILE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:229
+  constant T_END_HEREDOC: 1 file, first vendor/psy/psysh/src/Readline/Interactive/Input/IndentationPolicy.php:169
+  constant T_ENUM: 3 files, first vendor/nette/utils/src/Utils/Reflection.php:253
+  constant T_EVAL: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:227
+  constant T_EXIT: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:228
+  constant T_EXTENDS: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:232
+  constant T_FILE: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:394
+  constant T_FINAL: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:226
+  constant T_FINALLY: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:230
+  constant T_FN: 6 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:137
+  constant T_FOR: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:229
+  constant T_FOREACH: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:229
+  constant T_FUNCTION: 5 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:133
+  constant T_FUNC_C: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:406
+  constant T_GLOBAL: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:230
+  constant T_GOTO: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:230
+  constant T_HALT_COMPILER: 1 file, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:233
+  constant T_IF: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:228
+  constant T_IMPLEMENTS: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:232
+  constant T_INCLUDE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:227
+  constant T_INCLUDE_ONCE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:227
+  constant T_INLINE_HTML: 6 files, first vendor/laravel/framework/src/Illuminate/View/Compilers/BladeCompiler.php:521
+  constant T_INSTANCEOF: 3 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:459
+  constant T_INSTEADOF: 3 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:460
+  constant T_INTERFACE: 5 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:1109
+  constant T_ISSET: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:230
+  constant T_LINE: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:391
+  constant T_LIST: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:231
+  constant T_LNUMBER: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Lexer/TokenEmulator/ExplicitOctalEmulator.php:20
+  constant T_LOGICAL_AND: 4 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:227
+  constant T_LOGICAL_OR: 4 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:227
+  constant T_LOGICAL_XOR: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:227
+  constant T_MATCH: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:234
+  constant T_METHOD_C: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:409
+  constant T_NAMESPACE: 7 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:1095
+  constant T_NAME_FULLY_QUALIFIED: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:547
+  constant T_NAME_QUALIFIED: 5 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:226
+  constant T_NAME_RELATIVE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:198
+  constant T_NEW: 5 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:447
+  constant T_NS_C: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:400
+  constant T_NS_SEPARATOR: 5 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:232
+  constant T_NULLSAFE_OBJECT_OPERATOR: 5 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:467
+  constant T_OBJECT_OPERATOR: 8 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:466
+  constant T_OPEN_TAG: 9 files, first vendor/laravel/framework/src/Illuminate/View/Compilers/BladeCompiler.php:256
+  constant T_OPEN_TAG_WITH_ECHO: 4 files, first vendor/laravel/framework/src/Illuminate/View/Compilers/BladeCompiler.php:256
+  constant T_PAAMAYIM_NEKUDOTAYIM: 1 file, first vendor/psy/psysh/src/Readline/Interactive/Helper/TokenHelper.php:21
+  constant T_PIPE: 1 file, first vendor/nikic/php-parser/lib/PhpParser/Lexer/TokenEmulator/PipeOperatorEmulator.php:23
+  constant T_PRINT: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:231
+  constant T_PRIVATE: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:141
+  constant T_PRIVATE_SET: 1 file, first vendor/nikic/php-parser/lib/PhpParser/Lexer/TokenEmulator/AsymmetricVisibilityTokenEmulator.php:23
+  constant T_PROPERTY_C: 1 file, first vendor/nikic/php-parser/lib/PhpParser/Lexer/TokenEmulator/PropertyTokenEmulator.php:17
+  constant T_PROTECTED: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:141
+  constant T_PROTECTED_SET: 1 file, first vendor/nikic/php-parser/lib/PhpParser/Lexer/TokenEmulator/AsymmetricVisibilityTokenEmulator.php:22
+  constant T_PUBLIC: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:141
+  constant T_PUBLIC_SET: 1 file, first vendor/nikic/php-parser/lib/PhpParser/Lexer/TokenEmulator/AsymmetricVisibilityTokenEmulator.php:21
+  constant T_READONLY: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:226
+  constant T_REQUIRE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:227
+  constant T_REQUIRE_ONCE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:227
+  constant T_RETURN: 4 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:231
+  constant T_SPACESHIP: 1 file, first vendor/psy/psysh/src/Readline/Interactive/Helper/TokenHelper.php:23
+  constant T_START_HEREDOC: 4 files, first vendor/psy/psysh/src/CodeAnalysis/BufferAnalysis.php:140
+  constant T_STATIC: 3 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:133
+  constant T_STRING: 16 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:163
+  constant T_SWITCH: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:231
+  constant T_THROW: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:230
+  constant T_TRAIT: 5 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:1110
+  constant T_TRAIT_C: 4 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:481
+  constant T_TRY: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:229
+  constant T_UNSET: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:230
+  constant T_USE: 5 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:241
+  constant T_VAR: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:230
+  constant T_VARIABLE: 7 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:266
+  constant T_VOID_CAST: 1 file, first vendor/nikic/php-parser/lib/PhpParser/Lexer/TokenEmulator/VoidCastEmulator.php:53
+  constant T_WHILE: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:228
+  constant T_WHITESPACE: 24 files, first vendor/laravel/serializable-closure/src/Support/ReflectionClosure.php:147
+  constant T_YIELD: 3 files, first vendor/nikic/php-parser/lib/PhpParser/Internal/TokenPolyfill.php:231
+  constant T_YIELD_FROM: 1 file, first vendor/psy/psysh/src/Formatter/CodeFormatter.php:145
+uri:
+  class Uri\Rfc3986\Uri: 10 files, first vendor/league/uri-interfaces/StringCoercionMode.php:82
+  class Uri\WhatWg\Url: 10 files, first vendor/league/uri-interfaces/StringCoercionMode.php:83
+xml:
+  function xml_get_current_byte_index: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:54
+  function xml_get_current_column_number: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:55
+  function xml_get_current_line_number: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:56
+  function xml_get_error_code: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:57
+  constant XML_ERROR_ASYNC_ENTITY: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:41
+  constant XML_ERROR_ATTRIBUTE_EXTERNAL_ENTITY_REF: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:44
+  constant XML_ERROR_BAD_CHAR_REF: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:42
+  constant XML_ERROR_BINARY_ENTITY_REF: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:43
+  constant XML_ERROR_DUPLICATE_ATTRIBUTE: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:36
+  constant XML_ERROR_EXTERNAL_ENTITY_HANDLING: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:49
+  constant XML_ERROR_INCORRECT_ENCODING: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:47
+  constant XML_ERROR_INVALID_TOKEN: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:32
+  constant XML_ERROR_JUNK_AFTER_DOC_ELEMENT: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:37
+  constant XML_ERROR_MISPLACED_XML_PI: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:45
+  constant XML_ERROR_NONE: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:28
+  constant XML_ERROR_NO_ELEMENTS: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:31
+  constant XML_ERROR_NO_MEMORY: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:29
+  constant XML_ERROR_PARAM_ENTITY_REF: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:38
+  constant XML_ERROR_PARTIAL_CHAR: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:34
+  constant XML_ERROR_RECURSIVE_ENTITY_REF: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:40
+  constant XML_ERROR_SYNTAX: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:30
+  constant XML_ERROR_TAG_MISMATCH: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:35
+  constant XML_ERROR_UNCLOSED_CDATA_SECTION: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:48
+  constant XML_ERROR_UNCLOSED_TOKEN: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:33
+  constant XML_ERROR_UNDEFINED_ENTITY: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:39
+  constant XML_ERROR_UNKNOWN_ENCODING: 1 file, first vendor/symfony/var-dumper/Caster/XmlResourceCaster.php:46
+xmlreader:
+  class XMLReader: 1 file, first vendor/symfony/var-dumper/Caster/XmlReaderCaster.php:28
+zlib:
+  function inflate_add: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/InflateBodyStream.php:261
+  function inflate_get_read_len: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/InflateBodyStream.php:252
+  function inflate_get_status: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/InflateBodyStream.php:280
+  constant ZLIB_ENCODING_DEFLATE: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/InflateBodyStream.php:242
+  constant ZLIB_ENCODING_GZIP: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/InflateBodyStream.php:242
+  constant ZLIB_ENCODING_RAW: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/InflateBodyStream.php:274
+  constant ZLIB_STREAM_END: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/InflateBodyStream.php:280
+apache2handler:
+  function apache_getenv: 1 file, first vendor/vlucas/phpdotenv/src/Repository/Adapter/ApacheAdapter.php:59
+  function apache_setenv: 1 file, first vendor/vlucas/phpdotenv/src/Repository/Adapter/ApacheAdapter.php:74
+cli:
+  function cli_get_process_title: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ConsoleProcessus.php:850
+  function cli_set_process_title: 3 files, first vendor/psy/psysh/src/ExecutionLoop/ProcessForker.php:217
+
+Missing in nphp, and the files have another way: 72 functions, 8 classes, 26 constants, 1 setting
+Core:
+  class Attribute: 124 files, first vendor/laravel/framework/src/Illuminate/Console/Attributes/Aliases.php:7 (the files declare it)
+  constant E_STRICT: 4 files, first vendor/psy/psysh/src/Command/Config/AbstractConfigCommand.php:507 (only behind a check)
+standard:
+  function php_uname: 1 file, first vendor/symfony/console/Output/ConsoleOutput.php:110 (only behind a check)
+  function phpinfo: 1 file, first vendor/symfony/process/Process.php:1488 (only behind a check)
+  function sys_getloadavg: 1 file, first vendor/monolog/monolog/src/Monolog/Processor/LoadAverageProcessor.php:57 (only behind a check)
+  function utf8_encode: 1 file, first vendor/monolog/monolog/src/Monolog/Utils.php:258 (only behind a check)
+  constant GLOB_BRACE: 1 file, first vendor/symfony/finder/Finder.php:668 (only behind a check)
+  constant PASSWORD_ARGON2_PROVIDER: 1 file, first vendor/laravel/framework/src/Illuminate/Hashing/ArgonHasher.php:237 (only behind a check)
+bcmath:
+  setting bcmath.scale: 1 file, first vendor/symfony/polyfill-php84/Php84.php:304 (only behind a check)
+ctype:
+  function ctype_alnum: 4 files, first vendor/laravel/framework/src/Illuminate/Session/Store.php:711 (the files declare it)
+  function ctype_alpha: 2 files, first vendor/nesbot/carbon/src/Carbon/Traits/Eras.php:347 (the files declare it)
+  function ctype_digit: 14 files, first vendor/guzzlehttp/guzzle/src/HostIdentity.php:143 (the files declare it)
+  function ctype_lower: 1 file, first vendor/laravel/framework/src/Illuminate/Support/Str.php:1706 (the files declare it)
+  function ctype_space: 6 files, first vendor/psy/psysh/src/Readline/Interactive/Actions/HistoryExpansionAction.php:350 (the files declare it)
+  function ctype_upper: 2 files, first vendor/psy/psysh/src/Readline/Interactive/Actions/TabAction.php:219 (the files declare it)
+  function ctype_xdigit: 3 files, first vendor/guzzlehttp/guzzle/src/HostIdentity.php:149 (the files declare it)
+curl:
+  function curl_close: 3 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:397 (only behind a check)
+  function curl_share_close: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlShareHandleState.php:273 (only behind a check)
+  function curl_share_init: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlShareHandleState.php:145 (only behind a check)
+  function curl_share_setopt: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlShareHandleState.php:150 (only behind a check)
+  function curl_version: 3 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlVersion.php:498 (only behind a check)
+  class CurlSharePersistentHandle: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:250 (only behind a check)
+  constant CURLOPT_USERPWD: 1 file, first vendor/guzzlehttp/guzzle/src/RedirectMiddleware.php:124 (only behind a check)
+  constant CURL_VERSION_HTTP2: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlVersion.php:263 (only behind a check)
+  constant CURL_VERSION_HTTPS_PROXY: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlVersion.php:296 (only behind a check)
+  constant CURL_VERSION_SSL: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlVersion.php:172 (only behind a check)
+filter:
+  class Filter\FilterException: 1 file, first vendor/symfony/polyfill-php85/Resources/stubs/Filter/FilterFailedException.php:15 (only behind a check)
+iconv:
+  constant ICONV_IMPL: 1 file, first vendor/nette/utils/src/Utils/Strings.php:193 (only behind a check)
+intl:
+  function grapheme_extract: 2 files, first vendor/symfony/console/Output/ConsoleSectionOutput.php:303 (the files declare it)
+  function grapheme_str_split: 1 file, first vendor/symfony/string/AbstractUnicodeString.php:391 (the files declare it)
+  function grapheme_stripos: 1 file, first vendor/symfony/string/UnicodeString.php:160 (the files declare it)
+  function grapheme_strlen: 1 file, first vendor/symfony/string/UnicodeString.php:189 (the files declare it)
+  function grapheme_strpos: 1 file, first vendor/symfony/string/UnicodeString.php:160 (the files declare it)
+  function grapheme_strripos: 1 file, first vendor/symfony/string/UnicodeString.php:196 (the files declare it)
+  function grapheme_strrpos: 1 file, first vendor/symfony/string/UnicodeString.php:196 (the files declare it)
+  function grapheme_substr: 1 file, first vendor/symfony/string/UnicodeString.php:190 (the files declare it)
+  function idn_to_ascii: 6 files, first vendor/egulias/email-validator/src/Parser/DomainPart.php:321 (the files declare it)
+  function idn_to_utf8: 1 file, first vendor/league/uri-interfaces/Idna/Converter.php:166 (the files declare it)
+  function locale_parse: 1 file, first vendor/symfony/translation/LocaleFallbackProvider.php:56 (only behind a check)
+  function normalizer_is_normalized: 2 files, first vendor/symfony/string/AbstractUnicodeString.php:111 (the files declare it)
+  function normalizer_normalize: 2 files, first vendor/symfony/string/AbstractUnicodeString.php:111 (the files declare it)
+  class IntlDatePatternGenerator: 1 file, first vendor/symfony/polyfill-deepclone/DeepClone.php:2457 (only behind a check)
+  class Normalizer: 6 files, first vendor/symfony/polyfill-intl-idn/Idn.php:370 (the files declare it)
+  class UConverter: 1 file, first vendor/symfony/polyfill-deepclone/DeepClone.php:2457 (only behind a check)
+  constant GRAPHEME_EXTR_COUNT: 3 files, first vendor/symfony/console/Output/ConsoleSectionOutput.php:303 (the files declare it)
+  constant GRAPHEME_EXTR_MAXBYTES: 2 files, first vendor/symfony/polyfill-intl-grapheme/Grapheme.php:82 (the files declare it)
+  constant GRAPHEME_EXTR_MAXCHARS: 1 file, first vendor/symfony/polyfill-intl-grapheme/Grapheme.php:82 (the files declare it)
+  constant IDNA_CHECK_BIDI: 2 files, first vendor/guzzlehttp/psr7/src/Idna.php:49 (the files declare it)
+  constant IDNA_CHECK_CONTEXTJ: 2 files, first vendor/guzzlehttp/psr7/src/Idna.php:49 (the files declare it)
+  constant IDNA_DEFAULT: 5 files, first vendor/egulias/email-validator/src/Parser/DomainPart.php:321 (the files declare it)
+  constant IDNA_ERROR_LABEL_TOO_LONG: 1 file, first vendor/egulias/email-validator/src/Parser/DomainPart.php:323 (the files declare it)
+  constant IDNA_NONTRANSITIONAL_TO_ASCII: 2 files, first vendor/guzzlehttp/psr7/src/Idna.php:49 (the files declare it)
+  constant IDNA_USE_STD3_RULES: 2 files, first vendor/guzzlehttp/psr7/src/Idna.php:49 (the files declare it)
+  constant INTL_IDNA_VARIANT_UTS46: 8 files, first vendor/egulias/email-validator/src/Parser/DomainPart.php:321 (the files declare it)
+mbstring:
+  function mb_check_encoding: 14 files, first vendor/laravel/framework/src/Illuminate/Http/Middleware/ValidatePathEncoding.php:22 (the files declare it)
+  function mb_chr: 6 files, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:1125 (the files declare it)
+  function mb_convert_case: 10 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:387 (the files declare it)
+  function mb_convert_encoding: 16 files, first vendor/egulias/email-validator/src/EmailLexer.php:231 (the files declare it)
+  function mb_detect_encoding: 10 files, first vendor/egulias/email-validator/src/EmailLexer.php:230 (the files declare it)
+  function mb_encode_mimeheader: 1 file, first vendor/symfony/mime/Encoder/Base64MimeHeaderEncoder.php:35 (the files declare it)
+  function mb_encode_numericentity: 3 files, first vendor/symfony/translation/PseudoLocalizationTranslator.php:152 (the files declare it)
+  function mb_encoding_aliases: 1 file, first vendor/vlucas/phpdotenv/src/Util/Str.php:80 (the files declare it)
+  function mb_internal_encoding: 5 files, first vendor/laravel/framework/src/Illuminate/Foundation/Bootstrap/LoadConfiguration.php:66 (the files declare it)
+  function mb_lcfirst: 1 file, first vendor/laravel/framework/src/Illuminate/Support/Str.php:2008 (the files declare it)
+  function mb_list_encodings: 2 files, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:1398 (the files declare it)
+  function mb_ord: 6 files, first vendor/laravel/prompts/src/Concerns/TypedValue.php:76 (the files declare it)
+  function mb_str_pad: 3 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:994 (the files declare it)
+  function mb_str_split: 7 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:1506 (the files declare it)
+  function mb_stripos: 3 files, first vendor/psy/psysh/src/Readline/Interactive/Renderer/HistorySearchOverlayWidget.php:137 (the files declare it)
+  function mb_stristr: 1 file, first vendor/symfony/polyfill-intl-grapheme/Grapheme.php:257 (the files declare it)
+  function mb_strlen: 77 files, first vendor/laravel/framework/src/Illuminate/Console/Scheduling/ScheduleListCommand.php:161 (the files declare it)
+  function mb_strpos: 9 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:1153 (the files declare it)
+  function mb_strripos: 1 file, first vendor/symfony/string/CodePointString.php:155 (the files declare it)
+  function mb_strrpos: 5 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:135 (the files declare it)
+  function mb_strstr: 1 file, first vendor/symfony/polyfill-intl-grapheme/Grapheme.php:266 (the files declare it)
+  function mb_strtolower: 19 files, first vendor/doctrine/inflector/src/Inflector.php:247 (the files declare it)
+  function mb_strtoupper: 6 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:1543 (the files declare it)
+  function mb_strwidth: 18 files, first vendor/laravel/framework/src/Illuminate/Console/Concerns/InteractsWithIO.php:393 (the files declare it)
+  function mb_substitute_character: 3 files, first vendor/symfony/console/Helper/OutputWrapper.php:67 (the files declare it)
+  function mb_substr: 54 files, first vendor/laravel/framework/src/Illuminate/Foundation/Cloud/FailedJobProvider.php:81 (the files declare it)
+  function mb_ucfirst: 1 file, first vendor/laravel/framework/src/Illuminate/Support/Str.php:2019 (the files declare it)
+  constant MB_CASE_LOWER: 3 files, first vendor/symfony/polyfill-intl-grapheme/Grapheme.php:424 (the files declare it)
+  constant MB_CASE_TITLE: 6 files, first vendor/laravel/framework/src/Illuminate/Support/Str.php:1554 (the files declare it)
+  constant MB_CASE_UPPER: 1 file, first vendor/symfony/polyfill-mbstring/Mbstring.php:410 (the files declare it)
+openssl:
+  function openssl_pkey_get_private: 1 file, first vendor/symfony/mime/Crypto/DkimSigner.php:50 (only behind a check)
+  constant OPENSSL_CIPHER_AES_256_CBC: 1 file, first vendor/symfony/mime/Crypto/SMimeEncrypter.php:41 (only behind a check)
+  constant OPENSSL_VERSION_NUMBER: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/StreamTlsSessionCache.php:416 (only behind a check)
+  constant PKCS7_DETACHED: 1 file, first vendor/symfony/mime/Crypto/SMimeSigner.php:48 (only behind a check)
+pcntl:
+  function pcntl_exec: 2 files, first vendor/laravel/framework/src/Illuminate/Foundation/Cloud/QueueConnector.php:114 (only behind a check)
+  function pcntl_sigprocmask: 2 files, first vendor/monolog/monolog/src/Monolog/SignalHandler.php:103 (only behind a check)
+  constant SIG_UNBLOCK: 1 file, first vendor/monolog/monolog/src/Monolog/SignalHandler.php:103 (only behind a check)
+posix:
+  function posix_geteuid: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/DeduplicationHandler.php:65 (only behind a check)
+random:
+  class Random\CryptoSafeEngine: 1 file, first vendor/symfony/polyfill-php82/Resources/stubs/Random/Engine/Secure.php:17 (only behind a check)
+  class Random\RandomError: 1 file, first vendor/symfony/polyfill-php82/Resources/stubs/Random/BrokenRandomEngineError.php:15 (only behind a check)
+readline:
+  function readline_callback_handler_remove: 1 file, first vendor/psy/psysh/src/TabCompletion/AutoCompleter.php:124 (only behind a check)
+session:
+  function session_register_shutdown: 1 file, first vendor/symfony/http-foundation/Session/Storage/NativeSessionStorage.php:86 (only behind a check)
+sockets:
+  function socket_addrinfo_lookup: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1478 (only behind a check)
+  function socket_connect: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/CubeHandler.php:82 (only behind a check)
+  constant SOCKET_EINTR: 1 file, first vendor/symfony/process/Pipes/AbstractPipes.php:90 (only behind a check)
+Zend OPcache:
+  function opcache_invalidate: 1 file, first vendor/laravel/framework/src/Illuminate/Support/ServiceProvider.php:582 (only behind a check)
+  function opcache_is_script_cached: 1 file, first vendor/symfony/error-handler/DebugClassLoader.php:346 (only behind a check)
+zlib:
+  function gzdecode: 1 file, first vendor/symfony/http-kernel/Profiler/FileProfilerStorage.php:331 (only behind a check)
+  function gzencode: 1 file, first vendor/symfony/http-kernel/Profiler/FileProfilerStorage.php:182 (only behind a check)
+  function inflate_init: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/InflateBodyStream.php:244 (only behind a check)
+apache2handler:
+  function apache_request_headers: 1 file, first vendor/guzzlehttp/psr7/src/ServerRequest.php:100 (only behind a check)
+fpm:
+  function fastcgi_finish_request: 2 files, first vendor/symfony/http-foundation/Response.php:425 (only behind a check)
+litespeed:
+  function litespeed_finish_request: 2 files, first vendor/symfony/http-foundation/Response.php:427 (only behind a check)
+
+For compiler mode (dev-docs/00-overview.md, "Which mode to choose"):
+  eval: 6 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/ConfigCacheCommand.php:73
+  include with a worked-out path: 48 files, first public/index.php:10
+  $$name: 4 files, first vendor/nesbot/carbon/src/Carbon/CarbonInterval.php:570
+
+6220 files read.
