@@ -7,6 +7,7 @@
 //! - [`variable_names`]: `$$name` and `${...}`;
 //! - [`function_names`]: `$name(...)`, `call_user_func`,
 //!   `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`;
+//! - [`named_arguments`]: `name(size: 1)`, for a function found by name;
 //! - [`constant_names`]: `define`, `defined`, `constant`, and a constant
 //!   read by its name.
 
@@ -62,6 +63,9 @@ mod pointer_uses;
 #[path = "../src/name_hasher.rs"]
 #[allow(dead_code)]
 mod name_hasher;
+#[path = "named_calls.rs"]
+#[allow(dead_code)]
+mod named_calls;
 #[path = "value_cells.rs"]
 #[allow(dead_code)]
 mod value_cells;
@@ -73,5 +77,7 @@ mod variable_names;
 mod scope_uses;
 #[path = "function_names.rs"]
 mod function_names;
+#[path = "named_arguments.rs"]
+mod named_arguments;
 #[path = "constant_names.rs"]
 mod constant_names;

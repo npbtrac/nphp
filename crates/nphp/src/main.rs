@@ -25,6 +25,7 @@ mod name_hasher;
 mod native_layout;
 mod path_store;
 mod php_messages;
+mod php_name_catalogue;
 mod php_settings;
 mod random_source;
 mod request_protocol;
@@ -43,6 +44,9 @@ mod script_allocator;
 #[allow(dead_code)]
 mod script_value;
 mod setting_files;
+mod site_check;
+mod site_lexer;
+mod site_reader;
 mod slot_paths;
 mod small_blocks;
 // A compiled program finds paths and the time with it too.
@@ -98,6 +102,10 @@ Usage:
                                           Serve them to Apache or nginx
                                           (FastCGI); the host is 127.0.0.1
                                           when left out
+  nphp check <folder> [--leave-out <folder>]... [--format text|json]
+                                          List what the folder's PHP files
+                                          use that nphp doesn't have; runs
+                                          none of them
   nphp -h, --help                         Print this help
   nphp -V, --version                      Print nphp's version
 
@@ -140,7 +148,24 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("check") => check_site(&argument_items[1..]),
         Some(_) => run_interpreter(&argument_items),
+    }
+}
+
+/// `nphp check <folder>`. Never a part of `main`: a script would hold
+/// its code in memory too.
+#[cold]
+#[inline(never)]
+fn check_site(argument_items: &[String]) -> ExitCode {
+    match site_check::read_check_options(argument_items) {
+        Ok(check_options) => {
+            run_on_large_stack(move || site_check::check_site_folder(&check_options))
+        }
+        Err(usage_message) => {
+            eprintln!("nphp: {usage_message}\n\n{USAGE_TEXT}");
+            ExitCode::from(2)
+        }
     }
 }
 

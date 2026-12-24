@@ -2,6 +2,7 @@
 //! values, in memory of nphp's allocator, counted as its strings are.
 
 use std::alloc::{Layout, alloc, dealloc, realloc};
+use std::sync::atomic::AtomicU16;
 
 use crate::array_blocks::{
     ARRAY_HEADER_SIZE, ArrayValue, ArrayView, TABLE_PLACE_SIZE, fill_table_index, find_block_size,
@@ -13,6 +14,43 @@ pub type ItemValue = ScriptValue;
 pub type KeyText = TextValue;
 
 pub use crate::name_hasher::find_process_seed as find_hash_seed;
+
+/// How many places [`find_number_hints`] keeps, of two bytes each.
+const NUMBER_HINT_COUNT: usize = 2048;
+
+/// How many freed arrays of one element a thread keeps
+/// ([`crate::array_blocks::ArrayValue::create_with_text`]).
+pub const KEPT_BLOCK_COUNT: usize = 9;
+
+thread_local! {
+    /// The blocks kept, by their place: null for none. What a thread
+    /// keeps is lost when it ends, as its lists of small pieces are
+    /// (`script_allocator.rs`).
+    static KEPT_FIRST_BLOCKS: [core::cell::Cell<*mut u8>; KEPT_BLOCK_COUNT] =
+        const { [const { core::cell::Cell::new(core::ptr::null_mut()) }; KEPT_BLOCK_COUNT] };
+}
+
+/// The block kept at a place, which stays there.
+#[inline(always)]
+pub fn read_kept_block(place_index: usize) -> *mut u8 {
+    KEPT_FIRST_BLOCKS.with(|kept_blocks| kept_blocks[place_index % KEPT_BLOCK_COUNT].get())
+}
+
+/// Puts a block (or null) at a place; the one that was there.
+#[inline(always)]
+pub fn swap_kept_block(place_index: usize, new_block: *mut u8) -> *mut u8 {
+    KEPT_FIRST_BLOCKS
+        .with(|kept_blocks| kept_blocks[place_index % KEPT_BLOCK_COUNT].replace(new_block))
+}
+
+/// Where the places whole-number keys were last found at are kept
+/// ([`crate::array_blocks::ArrayView::find_key_place`]).
+#[inline(always)]
+pub fn find_number_hints() -> &'static [AtomicU16; NUMBER_HINT_COUNT] {
+    static NUMBER_PLACE_HINTS: [AtomicU16; NUMBER_HINT_COUNT] =
+        [const { AtomicU16::new(0) }; NUMBER_HINT_COUNT];
+    &NUMBER_PLACE_HINTS
+}
 
 impl ScriptValue {
     pub const NO_VALUE: ScriptValue = ScriptValue::NoValue;
@@ -30,6 +68,15 @@ impl ScriptValue {
             self,
             ScriptValue::TextString(_) | ScriptValue::ArrayItems(_)
         )
+    }
+
+    /// Its whole number, when it is one.
+    #[inline(always)]
+    pub fn read_whole(&self) -> Option<i64> {
+        match self {
+            &ScriptValue::IntegerNumber(whole_number) => Some(whole_number),
+            _ => None,
+        }
     }
 
     pub fn view_array(&self) -> Option<ArrayView<'_>> {
@@ -155,6 +202,12 @@ pub fn read_key_text(key_text: &KeyText) -> Option<TextValue> {
     Some(key_text.clone())
 }
 
+/// Whether a key of an array is a string of the interpreter's.
+#[inline(always)]
+pub fn is_same_key(key_text: &KeyText, text_value: &TextValue) -> bool {
+    key_text.is_same_text(text_value)
+}
+
 /// The string an array keeps of a key; `None` past a memory limit.
 pub fn create_text_key(key_bytes: &[u8]) -> Option<KeyText> {
     TextValue::create_joined(key_bytes, b"")
@@ -183,12 +236,20 @@ pub fn allocate_bytes(byte_count: usize) -> *mut u8 {
     block_address
 }
 
-/// Memory of [`allocate_bytes`] made larger, with its bytes; null, with
-/// the memory as it was, past the limit.
+/// Memory of [`allocate_bytes`] made larger or smaller, with its bytes;
+/// null, with the memory as it was, past the limit.
 pub fn resize_bytes(block_address: *mut u8, old_count: usize, new_count: usize) -> *mut u8 {
     let (Some(old_layout), Some(_)) = (find_layout(old_count), find_layout(new_count)) else {
         return core::ptr::null_mut();
     };
+    if new_count < old_count {
+        // Safety: as below.
+        let new_address = unsafe { realloc(block_address, old_layout, new_count) };
+        if !new_address.is_null() {
+            release_block_bytes((old_count - new_count) as u64);
+        }
+        return new_address;
+    }
     let added_count = (new_count - old_count) as u64;
     if !reserve_block_bytes(added_count) {
         return core::ptr::null_mut();

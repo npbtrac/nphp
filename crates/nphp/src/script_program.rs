@@ -29,7 +29,482 @@ use crate::value_rules::{
 pub type NameMap<Key, Value> =
     std::collections::HashMap<Key, Value, crate::name_hasher::NameHashBuilder>;
 #[cfg(nphp_runtime)]
-pub type NameMap<Key, Value> = alloc::collections::BTreeMap<Key, Value>;
+pub type NameMap<Key, Value> = sorted_map::SortedMap<Key, Value>;
+
+/// The runtime's map by name. Each kind of key and value a tree map is
+/// made for brings some 4 KiB of code into every program with `eval`;
+/// this one brings a few hundred bytes, and the code that keeps the
+/// order once.
+#[cfg(nphp_runtime)]
+pub mod sorted_map {
+    use alloc::vec::Vec;
+    use core::borrow::Borrow;
+    use core::cmp::Ordering;
+
+    /// The most places one list of a [`PlaceOrder`] holds: a list with
+    /// more is cut in two. A new entry moves the places after it in its
+    /// list only, so a map a script fills without end (a function from
+    /// each `eval`) costs it no more for each one.
+    const MAX_LIST_LENGTH: usize = 48;
+
+    /// A map whose entries are read in the order of their keys, as a
+    /// tree map's are, with the part of its methods the runtime uses.
+    /// The entries are in one list, a new one at its end; a
+    /// [`PlaceOrder`] holds their places in the order of their keys.
+    #[derive(Clone)]
+    pub struct SortedMap<Key, Value> {
+        entry_items: Vec<(Key, Value)>,
+        place_order: PlaceOrder,
+    }
+
+    /// A place in a [`SortedMap`] for a key: with a value or without.
+    pub enum Entry<'map, Key, Value> {
+        Occupied(OccupiedEntry<'map, Key, Value>),
+        Vacant(VacantEntry<'map, Key, Value>),
+    }
+
+    /// The place of a key that is in the map.
+    pub struct OccupiedEntry<'map, Key, Value> {
+        sorted_map: &'map mut SortedMap<Key, Value>,
+        order_place: OrderPlace,
+    }
+
+    /// The place of a key that is not in the map.
+    pub struct VacantEntry<'map, Key, Value> {
+        sorted_map: &'map mut SortedMap<Key, Value>,
+        order_place: OrderPlace,
+        entry_key: Key,
+    }
+
+    /// A map's entries in the order of their keys.
+    pub struct OrderedEntries<'map, Key, Value> {
+        place_items: core::iter::Flatten<core::slice::Iter<'map, Vec<u32>>>,
+        entry_items: &'map [(Key, Value)],
+    }
+
+    /// The places of a map's entries in the order of their keys: short
+    /// lists in order, one after another, none of them empty. It knows
+    /// no key and no value, so its code is in a program once, for every
+    /// kind of map.
+    #[derive(Clone, Default)]
+    struct PlaceOrder {
+        list_items: Vec<Vec<u32>>,
+    }
+
+    /// Which list of a [`PlaceOrder`], and where in it.
+    #[derive(Clone, Copy)]
+    struct OrderPlace {
+        list_index: usize,
+        place_index: usize,
+    }
+
+    impl PlaceOrder {
+        /// Where the entry a key belongs to is (`Ok`), or where it would
+        /// go (`Err`): in the last list that starts at or before it.
+        /// `compare_entry` compares the key of the entry at a place of
+        /// the map's list with the key that is asked for.
+        fn find_place(
+            &self,
+            compare_entry: &mut dyn FnMut(u32) -> Ordering,
+        ) -> Result<OrderPlace, OrderPlace> {
+            let later_index = self
+                .list_items
+                .partition_point(|place_list| compare_entry(place_list[0]) != Ordering::Greater);
+            let Some(list_index) = later_index.checked_sub(1) else {
+                return Err(OrderPlace {
+                    list_index: 0,
+                    place_index: 0,
+                });
+            };
+            match self.list_items[list_index]
+                .binary_search_by(|&entry_place| compare_entry(entry_place))
+            {
+                Ok(place_index) => Ok(OrderPlace {
+                    list_index,
+                    place_index,
+                }),
+                Err(place_index) => Err(OrderPlace {
+                    list_index,
+                    place_index,
+                }),
+            }
+        }
+
+        fn read_place(&self, order_place: OrderPlace) -> usize {
+            self.list_items[order_place.list_index][order_place.place_index] as usize
+        }
+
+        fn write_place(&mut self, order_place: OrderPlace, entry_place: usize) {
+            self.list_items[order_place.list_index][order_place.place_index] = entry_place as u32;
+        }
+
+        /// Puts an entry's place where `find_place` said it goes: a list
+        /// that grew too long is cut in two.
+        fn add_place(&mut self, order_place: OrderPlace, entry_place: usize) {
+            let entry_place = u32::try_from(entry_place).expect("a map has fewer entries");
+            if self.list_items.is_empty() {
+                self.list_items.push(Vec::new());
+            }
+            let place_list = &mut self.list_items[order_place.list_index];
+            place_list.insert(order_place.place_index, entry_place);
+            if place_list.len() > MAX_LIST_LENGTH {
+                let later_list = place_list.split_off(place_list.len() / 2);
+                self.list_items
+                    .insert(order_place.list_index + 1, later_list);
+            }
+        }
+
+        fn remove_place(&mut self, order_place: OrderPlace) -> usize {
+            let place_list = &mut self.list_items[order_place.list_index];
+            let entry_place = place_list.remove(order_place.place_index);
+            if place_list.is_empty() {
+                self.list_items.remove(order_place.list_index);
+            }
+            entry_place as usize
+        }
+    }
+
+    impl<Key, Value> Default for SortedMap<Key, Value> {
+        fn default() -> Self {
+            SortedMap {
+                entry_items: Vec::new(),
+                place_order: PlaceOrder::default(),
+            }
+        }
+    }
+
+    impl<Key, Value> core::fmt::Debug for SortedMap<Key, Value> {
+        fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            formatter.write_str("SortedMap")
+        }
+    }
+
+    impl<Key: PartialEq, Value: PartialEq> PartialEq for SortedMap<Key, Value> {
+        fn eq(&self, other_map: &Self) -> bool {
+            self.entry_items.len() == other_map.entry_items.len() && self.into_iter().eq(other_map)
+        }
+    }
+
+    impl<Key: Ord, Value> SortedMap<Key, Value> {
+        pub fn new() -> Self {
+            SortedMap::default()
+        }
+
+        pub fn len(&self) -> usize {
+            self.entry_items.len()
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.entry_items.is_empty()
+        }
+
+        pub fn clear(&mut self) {
+            self.entry_items.clear();
+            self.place_order.list_items.clear();
+        }
+
+        pub fn get<Asked>(&self, asked_key: &Asked) -> Option<&Value>
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            let order_place = self.find_place(asked_key).ok()?;
+            Some(&self.entry_items[self.read_place(order_place)].1)
+        }
+
+        pub fn get_mut<Asked>(&mut self, asked_key: &Asked) -> Option<&mut Value>
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            let order_place = self.find_place(asked_key).ok()?;
+            let entry_place = self.read_place(order_place);
+            Some(&mut self.entry_items[entry_place].1)
+        }
+
+        pub fn get_key_value<Asked>(&self, asked_key: &Asked) -> Option<(&Key, &Value)>
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            let order_place = self.find_place(asked_key).ok()?;
+            let (entry_key, entry_value) = &self.entry_items[self.read_place(order_place)];
+            Some((entry_key, entry_value))
+        }
+
+        pub fn contains_key<Asked>(&self, asked_key: &Asked) -> bool
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            self.find_place(asked_key).is_ok()
+        }
+
+        pub fn insert(&mut self, entry_key: Key, entry_value: Value) -> Option<Value> {
+            match self.find_place(&entry_key) {
+                Ok(order_place) => {
+                    let entry_place = self.read_place(order_place);
+                    Some(core::mem::replace(
+                        &mut self.entry_items[entry_place].1,
+                        entry_value,
+                    ))
+                }
+                Err(order_place) => {
+                    self.add_entry(order_place, entry_key, entry_value);
+                    None
+                }
+            }
+        }
+
+        pub fn remove<Asked>(&mut self, asked_key: &Asked) -> Option<Value>
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            let order_place = self.find_place(asked_key).ok()?;
+            Some(self.remove_entry(order_place))
+        }
+
+        pub fn entry(&mut self, entry_key: Key) -> Entry<'_, Key, Value> {
+            match self.find_place(&entry_key) {
+                Ok(order_place) => Entry::Occupied(OccupiedEntry {
+                    sorted_map: self,
+                    order_place,
+                }),
+                Err(order_place) => Entry::Vacant(VacantEntry {
+                    sorted_map: self,
+                    order_place,
+                    entry_key,
+                }),
+            }
+        }
+
+        pub fn iter(&self) -> OrderedEntries<'_, Key, Value> {
+            self.into_iter()
+        }
+
+        /// In the order of the list, not that of the keys.
+        pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Key, &mut Value)> {
+            self.entry_items
+                .iter_mut()
+                .map(|(entry_key, entry_value)| (&*entry_key, entry_value))
+        }
+
+        pub fn keys(&self) -> impl Iterator<Item = &Key> {
+            self.into_iter().map(|(entry_key, _)| entry_key)
+        }
+
+        pub fn values(&self) -> impl Iterator<Item = &Value> {
+            self.into_iter().map(|(_, entry_value)| entry_value)
+        }
+
+        /// In the order of the list, not that of the keys.
+        pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+            self.entry_items
+                .iter_mut()
+                .map(|(_, entry_value)| entry_value)
+        }
+
+        /// Asks in the order of the list, not that of the keys.
+        pub fn retain(&mut self, mut keep_entry: impl FnMut(&Key, &mut Value) -> bool) {
+            let mut entry_place = 0;
+            while let Some((entry_key, entry_value)) = self.entry_items.get_mut(entry_place) {
+                if keep_entry(entry_key, entry_value) {
+                    entry_place += 1;
+                } else {
+                    match self.find_entry(entry_place) {
+                        // The last entry is at this place now.
+                        Ok(order_place) => drop(self.remove_entry(order_place)),
+                        Err(_) => entry_place += 1,
+                    }
+                }
+            }
+        }
+
+        /// Where a key's entry is in the order (`Ok`), or where it would
+        /// go (`Err`).
+        fn find_place<Asked>(&self, asked_key: &Asked) -> Result<OrderPlace, OrderPlace>
+        where
+            Key: Borrow<Asked>,
+            Asked: Ord + ?Sized,
+        {
+            let entry_items = &self.entry_items;
+            self.place_order.find_place(&mut |entry_place| {
+                entry_items[entry_place as usize].0.borrow().cmp(asked_key)
+            })
+        }
+
+        /// Where the entry at a place of the list is in the order.
+        fn find_entry(&self, asked_place: usize) -> Result<OrderPlace, OrderPlace> {
+            let entry_items = &self.entry_items;
+            self.place_order.find_place(&mut |entry_place| {
+                entry_items[entry_place as usize]
+                    .0
+                    .cmp(&entry_items[asked_place].0)
+            })
+        }
+
+        /// The place in the list of the entry `find_place` found.
+        fn read_place(&self, order_place: OrderPlace) -> usize {
+            self.place_order.read_place(order_place)
+        }
+
+        /// Puts an entry where `find_place` said it goes, and says where
+        /// in the list it is.
+        fn add_entry(
+            &mut self,
+            order_place: OrderPlace,
+            entry_key: Key,
+            entry_value: Value,
+        ) -> usize {
+            let entry_place = self.entry_items.len();
+            self.place_order.add_place(order_place, entry_place);
+            self.entry_items.push((entry_key, entry_value));
+            entry_place
+        }
+
+        /// Takes an entry out: the last entry of the list goes where it
+        /// was, and the order is told so.
+        fn remove_entry(&mut self, order_place: OrderPlace) -> Value {
+            let entry_place = self.place_order.remove_place(order_place);
+            let last_place = self.entry_items.len() - 1;
+            if entry_place != last_place
+                && let Ok(last_order) = self.find_entry(last_place)
+            {
+                self.place_order.write_place(last_order, entry_place);
+            }
+            self.entry_items.swap_remove(entry_place).1
+        }
+    }
+
+    impl<'map, Key: Ord, Value> Entry<'map, Key, Value> {
+        pub fn or_insert(self, default_value: Value) -> &'map mut Value {
+            self.or_insert_with(|| default_value)
+        }
+
+        pub fn or_insert_with(self, make_value: impl FnOnce() -> Value) -> &'map mut Value {
+            match self {
+                Entry::Occupied(occupied_entry) => occupied_entry.into_mut(),
+                Entry::Vacant(vacant_entry) => vacant_entry.insert(make_value()),
+            }
+        }
+
+        pub fn or_default(self) -> &'map mut Value
+        where
+            Value: Default,
+        {
+            self.or_insert_with(Value::default)
+        }
+    }
+
+    impl<'map, Key: Ord, Value> OccupiedEntry<'map, Key, Value> {
+        pub fn get(&self) -> &Value {
+            &self.sorted_map.entry_items[self.read_place()].1
+        }
+
+        pub fn get_mut(&mut self) -> &mut Value {
+            let entry_place = self.read_place();
+            &mut self.sorted_map.entry_items[entry_place].1
+        }
+
+        pub fn into_mut(self) -> &'map mut Value {
+            let entry_place = self.read_place();
+            &mut self.sorted_map.entry_items[entry_place].1
+        }
+
+        pub fn insert(&mut self, entry_value: Value) -> Value {
+            core::mem::replace(self.get_mut(), entry_value)
+        }
+
+        pub fn remove(self) -> Value {
+            self.sorted_map.remove_entry(self.order_place)
+        }
+
+        fn read_place(&self) -> usize {
+            self.sorted_map.read_place(self.order_place)
+        }
+    }
+
+    impl<'map, Key: Ord, Value> VacantEntry<'map, Key, Value> {
+        pub fn key(&self) -> &Key {
+            &self.entry_key
+        }
+
+        pub fn insert(self, entry_value: Value) -> &'map mut Value {
+            let entry_place =
+                self.sorted_map
+                    .add_entry(self.order_place, self.entry_key, entry_value);
+            &mut self.sorted_map.entry_items[entry_place].1
+        }
+    }
+
+    impl<'map, Key, Value> Iterator for OrderedEntries<'map, Key, Value> {
+        type Item = (&'map Key, &'map Value);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let (entry_key, entry_value) = &self.entry_items[*self.place_items.next()? as usize];
+            Some((entry_key, entry_value))
+        }
+    }
+
+    impl<Key: Ord, Value> Extend<(Key, Value)> for SortedMap<Key, Value> {
+        fn extend<Source: IntoIterator<Item = (Key, Value)>>(&mut self, entry_source: Source) {
+            for (entry_key, entry_value) in entry_source {
+                self.insert(entry_key, entry_value);
+            }
+        }
+    }
+
+    impl<Key: Ord, Value> FromIterator<(Key, Value)> for SortedMap<Key, Value> {
+        fn from_iter<Source: IntoIterator<Item = (Key, Value)>>(entry_source: Source) -> Self {
+            let mut sorted_map = SortedMap::default();
+            sorted_map.extend(entry_source);
+            sorted_map
+        }
+    }
+
+    impl<Key, Value> IntoIterator for SortedMap<Key, Value> {
+        type Item = (Key, Value);
+        type IntoIter = alloc::vec::IntoIter<(Key, Value)>;
+
+        fn into_iter(self) -> Self::IntoIter {
+            let mut taken_items: Vec<Option<(Key, Value)>> =
+                self.entry_items.into_iter().map(Some).collect();
+            let ordered_items: Vec<(Key, Value)> = self
+                .place_order
+                .list_items
+                .iter()
+                .flatten()
+                .filter_map(|&entry_place| taken_items[entry_place as usize].take())
+                .collect();
+            ordered_items.into_iter()
+        }
+    }
+
+    impl<'map, Key, Value> IntoIterator for &'map SortedMap<Key, Value> {
+        type Item = (&'map Key, &'map Value);
+        type IntoIter = OrderedEntries<'map, Key, Value>;
+
+        fn into_iter(self) -> Self::IntoIter {
+            OrderedEntries {
+                place_items: self.place_order.list_items.iter().flatten(),
+                entry_items: &self.entry_items,
+            }
+        }
+    }
+
+    impl<Key: Ord, Value, Asked> core::ops::Index<&Asked> for SortedMap<Key, Value>
+    where
+        Key: Borrow<Asked>,
+        Asked: Ord + ?Sized,
+    {
+        type Output = Value;
+
+        fn index(&self, asked_key: &Asked) -> &Value {
+            self.get(asked_key).expect("the key is in the map")
+        }
+    }
+}
 
 /// The script and every file it includes.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,17 +548,49 @@ pub struct ScriptProgram {
 /// A function a call or a declaration names.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScriptFunction {
-    /// The name as the first declaration, or the first call, writes it.
+    /// The name as the declaration writes it, or the first call when no
+    /// file declares it.
     pub function_name: String,
+    /// The name as the script writes it first, when the declaration
+    /// writes it in another way: that of the calls that don't keep their
+    /// own ([`ScriptExpression::CallFunction`]).
+    pub first_name: Option<String>,
     /// What a declaration gives; `None` when no file declares it, so a
     /// call to it stops the script.
     pub function_body: Option<FunctionBody>,
-    /// Whether the code calls it by this name: code that arrives while
-    /// the script runs often only declares functions.
+    /// Whether the code calls it by this name, or may find it by a
+    /// worked-out one for a call that names a parameter of it: code that
+    /// arrives while the script runs often only declares functions.
     pub is_called: bool,
     /// Whether a call of it by this name has `...<value>`, which finds it
     /// when it runs.
     pub is_spread_called: bool,
+    /// The function its calls run, by index: itself, but for a name that
+    /// the script's own file declares at its top level beside other
+    /// declarations, whose calls all run that one.
+    pub call_index: usize,
+    /// Whether something else can take its name before its declaration
+    /// runs: another declaration, code that arrives while the script
+    /// runs, or PHP, whose function has it. Its declaration then looks
+    /// for the name, and a call finds it by its name, when it is not on
+    /// from the start.
+    pub is_contested: bool,
+}
+
+impl ScriptFunction {
+    /// The name as the script writes it first.
+    pub fn find_first_name(&self) -> &str {
+        self.first_name.as_deref().unwrap_or(&self.function_name)
+    }
+
+    /// Whether it exists from the script's start: the script's own file
+    /// declares it, at its top level. Any other exists once its
+    /// declaration has run.
+    pub fn is_on_from_start(&self) -> bool {
+        self.function_body.as_ref().is_some_and(|function_body| {
+            function_body.is_top_level && function_body.file_index == 0
+        })
+    }
 }
 
 /// A declared function: `function name($first, $second) { ... }`.
@@ -92,8 +599,14 @@ pub struct FunctionBody {
     /// The file that declares it, by its index in `file_items` (the
     /// first, when several scopes include that file).
     pub file_index: usize,
-    /// Its parameters are its first variables, in order.
-    pub parameter_count: usize,
+    /// The line of its `function`, which PHP names for it.
+    pub declared_line: u32,
+    /// Whether its declaration is at the top level of its file, outside
+    /// any `if`, loop and function: PHP declares it before the file's
+    /// first statement runs.
+    pub is_top_level: bool,
+    /// Its parameters, in order: they are its first variables.
+    pub parameter_items: Vec<FunctionParameter>,
     /// Its variables' names, by slot in its own scope.
     pub variable_names: Rc<ScopeNames>,
     pub statement_list: Vec<ScriptStatement>,
@@ -109,6 +622,46 @@ pub struct FunctionBody {
     /// The line of `...$rest`, when the variable after its parameters is
     /// that: the list of the values past them.
     pub rest_line: Option<u32>,
+}
+
+impl FunctionBody {
+    /// How many of its parameters a call must give a value: those with no
+    /// default value, which come first (PHP takes one before them that has
+    /// a default value as one that has none).
+    pub fn count_required(&self) -> usize {
+        self.parameter_items
+            .iter()
+            .filter(|function_parameter| function_parameter.default_value.is_none())
+            .count()
+    }
+
+    /// The parameter of this name (in the case the declaration writes it),
+    /// by its place in the list.
+    pub fn find_parameter(&self, parameter_name: &[u8]) -> Option<usize> {
+        self.list_parameter_names()
+            .position(|declared_name| declared_name.as_bytes() == parameter_name)
+    }
+
+    /// The parameters' names, in order.
+    pub fn list_parameter_names(&self) -> impl Iterator<Item = &str> {
+        self.variable_names
+            .list_own_names()
+            .take(self.parameter_items.len())
+            .map(|(_, parameter_name)| parameter_name)
+    }
+}
+
+/// A parameter of a function: `$name` or `$name = <default>`. Its name is
+/// its variable's ([`FunctionBody::variable_names`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionParameter {
+    /// What it holds when a call gives it no value: a constant expression,
+    /// worked out when a call needs it. `None` when each call must give it
+    /// one.
+    pub default_value: Option<ScriptExpression>,
+    /// Its line in the declaration, where PHP names what goes wrong with
+    /// it.
+    pub line_number: u32,
 }
 
 /// One file of the program, as one scope includes it: a file included
@@ -128,9 +681,10 @@ pub struct ScriptFile {
     /// The function whose variables the file's are, when an `include`
     /// inside that function includes it; `None` for the script's.
     pub frame_function: Option<usize>,
-    /// The functions the file declares, with their lines: they exist from
-    /// the moment the file's `include` runs (the script's own file's, from
-    /// the start).
+    /// The functions the file declares at its top level, with their lines:
+    /// they exist from the moment the file's `include` runs (the script's
+    /// own file's, from the start). One inside an `if`, a loop or a
+    /// function is a [`ScriptStatement::DeclareFunction`].
     pub declared_function_items: Vec<(usize, u32)>,
     /// What PHP warns about in how the file is written: given each time
     /// the file runs, before its first statement.
@@ -142,6 +696,56 @@ pub struct ScriptFile {
 }
 
 impl ScriptProgram {
+    /// Where a function is declared: its file, by index, and the line;
+    /// `None` when no file declares it.
+    pub fn find_declared_spot(&self, function_index: usize) -> Option<(usize, u32)> {
+        let function_body = self.function_items[function_index].function_body.as_ref()?;
+        Some((function_body.file_index, function_body.declared_line))
+    }
+
+    /// The functions that have a body, in the order they are listed in
+    /// (`get_defined_functions`): file by file, a file's declarations at
+    /// its top level first, then those a run declares (inside an `if`, a
+    /// loop or a function), each as written.
+    #[cfg_attr(nphp_runtime, allow(dead_code))]
+    pub fn list_declared_order(&self) -> Vec<usize> {
+        let mut is_listed_items: Vec<bool> =
+            core::iter::repeat_n(false, self.function_items.len()).collect();
+        for &(function_index, _) in self
+            .file_items
+            .iter()
+            .flat_map(|script_file| &script_file.declared_function_items)
+        {
+            is_listed_items[function_index] = true;
+        }
+        let mut later_file_items: Vec<Vec<(u32, usize)>> =
+            self.file_items.iter().map(|_| Vec::new()).collect();
+        for function_index in 0..self.function_items.len() {
+            if !is_listed_items[function_index]
+                && let Some((file_index, declared_line)) = self.find_declared_spot(function_index)
+                && let Some(later_items) = later_file_items.get_mut(file_index)
+            {
+                later_items.push((declared_line, function_index));
+            }
+        }
+        let mut ordered_items = Vec::new();
+        for (script_file, mut later_items) in self.file_items.iter().zip(later_file_items) {
+            ordered_items.extend(
+                script_file
+                    .declared_function_items
+                    .iter()
+                    .map(|&(function_index, _)| function_index),
+            );
+            later_items.sort_unstable();
+            ordered_items.extend(
+                later_items
+                    .into_iter()
+                    .map(|(_, function_index)| function_index),
+            );
+        }
+        ordered_items
+    }
+
     /// Which variables of a scope can lose their values: a function's, or
     /// the script's own.
     #[cfg_attr(nphp_runtime, allow(dead_code))]
@@ -325,6 +929,13 @@ pub enum ScriptStatement {
     /// `continue <levels>;`: goes on with the next turn of the loop that
     /// many levels up.
     ContinueLoop { level_count: u32 },
+    /// `function name() { ... }` inside an `if`, a loop, a `switch` or
+    /// another function: the function exists from the moment this runs.
+    DeclareFunction {
+        function_index: usize,
+        /// The line of `function`.
+        line_number: u32,
+    },
     /// `<label>:`, by the label's number in its file.
     PlaceLabel(usize),
     /// `goto <label>;`.
@@ -723,10 +1334,36 @@ pub enum ScriptExpression {
     /// `function_index`, with the values worked out from left to right.
     CallFunction {
         function_index: usize,
+        /// The name as this call writes it, when that is not how the
+        /// script writes it first: PHP names a function that doesn't
+        /// exist as its call does.
+        written_name: Option<Box<str>>,
         argument_items: Vec<ScriptExpression>,
         /// The line of the call's start, where PHP names a failed call.
         line_number: u32,
     },
+    /// A call that gives its last values by name: `name(1, size: 2)`.
+    NamedCall(Box<NamedCall>),
+}
+
+/// A call whose last values each name their parameter.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedCall {
+    /// The call, a [`ScriptExpression::CallFunction`] or a
+    /// [`ScriptExpression::CallByName`] with all its values, in the order
+    /// they are written.
+    pub call_expression: ScriptExpression,
+    /// The names of its last values, in order.
+    pub name_items: Vec<ArgumentName>,
+}
+
+/// The name of a value of a call: `size` in `name(size: 2)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArgumentName {
+    pub argument_name: String,
+    /// Where its value starts: the line PHP names when no parameter has
+    /// that name.
+    pub line_number: u32,
 }
 
 impl ScriptExpression {

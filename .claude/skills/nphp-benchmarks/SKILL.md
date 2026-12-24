@@ -70,6 +70,13 @@ how much memory, when it is emptied or looks again, and what it saves.
   process, the same way for PHP and nphp.
 - The parts: `PHP_BINARY=/usr/bin/php8.5 python3 comparison/compare_parts.py comparison/parts-epic-N/*.php`.
 - The whole scripts: `cargo test --release --test php_comparison_test -- --ignored --nocapture`.
+- nphp is built with a profile of itself
+  (`crates/nphp/build_profile.profdata`): after a change to the code
+  interpreter mode spends its time in, run
+  `sh crates/nphp/write_build_profile.sh` and build again before
+  measuring, and commit the profile with the change. A function changed
+  since the profile was written is built without it, so an old profile
+  shows a change as slower than it is.
 - A compiled program reads `__DIR__` where it runs: time a script that
   includes files by worked-out paths with the program next to them.
 

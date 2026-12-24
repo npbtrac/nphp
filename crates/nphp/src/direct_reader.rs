@@ -140,6 +140,7 @@ pub fn read_direct_program(
         constant_items: block_compiler.constant_items,
         constant_site_count: block_compiler.constant_site_count,
         place_path_items: block_compiler.place_path_items,
+        named_call_items: Vec::new(),
         inline_site_items: Vec::new(),
         reaches_globals: script_program.uses_globals,
         outside_slot_items: None,
@@ -1443,6 +1444,7 @@ impl DirectReader<'_> {
             self.block_compiler.emit_instruction(
                 CodeInstruction::UnsetSlot {
                     variable_slot: variable_token.token_number as u32,
+                    keeps_room: false,
                 },
                 InstructionPlace::default(),
             );
@@ -2414,9 +2416,12 @@ impl DirectReader<'_> {
             }
             self.function_items.push(ScriptFunction {
                 function_name: function_name.to_string(),
+                first_name: None,
                 function_body: None,
                 is_called: true,
                 is_spread_called: false,
+                call_index: self.function_items.len(),
+                is_contested: true,
             });
         }
         let name_operand = self.block_compiler.add_text(function_name.as_bytes());

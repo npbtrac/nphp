@@ -14,9 +14,13 @@ function add_twice($a, $b) {
 echo add_twice(1, 2), "\n";
 ```
 
-- `function name($a, $b) { ... }` at the top level of a file, outside any
-  `if`, loop or other function. The name is case-insensitive, as in PHP,
-  and a function can be called before its declaration in the file.
+- `function name($a, $b) { ... }` at the top level of a file, or in
+  braces alone there. The name is case-insensitive, as in PHP, and a
+  function can be called before its declaration in the file.
+- The same declaration inside `if`, a loop, `switch` or another function
+  (epic 19, story 6): the function exists once that line has run, for the
+  whole script
+  ([below](#functions-that-are-declared-only-in-some-runs)).
 - A call `name(value, ...)` anywhere a value can be. Each argument is
   worked out and passed before the next one is, as PHP does.
 - Each call has its own variables: the parameters and the variables the
@@ -36,6 +40,9 @@ echo add_twice(1, 2), "\n";
   circle, each call with its own variables, at least 100,000 calls deep
   (as deep as the memory limit allows, as in PHP; up to 4,000,000 with
   no limit).
+- A parameter can have a default value, and a call can give values by the
+  names of the parameters
+  ([below](#default-values-and-arguments-given-by-name)).
 
 Refused before the script runs, with the file and the line:
 
@@ -45,21 +52,79 @@ Refused before the script runs, with the file and the line:
 | two parameters with one name | `fatal error: redefinition of parameter $a` |
 | a call to a function no file declares and that PHP has | `not supported: the function "strlen()" (only rand() and the functions the script declares are)` |
 | `return` outside a function | `not supported: "return" outside a function` |
-| one function declared in two files (PHP stops when the second file's include runs) | `not supported: the function f() declared in two files` |
-| a declaration inside `if`, a loop or a function, a function without a name (`function () {}`, `fn () =>`), default values, types, `&`, named arguments, a function as a value (`name(...)`) | `not supported: ...` |
+| a function named `assert` or `__autoload`, anywhere, also where it never runs | PHP's fatal error |
+| `if (...) function f() {}`, with no braces | `syntax error: unexpected "f", expecting "("`, as PHP refuses it |
+| a function without a name (`function () {}`, `fn () =>`), types, `&`, a function as a value (`name(...)`), a value given by its name after `...$values` in a call | `not supported: ...` |
 
 Stopped while it runs, as PHP stops, in both modes:
 
 | Script | Message |
 |---|---|
-| a call to a function no file declares and PHP doesn't have, or to an included file's function before its `include` has run | `error: call to undefined function f()` |
-| a file that declares a function included a second time (by the script or by a function) | `error: cannot redeclare function f()`, with the declaration's file and line |
-| fewer arguments than parameters | `error: too few arguments to function f(), 1 passed and exactly 2 expected` |
+| a call to a function no file declares and PHP doesn't have, or to one whose declaration, or its file's `include`, hasn't run | `Call to undefined function f()`, with the name as the call writes it; no value of the call is worked out |
+| a declaration that runs for a name that is taken: a function that declares another run twice, a file included a second time, a second file or branch with the same name | `Cannot redeclare function f() (previously declared in FILE:LINE)`, at the line of the word `function` |
+| a declaration that runs for a name PHP has (`strlen`) | `Cannot redeclare function strlen()` |
+| no value for a parameter with no default value | PHP's `ArgumentCountError`: `Too few arguments to function f(), 1 passed in ... and exactly 2 expected` (`at least 2` when others have default values), or `f(): Argument #1 ($a) not passed` for one left out before a value given by name |
+| a name the function has no parameter of, or of one that has a value already | PHP's `Error`: `Unknown named parameter $size`, `Named parameter $size overwrites previous argument` |
 | calls that pass the memory limit (a function that calls itself without end, under PHP's built-in `128M`) | PHP's `Fatal error: Allowed memory size of 134217728 bytes exhausted`, with the call that ran (epic 16, story 5) |
 | with no memory limit or a very high one: calls nested deeper than 4,000,000 levels | `error: calls nested deeper than 4000000 levels, in f()` |
 | with no memory limit or a very high one: calls whose variables would take more than 1 GiB together (3,000 variables a call stop it at about 21,000 calls) | `error: calls nested so deep that their variables take more than 1024 MiB, in f()` |
 
 More arguments than parameters are worked out and dropped, as PHP does.
+
+### Default values and arguments given by name
+
+Epic 19 (#129), story 1:
+
+```php
+<?php
+const PAGE_SIZE = 10;
+function show_list($title, $size = PAGE_SIZE * 2, $items = []) {
+    return "$title: $size, " . count($items);
+}
+echo show_list('all'), "\n";                       // all: 20, 0
+echo show_list(items: [1, 2], title: 'two'), "\n"; // two: 20, 2
+```
+
+- A default value is what PHP can work out from numbers, strings, arrays,
+  constants and operators. It is worked out when a call needs it, after
+  the call's own values: a constant can be made after the function is
+  declared, and one that doesn't exist stops only the call that needs it,
+  inside the function, as in PHP.
+- A parameter with a default value before one with none must be given a
+  value all the same. PHP says so with a deprecation when it reads the
+  file, and so does nphp.
+- Values with names come after those without, in any order; they are
+  worked out in the order they are written. The names are those of the
+  function called, compared letter by letter.
+- `func_num_args()` counts up to the last parameter the call gives a
+  value, and `func_get_arg()` gives a default value for one left out
+  before it, as in PHP.
+- `$name(size: 3)` and `call_user_func($name, size: 3)` find the parameters
+  when they run. nphp's own functions take the names PHP gives their
+  parameters: `function_parameter_test` calls each one by the names PHP's
+  Reflection gives.
+- `func_num_args()` and `func_get_arg()` with a wrong name are refused
+  before the script runs, and so are they, and `func_get_args()`, with
+  `...$values`.
+
+How it works: each parameter with a default value has steps at the start
+of the function's block, which give it one when the call didn't.
+`FillParameter` gives a value written in the script; `StartDefault`, the
+steps that work a value out, and `KeepDefault` do it for the others, and
+keep a value made of constants, when it is no string and no array, for the
+next call. A call of a function known when the script is read puts each value at its
+parameter's place then, and passes the written default values it leaves
+out, so it costs what a call with no names does. A call of a function
+found by its name checks each name once its value is worked out
+(`CheckName`), then puts the values in their places (`CallNamed`). When at
+most 4 functions of the program have a parameter for each of the names, the
+call compares what it found with each of them first, and calls the one it is
+as if the script had written its name; nothing is kept from one call to the
+next. `count(value: $list)` counts an array in one step, and is a call only
+for PHP's error, whose stack trace shows it.
+
+A parameter is a record of its own (`FunctionParameter` in
+`script_program.rs`), with its default value and its line.
 
 ## How a call works
 
@@ -94,6 +159,66 @@ scope's: a file included by `show_view()` runs in `show_view()`'s frame,
 its temporary values among the function's. A function a file declares
 is the same function in every reading, so the second `include` of that
 file stops, whichever scope runs it.
+
+### Functions that are declared only in some runs
+
+A function declared inside `if`, a loop, `switch` or another function
+exists from the moment its line runs (epic 19, story 6):
+
+```php
+<?php
+if (!function_exists('make_label')) {
+    function make_label($text) { return "[$text]"; }
+}
+echo make_label('a');
+```
+
+Each declaration is compiled ahead, a function of its own with its own
+block and switch, also when several have one name. The line is a
+`DeclareFunction f`, which looks for the name among the functions that
+are on, those of `eval`, and PHP's, stops the script when it is taken,
+and switches `f` on. How a call finds its function is decided when the
+script is read:
+
+- **one declaration, on from the start** (the top level of the script's
+  own file): the call goes to it with no check, as before;
+- **one declaration that a run may not reach**: the call goes to it, and
+  checks its one switch first (`StartCall`, or `CheckDeclared` where the
+  body is copied into the caller). In interpreter mode that is one step
+  before the same one-step call other functions have;
+- **several declarations of the name**, or a script with `eval` or an
+  include by a worked-out path, which can bring one: the call looks at the
+  switches of up to 4 of them, one by one (`JumpUnlessDeclared`), and the
+  one that is on is called, or copied, as any other function. When none
+  is on, the call finds the function by its name, as `$name()` does, which
+  finds one of `eval` or stops as PHP does. The call's values are written
+  in each of these branches, so this is only for values that call nothing
+  and change no variable, and at most 64 instructions before the last
+  branch; other calls find the function by its name at once;
+- **another spelling** than the declaration's (`F()` for `f`), for a
+  function that isn't on from the start: the same way, since PHP's error
+  shows the name as the call writes it;
+- **a function that calls itself** checks nothing: it runs, so it is on.
+
+A switch that is on stays on, and no other function of its name can be
+switched on then. So a loop of numbers in interpreter mode, whose steps
+are made when it first turns, has no step for a switch that is on: only
+one that was off then is looked at in each turn.
+
+PHP finds the functions at a file's top level when it compiles the file:
+a second one of a name stops the script before a line of that file runs.
+nphp does the same when the `include` runs.
+
+**Names of PHP's functions.** `function_exists` and `is_callable` say
+yes for every function `php -n` 8.5.13 has on the command line, also for
+those nphp can't run yet; `php_function_names.txt` has their names, and
+`list_php_names` checks it against PHP. So a script that
+brings its own version for old PHPs (`if (!function_exists(
+'str_contains'))`) doesn't declare it, as in PHP 8.5, and a call to
+`str_contains()` is PHP's: until nphp has it, the script is refused
+before it runs, never given another answer than PHP's. A function of an
+extension `php -n` doesn't have (`sodium_pad`) doesn't exist, and the
+script's own version is declared.
 
 ### Interpreter mode
 
@@ -157,7 +282,28 @@ if the `if` held that test; `add_scaled()` puts its sum straight into
   Script 4 is still copied;
 - its body reads no variable before giving it a value, so no failure
   names one of its variables;
-- the call passes one value for each parameter.
+- the call passes one value for each parameter, or leaves out only those
+  with a default value of at most 16 instructions. One that is worked out
+  (`$size = LIMIT * 2`) is worked out where the call is, and kept in the
+  same place as for the function's own block, so a warning it gives comes
+  once, as in PHP.
+
+Since epic 19 a body may also change arrays (`$list[] = $value`): those its
+variables hold go at the copy's end, as they do when a call ends. And
+`func_num_args()` in a copy is a number.
+
+Since story 5 of epic 18 a body may make an array and give it back
+(`return [$tens, $ones];`): the copy moves it to where the call's value
+goes, or, when a list takes it apart at once
+(`[$tens, $ones] = split_number($number)`), writes each value into its
+variable and makes no array. A body with `...$rest` or
+`func_get_args()` is copied when it only reads the list's elements by
+numbers written in the script and counts them: each read takes the
+value from where the call has it. And `name(...$list)` is a call with
+each value written out when the script has just given `$list` an array
+it wrote (`$list = [$left, $right];`), or writes one there
+(`name($left, ...[$right])`), so its body can be copied too. The rules
+for all three are in the overview, under "What makes calls cheaper".
 
 A parameter the body never changes reads the value passed where it is,
 when nothing can change that value before the body runs (a constant, a
@@ -244,5 +390,6 @@ here:
   `call_user_func` and `function_exists`, needs nothing else.
 - **A function can come into being while the script runs.** An included
   file's functions are switched on when its `include` runs
-  (`DeclareFunction`); a function from `eval`, or from a file chosen
-  while the script runs, can be switched on the same way.
+  (`DeclareFunction`), and one declared inside `if` or a function when
+  its line runs; a function from `eval`, or from a file chosen while the
+  script runs, is found by its name from then on.

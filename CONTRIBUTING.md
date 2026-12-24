@@ -148,6 +148,23 @@ they are. Older code is renamed when it is touched, not in bulk.
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings && cargo test
 ```
 
+After a change to the code interpreter mode spends its time in (its
+loops of steps, arrays, strings, calls), write the build's profile again
+and commit it with the change:
+
+```bash
+rustup component add llvm-tools   # once
+sh crates/nphp/write_build_profile.sh
+```
+
+It builds nphp so that it counts the branches it takes, runs every
+script of `comparison/` in interpreter mode and writes
+`crates/nphp/build_profile.profdata`, which every build then reads
+(`.cargo/config.toml`). A function changed after the profile was written
+is built with no profile: nothing breaks, it is only laid out as it was
+before there was one, so measure a change on a build whose profile was
+written after it.
+
 ## What CI checks
 
 Every pull request runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
@@ -158,7 +175,7 @@ hand from the Actions tab.
 | Job | What it checks |
 |---|---|
 | Rust (fmt, clippy, tests) | with the Rust of `rust-toolchain.toml`: `cargo fmt --check`, clippy with warnings as errors, and `cargo test` |
-| Comparison with PHP 8.5.13 (both nPHP modes) | in the comparison image: every script in `comparison/same_output` prints the same bytes in both modes as with `php -n` (`same_output_test`), the functions of epic 16 take their parameters as PHP's Reflection gives them (`function_parameter_test`), every function and class of PHP's core is marked in [the list of what can block compiler mode](dev-docs/04-compiler-blockers.md) (`blocker_marks_test`), every test of PHP's own on [the list of passing tests](comparison/php_tests/passing_tests.txt) passes in both modes (`php_tests_test`, [PHP's own tests](dev-docs/07-php-tests.md)), and the speed and memory comparison (`php_comparison_test`) |
+| Comparison with PHP 8.5.13 (both nPHP modes) | in the comparison image: every script in `comparison/same_output` prints the same bytes in both modes as with `php -n` (`same_output_test`), the functions of epic 16 take their parameters as PHP's Reflection gives them (`function_parameter_test`), every function and class of PHP's core is marked in [the list of what can block compiler mode](dev-docs/04-compiler-blockers.md) (`blocker_marks_test`), every test of PHP's own on [the list of passing tests](comparison/php_tests/passing_tests.txt) passes in both modes (`php_tests_test`, [PHP's own tests](dev-docs/07-php-tests.md)), [`nphp check`](dev-docs/09-site-check.md) reads files and knows names as PHP does and prints the lists kept for WordPress and Laravel (`site_token_test`, `php_name_test`, `site_list_test`), and the speed and memory comparison (`php_comparison_test`) |
 | script-web.php behind nginx and Apache, the same answers as PHP-FPM 8.5.13 | in the comparison image: each answer of nphp behind nginx and Apache, over FastCGI and plain HTTP, in both modes, against PHP-FPM's behind the same web server (`web_server_comparison_test`) |
 | Comparison image builds and checks out | only when `docker/`, `comparison/` or its workflow change: builds the image and runs `comparison/check_image.sh` (the pinned versions, and right answers from PHP) |
 

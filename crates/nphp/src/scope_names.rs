@@ -114,10 +114,13 @@ impl ScopeNames {
         if !self.slot_map.is_empty() {
             self.slot_map.insert(variable_name, variable_slot as u32);
         } else if self.own_names.len() >= MAPPED_NAME_COUNT {
-            self.slot_map = (self.shared_count as u32..)
-                .zip(&self.own_names)
-                .map(|(own_slot, own_name)| (Rc::clone(own_name), own_slot))
-                .collect();
+            // `extend`, not `collect`: in the runtime's piece a collected
+            // map brings a sort of its own kind of pair with it.
+            self.slot_map.extend(
+                (self.shared_count as u32..)
+                    .zip(&self.own_names)
+                    .map(|(own_slot, own_name)| (Rc::clone(own_name), own_slot)),
+            );
         }
         variable_slot
     }
@@ -343,23 +346,26 @@ impl<Value> NamedItems<Value> {
                 ..
             } => {
                 let mut next_order = 0;
-                let value_map = core::mem::take(name_items)
-                    .into_iter()
-                    .chain(core::iter::once(name_bytes))
-                    .zip(
-                        core::mem::take(value_items)
-                            .into_iter()
-                            .chain(core::iter::once(item_value)),
-                    )
-                    .map(|(name_bytes, item_value)| {
-                        next_order += 1;
-                        let ordered_item = OrderedItem {
-                            item_value,
-                            item_order: next_order - 1,
-                        };
-                        (name_bytes, ordered_item)
-                    })
-                    .collect();
+                // `extend`, not `collect`, as in `NameList`.
+                let mut value_map: NameMap<Box<[u8]>, OrderedItem<Value>> = NameMap::default();
+                value_map.extend(
+                    core::mem::take(name_items)
+                        .into_iter()
+                        .chain(core::iter::once(name_bytes))
+                        .zip(
+                            core::mem::take(value_items)
+                                .into_iter()
+                                .chain(core::iter::once(item_value)),
+                        )
+                        .map(|(name_bytes, item_value)| {
+                            next_order += 1;
+                            let ordered_item = OrderedItem {
+                                item_value,
+                                item_order: next_order - 1,
+                            };
+                            (name_bytes, ordered_item)
+                        }),
+                );
                 *self = NamedItems::ManyItems {
                     value_map,
                     next_order,

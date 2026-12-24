@@ -1,0 +1,19 @@
+{
+    "name": "nphp/laravel-site",
+    "description": "The packages of the Laravel application nphp check is tried on (fetch_sites.sh); none for development",
+    "type": "project",
+    "license": "MIT",
+    "require": {
+        "php": "^8.3",
+        "laravel/framework": "^13.17",
+        "laravel/tinker": "^3.0"
+    },
+    "config": {
+        "platform": {
+            "php": "8.5.13"
+        },
+        "preferred-install": "dist"
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

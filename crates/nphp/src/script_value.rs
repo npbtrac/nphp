@@ -418,15 +418,22 @@ impl PackedText {
         self.push_packed(u128::from_le_bytes(*first_bytes), usize::from(*text_length))
     }
 
-    /// Adds a whole number of up to four digits in decimal, as
-    /// [`PackedText::push_text`].
+    /// Adds a whole number of up to four digits in decimal, with its sign,
+    /// as [`PackedText::push_text`]. With no branch for the sign, which
+    /// numbers of both signs in turn would have guessed wrong.
     #[inline(always)]
     pub fn push_number(&mut self, whole_number: i64) -> bool {
-        let Ok(short_number @ 0..=9999) = u32::try_from(whole_number) else {
+        let Ok(number_size @ 0..=9999) = u32::try_from(whole_number.unsigned_abs()) else {
             return false;
         };
-        let (digit_bytes, digit_count) = pack_short_number(short_number);
-        self.push_packed(u128::from(u32::from_le_bytes(digit_bytes)), digit_count)
+        let (digit_bytes, digit_count) = pack_short_number(number_size);
+        let sign_count = usize::from(whole_number < 0);
+        let sign_byte = u64::from(b'-') * sign_count as u64;
+        let shown_bytes = u64::from(u32::from_le_bytes(digit_bytes)) << (8 * sign_count);
+        self.push_packed(
+            u128::from(shown_bytes | sign_byte),
+            digit_count + sign_count,
+        )
     }
 
     #[inline(always)]
@@ -439,6 +446,12 @@ impl PackedText {
         self.packed_bytes |= added_bytes << ((8 * self.text_length) & 127);
         self.text_length = new_length;
         true
+    }
+
+    /// The bytes, with 0 after the last one, and how many there are.
+    #[inline(always)]
+    pub fn read_bytes(self) -> ([u8; PackedText::MOST_BYTES], usize) {
+        (self.packed_bytes.to_le_bytes(), self.text_length)
     }
 
     /// The string as one of its own; `None` past a memory limit.
@@ -463,6 +476,42 @@ fn change_text_bytes(old_length: usize, new_length: usize) -> bool {
     #[cfg(test)]
     THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() + added_length));
     true
+}
+
+/// [`change_text_bytes`] for a short string written over where it is,
+/// whose new length is now the old one, now a byte more or less (a name
+/// made from a number of a few digits): which, the processor can't
+/// guess, so the bytes of the old string go back to the thread's spare
+/// ones and those of the new one are taken from them, in one step for
+/// all three.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn change_short_bytes(old_length: usize, new_length: usize) -> bool {
+    let change_spare = |spare_bytes: &SpareBytes| {
+        // Fewer spare bytes than the new string takes is a number far
+        // above two batches: one comparison for both ends.
+        let spare_count = (spare_bytes.0.get() + old_length as u64).wrapping_sub(new_length as u64);
+        if spare_count > 2 * SPARE_BATCH_SIZE {
+            return false;
+        }
+        spare_bytes.0.set(spare_count);
+        true
+    };
+    if !SPARE_TEXT_BYTES.try_with(change_spare).unwrap_or(false) {
+        return new_length == old_length || change_text_bytes(old_length, new_length);
+    }
+    #[cfg(test)]
+    THREAD_TEXT_BYTES.with(|thread_bytes| {
+        thread_bytes.set(thread_bytes.get() + new_length as u64 - old_length as u64);
+    });
+    true
+}
+
+/// [`change_text_bytes`], asked only when the length changes.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+fn change_short_bytes(old_length: usize, new_length: usize) -> bool {
+    new_length == old_length || change_text_bytes(old_length, new_length)
 }
 
 /// Copies a part of a string, most often a few bytes: those with no call,
@@ -580,17 +629,8 @@ impl TextValue {
         else {
             return false;
         };
-        let old_length = usize::from(*text_length);
-        if new_length > old_length {
-            let added_length = (new_length - old_length) as u64;
-            if !reserve_text_bytes(added_length) {
-                return false;
-            }
-            #[cfg(test)]
-            THREAD_TEXT_BYTES
-                .with(|thread_bytes| thread_bytes.set(thread_bytes.get() + added_length));
-        } else if new_length < old_length {
-            release_text_bytes((old_length - new_length) as u64);
+        if !change_short_bytes(usize::from(*text_length), new_length) {
+            return false;
         }
         // The bytes a short string doesn't use are 0.
         *inline_bytes = [0; SHORT_TEXT_SIZE];
@@ -633,6 +673,12 @@ impl TextValue {
         true
     }
 
+    /// Whether the string is a short one, kept in its block.
+    #[inline(always)]
+    pub fn is_short_text(&self) -> bool {
+        matches!(*self.0, TextBlock::ShortText { .. })
+    }
+
     /// Whether [`Self::replace_short`] may write over this string: a short
     /// one that nothing else uses.
     #[inline(always)]
@@ -652,7 +698,7 @@ impl TextValue {
             return false;
         };
         let (old_length, new_length) = (usize::from(*text_length), packed_text.text_length);
-        if new_length != old_length && !change_text_bytes(old_length, new_length) {
+        if !change_short_bytes(old_length, new_length) {
             return false;
         }
         if let Some((first_bytes, last_bytes)) =
@@ -679,7 +725,7 @@ impl TextValue {
                 inline_bytes,
             }) if new_length <= SHORT_TEXT_SIZE => {
                 let old_length = usize::from(*text_length);
-                if new_length != old_length && !change_text_bytes(old_length, new_length) {
+                if !change_short_bytes(old_length, new_length) {
                     return false;
                 }
                 if let Some(short_bytes) = gathered_text.text_bytes.first_chunk::<SHORT_TEXT_SIZE>()
@@ -769,12 +815,6 @@ impl TextValue {
             }
             _ => false,
         }
-    }
-
-    /// Where the string is in memory, as an array keeps it of a key.
-    #[inline(always)]
-    pub fn find_address(&self) -> u64 {
-        Rc::as_ptr(&self.0) as u64
     }
 
     /// Whether both are the same string in memory, so that copying one

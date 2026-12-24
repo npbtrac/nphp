@@ -3,6 +3,7 @@
 // Each epic adds its lines. Every number comes from rand(). include has
 // a script of its own: a file is slowest the first time, and a loop would
 // only show the times after it.
+const BASE_NUMBER = 7;
 $number_total = 0;
 $number_check = 0;
 $turn_count = 0;
@@ -20,6 +21,15 @@ $form_check = 0;
 $item_total = 0;
 $item_check = 0;
 $item_pair = [1, 2];
+$default_total = 0;
+$default_check = 0;
+$shifted_total = 0;
+$shifted_check = 0;
+if (!function_exists('shift_number')) {
+    function shift_number($given_number, $shift_size) {
+        return $given_number + $shift_size;
+    }
+}
 set_error_handler('take_notice');
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
@@ -134,6 +144,21 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $item_check += $form_kind + $form_kind + $item_number + $form_place - 1;
     $GLOBALS['item_total'] += $form_number;
     $item_check += $form_number;
+    // Epic 19: a default value used and not, arguments by name, to a
+    // function found by its name too, default values worked out when the
+    // call needs them, and a function declared inside an if.
+    $step_number = rand(1, 9);
+    $default_total += add_step($item_number) + add_step($item_number, $step_number);
+    $default_total += add_step(step_number: $form_kind, some_number: $step_number);
+    $default_check += 2 * $item_number + 2 * $step_number + $form_kind + 3;
+    $given_number = rand(-1000, 1000);
+    $shifted_total += shift_number($given_number, $step_number);
+    $shifted_check += $given_number + $step_number;
+    $step_name = $name_number ? 'add_numbers' : 'ADD_NUMBERS';
+    $default_total += $step_name(second_number: $item_number, first_number: $step_number);
+    $default_check += $item_number + $step_number;
+    $default_total += grow_sum($item_number);
+    $default_check += 2 * BASE_NUMBER + $item_number + 4;
 }
 
 function change_item($given_list, $new_number) {
@@ -143,6 +168,13 @@ function change_item($given_list, $new_number) {
 
 function add_numbers($first_number, $second_number) {
     return $first_number + $second_number;
+}
+function add_step($some_number, $step_number = 3) {
+    return $some_number + $step_number;
+}
+function grow_sum($some_number, $base_number = BASE_NUMBER * 2, $number_pair = [1, 2]) {
+    $number_pair[] = $some_number;
+    return $some_number + $base_number + $number_pair[0] + count($number_pair);
 }
 function count_down($call_number) {
     if ($call_number <= 0) {
@@ -174,6 +206,8 @@ echo $notice_total, ' ', $notice_check, "\n";
 echo $form_total, ' ', $form_check, "\n";
 echo $item_total, ' ', $item_check, "\n";
 echo count($kept_items), " 10\n";
+echo $default_total, ' ', $default_check, "\n";
+echo $shifted_total, ' ', $shifted_check, "\n";
 echo $turn_count;
 ?> <?php
 echo $turn_index;

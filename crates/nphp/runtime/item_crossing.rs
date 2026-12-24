@@ -67,6 +67,11 @@ pub fn create_key_text(text_value: &TextValue) -> Option<KeyText> {
     KeyText::create_text(text_value.find_bytes())
 }
 
+/// Whether a key of an array is a string of the interpreter's own.
+pub fn is_same_key(key_text: &KeyText, text_value: &TextValue) -> bool {
+    key_text.find_bytes() == text_value.find_bytes()
+}
+
 /// The string a key of an array is, as the interpreter's own.
 pub fn read_key_text(key_text: &KeyText) -> Option<TextValue> {
     TextValue::create_joined(key_text.find_bytes(), b"")

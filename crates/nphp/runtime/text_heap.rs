@@ -16,7 +16,7 @@
 //! is also built into nphp for its tests: it uses only `core`.
 
 pub use crate::native_layout::TEXT_HEADER_SIZE;
-use crate::native_layout::{HEAP_LISTS_SIZE, MAX_TEXT_TOTAL, STATIC_COUNT};
+use crate::native_layout::{HEAP_LISTS_SIZE, MAX_TEXT_TOTAL, STATIC_COUNT, TEXT_SIZE_OFFSET};
 
 /// The header of a string's block; its bytes follow.
 #[repr(C)]
@@ -29,9 +29,16 @@ pub struct TextBlock {
 }
 
 const _: () = assert!(core::mem::size_of::<TextBlock>() as u64 == TEXT_HEADER_SIZE);
+const _: () = assert!(core::mem::offset_of!(TextBlock, block_size) as u64 == TEXT_SIZE_OFFSET);
 /// The largest of the sizes that are 8 bytes apart, from 8 up.
 const LARGEST_STEP_SIZE: u64 = 128;
 const STEP_CLASS_COUNT: usize = (LARGEST_STEP_SIZE / 8) as usize;
+/// The largest block that is used again for any shorter string
+/// ([`reuse_text`]): a string of 8 bytes and one of 9 are blocks of two
+/// sizes, and a name made in a loop (`'label ' . $number`) is often now
+/// one, now the other. It costs 32 bytes at most for each string that
+/// was made again shorter where it was.
+pub const LARGEST_KEPT_SIZE: u64 = 64;
 /// The largest block with a list of its own: 1 MiB.
 pub const LARGEST_CLASS_SIZE: u64 = 1 << 20;
 const CLASS_COUNT: usize =
@@ -77,16 +84,11 @@ impl Default for HeapState {
 pub unsafe fn allocate_text(heap_state: &mut HeapState, text_length: u64) -> *mut TextBlock {
     // The memory limit (epic 16, story 5).
     #[cfg(nphp_runtime)]
-    if !crate::script_memory::check_memory(text_length) {
+    if !crate::script_memory::check_block_memory(text_length) {
         return core::ptr::null_mut();
     }
     // Safety: the caller's promise is the one allocate_block asks for.
-    let text_block = unsafe { allocate_block(heap_state, text_length) };
-    #[cfg(nphp_runtime)]
-    if !text_block.is_null() {
-        crate::script_memory::update_stack_limit();
-    }
-    text_block
+    unsafe { allocate_block(heap_state, text_length) }
 }
 
 /// As [`allocate_text`], with no look at the memory limit: for the
@@ -285,7 +287,8 @@ pub unsafe fn resize_block(text_block: *mut TextBlock, text_length: u64) -> *mut
 
 /// The block of a string that is let go of, for one of `text_length`
 /// bytes in its place: when nothing else uses it and it is the size a new
-/// one would be. Null, with nothing done, when it can't be.
+/// one would be, or of [`LARGEST_KEPT_SIZE`] bytes at most and large
+/// enough. Null, with nothing done, when it can't be.
 ///
 /// # Safety
 /// `heap_state` is the heap's only state, and `text_block` a live block
@@ -303,7 +306,7 @@ pub unsafe fn reuse_text(
         if (*text_block).reference_count != 1
             || needed_size > block_size
             || block_size > LARGEST_CLASS_SIZE
-            || needed_size <= block_size / 2
+            || (needed_size <= block_size / 2 && block_size > LARGEST_KEPT_SIZE)
         {
             return core::ptr::null_mut();
         }
@@ -312,20 +315,63 @@ pub unsafe fn reuse_text(
             return text_block;
         }
         // Longer or shorter than the string it replaces: hard for the
-        // processor to guess in a loop, so both are one way.
+        // processor to guess in a loop, so both are one way. The bytes
+        // are counted as a block's are when it is taken and given back:
+        // with one comparison each while the heap holds no more than
+        // was counted ahead.
         let added_length = text_length.saturating_sub(old_length);
         if added_length > MAX_TEXT_TOTAL - heap_state.live_bytes {
             return core::ptr::null_mut();
         }
         #[cfg(nphp_runtime)]
-        if !crate::script_memory::check_memory(added_length) && added_length > 0 {
+        if !crate::script_memory::check_block_memory(added_length) {
             return core::ptr::null_mut();
         }
         (*text_block).text_length = text_length;
         heap_state.live_bytes = heap_state.live_bytes - old_length + text_length;
         #[cfg(nphp_runtime)]
-        crate::script_memory::update_stack_limit();
+        crate::script_memory::lower_block_memory();
         text_block
+    }
+}
+
+/// [`reuse_text`] for a string nothing else uses, in a block of
+/// [`LARGEST_KEPT_SIZE`] bytes at most: the same steps whether the new
+/// string is as long as the old one or not, which a processor can't
+/// guess for names made from numbers of a few digits. The bytes are
+/// counted when they are no more than was counted ahead, and the bytes
+/// counted ahead stay as they are (a few bytes less don't bring them
+/// down; the next block given back does). `false`, with nothing done,
+/// for anything else: [`reuse_text`] may still give the block.
+///
+/// # Safety
+/// `heap_state` is the heap's only state, and `text_block` a live block
+/// that nothing else uses, whose bytes the caller no longer needs when
+/// this is `true`.
+#[inline(always)]
+pub unsafe fn resize_kept_text(
+    heap_state: &mut HeapState,
+    text_block: *mut TextBlock,
+    text_length: u64,
+) -> bool {
+    // Safety: the caller gives a live block.
+    unsafe {
+        let block_size = (*text_block).block_size;
+        if block_size > LARGEST_KEPT_SIZE || TEXT_HEADER_SIZE + text_length > block_size {
+            return false;
+        }
+        // The block holds the old string, so the heap holds its bytes.
+        let held_bytes = heap_state.live_bytes - (*text_block).text_length + text_length;
+        if held_bytes > MAX_TEXT_TOTAL {
+            return false;
+        }
+        #[cfg(nphp_runtime)]
+        if !crate::script_memory::check_counted_bytes(held_bytes) {
+            return false;
+        }
+        (*text_block).text_length = text_length;
+        heap_state.live_bytes = held_bytes;
+        true
     }
 }
 
@@ -371,7 +417,7 @@ pub unsafe fn release_text(heap_state: &mut HeapState, text_block: *mut TextBloc
         }
         heap_state.live_bytes -= (*text_block).text_length;
         #[cfg(nphp_runtime)]
-        crate::script_memory::update_stack_limit();
+        crate::script_memory::lower_block_memory();
         let block_size = (*text_block).block_size;
         give_block(heap_state, text_block as *mut u8, block_size);
     }
@@ -561,21 +607,39 @@ mod text_heap_tests {
     }
 
     /// A block is used again only for a string that would get one of its
-    /// size, and only when nothing else uses it; the bytes are counted.
+    /// size, or a shorter one when it is of 64 bytes, and only when
+    /// nothing else uses it; the bytes are counted.
     #[test]
     fn reuses_blocks_of_the_same_size() {
         let mut heap_state = HeapState::default();
         // Safety (here and below): a heap of the test's own.
         let text_block = unsafe { allocate_text(&mut heap_state, 40) };
-        for text_length in [40, 9, 30, 10] {
+        for text_length in [40, 9, 30, 8, 0, 10] {
             let reused_block = unsafe { reuse_text(&mut heap_state, text_block, text_length) };
             assert_eq!(reused_block, text_block, "{text_length}");
             assert_eq!(unsafe { (*text_block).text_length }, text_length);
             assert_eq!(heap_state.live_bytes, text_length);
         }
-        for text_length in [0, 8, 41, 100_000] {
+        for text_length in [41, 100_000] {
             assert!(unsafe { reuse_text(&mut heap_state, text_block, text_length) }.is_null());
         }
+        for text_length in [3, 40, 40, 0, 12] {
+            assert!(unsafe { resize_kept_text(&mut heap_state, text_block, text_length) });
+            assert_eq!(unsafe { (*text_block).text_length }, text_length);
+            assert_eq!(heap_state.live_bytes, text_length);
+        }
+        assert!(!unsafe { resize_kept_text(&mut heap_state, text_block, 41) });
+        assert!(unsafe { resize_kept_text(&mut heap_state, text_block, 10) });
+        let long_block = unsafe { allocate_text(&mut heap_state, 100) };
+        assert!(!unsafe { resize_kept_text(&mut heap_state, long_block, 100) });
+        for text_length in [0, 8, 40, 105] {
+            assert!(unsafe { reuse_text(&mut heap_state, long_block, text_length) }.is_null());
+        }
+        assert_eq!(
+            unsafe { reuse_text(&mut heap_state, long_block, 41) },
+            long_block
+        );
+        unsafe { release_text(&mut heap_state, long_block) };
         unsafe { retain_text(text_block) };
         assert!(unsafe { reuse_text(&mut heap_state, text_block, 10) }.is_null());
         assert_eq!(heap_state.live_bytes, 10);
