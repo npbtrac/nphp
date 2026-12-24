@@ -24,11 +24,12 @@ use crate::value_cells::{
     STOP_PLACE_MARK, ValueCell, keep_notices, release_value, view_cell, write_stop, write_text,
 };
 use crate::value_rules::{
-    CallFailure, NumberValue, ValueBuffer, ValueView, format_integer, write_lossy_text,
+    CallFailure, NumberValue, ValueBuffer, ValueView, find_given_name, format_integer,
+    write_lossy_text,
 };
 use crate::value_types::{
     CallPlace, CallRule, RefusedValue, StrictRule, TypeOutcome, TypeSet, convert_typed_value,
-    PlainConversion, find_given_name, find_plain_conversion, write_type_refusal,
+    PlainConversion, find_plain_conversion, write_type_refusal,
 };
 
 /// The head of a check's record, and of that of a call with too few

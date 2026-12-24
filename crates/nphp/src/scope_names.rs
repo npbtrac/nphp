@@ -109,10 +109,13 @@ impl ScopeNames {
         if !self.slot_map.is_empty() {
             self.slot_map.insert(variable_name, variable_slot as u32);
         } else if self.own_names.len() >= MAPPED_NAME_COUNT {
-            self.slot_map = (self.shared_count as u32..)
-                .zip(&self.own_names)
-                .map(|(own_slot, own_name)| (Rc::clone(own_name), own_slot))
-                .collect();
+            // `extend`, not `collect`: in the runtime's piece a collected
+            // map brings a sort of its own kind of pair with it.
+            self.slot_map.extend(
+                (self.shared_count as u32..)
+                    .zip(&self.own_names)
+                    .map(|(own_slot, own_name)| (Rc::clone(own_name), own_slot)),
+            );
         }
         variable_slot
     }
@@ -322,10 +325,13 @@ impl<Value> NamedItems<Value> {
                 value_items,
                 ..
             } => {
-                let mut value_map: NameMap<Box<[u8]>, Value> = core::mem::take(name_items)
-                    .into_iter()
-                    .zip(core::mem::take(value_items))
-                    .collect();
+                // `extend`, not `collect`, as in `NameList`.
+                let mut value_map: NameMap<Box<[u8]>, Value> = NameMap::default();
+                value_map.extend(
+                    core::mem::take(name_items)
+                        .into_iter()
+                        .zip(core::mem::take(value_items)),
+                );
                 value_map.insert(name_bytes, item_value);
                 *self = NamedItems::ManyItems(value_map);
             }

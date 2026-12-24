@@ -383,6 +383,9 @@ pub enum OperationFailure {
     /// A function's argument of a type it doesn't take: where it is
     /// given, the type it takes, and the type it got.
     UnsupportedArgument(ArgumentSpot, &'static str, &'static str),
+    /// A value written in the script, or worked out, given where a function
+    /// takes a variable by reference.
+    ValueByReference(ArgumentSpot),
     /// `$text['x']`: a string that isn't a whole number.
     UnsupportedOffset,
     /// `$text[0] = ''`.
@@ -423,7 +426,8 @@ impl OperationFailure {
             OperationFailure::UnsupportedOffset
             | OperationFailure::ArrayAsKey(_)
             | OperationFailure::ArrayStep(_) => Some(ThrownClass::TypeError),
-            OperationFailure::EmptyOffsetText
+            OperationFailure::ValueByReference(_)
+            | OperationFailure::EmptyOffsetText
             | OperationFailure::RefusedOffset(_)
             | OperationFailure::ScalarContainer
             | OperationFailure::NextKeyTaken
@@ -468,6 +472,10 @@ impl OperationFailure {
                 }
                 write!(message_writer, ", {value_type} given")
             }
+            OperationFailure::ValueByReference(argument_spot) => {
+                argument_spot.write_start(message_writer)?;
+                message_writer.write_str(" could not be passed by reference")
+            }
             OperationFailure::UnsupportedOffset => {
                 message_writer.write_str("Cannot access offset of type string on string")
             }
@@ -483,6 +491,9 @@ impl OperationFailure {
                     }
                     OffsetRefusal::InsideOffset => "Cannot use string offset as an array",
                     OffsetRefusal::UnsetOffset => "Cannot unset string offsets",
+                    OffsetRefusal::ReferenceOffset => {
+                        "Cannot create references to/from string offsets"
+                    }
                 })
             }
             OperationFailure::ScalarContainer => {
@@ -667,6 +678,8 @@ pub enum OffsetRefusal {
     InsideOffset = 3,
     /// `unset($text[0])`
     UnsetOffset = 4,
+    /// `next($text[0])`
+    ReferenceOffset = 5,
 }
 
 impl OffsetRefusal {
@@ -678,6 +691,7 @@ impl OffsetRefusal {
             1 => OffsetRefusal::StepOffset,
             2 => OffsetRefusal::CombineOffset,
             4 => OffsetRefusal::UnsetOffset,
+            5 => OffsetRefusal::ReferenceOffset,
             _ => OffsetRefusal::InsideOffset,
         }
     }
@@ -936,6 +950,16 @@ impl ArgumentSpot {
     }
 }
 
+/// The name of a value's type where PHP says what it was given: `true` and
+/// `false` have their own.
+pub fn find_given_name(value_view: ValueView<'_>) -> &'static str {
+    match value_view {
+        ValueView::BooleanValue(true) => "true",
+        ValueView::BooleanValue(false) => "false",
+        _ => find_type_name(value_view),
+    }
+}
+
 /// A value's type, as PHP names it in messages.
 pub fn find_type_name(value_view: ValueView<'_>) -> &'static str {
     match value_view {
@@ -946,6 +970,18 @@ pub fn find_type_name(value_view: ValueView<'_>) -> &'static str {
         ValueView::TextBytes(_) => "string",
         ValueView::ArrayItems(_) => "array",
     }
+}
+
+/// PHP's warning for a `foreach` over a value that is no array.
+pub fn write_walk_warning(
+    value_view: ValueView<'_>,
+    message_writer: &mut impl Write,
+) -> core::fmt::Result {
+    let type_name = find_given_name(value_view);
+    write!(
+        message_writer,
+        "foreach() argument must be of type array|object, {type_name} given"
+    )
 }
 
 /// `left <operator> right`. What PHP warns about goes in `notice_list`.
@@ -3132,6 +3168,104 @@ pub const DIE_FUNCTION: i64 = -33;
 pub const COUNT_FUNCTION: i64 = -34;
 /// `sizeof`, the same as `count`.
 pub const SIZE_FUNCTION: i64 = -35;
+pub const CURRENT_FUNCTION: i64 = -36;
+/// `pos`, the same as `current`.
+pub const POSITION_FUNCTION: i64 = -37;
+pub const KEY_FUNCTION: i64 = -38;
+pub const NEXT_FUNCTION: i64 = -39;
+pub const PREVIOUS_FUNCTION: i64 = -40;
+pub const RESET_FUNCTION: i64 = -41;
+pub const END_FUNCTION: i64 = -42;
+
+/// What a function does with an array's own pointer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PointerUse {
+    /// `current`.
+    ReadValue = 0,
+    /// `pos`.
+    ReadPosition = 1,
+    /// `key`.
+    ReadKey = 2,
+    /// `next`.
+    MoveNext = 3,
+    /// `prev`.
+    MovePrevious = 4,
+    /// `reset`.
+    MoveFirst = 5,
+    /// `end`.
+    MoveLast = 6,
+}
+
+impl PointerUse {
+    /// What the function of a number does; `None` for the others.
+    pub fn find_use(function_number: i64) -> Option<PointerUse> {
+        Some(match function_number {
+            CURRENT_FUNCTION => PointerUse::ReadValue,
+            POSITION_FUNCTION => PointerUse::ReadPosition,
+            KEY_FUNCTION => PointerUse::ReadKey,
+            NEXT_FUNCTION => PointerUse::MoveNext,
+            PREVIOUS_FUNCTION => PointerUse::MovePrevious,
+            RESET_FUNCTION => PointerUse::MoveFirst,
+            END_FUNCTION => PointerUse::MoveLast,
+            _ => return None,
+        })
+    }
+
+    /// The use of a number, as compiled code gives it.
+    #[cfg_attr(not(nphp_runtime), allow(dead_code))]
+    pub fn find_number(use_number: u8) -> Option<PointerUse> {
+        PointerUse::find_use(CURRENT_FUNCTION - i64::from(use_number))
+    }
+
+    /// The function's number: the uses are in the order of theirs.
+    pub fn find_function(self) -> i64 {
+        CURRENT_FUNCTION - self as i64
+    }
+
+    /// Whether the pointer goes to another element: PHP takes the array by
+    /// reference then.
+    pub fn is_moving(self) -> bool {
+        self as u8 >= PointerUse::MoveNext as u8
+    }
+
+    /// Where PHP says something is wrong with what it is given.
+    pub fn find_spot(self) -> ArgumentSpot {
+        ArgumentSpot {
+            function_name: find_own_name(self.find_function()).unwrap_or("?"),
+            argument_number: 1,
+            parameter_name: "array",
+        }
+    }
+
+    /// PHP's TypeError for a value that is no array.
+    pub fn refuse_value(self, value_view: ValueView<'_>) -> OperationFailure {
+        OperationFailure::UnsupportedArgument(
+            self.find_spot(),
+            "array",
+            find_given_name(value_view),
+        )
+    }
+
+    /// PHP's warning when `call_user_func` gives an array to a function
+    /// that takes it by reference.
+    pub fn write_value_warning(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        self.find_spot().write_start(message_writer)?;
+        message_writer.write_str(" must be passed by reference, value given")
+    }
+
+    /// A call of one that moves the pointer by a name in a variable: PHP
+    /// gives it the variable itself there too, which nphp can't yet.
+    pub fn refuse_dynamic_call(self) -> FunctionFailure<'static> {
+        FunctionFailure::MissingForm(match self {
+            PointerUse::MovePrevious => "prev() called by a name in a variable",
+            PointerUse::MoveFirst => "reset() called by a name in a variable",
+            PointerUse::MoveLast => "end() called by a name in a variable",
+            _ => "next() called by a name in a variable",
+        })
+    }
+}
+
 /// Not a function: what compiler mode's runtime gives back once it has
 /// worked out what a call of one of nphp's own functions gives.
 #[allow(dead_code)]
@@ -3144,7 +3278,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 33] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 40] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3178,6 +3312,13 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 33] = [
     ("die", DIE_FUNCTION),
     ("count", COUNT_FUNCTION),
     ("sizeof", SIZE_FUNCTION),
+    ("current", CURRENT_FUNCTION),
+    ("pos", POSITION_FUNCTION),
+    ("key", KEY_FUNCTION),
+    ("next", NEXT_FUNCTION),
+    ("prev", PREVIOUS_FUNCTION),
+    ("reset", RESET_FUNCTION),
+    ("end", END_FUNCTION),
 ];
 
 /// A parameter of one of nphp's own functions, as PHP names it.
@@ -4548,7 +4689,7 @@ pub fn refuse_own_argument<'value>(
             return Err(OperationFailure::UnsupportedArgument(
                 argument_spot,
                 type_name,
-                crate::value_types::find_given_name(find_argument(argument_index)),
+                find_given_name(find_argument(argument_index)),
             ));
         }
         if find_argument(argument_index) == ValueView::NullValue
@@ -4611,7 +4752,7 @@ pub fn count_items(
             OperationFailure::UnsupportedArgument(
                 create_spot(1, "value"),
                 "Countable|array",
-                crate::value_types::find_given_name(counted_view),
+                find_given_name(counted_view),
             ),
         ));
     };
@@ -4642,6 +4783,11 @@ pub fn check_own_count(
     argument_count: u32,
 ) -> Result<(), FunctionFailure<'static>> {
     match function_number {
+        END_FUNCTION..=CURRENT_FUNCTION if argument_count != 1 => Err(FunctionFailure::WrongCount(
+            find_own_name(function_number).unwrap_or("?"),
+            "exactly 1 argument",
+            argument_count,
+        )),
         RAND_FUNCTION if argument_count == 0 => {
             Err(FunctionFailure::MissingForm("rand() with no values"))
         }

@@ -189,6 +189,11 @@ const _: () = assert!(
     NUMBER_HINTS_FIELD + 2 * NUMBER_HINT_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
 );
 const _: () = assert!(NUMBER_HINTS_FIELD.is_multiple_of(4));
+/// In the shape of a `foreach` whose turns the runtime runs at once
+/// (`nphp_walk_turns`): its body adds the key, not the value.
+pub const WALK_ADDS_KEY: u64 = 1 << 16;
+/// In that shape: its counter is stepped down, not up.
+pub const WALK_STEPS_DOWN: u64 = 1 << 17;
 /// Up to how many bytes of strings and arrays the memory limit and the
 /// stack's limit were last looked at for (`script_memory.rs`, since
 /// improvement 18.2): 0 when each block is to be looked at.

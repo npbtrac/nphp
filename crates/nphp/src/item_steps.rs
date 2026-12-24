@@ -8,15 +8,19 @@ use super::{PartOperand, RunInstruction, ScriptValue, TextValue, pack_known_part
 use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, hash_array_key};
 use crate::array_items::{ItemValue, KeyText, create_text_key, find_hash_seed};
 #[cfg(not(nphp_runtime))]
-use crate::array_items::{create_item, create_key_text, read_item, take_item};
+use crate::array_items::{
+    create_item, create_key_text, is_same_key, read_item, read_key_text, take_item,
+};
 use crate::array_paths::PathAction;
 #[cfg(nphp_runtime)]
-use crate::item_crossing::{create_item, create_key_text, read_item, take_item};
+use crate::item_crossing::{
+    create_item, create_key_text, is_same_key, read_item, read_key_text, take_item,
+};
 use crate::script_bytecode::{CodeInstruction, NO_RESULT_SLOT, StoredOperand, ValueOperand};
 use crate::script_program::ScriptConstant;
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, NumberValue, OffsetReadKind, StepDirection, ValueView,
-    compute_plain_numbers, find_text_key,
+    ArithmeticOperator, CastKind, NumberValue, OffsetReadKind, PointerUse, StepDirection,
+    ValueView, compute_plain_numbers, find_text_key,
 };
 
 /// The interpreter's values: its variables and temporaries, and the
@@ -664,6 +668,8 @@ fn change_own_path<KeyStep>(
         PathAction::RemoveItem => {
             current_array.is_unshared() && last_key.remove_item(current_array)
         }
+        // An array's own pointer is moved the long way.
+        PathAction::MovePointer(_) => false,
         PathAction::ComputeNumber(_) | PathAction::StepValue { .. } => {
             let source_view = match path_action {
                 PathAction::ComputeNumber(_) if stored_operand != StoredOperand::NO_VALUE => {
@@ -1358,6 +1364,457 @@ pub(super) fn count_slot_items(
     true
 }
 
+/// `target = next(<array>)` and the others ([`CodeInstruction::UsePointer`]):
+/// `false`, with nothing done, for a value that is no array, and past a
+/// memory limit.
+#[inline(always)]
+fn use_array_pointer(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    (target_slot, source_operand, is_moved): (u32, ValueOperand, bool),
+    pointer_use: PointerUse,
+) -> bool {
+    if let ValueOperand::SlotValue(array_slot) = source_operand
+        && !is_moved
+        && let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get_mut(array_slot as usize)
+        && let Some(item_place) = array_value.move_pointer_quickly(pointer_use)
+    {
+        let array_view = array_value.find_view();
+        // A value that is there is read, and a key that is no string.
+        let pointed_value = if pointer_use != PointerUse::ReadKey {
+            give_found_item(
+                array_view.find_place_value(item_place),
+                OffsetReadKind::PlainRead,
+            )
+        } else if array_view.is_list() {
+            Some(Ok(item_place as i64))
+        } else {
+            None
+        };
+        if let Some(pointed_value) = pointed_value {
+            write_found_item(slot_cells, target_slot, pointed_value);
+            return true;
+        }
+    }
+    if pointer_use.is_moving() {
+        let ValueOperand::SlotValue(array_slot) = source_operand else {
+            return false;
+        };
+        let ScriptValue::ArrayItems(array_value) = &mut slot_cells[array_slot as usize] else {
+            return false;
+        };
+        if array_value.move_pointer(pointer_use).is_err() {
+            return false;
+        }
+    }
+    let Some(array_value) = find_container(slot_cells, constant_values, source_operand) else {
+        return false;
+    };
+    let Some(pointed_value) = read_pointed_value(array_value.find_view(), pointer_use) else {
+        return false;
+    };
+    write_found_item(slot_cells, target_slot, pointed_value);
+    if let ValueOperand::SlotValue(source_slot) = source_operand
+        && is_moved
+    {
+        slot_cells[source_slot as usize] = ScriptValue::NoValue;
+    }
+    true
+}
+
+/// [`use_array_pointer`] of a variable, which keeps its array.
+#[inline(never)]
+pub(super) fn use_slot_pointer(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, source_slot]: [u16; 2],
+    pointer_use: PointerUse,
+) -> bool {
+    let source_operand = ValueOperand::SlotValue(u32::from(source_slot));
+    use_array_pointer(
+        slot_cells,
+        &[],
+        (u32::from(target_slot), source_operand, false),
+        pointer_use,
+    )
+}
+
+/// What `current`, `key` and the others give of an array, by where its
+/// pointer is: `false`, or `null` for its key, past the end.
+pub(super) fn read_pointed_value(
+    array_view: ArrayView<'_>,
+    pointer_use: PointerUse,
+) -> Option<Result<i64, ScriptValue>> {
+    let Some(item_place) = array_view.find_pointed_place() else {
+        return Some(Err(match pointer_use {
+            PointerUse::ReadKey => ScriptValue::NullValue,
+            _ => ScriptValue::BooleanValue(false),
+        }));
+    };
+    if pointer_use == PointerUse::ReadKey {
+        return read_place_key(array_view, item_place);
+    }
+    give_found_item(
+        array_view.find_place_value(item_place),
+        OffsetReadKind::PlainRead,
+    )
+}
+
+/// The key at a place that has a value; `None` past a memory limit.
+#[inline(always)]
+fn read_place_key(
+    array_view: ArrayView<'_>,
+    item_place: usize,
+) -> Option<Result<i64, ScriptValue>> {
+    match array_view.find_place_text(item_place) {
+        Some(key_text) => Some(Err(ScriptValue::TextString(read_key_text(key_text)?))),
+        None => match array_view.find_place_key(item_place) {
+            ArrayKey::WholeNumber(key_number) => Some(Ok(key_number)),
+            ArrayKey::TextKey(_) => None,
+        },
+    }
+}
+
+/// The next turn of a `foreach` ([`RunInstruction::WalkNext`]): whether
+/// there is one, whose value and key are then in their slots; `None` past
+/// a memory limit.
+#[inline(never)]
+pub(super) fn walk_to_next(
+    slot_cells: &mut [ScriptValue],
+    [list_slot, value_slot, key_slot]: [u32; 3],
+) -> Option<bool> {
+    let list_index = list_slot as usize;
+    let (Some(ScriptValue::ArrayItems(array_value)), Some(&ScriptValue::IntegerNumber(next_place))) =
+        (slot_cells.get(list_index), slot_cells.get(list_index + 1))
+    else {
+        return Some(false);
+    };
+    let Some((item_place, item_value, place_key)) = array_value
+        .find_view()
+        .find_walked_place(next_place as usize)
+    else {
+        return Some(false);
+    };
+    let found_value = match item_value.read_whole() {
+        Some(found_number) => Ok(found_number),
+        None => Err(read_item(item_value)?),
+    };
+    // The value, then the key: with one variable for both, it is the key.
+    if key_slot == NO_RESULT_SLOT {
+        write_found_item(slot_cells, value_slot, found_value);
+    } else {
+        let found_key = match place_key {
+            Ok(key_number) => Ok(key_number),
+            Err(key_text) => Err(ScriptValue::TextString(read_key_text(key_text)?)),
+        };
+        write_found_item(slot_cells, value_slot, found_value);
+        write_found_item(slot_cells, key_slot, found_key);
+    }
+    slot_cells[list_index + 1] = ScriptValue::IntegerNumber(item_place as i64 + 1);
+    Some(true)
+}
+
+/// Whether a key of an array is identical to a string or a whole number:
+/// a string is no whole number.
+#[inline(always)]
+fn is_compared_key(place_key: Result<i64, &KeyText>, compared_value: &ScriptValue) -> bool {
+    match (place_key, compared_value) {
+        (Ok(key_number), &ScriptValue::IntegerNumber(compared_number)) => {
+            key_number == compared_number
+        }
+        (Err(key_text), ScriptValue::TextString(compared_text)) => {
+            is_same_key(key_text, compared_text)
+        }
+        _ => false,
+    }
+}
+
+/// What [`walk_to_compared`] found.
+pub(super) enum ComparedWalk {
+    /// No element is left.
+    NoneLeft,
+    /// An element whose key is the string.
+    SameKey,
+    /// An element with another key.
+    OtherKey,
+}
+
+/// The next turn of a `foreach` whose first step compares the key with a
+/// string written in the script (`if ($key === '<string>')`): the walk as
+/// [`walk_to_next`] does it, and whether the key is that string. With
+/// `ends_walk`, the step after the loop lets go of the walked array, and
+/// with no element left that is done here. `None`, with nothing done, for
+/// what the steps do apart.
+#[inline(never)]
+pub(super) fn walk_to_compared(
+    slot_cells: &mut [ScriptValue],
+    [list_slot, value_slot, key_slot]: [u16; 3],
+    compared_value: &ScriptValue,
+    ends_walk: bool,
+) -> Option<ComparedWalk> {
+    let (list_index, value_index, key_index) = (
+        usize::from(list_slot),
+        usize::from(value_slot),
+        usize::from(key_slot),
+    );
+    let (Some(ScriptValue::ArrayItems(array_value)), Some(&ScriptValue::IntegerNumber(next_place))) =
+        (slot_cells.get(list_index), slot_cells.get(list_index + 1))
+    else {
+        return None;
+    };
+    if value_index.max(key_index) >= slot_cells.len()
+        || !matches!(
+            compared_value,
+            ScriptValue::TextString(_) | ScriptValue::IntegerNumber(_)
+        )
+    {
+        return None;
+    }
+    let Some((item_place, item_value, place_key)) = array_value
+        .find_view()
+        .find_walked_place(next_place as usize)
+    else {
+        if ends_walk {
+            slot_cells[list_index] = ScriptValue::NoValue;
+        }
+        return Some(ComparedWalk::NoneLeft);
+    };
+    // All of it is read before any of it is written: the value first,
+    // then the key, as PHP writes them.
+    let is_same = is_compared_key(place_key, compared_value);
+    let walked_value = read_walked_value(item_value)?;
+    let walked_key = read_walked_key(place_key)?;
+    write_walked_number(&mut slot_cells[list_index + 1], item_place as i64 + 1);
+    write_walked_value(&mut slot_cells[value_index], walked_value);
+    write_walked_value(&mut slot_cells[key_index], walked_key);
+    Some(if is_same {
+        ComparedWalk::SameKey
+    } else {
+        ComparedWalk::OtherKey
+    })
+}
+
+/// The value of an element a `foreach` walked to, for its variable: a
+/// whole number, or (`Err`) any other value.
+#[inline(always)]
+fn read_walked_value(item_value: &ItemValue) -> Option<Result<i64, ScriptValue>> {
+    Some(match item_value.read_whole() {
+        Some(found_number) => Ok(found_number),
+        None => Err(read_item(item_value)?),
+    })
+}
+
+/// The key of an element a `foreach` walked to, for its variable.
+#[inline(always)]
+fn read_walked_key(place_key: Result<i64, &KeyText>) -> Option<Result<i64, ScriptValue>> {
+    Some(match place_key {
+        Ok(key_number) => Ok(key_number),
+        Err(key_text) => Err(ScriptValue::TextString(read_key_text(key_text)?)),
+    })
+}
+
+/// Writes what a `foreach` walked to in its variable.
+#[inline(always)]
+fn write_walked_value(slot_cell: &mut ScriptValue, walked_value: Result<i64, ScriptValue>) {
+    match walked_value {
+        Ok(whole_number) => write_walked_number(slot_cell, whole_number),
+        Err(other_value) => *slot_cell = other_value,
+    }
+}
+
+/// Writes a whole number in a slot, which most often holds one.
+#[inline(always)]
+fn write_walked_number(slot_cell: &mut ScriptValue, whole_number: i64) {
+    match slot_cell {
+        ScriptValue::IntegerNumber(held_number) => *held_number = whole_number,
+        slot_cell => *slot_cell = ScriptValue::IntegerNumber(whole_number),
+    }
+}
+
+/// [`walk_to_compared`] for a turn that is `$total += $value` and nothing
+/// else when the key is another: such turns run here, one after the
+/// other, for as long as each value is a whole number and the total stays
+/// one, with no variable written for them but the total. It stops at the
+/// first element of any other kind, walked to as `walk_to_compared` does
+/// it, and past the last one; the value and the key are then those of the
+/// last element there was, as the turns' own steps leave them. The total
+/// is another variable than the value and the key.
+#[inline(never)]
+pub(super) fn walk_added_run(
+    slot_cells: &mut [ScriptValue],
+    [list_slot, value_slot, key_slot, total_slot]: [u16; 4],
+    compared_value: &ScriptValue,
+    ends_walk: bool,
+) -> Option<ComparedWalk> {
+    let (list_index, value_index, key_index, total_index) = (
+        usize::from(list_slot),
+        usize::from(value_slot),
+        usize::from(key_slot),
+        usize::from(total_slot),
+    );
+    let (
+        Some(ScriptValue::ArrayItems(array_value)),
+        Some(&ScriptValue::IntegerNumber(next_place)),
+        Some(&ScriptValue::IntegerNumber(first_total)),
+    ) = (
+        slot_cells.get(list_index),
+        slot_cells.get(list_index + 1),
+        slot_cells.get(total_index),
+    )
+    else {
+        return None;
+    };
+    if value_index.max(key_index) >= slot_cells.len()
+        || total_slot == value_slot
+        || total_slot == key_slot
+        || !matches!(
+            compared_value,
+            ScriptValue::TextString(_) | ScriptValue::IntegerNumber(_)
+        )
+    {
+        return None;
+    }
+    let array_view = array_value.find_view();
+    let mut walk_place = next_place as usize;
+    let mut total_number = first_total;
+    // The last element added here: its variables are written at the end.
+    let mut added_item = None;
+    let stopped_item = loop {
+        let Some((item_place, item_value, place_key)) = array_view.find_walked_place(walk_place)
+        else {
+            break None;
+        };
+        let is_same = is_compared_key(place_key, compared_value);
+        if !is_same
+            && let Some(item_number) = item_value.read_whole()
+            && let Some(new_total) = total_number.checked_add(item_number)
+        {
+            total_number = new_total;
+            added_item = Some((item_number, place_key));
+            walk_place = item_place + 1;
+            continue;
+        }
+        break Some((item_place, item_value, place_key, is_same));
+    };
+    // All of it is read before any of it is written.
+    let (walked_pair, compared_walk) = match stopped_item {
+        None => (
+            match added_item {
+                Some((item_number, place_key)) => {
+                    Some((Ok(item_number), read_walked_key(place_key)?))
+                }
+                None => None,
+            },
+            ComparedWalk::NoneLeft,
+        ),
+        Some((item_place, item_value, place_key, is_same)) => {
+            walk_place = item_place + 1;
+            (
+                Some((read_walked_value(item_value)?, read_walked_key(place_key)?)),
+                if is_same {
+                    ComparedWalk::SameKey
+                } else {
+                    ComparedWalk::OtherKey
+                },
+            )
+        }
+    };
+    write_walked_number(&mut slot_cells[total_index], total_number);
+    write_walked_number(&mut slot_cells[list_index + 1], walk_place as i64);
+    if let Some((walked_value, walked_key)) = walked_pair {
+        write_walked_value(&mut slot_cells[value_index], walked_value);
+        write_walked_value(&mut slot_cells[key_index], walked_key);
+    }
+    if ends_walk && matches!(compared_walk, ComparedWalk::NoneLeft) {
+        slot_cells[list_index] = ScriptValue::NoValue;
+    }
+    Some(compared_walk)
+}
+
+/// A whole `foreach ($source as $key => $value)` whose turn is
+/// `if ($key === <compared>) { break; } $total += $value;` and nothing
+/// else, where every value before that key is a whole number and the
+/// total stays one: all its turns, with no array kept for the walk. The
+/// slots are left as the loop's own steps leave them: the total, the
+/// place after the last element walked to (after `list_slot`, which holds
+/// no value once the loop has ended), and the value and the key of that
+/// element. `None`, with nothing done, for anything else, which those
+/// steps do.
+#[inline(never)]
+pub(super) fn walk_whole_run(
+    slot_cells: &mut [ScriptValue],
+    [source_slot, list_slot, value_slot, key_slot, total_slot]: [u16; 5],
+    compared_value: &ScriptValue,
+) -> Option<ComparedWalk> {
+    let (list_index, value_index, key_index, total_index) = (
+        usize::from(list_slot),
+        usize::from(value_slot),
+        usize::from(key_slot),
+        usize::from(total_slot),
+    );
+    let (
+        Some(ScriptValue::ArrayItems(array_value)),
+        Some(&ScriptValue::IntegerNumber(first_total)),
+    ) = (
+        slot_cells.get(usize::from(source_slot)),
+        slot_cells.get(total_index),
+    )
+    else {
+        return None;
+    };
+    if value_index.max(key_index).max(list_index + 1) >= slot_cells.len()
+        || !matches!(
+            compared_value,
+            ScriptValue::TextString(_) | ScriptValue::IntegerNumber(_)
+        )
+    {
+        return None;
+    }
+    let array_view = array_value.find_view();
+    let mut walk_place = 0;
+    let mut total_number = first_total;
+    // The last element added: its variables are written at the end.
+    let mut added_item = None;
+    let stopped_item = loop {
+        let Some((item_place, item_value, place_key)) = array_view.find_walked_place(walk_place)
+        else {
+            break None;
+        };
+        walk_place = item_place + 1;
+        if is_compared_key(place_key, compared_value) {
+            break Some((item_value, place_key));
+        }
+        let item_number = item_value.read_whole()?;
+        total_number = total_number.checked_add(item_number)?;
+        added_item = Some((item_number, place_key));
+    };
+    // All of it is read before any of it is written.
+    let (walked_pair, compared_walk) = match stopped_item {
+        None => (
+            match added_item {
+                Some((item_number, place_key)) => {
+                    Some((Ok(item_number), read_walked_key(place_key)?))
+                }
+                None => None,
+            },
+            ComparedWalk::NoneLeft,
+        ),
+        Some((item_value, place_key)) => (
+            Some((read_walked_value(item_value)?, read_walked_key(place_key)?)),
+            ComparedWalk::SameKey,
+        ),
+    };
+    write_walked_number(&mut slot_cells[total_index], total_number);
+    if !matches!(slot_cells[list_index], ScriptValue::NoValue) {
+        slot_cells[list_index] = ScriptValue::NoValue;
+    }
+    write_walked_number(&mut slot_cells[list_index + 1], walk_place as i64);
+    if let Some((walked_value, walked_key)) = walked_pair {
+        write_walked_value(&mut slot_cells[value_index], walked_value);
+        write_walked_value(&mut slot_cells[key_index], walked_key);
+    }
+    Some(compared_walk)
+}
+
 /// `target = (array) $source` of a whole number, a float or a boolean,
 /// where the target holds a list nothing else uses, as a loop that casts
 /// on each turn leaves it: that list is written again, with no block
@@ -1552,6 +2009,38 @@ pub(super) fn run_item_quickly(
                 target_slot,
                 (source_operand, is_moved),
             ),
+            CodeInstruction::UsePointer {
+                target_slot,
+                source_operand,
+                pointer_use,
+                is_moved,
+            } => use_array_pointer(
+                slot_cells,
+                constant_values,
+                (target_slot, source_operand, is_moved),
+                pointer_use,
+            ),
+            CodeInstruction::StartWalk {
+                list_slot,
+                source_operand,
+                is_moved,
+            } => {
+                let array_value = match source_operand {
+                    ValueOperand::SlotValue(source_slot) if is_moved => {
+                        let source_cell = &mut slot_cells[source_slot as usize];
+                        if !matches!(source_cell, ScriptValue::ArrayItems(_)) {
+                            return None;
+                        }
+                        core::mem::replace(source_cell, ScriptValue::NoValue)
+                    }
+                    _ => ScriptValue::ArrayItems(
+                        find_container(slot_cells, constant_values, source_operand)?.clone(),
+                    ),
+                };
+                slot_cells[list_slot as usize] = array_value;
+                slot_cells[list_slot as usize + 1] = ScriptValue::IntegerNumber(0);
+                true
+            }
             // `(array)` of a number or a string: a list of it.
             CodeInstruction::CastValue {
                 cast_kind: CastKind::ArrayItems,
@@ -2400,7 +2889,9 @@ fn change_item_quickly(
             }
             return Some(ScriptValue::NullValue);
         }
-        PathAction::StoreValue | PathAction::RemoveItem => return None,
+        PathAction::StoreValue | PathAction::RemoveItem | PathAction::MovePointer(_) => {
+            return None;
+        }
     };
     let new_item = ItemValue::create_number(new_number);
     let result_value = match (takes_result, gives_old) {

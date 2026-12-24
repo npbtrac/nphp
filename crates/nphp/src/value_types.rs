@@ -248,16 +248,6 @@ impl TypeSet {
     }
 }
 
-/// A value's type as PHP names it when a check refuses it: `true` and
-/// `false` by themselves.
-pub fn find_given_name(value_view: ValueView<'_>) -> &'static str {
-    match value_view {
-        ValueView::BooleanValue(true) => "true",
-        ValueView::BooleanValue(false) => "false",
-        other_view => crate::value_rules::find_type_name(other_view),
-    }
-}
-
 /// Whose rules a check of a type follows for a value of another type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
