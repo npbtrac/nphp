@@ -27,7 +27,8 @@ mod native_server;
 
 use crate::array_blocks::{
     ARRAY_HEADER_SIZE, ARRAY_KIND, ArrayKey, ArrayView, ELEMENT_COUNT_OFFSET, LIST_FORM,
-    NEXT_KEY_OFFSET, UNCOUNTED_USES, WRITTEN_FORM, WRITTEN_SEED, hash_array_key, is_text_hash,
+    MOST_REFILLED_VALUES, NEXT_KEY_OFFSET, UNCOUNTED_USES, WRITTEN_FORM, WRITTEN_SEED,
+    hash_array_key, is_text_hash,
 };
 use crate::array_items::create_table_index;
 use crate::native_layout::{
@@ -109,15 +110,16 @@ use native_runtime_symbols::{
     NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
     NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
     NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS,
-    NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
-    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
-    NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
-    NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
-    NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
-    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
-    NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
-    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
-    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS,
+    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS,
+    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
+    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
+    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS,
+    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
+    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
+    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The most values past a function's parameters its frame keeps.
@@ -3399,12 +3401,20 @@ impl NativeCompiler<'_> {
                 (cast_kind, target_slot, source_operand),
                 operand_lines[0],
             ),
-            CodeInstruction::UnsetSlot { variable_slot } => {
+            CodeInstruction::UnsetSlot {
+                variable_slot,
+                keeps_room,
+            } => {
                 const _: () = assert!(UNSET_TAG == 0);
+                let done_label = self.code_assembler.create_label();
+                if keeps_room {
+                    self.emit_list_refill(variable_slot, None, done_label);
+                }
                 self.code_assembler.emit_load_constant(RAX_REGISTER, 0);
                 self.emit_release_check(variable_slot, RAX_REGISTER);
                 self.code_assembler
                     .emit_store_memory(find_tag_field(self.slot_base, variable_slot), RAX_REGISTER);
+                self.code_assembler.place_label(done_label);
             }
             CodeInstruction::UnsetByName {
                 name_operand,
@@ -6599,25 +6609,22 @@ impl NativeCompiler<'_> {
                         .emit_store_tag(find_tag_field(self.slot_base, target_slot), value_tag);
                     return;
                 }
-                // `$list = []`: a list of the variable's own keeps its
-                // room (`nphp_empty_list`).
+                // `$list = []` and `$list = [1, 2]`: a list of the
+                // variable's own keeps its room.
                 let done_label = self.code_assembler.create_label();
-                if Self::is_empty_array(bytecode_program, source_operand)
+                if let ValueOperand::ConstantItem(constant_index) = source_operand
+                    && let Some(script_constant @ ScriptConstant::ArrayItems(array_value)) =
+                        bytecode_program.constant_items.get(constant_index as usize)
+                    && array_value.find_view().is_list()
+                    && array_value.find_view().count_places() <= MOST_REFILLED_VALUES as usize
                     && !self.is_text_free(target_slot)
                 {
-                    let copy_label = self.code_assembler.create_label();
-                    let assembler = &mut self.code_assembler;
-                    assembler
-                        .emit_compare_byte(find_tag_field(self.slot_base, target_slot), ARRAY_TAG);
-                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, copy_label);
-                    assembler.emit_load_effective(
-                        RDI_REGISTER,
-                        find_cell_field(self.slot_base, target_slot),
+                    let written_cell = self.find_constant_cell(script_constant);
+                    self.emit_list_refill(
+                        target_slot,
+                        Some((array_value, written_cell)),
+                        done_label,
                     );
-                    assembler.emit_call_address(NPHP_EMPTY_LIST_ADDRESS);
-                    assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
-                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
-                    assembler.place_label(copy_label);
                 }
                 // A string or an array the program never frees.
                 self.emit_operand_address(
@@ -6645,18 +6652,6 @@ impl NativeCompiler<'_> {
                 assembler.place_label(done_label);
             }
         }
-    }
-
-    /// Whether an operand is `[]`, written in the script.
-    fn is_empty_array(bytecode_program: &BytecodeProgram, value_operand: ValueOperand) -> bool {
-        let ValueOperand::ConstantItem(constant_index) = value_operand else {
-            return false;
-        };
-        matches!(
-            bytecode_program.constant_items.get(constant_index as usize),
-            Some(ScriptConstant::ArrayItems(array_value))
-                if array_value.find_view().count_places() == 0
-        )
     }
 
     /// Before the copy of an array written in the script (rax its block,
@@ -9014,6 +9009,13 @@ impl NativeCompiler<'_> {
         self.add_constant(&(function_name.len() as u32).to_le_bytes());
         self.add_constant(&(parameter_items.len() as u32).to_le_bytes());
         self.add_constant(&(caller_part.len() as u32).to_le_bytes());
+        // The call of call_user_func that made it: how many values it gave,
+        // plus 1; 0 for none.
+        let user_count = inline_call
+            .user_call
+            .as_ref()
+            .map_or(0, |user_call| user_call.value_items.len() as u64 + 1);
+        self.add_constant(&user_count.to_le_bytes());
         for (parameter_kind, parameter_value, is_linked) in parameter_items {
             self.add_constant(&parameter_kind.to_le_bytes());
             if is_linked {
@@ -9024,6 +9026,15 @@ impl NativeCompiler<'_> {
         }
         self.add_constant(function_name.as_bytes());
         self.add_constant(caller_part.as_bytes());
+        if let Some(user_call) = &inline_call.user_call {
+            self.add_constant(&(user_call.callback_name.len() as u32).to_le_bytes());
+            self.add_constant(&user_call.callback_name);
+            for (parameter_index, argument_name) in &user_call.value_items {
+                self.add_constant(&parameter_index.to_le_bytes());
+                self.add_constant(&(argument_name.len() as u32).to_le_bytes());
+                self.add_constant(argument_name.as_bytes());
+            }
+        }
         inline_offset
     }
 
@@ -9564,7 +9575,7 @@ fn find_condition_code(comparison_operator: ComparisonOperator) -> u8 {
 
 /// The temporary slots of a block's frame that never hold a string or
 /// an array, by index: every instruction that writes one, in every block
-/// of that frame, gives a number or `true` or `false` (`+`, a
+/// of that frame, gives a number or `true` or `false` (`+` of a number, a
 /// comparison, `!`, `rand()`, `count()`, `(int)`), and none may write
 /// any slot.
 fn find_text_free_slots(bytecode_program: &BytecodeProgram, block_index: usize) -> Vec<bool> {
@@ -9614,7 +9625,71 @@ fn find_text_free_slots(bytecode_program: &BytecodeProgram, block_index: usize) 
             text_free_items[slot_index as usize] = false;
         }
     }
-    text_free_items
+    // What arithmetic gives depends on its values, which may be what
+    // other arithmetic gave: again until nothing changes.
+    for _ in 0..MAX_NUMBER_PASSES {
+        let mut has_change = false;
+        for code_block in bytecode_program
+            .block_items
+            .iter()
+            .filter(|code_block| code_block.frame_index == frame_index)
+        {
+            for &code_instruction in &code_block.instruction_items {
+                if let CodeInstruction::ArithmeticValue { target_slot, .. } = code_instruction
+                    && text_free_items.get(target_slot as usize) == Some(&true)
+                    && !gives_only_numbers(bytecode_program, code_instruction, &text_free_items)
+                {
+                    text_free_items[target_slot as usize] = false;
+                    has_change = true;
+                }
+            }
+        }
+        if !has_change {
+            return text_free_items;
+        }
+    }
+    Vec::new()
+}
+
+/// How many times [`find_text_free_slots`] looks at a frame's arithmetic,
+/// at most: each time for the values one more step gives.
+const MAX_NUMBER_PASSES: usize = 8;
+
+/// Whether arithmetic gives a number whatever its values are: `+` of two
+/// arrays is an array, and `&`, `|`, `^` of two strings and `~` of one a
+/// string. `text_free_items` are the slots known to hold neither.
+fn gives_only_numbers(
+    bytecode_program: &BytecodeProgram,
+    code_instruction: CodeInstruction,
+    text_free_items: &[bool],
+) -> bool {
+    let CodeInstruction::ArithmeticValue {
+        arithmetic_operator,
+        left_operand,
+        right_operand,
+        ..
+    } = code_instruction
+    else {
+        return false;
+    };
+    let is_plain = |value_operand: ValueOperand| match value_operand {
+        ValueOperand::ConstantValue(_) => true,
+        ValueOperand::SlotValue(slot_index) => {
+            text_free_items.get(slot_index as usize) == Some(&true)
+        }
+        ValueOperand::ConstantItem(constant_index) => !matches!(
+            bytecode_program.constant_items.get(constant_index as usize),
+            None | Some(ScriptConstant::TextBytes(_) | ScriptConstant::ArrayItems(_))
+        ),
+    };
+    match arithmetic_operator {
+        ArithmeticOperator::AddOperator
+        | ArithmeticOperator::BitAndOperator
+        | ArithmeticOperator::BitOrOperator
+        | ArithmeticOperator::BitXorOperator => is_plain(left_operand) || is_plain(right_operand),
+        ArithmeticOperator::BitNotOperator => is_plain(left_operand),
+        _ => true,
+    }
 }
 
 /// The temporary slots of a block's frame that every instruction writing
@@ -9747,7 +9822,6 @@ fn list_read_slots(
         } => (Some(parameter_slot), find_slot(default_operand), None),
         CodeInstruction::StartDefault { parameter_slot, .. }
         | CodeInstruction::KeepDefault { parameter_slot, .. } => (Some(parameter_slot), None, None),
-        CodeInstruction::JumpUnlessArray { checked_slot, .. } => (Some(checked_slot), None, None),
         CodeInstruction::PrintText { .. }
         | CodeInstruction::JumpUnlessDeclared { .. }
         | CodeInstruction::CheckDeclared { .. }
@@ -9902,9 +9976,13 @@ fn list_read_slots(
             ..
         } => (Some(target_slot), find_slot(source_operand), None),
         CodeInstruction::MoveValue { source_slot, .. } => (Some(source_slot), None, None),
-        CodeInstruction::UnsetSlot { variable_slot }
+        CodeInstruction::UnsetSlot { variable_slot, .. }
         | CodeInstruction::StepSlot { variable_slot, .. }
         | CodeInstruction::StepInto { variable_slot, .. }
+        | CodeInstruction::JumpUnlessArray {
+            checked_slot: variable_slot,
+            ..
+        }
         | CodeInstruction::JumpIfPresent {
             checked_slot: variable_slot,
             ..

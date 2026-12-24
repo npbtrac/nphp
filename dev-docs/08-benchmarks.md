@@ -70,6 +70,16 @@ other programs running (a browser, an editor), against PHP 8.5.14 run as
 | `script-epic-18.php` | 1,937 ms, 17,044 KiB | 1,932 ms (**99.7%**), 2,507 KiB (14.7%) | 1,014 ms (**52.4%**), 460 KiB (2.7%) |
 | `script-overall.php` | 4,990 ms, 17,208 KiB | 2,098 ms (42.0%), 2,675 KiB (15.5%) | 918 ms (18.4%), 531 KiB (3.1%) |
 
+`script-epic-19.php` is not in the table: it was measured in a cloud
+container, not on the i5-10400. With PHP 8.5.13 there it takes 273 ms
+interpreted, 39.1% of PHP's 699 ms, and 106 ms compiled (15.1%), with
+2,484 KiB (10.6%) and 393 KiB (1.7%) of memory: below every limit
+(`php_comparison_test`, 3 rounds, Dec 24, 2026, after story 1 of epic
+19). The table's row of `script-overall.php` is from before epic 19's
+lines were in it. In that container the script met every limit too, but
+PHP needs four times as long there for the scripts that print in each
+turn, so their shares there say little.
+
 The table's row of `script-epic-18.php` is as story 2 of epic 18 left
 it, on the i5-10400: over both its time limits. Improvements 18.1
 (#231) and 18.2 (#240) were measured on another machine (the Xeon, see

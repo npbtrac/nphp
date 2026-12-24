@@ -173,7 +173,7 @@ fn find_slot_effect(
         CodeInstruction::CallNamed { target_slot, .. } => vec![target_slot],
         CodeInstruction::FillParameter { parameter_slot, .. }
         | CodeInstruction::StartDefault { parameter_slot, .. } => vec![parameter_slot],
-        CodeInstruction::UnsetSlot { variable_slot }
+        CodeInstruction::UnsetSlot { variable_slot, .. }
         | CodeInstruction::StepSlot { variable_slot, .. } => vec![variable_slot],
         CodeInstruction::SilenceStart { saved_slot } => vec![saved_slot],
         CodeInstruction::StepInto {
