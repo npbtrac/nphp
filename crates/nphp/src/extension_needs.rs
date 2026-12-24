@@ -32,13 +32,18 @@ pub struct ExtensionNeeds {
 
 impl ExtensionNeeds {
     /// The extensions a compiled program carries, in the order of
-    /// [`EXTENSION_ITEMS`].
-    pub fn list_carried(&self) -> Vec<usize> {
+    /// [`EXTENSION_ITEMS`], and whether the script names it: the code of
+    /// one it only could name is made ready to run the first time it does.
+    pub fn list_carried(&self) -> Vec<(usize, bool)> {
         (0..EXTENSION_ITEMS.len())
-            .filter(|extension_index| {
-                let extension_facts = &EXTENSION_ITEMS[*extension_index];
+            .map(|extension_index| {
+                let is_named = self.named_extensions.contains(&extension_index);
+                (extension_index, is_named)
+            })
+            .filter(|&(extension_index, is_named)| {
+                let extension_facts = &EXTENSION_ITEMS[extension_index];
                 self.runs_other_code
-                    || self.named_extensions.contains(extension_index)
+                    || is_named
                     || self.finds_functions && extension_facts.function_count > 0
                     || self.finds_settings && extension_facts.setting_count > 0
                     || self.finds_constants && !extension_facts.constant_items.is_empty()

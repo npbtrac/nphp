@@ -496,7 +496,7 @@ impl EvalHost for CompiledHost {
     fn take_host_messages(&mut self) -> Vec<(i64, String)> {
         let mut message_items = Vec::new();
         take_pending_messages(|error_level, message_bytes| {
-            message_items.push((error_level, String::from_utf8_lossy(message_bytes).into_owned()));
+            message_items.push((error_level, read_text(message_bytes)));
         });
         message_items
     }
@@ -528,6 +528,12 @@ fn create_spot_record(call_path: &str, call_line: u32) -> Vec<u64> {
     record_words
 }
 
+#[cold]
+#[inline(never)]
+fn read_text(text_bytes: &[u8]) -> String {
+    String::from_utf8_lossy(text_bytes).into_owned()
+}
+
 /// The error a function of an extension left at [`MESSAGE_ADDRESS`]
 /// (`runtime/stop_reports.rs` reads one the same way), for the code from
 /// `eval` that called it.
@@ -542,7 +548,6 @@ fn read_extension_failure(message_length: u64) -> InstructionFailure {
     };
     let (&stop_kind, mut message_rest) =
         message_bytes.split_first().unwrap_or((&OWN_LIMIT_KIND, &[]));
-    let read_text = |text_bytes: &[u8]| String::from_utf8_lossy(text_bytes).into_owned();
     if stop_kind == OWN_LIMIT_KIND {
         return InstructionFailure::DescribedFailure(read_text(message_rest));
     }

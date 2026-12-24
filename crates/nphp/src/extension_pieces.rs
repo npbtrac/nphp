@@ -55,6 +55,17 @@ pub struct CarriedExtension {
     pub place_address: u64,
     /// The numbers of its functions in calls by name start here.
     pub first_number: u32,
+    /// The byte of the program's memory that says whether its code can be
+    /// run, for one the script doesn't name: that code is mapped only to
+    /// be read, which holds no memory, until something of it is found.
+    pub open_address: Option<u32>,
+}
+
+impl CarriedExtension {
+    /// Whether it has a setting or a constant.
+    pub fn has_named_values(&self) -> bool {
+        self.extension_facts.setting_count > 0 || !self.extension_facts.constant_items.is_empty()
+    }
 }
 
 /// The extensions a program carries.
@@ -64,19 +75,27 @@ pub struct CarriedExtensions {
 }
 
 impl CarriedExtensions {
-    /// Those of these indexes, with their places from `first_place` on and
-    /// their functions' numbers after the script's.
+    /// The bytes of the program's memory `extension_count` of them have.
+    pub fn count_data_bytes(extension_count: usize) -> u64 {
+        (u64::from(EXTENSION_PLACE_SIZE) + 1) * extension_count as u64
+    }
+
+    /// Those of these indexes, which the script names or could name, with
+    /// their places from `first_place` on (then a byte for each) and their
+    /// functions' numbers after the script's.
     pub fn create_items(
-        extension_indexes: &[usize],
+        extension_indexes: &[(usize, bool)],
         first_place: u64,
         first_number: u32,
     ) -> CarriedExtensions {
         let mut next_number = first_number;
+        let open_start =
+            first_place + u64::from(EXTENSION_PLACE_SIZE) * extension_indexes.len() as u64;
         CarriedExtensions {
             carried_items: extension_indexes
                 .iter()
                 .enumerate()
-                .map(|(carried_index, &extension_index)| {
+                .map(|(carried_index, &(extension_index, is_named))| {
                     let extension_facts = &EXTENSION_ITEMS[extension_index];
                     let first_number = next_number;
                     next_number += extension_facts.function_count as u32;
@@ -86,6 +105,8 @@ impl CarriedExtensions {
                         place_address: first_place
                             + u64::from(EXTENSION_PLACE_SIZE) * carried_index as u64,
                         first_number,
+                        open_address: (!is_named)
+                            .then_some((open_start + carried_index as u64) as u32),
                     }
                 })
                 .collect(),

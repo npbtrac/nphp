@@ -478,6 +478,44 @@ fn carries_needed_extensions() {
     }
 }
 
+/// The code of an extension a program could name only when it runs is
+/// mapped to be read, which holds no memory, until something of it is
+/// found: a function, a setting or a constant.
+#[test]
+fn opens_found_extensions() {
+    let nphp_path = find_tested_nphp();
+    for (found_text, opened_count) in [
+        ("$n = 'str'; echo function_exists($n . 'len') ? 1 : 0;", 0),
+        ("$n = 'twin'; $f = $n . '_abs'; echo $f(-1);", 1),
+        ("$n = 'probe'; echo ini_get($n . '.separator');", 1),
+        ("$n = 'PROBE'; echo constant($n . '_MOST_TIMES');", 1),
+        ("eval('echo twin_abs(-1), probe_repeat(1);');", 2),
+    ] {
+        let test_folder = TestFolder::create_folder("opened");
+        // The pieces of the extensions are at 0x38000000 and above.
+        test_folder.write_file(
+            "main.php",
+            &format!("<?php\neval('');\n{found_text}\necho \"\\n\";\n$m = '/maps'; include '/proc/self' . $m;\n"),
+        );
+        let (program_path, _) = test_folder.compile_script(nphp_path, "main.php");
+        let output_bytes = test_folder.run_program(&program_path, &[]).stdout;
+        let output_text = String::from_utf8_lossy(&output_bytes);
+        let count_maps = |access_text: &str| {
+            output_text
+                .lines()
+                .filter(|map_line| map_line.starts_with("38") && map_line.contains(access_text))
+                .count()
+        };
+        assert_eq!(
+            count_maps(" r-xp "),
+            opened_count,
+            "{found_text}\n{output_text}"
+        );
+        assert!(count_maps(" r--p ") >= 3, "{output_text}");
+        assert_eq!(count_maps(" rw"), 0, "{output_text}");
+    }
+}
+
 /// A setting of an extension from the command line, an ini file and the
 /// compiler's options, as one of nphp's own.
 #[test]

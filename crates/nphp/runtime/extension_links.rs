@@ -90,7 +90,7 @@ pub fn read_extension_constant(constant_name: &[u8]) -> Option<ValueView<'static
 }
 
 /// The table nphp writes in the program's constant data; a link for each
-/// extension follows it. The rest is 0 in a program none of whose
+/// extension with a setting or a constant follows it. The rest is 0 in a program none of whose
 /// extensions calls the script.
 #[repr(C)]
 pub struct ExtensionTable {

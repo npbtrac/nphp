@@ -416,7 +416,7 @@ unsafe fn fill_own_defaults(
     }
     // Safety: as above, and the cells have values now.
     unsafe {
-        refuse_extra_names((own_name, place_cells, argument_count), (left_values, rest_count), |argument_name| {
+        refuse_extra_names((own_name, place_cells, argument_count), (left_values, rest_count), &|argument_name| {
             find_own_place(function_number, argument_name)
         })
     }
@@ -442,7 +442,7 @@ unsafe fn check_table_call(
                 refuse_extra_names(
                     (function_name, place_cells, argument_count),
                     (left_values, rest_count),
-                    |argument_name| find_parameter_place(function_table, function_number, argument_name),
+                    &|argument_name| find_parameter_place(function_table, function_number, argument_name),
                 )
             }
             _ => check_required_arguments(function_table, function_number, place_cells, argument_count as u64),
@@ -456,10 +456,12 @@ unsafe fn check_table_call(
 /// # Safety
 /// The function's values are in the `argument_count` cells at
 /// `place_cells`; the call has a cell with a value for each name.
+#[cold]
+#[inline(never)]
 unsafe fn refuse_extra_names(
     (function_name, place_cells, argument_count): (&'static str, *mut ValueCell, usize),
     (left_values, rest_count): (&LeftValues, usize),
-    find_place: impl Fn(&[u8]) -> Option<ParameterPlace>,
+    find_place: &dyn Fn(&[u8]) -> Option<ParameterPlace>,
 ) -> u64 {
     if rest_count == 0 {
         return 0;

@@ -31,7 +31,7 @@ use crate::array_blocks::{
     WRITTEN_SEED, hash_array_key, is_text_hash,
 };
 use crate::array_items::create_table_index;
-use crate::extension_pieces::{CarriedExtension, CarriedExtensions};
+use crate::extension_pieces::{CarriedExtension, CarriedExtensions, CompiledPiece};
 use crate::extension_registry::{FunctionIndex, find_lower_function};
 use crate::native_layout::{
     ARRAY_TAG, BUILT_IN_MEMORY_LIMIT, CALL_RULE_FIELD, CALL_TRACE_SIZE, CELL_SIZE, CELL_TAG_OFFSET,
@@ -775,6 +775,7 @@ const SIGACTION_SYSCALL: i64 = 13;
 const EXIT_GROUP_SYSCALL: i64 = 231;
 const GETRANDOM_SYSCALL: i64 = 318;
 const MMAP_SYSCALL: i64 = 9;
+const MPROTECT_SYSCALL: i64 = 10;
 const EINTR_ERROR: i32 = -4;
 const EPIPE_ERROR: i32 = -32;
 const SIGPIPE_SIGNAL: i64 = 13;
@@ -866,11 +867,9 @@ pub fn compile_native_program(
     // Then what each extension the program carries has.
     let carried_indexes = bytecode_program.extension_needs.list_carried();
     let extension_field = data_size.next_multiple_of(8);
-    let data_size = match carried_indexes.len() as u64 {
+    let data_size = match carried_indexes.len() {
         0 => data_size,
-        carried_count => {
-            extension_field + u64::from(crate::native_layout::EXTENSION_PLACE_SIZE) * carried_count
-        }
+        carried_count => extension_field + CarriedExtensions::count_data_bytes(carried_count),
     };
     // A function's frame is on the stack: far smaller than it.
     let is_frame_too_large = bytecode_program.frame_items.iter().any(|frame_layout| {
@@ -964,6 +963,7 @@ pub fn compile_native_program(
             script_program.function_items.len() as u32,
         ),
         extension_table_offset: 0,
+        late_ask_items: Vec::new(),
         static_text_map: HashMap::new(),
         place_table: create_place_table(&bytecode_program.place_path_items, site_root),
         start_settings: create_start_fields(start_settings),
@@ -1034,6 +1034,7 @@ pub fn compile_native_program(
         native_compiler.emit_eval_routines(&bytecode_program);
     }
     native_compiler.fill_extension_table(&bytecode_program);
+    native_compiler.emit_late_asks();
     native_compiler.emit_error_stubs();
     let NativeCompiler {
         carried_extensions,
@@ -1045,6 +1046,8 @@ pub fn compile_native_program(
         eval_labels,
         trace_entry_items,
         trace_link_offset,
+        late_ask_items,
+        extension_table_offset,
         ..
     } = native_compiler;
     // The constant data starts on 16 bytes, for its records.
@@ -1067,6 +1070,7 @@ pub fn compile_native_program(
     let trace_labels: Vec<CodeLabel> = trace_entry_items
         .iter()
         .map(|&(return_label, _, _)| return_label)
+        .chain(late_ask_items.iter().map(|&(ask_label, _)| ask_label))
         .collect();
     let (mut code_bytes, return_addresses) =
         code_assembler.finish_with_labels(code_address, constant_address, &trace_labels);
@@ -1089,6 +1093,11 @@ pub fn compile_native_program(
             constant_bytes[entry_offset + 8 * value_index..entry_offset + 8 * value_index + 8]
                 .copy_from_slice(&entry_value.to_le_bytes());
         }
+    }
+    let ask_addresses = &return_addresses[trace_entry_items.len()..];
+    for (&(_, word_offset), ask_address) in late_ask_items.iter().zip(ask_addresses) {
+        let word_start = (extension_table_offset + word_offset) as usize;
+        constant_bytes[word_start..word_start + 8].copy_from_slice(&ask_address.to_le_bytes());
     }
     let link_range = trace_link_offset as usize..trace_link_offset as usize + 8;
     constant_bytes[link_range]
@@ -1331,6 +1340,10 @@ struct NativeCompiler<'program> {
     carried_extensions: CarriedExtensions,
     /// Where the table of them is ([`Self::emit_extension_link`]).
     extension_table_offset: u32,
+    /// For each extension whose code isn't open when the program starts,
+    /// the routine that opens it and asks it ([`Self::emit_late_asks`]), and
+    /// where the table has its address.
+    late_ask_items: Vec<(CodeLabel, u32)>,
     /// Whether each call by name keeps whose rules it follows
     /// ([`Self::emit_call_rule`]).
     keeps_call_rule: bool,
@@ -5583,11 +5596,15 @@ impl NativeCompiler<'_> {
             let next_label = self.code_assembler.create_label();
             let extension_facts = carried_extension.extension_facts;
             let first_number = carried_extension.first_number;
-            if carried_index + 1 < carried_extensions.carried_items.len() {
+            let is_last = carried_index + 1 == carried_extensions.carried_items.len();
+            if !is_last {
                 let end_number = first_number + extension_facts.function_count as u32;
                 let assembler = &mut self.code_assembler;
                 assembler.emit_compare_constant(RAX_REGISTER, end_number as i32);
                 assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, next_label);
+            }
+            if let Some(open_address) = carried_extension.open_address {
+                self.emit_piece_opening(carried_extension.compiled_piece, open_address);
             }
             for function_index in 0..extension_facts.function_count {
                 let function_facts = crate::extension_registry::find_entry(
@@ -5615,6 +5632,68 @@ impl NativeCompiler<'_> {
             self.code_assembler.place_label(next_label);
         }
         self.carried_extensions = carried_extensions;
+    }
+
+    /// Makes the code of an extension's piece one that can be run, the first
+    /// time something of it is used: every register but r11 stays as it is.
+    /// Linux refuses only when it has no memory left for its own records;
+    /// the program ends then.
+    fn emit_piece_opening(&mut self, compiled_piece: &CompiledPiece, open_address: u32) {
+        let (_, piece_code) = compiled_piece.split_parts();
+        let assembler = &mut self.code_assembler;
+        let open_label = assembler.create_label();
+        let done_label = assembler.create_label();
+        assembler.emit_bytes(&[0x80, 0x3C, 0x25]); // cmp byte [address], 0
+        assembler.emit_bytes(&open_address.to_le_bytes());
+        assembler.emit_bytes(&[0]);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
+        // push rax, rdi, rsi, rdx, rcx, r8, r9
+        assembler.emit_bytes(&[0x50, 0x57, 0x56, 0x52, 0x51, 0x41, 0x50, 0x41, 0x51]);
+        assembler.emit_load_constant(RAX_REGISTER, MPROTECT_SYSCALL);
+        assembler.emit_load_constant(RDI_REGISTER, compiled_piece.code_address as i64);
+        assembler.emit_load_constant(RSI_REGISTER, piece_code.len() as i64);
+        assembler.emit_load_constant(RDX_REGISTER, 0b101); // to read and to run
+        assembler.emit_syscall();
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, open_label);
+        assembler.emit_load_constant(RDI_REGISTER, FAILURE_EXIT_CODE);
+        assembler.emit_load_constant(RAX_REGISTER, EXIT_GROUP_SYSCALL);
+        assembler.emit_syscall();
+        assembler.place_label(open_label);
+        assembler.emit_bytes(&[0xC6, 0x04, 0x25]); // mov byte [address], 1
+        assembler.emit_bytes(&open_address.to_le_bytes());
+        assembler.emit_bytes(&[1]);
+        assembler.emit_bytes(&[0x41, 0x59, 0x41, 0x58, 0x59, 0x5A, 0x5E, 0x5F, 0x58]);
+        assembler.place_label(done_label);
+    }
+
+    /// The routines through which the runtime asks a piece that isn't open
+    /// for a setting or a constant (`nphp_ask_extension`).
+    fn emit_late_asks(&mut self) {
+        let late_labels: Vec<CodeLabel> = self
+            .late_ask_items
+            .iter()
+            .map(|&(ask_label, _)| ask_label)
+            .collect();
+        let late_pieces: Vec<(&'static CompiledPiece, u32)> = self
+            .carried_extensions
+            .carried_items
+            .iter()
+            .filter(|carried_extension| carried_extension.has_named_values())
+            .filter_map(|carried_extension| {
+                Some((
+                    carried_extension.compiled_piece,
+                    carried_extension.open_address?,
+                ))
+            })
+            .collect();
+        for (ask_label, (compiled_piece, open_address)) in late_labels.into_iter().zip(late_pieces)
+        {
+            self.code_assembler.place_label(ask_label);
+            self.emit_piece_opening(compiled_piece, open_address);
+            self.code_assembler
+                .emit_jump_address(compiled_piece.ask_address);
+        }
     }
 
     /// One entrance; `traced_call` is the name of a function that calls
@@ -5834,15 +5913,27 @@ impl NativeCompiler<'_> {
             return;
         }
         self.align_constants();
+        // One with no setting and no constant is never asked for one.
+        let asked_items: Vec<&CarriedExtension> = self
+            .carried_extensions
+            .carried_items
+            .iter()
+            .filter(|carried_extension| carried_extension.has_named_values())
+            .collect();
         let mut table_words = vec![
-            self.carried_extensions.carried_items.len() as u64,
+            asked_items.len() as u64,
             self.script_program.function_items.len() as u64,
             0,
             0,
             0,
             0,
         ];
-        for carried_extension in &self.carried_extensions.carried_items {
+        for carried_extension in asked_items {
+            if carried_extension.open_address.is_some() {
+                let ask_label = self.code_assembler.create_label();
+                let word_offset = 8 * table_words.len() as u32;
+                self.late_ask_items.push((ask_label, word_offset));
+            }
             table_words.push(carried_extension.compiled_piece.ask_address);
             table_words.push(carried_extension.place_address);
         }
@@ -11493,7 +11584,10 @@ fn write_elf_file(
                     (
                         code_bytes,
                         compiled_piece.code_address,
-                        READ_FLAG | RUN_FLAG,
+                        match carried_extension.open_address {
+                            Some(_) => READ_FLAG,
+                            None => READ_FLAG | RUN_FLAG,
+                        },
                     ),
                 ]
             }),
