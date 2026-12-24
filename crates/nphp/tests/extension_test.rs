@@ -911,7 +911,7 @@ fn check_counted_memory(nphp_path: &Path, probed_calls: &ProbedCalls) -> Vec<Str
         let script_text = format!(
             "{CHECK_HEAD}
 ini_set('memory_limit', '48M');
-function show_memory() {{ echo \"\\ncounted: \", memory_get_peak_usage(), \"\\n\"; include '/proc/self/status'; }}
+function show_memory() {{ echo \"\\ncounted: \", memory_get_peak_usage(), \"\\n\"; $name = '/status'; include '/proc/self' . $name; }}
 register_shutdown_function('show_memory');
 $large_text = 'x';
 for ($turn = 0; $turn < 20; $turn++) {{ $large_text = $large_text . $large_text; }}

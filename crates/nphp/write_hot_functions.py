@@ -15,6 +15,10 @@ keeps every function's offset, works out the pads again from the sizes
 in that build, and writes the file. hot_functions_test checks a release
 build against the file.
 
+A function of nphp has another symbol once nphp gets a dependency (an
+extension) or an `impl` before its own: the script finds it again by the
+rest of its symbol.
+
 A few functions are kept on fewer than 16 bytes: as a pad, one takes
 less room than its size says, though it starts on 16 bytes by chance
 where the build has it now. A pad of the list that the build starts
@@ -24,6 +28,7 @@ takes it again, so that writing the list a few times settles.
 """
 
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -50,6 +55,27 @@ def read_symbol_items(binary_path):
 
 
 AVOID_MARK = "# avoid "
+
+
+def create_name_key(symbol_name):
+    """A symbol without what changes with nphp's dependencies and with
+    the `impl`s before its own: the number of nphp's crate, the numbers of
+    the `impl`s, and the places in the symbol other parts point at."""
+    crate_key = re.sub(r"Cs[0-9A-Za-z]+_4nphp", "Cs_4nphp", symbol_name)
+    return re.sub(r"(Ms|Xs|B)[0-9A-Za-z]*_", r"\1_", crate_key)
+
+
+def find_new_name(symbol_items, symbol_name):
+    """The name in this build of a function of the list."""
+    if symbol_name in symbol_items or "4nphp" not in symbol_name:
+        return symbol_name
+    name_key = create_name_key(symbol_name)
+    found_names = [
+        found_name for found_name in symbol_items if create_name_key(found_name) == name_key
+    ]
+    if len(found_names) > 1:
+        sys.exit(f"{symbol_name} could be any of {found_names}")
+    return found_names[0] if found_names else symbol_name
 
 
 def find_stray_pads(symbol_items, list_lines):
@@ -126,7 +152,14 @@ def write_hot_functions(binary_path):
         if line_offset != "pad":
             hot_items.append((int(line_offset), symbol_name))
     symbol_items = read_symbol_items(binary_path)
-    avoided_names |= find_stray_pads(symbol_items, list_lines)
+    named_items = [
+        (wanted_offset, find_new_name(symbol_items, symbol_name))
+        for wanted_offset, symbol_name in hot_items
+    ]
+    # A build with other names didn't use the list: its pads are anywhere.
+    if named_items == hot_items:
+        avoided_names |= find_stray_pads(symbol_items, list_lines)
+    hot_items = named_items
     pad_items = find_pad_items(
         symbol_items, {symbol_name for _, symbol_name in hot_items} | avoided_names
     )

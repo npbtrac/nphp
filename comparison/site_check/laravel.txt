@@ -1,10 +1,9 @@
-Missing in nphp: 640 functions, 173 classes, 550 constants, 11 settings
+Missing in nphp: 639 functions, 173 classes, 550 constants, 11 settings
 Core:
   function class_alias: 23 files, first vendor/laravel/framework/src/Illuminate/Foundation/AliasLoader.php:74
   function class_exists: 230 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:249
   function debug_backtrace: 25 files, first vendor/guzzlehttp/psr7/src/ErrorScope.php:72
   function enum_exists: 5 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Concerns/HasAttributes.php:1912
-  function extension_loaded: 74 files, first config/database.php:62
   function func_get_args: 112 files, first vendor/laravel/framework/src/Illuminate/Auth/Access/Gate.php:127
   function gc_collect_cycles: 1 file, first vendor/laravel/framework/src/Illuminate/Support/Benchmark.php:22
   function gc_disable: 1 file, first vendor/symfony/var-dumper/Cloner/AbstractCloner.php:323

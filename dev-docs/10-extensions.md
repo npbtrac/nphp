@@ -135,6 +135,12 @@ process), so a `Drop` must not do anything a script could see.
    [PHP's own tests](07-php-tests.md) of it run.
 5. The table of [what nphp understands](00-overview.md#what-nphp-understands).
 
+6. The generated files, which a new dependency changes: the build profile
+   and the lists of functions (`crates/nphp/write_build_profile.sh`,
+   `write_used_functions.py`, `write_hot_functions.py`, each with a release
+   build before it, on a machine that does nothing else) and the lists of
+   [`nphp check`](09-site-check.md) (`write_site_lists.sh`).
+
 ### 7. Test it
 
 - Its scripts in `comparison/same_output` (compared with PHP in both
