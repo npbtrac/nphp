@@ -5564,6 +5564,12 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     [kept_slot, source_slot, key_slot, stored_slot],
                     key_number,
                 ) {
+                    // As the move leaves it: with no value.
+                    if let Some(own_cell) = slot_cells.get_mut(usize::from(own_slot))
+                        && !matches!(own_cell, ScriptValue::NoValue)
+                    {
+                        *own_cell = ScriptValue::NoValue;
+                    }
                     step_index += 3;
                 } else {
                     unwrap_number!(copy_other_value(slot_cells, own_slot, source_slot));

@@ -6779,6 +6779,8 @@ pub struct WholeCast {
 /// `$kept` holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ChangedCopy {
+    /// The slot the copy is made in and moved from.
+    pub own_slot: u32,
     pub kept_slot: u32,
     pub source_slot: u32,
     /// A slot, or a whole number written in the script.
@@ -6828,6 +6830,7 @@ pub fn find_changed_copy(
         && !read_slots.contains(&Some(kept_slot))
         && !read_slots.contains(&Some(own_slot));
     is_apart.then_some(ChangedCopy {
+        own_slot,
         kept_slot,
         source_slot,
         key_operand,

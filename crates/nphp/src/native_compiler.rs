@@ -5199,7 +5199,12 @@ impl NativeCompiler<'_> {
             ValueOperand::ConstantItem(_) => unreachable!("a slot or a whole number"),
         }
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, after_label);
+        assembler.emit_jump_if(EQUAL_CONDITION, written_label);
+        // The slot of the copy, as the move leaves it: with no value.
+        self.emit_release_check(changed_copy.own_slot, RAX_REGISTER);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_store_tag(find_tag_field(slot_base, changed_copy.own_slot), UNSET_TAG);
+        assembler.emit_jump(after_label);
         assembler.place_label(written_label);
         self.held_slot = None;
     }
