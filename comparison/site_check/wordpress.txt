@@ -1,0 +1,961 @@
+Missing in nphp: 490 functions, 53 classes, 181 constants, 2 settings
+Core:
+  function class_alias: 36 files, first wp-includes/Requests/src/Autoload.php:181
+  function class_exists: 173 files, first wp-admin/includes/ajax-actions.php:1611
+  function debug_backtrace: 6 files, first wp-includes/Requests/src/Exception/ArgumentCount.php:34
+  function extension_loaded: 25 files, first wp-admin/includes/class-ftp.php:909
+  function gc_enabled: 2 files, first wp-includes/SimplePie/src/Item.php:92
+  function get_class: 33 files, first wp-admin/includes/class-wp-comments-list-table.php:601
+  function get_class_methods: 3 files, first wp-includes/SimplePie/src/Parse/Date.php:564
+  function get_class_vars: 1 file, first wp-includes/Requests/src/Iri.php:723
+  function get_defined_constants: 2 files, first wp-admin/includes/class-pclzip.php:5687
+  function get_loaded_extensions: 1 file, first wp-includes/update.php:97
+  function get_object_vars: 35 files, first wp-admin/includes/ajax-actions.php:1697
+  function get_resource_type: 3 files, first wp-includes/ID3/getid3.php:580
+  function interface_exists: 4 files, first wp-admin/includes/update-core.php:1973
+  function is_a: 7 files, first wp-includes/IXR/class-IXR-introspectionserver.php:117
+  function is_subclass_of: 6 files, first wp-includes/SimplePie/src/Registry.php:131
+  function method_exists: 25 files, first wp-admin/includes/class-wp-list-table.php:1828
+  function property_exists: 8 files, first wp-content/themes/twentyfourteen/inc/customizer.php:49
+  function strcasecmp: 14 files, first wp-admin/includes/class-ftp.php:189
+  function strcmp: 7 files, first wp-admin/themes.php:376
+  function strlen: 164 files, first wp-admin/edit-comments.php:278
+  function strncasecmp: 1 file, first wp-includes/class-wp-image-editor-imagick.php:165
+  function strncmp: 7 files, first wp-includes/SimplePie/autoloader.php:28
+  function zend_version: 1 file, first wp-includes/Text/Diff.php:127
+  class AllowDynamicProperties: 130 files, first wp-admin/includes/class-custom-background.php:14
+  class ArrayAccess: 15 files, first wp-includes/Requests/src/Cookie/Jar.php:26
+  class Closure: 2 files, first wp-includes/html-api/class-wp-html-open-elements.php:87
+  class Countable: 2 files, first wp-includes/class-wp-block-list.php:15
+  class Error: 3 files, first wp-includes/pluggable.php:3043
+  class Exception: 40 files, first wp-admin/includes/class-wp-debug-data.php:726
+  class Iterator: 3 files, first wp-includes/class-wp-block-list.php:15
+  class IteratorAggregate: 2 files, first wp-includes/Requests/src/Cookie/Jar.php:26
+  class ReturnTypeWillChange: 16 files, first wp-includes/Requests/src/Cookie/Jar.php:70
+  class SensitiveParameter: 21 files, first wp-admin/includes/class-wp-importer.php:222
+  class Throwable: 15 files, first wp-includes/SimplePie/src/HTTP/FileClient.php:67
+  class Traversable: 3 files, first wp-includes/Requests/src/Utility/InputValidator.php:84
+  class TypeError: 18 files, first wp-includes/sodium_compat/lib/sodium_compat.php:66
+  class stdClass: 48 files, first wp-admin/includes/bookmark.php:61
+  constant DEBUG_BACKTRACE_IGNORE_ARGS: 4 files, first wp-includes/Requests/src/Exception/ArgumentCount.php:34
+  constant PHP_INT_SIZE: 8 files, first wp-admin/includes/class-wp-debug-data.php:355
+  constant PHP_MAJOR_VERSION: 1 file, first wp-includes/PHPMailer/PHPMailer.php:5231
+  constant PHP_OS: 5 files, first wp-admin/includes/class-ftp.php:161
+  constant PHP_OS_FAMILY: 2 files, first wp-admin/includes/class-pclzip.php:5717
+  constant PHP_OUTPUT_HANDLER_CLEAN: 1 file, first wp-includes/template.php:992
+  constant PHP_OUTPUT_HANDLER_FLUSHABLE: 1 file, first wp-includes/template.php:961
+  constant PHP_OUTPUT_HANDLER_STDFLAGS: 1 file, first wp-includes/template.php:961
+  constant PHP_SAPI: 6 files, first wp-admin/includes/class-wp-debug-data.php:386
+  constant PHP_SHLIB_SUFFIX: 1 file, first wp-admin/includes/class-ftp.php:911
+  constant PHP_VERSION: 23 files, first wp-admin/includes/class-plugin-installer-skin.php:275
+  constant PHP_VERSION_ID: 26 files, first wp-admin/includes/image-edit.php:553
+  constant STDERR: 1 file, first wp-admin/includes/class-wp-importer.php:150
+  constant UPLOAD_ERR_CANT_WRITE: 1 file, first wp-includes/php-ai-client/third-party/Nyholm/Psr7/UploadedFile.php:18
+  constant UPLOAD_ERR_EXTENSION: 1 file, first wp-includes/php-ai-client/third-party/Nyholm/Psr7/UploadedFile.php:18
+  constant UPLOAD_ERR_FORM_SIZE: 1 file, first wp-includes/php-ai-client/third-party/Nyholm/Psr7/UploadedFile.php:18
+  constant UPLOAD_ERR_INI_SIZE: 1 file, first wp-includes/php-ai-client/third-party/Nyholm/Psr7/UploadedFile.php:18
+  constant UPLOAD_ERR_NO_FILE: 1 file, first wp-includes/php-ai-client/third-party/Nyholm/Psr7/UploadedFile.php:18
+  constant UPLOAD_ERR_NO_TMP_DIR: 1 file, first wp-includes/php-ai-client/third-party/Nyholm/Psr7/UploadedFile.php:18
+  constant UPLOAD_ERR_OK: 3 files, first wp-includes/php-ai-client/third-party/Nyholm/Psr7/Factory/Psr17Factory.php:65
+  constant UPLOAD_ERR_PARTIAL: 1 file, first wp-includes/php-ai-client/third-party/Nyholm/Psr7/UploadedFile.php:18
+  setting error_log: 1 file, first wp-includes/load.php:632
+  setting sendmail_from: 1 file, first wp-includes/PHPMailer/PHPMailer.php:2122
+standard:
+  function abs: 10 files, first wp-includes/ID3/getid3.lib.php:198
+  function addcslashes: 7 files, first wp-admin/setup-config.php:380
+  function addslashes: 10 files, first wp-admin/includes/upgrade.php:1060
+  function array_change_key_case: 3 files, first wp-includes/class-wpdb.php:966
+  function array_chunk: 1 file, first wp-admin/includes/export.php:415
+  function array_column: 5 files, first wp-includes/block-supports/layout.php:23
+  function array_combine: 7 files, first wp-includes/blocks/template-part.php:235
+  function array_count_values: 1 file, first wp-includes/class-wp-xmlrpc-server.php:1681
+  function array_diff: 43 files, first wp-admin/includes/ajax-actions.php:1846
+  function array_diff_assoc: 1 file, first wp-admin/includes/upgrade.php:2017
+  function array_diff_key: 13 files, first wp-admin/includes/ajax-actions.php:4878
+  function array_fill: 16 files, first wp-admin/edit-form-advanced.php:203
+  function array_fill_keys: 16 files, first wp-admin/includes/class-wp-plugin-install-list-table.php:266
+  function array_filter: 102 files, first wp-admin/edit.php:409
+  function array_flip: 21 files, first wp-admin/includes/ajax-actions.php:3090
+  function array_intersect: 42 files, first wp-admin/includes/ajax-actions.php:5659
+  function array_intersect_assoc: 1 file, first wp-signup.php:932
+  function array_intersect_key: 24 files, first wp-admin/includes/ajax-actions.php:3090
+  function array_key_exists: 124 files, first wp-admin/includes/ajax-actions.php:3748
+  function array_key_first: 1 file, first wp-includes/formatting.php:765
+  function array_key_last: 2 files, first wp-includes/class-wp-block-parser.php:345
+  function array_keys: 165 files, first wp-admin/import.php:121
+  function array_map: 127 files, first wp-admin/customize.php:90
+  function array_merge: 187 files, first wp-admin/admin-ajax.php:158
+  function array_merge_recursive: 4 files, first wp-admin/includes/media.php:1489
+  function array_pop: 51 files, first wp-admin/includes/ajax-actions.php:2531
+  function array_push: 22 files, first wp-admin/includes/class-ftp.php:899
+  function array_rand: 2 files, first wp-admin/includes/deprecated.php:1353
+  function array_reduce: 11 files, first wp-includes/block-editor.php:738
+  function array_replace: 4 files, first wp-admin/edit-form-blocks.php:219
+  function array_replace_recursive: 8 files, first wp-admin/includes/nav-menu.php:1569
+  function array_reverse: 28 files, first wp-admin/edit-form-comment.php:240
+  function array_search: 39 files, first wp-admin/includes/class-wp-filesystem-base.php:449
+  function array_shift: 48 files, first wp-admin/includes/class-ftp.php:507
+  function array_slice: 48 files, first wp-admin/includes/class-core-upgrader.php:282
+  function array_splice: 18 files, first wp-admin/includes/export.php:155
+  function array_sum: 8 files, first wp-admin/includes/class-wp-posts-list-table.php:192
+  function array_unique: 86 files, first wp-admin/includes/ajax-actions.php:5655
+  function array_unshift: 24 files, first wp-admin/includes/dashboard.php:1219
+  function array_values: 97 files, first wp-admin/includes/class-wp-community-events.php:487
+  function array_walk: 9 files, first wp-admin/includes/credits.php:135
+  function array_walk_recursive: 1 file, first wp-includes/class-wp-query.php:5087
+  function arsort: 2 files, first wp-includes/ms-deprecated.php:235
+  function asort: 5 files, first wp-admin/includes/file.php:1775
+  function assert: 13 files, first wp-includes/SimplePie/src/File.php:155
+  function base64_decode: 13 files, first wp-admin/includes/file.php:1377
+  function base64_encode: 19 files, first wp-admin/includes/class-wp-automatic-updater.php:1790
+  function base_convert: 3 files, first wp-admin/includes/plugin.php:1437
+  function basename: 72 files, first wp-admin/admin-functions.php:17
+  function bin2hex: 5 files, first wp-admin/includes/class-pclzip.php:2859
+  function bindec: 4 files, first wp-includes/ID3/module.audio-video.riff.php:1306
+  function ceil: 36 files, first wp-admin/includes/ajax-actions.php:582
+  function chdir: 1 file, first wp-admin/includes/class-wp-filesystem-direct.php:114
+  function chgrp: 1 file, first wp-admin/includes/class-wp-filesystem-direct.php:134
+  function chmod: 10 files, first wp-admin/includes/class-ftp.php:723
+  function chop: 1 file, first wp-includes/class-snoopy.php:870
+  function chown: 1 file, first wp-admin/includes/class-wp-filesystem-direct.php:226
+  function chr: 19 files, first wp-admin/includes/class-pclzip.php:3991
+  function chunk_split: 2 files, first wp-includes/PHPMailer/PHPMailer.php:3681
+  function clearstatcache: 6 files, first wp-admin/includes/class-pclzip.php:1382
+  function closedir: 9 files, first wp-admin/includes/class-ftp.php:672
+  function compact: 51 files, first wp-admin/authorize-application.php:82
+  function copy: 6 files, first wp-admin/includes/class-pclzip.php:5662
+  function count_chars: 1 file, first wp-includes/class-wp-text-diff-renderer-table.php:500
+  function crc32: 2 files, first wp-admin/includes/class-pclzip.php:2688
+  function crypt: 1 file, first wp-includes/class-phpass.php:225
+  function decbin: 2 files, first wp-includes/ID3/getid3.lib.php:205
+  function dechex: 12 files, first wp-content/themes/twentynineteen/inc/helper-functions.php:165
+  function decoct: 3 files, first wp-admin/includes/class-ftp.php:316
+  function dir: 2 files, first wp-admin/includes/class-wp-filesystem-direct.php:665
+  function dirname: 78 files, first wp-admin/admin-ajax.php:22
+  function error_get_last: 8 files, first wp-admin/admin-header.php:222
+  function escapeshellarg: 5 files, first wp-admin/includes/class-wp-filesystem-ssh2.php:397
+  function escapeshellcmd: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1933
+  function exec: 2 files, first wp-includes/class-snoopy.php:1018
+  function explode: 188 files, first wp-activate.php:23
+  function extract: 2 files, first wp-includes/SimplePie/src/Enclosure.php:881
+  function fclose: 38 files, first wp-admin/includes/class-ftp-pure.php:172
+  function feof: 15 files, first wp-admin/includes/class-ftp-pure.php:134
+  function fflush: 1 file, first wp-admin/includes/misc.php:243
+  function fgetc: 1 file, first wp-includes/ID3/getid3.php:2356
+  function fgets: 9 files, first wp-admin/includes/class-ftp-pure.php:68
+  function file: 8 files, first wp-admin/includes/class-wp-filesystem-direct.php:54
+  function file_exists: 85 files, first wp-admin/admin.php:270
+  function file_get_contents: 37 files, first wp-admin/includes/class-wp-debug-data.php:550
+  function file_put_contents: 7 files, first wp-admin/includes/class-wp-filesystem-ssh2.php:336
+  function fileatime: 2 files, first wp-admin/includes/class-wp-filesystem-direct.php:507
+  function filegroup: 2 files, first wp-admin/includes/class-wp-filesystem-direct.php:300
+  function filemtime: 8 files, first wp-admin/includes/class-pclzip.php:2585
+  function fileowner: 3 files, first wp-admin/includes/class-wp-filesystem-direct.php:255
+  function fileperms: 6 files, first wp-admin/includes/class-wp-filesystem-direct.php:179
+  function filesize: 16 files, first wp-admin/includes/class-pclzip.php:2170
+  function floatval: 5 files, first wp-includes/ID3/module.audio-video.quicktime.php:184
+  function flock: 1 file, first wp-admin/includes/misc.php:182
+  function floor: 28 files, first wp-admin/includes/class-pclzip.php:1854
+  function flush: 6 files, first wp-admin/includes/class-bulk-upgrader-skin.php:237
+  function fmod: 1 file, first wp-includes/rest-api.php:2610
+  function fopen: 35 files, first wp-admin/includes/class-ftp.php:563
+  function fputs: 3 files, first wp-admin/includes/class-ftp-pure.php:88
+  function fread: 20 files, first wp-admin/includes/class-ftp-pure.php:135
+  function fseek: 13 files, first wp-admin/includes/class-ftp.php:537
+  function fsockopen: 7 files, first wp-admin/includes/class-ftp-pure.php:49
+  function fstat: 1 file, first wp-includes/php-ai-client/third-party/Nyholm/Psr7/Stream.php:118
+  function ftell: 5 files, first wp-admin/includes/class-pclzip.php:2251
+  function ftruncate: 1 file, first wp-admin/includes/misc.php:240
+  function fwrite: 35 files, first wp-admin/includes/class-ftp-pure.php:137
+  function get_html_translation_table: 1 file, first wp-includes/formatting.php:4704
+  function getcwd: 3 files, first wp-admin/includes/class-ftp.php:785
+  function getenv: 5 files, first wp-includes/connectors.php:447
+  function gethostbyaddr: 2 files, first wp-admin/includes/class-ftp.php:287
+  function gethostbyname: 4 files, first wp-admin/includes/class-ftp.php:286
+  function getimagesize: 3 files, first wp-includes/media.php:5903
+  function getimagesizefromstring: 2 files, first wp-includes/ID3/getid3.lib.php:1514
+  function gettype: 36 files, first wp-admin/includes/class-pclzip.php:559
+  function glob: 9 files, first wp-admin/includes/class-language-pack-upgrader.php:432
+  function header: 56 files, first wp-admin/admin-ajax.php:27
+  function header_remove: 3 files, first wp-includes/class-wp.php:574
+  function headers_list: 1 file, first wp-includes/template.php:999
+  function headers_sent: 24 files, first wp-admin/includes/ajax-actions.php:2579
+  function hex2bin: 1 file, first wp-includes/functions.php:3427
+  function hexdec: 18 files, first wp-content/themes/twentyfifteen/inc/custom-header.php:62
+  function html_entity_decode: 28 files, first wp-admin/includes/class-wp-automatic-updater.php:1364
+  function htmlentities: 7 files, first wp-admin/admin.php:274
+  function htmlspecialchars: 21 files, first wp-admin/includes/class-walker-nav-menu-checklist.php:119
+  function htmlspecialchars_decode: 1 file, first wp-includes/class-wp-oembed.php:550
+  function http_build_query: 7 files, first wp-admin/includes/update.php:132
+  function ignore_user_abort: 2 files, first wp-cron.php:19
+  function image_type_to_mime_type: 4 files, first wp-includes/ID3/module.audio-video.asf.php:2220
+  function implode: 263 files, first wp-admin/authorize-application.php:87
+  function in_array: 319 files, first wp-activate.php:60
+  function intval: 18 files, first wp-admin/includes/class-wp-filesystem-base.php:374
+  function ip2long: 2 files, first wp-admin/includes/class-ftp.php:292
+  function iptcparse: 1 file, first wp-admin/includes/image.php:874
+  function is_array: 314 files, first wp-admin/customize.php:89
+  function is_bool: 25 files, first wp-admin/includes/class-wp-debug-data.php:1886
+  function is_countable: 2 files, first wp-includes/canonical.php:339
+  function is_dir: 28 files, first wp-admin/includes/class-ftp.php:664
+  function is_file: 27 files, first wp-admin/admin.php:270
+  function is_finite: 1 file, first wp-includes/class-wp-duotone.php:186
+  function is_float: 7 files, first wp-includes/IXR/class-IXR-introspectionserver.php:111
+  function is_infinite: 1 file, first wp-includes/deprecated.php:3379
+  function is_int: 69 files, first wp-admin/includes/class-ftp.php:281
+  function is_integer: 1 file, first wp-includes/ID3/module.audio-video.quicktime.php:321
+  function is_link: 1 file, first wp-admin/includes/class-pclzip.php:2029
+  function is_nan: 2 files, first wp-includes/compat.php:724
+  function is_null: 73 files, first wp-admin/includes/ajax-actions.php:4265
+  function is_numeric: 91 files, first wp-admin/includes/ajax-actions.php:3856
+  function is_object: 91 files, first wp-admin/includes/class-custom-image-header.php:1174
+  function is_readable: 30 files, first wp-admin/includes/class-pclzip.php:1395
+  function is_resource: 11 files, first wp-admin/includes/class-ftp-pure.php:128
+  function is_scalar: 33 files, first wp-admin/admin-ajax.php:31
+  function is_string: 224 files, first wp-admin/customize.php:151
+  function is_uploaded_file: 1 file, first wp-admin/includes/file.php:936
+  function is_writable: 15 files, first wp-admin/includes/class-wp-filesystem-direct.php:495
+  function is_writeable: 1 file, first wp-admin/includes/class-pclzip.php:3755
+  function join: 5 files, first wp-admin/includes/deprecated.php:266
+  function krsort: 1 file, first wp-includes/functions.php:4967
+  function ksort: 29 files, first wp-admin/includes/class-wp-screen.php:582
+  function lcfirst: 1 file, first wp-includes/interactivity-api/class-wp-interactivity-api.php:1000
+  function log: 2 files, first wp-includes/block-supports/typography.php:684
+  function log10: 2 files, first wp-includes/ID3/getid3.lib.php:1503
+  function ltrim: 42 files, first wp-admin/admin-header.php:253
+  function mail: 1 file, first wp-includes/PHPMailer/PHPMailer.php:894
+  function max: 45 files, first wp-admin/includes/class-custom-image-header.php:868
+  function md5: 72 files, first wp-admin/includes/class-wp-automatic-updater.php:1774
+  function md5_file: 5 files, first wp-admin/includes/class-core-upgrader.php:417
+  function microtime: 14 files, first wp-admin/includes/class-wp-debug-data.php:2012
+  function min: 36 files, first wp-admin/includes/ajax-actions.php:3860
+  function mkdir: 5 files, first wp-admin/includes/class-ftp.php:699
+  function move_uploaded_file: 2 files, first wp-admin/includes/file.php:1021
+  function natcasesort: 1 file, first wp-admin/includes/template.php:737
+  function natsort: 1 file, first wp-admin/includes/class-wp-site-icon.php:161
+  function number_format: 11 files, first wp-admin/includes/dashboard.php:1677
+  function ob_clean: 2 files, first wp-admin/includes/plugin.php:2537
+  function ob_end_clean: 14 files, first wp-admin/includes/ajax-actions.php:2471
+  function ob_end_flush: 1 file, first wp-includes/functions.php:5581
+  function ob_get_clean: 44 files, first wp-admin/customize.php:68
+  function ob_get_contents: 1 file, first wp-includes/class-wp-image-editor.php:580
+  function ob_get_flush: 2 files, first wp-admin/includes/dashboard.php:1223
+  function ob_get_length: 1 file, first wp-admin/includes/plugin.php:739
+  function ob_get_level: 1 file, first wp-includes/functions.php:5579
+  function ob_start: 56 files, first wp-admin/customize.php:61
+  function opendir: 9 files, first wp-admin/includes/class-ftp.php:667
+  function ord: 27 files, first wp-admin/includes/class-pclzip.php:2867
+  function pack: 12 files, first wp-admin/includes/class-pclzip.php:3043
+  function parse_str: 15 files, first wp-admin/includes/ajax-actions.php:541
+  function parse_url: 59 files, first wp-admin/includes/ajax-actions.php:538
+  function password_hash: 1 file, first wp-includes/pluggable.php:2809
+  function password_needs_rehash: 1 file, first wp-includes/pluggable.php:2932
+  function password_verify: 1 file, first wp-includes/pluggable.php:2863
+  function pathinfo: 18 files, first wp-admin/includes/class-ftp.php:538
+  function pclose: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1949
+  function php_uname: 2 files, first wp-includes/PHPMailer/PHPMailer.php:4518
+  function phpversion: 3 files, first wp-admin/includes/class-wp-debug-data.php:659
+  function popen: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1941
+  function pow: 4 files, first wp-includes/ID3/getid3.lib.php:240
+  function print_r: 1 file, first wp-includes/PHPMailer/POP3.php:440
+  function printf: 246 files, first wp-activate.php:149
+  function quoted_printable_decode: 1 file, first wp-mail.php:204
+  function quoted_printable_encode: 1 file, first wp-includes/PHPMailer/PHPMailer.php:3930
+  function range: 6 files, first wp-includes/Requests/src/Iri.php:1030
+  function rawurldecode: 3 files, first wp-includes/PHPMailer/PHPMailer.php:4743
+  function rawurlencode: 34 files, first wp-admin/includes/dashboard.php:2141
+  function readdir: 9 files, first wp-admin/includes/class-ftp.php:669
+  function readfile: 2 files, first wp-includes/ms-files.php:99
+  function realpath: 21 files, first wp-admin/includes/class-file-upload-upgrader.php:135
+  function rename: 4 files, first wp-admin/includes/class-pclzip.php:5659
+  function rewind: 3 files, first wp-admin/includes/class-pclzip.php:2202
+  function rmdir: 2 files, first wp-admin/includes/class-wp-filesystem-direct.php:414
+  function round: 36 files, first wp-admin/includes/class-wp-debug-data.php:506
+  function rsort: 2 files, first wp-admin/includes/class-wp-site-health.php:3700
+  function rtrim: 51 files, first wp-admin/includes/class-ftp-pure.php:77
+  function scandir: 3 files, first wp-includes/class-wp-theme.php:1487
+  function serialize: 47 files, first wp-admin/includes/class-wp-site-health.php:3804
+  function setcookie: 7 files, first wp-activate.php:41
+  function setlocale: 1 file, first wp-includes/class-json.php:315
+  function settype: 2 files, first wp-includes/class-pop3.php:51
+  function sha1: 2 files, first wp-includes/class-wp-recovery-mode-cookie-service.php:142
+  function sha1_file: 1 file, first wp-includes/ID3/getid3.php:1853
+  function shell_exec: 3 files, first wp-includes/ID3/getid3.lib.php:1806
+  function shuffle: 3 files, first wp-admin/includes/credits.php:130
+  function sleep: 3 files, first wp-admin/includes/class-wp-automatic-updater.php:564
+  function socket_get_status: 1 file, first wp-includes/class-snoopy.php:1113
+  function socket_set_blocking: 1 file, first wp-includes/class-pop3.php:108
+  function socket_set_timeout: 1 file, first wp-includes/class-snoopy.php:847
+  function sort: 18 files, first wp-admin/includes/class-wp-privacy-policy-content.php:103
+  function sprintf: 577 files, first wp-activate.php:163
+  function sscanf: 2 files, first wp-admin/includes/class-ftp.php:211
+  function stat: 4 files, first wp-admin/includes/file.php:1048
+  function str_ireplace: 3 files, first wp-admin/includes/file.php:112
+  function str_pad: 24 files, first wp-admin/includes/class-wp-filesystem-base.php:456
+  function str_repeat: 45 files, first wp-admin/includes/class-walker-category-checklist.php:38
+  function str_replace: 197 files, first wp-admin/admin-ajax.php:162
+  function str_split: 5 files, first wp-includes/ID3/module.audio-video.quicktime.php:1869
+  function strcspn: 21 files, first wp-includes/ID3/module.tag.id3v1.php:153
+  function stream_context_create: 4 files, first wp-includes/PHPMailer/SMTP.php:419
+  function stream_context_get_options: 3 files, first wp-includes/Requests/src/Transport/Fsockopen.php:484
+  function stream_context_set_option: 2 files, first wp-includes/Requests/src/Transport/Fsockopen.php:156
+  function stream_get_contents: 4 files, first wp-admin/includes/class-wp-filesystem-ssh2.php:286
+  function stream_get_meta_data: 4 files, first wp-includes/PHPMailer/SMTP.php:737
+  function stream_get_wrappers: 1 file, first wp-includes/functions.php:7511
+  function stream_select: 1 file, first wp-includes/PHPMailer/SMTP.php:1360
+  function stream_set_blocking: 2 files, first wp-admin/includes/class-wp-filesystem-ssh2.php:284
+  function stream_set_timeout: 7 files, first wp-admin/includes/class-ftp-pure.php:39
+  function stream_socket_client: 3 files, first wp-includes/PHPMailer/SMTP.php:423
+  function stream_socket_enable_crypto: 1 file, first wp-includes/PHPMailer/SMTP.php:508
+  function stream_wrapper_register: 1 file, first wp-includes/php-ai-client/third-party/Nyholm/Psr7/Stream.php:232
+  function strip_tags: 51 files, first wp-admin/admin-header.php:41
+  function stripcslashes: 1 file, first wp-includes/shortcodes.php:625
+  function stripslashes: 18 files, first wp-admin/includes/comment.php:38
+  function stristr: 6 files, first wp-admin/includes/class-wp-site-health.php:224
+  function strnatcasecmp: 7 files, first wp-admin/includes/import.php:38
+  function strpbrk: 3 files, first wp-includes/PHPMailer/PHPMailer.php:4404
+  function strpos: 116 files, first wp-admin/includes/ajax-actions.php:2373
+  function strrchr: 2 files, first wp-includes/SimplePie/src/Locator.php:393
+  function strrev: 7 files, first wp-admin/includes/post.php:1521
+  function strripos: 1 file, first wp-admin/includes/file.php:113
+  function strrpos: 30 files, first wp-admin/includes/class-ftp.php:781
+  function strspn: 20 files, first wp-includes/ID3/module.audio.mp3.php:126
+  function strstr: 11 files, first wp-admin/includes/class-pclzip.php:3807
+  function strtok: 10 files, first wp-admin/includes/upgrade.php:3182
+  function strtolower: 128 files, first wp-admin/admin-header.php:197
+  function strtoupper: 57 files, first wp-admin/includes/class-ftp.php:161
+  function strtr: 14 files, first wp-admin/includes/class-pclzip.php:1644
+  function substr: 198 files, first wp-admin/includes/ajax-actions.php:610
+  function substr_compare: 9 files, first wp-includes/class-wp-block-processor.php:880
+  function substr_count: 16 files, first wp-admin/includes/image.php:771
+  function substr_replace: 14 files, first wp-includes/IXR/class-IXR-message.php:55
+  function sys_get_temp_dir: 5 files, first wp-includes/PHPMailer/PHPMailer.php:3291
+  function tempnam: 6 files, first wp-includes/ID3/getid3.php:1812
+  function touch: 6 files, first wp-admin/includes/class-ftp.php:725
+  function trim: 214 files, first wp-admin/includes/ajax-actions.php:134
+  function uasort: 9 files, first wp-admin/import.php:104
+  function ucfirst: 8 files, first wp-admin/includes/class-wp-ms-themes-list-table.php:243
+  function ucwords: 3 files, first wp-admin/includes/dashboard.php:894
+  function uksort: 4 files, first wp-admin/includes/menu.php:280
+  function umask: 3 files, first wp-admin/includes/class-ftp.php:315
+  function uniqid: 12 files, first wp-admin/async-upload.php:115
+  function unlink: 20 files, first wp-admin/includes/class-file-upload-upgrader.php:153
+  function unpack: 16 files, first wp-admin/includes/class-pclzip.php:2856
+  function unserialize: 12 files, first wp-admin/includes/upgrade.php:2547
+  function urldecode: 22 files, first wp-admin/includes/ajax-actions.php:5608
+  function urlencode: 48 files, first wp-admin/admin.php:56
+  function usleep: 1 file, first wp-admin/includes/file.php:2135
+  function usort: 13 files, first wp-admin/includes/menu.php:343
+  function var_export: 6 files, first wp-admin/includes/class-wp-automatic-updater.php:453
+  function version_compare: 36 files, first wp-admin/includes/class-core-upgrader.php:113
+  function vsprintf: 10 files, first wp-admin/includes/class-automatic-upgrader-skin.php:89
+  function wordwrap: 1 file, first wp-includes/pomo/po.php:206
+  constant ARRAY_FILTER_USE_BOTH: 1 file, first wp-includes/script-loader.php:2550
+  constant CASE_LOWER: 1 file, first wp-includes/rss.php:114
+  constant CASE_UPPER: 1 file, first wp-includes/class-wpdb.php:966
+  constant CRYPT_BLOWFISH: 1 file, first wp-includes/class-phpass.php:222
+  constant DIRECTORY_SEPARATOR: 10 files, first wp-includes/ID3/getid3.lib.php:1839
+  constant ENT_COMPAT: 8 files, first wp-admin/setup-config.php:434
+  constant ENT_HTML401: 1 file, first wp-includes/PHPMailer/Exception.php:38
+  constant ENT_HTML5: 2 files, first wp-includes/html-api/class-wp-html-processor.php:1546
+  constant ENT_NOQUOTES: 2 files, first wp-includes/deprecated.php:2084
+  constant ENT_QUOTES: 42 files, first wp-admin/includes/class-walker-nav-menu-checklist.php:119
+  constant ENT_XML1: 1 file, first wp-includes/formatting.php:960
+  constant EXTR_SKIP: 1 file, first wp-includes/template.php:861
+  constant GLOB_ONLYDIR: 1 file, first wp-admin/includes/update-core.php:2118
+  constant HTML_ENTITIES: 1 file, first wp-includes/formatting.php:4704
+  constant IMAGETYPE_BMP: 1 file, first wp-admin/includes/image.php:1178
+  constant IMAGETYPE_GIF: 1 file, first wp-admin/includes/image.php:1178
+  constant IMAGETYPE_ICO: 1 file, first wp-admin/includes/image.php:1178
+  constant IMAGETYPE_JPEG: 1 file, first wp-admin/includes/image.php:942
+  constant IMAGETYPE_PNG: 1 file, first wp-admin/includes/image.php:1178
+  constant IMAGETYPE_TIFF_II: 1 file, first wp-admin/includes/image.php:942
+  constant IMAGETYPE_TIFF_MM: 1 file, first wp-admin/includes/image.php:942
+  constant IMAGETYPE_WEBP: 2 files, first wp-admin/includes/image.php:1178
+  constant INFO_MODULES: 1 file, first wp-includes/functions.php:6310
+  constant INI_ALL: 1 file, first wp-includes/load.php:1725
+  constant INI_USER: 1 file, first wp-includes/load.php:1725
+  constant LC_NUMERIC: 1 file, first wp-includes/class-json.php:315
+  constant LOCK_EX: 1 file, first wp-admin/includes/misc.php:182
+  constant LOCK_UN: 1 file, first wp-admin/includes/misc.php:217
+  constant M_PI: 1 file, first wp-includes/class-wp-duotone.php:209
+  constant PASSWORD_BCRYPT: 1 file, first wp-includes/pluggable.php:2789
+  constant PATHINFO_BASENAME: 3 files, first wp-admin/includes/image-edit.php:997
+  constant PATHINFO_DIRNAME: 4 files, first wp-admin/includes/file.php:83
+  constant PATHINFO_EXTENSION: 16 files, first wp-admin/includes/file.php:1250
+  constant PATHINFO_FILENAME: 7 files, first wp-admin/includes/image-edit.php:1000
+  constant PATH_SEPARATOR: 2 files, first wp-admin/includes/class-wp-automatic-updater.php:98
+  constant PHP_URL_FRAGMENT: 1 file, first wp-includes/http.php:876
+  constant PHP_URL_HOST: 16 files, first wp-admin/includes/class-wp-automatic-updater.php:1513
+  constant PHP_URL_PASS: 1 file, first wp-includes/http.php:873
+  constant PHP_URL_PATH: 20 files, first wp-admin/includes/file.php:1166
+  constant PHP_URL_PORT: 1 file, first wp-includes/http.php:871
+  constant PHP_URL_QUERY: 4 files, first wp-includes/blocks/navigation-link.php:154
+  constant PHP_URL_SCHEME: 17 files, first wp-admin/includes/user.php:725
+  constant PHP_URL_USER: 1 file, first wp-includes/http.php:872
+  constant SEEK_CUR: 9 files, first wp-includes/ID3/getid3.php:2290
+  constant SEEK_END: 5 files, first wp-includes/ID3/getid3.php:626
+  constant SEEK_SET: 5 files, first wp-includes/ID3/getid3.php:2283
+  constant SORT_FLAG_CASE: 2 files, first wp-includes/update.php:98
+  constant SORT_NATURAL: 1 file, first wp-includes/view-config.php:396
+  constant SORT_NUMERIC: 6 files, first wp-includes/ID3/module.audio.mp3.php:1405
+  constant SORT_REGULAR: 3 files, first wp-admin/includes/export.php:433
+  constant SORT_STRING: 2 files, first wp-includes/ID3/module.audio.mp3.php:1407
+  constant STREAM_CLIENT_CONNECT: 3 files, first wp-includes/PHPMailer/SMTP.php:428
+  constant STREAM_CRYPTO_METHOD_TLS_CLIENT: 1 file, first wp-includes/PHPMailer/SMTP.php:493
+  constant STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT: 1 file, first wp-includes/PHPMailer/SMTP.php:501
+  constant STR_PAD_LEFT: 10 files, first wp-admin/includes/class-wp-filesystem-base.php:456
+  constant STR_PAD_RIGHT: 15 files, first wp-includes/ID3/getid3.lib.php:184
+ctype:
+  function ctype_alnum: 1 file, first wp-includes/PHPMailer/PHPMailer.php:2029
+  function ctype_digit: 3 files, first wp-includes/ID3/getid3.lib.php:1639
+  function ctype_print: 2 files, first wp-includes/SimplePie/src/Enclosure.php:255
+  function ctype_upper: 1 file, first wp-includes/html-api/class-wp-html-open-elements.php:229
+curl:
+  function curl_close: 3 files, first wp-includes/Requests/src/Transport/Curl.php:130
+  function curl_errno: 3 files, first wp-includes/Requests/src/Transport/Curl.php:210
+  function curl_error: 3 files, first wp-includes/Requests/src/Transport/Curl.php:294
+  function curl_exec: 3 files, first wp-includes/Requests/src/Transport/Curl.php:205
+  function curl_getinfo: 3 files, first wp-includes/Requests/src/Transport/Curl.php:497
+  function curl_init: 3 files, first wp-includes/Requests/src/Transport/Curl.php:105
+  function curl_multi_add_handle: 1 file, first wp-includes/Requests/src/Transport/Curl.php:263
+  function curl_multi_close: 1 file, first wp-includes/Requests/src/Transport/Curl.php:325
+  function curl_multi_exec: 1 file, first wp-includes/Requests/src/Transport/Curl.php:276
+  function curl_multi_info_read: 1 file, first wp-includes/Requests/src/Transport/Curl.php:282
+  function curl_multi_init: 1 file, first wp-includes/Requests/src/Transport/Curl.php:254
+  function curl_multi_remove_handle: 1 file, first wp-includes/Requests/src/Transport/Curl.php:309
+  function curl_setopt: 5 files, first wp-includes/Requests/src/Auth/Basic.php:82
+  function curl_version: 4 files, first wp-includes/Requests/src/Transport/Curl.php:103
+  class CurlHandle: 1 file, first wp-includes/Requests/src/Utility/InputValidator.php:104
+  constant CURLAUTH_ANY: 2 files, first wp-includes/Requests/src/Proxy/Http.php:119
+  constant CURLAUTH_BASIC: 1 file, first wp-includes/Requests/src/Auth/Basic.php:82
+  constant CURLE_BAD_CONTENT_ENCODING: 2 files, first wp-includes/Requests/src/Transport/Curl.php:210
+  constant CURLE_OK: 1 file, first wp-includes/Requests/src/Transport/Curl.php:292
+  constant CURLE_WRITE_ERROR: 3 files, first wp-includes/Requests/src/Transport/Curl.php:210
+  constant CURLINFO_HTTP_CODE: 2 files, first wp-includes/SimplePie/src/File.php:145
+  constant CURLM_CALL_MULTI_PERFORM: 1 file, first wp-includes/Requests/src/Transport/Curl.php:277
+  constant CURLOPT_BUFFERSIZE: 1 file, first wp-includes/Requests/src/Transport/Curl.php:462
+  constant CURLOPT_CAINFO: 2 files, first wp-includes/Requests/src/Transport/Curl.php:197
+  constant CURLOPT_CONNECTTIMEOUT: 3 files, first wp-includes/Requests/src/Transport/Curl.php:441
+  constant CURLOPT_CONNECTTIMEOUT_MS: 1 file, first wp-includes/Requests/src/Transport/Curl.php:444
+  constant CURLOPT_CUSTOMREQUEST: 2 files, first wp-includes/Requests/src/Transport/Curl.php:408
+  constant CURLOPT_ENCODING: 2 files, first wp-includes/Requests/src/Transport/Curl.php:110
+  constant CURLOPT_FAILONERROR: 1 file, first wp-includes/SimplePie/src/File.php:130
+  constant CURLOPT_FOLLOWLOCATION: 1 file, first wp-includes/class-wp-http-curl.php:151
+  constant CURLOPT_HEADER: 3 files, first wp-includes/Requests/src/Transport/Curl.php:107
+  constant CURLOPT_HEADERFUNCTION: 2 files, first wp-includes/Requests/src/Transport/Curl.php:224
+  constant CURLOPT_HTTPAUTH: 1 file, first wp-includes/Requests/src/Auth/Basic.php:82
+  constant CURLOPT_HTTPHEADER: 3 files, first wp-includes/Requests/src/Transport/Curl.php:450
+  constant CURLOPT_HTTP_VERSION: 2 files, first wp-includes/Requests/src/Transport/Curl.php:454
+  constant CURLOPT_NOBODY: 2 files, first wp-includes/Requests/src/Transport/Curl.php:409
+  constant CURLOPT_POST: 2 files, first wp-includes/Requests/src/Transport/Curl.php:404
+  constant CURLOPT_POSTFIELDS: 2 files, first wp-includes/Requests/src/Transport/Curl.php:405
+  constant CURLOPT_PROTOCOLS: 2 files, first wp-includes/class-wp-http-curl.php:152
+  constant CURLOPT_PROXY: 2 files, first wp-includes/Requests/src/Proxy/Http.php:116
+  constant CURLOPT_PROXYAUTH: 2 files, first wp-includes/Requests/src/Proxy/Http.php:119
+  constant CURLOPT_PROXYPORT: 1 file, first wp-includes/class-wp-http-curl.php:110
+  constant CURLOPT_PROXYTYPE: 2 files, first wp-includes/Requests/src/Proxy/Http.php:115
+  constant CURLOPT_PROXYUSERPWD: 2 files, first wp-includes/Requests/src/Proxy/Http.php:120
+  constant CURLOPT_REFERER: 1 file, first wp-includes/SimplePie/src/File.php:133
+  constant CURLOPT_RETURNTRANSFER: 3 files, first wp-includes/Requests/src/Transport/Curl.php:108
+  constant CURLOPT_SSL_VERIFYHOST: 2 files, first wp-includes/Requests/src/Transport/Curl.php:194
+  constant CURLOPT_SSL_VERIFYPEER: 2 files, first wp-includes/Requests/src/Transport/Curl.php:195
+  constant CURLOPT_TIMEOUT: 4 files, first wp-includes/Requests/src/Transport/Curl.php:434
+  constant CURLOPT_TIMEOUT_MS: 1 file, first wp-includes/Requests/src/Transport/Curl.php:437
+  constant CURLOPT_URL: 3 files, first wp-includes/Requests/src/Transport/Curl.php:447
+  constant CURLOPT_USERAGENT: 4 files, first wp-includes/Requests/src/Transport/Curl.php:448
+  constant CURLOPT_USERPWD: 1 file, first wp-includes/Requests/src/Auth/Basic.php:83
+  constant CURLOPT_WRITEFUNCTION: 2 files, first wp-includes/Requests/src/Transport/Curl.php:225
+  constant CURLPROTO_HTTP: 2 files, first wp-includes/Requests/src/Transport/Curl.php:115
+  constant CURLPROTO_HTTPS: 2 files, first wp-includes/Requests/src/Transport/Curl.php:115
+  constant CURLPROXY_HTTP: 2 files, first wp-includes/Requests/src/Proxy/Http.php:115
+  constant CURL_HTTP_VERSION_1_0: 2 files, first wp-includes/Requests/src/Transport/Curl.php:456
+  constant CURL_HTTP_VERSION_1_1: 2 files, first wp-includes/Requests/src/Transport/Curl.php:454
+  constant CURL_VERSION_SSL: 2 files, first wp-includes/Requests/src/Transport/Curl.php:612
+date:
+  function checkdate: 1 file, first wp-includes/functions.php:7530
+  function date: 3 files, first wp-includes/PHPMailer/PHPMailer.php:4456
+  function date_create: 3 files, first wp-includes/class-wp-date-query.php:926
+  function date_create_immutable_from_format: 2 files, first wp-includes/feed.php:736
+  function date_default_timezone_get: 2 files, first wp-admin/includes/class-wp-site-health.php:1168
+  function date_default_timezone_set: 2 files, first wp-includes/PHPMailer/PHPMailer.php:4454
+  function getdate: 1 file, first wp-admin/includes/class-pclzip.php:3038
+  function gmdate: 40 files, first wp-admin/includes/ajax-actions.php:202
+  function gmmktime: 3 files, first wp-includes/ID3/module.audio-video.riff.php:330
+  function mktime: 9 files, first wp-admin/includes/class-ftp.php:189
+  function strftime: 1 file, first wp-includes/SimplePie/src/Item.php:745
+  function strtotime: 36 files, first wp-admin/edit-form-advanced.php:168
+  function time: 85 files, first wp-activate.php:52
+  function timezone_identifiers_list: 5 files, first wp-admin/includes/schema.php:407
+  function timezone_offset_get: 1 file, first wp-includes/functions.php:6689
+  function timezone_open: 2 files, first wp-admin/options-general.php:457
+  function timezone_transitions_get: 1 file, first wp-admin/options-general.php:457
+  class DateInterval: 1 file, first wp-includes/ai-client/adapters/class-wp-ai-client-cache.php:213
+  class DateTime: 7 files, first wp-admin/includes/class-wp-debug-data.php:600
+  class DateTimeImmutable: 1 file, first wp-includes/functions.php:102
+  class DateTimeInterface: 1 file, first wp-includes/PHPMailer/PHPMailer.php:4483
+  class DateTimeZone: 10 files, first wp-admin/includes/class-wp-debug-data.php:600
+  constant DATE_RFC2822: 1 file, first wp-includes/functions.php:263
+  constant DATE_W3C: 4 files, first wp-content/themes/twentynineteen/inc/template-tags.php:22
+dom:
+  class DOMDocument: 8 files, first wp-includes/SimplePie/src/Parser.php:68
+  class DOMText: 1 file, first wp-includes/SimplePie/src/Sanitize.php:685
+  class DOMXPath: 6 files, first wp-admin/includes/image.php:1121
+  constant XML_DOCUMENT_TYPE_NODE: 1 file, first wp-includes/class-wp-oembed.php:719
+exif:
+  function exif_imagetype: 1 file, first wp-includes/functions.php:3376
+  function exif_read_data: 2 files, first wp-admin/includes/image.php:949
+filter:
+  function filter_var: 3 files, first wp-includes/PHPMailer/PHPMailer.php:1584
+  constant FILTER_FLAG_IPV4: 1 file, first wp-includes/PHPMailer/PHPMailer.php:4555
+  constant FILTER_FLAG_IPV6: 1 file, first wp-includes/PHPMailer/PHPMailer.php:4549
+  constant FILTER_VALIDATE_BOOLEAN: 1 file, first wp-includes/php-ai-client/src/Providers/ProviderRegistry.php:452
+  constant FILTER_VALIDATE_EMAIL: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1584
+  constant FILTER_VALIDATE_IP: 1 file, first wp-includes/PHPMailer/PHPMailer.php:4549
+  constant FILTER_VALIDATE_URL: 2 files, first wp-includes/PHPMailer/PHPMailer.php:4558
+ftp:
+  function ftp_chdir: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:302
+  function ftp_close: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:894
+  function ftp_connect: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:135
+  function ftp_delete: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:454
+  function ftp_fget: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:196
+  function ftp_fput: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:266
+  function ftp_get_option: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:167
+  function ftp_login: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:151
+  function ftp_mdtm: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:586
+  function ftp_mkdir: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:642
+  function ftp_nlist: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:492
+  function ftp_pasv: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:165
+  function ftp_pwd: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:284
+  function ftp_rawlist: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:837
+  function ftp_rename: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:433
+  function ftp_rmdir: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:458
+  function ftp_set_option: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:168
+  function ftp_site: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:339
+  function ftp_size: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:598
+  function ftp_systype: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:693
+  constant FTP_TIMEOUT_SEC: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:167
+gd:
+  function imagealphablending: 3 files, first wp-includes/class-wp-image-editor-gd.php:422
+  function imagecolorallocatealpha: 1 file, first wp-includes/class-wp-image-editor-gd.php:418
+  function imagecolorstotal: 1 file, first wp-includes/class-wp-image-editor-gd.php:549
+  function imagecopy: 1 file, first wp-admin/includes/image-edit.php:619
+  function imagecopyresampled: 2 files, first wp-admin/includes/image-edit.php:590
+  function imagecreatefromgif: 1 file, first wp-admin/includes/image.php:1226
+  function imagecreatefromjpeg: 1 file, first wp-admin/includes/image.php:1220
+  function imagecreatefrompng: 1 file, first wp-admin/includes/image.php:1223
+  function imagecreatefromstring: 2 files, first wp-includes/class-wp-image-editor-gd.php:118
+  function imagecreatetruecolor: 1 file, first wp-includes/media.php:4281
+  function imagegif: 2 files, first wp-admin/includes/image-edit.php:391
+  function imagejpeg: 2 files, first wp-admin/includes/image-edit.php:385
+  function imagepng: 2 files, first wp-admin/includes/image-edit.php:388
+  function imagesavealpha: 3 files, first wp-includes/class-wp-image-editor-gd.php:423
+  function imagesx: 2 files, first wp-admin/includes/image-edit.php:580
+  function imagesy: 2 files, first wp-admin/includes/image-edit.php:581
+  function imagetruecolortopalette: 1 file, first wp-includes/class-wp-image-editor-gd.php:549
+  function imagetypes: 2 files, first wp-includes/class-wp-image-editor-gd.php:66
+  class GdImage: 1 file, first wp-includes/media.php:4259
+  constant IMG_GIF: 2 files, first wp-includes/class-wp-image-editor-gd.php:73
+  constant IMG_JPG: 2 files, first wp-includes/class-wp-image-editor-gd.php:69
+  constant IMG_PNG: 2 files, first wp-includes/class-wp-image-editor-gd.php:71
+  constant IMG_WEBP: 2 files, first wp-includes/class-wp-image-editor-gd.php:75
+hash:
+  function hash: 9 files, first wp-includes/PHPMailer/PHPMailer.php:3041
+  function hash_algos: 1 file, first wp-admin/includes/file.php:1416
+  function hash_equals: 17 files, first wp-admin/ms-delete-site.php:21
+  function hash_file: 1 file, first wp-admin/includes/file.php:1483
+  function hash_final: 5 files, first wp-includes/ID3/getid3.lib.php:821
+  function hash_hmac: 6 files, first wp-includes/class-wp-recovery-mode-cookie-service.php:245
+  function hash_hmac_algos: 1 file, first wp-includes/pluggable.php:2723
+  function hash_init: 5 files, first wp-includes/ID3/getid3.lib.php:815
+  function hash_update: 3 files, first wp-includes/ID3/getid3.lib.php:818
+iconv:
+  function iconv: 4 files, first wp-includes/SimplePie/src/Misc.php:370
+  constant ICONV_VERSION: 1 file, first wp-includes/SimplePie/src/Misc.php:2197
+intl:
+  function idn_to_ascii: 3 files, first wp-includes/PHPMailer/PHPMailer.php:1631
+  class UConverter: 1 file, first wp-includes/SimplePie/src/Misc.php:378
+  constant IDNA_CHECK_BIDI: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1633
+  constant IDNA_CHECK_CONTEXTJ: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1634
+  constant IDNA_DEFAULT: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1633
+  constant IDNA_NONTRANSITIONAL_TO_ASCII: 3 files, first wp-includes/PHPMailer/PHPMailer.php:1634
+  constant IDNA_USE_STD3_RULES: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1633
+  constant INTL_IDNA_VARIANT_UTS46: 3 files, first wp-includes/SimplePie/src/Enclosure.php:256
+json:
+  function json_decode: 44 files, first wp-admin/includes/class-wp-automatic-updater.php:1828
+  function json_encode: 6 files, first wp-includes/blocks.php:1496
+  function json_last_error: 11 files, first wp-includes/Requests/src/Response.php:158
+  function json_last_error_msg: 6 files, first wp-admin/includes/privacy-tools.php:426
+  class JsonSerializable: 4 files, first wp-includes/class-wp-speculation-rules.php:16
+  constant JSON_ERROR_INF_OR_NAN: 1 file, first wp-includes/interactivity-api/class-wp-interactivity-api.php:1219
+  constant JSON_ERROR_NONE: 9 files, first wp-includes/Requests/src/Response.php:158
+  constant JSON_HEX_AMP: 5 files, first wp-includes/blocks/gallery.php:541
+  constant JSON_HEX_APOS: 3 files, first wp-includes/blocks/gallery.php:541
+  constant JSON_HEX_QUOT: 3 files, first wp-includes/blocks/gallery.php:541
+  constant JSON_HEX_TAG: 51 files, first wp-admin/async-upload.php:148
+  constant JSON_INVALID_UTF8_SUBSTITUTE: 1 file, first wp-includes/class-wp-block-processor.php:1878
+  constant JSON_OBJECT_AS_ARRAY: 1 file, first wp-includes/class-wp-block-processor.php:1878
+  constant JSON_PRETTY_PRINT: 3 files, first wp-includes/block-template-utils.php:1570
+  constant JSON_THROW_ON_ERROR: 1 file, first wp-includes/php-ai-client/src/Providers/Http/DTO/Request.php:215
+  constant JSON_UNESCAPED_LINE_TERMINATORS: 1 file, first wp-includes/class-wp-script-modules.php:1109
+  constant JSON_UNESCAPED_SLASHES: 50 files, first wp-admin/async-upload.php:148
+  constant JSON_UNESCAPED_UNICODE: 3 files, first wp-includes/block-template-utils.php:1570
+libxml:
+  function libxml_clear_errors: 1 file, first wp-includes/SimplePie/src/Parser.php:175
+  function libxml_get_last_error: 1 file, first wp-includes/SimplePie/src/Parser.php:216
+  function libxml_use_internal_errors: 2 files, first wp-includes/class-wp-oembed.php:681
+  constant LIBXML_COMPACT: 1 file, first wp-includes/ID3/getid3.lib.php:16
+  constant LIBXML_DOTTED_VERSION: 1 file, first wp-includes/SimplePie/src/Misc.php:2200
+  constant LIBXML_NONET: 1 file, first wp-includes/ID3/getid3.lib.php:16
+  constant LIBXML_NOWARNING: 1 file, first wp-includes/ID3/getid3.lib.php:16
+mbstring:
+  function mb_check_encoding: 4 files, first wp-includes/PHPMailer/PHPMailer.php:1624
+  function mb_convert_encoding: 8 files, first wp-includes/PHPMailer/PHPMailer.php:1626
+  function mb_decode_mimeheader: 1 file, first wp-includes/PHPMailer/PHPMailer.php:3839
+  function mb_detect_encoding: 1 file, first wp-includes/functions.php:4544
+  function mb_detect_order: 1 file, first wp-includes/functions.php:4544
+  function mb_internal_encoding: 3 files, first wp-includes/PHPMailer/PHPMailer.php:3827
+  function mb_list_encodings: 2 files, first wp-includes/SimplePie/src/Misc.php:349
+mysqli:
+  function mysqli_affected_rows: 1 file, first wp-includes/class-wpdb.php:2311
+  function mysqli_character_set_name: 1 file, first wp-includes/class-wpdb.php:3728
+  function mysqli_close: 1 file, first wp-includes/class-wpdb.php:4054
+  function mysqli_connect_errno: 1 file, first wp-includes/class-wpdb.php:4021
+  function mysqli_connect_error: 1 file, first wp-includes/class-wpdb.php:4022
+  function mysqli_errno: 1 file, first wp-includes/class-wpdb.php:2273
+  function mysqli_error: 1 file, first wp-includes/class-wpdb.php:1803
+  function mysqli_fetch_array: 1 file, first wp-includes/class-wpdb.php:957
+  function mysqli_fetch_field: 1 file, first wp-includes/class-wpdb.php:3944
+  function mysqli_fetch_object: 1 file, first wp-includes/class-wpdb.php:2324
+  function mysqli_free_result: 1 file, first wp-includes/class-wpdb.php:1930
+  function mysqli_get_server_info: 1 file, first wp-includes/class-wpdb.php:4219
+  function mysqli_init: 1 file, first wp-includes/class-wpdb.php:1968
+  function mysqli_insert_id: 1 file, first wp-includes/class-wpdb.php:2315
+  function mysqli_more_results: 1 file, first wp-includes/class-wpdb.php:1939
+  function mysqli_next_result: 1 file, first wp-includes/class-wpdb.php:1940
+  function mysqli_num_fields: 1 file, first wp-includes/class-wpdb.php:3941
+  function mysqli_query: 1 file, first wp-includes/class-wpdb.php:935
+  function mysqli_real_connect: 1 file, first wp-includes/class-wpdb.php:1990
+  function mysqli_real_escape_string: 1 file, first wp-includes/class-wpdb.php:1277
+  function mysqli_report: 1 file, first wp-includes/class-wpdb.php:1966
+  function mysqli_select_db: 1 file, first wp-includes/class-wpdb.php:1197
+  class mysqli: 1 file, first wp-includes/class-wpdb.php:882
+  class mysqli_result: 1 file, first wp-includes/class-wpdb.php:1929
+  constant MYSQLI_REPORT_OFF: 1 file, first wp-includes/class-wpdb.php:1966
+openssl:
+  function openssl_error_string: 1 file, first wp-includes/PHPMailer/PHPMailer.php:3326
+  function openssl_pkcs7_sign: 1 file, first wp-includes/PHPMailer/PHPMailer.php:3297
+  function openssl_pkey_get_private: 1 file, first wp-includes/PHPMailer/PHPMailer.php:5226
+  function openssl_sign: 1 file, first wp-includes/PHPMailer/PHPMailer.php:5230
+  function openssl_x509_parse: 2 files, first wp-includes/Requests/src/Transport/Fsockopen.php:492
+  constant PKCS7_DETACHED: 1 file, first wp-includes/PHPMailer/PHPMailer.php:3311
+pcre:
+  function preg_match: 180 files, first wp-admin/edit-form-advanced.php:42
+  function preg_match_all: 25 files, first wp-admin/includes/post.php:1178
+  function preg_quote: 27 files, first wp-admin/includes/class-ftp.php:831
+  function preg_replace: 152 files, first wp-admin/admin-header.php:102
+  function preg_replace_callback: 21 files, first wp-admin/includes/media.php:229
+  function preg_split: 38 files, first wp-admin/includes/ajax-actions.php:3286
+  constant PCRE_VERSION: 1 file, first wp-includes/SimplePie/src/Misc.php:2190
+  constant PREG_OFFSET_CAPTURE: 5 files, first wp-includes/Requests/src/Ipv6.php:107
+  constant PREG_SET_ORDER: 6 files, first wp-includes/SimplePie/src/Misc.php:82
+  constant PREG_SPLIT_DELIM_CAPTURE: 3 files, first wp-includes/class-wp-text-diff-renderer-inline.php:29
+  constant PREG_SPLIT_NO_EMPTY: 7 files, first wp-admin/includes/class-ftp.php:192
+  constant PREG_UNMATCHED_AS_NULL: 1 file, first wp-includes/SimplePie/src/IRI.php:308
+PDO:
+  class PDO: 1 file, first wp-includes/SimplePie/src/Cache/MySQL.php:71
+  class PDOException: 1 file, first wp-includes/SimplePie/src/Cache/MySQL.php:72
+random:
+  function mt_rand: 8 files, first wp-admin/admin.php:81
+  function random_bytes: 6 files, first wp-includes/sodium_compat/src/Compat.php:433
+  function random_int: 4 files, first wp-admin/setup-config.php:353
+Reflection:
+  class ReflectionClass: 4 files, first wp-includes/SimplePie/src/File.php:431
+  class ReflectionException: 1 file, first wp-admin/includes/template.php:1260
+  class ReflectionFunction: 1 file, first wp-admin/includes/template.php:1258
+  class ReflectionMethod: 2 files, first wp-admin/includes/template.php:1254
+  class ReflectionNamedType: 1 file, first wp-includes/php-ai-client/src/Providers/Http/HttpTransporter.php:158
+  class ReflectionObject: 1 file, first wp-includes/php-ai-client/src/Providers/Http/HttpTransporter.php:142
+session:
+  function session_write_close: 1 file, first wp-admin/includes/file.php:580
+  constant PHP_SESSION_ACTIVE: 2 files, first wp-admin/includes/class-wp-site-health.php:1213
+SimpleXML:
+  class SimpleXMLElement: 3 files, first wp-includes/ID3/getid3.lib.php:785
+sockets:
+  function socket_accept: 1 file, first wp-admin/includes/class-ftp-sockets.php:179
+  function socket_bind: 1 file, first wp-admin/includes/class-ftp-sockets.php:146
+  function socket_close: 1 file, first wp-admin/includes/class-ftp-sockets.php:41
+  function socket_connect: 1 file, first wp-admin/includes/class-ftp-sockets.php:60
+  function socket_create: 1 file, first wp-admin/includes/class-ftp-sockets.php:54
+  function socket_getsockname: 1 file, first wp-admin/includes/class-ftp-sockets.php:141
+  function socket_last_error: 1 file, first wp-admin/includes/class-ftp-sockets.php:40
+  function socket_listen: 1 file, first wp-admin/includes/class-ftp-sockets.php:151
+  function socket_read: 1 file, first wp-admin/includes/class-ftp-sockets.php:79
+  function socket_set_option: 1 file, first wp-admin/includes/class-ftp-sockets.php:39
+  function socket_strerror: 1 file, first wp-admin/includes/class-ftp-sockets.php:40
+  function socket_write: 1 file, first wp-admin/includes/class-ftp-sockets.php:99
+  constant AF_INET: 1 file, first wp-admin/includes/class-ftp-sockets.php:54
+  constant PHP_BINARY_READ: 1 file, first wp-admin/includes/class-ftp-sockets.php:79
+  constant SOCK_STREAM: 1 file, first wp-admin/includes/class-ftp-sockets.php:54
+  constant SOL_SOCKET: 1 file, first wp-admin/includes/class-ftp-sockets.php:39
+  constant SOL_TCP: 1 file, first wp-admin/includes/class-ftp-sockets.php:54
+  constant SO_RCVTIMEO: 1 file, first wp-admin/includes/class-ftp-sockets.php:39
+  constant SO_SNDTIMEO: 1 file, first wp-admin/includes/class-ftp-sockets.php:44
+SPL:
+  function iterator_to_array: 4 files, first wp-includes/ai-client/adapters/class-wp-ai-client-cache.php:236
+  function spl_autoload_register: 6 files, first wp-includes/Requests/src/Autoload.php:119
+  function spl_object_id: 2 files, first wp-includes/class-wp-widget-factory.php:75
+  class ArrayIterator: 5 files, first wp-includes/Requests/src/Cookie/Jar.php:124
+  class ArrayObject: 2 files, first wp-includes/class-wp-customize-manager.php:1251
+  class BadMethodCallException: 2 files, first wp-includes/ai-client/class-wp-ai-client-prompt-builder.php:455
+  class InvalidArgumentException: 40 files, first wp-includes/Requests/src/Exception/InvalidArgument.php:13
+  class LogicException: 11 files, first wp-includes/Requests/src/Hooks.php:101
+  class OutOfBoundsException: 1 file, first wp-includes/sodium_compat/src/Core/Curve25519/Fe.php:167
+  class RangeException: 13 files, first wp-includes/sodium_compat/src/Core/Base64/Original.php:120
+  class RecursiveArrayIterator: 1 file, first wp-includes/Requests/src/Transport/Curl.php:632
+  class RecursiveDirectoryIterator: 2 files, first wp-includes/block-template-utils.php:304
+  class RecursiveIteratorIterator: 3 files, first wp-includes/Requests/src/Transport/Curl.php:632
+  class RecursiveRegexIterator: 2 files, first wp-includes/block-template-utils.php:305
+  class RegexIterator: 2 files, first wp-includes/block-template-utils.php:305
+  class RuntimeException: 10 files, first wp-includes/php-ai-client/src/Common/Exception/RuntimeException.php:15
+  class UnexpectedValueException: 4 files, first wp-includes/class-wp-block-bindings-registry.php:256
+tokenizer:
+  constant T_OBJECT_OPERATOR: 1 file, first wp-admin/includes/misc.php:657
+  constant T_STRING: 1 file, first wp-admin/includes/misc.php:654
+xml:
+  function xml_error_string: 4 files, first wp-admin/link-parse-opml.php:95
+  function xml_get_current_byte_index: 1 file, first wp-includes/SimplePie/src/Parser.php:168
+  function xml_get_current_column_number: 2 files, first wp-includes/SimplePie/src/Parser.php:167
+  function xml_get_current_line_number: 4 files, first wp-admin/link-parse-opml.php:96
+  function xml_get_error_code: 5 files, first wp-admin/link-parse-opml.php:95
+  function xml_parse: 6 files, first wp-admin/link-parse-opml.php:91
+  function xml_parse_into_struct: 2 files, first wp-includes/SimplePie/src/Parser.php:130
+  function xml_parser_create: 6 files, first wp-admin/link-parse-opml.php:86
+  function xml_parser_create_ns: 2 files, first wp-includes/SimplePie/src/Parser.php:139
+  function xml_parser_set_option: 3 files, first wp-includes/IXR/class-IXR-message.php:94
+  function xml_set_character_data_handler: 4 files, first wp-includes/IXR/class-IXR-message.php:97
+  function xml_set_default_handler: 1 file, first wp-includes/atomlib.php:164
+  function xml_set_element_handler: 5 files, first wp-admin/link-parse-opml.php:89
+  function xml_set_end_namespace_decl_handler: 1 file, first wp-includes/atomlib.php:166
+  function xml_set_start_namespace_decl_handler: 1 file, first wp-includes/atomlib.php:165
+  constant XML_ERROR_NONE: 1 file, first wp-includes/rss.php:86
+  constant XML_OPTION_CASE_FOLDING: 3 files, first wp-includes/IXR/class-IXR-message.php:94
+  constant XML_OPTION_SKIP_WHITE: 2 files, first wp-includes/SimplePie/src/Parser.php:140
+xmlreader:
+  class XMLReader: 1 file, first wp-includes/SimplePie/src/Parser.php:176
+Zend OPcache:
+  function opcache_invalidate: 1 file, first wp-admin/includes/file.php:2774
+zip:
+  class ZipArchive: 3 files, first wp-admin/includes/file.php:1691
+zlib:
+  function gzclose: 1 file, first wp-admin/includes/class-pclzip.php:2840
+  function gzdecode: 3 files, first wp-includes/SimplePie/src/File.php:256
+  function gzdeflate: 3 files, first wp-admin/includes/class-pclzip.php:2700
+  function gzinflate: 5 files, first wp-admin/includes/class-pclzip.php:3900
+  function gzopen: 1 file, first wp-admin/includes/class-pclzip.php:2822
+  function gzputs: 1 file, first wp-admin/includes/class-pclzip.php:2834
+  function gzread: 1 file, first wp-admin/includes/class-pclzip.php:4031
+  function gzuncompress: 5 files, first wp-includes/ID3/module.audio-video.quicktime.php:690
+  function gzwrite: 1 file, first wp-admin/includes/class-pclzip.php:5622
+
+Missing in nphp, and the files have another way: 143 functions, 4 classes, 21 constants
+Core:
+  class ValueError: 1 file, first wp-includes/compat.php:721 (only behind a check)
+standard:
+  function array_all: 3 files, first wp-includes/class-wp-user.php:833 (the files declare it)
+  function array_any: 9 files, first wp-admin/includes/class-wp-site-health.php:3828 (the files declare it)
+  function array_first: 3 files, first wp-includes/class-wp-walker.php:237 (the files declare it)
+  function array_is_list: 11 files, first wp-includes/class-wp-view-config-data.php:274 (the files declare it)
+  function array_last: 6 files, first wp-admin/includes/ajax-actions.php:131 (the files declare it)
+  function disk_free_space: 3 files, first wp-admin/includes/class-wp-site-health.php:1855 (only behind a check)
+  function dl: 1 file, first wp-admin/includes/class-ftp.php:912 (only behind a check)
+  function gethostname: 1 file, first wp-includes/PHPMailer/PHPMailer.php:4516 (only behind a check)
+  function getmypid: 1 file, first wp-includes/class-phpass.php:63 (only behind a check)
+  function inet_ntop: 1 file, first wp-includes/functions.php:8428 (only behind a check)
+  function inet_pton: 1 file, first wp-includes/functions.php:8428 (only behind a check)
+  function ini_get_all: 1 file, first wp-includes/load.php:1720 (only behind a check)
+  function is_executable: 1 file, first wp-includes/class-snoopy.php:208 (only behind a check)
+  function phpinfo: 1 file, first wp-includes/functions.php:6310 (only behind a check)
+  function str_contains: 126 files, first wp-admin/comment.php:299 (the files declare it)
+  function str_ends_with: 46 files, first wp-admin/includes/class-language-pack-upgrader.php:340 (the files declare it)
+  function str_starts_with: 110 files, first wp-admin/includes/ajax-actions.php:3396 (the files declare it)
+  function stream_context_set_options: 1 file, first wp-includes/Requests/src/Transport/Fsockopen.php:152 (only behind a check)
+  function stripos: 38 files, first wp-admin/includes/ajax-actions.php:216 (the files declare it)
+  function utf8_encode: 2 files, first wp-admin/includes/export.php:253 (the files declare it)
+  constant ENT_IGNORE: 1 file, first wp-includes/ID3/getid3.php:21 (only behind a check)
+  constant ENT_SUBSTITUTE: 1 file, first wp-includes/html-api/class-wp-html-processor.php:1546 (the files declare it)
+  constant IMAGETYPE_AVIF: 3 files, first wp-admin/includes/image.php:1178 (the files declare it)
+  constant IMAGETYPE_HEIF: 1 file, first wp-includes/media.php:6001 (the files declare it)
+  constant STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT: 1 file, first wp-includes/PHPMailer/SMTP.php:499 (only behind a check)
+com_dotnet:
+  class com: 1 file, first wp-includes/ID3/getid3.lib.php:1795 (only behind a check)
+curl:
+  constant CURLOPT_REDIR_PROTOCOLS: 1 file, first wp-includes/Requests/src/Transport/Curl.php:120 (only behind a check)
+fileinfo:
+  function finfo_close: 1 file, first wp-includes/functions.php:3212 (only behind a check)
+  function finfo_file: 1 file, first wp-includes/functions.php:3209 (only behind a check)
+  function finfo_open: 1 file, first wp-includes/functions.php:3208 (only behind a check)
+  function mime_content_type: 1 file, first wp-includes/ms-files.php:41 (only behind a check)
+  constant FILEINFO_MIME_TYPE: 1 file, first wp-includes/functions.php:3208 (only behind a check)
+ftp:
+  function ftp_chmod: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:342 (only behind a check)
+  function ftp_ssl_connect: 1 file, first wp-admin/includes/class-wp-filesystem-ftpext.php:133 (only behind a check)
+  constant FTP_ASCII: 3 files, first wp-admin/includes/class-ftp-pure.php:98 (the files declare it)
+  constant FTP_BINARY: 5 files, first wp-admin/includes/class-ftp-pure.php:136 (the files declare it)
+gd:
+  function gd_info: 2 files, first wp-admin/includes/class-wp-debug-data.php:758 (only behind a check)
+  function imageantialias: 1 file, first wp-includes/class-wp-image-editor-gd.php:388 (only behind a check)
+  function imageavif: 2 files, first wp-admin/includes/image-edit.php:401 (only behind a check)
+  function imagecreatefromavif: 1 file, first wp-includes/class-wp-image-editor-gd.php:116 (only behind a check)
+  function imagecreatefromwebp: 2 files, first wp-admin/includes/image.php:1231 (only behind a check)
+  function imagedestroy: 2 files, first wp-admin/includes/image-edit.php:554 (only behind a check)
+  function imageinterlace: 1 file, first wp-includes/class-wp-image-editor-gd.php:539 (only behind a check)
+  function imageistruecolor: 1 file, first wp-includes/class-wp-image-editor-gd.php:548 (only behind a check)
+  function imagerotate: 2 files, first wp-admin/includes/image-edit.php:550 (only behind a check)
+  function imagewebp: 2 files, first wp-admin/includes/image-edit.php:395 (only behind a check)
+  constant IMG_AVIF: 2 files, first wp-includes/class-wp-image-editor-gd.php:77 (the files declare it)
+  constant IMG_WEBP_LOSSLESS: 1 file, first wp-includes/class-wp-image-editor-gd.php:620 (only behind a check)
+gettext:
+  function _: 1 file, first wp-includes/class-pop3.php:95 (the files declare it)
+iconv:
+  function iconv_mime_decode: 1 file, first wp-mail.php:128 (only behind a check)
+intl:
+  function normalizer_is_normalized: 1 file, first wp-includes/formatting.php:1625 (only behind a check)
+  function normalizer_normalize: 1 file, first wp-includes/formatting.php:1626 (only behind a check)
+libxml:
+  function libxml_disable_entity_loader: 2 files, first wp-includes/ID3/getid3.lib.php:749 (only behind a check)
+  function libxml_set_external_entity_loader: 1 file, first wp-includes/ID3/getid3.lib.php:763 (only behind a check)
+  constant LIBXML_VERSION: 1 file, first wp-includes/ID3/getid3.lib.php:15 (only behind a check)
+mbstring:
+  function mb_chr: 1 file, first wp-includes/html-api/class-wp-html-decoder.php:503 (the files declare it)
+  function mb_ord: 1 file, first wp-includes/formatting.php:2974 (the files declare it)
+  function mb_scrub: 1 file, first wp-includes/utf8.php:118 (only behind a check)
+  function mb_stripos: 1 file, first wp-includes/class-wp-customize-nav-menus.php:462 (only behind a check)
+  function mb_strlen: 11 files, first wp-admin/includes/post.php:1613 (the files declare it)
+  function mb_strtolower: 2 files, first wp-includes/fonts/class-wp-font-utils.php:114 (only behind a check)
+  function mb_substitute_character: 1 file, first wp-includes/utf8.php:116 (only behind a check)
+  function mb_substr: 10 files, first wp-admin/includes/post.php:1614 (the files declare it)
+mysqli:
+  function mysqli_set_charset: 1 file, first wp-includes/class-wpdb.php:927 (only behind a check)
+openssl:
+  function openssl_decrypt: 1 file, first wp-includes/sodium_compat/src/Compat.php:632 (only behind a check)
+  function openssl_encrypt: 1 file, first wp-includes/sodium_compat/src/Compat.php:692 (only behind a check)
+  function openssl_get_cipher_methods: 1 file, first wp-includes/sodium_compat/src/Compat.php:572 (only behind a check)
+  function openssl_pkey_free: 1 file, first wp-includes/PHPMailer/PHPMailer.php:5233 (only behind a check)
+  function openssl_random_pseudo_bytes: 1 file, first wp-includes/PHPMailer/PHPMailer.php:3036 (only behind a check)
+  constant OPENSSL_RAW_DATA: 1 file, first wp-includes/sodium_compat/src/Compat.php:636 (only behind a check)
+  constant OPENSSL_TLSEXT_SERVER_NAME: 1 file, first wp-includes/Requests/src/Transport/Fsockopen.php:125 (only behind a check)
+posix:
+  function posix_getgrgid: 2 files, first wp-admin/includes/class-wp-filesystem-direct.php:310 (only behind a check)
+  function posix_getpwuid: 2 files, first wp-admin/includes/class-wp-filesystem-direct.php:265 (only behind a check)
+session:
+  function session_status: 2 files, first wp-admin/includes/class-wp-site-health.php:1213 (only behind a check)
+SimpleXML:
+  function simplexml_import_dom: 1 file, first wp-includes/class-wp-oembed.php:724 (only behind a check)
+  function simplexml_load_string: 1 file, first wp-includes/ID3/getid3.lib.php:750 (only behind a check)
+sockets:
+  constant SOCKET_EINTR: 1 file, first wp-includes/PHPMailer/SMTP.php:1380 (only behind a check)
+sodium:
+  function sodium_bin2base64: 1 file, first wp-includes/functions.php:9368 (the files declare it)
+  function sodium_bin2hex: 1 file, first wp-includes/sodium_compat/src/Compat.php:287 (the files declare it)
+  function sodium_compare: 1 file, first wp-includes/sodium_compat/src/Compat.php:319 (the files declare it)
+  function sodium_crypto_aead_aes256gcm_is_available: 1 file, first wp-includes/sodium_compat/src/Compat.php:556 (the files declare it)
+  function sodium_crypto_aead_chacha20poly1305_decrypt: 1 file, first wp-includes/sodium_compat/src/Compat.php:767 (the files declare it)
+  function sodium_crypto_aead_chacha20poly1305_encrypt: 1 file, first wp-includes/sodium_compat/src/Compat.php:842 (the files declare it)
+  function sodium_crypto_aead_chacha20poly1305_ietf_decrypt: 1 file, first wp-includes/sodium_compat/src/Compat.php:924 (the files declare it)
+  function sodium_crypto_aead_chacha20poly1305_ietf_encrypt: 1 file, first wp-includes/sodium_compat/src/Compat.php:1014 (the files declare it)
+  function sodium_crypto_aead_xchacha20poly1305_ietf_decrypt: 1 file, first wp-includes/sodium_compat/src/Compat.php:1109 (the files declare it)
+  function sodium_crypto_aead_xchacha20poly1305_ietf_encrypt: 1 file, first wp-includes/sodium_compat/src/Compat.php:1183 (the files declare it)
+  function sodium_crypto_auth: 1 file, first wp-includes/sodium_compat/src/Compat.php:1253 (the files declare it)
+  function sodium_crypto_auth_verify: 1 file, first wp-includes/sodium_compat/src/Compat.php:1306 (the files declare it)
+  function sodium_crypto_box: 1 file, first wp-includes/sodium_compat/src/Compat.php:1354 (the files declare it)
+  function sodium_crypto_box_keypair: 1 file, first wp-includes/sodium_compat/src/Compat.php:1467 (the files declare it)
+  function sodium_crypto_box_keypair_from_secretkey_and_publickey: 1 file, first wp-includes/sodium_compat/src/Compat.php:1507 (the files declare it)
+  function sodium_crypto_box_open: 1 file, first wp-includes/sodium_compat/src/Compat.php:1558 (the files declare it)
+  function sodium_crypto_box_publickey: 1 file, first wp-includes/sodium_compat/src/Compat.php:1591 (the files declare it)
+  function sodium_crypto_box_publickey_from_secretkey: 1 file, first wp-includes/sodium_compat/src/Compat.php:1624 (the files declare it)
+  function sodium_crypto_box_seal: 1 file, first wp-includes/sodium_compat/src/Compat.php:1397 (the files declare it)
+  function sodium_crypto_box_seal_open: 1 file, first wp-includes/sodium_compat/src/Compat.php:1442 (the files declare it)
+  function sodium_crypto_box_secretkey: 1 file, first wp-includes/sodium_compat/src/Compat.php:1657 (the files declare it)
+  function sodium_crypto_box_seed_keypair: 1 file, first wp-includes/sodium_compat/src/Compat.php:1686 (the files declare it)
+  function sodium_crypto_core_ristretto255_add: 1 file, first wp-includes/sodium_compat/src/Compat.php:4154 (the files declare it)
+  function sodium_crypto_core_ristretto255_from_hash: 1 file, first wp-includes/sodium_compat/src/Compat.php:4192 (the files declare it)
+  function sodium_crypto_core_ristretto255_is_valid_point: 1 file, first wp-includes/sodium_compat/src/Compat.php:4125 (the files declare it)
+  function sodium_crypto_core_ristretto255_random: 1 file, first wp-includes/sodium_compat/src/Compat.php:4206 (the files declare it)
+  function sodium_crypto_core_ristretto255_scalar_add: 1 file, first wp-includes/sodium_compat/src/Compat.php:4290 (the files declare it)
+  function sodium_crypto_core_ristretto255_scalar_complement: 1 file, first wp-includes/sodium_compat/src/Compat.php:4270 (the files declare it)
+  function sodium_crypto_core_ristretto255_scalar_invert: 1 file, first wp-includes/sodium_compat/src/Compat.php:4237 (the files declare it)
+  function sodium_crypto_core_ristretto255_scalar_mul: 1 file, first wp-includes/sodium_compat/src/Compat.php:4330 (the files declare it)
+  function sodium_crypto_core_ristretto255_scalar_negate: 1 file, first wp-includes/sodium_compat/src/Compat.php:4253 (the files declare it)
+  function sodium_crypto_core_ristretto255_scalar_random: 1 file, first wp-includes/sodium_compat/src/Compat.php:4220 (the files declare it)
+  function sodium_crypto_core_ristretto255_scalar_reduce: 1 file, first wp-includes/sodium_compat/src/Compat.php:4385 (the files declare it)
+  function sodium_crypto_core_ristretto255_scalar_sub: 1 file, first wp-includes/sodium_compat/src/Compat.php:4310 (the files declare it)
+  function sodium_crypto_core_ristretto255_sub: 1 file, first wp-includes/sodium_compat/src/Compat.php:4174 (the files declare it)
+  function sodium_crypto_generichash: 2 files, first wp-includes/functions.php:9367 (the files declare it)
+  function sodium_crypto_generichash_final: 1 file, first wp-includes/sodium_compat/src/Compat.php:1768 (the files declare it)
+  function sodium_crypto_generichash_init: 1 file, first wp-includes/sodium_compat/src/Compat.php:1829 (the files declare it)
+  function sodium_crypto_generichash_update: 1 file, first wp-includes/sodium_compat/src/Compat.php:1911 (the files declare it)
+  function sodium_crypto_pwhash: 1 file, first wp-includes/sodium_compat/src/Compat.php:2272 (the files declare it)
+  function sodium_crypto_pwhash_scryptsalsa208sha256: 1 file, first wp-includes/sodium_compat/src/Compat.php:2423 (the files declare it)
+  function sodium_crypto_pwhash_scryptsalsa208sha256_str: 1 file, first wp-includes/sodium_compat/src/Compat.php:2485 (the files declare it)
+  function sodium_crypto_pwhash_scryptsalsa208sha256_str_verify: 1 file, first wp-includes/sodium_compat/src/Compat.php:2522 (the files declare it)
+  function sodium_crypto_pwhash_str: 1 file, first wp-includes/sodium_compat/src/Compat.php:2324 (the files declare it)
+  function sodium_crypto_pwhash_str_verify: 1 file, first wp-includes/sodium_compat/src/Compat.php:2387 (the files declare it)
+  function sodium_crypto_scalarmult: 1 file, first wp-includes/sodium_compat/src/Compat.php:2571 (the files declare it)
+  function sodium_crypto_scalarmult_base: 1 file, first wp-includes/sodium_compat/src/Compat.php:2613 (the files declare it)
+  function sodium_crypto_scalarmult_ristretto255: 1 file, first wp-includes/sodium_compat/src/Compat.php:4350 (the files declare it)
+  function sodium_crypto_scalarmult_ristretto255_base: 1 file, first wp-includes/sodium_compat/src/Compat.php:4368 (the files declare it)
+  function sodium_crypto_secretbox: 1 file, first wp-includes/sodium_compat/src/Compat.php:2661 (the files declare it)
+  function sodium_crypto_secretbox_open: 1 file, first wp-includes/sodium_compat/src/Compat.php:2709 (the files declare it)
+  function sodium_crypto_shorthash: 1 file, first wp-includes/sodium_compat/src/Compat.php:2952 (the files declare it)
+  function sodium_crypto_sign: 1 file, first wp-includes/sodium_compat/src/Compat.php:3005 (the files declare it)
+  function sodium_crypto_sign_detached: 1 file, first wp-includes/sodium_compat/src/Compat.php:3268 (the files declare it)
+  function sodium_crypto_sign_ed25519_pk_to_curve25519: 1 file, first wp-includes/sodium_compat/src/Compat.php:3343 (the files declare it)
+  function sodium_crypto_sign_ed25519_sk_to_curve25519: 1 file, first wp-includes/sodium_compat/src/Compat.php:3377 (the files declare it)
+  function sodium_crypto_sign_keypair: 1 file, first wp-includes/sodium_compat/src/Compat.php:3071 (the files declare it)
+  function sodium_crypto_sign_keypair_from_secretkey_and_publickey: 1 file, first wp-includes/sodium_compat/src/Compat.php:3106 (the files declare it)
+  function sodium_crypto_sign_open: 1 file, first wp-includes/sodium_compat/src/Compat.php:3050 (the files declare it)
+  function sodium_crypto_sign_publickey: 1 file, first wp-includes/sodium_compat/src/Compat.php:3164 (the files declare it)
+  function sodium_crypto_sign_publickey_from_secretkey: 1 file, first wp-includes/sodium_compat/src/Compat.php:3197 (the files declare it)
+  function sodium_crypto_sign_secretkey: 1 file, first wp-includes/sodium_compat/src/Compat.php:3230 (the files declare it)
+  function sodium_crypto_sign_seed_keypair: 1 file, first wp-includes/sodium_compat/src/Compat.php:3127 (the files declare it)
+  function sodium_crypto_sign_verify_detached: 2 files, first wp-includes/sodium_compat/src/Compat.php:3307 (the files declare it)
+  function sodium_crypto_stream: 1 file, first wp-includes/sodium_compat/src/Compat.php:3428 (the files declare it)
+  function sodium_crypto_stream_xchacha20: 1 file, first wp-includes/sodium_compat/src/Compat.php:3540 (the files declare it)
+  function sodium_crypto_stream_xchacha20_xor: 1 file, first wp-includes/sodium_compat/src/Compat.php:3591 (the files declare it)
+  function sodium_crypto_stream_xchacha20_xor_ic: 1 file, first wp-includes/sodium_compat/src/Compat.php:3645 (the files declare it)
+  function sodium_crypto_stream_xor: 1 file, first wp-includes/sodium_compat/src/Compat.php:3480 (the files declare it)
+  function sodium_hex2bin: 1 file, first wp-includes/sodium_compat/src/Compat.php:3689 (the files declare it)
+  function sodium_increment: 2 files, first wp-includes/sodium_compat/src/Compat.php:3716 (the files declare it)
+  function sodium_memcmp: 1 file, first wp-includes/sodium_compat/src/Compat.php:3815 (the files declare it)
+  function sodium_memzero: 1 file, first wp-includes/sodium_compat/src/Compat.php:3846 (the files declare it)
+  function sodium_pad: 1 file, first wp-includes/sodium_compat/src/Compat.php:3884 (the files declare it)
+  function sodium_unpad: 1 file, first wp-includes/sodium_compat/src/Compat.php:3974 (the files declare it)
+  class SodiumException: 24 files, first wp-includes/sodium_compat/lib/php72compat.php:222 (the files declare it)
+  constant SODIUM_BASE64_VARIANT_URLSAFE_NO_PADDING: 1 file, first wp-includes/functions.php:9368 (the files declare it)
+  constant SODIUM_CRYPTO_SIGN_BYTES: 1 file, first wp-admin/includes/file.php:1494 (the files declare it)
+  constant SODIUM_CRYPTO_SIGN_PUBLICKEYBYTES: 1 file, first wp-admin/includes/file.php:1503 (the files declare it)
+  constant SODIUM_LIBRARY_MAJOR_VERSION: 1 file, first wp-includes/sodium_compat/src/Compat.php:3767 (the files declare it)
+  constant SODIUM_LIBRARY_MINOR_VERSION: 1 file, first wp-includes/sodium_compat/src/Compat.php:3785 (the files declare it)
+  constant SODIUM_LIBRARY_VERSION: 1 file, first wp-admin/includes/file.php:1460 (the files declare it)
+SPL:
+  class SplFixedArray: 8 files, first wp-includes/sodium_compat/src/Core/AES/Block.php:10 (the files declare it)
+tokenizer:
+  function token_get_all: 1 file, first wp-admin/includes/misc.php:644 (only behind a check)
+xml:
+  function xml_parser_free: 7 files, first wp-admin/link-parse-opml.php:102 (only behind a check)
+Zend OPcache:
+  function opcache_get_status: 2 files, first wp-admin/includes/class-wp-debug-data.php:463 (only behind a check)
+zlib:
+  function gzencode: 1 file, first wp-admin/includes/ajax-actions.php:221 (only behind a check)
+apache2handler:
+  function apache_get_modules: 1 file, first wp-includes/functions.php:6298 (only behind a check)
+fpm:
+  function fastcgi_finish_request: 1 file, first wp-cron.php:28 (only behind a check)
+litespeed:
+  function litespeed_finish_request: 1 file, first wp-cron.php:30 (only behind a check)
+
+For compiler mode (dev-docs/00-overview.md, "Which mode to choose"):
+  include with a worked-out path: 281 files, first wp-admin/about.php:43
+
+1900 files read.
