@@ -1986,8 +1986,20 @@ on main too, and moves by a point from one build to the next as the
 loop of numbers, which grew by story 4's steps, is laid out. The
 nearest after it is `table-labels.php` interpreted (48.5%, 48.9%
 before). `script-overall.php` is over 50% and 25% on this machine, as
-before story 4 and as on main; its limits are checked in CI, where its
-PHP takes four times as long.
+before story 4 and as on main; its limits are checked in CI, where PHP
+takes 4.8 s for it and main's nphp 28.8% and 13.5% of that.
+
+With main merged in again (epic 19, story 6), the same day, 10 rounds:
+`script-epic-18.php` 663 ms of PHP's 1,454 (45.6%) with 2,540 KiB
+(10.4%) interpreted and 327 ms (22.5%) with 646 KiB (2.6%) compiled;
+`nested-arrays.php` 90.2 ms of 179 (**50.3%**) and 40.7 ms (22.7%);
+`table-labels.php` 78.5 ms of 160 (49.2%) and 29.2 ms (18.3%);
+`key-checks.php` 66.3 ms of 140 (47.3%); story 4's three parts 38.3%
+and 18.7%, 33.5% and 21.2%, 33.0% and 11.9%; `script-epic-19.php`
+310 ms of 755 (41.0%) and 121 ms (16.0%), and its six parts between
+24.1% and 46.4% interpreted and 4.7% and 17.5% compiled;
+`script-overall.php` 1,574 ms of 2,690 (58.5%) and 695 ms (25.8%). No
+part holds more than 9.2% of PHP's memory interpreted or 1.8% compiled.
 
 Memory: nothing is kept that was not, and there is no cache. The steps
 added make nphp's file 49 KiB larger than story 4's was (6,338 KiB),

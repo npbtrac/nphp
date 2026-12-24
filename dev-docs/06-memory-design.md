@@ -193,17 +193,14 @@ ends or the loop starts again.
 (`pointer_place`). Moving it is a write: a shared array is copied first,
 and, as in PHP, a copy of an array whose pointer is past the end starts
 again. In 160 scripts of 60 random moves, writes and copies each, nphp
-printed what PHP 8.5.14 printed but in cases that show how PHP keeps an
-array inside, which nphp doesn't copy:
-
-- a pointer past the end, or on an element that was taken out, of an
-  array with numbers for keys that has gaps (`[1 => 5, 7 => 6]`), or that
-  a copy of closes up: PHP may then find another element, or none, than
-  nphp, which finds the next one there is;
-- the key `$list[] = ...` takes after the last elements of a list were
-  taken out and a smaller key was written: PHP may go back to the smaller
-  one (`$list = [1 => 1, 2 => 2]; unset($list[1], $list[2]); $list[1] =
-  3; $list[] = 4;` gives the key 2 in PHP and 3 in nphp).
+printed what PHP 8.5.14 printed but in one case that shows how PHP keeps
+an array inside, which nphp doesn't copy: a pointer past the end, or on
+an element that was taken out, of an array with numbers for keys that
+has gaps (`[1 => 5, 7 => 6]`), or that a copy of closes up. PHP may then
+find another element, or none, than nphp, which finds the next one there
+is. (The key `$list[] = ...` takes after the last elements of a list
+were taken out and a smaller key was written was a second one: it is
+PHP's since story 3.)
 
 ### Keys
 
