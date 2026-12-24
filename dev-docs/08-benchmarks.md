@@ -1940,6 +1940,32 @@ on this machine move by, so it is to be watched. `script-overall.php` is
 over 50% and 25% on this machine as before (56.8% and 26.5% before the
 merge); its limits are checked in CI.
 
+#### Epic 19, stories 1 and 6, with story 3 of epic 18
+
+Story 6 with main merged into it once story 3 of epic 18 (#233) was
+there. Measured on Dec 24, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10
+rounds, in turn.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `conditional-functions.php` | 75.9 ms, 24,232 KiB | 19.8 ms (26.0%), 2,032 KiB (8.4%) | 4.0 ms (5.3%), 292 KiB (1.2%) |
+| `chosen-functions.php` | 104 ms, 24,198 KiB | 34.7 ms (33.3%), 1,980 KiB (8.2%) | 18.6 ms (17.9%), 284 KiB (1.2%) |
+| `default-values.php` | 77.8 ms, 24,238 KiB | 16.9 ms (21.8%), 1,896 KiB (7.8%) | 3.7 ms (4.7%), 144 KiB (0.6%) |
+| `named-arguments.php` | 174 ms, 24,312 KiB | 46.5 ms (26.7%), 2,104 KiB (8.7%) | 23.4 ms (13.5%), 148 KiB (0.6%) |
+| `found-names.php` | 223 ms, 24,278 KiB | 90.9 ms (40.8%), 2,096 KiB (8.6%) | 37.0 ms (16.6%), 360 KiB (1.5%) |
+| `worked-defaults.php` | 114 ms, 24,322 KiB | 50.8 ms (44.8%), 2,156 KiB (8.9%) | 18.2 ms (16.1%), 360 KiB (1.5%) |
+| `script-epic-19.php` | 759 ms, 24,392 KiB | 296 ms (39.0%), 2,236 KiB (9.2%) | 118 ms (15.6%), 444 KiB (1.8%) |
+| `script-epic-18.php` | 1,316 ms, 24,314 KiB | 583 ms (44.3%), 2,284 KiB (9.4%) | 273 ms (20.8%), 568 KiB (2.3%) |
+| `script-overall.php` | 2,562 ms, 24,392 KiB | 1,414 ms (55.2%), 2,448 KiB (10.0%) | 650 ms (25.4%), 628 KiB (2.6%) |
+
+Every part of epic 19 is below its goals, and so is each of epic 18's
+eight with this build: the nearest are `table-labels.php` (48.1%) and
+`nested-arrays.php` (46.9%) interpreted, and `nested-arrays.php` (22.6%)
+compiled, where story 3 alone had 48.6%, 46.5% and 22.7%.
+`script-overall.php` is over 50% and 25% on this machine, as it is on
+main (56.7% and 25.8%); its limits are checked in CI, whose PHP takes
+four times as long for that script.
+
 ## What to look at next
 
 Ordered by how far each part is from its goal, or by how much it would

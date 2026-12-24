@@ -1633,11 +1633,11 @@ again over a long list in a loop), default values
 and arguments given by name (epic 19, story 1: `default_values.php`; of
 functions declared only in some runs: `conditional_defaults.php` and
 `chosen_functions.php`; of calls whose body is copied:
-`copied_calls.php`; of functions found by
-their names: `found_calls.php` and `named_found_calls.php`; arrays
-written in the script and changed in loops and in copied bodies:
-`kept_lists.php`; of any values compared in loops:
-`loop_comparisons.php`),
+`copied_calls.php`; of functions found by their names: `found_calls.php`
+and `named_found_calls.php`; arrays written in the script and changed in
+loops and in copied bodies: `kept_lists.php`; of any values compared in
+loops: `loop_comparisons.php`; of arrays two places hold, given to all
+of these: `shared_call_arrays.php`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
