@@ -121,8 +121,9 @@ pub fn is_joined_name(variable_name: &[u8], name_parts: [&[u8]; 3]) -> bool {
 /// `extract`'s element with the key `name_parts[2]`, after a prefix and
 /// `_` or after nothing. The place found for a key is kept among the
 /// places of the arrays' own hints (`find_number_hints`), by where the
-/// key's bytes are in memory, the scope and the prefix's length: the key
-/// of an array written in the script is at the same place at each call.
+/// key's bytes and the prefix's are in memory, the scope and the prefix's
+/// length: the key of an array written in the script is at the same place
+/// at each call, and so is a prefix written there.
 /// A kept place is only tried: the variable's name is compared with the
 /// parts, so a hint saves the search, and the join of the parts, when it
 /// is right, and changes nothing when it is not.
@@ -134,7 +135,8 @@ fn find_hinted_place<Scope: ScopeVariables>(
     let place_hints = find_number_hints();
     let hint_mark = scope_variables
         .find_scope_mark()
-        .wrapping_add(name_parts[0].len() * 2 + name_parts[1].len());
+        .wrapping_add(name_parts[0].len() * 2 + name_parts[1].len())
+        .wrapping_add(name_parts[0].as_ptr() as usize);
     let mixed_word = ((name_parts[2].as_ptr() as u64 >> 3) ^ (hint_mark as u64).rotate_left(29))
         .wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let place_hint =
@@ -386,6 +388,20 @@ pub fn extract_variables<Scope: ScopeVariables>(
         )),
         None => None,
     };
+    extract_checked(array_view, extract_flags, prefix_bytes, scope_variables)
+}
+
+/// [`extract_variables`] of an array, with the number its flags are and
+/// the bytes of its prefix, when it is given one: what a call with an
+/// array, a whole number and a string asks for, with nothing to change
+/// into another type and so no message of a change.
+#[inline(always)]
+pub fn extract_checked<Scope: ScopeVariables>(
+    array_view: ArrayView<'_>,
+    extract_flags: i64,
+    prefix_bytes: Option<&[u8]>,
+    scope_variables: &mut Scope,
+) -> Result<i64, FunctionFailure<'static>> {
     let extract_mode = *EXTRACT_MODE_ITEMS
         .get((extract_flags & 0xFF) as usize)
         .ok_or(FunctionFailure::WrongExtractFlags)?;
@@ -432,12 +448,13 @@ fn extract_items<Scope: ScopeVariables>(
     };
     let mut variable_count = 0;
     let mut next_place = 0;
-    while let Some(place_index) = array_view.find_next_place(next_place) {
+    while let Some((place_index, item_value, place_key)) = array_view.find_walked_place(next_place)
+    {
         next_place = place_index + 1;
-        let Some(item_value) = array_view.find_place_value(place_index) else {
-            continue;
+        let array_key = match place_key {
+            Ok(key_number) => ArrayKey::WholeNumber(key_number),
+            Err(key_text) => ArrayKey::TextKey(key_text.find_bytes()),
         };
-        let array_key = array_view.find_place_key(place_index);
         if let (Some((first_part, middle_part)), ArrayKey::TextKey(key_bytes)) =
             (start_parts, array_key)
             && !key_bytes.is_empty()

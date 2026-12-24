@@ -794,10 +794,28 @@ pub(crate) unsafe fn visit_scope_variables(
     mut visit_variable: impl FnMut(&[u8], *mut ValueCell),
 ) -> bool {
     let variable_count = read_table_number(name_table, 0) as usize;
+    let find_entry_slot = |entry_index: usize| {
+        read_table_number(
+            name_table,
+            TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * entry_index + 8,
+        ) as usize
+    };
+    // A table whose entries are in the order of their slots, as a
+    // function's is, needs no list of the order.
+    let is_ordered = (0..variable_count).all(|entry_index| find_entry_slot(entry_index) == entry_index);
     // Safety: the names' slots are the first ones of the frame, from 0 up,
     // one for each; the hidden cell's slot is a cell of the frame.
     unsafe {
-        visit_in_order(
+        let is_shown = if is_ordered {
+            for entry_index in 0..variable_count {
+                let variable_cell = frame_base.add(entry_index);
+                if read_tag(variable_cell) != UNSET_TAG {
+                    visit_variable(read_table_entry(name_table, entry_index).0, variable_cell);
+                }
+            }
+            true
+        } else {
+            visit_in_order(
             variable_count,
             |entry_items| {
                 for entry_index in 0..variable_count {
@@ -814,7 +832,9 @@ pub(crate) unsafe fn visit_scope_variables(
                     visit_variable(variable_name, variable_cell);
                 }
             },
-        ) && visit_ordered_cells(
+            )
+        };
+        is_shown && visit_ordered_cells(
             frame_base.add(find_store_slot(name_table) as usize),
             |variable_name, variable_cell| {
                 if read_tag(variable_cell) != UNSET_TAG {

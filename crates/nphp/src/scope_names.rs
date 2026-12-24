@@ -105,6 +105,7 @@ impl ScopeNames {
 
     /// Whether the variable in `variable_slot` has the plain name
     /// `name_parts` make together (`is_plain_name` of the scope's rules).
+    #[inline(always)]
     pub fn has_plain_name(&self, variable_slot: usize, name_parts: [&[u8]; 3]) -> bool {
         let mut scope_names = self;
         while variable_slot < scope_names.shared_count {

@@ -44,8 +44,8 @@ use crate::random_source::{RandomSource, measure_range};
 use crate::scope_names::{ScopeNames, find_name_key};
 use crate::scope_rules::{
     CompactNotice, FUNCTION_FLAG_MESSAGE, ScopeFailure, ScopeVariables, VariableState,
-    add_listed_text, add_named_item, check_scope_name, collect_names, extract_variables,
-    list_constants, list_functions, read_flag_argument,
+    add_listed_text, add_named_item, check_scope_name, collect_names, extract_checked,
+    extract_variables, list_constants, list_functions, read_flag_argument,
 };
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeBlock, CodeInstruction, FRAME_MEMORY_SIZE, GLOBAL_FRAME,
@@ -1985,6 +1985,23 @@ fn copy_or_take(variable_cell: &mut ScriptValue, is_taken: bool) -> Option<Scrip
 struct FrameScope<'scope, 'run> {
     script_interpreter: &'scope mut ScriptInterpreter<'run>,
     frame_index: u32,
+    /// The names of the frame's variables, found once.
+    frame_names: &'run Rc<ScopeNames>,
+}
+
+impl<'scope, 'run> FrameScope<'scope, 'run> {
+    /// The variables of the frame `frame_index` of the code that runs.
+    fn find_scope(
+        script_interpreter: &'scope mut ScriptInterpreter<'run>,
+        frame_index: u32,
+    ) -> FrameScope<'scope, 'run> {
+        let frame_names = script_interpreter.find_frame_names(frame_index);
+        FrameScope {
+            script_interpreter,
+            frame_index,
+            frame_names,
+        }
+    }
 }
 
 impl ScopeVariables for FrameScope<'_, '_> {
@@ -2033,21 +2050,21 @@ impl ScopeVariables for FrameScope<'_, '_> {
     }
 
     fn find_named_place(&mut self, name_bytes: &[u8]) -> Option<usize> {
-        let frame_names = self.script_interpreter.find_frame_names(self.frame_index);
+        let frame_names = self.frame_names;
         let variable_slot = frame_names.find_slot_by_bytes(name_bytes)? as usize;
         frame_names
             .has_plain_name(variable_slot, [&[], &[], name_bytes])
             .then_some(variable_slot)
     }
 
+    #[inline(always)]
     fn find_scope_mark(&self) -> usize {
-        Rc::as_ptr(self.script_interpreter.find_frame_names(self.frame_index)) as usize
+        Rc::as_ptr(self.frame_names) as usize
     }
 
+    #[inline(always)]
     fn check_place_name(&self, variable_place: usize, name_parts: [&[u8]; 3]) -> bool {
-        self.script_interpreter
-            .find_frame_names(self.frame_index)
-            .has_plain_name(variable_place, name_parts)
+        self.frame_names.has_plain_name(variable_place, name_parts)
     }
 
     fn has_place_value(&self, variable_place: usize) -> bool {
@@ -11309,6 +11326,56 @@ impl<'run> ScriptInterpreter<'run> {
             self.write_slot(target_slot, ScriptValue::IntegerNumber(variable_count));
             return Ok(());
         }
+        // `extract` of an array, with a whole number and a string where
+        // it is given them: nothing changes into another type, and
+        // nothing is said of a change.
+        if scope_use == ScopeUse::ExtractArray
+            && let given_cells = &mut self.slot_cells
+                [argument_slot as usize..(argument_slot + argument_count) as usize]
+            && let [ScriptValue::ArrayItems(_), other_cells @ ..] = &given_cells[..]
+            && match other_cells {
+                [] | [ScriptValue::IntegerNumber(_)] => true,
+                [ScriptValue::IntegerNumber(_), ScriptValue::TextString(_)] => true,
+                _ => false,
+            }
+        {
+            let mut plain_values = [const { ScriptValue::NoValue }; 3];
+            for (plain_value, given_cell) in plain_values.iter_mut().zip(given_cells) {
+                *plain_value = core::mem::replace(given_cell, ScriptValue::NoValue);
+            }
+            let [
+                ScriptValue::ArrayItems(extract_array),
+                flags_value,
+                prefix_value,
+            ] = &plain_values
+            else {
+                unreachable!("the array was just looked at");
+            };
+            let extract_flags = match flags_value {
+                ScriptValue::IntegerNumber(flags_number) => *flags_number,
+                _ => 0,
+            };
+            let prefix_bytes = match prefix_value {
+                ScriptValue::TextString(prefix_text) => Some(prefix_text.find_bytes()),
+                _ => None,
+            };
+            let mut frame_scope = FrameScope::find_scope(self, frame_index);
+            let variable_count = extract_checked(
+                extract_array.find_view(),
+                extract_flags,
+                prefix_bytes,
+                &mut frame_scope,
+            )
+            .map_err(|function_failure| {
+                fail_function_call(
+                    function_failure,
+                    "extract",
+                    &plain_values[..argument_count as usize],
+                )
+            })?;
+            self.write_slot(target_slot, ScriptValue::IntegerNumber(variable_count));
+            return Ok(());
+        }
         // They are the call's own, read for the last time.
         let mut short_values = [const { ScriptValue::NoValue }; 3];
         let mut long_values = Vec::new();
@@ -11362,10 +11429,7 @@ impl<'run> ScriptInterpreter<'run> {
             }
             ScopeUse::ExtractArray => {
                 let notice_list = core::mem::take(&mut self.notice_list);
-                let mut frame_scope = FrameScope {
-                    script_interpreter: self,
-                    frame_index,
-                };
+                let mut frame_scope = FrameScope::find_scope(self, frame_index);
                 let extract_result = extract_variables(
                     &[0, 1, 2].map(|argument_index| {
                         argument_values.get(argument_index).map(view_argument)
@@ -11381,10 +11445,7 @@ impl<'run> ScriptInterpreter<'run> {
             ScopeUse::CollectNames => {
                 let mut result_array = ArrayValue::create_empty();
                 let mut message_items = Vec::new();
-                let mut frame_scope = FrameScope {
-                    script_interpreter: self,
-                    frame_index,
-                };
+                let mut frame_scope = FrameScope::find_scope(self, frame_index);
                 let collect_result = (1u32..).zip(argument_values).try_for_each(
                     |(argument_number, argument_value)| {
                         collect_names(

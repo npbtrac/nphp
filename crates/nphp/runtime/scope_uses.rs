@@ -10,13 +10,16 @@ use crate::native_layout::{ARRAY_TAG, INTEGER_TAG, STORE_TAG, TEXT_TAG, UNSET_TA
 use crate::php_messages::{E_WARNING, NoticeList};
 use crate::scope_rules::{
     ScopeFailure, ScopeVariables, VariableState, add_named_item, check_scope_name, collect_names,
-    extract_variables,
+    extract_checked, extract_variables,
 };
 use crate::value_cells::{
     ValueCell, copy_cell, keep_message, keep_notices, read_tag, release_value, view_cell,
     write_failure, read_cell_words,
 };
-use crate::value_rules::{MAX_NAMED_VARIABLES, NameFailure, ScopeUse, ValueView, find_text_key};
+use crate::array_blocks::ArrayView;
+use crate::value_rules::{
+    FunctionFailure, MAX_NAMED_VARIABLES, NameFailure, ScopeUse, ValueView, find_text_key,
+};
 use crate::variable_names::{
     StoreFailure, find_plain_slot, find_store_slot, find_stored_cell, find_table_slot,
     is_plain_entry,
@@ -190,7 +193,29 @@ pub unsafe extern "C" fn nphp_use_scope(
     let Some(scope_use_kind) = ScopeUse::find_number(scope_use) else {
         return 0;
     };
+    let fail_extract = |function_failure| {
+        crate::value_cells::append_frame_views(
+            write_function_failure(function_failure),
+            "extract",
+            (0..argument_count as usize).filter_map(argument_view),
+        )
+    };
     let given_cell = match scope_use_kind {
+        // `extract` of an array, with a whole number and a string where
+        // it is given them: nothing changes into another type.
+        ScopeUse::ExtractArray
+            if let Some(extract_result) =
+                // Safety: the caller's promises.
+                unsafe { extract_plainly(argument_cells, argument_count, &mut frame_scope) } =>
+        {
+            match extract_result {
+                Ok(variable_count) => ValueCell {
+                    cell_payload: variable_count as u64,
+                    cell_tag: u64::from(INTEGER_TAG),
+                },
+                Err(function_failure) => return fail_extract(function_failure),
+            }
+        }
         // `count(get_defined_vars())`: the step is given a number, and
         // gives how many variables have a value.
         ScopeUse::ListVariables if let Some(ValueView::IntegerNumber(_)) = argument_view(0) => {
@@ -232,19 +257,12 @@ pub unsafe extern "C" fn nphp_use_scope(
                 &mut frame_scope,
             );
             keep_notices(&notice_list);
-            let write_call_failure = |function_failure| {
-                crate::value_cells::append_frame_views(
-                    write_function_failure(function_failure),
-                    "extract",
-                    (0..argument_count as usize).filter_map(argument_view),
-                )
-            };
             match extract_result {
                 Ok(variable_count) => ValueCell {
                     cell_payload: variable_count as u64,
                     cell_tag: u64::from(INTEGER_TAG),
                 },
-                Err(function_failure) => return write_call_failure(function_failure),
+                Err(function_failure) => return fail_extract(function_failure),
             }
         }
         ScopeUse::CollectNames => {
@@ -387,6 +405,53 @@ unsafe fn fill_name_template(
             listed_array.replace_item(variable_slot, item_value).ok()?;
         }
         Some(listed_item.into_cell())
+    }
+}
+
+/// `extract` when it is given an array, then a whole number, then a
+/// string, each of the three or none after the array: `None` for any
+/// other call, with nothing done.
+///
+/// # Safety
+/// The `argument_count` cells at `argument_cells` have values.
+#[inline(always)]
+unsafe fn extract_plainly(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    frame_scope: &mut FrameScope,
+) -> Option<Result<i64, FunctionFailure<'static>>> {
+    if !(1..=3).contains(&argument_count) || read_tag(argument_cells) != ARRAY_TAG {
+        return None;
+    }
+    // Safety: the caller's promise; a cell is read when the call has it.
+    unsafe {
+        let extract_flags = if argument_count >= 2 {
+            let flags_cell = argument_cells.add(1);
+            if read_tag(flags_cell) != INTEGER_TAG {
+                return None;
+            }
+            (*flags_cell).cell_payload as i64
+        } else {
+            0
+        };
+        let prefix_bytes = if argument_count == 3 {
+            let prefix_cell = argument_cells.add(2);
+            if read_tag(prefix_cell) != TEXT_TAG {
+                return None;
+            }
+            let ValueView::TextBytes(prefix_bytes) = view_cell(prefix_cell) else {
+                return None;
+            };
+            Some(prefix_bytes)
+        } else {
+            None
+        };
+        Some(extract_checked(
+            ArrayView::from_address((*argument_cells).cell_payload),
+            extract_flags,
+            prefix_bytes,
+            frame_scope,
+        ))
     }
 }
 
