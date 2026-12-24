@@ -967,8 +967,14 @@ What makes calls cheaper since improvement 14.2:
   warning and for a stack trace, which shows every value passed;
 - `call_user_func('name', size: 1)`, whose function the script names, is
   copied too (since epic 19) when the body changes none of the values it
-  gets: its `InlineSite` keeps what a stack trace shows of the call of
-  `call_user_func` (`UserCall`);
+  gets, and they surely are of the types it takes
+  (`are_surely_fitting`): its `InlineSite` keeps what a stack trace
+  shows of the call of `call_user_func` (`UserCall`);
+- what an operation of a copied body gives is put at once where its type
+  is checked and it is kept (`retarget_checked_value`, since epic 19,
+  story 2), unless a stack trace could show the place's old value; in
+  interpreter mode, an operation with a number, that check and an
+  addition are one step of the loop of numbers (`CheckedThenAdd`);
 - in compiled programs, a list of up to 4 plain values written in the
   script goes into the room of the list a slot holds, and a copied body's
   list is emptied at its end, with no call of the runtime
@@ -1641,7 +1647,12 @@ value: `skipped_defaults.php`), the sides of `*`, `&`, `|` and `^` in
 functions (`turned_sides.php`), an error handler that fails inside a
 copied body (`stopped_copies.php`), types (epic 19, story 2:
 `typed_parameters.php`, `typed_returns.php` and `strict_types.php`; in
-loops: `loop_conversions.php`; arrays written in the script and changed
+loops: `loop_conversions.php`, `typed_loop_values.php` and
+`typed_loop_not_a_number.php`; of parameters the body changes, and of
+those a stack trace shows: `typed_changed_parameter.php` and
+`typed_shown_argument.php`; of calls of `call_user_func`:
+`typed_user_calls.php` and `typed_user_calls_refused.php`; of default
+values that read a constant: `typed_constant_defaults.php`; arrays written in the script and changed
 in loops and in copied bodies: `kept_lists.php`; of any values compared
 in loops: `loop_comparisons.php`; of arrays two places hold, given to
 all of these: `shared_call_arrays.php`),
@@ -1668,7 +1679,8 @@ From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
 the core's folders, PHP 8.5.13 passes **12,967** here, and nphp passes
 **178** of them in both modes (60 after epic 17, story 1; 131 at its end;
-146 after epic 18, stories 2 and 3; 150 after epic 19, stories 1 and 6; 178 after its story 2). Most of the others it refuses (`not
+146 after epic 18, stories 2 and 3; 150 after epic 19, stories 1 and 6;
+178 after its story 2). Most of the others it refuses (`not
 supported`): they use classes or functions nphp doesn't have yet. Every
 later epic makes the 178 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
