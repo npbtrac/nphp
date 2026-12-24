@@ -21,7 +21,7 @@ pub trait Extension: 'static {
 }
 
 /// What a function does: called only with values its description allows.
-pub type FunctionBody<RequestState> = fn(&mut FunctionCall<'_, RequestState>) -> FunctionResult;
+pub type FunctionBody<RequestState> = fn(FunctionCall<'_, RequestState>) -> FunctionResult;
 
 /// A function of PHP.
 pub struct FunctionDescription<RequestState: 'static> {

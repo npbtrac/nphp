@@ -12,7 +12,7 @@ use crate::function_call::{LoadedExtension, MessageLevel, StopKind};
 
 /// One of nphp's own values: 16 bytes nobody here reads.
 #[repr(C, align(8))]
-pub struct RawValue(pub MaybeUninit<[u64; 2]>);
+pub struct RawValue(pub MaybeUninit<u64>, pub MaybeUninit<u64>);
 
 /// The call nphp runs, of which only nphp knows more.
 pub type CallHost = NonNull<()>;
@@ -72,6 +72,10 @@ declare_routines! {
     /// Gives a key of an array a value, or adds one after its last key:
     /// `false` past the memory limit, or past the last key there is.
     nphp_host_set_item: fn(raw_array: &mut RawValue, array_key: Option<ArrayKey<'_>>, raw_item: RawValue) -> bool;
+    /// How many values the call gave.
+    nphp_host_count_given: fn(call_host: CallHost) -> usize;
+    /// The values of `...$values`, which stay while the call runs.
+    nphp_host_read_rest: fn(call_host: CallHost) -> &'static [&'static RawValue];
     /// One more use of a value the call gave.
     nphp_host_share_argument: fn(call_host: CallHost, argument_index: usize) -> RawValue;
     /// Keeps a message for the script's output; with the function's name

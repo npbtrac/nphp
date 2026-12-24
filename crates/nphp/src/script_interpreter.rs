@@ -903,6 +903,12 @@ fn prepare_bytecode(
                     instruction_items,
                     &bytecode_program.constant_items,
                 );
+                #[cfg(not(nphp_runtime))]
+                add_extension_jumps(
+                    &mut run_instruction_items,
+                    (code_block, &bytecode_program.inline_site_items),
+                    variable_count,
+                );
                 add_known_compares(&mut run_instruction_items, &bytecode_program.constant_items);
                 list_whole_casts(
                     &mut whole_cast_places,
@@ -3024,6 +3030,37 @@ impl CharacterKey {
 /// The most slots a [`RunInstruction::CheckSlots`] checks.
 const MAX_CHECKED_SLOTS: usize = 8;
 
+/// A call of a function of an extension with a short entry, whose one value
+/// stays where it is, and the jump after it on what the function gives.
+#[cfg(not(nphp_runtime))]
+#[derive(Debug, Clone, Copy)]
+struct ExtensionStep {
+    short_routine: crate::extension_calls::ShortRoutine,
+    /// As [`create_call_facts`] gives them.
+    call_facts: u64,
+    argument_operand: PartOperand,
+    extension_index: u32,
+    target_slot: u32,
+    target_index: u32,
+    next_jump: NextJump,
+}
+
+#[cfg(not(nphp_runtime))]
+impl PartialEq for ExtensionStep {
+    /// Whether both are the same call: of the same function's entry.
+    fn eq(&self, other_step: &ExtensionStep) -> bool {
+        self.short_routine as usize == other_step.short_routine as usize
+            && self.call_facts == other_step.call_facts
+            && self.argument_operand == other_step.argument_operand
+            && self.target_slot == other_step.target_slot
+            && self.next_jump == other_step.next_jump
+            && self.target_index == other_step.target_index
+    }
+}
+
+#[cfg(not(nphp_runtime))]
+impl Eq for ExtensionStep {}
+
 /// An instruction as the loop runs it: a [`CodeInstruction`] whose
 /// operands' kinds are known, so it reads them without asking. A run
 /// block has one for each instruction of its code block, at the same
@@ -3313,6 +3350,11 @@ enum RunInstruction {
         call_bits: u8,
         argument_items: [PartOperand; SHORT_ARGUMENT_COUNT],
     },
+    /// [`CodeInstruction::CallExtension`] of a function with a short entry,
+    /// whose one value stays where it is, and the jump after it on what the
+    /// function gives ([`add_extension_jumps`]).
+    #[cfg(not(nphp_runtime))]
+    CallExtensionJump(ExtensionStep),
     /// [`CodeInstruction::JoinParts`] with `part_count` parts, at once when
     /// each is a string or a whole number. `is_target_read`: the target is
     /// one of them.
@@ -3934,6 +3976,15 @@ enum RunInstruction {
         jump_when: bool,
         target_index: u32,
     },
+}
+
+/// The jump a step makes too, when the instruction after it jumps on its
+/// value and nothing else reads that: it is then stored nowhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextJump {
+    JumpOnFalse = 0,
+    JumpOnTrue = 1,
+    NoJump = 2,
 }
 
 /// The right side of a comparison in a step that joins it with others.
@@ -8758,6 +8809,18 @@ impl<'run> ScriptInterpreter<'run> {
                     unreachable!("code from eval finds these functions by their names")
                 }
                 #[cfg(not(nphp_runtime))]
+                RunInstruction::CallExtensionJump(ref extension_step) => {
+                    match self.call_extension_shortly(extension_step) {
+                        Ok(Some(is_true)) => go_to_if!(
+                            is_true as u8 == extension_step.next_jump as u8,
+                            extension_step.target_index,
+                            1
+                        ),
+                        Ok(None) => Ok(()),
+                        Err(instruction_failure) => Err(*instruction_failure),
+                    }
+                }
+                #[cfg(not(nphp_runtime))]
                 RunInstruction::CallExtension {
                     target_slot,
                     function_index,
@@ -12079,6 +12142,72 @@ impl<'run> ScriptInterpreter<'run> {
         self.finish_call(function_index, argument_count, target_slot)
     }
 
+    /// [`RunInstruction::CallExtensionJump`] without its jump: what the
+    /// function gives, when that is `true` or `false` and the step jumps on
+    /// it; `None` when the value is in its slot. Written in the loop
+    /// of the steps: what is around a call costs as much as the function
+    /// does.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    fn call_extension_shortly(
+        &mut self,
+        extension_step: &ExtensionStep,
+    ) -> Result<Option<bool>, Box<InstructionFailure>> {
+        let argument_operand = extension_step.argument_operand;
+        let argument_cell = match argument_operand.find_slot() {
+            Some(slot_index) => {
+                let slot_cell = &self.slot_cells[slot_index as usize];
+                if matches!(slot_cell, ScriptValue::NoValue) {
+                    return Err(Box::new(InstructionFailure::UnsetOperand(0)));
+                }
+                &raw const *slot_cell
+            }
+            None => &self.constant_values[argument_operand.find_constant_index()],
+        };
+        let mut call_place = self.create_call_place(extension_step.extension_index);
+        // Safety: the value is the frame's or the program's, which stays
+        // while the function runs: it can't call the script. The value it
+        // gives is the caller's.
+        let given_value = unsafe {
+            crate::extension_calls::take_raw_value((extension_step.short_routine)(
+                argument_cell,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                extension_step.call_facts,
+                &mut call_place,
+            ))
+        };
+        // Most give `true` or `false`, and warn of nothing.
+        if let ScriptValue::BooleanValue(is_true) = given_value
+            && self.pending_message_items.is_empty()
+            && !self.notice_list.has_notices()
+        {
+            core::mem::forget(call_place);
+            if extension_step.next_jump != NextJump::NoJump {
+                return Ok(Some(is_true));
+            }
+            self.write_slot(
+                extension_step.target_slot,
+                ScriptValue::BooleanValue(is_true),
+            );
+            return Ok(None);
+        }
+        core::hint::cold_path();
+        // A call that stops the script gives no value.
+        if matches!(given_value, ScriptValue::NoValue) {
+            let instruction_failure = call_place.kept_failure.take();
+            return Err(Box::new(
+                instruction_failure.expect("the function says why"),
+            ));
+        }
+        self.write_slot(extension_step.target_slot, given_value);
+        match self.check_messages() {
+            Ok(()) => Ok(None),
+            Err(instruction_failure) => Err(Box::new(instruction_failure)),
+        }
+    }
+
     /// Calls a function of an extension with values looked at where they
     /// are ([`CodeInstruction::CallExtension`]).
     #[cfg(not(nphp_runtime))]
@@ -12091,23 +12220,29 @@ impl<'run> ScriptInterpreter<'run> {
         argument_items: &[PartOperand; SHORT_ARGUMENT_COUNT],
     ) -> Result<(), InstructionFailure> {
         let function_entry = crate::extension_registry::find_entry(function_index);
-        let mut cell_list = [core::ptr::null::<ScriptValue>(); SHORT_ARGUMENT_COUNT];
-        for (argument_index, argument_operand) in argument_items
-            .iter()
-            .enumerate()
-            .take(usize::from(argument_count))
-        {
-            cell_list[argument_index] = match argument_operand.find_slot() {
-                Some(slot_index) => {
-                    let slot_cell = &self.slot_cells[slot_index as usize];
-                    if matches!(slot_cell, ScriptValue::NoValue) {
-                        return Err(InstructionFailure::UnsetOperand(argument_index));
+        // Written out, not a loop: this is what a call of a short function
+        // costs most.
+        macro_rules! find_cell {
+            ($argument_index:literal) => {
+                if $argument_index >= argument_count {
+                    core::ptr::null::<ScriptValue>()
+                } else {
+                    let argument_operand = &argument_items[$argument_index];
+                    match argument_operand.find_slot() {
+                        Some(slot_index) => {
+                            let slot_cell = &self.slot_cells[slot_index as usize];
+                            if matches!(slot_cell, ScriptValue::NoValue) {
+                                return Err(InstructionFailure::UnsetOperand($argument_index));
+                            }
+                            &raw const *slot_cell
+                        }
+                        None => &self.constant_values[argument_operand.find_constant_index()],
                     }
-                    slot_cell
                 }
-                None => &self.constant_values[argument_operand.find_constant_index()],
             };
         }
+        const _: () = assert!(SHORT_ARGUMENT_COUNT == 4);
+        let cell_list = [find_cell!(0), find_cell!(1), find_cell!(2), find_cell!(3)];
         let mut call_place = self.create_call_place(function_entry.extension_index);
         let call_facts = create_call_facts(
             u32::from(argument_count),
@@ -12115,9 +12250,10 @@ impl<'run> ScriptInterpreter<'run> {
         );
         let [first_cell, second_cell, third_cell, fourth_cell] = cell_list;
         // Safety: the values are the frame's and the program's, which stay
-        // while the function runs: it can't call the script.
-        let raw_value = unsafe {
-            match function_entry.function_facts.short_routine {
+        // while the function runs: it can't call the script. The value it
+        // gives is the caller's.
+        let given_value = unsafe {
+            crate::extension_calls::take_raw_value(match function_entry.short_routine {
                 Some(short_routine) => short_routine(
                     first_cell,
                     second_cell,
@@ -12133,20 +12269,24 @@ impl<'run> ScriptInterpreter<'run> {
                     &mut call_place,
                     core::ptr::null_mut(),
                 ),
-            }
+            })
         };
-        if let Some(instruction_failure) = call_place.kept_failure {
+        // A call that stops the script gives no value.
+        if matches!(given_value, ScriptValue::NoValue)
+            && let Some(instruction_failure) = call_place.kept_failure
+        {
             return Err(instruction_failure);
         }
-        for (argument_index, argument_operand) in argument_items.iter().enumerate() {
-            if call_bits >> argument_index & 1 != 0
-                && let Some(slot_index) = argument_operand.find_slot()
-            {
-                self.slot_cells[slot_index as usize] = ScriptValue::NoValue;
+        // The temporary values it was given.
+        if call_bits & ((1 << SHORT_ARGUMENT_COUNT) - 1) != 0 {
+            for (argument_index, argument_operand) in argument_items.iter().enumerate() {
+                if call_bits >> argument_index & 1 != 0
+                    && let Some(slot_index) = argument_operand.find_slot()
+                {
+                    self.slot_cells[slot_index as usize] = ScriptValue::NoValue;
+                }
             }
         }
-        // Safety: the value a function gives, which is the caller's.
-        let given_value = unsafe { crate::extension_calls::take_raw_value(raw_value) };
         self.write_slot(target_slot, given_value);
         self.check_messages()
     }
@@ -17513,6 +17653,67 @@ fn add_known_compares(
                 },
             };
         }
+    }
+}
+
+/// A call of a short function of an extension with one value, and the jump
+/// after it on what it gives: both in one step. The jump stays where it
+/// is, for a value that isn't `true` or `false`, and after a warning.
+#[cfg(not(nphp_runtime))]
+fn add_extension_jumps(
+    run_instruction_items: &mut [RunInstruction],
+    (code_block, inline_site_items): (&CodeBlock, &[InlineSite]),
+    variable_count: u32,
+) {
+    let instruction_items = &code_block.instruction_items;
+    let mut read_counts = None;
+    for (call_index, &code_instruction) in instruction_items.iter().enumerate() {
+        let CodeInstruction::CallExtension {
+            target_slot,
+            function_index,
+            argument_count: 1,
+            call_bits,
+            argument_items,
+        } = code_instruction
+        else {
+            continue;
+        };
+        let function_entry = crate::extension_registry::find_entry(function_index);
+        let Some(short_routine) = function_entry.short_routine else {
+            continue;
+        };
+        if call_bits & 1 != 0 {
+            continue;
+        }
+        let read_counts = read_counts
+            .get_or_insert_with(|| count_slot_reads(code_block, inline_site_items, variable_count));
+        let is_read_once = target_slot >= variable_count
+            && read_counts.get((target_slot - variable_count) as usize) == Some(&1);
+        let (next_jump, target_index) = match instruction_items.get(call_index + 1) {
+            Some(&CodeInstruction::JumpIfValue {
+                condition_operand: ValueOperand::SlotValue(condition_slot),
+                jump_when,
+                target_index,
+            }) if condition_slot == target_slot && is_read_once => (
+                if jump_when {
+                    NextJump::JumpOnTrue
+                } else {
+                    NextJump::JumpOnFalse
+                },
+                target_index,
+            ),
+            _ => (NextJump::NoJump, 0),
+        };
+        let is_strict = call_bits & crate::script_bytecode::STRICT_CALL_BIT != 0;
+        run_instruction_items[call_index] = RunInstruction::CallExtensionJump(ExtensionStep {
+            short_routine,
+            call_facts: create_call_facts(1, is_strict),
+            argument_operand: argument_items[0],
+            extension_index: function_entry.extension_index,
+            target_slot,
+            target_index,
+            next_jump,
+        });
     }
 }
 

@@ -99,6 +99,23 @@ impl ItemValue {
         unsafe { view_cell(&self.0) }
     }
 
+    /// The bytes of a string; `None` for any other value.
+    #[inline(always)]
+    pub fn view_text(&self) -> Option<&[u8]> {
+        // Safety: only a cell tagged as a string holds a block, live as
+        // long as the cell keeps it.
+        (read_tag(&self.0) == TEXT_TAG).then(|| unsafe {
+            let text_block = self.0.cell_payload as *mut TextBlock;
+            core::slice::from_raw_parts(text_heap::find_text_bytes(text_block), (*text_block).text_length as usize)
+        })
+    }
+
+    /// A whole number; `None` for any other value.
+    #[inline(always)]
+    pub fn view_integer(&self) -> Option<i64> {
+        (read_tag(&self.0) == INTEGER_TAG).then_some(self.0.cell_payload as i64)
+    }
+
     pub fn view_array(&self) -> Option<ArrayView<'_>> {
         match self.view_value() {
             ValueView::ArrayItems(array_view) => Some(array_view),

@@ -77,7 +77,7 @@ fn is_short_separator(value_bytes: &[u8]) -> bool {
 
 /// `probe_repeat($text, $times)`: `implode(ini_get('probe.separator'),
 /// array_fill(0, $times, $text))`.
-fn repeat_text(function_call: &mut FunctionCall<'_, ProbeState>) -> FunctionResult {
+fn repeat_text(mut function_call: FunctionCall<'_, ProbeState>) -> FunctionResult {
     let text_bytes = function_call.read_text(0);
     let times_count = function_call.read_integer(1);
     if !(0..=MOST_TIMES).contains(&times_count) {
@@ -87,7 +87,7 @@ fn repeat_text(function_call: &mut FunctionCall<'_, ProbeState>) -> FunctionResu
             format_args!("must be between 0 and {MOST_TIMES}"),
         ));
     }
-    keep_given_text(function_call)?;
+    keep_given_text(&mut function_call)?;
     let mut separator_bytes = [0; 8];
     let separator_length = match function_call.read_setting(SEPARATOR_SETTING) {
         Some(value_bytes) => {
@@ -133,7 +133,7 @@ fn keep_given_text(
 }
 
 /// `probe_history()`: the texts given to `probe_repeat` in this request.
-fn list_given_texts(function_call: &mut FunctionCall<'_, ProbeState>) -> FunctionResult {
+fn list_given_texts(mut function_call: FunctionCall<'_, ProbeState>) -> FunctionResult {
     match &function_call.open_state()?.given_texts {
         Some(given_texts) => Ok(given_texts.clone().into()),
         None => Ok(function_call.create_array(0)?.into()),

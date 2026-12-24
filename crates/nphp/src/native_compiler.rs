@@ -2406,7 +2406,7 @@ impl NativeCompiler<'_> {
                     block_index,
                     code_instruction,
                     held_value,
-                    instruction_labels[instruction_index],
+                    (instruction_labels[instruction_index], &instruction_labels),
                 );
                 let next_held = self.held_value.take();
                 // The ordinary form, for the slower ways of the one before.
@@ -3316,6 +3316,7 @@ impl NativeCompiler<'_> {
                 argument_slot,
                 argument_count,
             } => self.emit_slots_call(
+                bytecode_program,
                 (block_index, instruction_line),
                 (function_index, target_slot, is_strict),
                 (argument_slot, argument_count),
@@ -3492,6 +3493,24 @@ impl NativeCompiler<'_> {
                 operand_lines,
                 (jump_when, instruction_labels[target_index as usize]),
             ),
+            CodeInstruction::JumpIfValue {
+                condition_operand,
+                jump_when,
+                target_index,
+            } if let ValueOperand::SlotValue(condition_slot) = condition_operand
+                && self.is_boolean_operand(condition_operand) =>
+            {
+                let tag_field = find_tag_field(self.slot_base, condition_slot);
+                self.code_assembler.emit_compare_byte(tag_field, TRUE_TAG);
+                self.code_assembler.emit_jump_if(
+                    if jump_when {
+                        EQUAL_CONDITION
+                    } else {
+                        NOT_EQUAL_CONDITION
+                    },
+                    instruction_labels[target_index as usize],
+                );
+            }
             CodeInstruction::JumpIfValue {
                 condition_operand,
                 jump_when,
@@ -5697,13 +5716,19 @@ impl NativeCompiler<'_> {
         }
         assembler.emit_load_extended_constant(1, place_address as u32);
         assembler.emit_call_address(entry_address);
-        self.emit_extension_value((block_index, line_number), target_slot, &moved_slots);
+        self.emit_extension_value(
+            bytecode_program,
+            (block_index, line_number),
+            target_slot,
+            &moved_slots,
+        );
     }
 
     /// A call of an extension's function with its values in slots of their
     /// own.
     fn emit_slots_call(
         &mut self,
+        bytecode_program: &BytecodeProgram,
         (block_index, line_number): (usize, u32),
         (function_index, target_slot, is_strict): (FunctionIndex, u32, bool),
         (argument_slot, argument_count): (u32, u32),
@@ -5741,7 +5766,12 @@ impl NativeCompiler<'_> {
                 .push((return_label, CALL_KIND, call_record));
         }
         let moved_slots: Vec<u32> = (argument_slot..argument_slot + argument_count).collect();
-        self.emit_extension_value((block_index, line_number), target_slot, &moved_slots);
+        self.emit_extension_value(
+            bytecode_program,
+            (block_index, line_number),
+            target_slot,
+            &moved_slots,
+        );
     }
 
     /// After a call of an extension's function: its warnings, its error, or
@@ -5749,6 +5779,7 @@ impl NativeCompiler<'_> {
     /// arrays among the temporary values it was given are let go of.
     fn emit_extension_value(
         &mut self,
+        bytecode_program: &BytecodeProgram,
         (block_index, line_number): (usize, u32),
         target_slot: u32,
         moved_slots: &[u32],
@@ -5758,24 +5789,34 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         assembler.emit_bytes(&[0x83, 0xFA, FAILED_CALL_TAG]); // cmp edx, imm8
         assembler.emit_jump_if(EQUAL_CONDITION, stub_label);
+        let released_slots: Vec<u32> = moved_slots
+            .iter()
+            .copied()
+            .filter(|&moved_slot| moved_slot != target_slot && !self.is_text_free(moved_slot))
+            .collect();
+        // Letting go of a value changes the registers.
+        self.held_value = if released_slots.is_empty() {
+            self.plan_held_value(
+                bytecode_program,
+                block_index,
+                target_slot,
+                Some(RDX_REGISTER),
+            )
+        } else {
+            None
+        };
+        if self
+            .held_value
+            .is_some_and(|held_value| !held_value.is_stored)
+        {
+            return;
+        }
         self.emit_pair_release(target_slot, (RAX_REGISTER, RDX_REGISTER));
         let assembler = &mut self.code_assembler;
         assembler.emit_store_memory(find_cell_field(self.slot_base, target_slot), RAX_REGISTER);
         assembler.emit_store_memory(find_tag_field(self.slot_base, target_slot), RDX_REGISTER);
-        let mut keeps_registers = true;
-        for &moved_slot in moved_slots {
-            if moved_slot != target_slot && !self.is_text_free(moved_slot) {
-                self.emit_array_release(moved_slot, 1);
-                keeps_registers = false;
-            }
-        }
-        if self.allows_held && keeps_registers {
-            self.held_value = Some(HeldValue {
-                slot_index: target_slot,
-                tag_register: Some(RDX_REGISTER),
-                is_stored: true,
-                is_element: false,
-            });
+        for released_slot in released_slots {
+            self.emit_array_release(released_slot, 1);
         }
     }
 
@@ -8617,6 +8658,14 @@ impl NativeCompiler<'_> {
             CodeInstruction::ReturnValue { return_operand } => {
                 return_operand == held_operand && held_value.tag_register.is_none()
             }
+            // What a function of an extension gives, `true` or `false`.
+            CodeInstruction::JumpIfValue {
+                condition_operand, ..
+            } => {
+                condition_operand == held_operand
+                    && held_value.tag_register.is_some()
+                    && self.is_boolean_operand(condition_operand)
+            }
             // A part of a join, which is itself when it is a whole number
             // or a string.
             CodeInstruction::CastValue {
@@ -8655,9 +8704,29 @@ impl NativeCompiler<'_> {
         block_index: usize,
         code_instruction: CodeInstruction,
         held_value: HeldValue,
-        ordinary_label: CodeLabel,
+        (ordinary_label, instruction_labels): (CodeLabel, &[CodeLabel]),
     ) {
         match code_instruction {
+            CodeInstruction::JumpIfValue {
+                jump_when,
+                target_index,
+                ..
+            } => {
+                let tag_register = held_value
+                    .tag_register
+                    .unwrap_or_else(|| unreachable!("the value's tag is held"));
+                let assembler = &mut self.code_assembler;
+                // cmp <tag register's low byte>, imm8
+                assembler.emit_bytes(&[0x80, 0xF8 | tag_register, TRUE_TAG]);
+                assembler.emit_jump_if(
+                    if jump_when {
+                        EQUAL_CONDITION
+                    } else {
+                        NOT_EQUAL_CONDITION
+                    },
+                    instruction_labels[target_index as usize],
+                );
+            }
             CodeInstruction::ReadOffset {
                 target_slot,
                 read_kind,
@@ -10844,6 +10913,12 @@ fn find_text_free_slots(bytecode_program: &BytecodeProgram, block_index: usize) 
                 | CodeInstruction::NotValue { .. }
                 | CodeInstruction::CountItems { .. }
                 | CodeInstruction::RandomInto { .. } => true,
+                CodeInstruction::CallExtension { function_index, .. }
+                | CodeInstruction::CallExtensionSlots { function_index, .. } => {
+                    !crate::extension_registry::find_entry(function_index)
+                        .find_returned_types()
+                        .can_hold_block()
+                }
                 CodeInstruction::CastValue { cast_kind, .. } => matches!(
                     cast_kind,
                     CastKind::IntegerNumber | CastKind::FloatNumber | CastKind::BooleanValue
@@ -10966,6 +11041,12 @@ fn find_boolean_slots(bytecode_program: &BytecodeProgram, block_index: usize) ->
             let gives_boolean = match code_instruction {
                 CodeInstruction::CompareValues { .. } | CodeInstruction::NotValue { .. } => true,
                 CodeInstruction::CastValue { cast_kind, .. } => cast_kind == CastKind::BooleanValue,
+                CodeInstruction::CallExtension { function_index, .. }
+                | CodeInstruction::CallExtensionSlots { function_index, .. } => {
+                    TypeSet::BOOLEAN_TYPE.has_types(
+                        crate::extension_registry::find_entry(function_index).find_returned_types(),
+                    )
+                }
                 CodeInstruction::CopyValue { source_operand, .. } => {
                     is_boolean_constant(source_operand)
                 }

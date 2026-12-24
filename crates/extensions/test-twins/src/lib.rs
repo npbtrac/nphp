@@ -246,7 +246,7 @@ const fn describe_function(
     }
 }
 
-fn pad_text(function_call: &mut TwinCall<'_>) -> FunctionResult {
+fn pad_text(mut function_call: TwinCall<'_>) -> FunctionResult {
     let text_bytes = function_call.read_text(0);
     let whole_length = function_call.read_integer(1);
     let pad_bytes = function_call.read_text(2);
@@ -334,7 +334,7 @@ fn copy_value(
     })
 }
 
-fn filter_items(function_call: &mut TwinCall<'_>) -> FunctionResult {
+fn filter_items(mut function_call: TwinCall<'_>) -> FunctionResult {
     let array_reader = function_call.read_array(0);
     let has_callback = !matches!(function_call.read_argument(1), ArgumentValue::NullValue);
     let filter_mode = function_call.read_integer(2);
@@ -344,19 +344,19 @@ fn filter_items(function_call: &mut TwinCall<'_>) -> FunctionResult {
             let given_answer = match filter_mode {
                 // ARRAY_FILTER_USE_KEY
                 2 => {
-                    let key_value = create_key(function_call, array_key)?;
+                    let key_value = create_key(&mut function_call, array_key)?;
                     function_call.call_function(1, [key_value])?
                 }
                 // ARRAY_FILTER_USE_BOTH
                 1 => {
                     let call_values = [
-                        copy_value(function_call, item_value)?,
-                        create_key(function_call, array_key)?,
+                        copy_value(&mut function_call, item_value)?,
+                        create_key(&mut function_call, array_key)?,
                     ];
                     function_call.call_function(1, call_values)?
                 }
                 _ => {
-                    let call_value = copy_value(function_call, item_value)?;
+                    let call_value = copy_value(&mut function_call, item_value)?;
                     function_call.call_function(1, [call_value])?
                 }
             };
@@ -365,21 +365,21 @@ fn filter_items(function_call: &mut TwinCall<'_>) -> FunctionResult {
             is_true_value(item_value)
         };
         if is_kept {
-            let kept_value = copy_value(function_call, item_value)?;
+            let kept_value = copy_value(&mut function_call, item_value)?;
             function_call.set_item(&mut kept_items, array_key, kept_value)?;
         }
     }
     Ok(kept_items.into())
 }
 
-fn merge_arrays(function_call: &mut TwinCall<'_>) -> FunctionResult {
+fn merge_arrays(mut function_call: TwinCall<'_>) -> FunctionResult {
     let mut merged_items = function_call.create_array(0)?;
     for rest_index in 0..function_call.count_rest() {
         let ArgumentValue::ArrayItems(array_reader) = function_call.read_rest(rest_index) else {
             continue;
         };
         for (array_key, item_value) in array_reader.walk_items() {
-            let item_value = copy_value(function_call, item_value)?;
+            let item_value = copy_value(&mut function_call, item_value)?;
             match array_key {
                 ArrayKey::WholeNumber(_) => {
                     function_call.append_item(&mut merged_items, item_value)?;
@@ -393,7 +393,7 @@ fn merge_arrays(function_call: &mut TwinCall<'_>) -> FunctionResult {
     Ok(merged_items.into())
 }
 
-fn find_absolute(function_call: &mut TwinCall<'_>) -> FunctionResult {
+fn find_absolute(function_call: TwinCall<'_>) -> FunctionResult {
     Ok(match function_call.read_argument(0) {
         ArgumentValue::IntegerNumber(i64::MIN) => (-(i64::MIN as f64)).into(),
         ArgumentValue::IntegerNumber(integer_value) => integer_value.abs().into(),
@@ -404,11 +404,11 @@ fn find_absolute(function_call: &mut TwinCall<'_>) -> FunctionResult {
     })
 }
 
-fn divide_floats(function_call: &mut TwinCall<'_>) -> FunctionResult {
+fn divide_floats(function_call: TwinCall<'_>) -> FunctionResult {
     Ok((function_call.read_float(0) / function_call.read_float(1)).into())
 }
 
-fn join_items(function_call: &mut TwinCall<'_>) -> FunctionResult {
+fn join_items(mut function_call: TwinCall<'_>) -> FunctionResult {
     let (separator_bytes, array_reader) = match (
         function_call.read_argument(0),
         function_call.read_argument(1),
@@ -452,7 +452,7 @@ fn join_items(function_call: &mut TwinCall<'_>) -> FunctionResult {
                 function_call.append_text(&mut joined_text, b"1")?;
             }
             ArgumentValue::IntegerNumber(integer_value) => {
-                append_integer(function_call, &mut joined_text, integer_value)?;
+                append_integer(&mut function_call, &mut joined_text, integer_value)?;
             }
             _ => {}
         }
@@ -483,7 +483,7 @@ fn append_integer(
     function_call.append_text(joined_text, &digit_bytes[first_digit..])
 }
 
-fn is_scalar_value(function_call: &mut TwinCall<'_>) -> FunctionResult {
+fn is_scalar_value(function_call: TwinCall<'_>) -> FunctionResult {
     Ok((!matches!(
         function_call.read_argument(0),
         ArgumentValue::NullValue | ArgumentValue::ArrayItems(_)
@@ -491,15 +491,15 @@ fn is_scalar_value(function_call: &mut TwinCall<'_>) -> FunctionResult {
     .into())
 }
 
-fn clear_nothing(_function_call: &mut TwinCall<'_>) -> FunctionResult {
+fn clear_nothing(_function_call: TwinCall<'_>) -> FunctionResult {
     Ok(GivenValue::NullValue)
 }
 
-fn list_keys(function_call: &mut TwinCall<'_>) -> FunctionResult {
+fn list_keys(mut function_call: TwinCall<'_>) -> FunctionResult {
     let array_reader = function_call.read_array(0);
     let mut key_list = function_call.create_array(array_reader.count_items())?;
     for (array_key, _) in array_reader.walk_items() {
-        let key_value = create_key(function_call, array_key)?;
+        let key_value = create_key(&mut function_call, array_key)?;
         function_call.append_item(&mut key_list, key_value)?;
     }
     Ok(key_list.into())
@@ -508,11 +508,15 @@ fn list_keys(function_call: &mut TwinCall<'_>) -> FunctionResult {
 /// The most arrays `twin_map` takes.
 const MOST_ARRAYS: usize = 4;
 
-fn map_items(function_call: &mut TwinCall<'_>) -> FunctionResult {
+fn map_items(mut function_call: TwinCall<'_>) -> FunctionResult {
     let has_callback = !matches!(function_call.read_argument(0), ArgumentValue::NullValue);
     let rest_count = function_call.count_rest();
     if rest_count > 0 {
-        return join_arrays(function_call, has_callback, rest_count.min(MOST_ARRAYS - 1));
+        return join_arrays(
+            &mut function_call,
+            has_callback,
+            rest_count.min(MOST_ARRAYS - 1),
+        );
     }
     if !has_callback {
         return Ok(function_call.share_argument(1));
@@ -520,7 +524,7 @@ fn map_items(function_call: &mut TwinCall<'_>) -> FunctionResult {
     let array_reader = function_call.read_array(1);
     let mut mapped_items = function_call.create_array(array_reader.count_items())?;
     for (array_key, item_value) in array_reader.walk_items() {
-        let call_value = copy_value(function_call, item_value)?;
+        let call_value = copy_value(&mut function_call, item_value)?;
         let given_value = function_call.call_function(0, [call_value])?;
         function_call.set_item(&mut mapped_items, array_key, given_value)?;
     }

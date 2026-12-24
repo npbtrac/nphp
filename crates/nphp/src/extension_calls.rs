@@ -14,6 +14,7 @@
 
 use core::fmt::{Arguments, Write};
 use core::marker::PhantomData;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use nphp_extension::engine_side::{
@@ -21,8 +22,8 @@ use nphp_extension::engine_side::{
 };
 use nphp_extension::{
     ArgumentValue, ArrayKey, ArrayReader, CallStop, DefaultValue, Extension, FunctionCall,
-    FunctionDescription, FunctionResult, LoadedExtension, MessageLevel, ParameterDescription,
-    StopKind, ValueType, create_raw,
+    FunctionDescription, FunctionResult, GivenValue, LoadedExtension, MessageLevel,
+    ParameterDescription, StopKind, ValueType, create_raw,
 };
 
 use crate::array_blocks::{ArrayKey as BlockKey, ArrayValue, ArrayView};
@@ -69,7 +70,7 @@ pub type ListedRoutine = unsafe extern "C" fn(
 ) -> RawValue;
 
 /// What a function does with its values, whose types are right.
-type BodyRoutine = unsafe fn(&[ArgumentValue<'_>], &[&RawValue], usize, CallHost) -> FunctionResult;
+type BodyRoutine = unsafe fn(&[ArgumentValue<'_>], CallHost) -> FunctionResult;
 
 /// What a description says that any call needs.
 pub struct FunctionFacts {
@@ -262,30 +263,70 @@ impl<Extended: Extension> FunctionTable<Extended> {
 /// [`CallHost`] of the extension's side.
 pub struct HostCall<'call> {
     function_facts: &'static FunctionFacts,
+    pub call_place: *mut PlaceData,
+    /// How many values it gives, with [`STRICT_CALL_FLAG`], and
+    /// [`SLOW_CALL_FLAG`] when it is the start of a [`SlowCall`].
+    call_facts: u64,
+    /// Where the values are, for a call its short entry makes: as many as
+    /// it gives, the others are never written.
+    short_cells: [MaybeUninit<*const ItemValue>; SHORT_COUNT],
+    call_life: PhantomData<&'call ()>,
+}
+
+/// In [`HostCall::call_facts`]: the call is a [`SlowCall`].
+const SLOW_CALL_FLAG: u64 = 1 << 63;
+
+/// A call its short entry can't make: what only such a call has isn't
+/// written for the others.
+#[repr(C)]
+struct SlowCall<'call> {
+    /// First: its address is that of the whole.
+    host_call: HostCall<'call>,
+    slow_part: SlowPart,
+}
+
+/// The rest of a [`SlowCall`].
+struct SlowPart {
     /// Where the values are, as the script gave them.
     cell_list: *const *const ItemValue,
-    /// Where those of its parameters are once some were converted; null
-    /// before.
+    /// Where the values of its parameters are once some were converted.
     own_list: *const *const ItemValue,
-    given_count: usize,
-    pub call_place: *mut PlaceData,
+    /// The values of `...$values`.
+    rest_items: *const [&'static RawValue],
     #[cfg_attr(not(nphp_runtime), allow(dead_code))]
-    pub call_trace: *mut CallTrace,
+    call_trace: *mut CallTrace,
     /// The functions `callable` parameters name, found by then.
     callable_numbers: [i64; MOST_PARAMETERS],
-    call_life: PhantomData<&'call ()>,
 }
 
 impl HostCall<'_> {
     /// How many values the call gives.
     #[cfg(nphp_runtime)]
     pub fn count_values(&self) -> usize {
-        self.given_count
+        self.count_given()
+    }
+
+    #[inline(always)]
+    fn count_given(&self) -> usize {
+        self.call_facts as u32 as usize
+    }
+
+    fn find_slow(&self) -> Option<&SlowPart> {
+        // Safety: the flag says that this is the start of a slow call.
+        (self.call_facts & SLOW_CALL_FLAG != 0)
+            .then(|| unsafe { &(*(&raw const *self).cast::<SlowCall<'_>>()).slow_part })
+    }
+
+    /// Where a function that calls the script says so for a stack trace.
+    #[cfg(nphp_runtime)]
+    pub fn find_trace(&self) -> *mut CallTrace {
+        self.find_slow()
+            .map_or(core::ptr::null_mut(), |slow_part| slow_part.call_trace)
     }
 
     /// The call as a stack trace shows it: `name(value, value)`.
     pub fn write_frame(&self, frame_writer: &mut dyn Write) -> core::fmt::Result {
-        let given_views = (0..self.given_count).map(|value_index| {
+        let given_views = (0..self.count_given()).map(|value_index| {
             // Safety: each value index is below how many there are.
             unsafe { view_item(self.find_value(value_index)) }
         });
@@ -302,11 +343,12 @@ impl HostCall<'_> {
     /// # Safety
     /// The call gives more values than `value_index`.
     pub unsafe fn find_value(&self, value_index: usize) -> &ItemValue {
-        let is_own = !self.own_list.is_null() && value_index < self.function_facts.count_single();
-        let value_list = if is_own {
-            self.own_list
-        } else {
-            self.cell_list
+        let value_list = match self.find_slow() {
+            Some(slow_part) if value_index < self.function_facts.count_single() => {
+                slow_part.own_list
+            }
+            Some(slow_part) => slow_part.cell_list,
+            None => self.short_cells.as_ptr().cast(),
         };
         // Safety: both lists have a place for each value given they are
         // for, which stays while the call runs.
@@ -380,6 +422,99 @@ const fn find_default(default_value: DefaultValue) -> Option<ArgumentValue<'stat
     }
 }
 
+/// A value of one of a parameter's types as the extension sees it; `None`
+/// for one of another type, and for one the long way takes: what a
+/// `mixed` parameter is rarely given. So the compiler writes a comparison
+/// or two in place, with no jump through a table.
+#[inline(always)]
+fn read_argument(parameter_type: ValueType, item_value: &ItemValue) -> Option<ArgumentValue<'_>> {
+    let takes_type = |value_type: ValueType| parameter_type.has_type(value_type);
+    if takes_type(ValueType::TEXT_TYPE)
+        && let Some(text_bytes) = item_value.view_text()
+    {
+        return Some(ArgumentValue::TextBytes(text_bytes));
+    }
+    if takes_type(ValueType::INTEGER_TYPE)
+        && let Some(integer_value) = item_value.view_integer()
+    {
+        return Some(ArgumentValue::IntegerNumber(integer_value));
+    }
+    if takes_type(ValueType::ARRAY_TYPE)
+        && let Some(array_view) = item_value.view_array()
+    {
+        return Some(create_argument(ValueView::ArrayItems(array_view)));
+    }
+    if takes_type(ValueType::MIXED_TYPE) {
+        return None;
+    }
+    match view_item(item_value) {
+        ValueView::BooleanValue(true) if takes_type(ValueType::TRUE_TYPE) => {
+            Some(ArgumentValue::BooleanValue(true))
+        }
+        ValueView::BooleanValue(false) if takes_type(ValueType::FALSE_TYPE) => {
+            Some(ArgumentValue::BooleanValue(false))
+        }
+        ValueView::FloatNumber(float_value) if takes_type(ValueType::FLOAT_TYPE) => {
+            Some(ArgumentValue::FloatNumber(float_value))
+        }
+        ValueView::NullValue if takes_type(ValueType::NULL_TYPE) => Some(ArgumentValue::NullValue),
+        _ => None,
+    }
+}
+
+/// A value of nphp's from the one a function gives. Stops nphp when its
+/// description doesn't say that type: what comes after the call counts on
+/// it. The compiler sees what most functions give, and leaves that out.
+#[inline(always)]
+fn take_given(returned_type: ValueType, given_value: GivenValue) -> RawValue {
+    let check_type = |value_type: ValueType| {
+        assert!(
+            returned_type.has_type(value_type),
+            "a function gives what its description says"
+        );
+    };
+    // An arm for each kind, all the way to its value: the value then
+    // never goes through memory.
+    match given_value {
+        GivenValue::NullValue => {
+            if !returned_type.has_type(ValueType::VOID_TYPE) {
+                check_type(ValueType::NULL_TYPE);
+            }
+            create_raw(GivenValue::NullValue)
+        }
+        GivenValue::BooleanValue(boolean_value) => {
+            if !returned_type.has_type(ValueType::BOOLEAN_TYPE) {
+                check_type(if boolean_value {
+                    ValueType::TRUE_TYPE
+                } else {
+                    ValueType::FALSE_TYPE
+                });
+            }
+            create_raw(GivenValue::BooleanValue(boolean_value))
+        }
+        GivenValue::IntegerNumber(integer_value) => {
+            check_type(ValueType::INTEGER_TYPE);
+            create_raw(GivenValue::IntegerNumber(integer_value))
+        }
+        GivenValue::FloatNumber(float_value) => {
+            check_type(ValueType::FLOAT_TYPE);
+            create_raw(GivenValue::FloatNumber(float_value))
+        }
+        GivenValue::HeldValue(held_value) => {
+            check_type(match held_value.view_value() {
+                ArgumentValue::NullValue => ValueType::NULL_TYPE,
+                ArgumentValue::BooleanValue(false) => ValueType::FALSE_TYPE,
+                ArgumentValue::BooleanValue(true) => ValueType::TRUE_TYPE,
+                ArgumentValue::IntegerNumber(_) => ValueType::INTEGER_TYPE,
+                ArgumentValue::FloatNumber(_) => ValueType::FLOAT_TYPE,
+                ArgumentValue::TextBytes(_) => ValueType::TEXT_TYPE,
+                ArgumentValue::ArrayItems(_) => ValueType::ARRAY_TYPE,
+            });
+            create_raw(GivenValue::HeldValue(held_value))
+        }
+    }
+}
+
 /// Whether a value is of one of a parameter's types.
 #[inline(always)]
 fn has_right_type(parameter_type: ValueType, value_view: ValueView<'_>) -> bool {
@@ -394,17 +529,14 @@ fn has_right_type(parameter_type: ValueType, value_view: ValueView<'_>) -> bool 
 /// call that runs.
 unsafe fn run_body<Extended: Extension, const FUNCTION_INDEX: usize>(
     argument_items: &[ArgumentValue<'_>],
-    rest_items: &[&RawValue],
-    given_count: usize,
     call_host: CallHost,
 ) -> FunctionResult {
     let Some(function_description) = FunctionPlace::<Extended, FUNCTION_INDEX>::DESCRIPTION else {
         unreachable!("only a function of the extension has an entry")
     };
     // Safety: the caller's promise.
-    let mut function_call =
-        unsafe { FunctionCall::create_call(argument_items, rest_items, given_count, call_host) };
-    (function_description.function_body)(&mut function_call)
+    let function_call = unsafe { FunctionCall::create_call(argument_items, call_host) };
+    (function_description.function_body)(function_call)
 }
 
 /// [`ShortRoutine`] of the function `FUNCTION_INDEX`: its values looked at
@@ -427,56 +559,63 @@ unsafe extern "C" fn call_shortly<Extended: Extension, const FUNCTION_INDEX: usi
     let parameter_items = function_facts.parameter_items;
     let parameter_count = parameter_items.len();
     let given_count = call_facts as u32 as usize;
-    let cell_list = [first_cell, second_cell, third_cell, fourth_cell];
-    let mut argument_items = [ArgumentValue::NullValue; SHORT_COUNT];
-    let mut is_right = given_count <= parameter_count;
+    // Only as many as the call gives are written and read.
+    let mut short_cells = [const { MaybeUninit::<*const ItemValue>::uninit() }; SHORT_COUNT];
+    let mut argument_items = [const { MaybeUninit::<ArgumentValue>::uninit() }; SHORT_COUNT];
+    // Where the way isn't short after all.
+    macro_rules! call_other_way {
+        () => {{
+            let whole_list = [first_cell, second_cell, third_cell, fourth_cell];
+            // Safety: the caller's promise.
+            return unsafe {
+                call_slowly(
+                    function_facts,
+                    whole_list.as_ptr(),
+                    call_facts,
+                    (call_place, core::ptr::null_mut()),
+                )
+            };
+        }};
+    }
+    if given_count > parameter_count {
+        call_other_way!();
+    }
     let mut value_index = 0;
-    while is_right && value_index < parameter_count {
+    while value_index < parameter_count {
         let parameter_item = &parameter_items[value_index];
         if value_index < given_count {
+            let value_place = [first_cell, second_cell, third_cell, fourth_cell][value_index];
             // Safety: the caller's promise.
-            let value_view = unsafe { view_item(&*cell_list[value_index]) };
-            is_right = has_right_type(parameter_item.parameter_type, value_view);
-            argument_items[value_index] = create_argument(value_view);
+            match read_argument(parameter_item.parameter_type, unsafe { &*value_place }) {
+                Some(argument_value) => {
+                    argument_items[value_index].write(argument_value);
+                }
+                None => call_other_way!(),
+            }
+            short_cells[value_index].write(value_place);
         } else if let Some(default_value) = find_default(parameter_item.default_value) {
-            argument_items[value_index] = default_value;
+            argument_items[value_index].write(default_value);
         } else {
-            is_right = false;
+            call_other_way!();
         }
         value_index += 1;
     }
-    if !is_right {
-        // Safety: the caller's promise.
-        return unsafe {
-            call_slowly(
-                function_facts,
-                cell_list.as_ptr(),
-                call_facts,
-                (call_place, core::ptr::null_mut()),
-            )
-        };
-    }
     let host_call = HostCall {
         function_facts,
-        cell_list: cell_list.as_ptr(),
-        own_list: core::ptr::null(),
-        given_count,
         call_place,
-        call_trace: core::ptr::null_mut(),
-        callable_numbers: [0; MOST_PARAMETERS],
+        call_facts,
+        short_cells,
         call_life: PhantomData,
     };
-    // Safety: the values were just looked at.
+    // Safety: the values were just looked at, one for each parameter.
     let function_result = unsafe {
         run_body::<Extended, FUNCTION_INDEX>(
-            &argument_items[..parameter_count],
-            &[],
-            given_count,
+            core::slice::from_raw_parts(argument_items.as_ptr().cast(), parameter_count),
             host_call.find_host(),
         )
     };
     match function_result {
-        Ok(given_value) => create_raw(given_value),
+        Ok(given_value) => take_given(function_facts.returned_type, given_value),
         Err(call_stop) => host_call.give_stop(call_stop),
     }
 }
@@ -523,16 +662,6 @@ unsafe fn call_slowly(
 ) -> RawValue {
     let given_count = call_facts as u32 as usize;
     let single_count = function_facts.count_single();
-    let mut host_call = HostCall {
-        function_facts,
-        cell_list,
-        own_list: core::ptr::null(),
-        given_count,
-        call_place,
-        call_trace,
-        callable_numbers: [0; MOST_PARAMETERS],
-        call_life: PhantomData,
-    };
     // Safety: the caller's promise.
     let given_cells = unsafe { core::slice::from_raw_parts(cell_list, given_count) };
     let single_given = given_count.min(single_count);
@@ -541,7 +670,33 @@ unsafe fn call_slowly(
     let mut own_values = [const { ItemValue::NO_VALUE }; MOST_PARAMETERS];
     let mut own_cells = [core::ptr::null::<ItemValue>(); MOST_PARAMETERS];
     own_cells[..single_given].copy_from_slice(&given_cells[..single_given]);
-    host_call.own_list = own_cells.as_ptr();
+    let own_list = own_cells.as_mut_ptr();
+    let mut slow_call = SlowCall {
+        host_call: HostCall {
+            function_facts,
+            call_place,
+            call_facts: call_facts | SLOW_CALL_FLAG,
+            short_cells: [const { MaybeUninit::uninit() }; SHORT_COUNT],
+            call_life: PhantomData,
+        },
+        slow_part: SlowPart {
+            cell_list,
+            own_list,
+            rest_items: &[],
+            call_trace,
+            callable_numbers: [0; MOST_PARAMETERS],
+        },
+    };
+    // One place for all of it, read through by the call's functions too.
+    let call_address = &raw mut slow_call;
+    // Safety: the place above, of which only the slow part changes, when
+    // nothing looks at it.
+    let (host_call, slow_place) = unsafe {
+        (
+            &*call_address.cast::<HostCall<'_>>(),
+            &raw mut (*call_address).slow_part,
+        )
+    };
 
     // The values left out before one given by name.
     for parameter_index in 0..single_given {
@@ -631,7 +786,10 @@ unsafe fn call_slowly(
         if parameter_type.has_types(TypeSet::CALLABLE_TYPE) {
             match host_call.find_callable(parameter_index, value_view) {
                 Ok(function_number) => {
-                    host_call.callable_numbers[parameter_index] = function_number
+                    {
+                        // Safety: the place above, which nothing looks at now.
+                        unsafe { (*slow_place).callable_numbers[parameter_index] = function_number }
+                    }
                 }
                 Err(stop_number) => return host_call.give_number(stop_number),
             }
@@ -692,26 +850,12 @@ unsafe fn call_slowly(
     };
     // Safety: the values are as the description says.
     let function_result = unsafe {
-        (function_facts.body_routine)(
-            &argument_items[..single_count],
-            rest_items,
-            given_count,
-            host_call.find_host(),
-        )
+        (*slow_place).rest_items =
+            core::mem::transmute::<&[&RawValue], &[&'static RawValue]>(rest_items);
+        (function_facts.body_routine)(&argument_items[..single_count], host_call.find_host())
     };
     match function_result {
-        Ok(given_value) => {
-            let raw_value = create_raw(given_value);
-            debug_assert!(
-                function_facts.returned_type.has_type(ValueType::VOID_TYPE)
-                    || has_right_type(
-                        function_facts.returned_type,
-                        view_item(view_raw(&raw_value))
-                    ),
-                "a function gives what its description says"
-            );
-            raw_value
-        }
+        Ok(given_value) => take_given(function_facts.returned_type, given_value),
         Err(call_stop) => host_call.give_stop(call_stop),
     }
 }
@@ -1123,10 +1267,28 @@ unsafe fn nphp_host_set_item(
 }
 
 #[unsafe(no_mangle)]
+#[inline(always)]
+unsafe fn nphp_host_count_given(call_host: CallHost) -> usize {
+    // Safety: the call runs.
+    unsafe { find_call(call_host) }.count_given()
+}
+
+#[unsafe(no_mangle)]
+unsafe fn nphp_host_read_rest(call_host: CallHost) -> &'static [&'static RawValue] {
+    // Safety: the call runs; the values stay while it does, and the
+    // extension's side gives them no longer life.
+    unsafe {
+        find_call(call_host)
+            .find_slow()
+            .map_or(&[], |slow_part| &*slow_part.rest_items)
+    }
+}
+
+#[unsafe(no_mangle)]
 unsafe fn nphp_host_share_argument(call_host: CallHost, argument_index: usize) -> RawValue {
     // Safety: the call runs; its list has a place for each value given.
     let host_call = unsafe { find_call(call_host) };
-    if argument_index < host_call.given_count {
+    if argument_index < host_call.count_given() {
         // Safety: as above.
         let given_value = unsafe { host_call.find_value(argument_index) }.clone();
         return create_raw_value(given_value);
@@ -1235,7 +1397,9 @@ unsafe fn nphp_host_call_function(
         );
         extension_place::call_function(
             host_call,
-            host_call.callable_numbers[argument_index],
+            host_call
+                .find_slow()
+                .map_or(0, |slow_part| slow_part.callable_numbers[argument_index]),
             argument_values,
         )
     }
@@ -1262,6 +1426,8 @@ const _: EngineRoutines = EngineRoutines {
     nphp_host_append_text,
     nphp_host_create_array,
     nphp_host_set_item,
+    nphp_host_count_given,
+    nphp_host_read_rest,
     nphp_host_share_argument,
     nphp_host_keep_message,
     nphp_host_stop_call,

@@ -7,6 +7,7 @@
 //! those of the other pieces of the runtime are.
 
 use core::fmt::Write;
+use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use nphp_extension::engine_side::{DropState, RawValue, ScriptResult};
@@ -137,7 +138,10 @@ pub unsafe fn finish_stop(host_call: &HostCall<'_>, stop_number: u64) -> RawValu
 
 /// What a call that failed gives, as the program's code takes it.
 pub fn create_failed_value(message_length: u64) -> RawValue {
-    RawValue(core::mem::MaybeUninit::new([message_length, u64::from(FAILED_CALL_TAG)]))
+    RawValue(
+        MaybeUninit::new(message_length),
+        MaybeUninit::new(u64::from(FAILED_CALL_TAG)),
+    )
 }
 
 /// What the extension keeps for the request: the program's memory goes
@@ -412,7 +416,7 @@ pub unsafe fn call_function(
                 1,
             );
         }
-        let call_trace = &mut *host_call.call_trace;
+        let call_trace = &mut *host_call.find_trace();
         call_trace.given_count = value_count as u64;
         call_trace.value_list = shown_cells;
         call_trace.list_tag = u64::from(STORE_TAG);
@@ -521,7 +525,8 @@ pub unsafe fn add_user_call(
     value_count: usize,
 ) -> RawValue {
     // Safety: a call gives both words.
-    let [message_length, value_tag] = unsafe { given_value.0.assume_init() };
+    let (message_length, value_tag) =
+        unsafe { (given_value.0.assume_init(), given_value.1.assume_init()) };
     if value_tag as u8 != FAILED_CALL_TAG {
         return given_value;
     }

@@ -47,6 +47,24 @@ impl ScriptValue {
             ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
         }
     }
+
+    /// A whole number; `None` for any other value.
+    #[inline(always)]
+    pub fn view_integer(&self) -> Option<i64> {
+        match self {
+            ScriptValue::IntegerNumber(integer_value) => Some(*integer_value),
+            _ => None,
+        }
+    }
+
+    /// The bytes of a string; `None` for any other value.
+    #[inline(always)]
+    pub fn view_text(&self) -> Option<&[u8]> {
+        match self {
+            ScriptValue::TextString(text_value) => Some(text_value.find_bytes()),
+            _ => None,
+        }
+    }
 }
 
 /// Nothing a script holds can be handed to another thread: the counts of

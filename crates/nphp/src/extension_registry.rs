@@ -117,6 +117,7 @@ macro_rules! list_extensions {
                             function_index: function_index as u32,
                             listed_routine:
                                 crate::extension_calls::call_listed::<$crate_name::ExtensionEntry>,
+                            short_routine: function_facts.short_routine,
                         });
                     }
                     entry_count += 1;
@@ -296,7 +297,7 @@ mod engine_entries {
     use nphp_extension::{Extension, ValueType};
 
     use super::{EXTENSION_FUNCTION_BASE, FUNCTION_COUNT, FUNCTION_ENTRIES, FunctionIndex};
-    use crate::extension_calls::{FunctionFacts, ListedRoutine};
+    use crate::extension_calls::{FunctionFacts, ListedRoutine, ShortRoutine};
     use crate::value_types::TypeSet;
 
     /// An extension nphp has.
@@ -338,6 +339,8 @@ mod engine_entries {
         /// Its index in its extension.
         pub function_index: u32,
         pub listed_routine: ListedRoutine,
+        /// Its short entry ([`FunctionFacts::short_routine`]).
+        pub short_routine: Option<ShortRoutine>,
     }
 
     impl FunctionEntry {

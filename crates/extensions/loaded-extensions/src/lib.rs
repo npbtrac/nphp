@@ -54,7 +54,7 @@ const EXTENSION_PARAMETER: ParameterDescription = ParameterDescription {
 
 /// `get_loaded_extensions($zend_extensions)`: with `true` PHP's debuggers
 /// and caches, of which nphp has none.
-fn list_extension_names(function_call: &mut FunctionCall<'_, ()>) -> FunctionResult {
+fn list_extension_names(mut function_call: FunctionCall<'_, ()>) -> FunctionResult {
     let extension_items = if function_call.read_boolean(0) {
         &[]
     } else {
@@ -69,22 +69,22 @@ fn list_extension_names(function_call: &mut FunctionCall<'_, ()>) -> FunctionRes
 }
 
 /// `extension_loaded($extension)`: in any case.
-fn check_extension_loaded(function_call: &mut FunctionCall<'_, ()>) -> FunctionResult {
-    let is_loaded = find_extension(function_call, function_call.read_text(0)).is_some();
+fn check_extension_loaded(function_call: FunctionCall<'_, ()>) -> FunctionResult {
+    let is_loaded = find_extension(&function_call, function_call.read_text(0)).is_some();
     Ok(is_loaded.into())
 }
 
 /// `get_extension_funcs($extension)`: `false` for an extension there
 /// isn't, and for one with no function. The core has a second name here,
 /// `zend`, which `extension_loaded` doesn't know.
-fn list_extension_functions(function_call: &mut FunctionCall<'_, ()>) -> FunctionResult {
+fn list_extension_functions(mut function_call: FunctionCall<'_, ()>) -> FunctionResult {
     let given_name = function_call.read_text(0);
     let extension_name = if given_name.eq_ignore_ascii_case(b"zend") {
         b"Core"
     } else {
         given_name
     };
-    let Some(loaded_extension) = find_extension(function_call, extension_name) else {
+    let Some(loaded_extension) = find_extension(&function_call, extension_name) else {
         return Ok(GivenValue::BooleanValue(false));
     };
     if loaded_extension.function_names.is_empty() {

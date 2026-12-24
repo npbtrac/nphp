@@ -52,9 +52,6 @@ pub struct LoadedExtension {
 pub struct FunctionCall<'call, RequestState: 'static> {
     /// One for each parameter but `...$values`.
     argument_items: &'call [ArgumentValue<'call>],
-    /// The values of `...$values`.
-    rest_items: &'call [&'call RawValue],
-    given_count: usize,
     call_host: CallHost,
     state_kind: PhantomData<RequestState>,
 }
@@ -66,31 +63,33 @@ impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState> {
     /// A call nphp runs.
     ///
     /// # Safety
-    /// `argument_items` are as the function's description says, and
-    /// `rest_items` are values of nphp's; both and `call_host` stay as
-    /// they are while the function runs.
+    /// `argument_items` are as the function's description says; they and
+    /// `call_host` stay as they are while the function runs.
     #[doc(hidden)]
     #[inline(always)]
     pub unsafe fn create_call(
         argument_items: &'call [ArgumentValue<'call>],
-        rest_items: &'call [&'call RawValue],
-        given_count: usize,
         call_host: CallHost,
     ) -> FunctionCall<'call, RequestState> {
         FunctionCall {
             argument_items,
-            rest_items,
-            given_count,
             call_host,
             state_kind: PhantomData,
         }
+    }
+
+    /// The values of `...$values`.
+    fn find_rest(&self) -> &'call [&'call RawValue] {
+        // Safety: the call runs, and the values stay while it does.
+        unsafe { engine_side::nphp_host_read_rest(self.call_host) }
     }
 
     /// How many values the call gave, `...$values` and those before a
     /// value given by name included.
     #[inline(always)]
     pub fn count_given(&self) -> usize {
-        self.given_count
+        // Safety: the call runs.
+        unsafe { engine_side::nphp_host_count_given(self.call_host) }
     }
 
     /// The value of a parameter, by its index from 0.
@@ -165,14 +164,14 @@ impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState> {
     /// How many values `...$values` has.
     #[inline(always)]
     pub fn count_rest(&self) -> usize {
-        self.rest_items.len()
+        self.find_rest().len()
     }
 
     /// A value of `...$values`, by its index there from 0; `null` past
     /// the last.
     #[inline]
     pub fn read_rest(&self, rest_index: usize) -> ArgumentValue<'call> {
-        match self.rest_items.get(rest_index) {
+        match self.find_rest().get(rest_index) {
             // Safety: the value stays as it is while the function runs.
             Some(raw_value) => unsafe { engine_side::nphp_host_view_value(raw_value) },
             None => ArgumentValue::NullValue,
@@ -201,7 +200,7 @@ impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState> {
 
     /// A value of `...$values` to give back or to keep.
     pub fn share_rest(&mut self, rest_index: usize) -> GivenValue {
-        match self.rest_items.get(rest_index) {
+        match self.find_rest().get(rest_index) {
             // Safety: the value is alive while the function runs.
             Some(raw_value) => GivenValue::HeldValue(unsafe {
                 OwnedValue::from_raw(engine_side::nphp_host_share_value(raw_value))
