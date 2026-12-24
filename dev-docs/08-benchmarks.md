@@ -2107,12 +2107,12 @@ after a page that is mapped to nothing, the functions none of them runs
 (`create_linker_script` in `build.rs`; the line `# rare` in
 `used_runtime_functions.txt`). A script that needs a function of the
 second part finds it where it is, and holds that part from then on.
-`script-epic-15.php`'s program leaves the second parts unread (792 KiB
+`script-epic-15.php`'s program leaves the second parts unread (788 KiB
 for `eval`, 88 KiB for names: 0 KiB held, by `/proc/PID/smaps`), and the
-maps of its file that it does use are 1,252 KiB, where they were 2,128:
+maps of its file that it does use are 1,248 KiB, where they were 2,128:
 with the 408 KiB of its own memory about 1,660 KiB by CI's count, or 7%
 of PHP's. That is worked out from the maps' sizes; this machine counts
-pages, 1,292 KiB. A script that reads both parts would count as before.
+pages, about 1,240 KiB. A script that reads both parts would count as before.
 `keep_eval_program` holds a small program to less than 1,100 KiB of used
 maps, and to an unused second part. `eval-code.php` compiled takes the
 time it took (31 rounds in turn: 443 ms, 440 with whole pieces, 426 on
