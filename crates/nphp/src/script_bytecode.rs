@@ -33,8 +33,8 @@ use crate::value_rules::{
     PointerUse, READ_ARGUMENT_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, ScopeUse,
     StepDirection, TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value,
     check_own_count, combine_text_bytes, compare_values, compute_arithmetic, find_array_key,
-    find_given_name, find_own_name, find_own_place, format_value, is_integer_range,
-    is_text_operation, measure_text_operation, test_condition,
+    find_given_name, find_own_default, find_own_name, find_own_place, format_value,
+    is_integer_range, is_text_operation, measure_text_operation, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use alloc::boxed::Box;
@@ -4077,6 +4077,15 @@ impl BlockCompiler {
         {
             return;
         }
+        if let Some(scope_use) = own_number.and_then(ScopeUse::find_use)
+            && self.compile_named_scope(
+                scope_use,
+                (argument_items, name_items),
+                (line_number, target_slot),
+            )
+        {
+            return;
+        }
         let callee_slot =
             self.compile_callee(name_value, FindKind::VariableCall, line_number, None);
         let positional_count = argument_items.len() - name_items.len();
@@ -4164,6 +4173,99 @@ impl BlockCompiler {
         for end_jump in known_jumps.into_iter().chain(count_jump) {
             self.patch_jump(end_jump, end_index);
         }
+    }
+
+    /// `extract(flags: EXTR_SKIP, array: $given)`: a call of `compact`,
+    /// `extract` or `get_defined_vars` whose names each give one of its
+    /// parameters its value. The values are worked out in the order they
+    /// are written, each where its parameter is, and those left out before
+    /// one that is given have PHP's own. `false`, with nothing emitted,
+    /// for a call PHP stops: the call by its names reports it.
+    fn compile_named_scope(
+        &mut self,
+        scope_use: ScopeUse,
+        (argument_items, name_items): (&[ScriptExpression], &[ArgumentName]),
+        (line_number, target_slot): (u32, u32),
+    ) -> bool {
+        let function_number = scope_use.find_function();
+        let positional_count = argument_items.len() - name_items.len();
+        if argument_items
+            .iter()
+            .any(|argument_value| matches!(argument_value, ScriptExpression::SpreadValue { .. }))
+        {
+            return false;
+        }
+        // Which value each parameter has: its place among the call's.
+        let mut place_items: Vec<Option<usize>> = (0..positional_count).map(Some).collect();
+        for (name_index, argument_name) in name_items.iter().enumerate() {
+            let Some(ParameterPlace::KnownParameter(parameter_index)) =
+                find_own_place(function_number, argument_name.argument_name.as_bytes())
+            else {
+                return false;
+            };
+            let parameter_index = parameter_index as usize;
+            if place_items.len() <= parameter_index {
+                place_items.resize(parameter_index + 1, None);
+            }
+            if place_items[parameter_index].is_some() {
+                return false;
+            }
+            place_items[parameter_index] = Some(positional_count + name_index);
+        }
+        let mut default_items = Vec::new();
+        for (parameter_index, value_place) in place_items.iter().enumerate() {
+            if value_place.is_some() {
+                continue;
+            }
+            let default_constant = match find_own_default(function_number, parameter_index as u32) {
+                Ok(ValueView::NullValue) => ScriptConstant::NullValue,
+                Ok(ValueView::BooleanValue(boolean_value)) => {
+                    ScriptConstant::BooleanValue(boolean_value)
+                }
+                Ok(ValueView::IntegerNumber(integer_value)) => {
+                    ScriptConstant::IntegerNumber(integer_value)
+                }
+                Ok(ValueView::TextBytes(text_bytes)) => {
+                    ScriptConstant::TextBytes(text_bytes.to_vec())
+                }
+                _ => return false,
+            };
+            default_items.push((
+                parameter_index,
+                ScriptExpression::ConstantValue(default_constant),
+            ));
+        }
+        if check_own_count(function_number, place_items.len() as u32).is_err() {
+            return false;
+        }
+        let argument_slot = self.slot_count;
+        for _ in &place_items {
+            self.allocate_temporary();
+        }
+        for (argument_index, argument_value) in argument_items.iter().enumerate() {
+            let parameter_index = place_items
+                .iter()
+                .position(|value_place| *value_place == Some(argument_index))
+                .expect("each value has its parameter");
+            self.compile_into(argument_value, argument_slot + parameter_index as u32);
+        }
+        for (parameter_index, default_value) in &default_items {
+            self.compile_into(default_value, argument_slot + *parameter_index as u32);
+        }
+        self.emit_instruction(
+            CodeInstruction::UseScope {
+                target_slot,
+                scope_use,
+                argument_slot,
+                argument_count: place_items.len() as u32,
+                frame_index: self.current_frame_index,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        for parameter_index in 0..place_items.len() as u32 {
+            self.release_temporary(argument_slot + parameter_index);
+        }
+        true
     }
 
     /// `call_user_func('name', size: 1)`, whose function the script names:

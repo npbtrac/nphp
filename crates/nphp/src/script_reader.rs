@@ -4347,6 +4347,10 @@ impl<'reader> FileParser<'reader> {
                     .found_argument_names
                     .insert(first_name.argument_name.as_str().into());
             }
+            // They work on the variables here, whatever their names are.
+            if matches!(lower_name, "compact" | "extract" | "get_defined_vars") {
+                self.program_reader.mark_any_variable();
+            }
             return Ok(argument_list.create_found_call(create_text_constant(lower_name)));
         }
         let ArgumentList {

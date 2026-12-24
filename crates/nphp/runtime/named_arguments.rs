@@ -28,7 +28,8 @@ use crate::value_cells::{
 };
 use crate::value_rules::{
     CallFailure, EVAL_FUNCTION_BASE, FindKind, FunctionFailure, ParameterPlace, USER_CALL_FUNCTION,
-    ValueView, find_own_default, find_own_name, find_own_place, write_missing_argument,
+    ValueView, find_own_default, find_own_name, find_own_place, find_rest_failure,
+    write_missing_argument,
 };
 
 /// What starts a frame whose place the compiled code gives, in a report
@@ -416,7 +417,8 @@ unsafe fn fill_own_defaults(
             )
         })
     };
-    let message_length = write_name_failure(FunctionFailure::ExtraNames(own_name));
+    let rest_failure = find_rest_failure(function_number, argument_count as u32);
+    let message_length = write_name_failure(rest_failure);
     append_frame_text(message_length, |frame_writer| {
         write_named_frame(
             own_name.as_bytes(),

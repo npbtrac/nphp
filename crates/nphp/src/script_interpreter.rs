@@ -87,8 +87,8 @@ use crate::value_rules::{
     compute_plain_numbers, convert_error_level, convert_exit_argument, convert_time_limit,
     convert_to_integer_argument, convert_to_text_argument, count_items, find_array_key,
     find_given_name, find_log_target, find_named_constant, find_named_function, find_own_default,
-    find_own_name, find_own_place, find_text_offset, find_usage_value, find_user_level,
-    format_float, format_integer, format_value, increment_text, is_text_operation,
+    find_own_name, find_own_place, find_rest_failure, find_text_offset, find_usage_value,
+    find_user_level, format_float, format_integer, format_value, increment_text, is_text_operation,
     measure_text_operation, read_digit_text, read_plain_number, refuse_array_argument,
     refuse_call_values, step_value, test_condition, warn_other_container, warn_other_source,
     write_missing_argument, write_walk_warning,
@@ -12638,8 +12638,8 @@ impl<'run> ScriptInterpreter<'run> {
             }
         }
         if !rest_values.is_empty() {
-            let mut names_failure =
-                describe_function_failure(FunctionFailure::ExtraNames(own_name));
+            let rest_failure = find_rest_failure(function_number, argument_values.len() as u32);
+            let mut names_failure = describe_function_failure(rest_failure);
             if let InstructionFailure::ThrownError(thrown_error) = &mut names_failure {
                 thrown_error.call_frame = Some(describe_named_call(
                     function_number,
@@ -12652,6 +12652,20 @@ impl<'run> ScriptInterpreter<'run> {
         check_own_count(function_number, argument_values.len() as u32).map_err(
             |function_failure| fail_function_call(function_failure, own_name, &argument_values),
         )?;
+        if function_number == ARRAY_CALL_FUNCTION {
+            // `call_user_func_array` with its two values given by name: as
+            // any other call of it.
+            return self.call_value_list(target_slot, function_number, argument_values);
+        }
+        if ScopeUse::find_use(function_number).is_some() {
+            // One written with names is a step of its own
+            // (`UseScope`), and PHP stops the others before this.
+            return Err(fail_function_call(
+                FunctionFailure::IndirectCall(own_name),
+                own_name,
+                &argument_values,
+            ));
+        }
         let own_value = self.call_own_function(function_number, &argument_values)?;
         self.write_slot(target_slot, own_value);
         self.check_messages()

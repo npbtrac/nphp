@@ -337,8 +337,26 @@ fn create_name_scripts(function_shape: &FunctionShape) -> Vec<(String, String)> 
     } else {
         ""
     };
-    let call_forms: &[(&str, &str)] = if has_own_scope {
+    // `compact`, `extract` and `get_defined_vars` work on the variables
+    // of the code that calls them, so PHP refuses them through a name
+    // ("Cannot call compact() dynamically"), and nphp refuses that form
+    // before PHP's checks of the values. `next`, `prev`, `reset` and `end`
+    // take their array by reference, which nphp doesn't have through a
+    // name in a variable yet (epic 18, story 4's known difference).
+    let is_written_only = has_own_scope
+        || matches!(
+            function_name.as_str(),
+            "compact" | "extract" | "get_defined_vars"
+        );
+    let is_refused_by_variable =
+        matches!(function_name.as_str(), "next" | "prev" | "reset" | "end");
+    let call_forms: &[(&str, &str)] = if is_written_only {
         &[("", "NAME(VALUES)")]
+    } else if is_refused_by_variable {
+        &[
+            ("", "NAME(VALUES)"),
+            (" by call_user_func()", "call_user_func('NAME', VALUES)"),
+        ]
     } else {
         &[
             ("", "NAME(VALUES)"),

@@ -3445,7 +3445,10 @@ pub enum OwnDefault {
     UnknownValue,
     NullValue,
     FalseValue,
+    TrueValue,
     IntegerNumber(i64),
+    /// A string with no bytes.
+    EmptyText,
     /// `...$args`: any number of values, and those whose names no
     /// parameter has.
     RestValues,
@@ -3458,6 +3461,8 @@ impl OwnDefault {
             OwnDefault::MustPass | OwnDefault::UnknownValue | OwnDefault::RestValues => None,
             OwnDefault::NullValue => Some(ValueView::NullValue),
             OwnDefault::FalseValue => Some(ValueView::BooleanValue(false)),
+            OwnDefault::TrueValue => Some(ValueView::BooleanValue(true)),
+            OwnDefault::EmptyText => Some(ValueView::TextBytes(b"")),
             OwnDefault::IntegerNumber(integer_value) => {
                 Some(ValueView::IntegerNumber(integer_value))
             }
@@ -3629,6 +3634,57 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                     OwnParameter::create_parameter("value", OwnDefault::MustPass),
                     OwnParameter::create_parameter("mode", OwnDefault::IntegerNumber(0)),
                 ]
+            }
+        }
+        CURRENT_FUNCTION | POSITION_FUNCTION | KEY_FUNCTION | NEXT_FUNCTION | PREVIOUS_FUNCTION
+        | RESET_FUNCTION | END_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "array",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        ARRAY_CALL_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("callback", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("args", OwnDefault::MustPass),
+                ]
+            }
+        }
+        COMPACT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("var_name", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("var_names", OwnDefault::RestValues),
+                ]
+            }
+        }
+        EXTRACT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    // `EXTR_OVERWRITE`.
+                    OwnParameter::create_parameter("flags", OwnDefault::IntegerNumber(0)),
+                    OwnParameter::create_parameter("prefix", OwnDefault::EmptyText),
+                ]
+            }
+        }
+        DEFINED_FUNCTIONS_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "exclude_disabled",
+                    OwnDefault::TrueValue,
+                )]
+            }
+        }
+        DEFINED_CONSTANTS_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "categorize",
+                    OwnDefault::FalseValue,
+                )]
             }
         }
         _ => &[],
@@ -4889,6 +4945,18 @@ pub fn write_missing_argument(
 }
 
 /// Whether one of nphp's own functions, called by its name, got as many
+/// Why one of nphp's own functions refuses values whose names none of
+/// its parameters has, with `argument_count` values that have places.
+/// PHP counts `compact`'s values before it looks at the names; for the
+/// others the names come first.
+pub fn find_rest_failure(function_number: i64, argument_count: u32) -> FunctionFailure<'static> {
+    let own_name = find_own_name(function_number).unwrap_or("?");
+    match check_own_count(function_number, argument_count) {
+        Err(count_failure) if function_number == COMPACT_FUNCTION => count_failure,
+        _ => FunctionFailure::ExtraNames(own_name),
+    }
+}
+
 /// values as it takes (`call_user_func` takes the name off first).
 pub fn check_own_count(
     function_number: i64,
