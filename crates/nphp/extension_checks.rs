@@ -1,11 +1,12 @@
 //! What every extension is checked for when nphp is built (epic 34, story
 //! 1; `dev-docs/10-extensions.md`): `build.rs` refuses to build nphp with
-//! one that fails, and `tests/extension_check_test.rs` shows each check
+//! one that fails, and `tests/extension_interface_test.rs` shows each check
 //! failing on a copy of the test extension made to break it. Written
 //! once, and run for each extension of `extensions.txt`.
 //!
 //! What only a run shows (its memory is counted, nothing of a request is
-//! seen by the next, the same output in both modes) is in that test.
+//! seen by the next, the same output in both modes) is in
+//! `tests/extension_test.rs`.
 //!
 //! It needs `ar`, `nm` and `objdump` (binutils).
 

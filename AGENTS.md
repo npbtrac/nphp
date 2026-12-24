@@ -41,6 +41,9 @@ Read these before changing anything:
 - [dev-docs/00-overview.md](dev-docs/00-overview.md): what the new nphp
   runs (epic 12, #79, and the epics since), the complete list of what it
   understands, its two modes, the roadmap and how the code is organized.
+- [dev-docs/10-extensions.md](dev-docs/10-extensions.md): how an extension
+  of PHP is added, step by step: a crate of its own that names nothing of
+  nphp but its interface.
 
 Commits and pull requests (details in CONTRIBUTING.md):
 

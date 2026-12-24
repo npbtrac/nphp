@@ -57,6 +57,7 @@ the file, the line and what is not supported.
 | Time | the time limit, `max_execution_time` (`0`, none, when nothing sets it): a script that works longer ends with PHP's `Maximum execution time of N seconds exceeded` error and runs its functions for the end; `set_time_limit(seconds)` ([below](#the-time-limit)) | epic 16 (#126), story 6 |
 | Memory | the memory limit, `memory_limit` (`128M` when nothing sets it, `-1` for none): a script that passes it ends with PHP's `Allowed memory size of N bytes exhausted` error and runs its functions for the end; `memory_get_usage(real)`, `memory_get_peak_usage(real)`, `memory_reset_peak_usage()` ([below](#the-memory-limit)) | epic 16 (#126), story 5 |
 | Functions for a warning and for the end | `set_error_handler(name, levels)` with a function's name (or `null`) and the levels it takes, `restore_error_handler()`, `get_error_handler()`, and `register_shutdown_function(name, values...)`, as PHP runs them: the handler gets the level, the message, the file and the line, runs with no handler set, and PHP prints the warning too when it gives `false`; `E_USER_ERROR` ends the script unless a handler takes it; functions for the end run after the script ends, also after an error ends it, in the order they were given, and one can give another; a function the script declares, code from `eval` declares, or one of nphp's own | epic 16 (#126), story 3 |
+| Extensions | `get_loaded_extensions(zend_extensions)`, `extension_loaded(name)` and `get_extension_funcs(name)`, which say what nphp has: `Core`, `standard` and `random` ([the rule](10-extensions.md#names-php-knows-and-nphp-doesnt)). Every extension to come is added [in one way](10-extensions.md) | epic 34 (#155), story 1 |
 | Comments | `// ...` and `# ...` (to the end of the line or `?>`), `/* ... */` | epic 13 |
 | Files | `include('name')` with a fixed file name in the same folder; the included file sees the variables of the scope that includes it (the script, or a function), and `include` gives `1` | epic 12 |
 | Files found while the script runs | `include`, `include_once`, `require` and `require_once` of any expression, with or without parentheses; a path that is not absolute is looked for in the folder of the file that includes (subfolders and `..` too); `return value;` at a file's top level ends it and its `include` gives a copy of the value (in the script's own file it ends the script); the `_once` words run a file once, by any path to it, and give `true` after. A fixed name, or `__DIR__` (or `__FILE__`) joined with fixed texts, is read before the script runs, and compiled into the program; a worked-out path is read when its `include` runs, also by a compiled program, which looks in [the place it runs in](#what-a-compiled-program-reads-when-it-runs) | epic 15, story 6; `__DIR__ . '/name.php'` compiled in from epic 16, story 1 |
@@ -1736,6 +1737,16 @@ modes](#which-mode-to-choose) they use. [What a site needs](09-site-check.md)
 has its rules, what it can't see, and the lists kept for WordPress and
 Laravel, which CI compares.
 
+## Extensions
+
+An extension of PHP (`ctype`, `mbstring`, ...) is a crate of its own that
+reaches nphp through one interface only, the crate `nphp-extension`; its
+functions are described there, and nphp does what is the same for all of
+PHP's functions. A compiled program carries the extensions its script
+names, and `nphp compile` says which. [How an extension is
+added](10-extensions.md) goes through it step by step, with what each is
+checked for and what is still open (classes, exceptions, waiting).
+
 ## Building and checking it
 
 You need the Rust that `rust-toolchain.toml` pins; `rustup` installs it on
@@ -1799,6 +1810,16 @@ crates/nphp/               the nphp program
   src/script_value.rs      interpreter mode: a value of any type
   src/value_rules.rs       both modes: PHP's rules for values
                            (arithmetic, comparing, printing floats)
+  src/extension_calls.rs   both modes: a call of an extension's function
+  src/extension_registry.rs  both modes: the extensions, found by name
+  src/loaded_extensions.rs  both modes: what extension_loaded and the
+                           others know
+  src/extension_place.rs   interpreter mode: an extension's settings and
+                           what it keeps for a request
+                           (runtime/extension_place.rs: a compiled
+                           program's)
+  src/extension_needs.rs   compiler mode: which extensions a script needs
+  src/extension_pieces.rs  compiler mode: their pieces
   src/value_types.rs       both modes: types of parameters and returned
                            values, and PHP's rules for them
   src/whole_loops.rs       compiler mode: finds the loops that work with
@@ -1836,11 +1857,21 @@ crates/nphp/               the nphp program
                            mapped apart: its constant data, only to be
                            read, and its code
   build.rs                 builds the runtime's pieces into bytes nphp
-                           copies
+                           copies; build_extensions.rs those of the
+                           extensions, library_builds.rs the commands
+  extension_checks.rs      what build.rs checks of each extension
+  extensions.txt           the extensions nphp has; loaded_extensions.txt
+                           PHP's order of all; extension_interface.txt
+                           and extension_exceptions.txt, the two kept
+                           lists (dev-docs/10-extensions.md)
   src/random_source.rs     rand(min, max)
   tests/                   tests that run the built program;
                            php_tests/ holds the runner of PHP's own
                            tests and its small tests
+crates/nphp-extension/     the interface: all an extension can name of
+                           nphp
+crates/extensions/         the extensions, a crate each; test-probe and
+                           test-twins are only in the nphp of the tests
 comparison/                the scripts that compare nphp with PHP, one
                            for each finished epic and one for all, the
                            page for the web servers (script-web.php),
@@ -1851,7 +1882,9 @@ comparison/                the scripts that compare nphp with PHP, one
                            page_values/ counts what a page of a real
                            site holds (06-memory-design.md);
                            php_tests/ fetches PHP's own tests and lists
-                           those that pass
+                           those that pass;
+                           extension_calls/ has calls of extensions'
+                           functions, with PHP's answers
 docker/Dockerfile          the comparison image
 dev-docs/                  this documentation
   04-compiler-blockers.md  what can block compiler mode, and its way
@@ -1865,6 +1898,8 @@ dev-docs/                  this documentation
                            page of WordPress and Laravel needs
   07-php-tests.md          PHP's own tests: how they run, how each ends,
                            the counts for each folder
+  10-extensions.md         how an extension is added, and what each is
+                           checked for
   08-benchmarks.md         every benchmark against PHP, time and memory
                            in both modes, and what to look at next
 .github/workflows/         ci.yml, the checks on every pull request (the
