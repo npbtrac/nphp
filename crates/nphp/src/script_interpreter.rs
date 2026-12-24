@@ -13356,23 +13356,24 @@ impl<'run> ScriptInterpreter<'run> {
             // An error handler may be called from a copied body.
             fatal_report
                 .frame_items
-                .extend(shown_item.and_then(|shown_item| {
+                .extend(shown_item.into_iter().flat_map(|shown_item| {
                     self.describe_inline_frame(shown_item, &call_record.caller_cells)
                 }));
         }
     }
 
     /// The call whose body was copied to an instruction, as a stack trace
-    /// shows it. `frame_cells` are the slots of the frame it runs in.
+    /// shows it, then that of `call_user_func` when it made the call.
+    /// `frame_cells` are the slots of the frame it runs in.
     fn describe_inline_frame(
         &self,
         (block_index, instruction_index): (usize, usize),
         frame_cells: &[ScriptValue],
-    ) -> Option<TraceFrame> {
+    ) -> Vec<TraceFrame> {
         let code_block = &self.bytecode_program.block_items[block_index];
         let inline_site = code_block.place_items[instruction_index].inline_site;
         if inline_site == 0 {
-            return None;
+            return Vec::new();
         }
         let inline_call = &self.bytecode_program.inline_site_items[inline_site as usize - 1];
         let parameter_values: Vec<ScriptValue> = inline_call
@@ -13391,19 +13392,37 @@ impl<'run> ScriptInterpreter<'run> {
                 }
             })
             .collect();
-        Some(TraceFrame {
-            call_place: Some((
-                self.script_program.file_items[code_block.file_index]
-                    .canonical_path
-                    .clone(),
-                inline_call.call_line,
-            )),
-            call_text: create_call_frame(
-                &self.script_program.function_items[inline_call.function_index as usize]
-                    .function_name,
-                &parameter_values,
-            ),
-        })
+        let call_place = Some((
+            self.script_program.file_items[code_block.file_index]
+                .canonical_path
+                .clone(),
+            inline_call.call_line,
+        ));
+        let call_text = create_call_frame(
+            &self.script_program.function_items[inline_call.function_index as usize].function_name,
+            &parameter_values,
+        );
+        let Some(user_call) = &inline_call.user_call else {
+            return vec![TraceFrame {
+                call_place,
+                call_text,
+            }];
+        };
+        let mut user_values = vec![create_text_value(&user_call.callback_name)];
+        let mut argument_names = Vec::new();
+        for (parameter_index, argument_name) in &user_call.value_items {
+            user_values.push(parameter_values[*parameter_index as usize].clone());
+            if !argument_name.is_empty() {
+                argument_names.push(argument_name.clone());
+            }
+        }
+        vec![
+            TraceFrame::create_internal(call_text),
+            TraceFrame {
+                call_place,
+                call_text: create_named_frame("call_user_func", &user_values, &argument_names),
+            },
+        ]
     }
 
     /// The call of `call_user_func` that `code_instruction` makes, when it

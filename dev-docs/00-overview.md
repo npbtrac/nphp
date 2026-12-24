@@ -930,6 +930,10 @@ What makes calls cheaper since improvement 14.2:
   too: the extra values are worked out in order and dropped, and a
   variable among them is copied into a slot of its own, for PHP's
   warning and for a stack trace, which shows every value passed;
+- `call_user_func('name', size: 1)`, whose function the script names, is
+  copied too (since epic 19) when the body changes none of the values it
+  gets: its `InlineSite` keeps what a stack trace shows of the call of
+  `call_user_func` (`UserCall`);
 - in interpreter mode, the usual call that is not copied (a function
   that calls itself) takes a frame kept from an earlier call and enters
   it in a few steps (`start_slot_call`), with values from slots or

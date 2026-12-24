@@ -279,8 +279,8 @@ struct ProgramReader {
     /// Whether a file has `eval` in it.
     uses_eval: bool,
     /// The first name that each call by name gives a value
-    /// (`$name(size: 1)`): the functions with such a parameter may be what
-    /// it calls.
+    /// (`$name(size: 1)`, `call_user_func('name', size: 1)`): the functions
+    /// with such a parameter may be what it calls.
     found_argument_names: BTreeSet<Box<str>>,
     /// Whether the program is code that arrives while the script runs
     /// (from `eval`, or an include with a worked-out path).
@@ -3600,6 +3600,15 @@ impl<'reader> FileParser<'reader> {
                     format!("a wrong argument name of {lower_name}()"),
                     argument_list.line_number,
                 ));
+            }
+            // A function the script names there may be copied into the call.
+            if lower_name == "call_user_func"
+                && let [ScriptExpression::ConstantValue(_), ..] = argument_list.argument_items[..]
+                && let Some(first_name) = argument_list.name_items.first()
+            {
+                self.program_reader
+                    .found_argument_names
+                    .insert(first_name.argument_name.as_str().into());
             }
             return Ok(argument_list.create_found_call(create_text_constant(lower_name)));
         }

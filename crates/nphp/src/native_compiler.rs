@@ -8950,6 +8950,13 @@ impl NativeCompiler<'_> {
         self.add_constant(&(function_name.len() as u32).to_le_bytes());
         self.add_constant(&(parameter_items.len() as u32).to_le_bytes());
         self.add_constant(&(caller_part.len() as u32).to_le_bytes());
+        // The call of call_user_func that made it: how many values it gave,
+        // plus 1; 0 for none.
+        let user_count = inline_call
+            .user_call
+            .as_ref()
+            .map_or(0, |user_call| user_call.value_items.len() as u64 + 1);
+        self.add_constant(&user_count.to_le_bytes());
         for (parameter_kind, parameter_value, is_linked) in parameter_items {
             self.add_constant(&parameter_kind.to_le_bytes());
             if is_linked {
@@ -8960,6 +8967,15 @@ impl NativeCompiler<'_> {
         }
         self.add_constant(function_name.as_bytes());
         self.add_constant(caller_part.as_bytes());
+        if let Some(user_call) = &inline_call.user_call {
+            self.add_constant(&(user_call.callback_name.len() as u32).to_le_bytes());
+            self.add_constant(&user_call.callback_name);
+            for (parameter_index, argument_name) in &user_call.value_items {
+                self.add_constant(&parameter_index.to_le_bytes());
+                self.add_constant(&(argument_name.len() as u32).to_le_bytes());
+                self.add_constant(argument_name.as_bytes());
+            }
+        }
         inline_offset
     }
 
