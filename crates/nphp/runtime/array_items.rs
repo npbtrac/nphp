@@ -77,6 +77,12 @@ impl ItemValue {
         read_tag(&self.0) == UNSET_TAG
     }
 
+    /// Whether it has no value, or `null`: what `isset` says no to.
+    #[inline(always)]
+    pub fn is_missing(&self) -> bool {
+        matches!(read_tag(&self.0), UNSET_TAG | NULL_TAG)
+    }
+
     /// Whether it is a string or an array.
     #[inline(always)]
     pub fn is_block(&self) -> bool {

@@ -99,11 +99,12 @@ mod item_steps;
 use item_steps::{
     ComparedWalk, KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number,
     append_number, append_number_turns, cast_to_list, change_path_at, change_path_quickly,
-    count_slot_items, create_number_item, find_plain_key, find_slot_append, give_written_item,
-    read_joined_item, read_known_item, read_nearby_keyed, read_nearby_known, read_path_at,
-    read_path_quickly, read_pointed_value, read_slot_item, remove_quick_number, run_item_quickly,
-    store_keyed_number, use_slot_pointer, walk_added_run, walk_to_compared, walk_to_next,
-    walk_whole_run, write_keyed_item, write_known_item, write_nearby_keyed, write_nearby_known,
+    check_number_item, count_slot_items, create_number_item, find_plain_key, find_slot_append,
+    give_written_item, read_joined_item, read_known_item, read_nearby_keyed, read_nearby_known,
+    read_path_at, read_path_quickly, read_pointed_value, read_slot_item, remove_quick_number,
+    run_item_quickly, store_keyed_number, use_slot_pointer, walk_added_run, walk_to_compared,
+    walk_to_next, walk_whole_run, write_keyed_item, write_known_item, write_nearby_keyed,
+    write_nearby_known,
 };
 #[path = "number_steps.rs"]
 mod number_steps;
@@ -1595,6 +1596,18 @@ impl SharedWorld {
         self.included_store.list_paths()
     }
 
+    /// The list [`Self::list_file_array`] keeps, while no other file was
+    /// included since it was made.
+    #[inline(always)]
+    pub(crate) fn find_kept_files(&self) -> Option<ArrayValue> {
+        match &self.kept_file_list {
+            Some((kept_count, kept_list)) if *kept_count == self.included_store.count_paths() => {
+                Some(kept_list.clone())
+            }
+            _ => None,
+        }
+    }
+
     /// `get_included_files()`: the paths of the files included, in
     /// order. `None` when there is no memory for the list.
     ///
@@ -1602,12 +1615,10 @@ impl SharedWorld {
     /// until one more file is included; a script that changes the array
     /// it is given copies it first.
     pub(crate) fn list_file_array(&mut self) -> Option<ArrayValue> {
-        let path_count = self.included_store.count_paths();
-        if let Some((kept_count, kept_list)) = &self.kept_file_list
-            && *kept_count == path_count
-        {
-            return Some(kept_list.clone());
+        if let Some(kept_list) = self.find_kept_files() {
+            return Some(kept_list);
         }
+        let path_count = self.included_store.count_paths();
         let path_items = self.included_store.list_paths();
         let mut path_list = ArrayValue::create_with_room(false, path_items.len())?;
         for path_bytes in path_items {
@@ -3484,6 +3495,34 @@ enum RunInstruction {
         present_index: u32,
         missing_index: u32,
     },
+    /// A [`RunInstruction::JumpIfPresent`], the copy of a constant after
+    /// it, the jump over the next and that next copy of a constant into
+    /// the same slot (`$flag = isset($list[$key])`): the constant the
+    /// answer chooses, with nothing for the processor to guess, then on
+    /// at `end_index`. The three stay.
+    ChoosePresent {
+        checked_slot: u32,
+        jump_when: bool,
+        target_slot: u32,
+        first_constant: u32,
+        second_constant: u32,
+        end_index: u32,
+    },
+    /// The [`RunInstruction::ReadCharacterSlot`] of an `isset`, then the
+    /// [`RunInstruction::ChoosePresent`] after it, which alone reads what
+    /// it gives: for an array and a whole number as the key, the
+    /// constant the answer chooses with no value read. Both stay.
+    ChoosePresentItem {
+        checked_slot: u32,
+        container_slot: u32,
+        offset_slot: u32,
+        is_key_moved: bool,
+        jump_when: bool,
+        target_slot: u32,
+        first_constant: u32,
+        second_constant: u32,
+        end_index: u32,
+    },
     /// A [`RunInstruction::JumpIfSlot`], then the copy of the same slot
     /// after it, which ends a `?:`.
     CopyIfTrue {
@@ -3937,6 +3976,24 @@ enum RunInstruction {
         callee_slot: u32,
         argument_slot: u32,
         argument_count: u32,
+    },
+    /// A [`RunInstruction::CopyNumber`] of the number of one of nphp's
+    /// own functions into `callee_slot`, then the
+    /// [`RunInstruction::CallOwnSlots`] after it, which stays.
+    CallOwnNumber {
+        target_slot: u32,
+        callee_slot: u32,
+        argument_slot: u32,
+        argument_count: u32,
+        function_number: i64,
+    },
+    /// A [`RunInstruction::CallOwnNumber`] of `get_included_files()` or
+    /// `get_required_files()`: the list that is kept, at once; with none
+    /// kept, the number's copy, and the call after it lists them.
+    ListFilesInto {
+        target_slot: u32,
+        callee_slot: u32,
+        function_number: i64,
     },
     /// `get_error_handler()` (a [`RunInstruction::CallOwnSlots`] with no
     /// value): the handler's name, or `null`, at once.
@@ -8020,6 +8077,76 @@ impl<'run> ScriptInterpreter<'run> {
                             self.write_slot(target_slot, ScriptValue::BooleanValue(is_true));
                         }),
                 },
+                RunInstruction::ChoosePresentItem {
+                    container_slot,
+                    offset_slot,
+                    jump_when,
+                    target_slot,
+                    first_constant,
+                    second_constant,
+                    end_index,
+                    ..
+                } if let Some(is_present) =
+                    check_number_item(&self.slot_cells, container_slot, offset_slot) =>
+                {
+                    let constant_index = if is_present == jump_when {
+                        second_constant
+                    } else {
+                        first_constant
+                    };
+                    self.copy_constant(target_slot, constant_index);
+                    go_to!(end_index)
+                }
+                // Any other container or key: the read as it was, then
+                // the step after it.
+                RunInstruction::ChoosePresentItem {
+                    checked_slot,
+                    container_slot,
+                    offset_slot,
+                    is_key_moved,
+                    ..
+                } => {
+                    if matches!(
+                        self.slot_cells[container_slot as usize],
+                        ScriptValue::ArrayItems(_)
+                    ) && read_slot_item(
+                        &mut self.slot_cells,
+                        [checked_slot, container_slot, offset_slot],
+                        OffsetReadKind::PresentTest,
+                    ) {
+                        go_next!();
+                    }
+                    let read_instruction = RunInstruction::ReadCharacterSlot {
+                        target_slot: checked_slot,
+                        container_slot,
+                        offset_slot,
+                        read_kind: OffsetReadKind::PresentTest,
+                        is_key_moved,
+                    };
+                    go_to_found!(self.run_text_step(&read_instruction, find_next_index!()))
+                }
+                RunInstruction::ChoosePresent {
+                    checked_slot,
+                    jump_when,
+                    target_slot,
+                    first_constant,
+                    second_constant,
+                    end_index,
+                } => {
+                    let is_present = !matches!(
+                        self.slot_cells[checked_slot as usize],
+                        ScriptValue::NoValue | ScriptValue::NullValue
+                    );
+                    // The jump is taken, to the second copy, when the
+                    // answer is `jump_when`.
+                    let constant_index = if is_present == jump_when {
+                        second_constant
+                    } else {
+                        first_constant
+                    };
+                    self.copy_constant(target_slot, constant_index);
+                    go_to!(end_index)
+                }
                 RunInstruction::JumpIfPresent {
                     checked_slot,
                     jump_when,
@@ -8718,7 +8845,27 @@ impl<'run> ScriptInterpreter<'run> {
                     self.write_slot(target_slot, ScriptValue::BooleanValue(true));
                     go_next!()
                 }
-                RunInstruction::CallOwnSlots { .. } => {
+                RunInstruction::ListFilesInto {
+                    target_slot,
+                    callee_slot,
+                    function_number,
+                } => {
+                    let kept_list = self.shared_world.borrow().find_kept_files();
+                    match kept_list {
+                        Some(path_list) => {
+                            self.write_slot(target_slot, ScriptValue::ArrayItems(path_list));
+                            skip_steps!(1)
+                        }
+                        None => {
+                            self.write_slot(
+                                callee_slot,
+                                ScriptValue::IntegerNumber(function_number),
+                            );
+                            go_next!()
+                        }
+                    }
+                }
+                RunInstruction::CallOwnSlots { .. } | RunInstruction::CallOwnNumber { .. } => {
                     go_to_found!(self.run_own_step(run_instruction, find_next_index!()))
                 }
                 RunInstruction::FillSlot { .. } | RunInstruction::FillKeptSlot { .. } => {
@@ -12305,6 +12452,20 @@ impl<'run> ScriptInterpreter<'run> {
                 (target_slot, callee_slot, argument_slot, argument_count),
                 next_index,
             ),
+            // The number's copy, and the call past the step that stays.
+            RunInstruction::CallOwnNumber {
+                target_slot,
+                callee_slot,
+                argument_slot,
+                argument_count,
+                function_number,
+            } => {
+                self.write_slot(callee_slot, ScriptValue::IntegerNumber(function_number));
+                self.run_own_call(
+                    (target_slot, callee_slot, argument_slot, argument_count),
+                    next_index + 1,
+                )
+            }
             _ => unreachable!("a call of one of nphp's own functions"),
         }
     }
@@ -19328,6 +19489,7 @@ fn create_run_block(
         }
     }
     add_choice_steps(&mut run_instruction_items, &joined_range);
+    add_present_steps(&mut run_instruction_items, &joined_range);
     add_joined_steps(&mut run_instruction_items, &joined_range);
     add_empty_loops(&mut run_instruction_items, &joined_range);
     join_arithmetic_pairs(&mut run_instruction_items, &joined_range, is_read_again);
@@ -19335,6 +19497,7 @@ fn create_run_block(
     join_named_finds(&mut run_instruction_items, &joined_range, is_read_again);
     join_named_checks(&mut run_instruction_items, &joined_range, is_read_again);
     join_constant_reads(&mut run_instruction_items, &joined_range, is_read_again);
+    join_present_reads(&mut run_instruction_items, &joined_range, is_read_again);
     join_additions(&mut run_instruction_items, &joined_range, is_read_again);
     join_text_compares(&mut run_instruction_items, &joined_range, is_read_again);
     join_addition_pairs(&mut run_instruction_items, &joined_range);
@@ -20323,6 +20486,136 @@ fn add_empty_loops(run_instruction_items: &mut [RunInstruction], joined_range: &
                 variable_slot: loop_end.loop_slot,
                 loop_limit: loop_end.loop_limit,
                 end_index: compare_index + 1,
+            };
+        }
+    }
+}
+
+/// Steps that join what `isset` as a value leaves (a test, `true`, a
+/// jump and `false`) and the number of one of nphp's own functions with
+/// its call. Each takes its first instruction's index; the others stay,
+/// for jumps to them.
+fn add_present_steps(run_instruction_items: &mut [RunInstruction], joined_range: &Range<usize>) {
+    for instruction_index in joined_range.clone() {
+        let joined_instruction = match run_instruction_items[instruction_index..] {
+            [
+                RunInstruction::JumpIfPresent {
+                    checked_slot,
+                    jump_when,
+                    target_index,
+                },
+                RunInstruction::CopyConstant {
+                    target_slot,
+                    constant_index: first_constant,
+                },
+                RunInstruction::JumpAlways {
+                    target_index: end_index,
+                },
+                RunInstruction::CopyConstant {
+                    target_slot: second_slot,
+                    constant_index: second_constant,
+                },
+                ..,
+            ] if target_index as usize == instruction_index + 3
+                && end_index as usize == instruction_index + 4
+                && second_slot == target_slot
+                && target_slot != checked_slot
+                && joined_range.contains(&(instruction_index + 3)) =>
+            {
+                RunInstruction::ChoosePresent {
+                    checked_slot,
+                    jump_when,
+                    target_slot,
+                    first_constant,
+                    second_constant,
+                    end_index,
+                }
+            }
+            [
+                RunInstruction::CopyNumber {
+                    target_slot: number_slot,
+                    copied_number,
+                    next_index,
+                },
+                RunInstruction::CallOwnSlots {
+                    target_slot,
+                    callee_slot,
+                    argument_slot,
+                    argument_count,
+                },
+                ..,
+            ] if number_slot == callee_slot
+                && next_index as usize == instruction_index + 1
+                && joined_range.contains(&(instruction_index + 1)) =>
+            {
+                if argument_count == 0
+                    && matches!(
+                        copied_number,
+                        INCLUDED_FILES_FUNCTION | REQUIRED_FILES_FUNCTION
+                    )
+                {
+                    run_instruction_items[instruction_index] = RunInstruction::ListFilesInto {
+                        target_slot,
+                        callee_slot,
+                        function_number: copied_number,
+                    };
+                    continue;
+                }
+                RunInstruction::CallOwnNumber {
+                    target_slot,
+                    callee_slot,
+                    argument_slot,
+                    argument_count,
+                    function_number: copied_number,
+                }
+            }
+            _ => continue,
+        };
+        run_instruction_items[instruction_index] = joined_instruction;
+    }
+}
+
+/// `isset($list[$key])` as a value: the read of the element and the
+/// [`RunInstruction::ChoosePresent`] after it in one step, when nothing
+/// else reads what the read gives.
+fn join_present_reads(
+    run_instruction_items: &mut [RunInstruction],
+    joined_range: &Range<usize>,
+    is_read_again: impl Fn(u32) -> bool,
+) {
+    for first_index in joined_range.start..joined_range.end.saturating_sub(1) {
+        if let [
+            RunInstruction::ReadCharacterSlot {
+                target_slot: read_slot,
+                container_slot,
+                offset_slot,
+                read_kind: OffsetReadKind::PresentTest,
+                is_key_moved,
+            },
+            RunInstruction::ChoosePresent {
+                checked_slot,
+                jump_when,
+                target_slot,
+                first_constant,
+                second_constant,
+                end_index,
+            },
+            ..,
+        ] = run_instruction_items[first_index..]
+            && read_slot == checked_slot
+            && ![container_slot, offset_slot, target_slot].contains(&checked_slot)
+            && !is_read_again(checked_slot)
+        {
+            run_instruction_items[first_index] = RunInstruction::ChoosePresentItem {
+                checked_slot,
+                container_slot,
+                offset_slot,
+                is_key_moved,
+                jump_when,
+                target_slot,
+                first_constant,
+                second_constant,
+                end_index,
             };
         }
     }

@@ -132,18 +132,38 @@ fn change_store_shape() {
     }
 }
 
+/// The 1 to 8 bytes of `name_bytes` as the low bytes of a word, the
+/// rest 0: two reads that may overlap, with nothing written to memory
+/// first (a copy into 8 bytes read back as a word waits for the copy's
+/// small writes, about 5 nanoseconds each time).
+#[inline(always)]
+fn read_short_word(name_bytes: &[u8]) -> u64 {
+    let name_length = name_bytes.len();
+    let first_byte = name_bytes.as_ptr();
+    // Safety: each read lies inside the 1 to 8 bytes of the slice.
+    unsafe {
+        if name_length >= 4 {
+            let low_half = u64::from((first_byte as *const u32).read_unaligned());
+            let high_half =
+                u64::from((first_byte.add(name_length - 4) as *const u32).read_unaligned());
+            low_half | high_half << ((name_length - 4) * 8)
+        } else if name_length >= 2 {
+            let low_half = u64::from((first_byte as *const u16).read_unaligned());
+            let high_half =
+                u64::from((first_byte.add(name_length - 2) as *const u16).read_unaligned());
+            low_half | high_half << ((name_length - 2) * 8)
+        } else {
+            u64::from(*first_byte)
+        }
+    }
+}
+
 /// The key of a name's bytes; `None` for an empty one or one past 16
 /// bytes, which no place keeps.
 fn create_site_key(name_bytes: &[u8]) -> Option<SiteKey> {
     let name_length = name_bytes.len();
     let (name_head, name_tail) = match name_length {
-        1..=8 => {
-            let mut head_bytes = [0u8; 8];
-            for (head_byte, &name_byte) in head_bytes.iter_mut().zip(name_bytes) {
-                *head_byte = name_byte;
-            }
-            (u64::from_le_bytes(head_bytes), 0)
-        }
+        1..=8 => (read_short_word(name_bytes), 0),
         9..=16 => (
             u64::from_le_bytes(name_bytes[..8].try_into().ok()?),
             u64::from_le_bytes(name_bytes[name_length - 8..].try_into().ok()?),
