@@ -840,6 +840,49 @@ fn refuse_like_interpreter_mode() {
     let _ = std::fs::remove_dir_all(&test_folder);
 }
 
+/// A compiled program with `eval` carries the piece of the runtime that
+/// reads and runs code, and stays as small as it is: where the comparison
+/// with PHP runs in CI, everything a program maps of its file counts as
+/// memory it holds, so each KiB added to that piece is a KiB of every such
+/// program's memory. `script-epic-15.php`'s program had 21 KiB of room
+/// below its limit there (10% of PHP's memory) after epic 18, story 4,
+/// which took 30.9 KiB of sorting out of the piece (maps filled by
+/// `collect`). A change that needs more room here has to find it in the
+/// piece first.
+#[test]
+fn keep_eval_program() {
+    let test_folder = create_test_folder("eval-size");
+    std::fs::write(
+        test_folder.join("eval_sum.php"),
+        "<?php\n$sum = rand(1, 10);\neval('$sum = $sum + 2;');\necho $sum > 2 ? 'ok' : 'no';\n",
+    )
+    .expect("a script");
+    let program_path = test_folder.join("eval_sum");
+    let compile_output = run_nphp_in(
+        &test_folder,
+        &[
+            "compile",
+            "eval_sum.php",
+            "-o",
+            program_path.to_str().expect("utf-8"),
+        ],
+    );
+    assert_eq!(compile_output.status.code(), Some(0));
+    let run_output = Command::new(&program_path)
+        .current_dir(&test_folder)
+        .output()
+        .expect("the program runs");
+    let program_size = std::fs::metadata(&program_path).expect("the program").len();
+    let _ = std::fs::remove_dir_all(&test_folder);
+    assert_eq!(String::from_utf8_lossy(&run_output.stdout), "ok");
+    assert!(
+        // 1,976 KiB after epic 18, story 4: the piece for `eval` is
+        // 1,492 KiB of it.
+        program_size < 1_992 * 1024,
+        "the file is {program_size} bytes"
+    );
+}
+
 /// A compiled loop of random numbers stays a small program that sets aside little
 /// memory (epic 12, story 6: at most 25% of PHP's, about 4.2 MB): its
 /// file and the memory its ELF headers ask for are checked here, so a

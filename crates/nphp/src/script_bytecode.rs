@@ -4028,7 +4028,10 @@ impl BlockCompiler {
         self.constant_items.push(script_constant);
         self.constant_key_items.push(constant_key);
         if self.constant_items.len() == MAPPED_CONSTANT_COUNT {
-            self.constant_index_map = self.constant_key_items.iter().copied().zip(0..).collect();
+            // `extend`, not `collect`: in the runtime's piece a collected
+            // map brings a sort of its own kind of pair with it.
+            self.constant_index_map
+                .extend(self.constant_key_items.iter().copied().zip(0..));
         } else if self.constant_items.len() > MAPPED_CONSTANT_COUNT {
             self.constant_index_map.insert(constant_key, constant_index);
         }

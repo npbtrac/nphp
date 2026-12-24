@@ -2009,6 +2009,32 @@ or 60 to 100 KiB more or less from one run of all parts to the next, as
 in the tables above (`array-pointers.php` 1,956 and 2,140 KiB
 interpreted, `item-counts.php` 2,016 and 1,944 KiB).
 
+CI's comparison check found what this machine does not show:
+`script-epic-15.php` compiled held 2,487 KiB there, 10.1% of PHP's
+(main: 2,445 KiB, 9.9%). CI's machines count everything a compiled
+program maps of its file as held: its three pieces and the 408 KiB of
+its own memory are 2,444 KiB for main's program and 2,488 KiB for story
+4's, and CI measured 2,445 and 2,487. This machine counts only the
+pages near those the program ran (1,284 to 1,732 KiB for the same
+programs, by where the code it runs lies). So in CI a program with
+`eval` holds the whole piece with the interpreter, and each KiB a story
+adds to that piece is a KiB of memory; story 4 added 37.7 KiB. The
+piece carried 30.9 KiB of sorting that nothing needed: three maps were
+filled with `collect`, which sorts its pairs first, with a sort of its
+own for each kind of pair. They are filled with `extend` now, one
+`insert` each. The piece is 1,492 KiB (1,534 before, 1,497 on main),
+`script-epic-15.php`'s program 2,036 KiB (2,078 before, 2,033 on main)
+and what it maps and holds 2,448 KiB, where the limit is about 2,469:
+21 KiB of room, which the next story that adds to the interpreter will
+need again. `keep_eval_program` holds the size of a small program with
+`eval` (1,976 KiB). With that build `script-epic-15.php` takes 705 ms
+of PHP's 3,182 compiled (22.2%) and 722 ms interpreted (22.7%),
+`eval-code.php` 349 ms of 1,350 (25.9%) and 273 ms (20.2%), as before. Tried and left: the whole piece built at `opt-level=2` (80 KiB
+less, but code from `eval` 9% slower: `script-epic-15.php` compiled
+24.5% of PHP's time for 22.3%, `eval-code.php` 29.1% for 26.6%), at
+`opt-level=s` (430 KiB less; 28.5% and 39.2%), and with no loops
+vectorized or fewer unrolled (5 to 20 KiB less).
+
 What changed, by instructions a turn (PHP: 2,157 for
 `foreach-tables.php`, 2,944 for `array-pointers.php`, 20,654 for
 `script-epic-18.php`):
