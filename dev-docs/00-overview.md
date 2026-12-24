@@ -1724,6 +1724,15 @@ later epic makes the 178 more.
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.
 
+## What a site needs that nphp lacks
+
+`nphp check <folder>` (epic 34, #155, story 2) reads a site's PHP files,
+runs none, and lists the functions, classes, constants and settings of
+PHP 8.5.13 they name that nphp doesn't have, and what of [the two
+modes](#which-mode-to-choose) they use. [What a site needs](09-site-check.md)
+has its rules, what it can't see, and the lists kept for WordPress and
+Laravel, which CI compares.
+
 ## Building and checking it
 
 You need the Rust that `rust-toolchain.toml` pins; `rustup` installs it on
@@ -1743,6 +1752,12 @@ rust-toolchain.toml        the pinned Rust
 crates/nphp/               the nphp program
   src/main.rs              its command line, and interpreter mode's run
   src/script_server.rs     interpreter mode's web server
+  src/site_check.rs        `nphp check`: walks a site's folder and prints
+                           what nphp lacks (dev-docs/09-site-check.md)
+  src/site_reader.rs       `nphp check`: follows PHP's grammar in a file,
+                           finds the names it uses and what checks them
+  src/site_lexer.rs        `nphp check`: splits a file as PHP does
+  src/php_name_catalogue.rs  `nphp check`: PHP's names, and which nphp has
   src/request_protocol.rs  both servers: HTTP and FastCGI rules and
                            answers
   src/source_lexer.rs      the front end: splits a file into tokens

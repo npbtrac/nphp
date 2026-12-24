@@ -17,7 +17,9 @@
 #   crates/nphp/tests/php_tests_test.rs), and the functions interpreter
 #   mode spends its time in where crates/nphp/hot_functions.txt puts
 #   them, and those scripts use beside each other
-#   (crates/nphp/tests/hot_functions_test.rs).
+#   (crates/nphp/tests/hot_functions_test.rs), and what `nphp check` reads
+#   and lists against PHP and the kept lists of two sites (epic 34,
+#   story 2; dev-docs/09-site-check.md).
 #   The timed scripts (epic 13, story 7) are judged on their
 #   averages over 3 rounds only, which leaves room for a shared runner's
 #   noise: at most 50% of PHP's time and 20% of its memory in interpreter
@@ -93,6 +95,23 @@ jobs:
         with:
           path: target/php-tests/php-8.5.13
           key: php-tests-${{ hashFiles('comparison/php_tests/fetch_php_tests.sh') }}
+      # WordPress and a Laravel application (epic 34, story 2), in the same
+      # way: pinned, checked, only read. The runner has composer.
+      - name: Restore the reference sites
+        id: reference-sites
+        uses: actions/cache/restore@v4
+        with:
+          path: target/sites
+          key: sites-${{ hashFiles('comparison/site_check/fetch_sites.sh', 'comparison/site_check/laravel/*') }}
+      - name: Fetch the reference sites
+        if: steps.reference-sites.outputs.cache-hit != 'true'
+        run: sh comparison/site_check/fetch_sites.sh
+      - name: Keep the reference sites
+        if: steps.reference-sites.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: target/sites
+          key: sites-${{ hashFiles('comparison/site_check/fetch_sites.sh', 'comparison/site_check/laravel/*') }}
       - uses: docker/setup-buildx-action@v3
       - name: Build docker/Dockerfile
         uses: docker/build-push-action@v6
@@ -131,6 +150,12 @@ jobs:
         run: >
           docker run --rm -v "$PWD:/work" nphp-comparison
           cargo test --release --test hot_functions_test -- --ignored --nocapture
+      # What `nphp check` reads and knows, as PHP does, and its lists for
+      # the reference sites as they are kept (epic 34, story 2).
+      - name: What sites need that nphp lacks (site_token_test, php_name_test, site_list_test)
+        run: >
+          docker run --rm -v "$PWD:/work" nphp-comparison
+          cargo test --release --test site_token_test --test php_name_test --test site_list_test -- --ignored --nocapture
       # ptrace lets the test read each program's peak memory as it exits.
       - name: Compare (php_comparison_test)
         run: >
