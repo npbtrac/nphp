@@ -534,6 +534,27 @@ fn stop_at_the_memory_limit() {
     );
 }
 
+/// A table of string keys that grows key by key counts against
+/// `memory_limit` too, through every size of block its rows and its
+/// keys take on the way to tens of thousands of keys (improvement 18.3).
+#[test]
+fn stop_a_table_at_the_memory_limit() {
+    let run_answer = run_both_modes(
+        "memory-table",
+        &[(
+            "main.php",
+            "<?php\nini_set('memory_limit', '8M');\n$label_items = [];\n$key_number = 0;\nwhile (true) {\n    $label_items['key ' . $key_number] = 'label ' . $key_number;\n    $key_number++;\n}\n",
+        )],
+    );
+    assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE));
+    assert!(
+        run_answer.output_text.starts_with(
+            "\nFatal error: Allowed memory size of 8388608 bytes exhausted (tried to allocate "
+        ),
+        "{run_answer:?}"
+    );
+}
+
 /// Arrays a million deep are let go of without running out of stack.
 #[test]
 fn let_go_of_deep_arrays() {
