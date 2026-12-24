@@ -3195,6 +3195,7 @@ impl BlockCompiler {
         }
         let mut return_operand = self.add_constant(ScriptConstant::NullValue);
         let mut last_written_index = None;
+        let body_start = self.instruction_items.len();
         self.set_site_operands(
             inline_site,
             (&parameter_operands, shown_count),
@@ -3247,8 +3248,19 @@ impl BlockCompiler {
                 change_target(self.instruction_items[last_index], target_slot)
         {
             self.instruction_items[last_index] = retargeted_instruction;
+            // A stack trace shows the call's values when the check refuses
+            // what the body gives.
+            let target_operand = ValueOperand::SlotValue(target_slot);
+            if !copied_call.parameter_operands.contains(&target_operand)
+                && !extra_operands.contains(&target_operand)
+            {
+                self.retarget_checked_value(
+                    (body_start, slot_offset + inline_body.variable_count),
+                    last_index,
+                );
+            }
             if self.known_types.is_watching {
-                self.note_types(retargeted_instruction);
+                self.note_types(self.instruction_items[last_index]);
             }
             self.release_body_arrays(inline_body, slot_offset, None);
             return;
@@ -3287,6 +3299,45 @@ impl BlockCompiler {
             && inline_body.released_slots.is_empty()
         {
             self.given_variable = Some((copy_index, return_slot));
+        }
+    }
+
+    /// The check at `check_index` of a value the instruction before it, of
+    /// the same copied body, made for it alone: that one writes where the
+    /// checked value goes, and the check finds it in place. Only for
+    /// temporary values: a variable of the caller keeps its own until the
+    /// check is done, and one of the body is shown by a stack trace.
+    fn retarget_checked_value(
+        &mut self,
+        (body_start, first_temporary): (usize, u32),
+        check_index: usize,
+    ) {
+        if let CodeInstruction::CheckType {
+            target_slot,
+            source_operand: ValueOperand::SlotValue(source_slot),
+            ..
+        } = self.instruction_items[check_index]
+            && target_slot != source_slot
+            && target_slot >= self.variable_count
+            && source_slot >= first_temporary
+            && check_index > body_start
+            && find_written_slot(self.instruction_items[check_index - 1]) == Some(source_slot)
+            && let Some(retargeted_instruction) =
+                change_target(self.instruction_items[check_index - 1], target_slot)
+        {
+            self.instruction_items[check_index - 1] = retargeted_instruction;
+            if let CodeInstruction::CheckType {
+                source_operand,
+                is_moved,
+                ..
+            } = &mut self.instruction_items[check_index]
+            {
+                *source_operand = ValueOperand::SlotValue(target_slot);
+                *is_moved = false;
+            }
+            if self.known_types.is_watching {
+                self.note_types(retargeted_instruction);
+            }
         }
     }
 
