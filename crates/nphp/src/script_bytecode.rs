@@ -1181,6 +1181,8 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
     block_compiler.slot_count = variable_count;
     block_compiler.variable_count = variable_count;
     block_compiler.unset_scope = script_program.unset_scope.clone();
+    block_compiler.written_names =
+        (!script_program.is_arriving_code).then(|| Rc::clone(&script_program.variable_names));
     // A file's block keeps the file's index; it runs in the frame of the
     // scope that includes it, whose temporary values it shares.
     let file_count = script_program.file_items.len();
@@ -1212,6 +1214,7 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         block_compiler.slot_count = variable_count;
         block_compiler.variable_count = variable_count;
         block_compiler.unset_scope = function_body.unset_scope.clone();
+        block_compiler.written_names = Some(Rc::clone(&function_body.variable_names));
         block_compiler.current_file_index = function_body.file_index;
         block_compiler.current_frame_index = frame_index as u32;
         block_compiler.current_function = Some(function_index as u32);
@@ -1548,6 +1551,10 @@ struct BlockCompiler {
     waiting_name_items: Vec<(u32, ValueOperand)>,
     /// Which variables of the scope being compiled can lose their values.
     unset_scope: UnsetScope,
+    /// The names of the variables of the scope whose code is compiled,
+    /// each with its slot; `None` for code that arrived, whose scope has
+    /// more than its own.
+    written_names: Option<Rc<ScopeNames>>,
     /// The names of the script's own variables that `$GLOBALS[<name>]`
     /// gives, by the index their operand has ([`GLOBAL_NAME_BASE`]), and
     /// the slot of one written in the script.
@@ -2171,6 +2178,7 @@ fn find_inline_bodies(
             block_compiler.slot_count = variable_count;
             block_compiler.variable_count = variable_count;
             block_compiler.unset_scope = function_body.unset_scope.clone();
+            block_compiler.written_names = Some(Rc::clone(&function_body.variable_names));
             block_compiler.is_compiling_body = true;
             block_compiler.mark_parameters(function_body.parameter_items.len() as u32);
             if let Some(rest_line) = function_body.rest_line {
@@ -4595,6 +4603,7 @@ impl BlockCompiler {
             waiting_name_items: Vec::new(),
             surely_set_slots: Vec::new(),
             unset_scope: UnsetScope::default(),
+            written_names: None,
             call_target_items: Vec::new(),
             spread_name_items: Vec::new(),
             is_compiling_body: false,
@@ -5476,6 +5485,12 @@ impl BlockCompiler {
                 ScriptStatement::EchoValue { echo_value, .. } => {
                     (true, !is_changing_variables(echo_value))
                 }
+                // The value a call gives is worked out once, after the
+                // statements before it.
+                ScriptStatement::ReturnValue {
+                    return_value: Some(return_value),
+                    ..
+                } => (true, !is_changing_variables(return_value)),
                 ScriptStatement::EvaluateExpression(script_expression) => {
                     let is_steady = match script_expression {
                         ScriptExpression::AssignVariable {
@@ -7622,6 +7637,13 @@ impl BlockCompiler {
                 );
             }
             ScriptExpression::UseScope {
+                scope_use: ScopeUse::CollectNames,
+                argument_items,
+                line_number,
+            } if let Some(name_items) = self.find_compact_names(argument_items) => {
+                self.compile_compact(&name_items, (*line_number, target_slot));
+            }
+            ScriptExpression::UseScope {
                 scope_use,
                 argument_items,
                 line_number,
@@ -8601,6 +8623,83 @@ impl BlockCompiler {
         }
     }
 
+    /// The variables `compact` is given, each with its slot, when every
+    /// name is known here: one written in the call, or an element of an
+    /// array written there or of a [`KnownArray`]
+    /// (`$name_list = ['first', 'second']; compact('third', $name_list)`).
+    /// `None` when a name is known only when the code runs, or is none of
+    /// the scope's variables.
+    fn find_compact_names(
+        &self,
+        argument_items: &[ScriptExpression],
+    ) -> Option<Vec<(String, usize)>> {
+        let written_names = self.written_names.as_deref()?;
+        let mut name_items = Vec::new();
+        for argument_value in argument_items {
+            self.add_compact_names(
+                argument_value,
+                written_names,
+                &mut name_items,
+                MAX_KNOWN_DEPTH,
+            )?;
+        }
+        Some(name_items)
+    }
+
+    /// Adds the names one value of `compact` gives
+    /// ([`Self::find_compact_names`]).
+    fn add_compact_names(
+        &self,
+        name_value: &ScriptExpression,
+        written_names: &ScopeNames,
+        name_items: &mut Vec<(String, usize)>,
+        depth_left: usize,
+    ) -> Option<()> {
+        let element_items = match name_value {
+            ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) => {
+                let variable_name = core::str::from_utf8(name_bytes).ok()?;
+                // `$this` and `$GLOBALS` are none of the scope's own, and a
+                // name that is a whole number is a key of another kind.
+                if variable_name == "this"
+                    || variable_name == "GLOBALS"
+                    || !matches!(
+                        crate::value_rules::find_text_key(name_bytes),
+                        ArrayKey::TextKey(_)
+                    )
+                    || name_items.len() >= MAX_KNOWN_ELEMENTS
+                {
+                    return None;
+                }
+                let variable_slot = written_names.find_slot(variable_name)?;
+                name_items.push((String::from(variable_name), variable_slot));
+                return Some(());
+            }
+            ScriptExpression::VariableRead { variable_slot, .. } => {
+                &self.find_known_array(*variable_slot as u32)?.element_items[..]
+            }
+            ScriptExpression::ArrayLiteral { element_items, .. } => &element_items[..],
+            _ => return None,
+        };
+        let depth_left = depth_left.checked_sub(1)?;
+        for array_element in element_items {
+            if array_element.is_spread
+                || array_element
+                    .key_value
+                    .as_ref()
+                    .is_some_and(|key_value| !is_constant_expression(key_value))
+            {
+                return None;
+            }
+            self.add_compact_names(
+                &array_element.element_value,
+                written_names,
+                name_items,
+                depth_left,
+            )?;
+        }
+        Some(())
+    }
+
     /// `compact('first', 'second')`, its names written in the script: an
     /// array made as a literal is, with nothing looked for by its name.
     fn compile_compact(
@@ -8608,6 +8707,42 @@ impl BlockCompiler {
         name_items: &[(String, usize)],
         (line_number, target_slot): (u32, u32),
     ) {
+        // Each variable surely has a value, and no name is there twice:
+        // the array is the one `['first' => $first, ...]` makes.
+        let is_literal =
+            name_items
+                .iter()
+                .enumerate()
+                .all(|(name_index, (variable_name, variable_slot))| {
+                    self.surely_set_slots.contains(&(*variable_slot as u32))
+                        && name_items[..name_index]
+                            .iter()
+                            .all(|(earlier_name, _)| earlier_name != variable_name)
+                });
+        if is_literal && !name_items.is_empty() {
+            let element_items = name_items
+                .iter()
+                .map(|(variable_name, variable_slot)| ArrayElement {
+                    key_value: Some(ScriptExpression::ConstantValue(ScriptConstant::TextBytes(
+                        variable_name.as_bytes().to_vec(),
+                    ))),
+                    element_value: ScriptExpression::VariableRead {
+                        variable_slot: *variable_slot,
+                        line_number,
+                    },
+                    is_spread: false,
+                    line_number,
+                })
+                .collect();
+            self.compile_into(
+                &ScriptExpression::ArrayLiteral {
+                    element_items,
+                    line_number,
+                },
+                target_slot,
+            );
+            return;
+        }
         // Made aside: the target may be one of the variables.
         let array_slot = self.allocate_temporary();
         self.emit_array_start(array_slot, false, (name_items.len(), true), line_number);

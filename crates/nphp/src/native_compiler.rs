@@ -6576,9 +6576,15 @@ impl NativeCompiler<'_> {
         }
         let assembler = &mut self.code_assembler;
         if let Some(store_slot) = frame_layout.name_store_slot {
+            // Only a call that made a variable by name has a store; a
+            // program that carries no piece for names never has one.
+            let kept_label = assembler.create_label();
+            assembler.emit_compare_byte(find_tag_field(FRAME_OFFSET_FLAG, store_slot), STORE_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, kept_label);
             assembler
                 .emit_load_effective(RDI_REGISTER, find_cell_field(FRAME_OFFSET_FLAG, store_slot));
             assembler.emit_call_address(NPHP_RELEASE_STORE_ADDRESS);
+            assembler.place_label(kept_label);
         }
         for slot_index in 0..frame_layout.slot_count {
             if self.text_free_items.get(slot_index as usize) == Some(&true) {
