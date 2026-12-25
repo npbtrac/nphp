@@ -214,6 +214,19 @@ pub fn is_same_key(key_text: &KeyText, text_value: &TextValue) -> bool {
     key_text.is_same_text(text_value)
 }
 
+/// Whether more than one place uses a key's string: a key of an array
+/// written in the script is also its program's.
+#[inline(always)]
+pub fn is_shared_key(key_text: &KeyText) -> bool {
+    key_text.is_shared_block()
+}
+
+/// Whether both keys are the same string in memory.
+#[inline(always)]
+pub fn is_same_key_block(left_key: &KeyText, right_key: &KeyText) -> bool {
+    left_key.is_same_block(right_key)
+}
+
 /// The string an array keeps of a key; `None` past a memory limit.
 pub fn create_text_key(key_bytes: &[u8]) -> Option<KeyText> {
     TextValue::create_joined(key_bytes, b"")

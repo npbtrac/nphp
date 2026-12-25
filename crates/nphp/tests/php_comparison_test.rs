@@ -79,26 +79,7 @@ unsafe extern "C" {
     fn ptrace(trace_request: i32, ...) -> i64;
     fn waitpid(process_id: i32, wait_status: *mut i32, wait_options: i32) -> i32;
     fn kill(process_id: i32, signal_number: i32) -> i32;
-    fn posix_fadvise(file_number: i32, first_byte: i64, byte_count: i64, given_advice: i32) -> i32;
-    fn mmap(
-        wanted_address: *mut u8,
-        byte_count: usize,
-        page_protection: i32,
-        map_flags: i32,
-        file_number: i32,
-        first_byte: i64,
-    ) -> *mut u8;
-    fn munmap(mapped_address: *mut u8, byte_count: usize) -> i32;
 }
-
-/// `PROT_READ`, and with `PROT_EXEC`.
-const READ_PROTECTION: i32 = 1;
-const RUN_PROTECTION: i32 = 1 | 4;
-/// `MAP_PRIVATE`.
-const PRIVATE_MAP: i32 = 2;
-
-/// `POSIX_FADV_DONTNEED`: the file's pages may leave the memory.
-const DROP_PAGES_ADVICE: i32 = 4;
 
 const KILL_SIGNAL: i32 = 9;
 /// How long one measured run may take: past it, the program is stopped
@@ -194,6 +175,7 @@ fn trace_one_run(
     };
     let mut peak_memory = None;
     let mut memory_places = String::new();
+    let mut start_pages = String::new();
     let exit_status = loop {
         let mut wait_status = 0;
         let waited_id = unsafe { waitpid(process_id, &mut wait_status, 0) };
@@ -212,10 +194,16 @@ fn trace_one_run(
         if stop_signal == SIGTRAP_SIGNAL && wait_status >> 16 == PTRACE_EVENT_EXIT {
             peak_memory = Some(read_peak_memory(process_id));
             if reads_places {
-                memory_places = read_memory_places(process_id);
+                memory_places = read_memory_places(process_id) + &start_pages;
             }
         } else if stop_signal == SIGTRAP_SIGNAL && peak_memory.is_none() {
             // The stop at exec: ask for the stop at exit too.
+            if reads_places && start_pages.is_empty() {
+                start_pages = format!(
+                    "    before its first instruction:\n{}",
+                    describe_file_pages(process_id)
+                );
+            }
             check_trace(
                 unsafe { ptrace(PTRACE_SETOPTIONS, process_id, 0usize, PTRACE_O_TRACEEXIT) },
                 "ptrace(PTRACE_SETOPTIONS)",
@@ -388,191 +376,123 @@ fn describe_file_pages(process_id: i32) -> String {
     page_text
 }
 
-/// How much a copy of `program_path` holds, for each way a file can come
-/// to be in memory: in the folder of the measured programs and in the
-/// folder of this test's own program (in CI one is the container's own
-/// file system and the other the repository's), written in one piece and
-/// a page at a time, and read again from the disk. For a memory limit
-/// that is not met only where the kernel maps more of a file than a
-/// program reads.
-fn describe_program_copies(
+/// The bytes of the program at `program_bytes` with each part of it that
+/// is only read and run, of more than 64 KiB, loaded as mappings of
+/// 64 KiB each: the list of its parts is written anew at its end. `None`
+/// for a file that is no program of 64 bits.
+fn split_program_parts(program_bytes: &[u8]) -> Option<Vec<u8>> {
+    const HEADER_SIZE: usize = 56;
+    const WINDOW_SIZE: u64 = 65536;
+    let read_number = |byte_offset: usize, byte_count: usize| -> Option<u64> {
+        let number_bytes = program_bytes.get(byte_offset..byte_offset + byte_count)?;
+        let mut whole_bytes = [0u8; 8];
+        whole_bytes[..byte_count].copy_from_slice(number_bytes);
+        Some(u64::from_le_bytes(whole_bytes))
+    };
+    if program_bytes.get(..5)? != b"\x7fELF\x02" || read_number(54, 2)? != HEADER_SIZE as u64 {
+        return None;
+    }
+    let (list_offset, part_count) = (read_number(32, 8)? as usize, read_number(56, 2)? as usize);
+    let mut new_list = Vec::new();
+    for part_index in 0..part_count {
+        let part_offset = list_offset + part_index * HEADER_SIZE;
+        let part_bytes = program_bytes.get(part_offset..part_offset + HEADER_SIZE)?;
+        let part_kind = read_number(part_offset, 4)?;
+        let part_flags = read_number(part_offset + 4, 4)?;
+        let file_offset = read_number(part_offset + 8, 8)?;
+        let part_address = read_number(part_offset + 16, 8)?;
+        let file_size = read_number(part_offset + 32, 8)?;
+        let memory_size = read_number(part_offset + 40, 8)?;
+        // `PT_LOAD`, with no `PF_W`.
+        let is_split = part_kind == 1
+            && part_flags & 2 == 0
+            && file_size == memory_size
+            && file_size > WINDOW_SIZE;
+        if !is_split {
+            new_list.extend_from_slice(part_bytes);
+            continue;
+        }
+        let mut done_size = 0;
+        while done_size < file_size {
+            let window_size = WINDOW_SIZE.min(file_size - done_size);
+            let mut window_bytes = part_bytes.to_vec();
+            for (field_offset, field_value) in [
+                (8, file_offset + done_size),
+                (16, part_address + done_size),
+                (24, part_address + done_size),
+                (32, window_size),
+                (40, window_size),
+            ] {
+                window_bytes[field_offset..field_offset + 8]
+                    .copy_from_slice(&field_value.to_le_bytes());
+            }
+            new_list.extend_from_slice(&window_bytes);
+            done_size += window_size;
+        }
+    }
+    let mut split_bytes = program_bytes.to_vec();
+    let new_offset = split_bytes.len() as u64;
+    let new_count = u16::try_from(new_list.len() / HEADER_SIZE).ok()?;
+    split_bytes.extend_from_slice(&new_list);
+    split_bytes[32..40].copy_from_slice(&new_offset.to_le_bytes());
+    split_bytes[56..58].copy_from_slice(&new_count.to_le_bytes());
+    Some(split_bytes)
+}
+
+/// How much a copy of `program_path` holds when each part of it is loaded
+/// as mappings of 64 KiB ([`split_program_parts`]), and how many of them
+/// have pages in memory: for a memory limit that is not met only where
+/// the kernel puts in memory more of a mapping than what is around the
+/// pages a program reads.
+fn describe_split_copy(
     program_path: &Path,
     argument_items: &[&str],
     working_folder: &Path,
 ) -> String {
     use std::io::Write;
-    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
     let program_bytes = std::fs::read(program_path).expect("the program");
-    let test_program = std::env::current_exe().expect("this test's own program");
-    let own_folder = test_program.parent().expect("its folder");
-    let mut copy_text = String::new();
-    for copy_folder in [working_folder, own_folder] {
-        for (write_name, piece_size, is_dropped) in [
-            ("written in one piece", usize::MAX, false),
-            ("written a page at a time", 4096, false),
-            (
-                "written in one piece, read again from the disk",
-                usize::MAX,
-                true,
-            ),
-            (
-                "written a page at a time, read again from the disk",
-                4096,
-                true,
-            ),
-        ] {
-            let copy_path = copy_folder.join(format!("memory-copy-{}", std::process::id()));
-            let _ = std::fs::remove_file(&copy_path);
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut copy_file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o755)
-                    .open(&copy_path)
-                    .expect("the copy");
-                for byte_piece in program_bytes.chunks(piece_size.min(program_bytes.len().max(1))) {
-                    copy_file.write_all(byte_piece).expect("writes the copy");
-                }
-                if is_dropped {
-                    copy_file.sync_all().expect("the copy reaches the disk");
-                    unsafe { posix_fadvise(copy_file.as_raw_fd(), 0, 0, DROP_PAGES_ADVICE) };
-                }
-            }
-            let place_measure = trace_one_run(&copy_path, argument_items, working_folder, true);
-            let _ = std::fs::remove_file(&copy_path);
-            let total_items: Vec<&str> = place_measure
-                .memory_places
-                .lines()
-                .filter(|place_line| {
-                    ["VmHWM:", "RssAnon:", "RssFile:"]
-                        .iter()
-                        .any(|field_name| place_line.trim_start().starts_with(field_name))
-                })
-                .map(str::trim)
-                .collect();
-            copy_text.push_str(&format!(
-                "    in {}, {write_name}: {}\n",
-                copy_folder.display(),
-                total_items.join(", ")
-            ));
-        }
-    }
-    let read_ahead_items: Vec<String> = std::fs::read_dir("/sys/block")
-        .map(|folder_entries| {
-            folder_entries
-                .filter_map(|folder_entry| folder_entry.ok())
-                .filter_map(|folder_entry| {
-                    let ahead_text =
-                        std::fs::read_to_string(folder_entry.path().join("queue/read_ahead_kb"))
-                            .ok()?;
-                    Some(format!(
-                        "{} {} kB",
-                        folder_entry.file_name().to_string_lossy(),
-                        ahead_text.trim()
-                    ))
-                })
-                .collect()
-        })
+    let Some(split_bytes) = split_program_parts(&program_bytes) else {
+        return "    its parts cannot be split\n".to_string();
+    };
+    let copy_path = working_folder.join(format!("memory-copy-{}", std::process::id()));
+    let _ = std::fs::remove_file(&copy_path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o755)
+        .open(&copy_path)
+        .and_then(|mut copy_file| copy_file.write_all(&split_bytes))
+        .expect("writes the copy");
+    let place_measure = trace_one_run(&copy_path, argument_items, working_folder, true);
+    let _ = std::fs::remove_file(&copy_path);
+    let mut total_items = Vec::new();
+    let mut window_count = 0;
+    let mut used_count = 0;
+    // The pages before its first instruction come after those at its end.
+    let end_text = place_measure
+        .memory_places
+        .split("before its first instruction:")
+        .next()
         .unwrap_or_default();
-    copy_text.push_str(&format!(
-        "    read ahead: {}\n",
-        read_ahead_items.join("; ")
-    ));
-    copy_text.push_str(&describe_fault_sizes(working_folder));
-    copy_text.push_str(&describe_fault_sizes(own_folder));
-    copy_text.push_str(&describe_memory_settings(own_folder));
-    copy_text
-}
-
-/// How much of a mapped file the kernel puts in a process's memory when
-/// one byte of it is read: a file of 8 MiB in `probe_folder`, written in
-/// one piece or a page at a time, kept in memory or read again from the
-/// disk, mapped to read or to run, and read at three places 3 MiB apart.
-/// Each line gives what the mapping holds after each read.
-fn describe_fault_sizes(probe_folder: &Path) -> String {
-    use std::io::Write;
-    use std::os::fd::AsRawFd;
-    const PROBE_SIZE: usize = 8 << 20;
-    let probe_bytes: Vec<u8> = (0..PROBE_SIZE)
-        .map(|byte_index| (byte_index / 4096) as u8 | 1)
-        .collect();
-    let mut size_text = String::new();
-    for (write_name, piece_size, is_dropped) in [
-        ("one piece", PROBE_SIZE, false),
-        ("a page at a time", 4096, false),
-        ("one piece, read again from the disk", PROBE_SIZE, true),
-    ] {
-        for (map_name, page_protection) in
-            [("to read", READ_PROTECTION), ("to run", RUN_PROTECTION)]
+    for place_line in end_text.lines().map(str::trim) {
+        if ["VmHWM:", "RssAnon:", "RssFile:"]
+            .iter()
+            .any(|field_name| place_line.starts_with(field_name))
         {
-            let probe_path = probe_folder.join(format!("memory-probe-{}", std::process::id()));
-            let _ = std::fs::remove_file(&probe_path);
-            let mut probe_file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(&probe_path)
-                .expect("the probe");
-            for byte_piece in probe_bytes.chunks(piece_size) {
-                probe_file.write_all(byte_piece).expect("writes the probe");
-            }
-            if is_dropped {
-                probe_file.sync_all().expect("the probe reaches the disk");
-                unsafe { posix_fadvise(probe_file.as_raw_fd(), 0, 0, DROP_PAGES_ADVICE) };
-            }
-            // Safety: a new private mapping of the whole file, read inside
-            // its size and unmapped before the file is closed.
-            let mapped_address = unsafe {
-                mmap(
-                    core::ptr::null_mut(),
-                    PROBE_SIZE,
-                    page_protection,
-                    PRIVATE_MAP,
-                    probe_file.as_raw_fd(),
-                    0,
-                )
-            };
-            if mapped_address as isize == -1 {
-                size_text.push_str(&format!(
-                    "    {write_name}, mapped {map_name}: not mapped\n"
-                ));
-                let _ = std::fs::remove_file(&probe_path);
-                continue;
-            }
-            let mut held_items = Vec::new();
-            for read_place in [20 << 10, (3 << 20) + (20 << 10), (6 << 20) + (20 << 10)] {
-                // Safety: inside the mapping.
-                let read_byte = unsafe { core::ptr::read_volatile(mapped_address.add(read_place)) };
-                assert_ne!(read_byte, 0);
-                held_items.push(format!(
-                    "{} kB",
-                    read_mapping_memory(mapped_address as usize)
-                ));
-            }
-            unsafe { munmap(mapped_address, PROBE_SIZE) };
-            let _ = std::fs::remove_file(&probe_path);
-            size_text.push_str(&format!(
-                "    in {}, {write_name}, mapped {map_name}, after one, two and three bytes read: {}\n",
-                probe_folder.display(),
-                held_items.join(", ")
-            ));
+            total_items.push(place_line);
+        }
+        if let Some((_, window_text)) = place_line.split_once(", 64 KiB a character: ") {
+            window_count += window_text.len();
+            used_count += window_text
+                .matches(|window_mark| window_mark != '.')
+                .count();
         }
     }
-    size_text
-}
-
-/// The `Rss` in kB of this process's mapping that starts at
-/// `mapped_address`.
-fn read_mapping_memory(mapped_address: usize) -> u64 {
-    let map_text = std::fs::read_to_string("/proc/self/smaps").expect("its mappings");
-    let start_text = format!("{mapped_address:x}-");
-    map_text
-        .lines()
-        .skip_while(|map_line| !map_line.starts_with(&start_text))
-        .find_map(|map_line| map_line.strip_prefix("Rss:"))
-        .and_then(|value_text| value_text.trim().trim_end_matches("kB").trim().parse().ok())
-        .unwrap_or(0)
+    format!(
+        "    loaded as mappings of 64 KiB: {}; {used_count} of its {window_count} mappings have pages in memory\n",
+        total_items.join(", ")
+    )
 }
 
 /// What of the machine decides how much of a file or of its own memory
@@ -854,7 +774,7 @@ fn compare_script(
                     compared_mode.run_program.display(),
                     place_measure.memory_places,
                     describe_memory_settings(script_folder),
-                    describe_program_copies(
+                    describe_split_copy(
                         compared_mode.run_program,
                         compared_mode.run_arguments,
                         script_folder
@@ -1082,7 +1002,45 @@ fn read_places_of_a_run() {
         );
     }
     println!("{}{setting_text}", place_measure.memory_places);
-    let copy_text = describe_program_copies(&test_program, &["--list"], program_folder);
-    assert_eq!(copy_text.matches("VmHWM:").count(), 8, "{copy_text}");
-    println!("{copy_text}");
+}
+
+/// A compiled program whose parts are loaded as mappings of 64 KiB runs
+/// as the program does, and the report says how much it holds.
+#[test]
+fn split_parts_of_a_program() {
+    let work_folder = std::env::temp_dir().join(format!("nphp-split-parts-{}", std::process::id()));
+    std::fs::create_dir_all(&work_folder).expect("the folder");
+    let script_path = work_folder.join("split.php");
+    std::fs::write(&script_path, "<?php eval('echo 6 * 7;'); echo \"\\n\";\n").expect("the script");
+    let program_path = work_folder.join("split");
+    let compile_status = Command::new(env!("CARGO_BIN_EXE_nphp"))
+        .args(["compile", "-n"])
+        .arg(&script_path)
+        .arg("-o")
+        .arg(&program_path)
+        .status()
+        .expect("nphp compiles");
+    assert!(compile_status.success());
+    let program_bytes = std::fs::read(&program_path).expect("the program");
+    let split_bytes = split_program_parts(&program_bytes).expect("a program of 64 bits");
+    assert!(split_bytes.len() > program_bytes.len());
+    assert_eq!(split_bytes[64..program_bytes.len()], program_bytes[64..]);
+    let plain_measure = trace_one_run(&program_path, &[], &work_folder, true);
+    assert_eq!(plain_measure.run_output, b"42\n");
+    assert!(
+        plain_measure
+            .memory_places
+            .contains("before its first instruction:"),
+        "{}",
+        plain_measure.memory_places
+    );
+    let split_text = describe_split_copy(&program_path, &[], &work_folder);
+    println!("{}{split_text}", plain_measure.memory_places);
+    assert!(
+        split_text.contains("loaded as mappings of 64 KiB: VmHWM:"),
+        "{split_text}"
+    );
+    assert!(!split_text.contains(" 0 of its "), "{split_text}");
+    assert!(split_program_parts(b"no program").is_none());
+    let _ = std::fs::remove_dir_all(&work_folder);
 }

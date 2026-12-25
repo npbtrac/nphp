@@ -817,6 +817,13 @@ impl TextValue {
         }
     }
 
+    /// Whether more than one place uses the string's block: a key of an
+    /// array written in the script is also its program's.
+    #[inline(always)]
+    pub fn is_shared_block(&self) -> bool {
+        Rc::strong_count(&self.0) > 1
+    }
+
     /// Whether both are the same string in memory, so that copying one
     /// over the other changes nothing.
     #[inline(always)]

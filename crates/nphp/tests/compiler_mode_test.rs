@@ -894,8 +894,12 @@ fn keep_eval_program() {
         // with the 64 KiB around each page (PHP: 24,400 KiB): the story
         // lays what is seldom read (the names of all of PHP's functions,
         // constants and settings) apart from what is read. The
-        // comparison with PHP checks that memory.
-        program_size < 2_224 * 1024,
+        // comparison with PHP checks that memory. 2,251 KiB with the
+        // story's steps for `extract`, `count(get_defined_vars())` and
+        // `$GLOBALS[...] +=` in one, and bodies with `$GLOBALS` copied
+        // into their calls: 22 KiB of code more, 17 KiB of it in the
+        // piece for `eval`.
+        program_size < 2_256 * 1024,
         "the file is {program_size} bytes"
     );
 }

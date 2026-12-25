@@ -232,6 +232,49 @@ unsafe fn find_site_cell(
         .map(|site_entry| site_entry.found_cell as *mut ValueCell)
 }
 
+/// The cell `site_cache` kept for the whole number of `site_key`
+/// ([`create_number_key`]) in the frame at `frame_base`, if the shape is
+/// the same: a number has one entry it may be in
+/// ([`keep_number_cell`]), so nothing is searched.
+///
+/// # Safety
+/// `site_cache` is a place's cache in the program's memory.
+#[inline(always)]
+unsafe fn find_number_cell(
+    site_cache: *const NameSiteCache,
+    site_key: SiteKey,
+    frame_base: *mut ValueCell,
+) -> Option<*mut ValueCell> {
+    // Safety: as the caller promises.
+    let site_entry =
+        unsafe { &(*site_cache).entry_items[site_key.name_head as usize % SITE_ENTRY_COUNT] };
+    (site_entry.site_key == site_key
+        && site_entry.frame_base == frame_base as u64
+        && site_entry.store_shape == read_store_shape())
+    .then_some(site_entry.found_cell as *mut ValueCell)
+}
+
+/// Keeps the cell found for the whole number of `site_key`, in the entry
+/// [`find_number_cell`] looks at.
+///
+/// # Safety
+/// `site_cache` is a place's cache in the program's memory.
+unsafe fn keep_number_cell(
+    site_cache: *mut NameSiteCache,
+    site_key: SiteKey,
+    frame_base: *mut ValueCell,
+    found_cell: *mut ValueCell,
+) {
+    // Safety: as the caller promises.
+    let site_cache = unsafe { &mut *site_cache };
+    site_cache.entry_items[site_key.name_head as usize % SITE_ENTRY_COUNT] = SiteEntry {
+        site_key,
+        frame_base: frame_base as u64,
+        store_shape: read_store_shape(),
+        found_cell: found_cell as u64,
+    };
+}
+
 /// Keeps the cell found for `site_key`, in place of the oldest.
 ///
 /// # Safety
@@ -433,7 +476,7 @@ pub unsafe extern "C" fn nphp_read_by_joined_name(
     // place's cache; a kept cell is one of the frame or of its table now.
     unsafe {
         if let Some(site_key) = create_number_key(right_cell)
-            && let Some(found_cell) = find_site_cell(site_cache, site_key, frame_base)
+            && let Some(found_cell) = find_number_cell(site_cache, site_key, frame_base)
             && read_tag(found_cell) != UNSET_TAG
         {
             copy_cell(target_cell, found_cell);
@@ -459,10 +502,87 @@ pub unsafe extern "C" fn nphp_read_by_joined_name(
 unsafe fn read_joined_slowly(
     target_cell: *mut ValueCell,
     right_cell: *const ValueCell,
+    frame_parts: (*mut ValueCell, *const u8),
+    left_parts: (*const u8, u64),
+    site_cache: *mut NameSiteCache,
+) -> u64 {
+    // Safety: the caller's promise.
+    let found_cell = unsafe { find_joined_cell(right_cell, frame_parts, left_parts, site_cache) };
+    if found_cell.is_null() {
+        return 1;
+    }
+    // Safety: both are cells with values.
+    unsafe { copy_cell(target_cell, found_cell) };
+    0
+}
+
+/// `${'<text>' . $right} += $added`, when the joined name and the sum are
+/// read nowhere else: the name is put together on the stack, with no
+/// string made, and the sum is written where the variable is. 0 when it
+/// was; 1, with nothing done, when the variable or what is added is no
+/// whole number, the sum is none, or [`nphp_read_by_joined_name`] would
+/// give 1: the join, the read, the addition and the write then run as
+/// written, with PHP's messages.
+///
+/// # Safety
+/// As [`nphp_read_by_joined_name`]; `added_cell` is a cell.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_add_by_joined_name(
+    added_cell: *const ValueCell,
+    right_cell: *const ValueCell,
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+    left_part: *const u64,
+    site_cache: *mut NameSiteCache,
+) -> u64 {
+    // Safety: the compiled code passes the cells and its place's cache; a
+    // kept cell is one of the frame or of its table now.
+    unsafe {
+        if read_tag(added_cell) != INTEGER_TAG {
+            return 1;
+        }
+        let kept_cell = match create_number_key(right_cell) {
+            Some(site_key) => find_number_cell(site_cache, site_key, frame_base),
+            None => None,
+        };
+        let found_cell = match kept_cell {
+            Some(kept_cell) => kept_cell,
+            // The left part's length, then its bytes, in constant data.
+            None => find_joined_cell(
+                right_cell,
+                (frame_base, name_table),
+                (left_part.add(1) as *const u8, *left_part),
+                site_cache,
+            ),
+        };
+        if found_cell.is_null() || read_tag(found_cell) != INTEGER_TAG {
+            return 1;
+        }
+        let held_number = (*found_cell).cell_payload as i64;
+        match held_number.checked_add((*added_cell).cell_payload as i64) {
+            Some(number_sum) => {
+                (*found_cell).cell_payload = number_sum as u64;
+                0
+            }
+            None => 1,
+        }
+    }
+}
+
+/// The cell of the variable `'<text>' . $right` names, kept for the
+/// number on the right; null when there is none with a value, the right
+/// side is not a whole number or a string, or the name doesn't fit.
+///
+/// # Safety
+/// As [`nphp_read_by_joined_name`]; `left_bytes` is `left_length` bytes
+/// of constant data.
+#[inline(never)]
+unsafe fn find_joined_cell(
+    right_cell: *const ValueCell,
     (frame_base, name_table): (*mut ValueCell, *const u8),
     (left_bytes, left_length): (*const u8, u64),
     site_cache: *mut NameSiteCache,
-) -> u64 {
+) -> *mut ValueCell {
     let mut value_buffer = ValueBuffer::default();
     let right_bytes = match read_tag(right_cell) {
         // Safety: the right cell has a value of that type.
@@ -470,12 +590,12 @@ unsafe fn read_joined_slowly(
             let notice_list = NoticeList::default();
             format_value(unsafe { view_cell(right_cell) }, &mut value_buffer, &notice_list)
         }
-        _ => return 1,
+        _ => return core::ptr::null_mut(),
     };
     let left_length = left_length as usize;
     let name_length = left_length + right_bytes.len();
     if name_length > JOINED_NAME_SIZE {
-        return 1;
+        return core::ptr::null_mut();
     }
     let mut name_buffer = [0u8; JOINED_NAME_SIZE];
     // Safety: the caller gives `left_length` bytes of constant data, and
@@ -490,7 +610,7 @@ unsafe fn read_joined_slowly(
     }
     let name_bytes = &name_buffer[..name_length];
     if check_special_name(name_bytes, false).is_err() {
-        return 1;
+        return core::ptr::null_mut();
     }
     let name_hash = hash_name(name_bytes);
     let found_cell = match find_hashed_slot(name_bytes, name_hash, name_table) {
@@ -505,15 +625,13 @@ unsafe fn read_joined_slowly(
         }
     };
     if found_cell.is_null() || read_tag(found_cell) == UNSET_TAG {
-        return 1;
+        return core::ptr::null_mut();
     }
     if let Some(site_key) = create_number_key(right_cell) {
         // Safety: as in [`read_by_name_slowly`].
-        unsafe { keep_site_cell(site_cache, site_key, frame_base, found_cell) };
+        unsafe { keep_number_cell(site_cache, site_key, frame_base, found_cell) };
     }
-    // Safety: both are cells with values.
-    unsafe { copy_cell(target_cell, found_cell) };
-    0
+    found_cell
 }
 
 /// `$$name = source`: the variable of the frame at `frame_base`, whose
@@ -690,6 +808,12 @@ fn read_table_entry(name_table: *const u8, entry_index: usize) -> (&'static [u8]
         )
     };
     (entry_name, read_table_number(name_table, entry_offset + 8))
+}
+
+/// How many variables the code of a name table's scope names: their
+/// slots are the first ones of its frame.
+pub(crate) fn count_table_names(name_table: *const u8) -> usize {
+    read_table_number(name_table, 0) as usize
 }
 
 /// The slot of the hidden cell of the scope a name table is of.
@@ -1059,6 +1183,7 @@ pub(crate) fn find_plain_slot(name_bytes: &[u8], name_table: *const u8) -> Optio
 
 /// Whether a name table's entry for the slot `variable_slot` has the
 /// plain name `name_parts` make together. Any slot may be asked for.
+#[inline(always)]
 pub(crate) fn is_plain_entry(
     name_table: *const u8,
     variable_slot: usize,

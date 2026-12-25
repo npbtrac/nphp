@@ -18,12 +18,12 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::ops::Range;
 
-use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue};
+use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView};
 #[cfg(nphp_runtime)]
 use crate::array_items::ItemValue;
 #[cfg(not(nphp_runtime))]
 use crate::array_items::{ItemValue, create_item, create_key_text, read_item};
-use crate::array_items::{KeyText, create_text_key};
+use crate::array_items::{KeyText, create_text_key, is_same_key_block, is_shared_key};
 use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode};
 use crate::included_code::{IncludedCode, IncludedPlace};
@@ -45,7 +45,7 @@ use crate::scope_names::{ScopeNames, find_name_key};
 use crate::scope_rules::{
     CompactNotice, FUNCTION_FLAG_MESSAGE, ScopeFailure, ScopeVariables, VariableState,
     add_listed_text, add_named_item, check_scope_name, collect_names, extract_checked,
-    extract_variables, list_constants, list_functions, read_flag_argument,
+    extract_named_places, extract_variables, list_constants, list_functions, read_flag_argument,
 };
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeBlock, CodeInstruction, FRAME_MEMORY_SIZE, GLOBAL_FRAME,
@@ -452,7 +452,7 @@ struct PreparedProgram {
     /// How many steps find a variable, find a function and read a
     /// constant by name ([`number_named_places`]), and how many calls
     /// have values with names.
-    place_counts: [usize; 4],
+    place_counts: [usize; 5],
 }
 
 impl PreparedProgram {
@@ -899,13 +899,14 @@ fn prepare_bytecode(
             &direct_call_items,
         )
     };
-    let (run_block_items, [named_places, found_places, constant_places]) =
+    let (run_block_items, [named_places, found_places, constant_places, extract_places]) =
         number_named_places(run_block_items);
     let place_counts = [
         named_places,
         found_places,
         constant_places,
         bytecode_program.named_call_items.len(),
+        extract_places,
     ];
     // `constant_values` has them.
     bytecode_program.constant_items = Vec::new();
@@ -926,13 +927,15 @@ fn prepare_bytecode(
 
 /// Gives each step that finds a variable by name its own `place_index`,
 /// for its [`NamedPlaceList`], each that finds a function by name its
-/// own, for its [`FoundPlaceList`], and each that reads a constant by
-/// name its own, for its [`ConstantPlaceList`]; gives how many there are
-/// of each.
+/// own, for its [`FoundPlaceList`], each that reads a constant by name
+/// its own, for its [`ConstantPlaceList`], and each that calls `extract`
+/// the quick way its own, for its [`ExtractPlaceList`]; gives how many
+/// there are of each.
 fn number_named_places(
     mut run_block_items: Vec<Box<[RunInstruction]>>,
-) -> (Vec<Box<[RunInstruction]>>, [usize; 3]) {
+) -> (Vec<Box<[RunInstruction]>>, [usize; 4]) {
     let (mut named_place_count, mut found_place_count, mut constant_place_count) = (0, 0, 0);
+    let mut extract_place_count = 0;
     for run_instruction in run_block_items
         .iter_mut()
         .flat_map(|run_items| run_items.iter_mut())
@@ -953,12 +956,21 @@ fn number_named_places(
                 *place_index = constant_place_count as u32;
                 constant_place_count += 1;
             }
+            RunInstruction::ExtractSlot { place_index, .. } => {
+                *place_index = extract_place_count as u32;
+                extract_place_count += 1;
+            }
             _ => {}
         }
     }
     (
         run_block_items,
-        [named_place_count, found_place_count, constant_place_count],
+        [
+            named_place_count,
+            found_place_count,
+            constant_place_count,
+            extract_place_count,
+        ],
     )
 }
 
@@ -1067,7 +1079,7 @@ fn create_interpreter<'run>(
         function_switch_items: bytecode_program.function_start_items.clone(),
         named_scope_items: Vec::new(),
         kept_places: match prepared_program.place_counts {
-            [0, 0, 0, 0] => None,
+            [0, 0, 0, 0, 0] => None,
             place_counts => Some(create_kept_places(place_counts)),
         },
         named_shape: 0,
@@ -2111,6 +2123,7 @@ impl ScopeVariables for FrameScope<'_, '_> {
         self.frame_names.has_plain_name(variable_place, name_parts)
     }
 
+    #[inline(always)]
     fn has_place_value(&self, variable_place: usize) -> bool {
         !matches!(
             self.script_interpreter.slot_cells[variable_place],
@@ -2118,6 +2131,7 @@ impl ScopeVariables for FrameScope<'_, '_> {
         )
     }
 
+    #[inline(always)]
     fn write_place(
         &mut self,
         variable_place: usize,
@@ -2581,6 +2595,49 @@ struct NamedPlace {
     variable_place: VariablePlace,
 }
 
+/// How many elements a step that calls `extract` keeps the variables
+/// of.
+const EXTRACT_PLACE_COUNT: usize = 8;
+
+/// Where the first [`EXTRACT_PLACE_COUNT`] elements of the array one step
+/// that calls `extract` the quick way was given last go, each by its
+/// place in the array: its key and the slot of its variable. A step is
+/// of one frame's code, with one prefix, so what a key leads to there
+/// never changes; the list holds a use of each key, so a key is the same
+/// string as long as it is the same in memory. About 130 bytes a step,
+/// and the keys, which are the script's own.
+#[derive(Clone, Default)]
+struct ExtractPlaceList {
+    entry_items: [Option<(KeyText, u16)>; EXTRACT_PLACE_COUNT],
+}
+
+impl ExtractPlaceList {
+    /// The slot each place of the array goes to, when it is a table with
+    /// a value in every place, whose keys are each the one kept for its
+    /// place, and none goes to `own_slot`, the array's.
+    #[inline(always)]
+    fn find_places(
+        &self,
+        array_view: ArrayView<'_>,
+        own_slot: u32,
+    ) -> Option<[u16; EXTRACT_PLACE_COUNT]> {
+        let place_count = array_view.count_places();
+        if place_count > EXTRACT_PLACE_COUNT {
+            return None;
+        }
+        let mut slot_items = [0; EXTRACT_PLACE_COUNT];
+        for (place_index, slot_item) in slot_items.iter_mut().enumerate().take(place_count) {
+            let (kept_key, variable_slot) = self.entry_items[place_index].as_ref()?;
+            let (_, place_key) = array_view.find_keyed_value(place_index)?;
+            if !is_same_key_block(kept_key, place_key) || u32::from(*variable_slot) == own_slot {
+                return None;
+            }
+            *slot_item = *variable_slot;
+        }
+        Some(slot_items)
+    }
+}
+
 /// What the steps that work out a name found for their last names, each
 /// by its `place_index` (since improvement 15.2).
 struct KeptPlaces {
@@ -2594,6 +2651,8 @@ struct KeptPlaces {
     /// where they go in the function it called last (since epic 19). A
     /// function's parameters never change.
     argument_place_items: Vec<Option<NamedPlaces>>,
+    /// Of each step that calls `extract` the quick way.
+    extract_place_items: Vec<ExtractPlaceList>,
 }
 
 /// Empty lists for as many steps as [`PreparedProgram::place_counts`]
@@ -2606,13 +2665,15 @@ fn create_kept_places(
         found_place_count,
         constant_place_count,
         named_call_count,
-    ]: [usize; 4],
+        extract_place_count,
+    ]: [usize; 5],
 ) -> Box<KeptPlaces> {
     Box::new(KeptPlaces {
         named_place_items: vec![NamedPlaceList::default(); named_place_count],
         found_place_items: vec![FoundPlaceList::default(); found_place_count],
         constant_place_items: vec![ConstantPlaceList::default(); constant_place_count],
         argument_place_items: vec![None; named_call_count],
+        extract_place_items: vec![ExtractPlaceList::default(); extract_place_count],
     })
 }
 
@@ -3307,6 +3368,48 @@ enum RunInstruction {
         frame_index: u32,
         /// Its [`NamedPlaceList`] ([`number_named_places`]).
         place_index: u32,
+    },
+    /// `$GLOBALS[<constant> . $right] += $added`, the joined name read
+    /// nowhere else: the name is put together on the stack, with no
+    /// string made, and the sum is written where the script's variable
+    /// is; on to `after_index`, past the read, the addition and the write
+    /// this step is before. When the variable or what is added is no
+    /// whole number, the sum is none, or the name doesn't fit or isn't
+    /// one of the script's own, the join is done as written and those
+    /// steps run, with PHP's messages.
+    AddGlobalJoined {
+        join_slot: u32,
+        constant_index: u32,
+        right_slot: u32,
+        added_slot: u32,
+        after_index: u32,
+    },
+    /// `extract($array, <flags>, '<prefix>')` of a variable, the flags
+    /// and the prefix (the constant `prefix_index`; `u32::MAX` for none)
+    /// written in the script: the quick way of the rules
+    /// (`extract_named_places`), the array read where its variable is,
+    /// then on to `after_index`, past the call's own values, the call and
+    /// their ends this step is before. A call that way refuses has its
+    /// array copied to `copy_slot`, as written, and those steps run, with
+    /// PHP's messages.
+    ExtractSlot {
+        target_slot: u32,
+        array_slot: u32,
+        copy_slot: u32,
+        prefix_index: u32,
+        frame_index: u32,
+        /// Its [`ExtractPlaceList`] ([`number_named_places`]).
+        place_index: u32,
+        after_index: u32,
+        extract_flags: u8,
+    },
+    /// `count(get_defined_vars())`: how many variables of the frame have
+    /// a value, with no array made; on to `after_index`, past the number
+    /// the step is given, the step and the number's end.
+    CountVariables {
+        target_slot: u32,
+        frame_index: u32,
+        after_index: u32,
     },
     /// `defined(<name>)` or `constant(<name>)`, the name a variable or
     /// `<constant> . $right`: the constant read here, with no string made
@@ -6724,12 +6827,19 @@ impl<'run> ScriptInterpreter<'run> {
         step_items: &'run [RunInstruction],
         start_index: u32,
     ) -> &'run [RunInstruction] {
+        // The script's own variables by their names, when these slots are
+        // the script's.
+        let script_program = self.script_program;
+        let global_names = (self.is_script_scope
+            && self.call_record_items.is_empty()
+            && script_program.shared_slot_items.is_none())
+        .then_some(&script_program.variable_names);
         run_number_steps(
             &mut self.slot_cells,
             self.random_source,
             (self.number_program_list, block_index),
             (step_items, self.constant_values, &self.constant_cache_items),
-            &self.function_switch_items,
+            (&self.function_switch_items, global_names),
             start_index,
         )
     }
@@ -8587,6 +8697,61 @@ impl<'run> ScriptInterpreter<'run> {
                             frame_index,
                             place_index,
                         ],
+                        next_index,
+                    ))
+                }
+                RunInstruction::ExtractSlot {
+                    target_slot,
+                    array_slot,
+                    copy_slot,
+                    prefix_index,
+                    frame_index,
+                    place_index,
+                    after_index,
+                    extract_flags,
+                } => {
+                    if self.extract_slot(
+                        target_slot,
+                        array_slot,
+                        (extract_flags, prefix_index),
+                        (frame_index, place_index),
+                    ) {
+                        go_to!(after_index as usize)
+                    }
+                    match &self.slot_cells[array_slot as usize] {
+                        ScriptValue::NoValue => Err(InstructionFailure::UnsetOperand(0)),
+                        source_value => {
+                            let copied_value = source_value.clone();
+                            self.write_slot(copy_slot, copied_value);
+                            go_next!()
+                        }
+                    }
+                }
+                RunInstruction::CountVariables {
+                    target_slot,
+                    frame_index,
+                    after_index,
+                } => {
+                    self.count_variables(target_slot, frame_index);
+                    go_to!(after_index as usize)
+                }
+                RunInstruction::AddGlobalJoined {
+                    join_slot,
+                    constant_index,
+                    right_slot,
+                    added_slot,
+                    after_index,
+                } => {
+                    if self.add_global_joined(constant_index, right_slot, added_slot) {
+                        go_to!(after_index as usize)
+                    }
+                    let next_index = find_next_index!();
+                    go_to_found!(self.run_text_step(
+                        &RunInstruction::JoinTextSlot {
+                            target_slot: join_slot,
+                            constant_index,
+                            right_slot,
+                        },
                         next_index,
                     ))
                 }
@@ -11437,6 +11602,32 @@ impl<'run> ScriptInterpreter<'run> {
         true
     }
 
+    /// [`RunInstruction::AddGlobalJoined`] the quick way
+    /// ([`add_joined_number`]): `false`, with nothing done, for the steps
+    /// as written.
+    #[inline(never)]
+    fn add_global_joined(&mut self, constant_index: u32, right_slot: u32, added_slot: u32) -> bool {
+        let script_program = self.script_program;
+        if !self.is_script_scope || script_program.shared_slot_items.is_some() {
+            return false;
+        }
+        let (ScriptValue::IntegerNumber(right_number), ScriptValue::IntegerNumber(added_number)) = (
+            &self.slot_cells[right_slot as usize],
+            &self.slot_cells[added_slot as usize],
+        ) else {
+            return false;
+        };
+        let (right_number, added_number) = (*right_number, *added_number);
+        let left_value = &self.constant_values[constant_index as usize];
+        add_joined_number(
+            self.find_script_cells(),
+            &script_program.variable_names,
+            left_value,
+            (right_number, added_number),
+        )
+        .is_some()
+    }
+
     /// Where the script's own variable named `name_bytes` is, as this
     /// interpreter knows it.
     fn find_global_place(&mut self, name_bytes: &[u8]) -> GlobalPlace<'_> {
@@ -11567,6 +11758,135 @@ impl<'run> ScriptInterpreter<'run> {
         let mut error_message = String::new();
         let _ = compact_notice.write_message(&mut error_message);
         self.add_message(E_WARNING, error_message);
+    }
+
+    /// [`RunInstruction::ExtractSlot`] the quick way: whether it was done.
+    /// An array whose every key is the one the step's
+    /// [`ExtractPlaceList`] kept for its order has each element written
+    /// where the list says; any other goes the rules' quick way, which
+    /// looks for each variable, and the list keeps what that finds.
+    #[inline(never)]
+    fn extract_slot(
+        &mut self,
+        target_slot: u32,
+        array_slot: u32,
+        (extract_flags, prefix_index): (u8, u32),
+        (frame_index, place_index): (u32, u32),
+    ) -> bool {
+        let ScriptValue::ArrayItems(extract_array) = &self.slot_cells[array_slot as usize] else {
+            return false;
+        };
+        // The array stays this step's while the variables are written.
+        let extract_array = extract_array.clone();
+        let array_view = extract_array.find_view();
+        let kept_items = self
+            .kept_places
+            .as_ref()
+            .and_then(|kept_places| kept_places.extract_place_items.get(place_index as usize))
+            .and_then(|place_list| place_list.find_places(array_view, array_slot));
+        if let Some(slot_items) = kept_items {
+            let mut variable_count = 0;
+            for (place_index, &variable_slot) in slot_items
+                .iter()
+                .enumerate()
+                .take(array_view.count_places())
+            {
+                let Some((item_value, _)) = array_view.find_keyed_value(place_index) else {
+                    continue;
+                };
+                let variable_cell = &mut self.slot_cells[usize::from(variable_slot)];
+                let has_value = !matches!(variable_cell, ScriptValue::NoValue);
+                // `EXTR_SKIP` and `EXTR_IF_EXISTS`; the other flags write.
+                let is_written = match extract_flags {
+                    1 => !has_value,
+                    6 => has_value,
+                    _ => true,
+                };
+                if is_written && let Some(new_value) = read_item(item_value) {
+                    *variable_cell = new_value;
+                    variable_count += 1;
+                }
+            }
+            self.write_slot(target_slot, ScriptValue::IntegerNumber(variable_count));
+            return true;
+        }
+        let constant_values = self.constant_values;
+        let prefix_bytes = match constant_values.get(prefix_index as usize) {
+            Some(ScriptValue::TextString(prefix_text)) => Some(prefix_text.find_bytes()),
+            Some(_) => return false,
+            None => None,
+        };
+        let mut found_items = [const { None }; EXTRACT_PLACE_COUNT];
+        let mut place_total = 0;
+        let mut frame_scope = FrameScope::find_scope(self, frame_index);
+        let Some(variable_count) = extract_named_places(
+            array_view,
+            i64::from(extract_flags),
+            prefix_bytes,
+            array_slot as usize,
+            &mut frame_scope,
+            // A key no other place uses is a string made as the script
+            // ran, which the next array won't have.
+            |element_index, key_text, variable_place| {
+                place_total = element_index + 1;
+                if let (Some(found_item), true, Ok(variable_place)) = (
+                    found_items.get_mut(element_index),
+                    is_shared_key(key_text),
+                    u16::try_from(variable_place),
+                ) {
+                    *found_item = Some((key_text.clone(), variable_place));
+                }
+            },
+        ) else {
+            return false;
+        };
+        // Kept only when every element's key is: an array with a hole is
+        // told apart by its count of places, which then is not the
+        // elements'.
+        let is_whole = place_total != 0
+            && place_total == array_view.count_places()
+            && found_items[..place_total].iter().all(Option::is_some);
+        if is_whole
+            && let Some(place_list) = self.kept_places.as_mut().and_then(|kept_places| {
+                kept_places
+                    .extract_place_items
+                    .get_mut(place_index as usize)
+            })
+        {
+            *place_list = ExtractPlaceList {
+                entry_items: found_items,
+            };
+        }
+        self.write_slot(target_slot, ScriptValue::IntegerNumber(variable_count));
+        true
+    }
+
+    /// [`RunInstruction::CountVariables`].
+    #[inline(never)]
+    fn count_variables(&mut self, target_slot: u32, frame_index: u32) {
+        let name_count = self.find_frame_names(frame_index).count_names();
+        let mut variable_count = self
+            .slot_cells
+            .iter()
+            .take(name_count)
+            .filter(|slot_value| !matches!(slot_value, ScriptValue::NoValue))
+            .count();
+        let call_depth = self.call_depth;
+        if let Some(named_scope) = self
+            .named_scope_items
+            .last()
+            .filter(|named_scope| named_scope.call_depth == call_depth)
+        {
+            variable_count += named_scope
+                .variable_map
+                .iter()
+                .filter(|(_, named_value)| !matches!(named_value, ScriptValue::NoValue))
+                .count();
+        }
+        self.write_slot(
+            target_slot,
+            ScriptValue::IntegerNumber(variable_count as i64),
+        );
     }
 
     /// `compact(...)`, `extract(...)` or `get_defined_vars()`, on the
@@ -19504,6 +19824,11 @@ fn create_run_block(
     add_empty_loops(&mut run_instruction_items, &joined_range);
     join_arithmetic_pairs(&mut run_instruction_items, &joined_range, is_read_again);
     join_named_reads(&mut run_instruction_items, &joined_range, is_read_again);
+    join_global_additions(&mut run_instruction_items, &joined_range, |counted_slot| {
+        let count_index = counted_slot.checked_sub(variable_count)? as usize;
+        Some(read_counts.get(count_index).copied().unwrap_or(0))
+    });
+    join_scope_uses(&mut run_instruction_items, &joined_range, variable_count);
     join_named_finds(&mut run_instruction_items, &joined_range, is_read_again);
     join_named_checks(&mut run_instruction_items, &joined_range, is_read_again);
     join_constant_reads(&mut run_instruction_items, &joined_range, is_read_again);
@@ -20228,6 +20553,261 @@ fn join_named_reads(
                 frame_index,
                 place_index: 0,
             };
+        }
+    }
+}
+
+/// The slot of the script's own variable with the plain name
+/// `<left_bytes><right_number>`, by the names of the script's variables:
+/// the slot found for a number is kept among the places of the arrays'
+/// own hints (`find_number_hints`), by the number and where the left
+/// part is; a kept slot is only tried, its name compared, so the name is
+/// put together only when the slot kept is another's.
+fn find_joined_global(
+    variable_names: &Rc<ScopeNames>,
+    left_bytes: &[u8],
+    right_number: i64,
+) -> Option<usize> {
+    let place_hints = crate::array_items::find_number_hints();
+    let mixed_word = ((left_bytes.as_ptr() as u64)
+        ^ (right_number as u64).rotate_left(32)
+        ^ (Rc::as_ptr(variable_names) as u64).rotate_left(29))
+    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let place_hint =
+        &place_hints[(mixed_word >> (64 - place_hints.len().trailing_zeros())) as usize];
+    let hinted_slot = usize::from(place_hint.load(core::sync::atomic::Ordering::Relaxed));
+    let mut integer_buffer = [0; 20];
+    let right_bytes = format_integer(right_number, &mut integer_buffer);
+    let name_parts = [&[], left_bytes, right_bytes];
+    if variable_names.has_plain_name(hinted_slot, name_parts) {
+        return Some(hinted_slot);
+    }
+    let name_length = left_bytes.len() + right_bytes.len();
+    if name_length > JOINED_NAME_SIZE {
+        return None;
+    }
+    let mut name_buffer = [0u8; JOINED_NAME_SIZE];
+    copy_short_part(&mut name_buffer, 0, left_bytes);
+    copy_short_part(&mut name_buffer, left_bytes.len(), right_bytes);
+    let variable_slot = variable_names.find_slot_by_bytes(&name_buffer[..name_length])? as usize;
+    if !variable_names.has_plain_name(variable_slot, name_parts) {
+        return None;
+    }
+    place_hint.store(
+        variable_slot.min(usize::from(u16::MAX)) as u16,
+        core::sync::atomic::Ordering::Relaxed,
+    );
+    Some(variable_slot)
+}
+
+/// [`RunInstruction::AddGlobalJoined`] in the script's own slots, whose
+/// names are `variable_names`: the whole number `added_number` added to
+/// the whole number the variable named by the string `left_value` and
+/// `right_number` holds. `None`, with nothing done, for any other values,
+/// a sum that is no whole number, or a name that is no variable of the
+/// script's.
+fn add_joined_number(
+    script_cells: &mut [ScriptValue],
+    variable_names: &Rc<ScopeNames>,
+    left_value: &ScriptValue,
+    (right_number, added_number): (i64, i64),
+) -> Option<()> {
+    let ScriptValue::TextString(left_text) = left_value else {
+        return None;
+    };
+    let global_slot = find_joined_global(variable_names, left_text.find_bytes(), right_number)?;
+    let ScriptValue::IntegerNumber(held_number) = script_cells.get_mut(global_slot)? else {
+        return None;
+    };
+    *held_number = held_number.checked_add(added_number)?;
+    Some(())
+}
+
+/// `$GLOBALS[<constant> . $right] += $added`, whose joined name and sum
+/// nothing else reads (`count_reads`: how many steps read a temporary
+/// value, `None` for a variable): a [`RunInstruction::AddGlobalJoined`]
+/// at the join. The steps stay as they were after it, for what it leaves
+/// to them and for a jump to them.
+fn join_global_additions(
+    run_instruction_items: &mut [RunInstruction],
+    joined_range: &Range<usize>,
+    count_reads: impl Fn(u32) -> Option<u8>,
+) {
+    for join_index in joined_range.start..joined_range.end.saturating_sub(3) {
+        if let (
+            RunInstruction::JoinTextSlot {
+                target_slot: join_slot,
+                constant_index,
+                right_slot,
+            },
+            RunInstruction::GeneralStep(CodeInstruction::ReadByName {
+                target_slot: sum_slot,
+                name_operand: ValueOperand::SlotValue(read_name_slot),
+                frame_index: GLOBAL_FRAME,
+                is_quiet: false,
+                is_taken: false,
+            }),
+            RunInstruction::AddSlots {
+                target_slot,
+                left_slot,
+                right_slot: added_slot,
+            },
+            RunInstruction::GeneralStep(CodeInstruction::WriteByName {
+                name_operand: ValueOperand::SlotValue(written_name_slot),
+                source_operand: ValueOperand::SlotValue(source_slot),
+                frame_index: GLOBAL_FRAME,
+            }),
+        ) = (
+            run_instruction_items[join_index],
+            run_instruction_items[join_index + 1],
+            run_instruction_items[join_index + 2],
+            run_instruction_items[join_index + 3],
+        ) && read_name_slot == join_slot
+            && written_name_slot == join_slot
+            && [target_slot, left_slot, source_slot] == [sum_slot; 3]
+            && ![right_slot, added_slot, sum_slot].contains(&join_slot)
+            && ![right_slot, added_slot].contains(&sum_slot)
+            && count_reads(join_slot) == Some(2)
+            && count_reads(sum_slot) == Some(2)
+        {
+            // The end of the sum's temporary value has nothing to end.
+            let is_ended = matches!(
+                run_instruction_items.get(join_index + 4),
+                Some(RunInstruction::GeneralStep(CodeInstruction::UnsetSlot { variable_slot, .. }))
+                    if *variable_slot == sum_slot
+            );
+            run_instruction_items[join_index] = RunInstruction::AddGlobalJoined {
+                join_slot,
+                constant_index,
+                right_slot,
+                added_slot,
+                after_index: (join_index + 4 + usize::from(is_ended)) as u32,
+            };
+        }
+    }
+}
+
+/// `extract(...)` of a variable with flags and a prefix written in the
+/// script, a [`RunInstruction::ExtractSlot`] at the copy of the array, and
+/// `count(get_defined_vars())`, a [`RunInstruction::CountVariables`] at
+/// the number the step is given (`variable_count`: how many slots are
+/// variables'). The steps stay as they were after it, for what it leaves
+/// to them and for a jump to them.
+fn join_scope_uses(
+    run_instruction_items: &mut [RunInstruction],
+    joined_range: &Range<usize>,
+    variable_count: u32,
+) {
+    let find_scope_use =
+        |run_instruction_items: &[RunInstruction], use_index: usize| match run_instruction_items
+            .get(use_index)
+        {
+            Some(&RunInstruction::GeneralStep(CodeInstruction::UseScope {
+                target_slot,
+                scope_use,
+                argument_slot,
+                argument_count,
+                frame_index,
+            })) if use_index < joined_range.end => Some((
+                scope_use,
+                target_slot,
+                (argument_slot, argument_count as usize),
+                frame_index,
+            )),
+            _ => None,
+        };
+    // Whether the `value_count` values of the call from `first_slot` on
+    // end right after it, in their order.
+    let has_ends = |run_instruction_items: &[RunInstruction],
+                    use_index: usize,
+                    first_slot: u32,
+                    value_count| {
+        use_index + value_count < joined_range.end
+            && (0..value_count).all(|value_index| {
+                matches!(
+                    run_instruction_items[use_index + 1 + value_index],
+                    RunInstruction::GeneralStep(CodeInstruction::UnsetSlot {
+                        variable_slot,
+                        ..
+                    }) if variable_slot == first_slot + value_index as u32
+                )
+            })
+    };
+    for copy_index in joined_range.clone() {
+        match run_instruction_items[copy_index] {
+            RunInstruction::CopySlot {
+                target_slot: copy_slot,
+                source_slot: array_slot,
+            } if copy_slot >= variable_count && array_slot != copy_slot => {
+                let mut extract_flags = 0;
+                let mut prefix_index = u32::MAX;
+                let mut value_count = 1;
+                if let Some(&RunInstruction::CopyNumber {
+                    target_slot,
+                    copied_number,
+                    next_index,
+                }) = run_instruction_items.get(copy_index + 1)
+                    && target_slot == copy_slot + 1
+                    && next_index as usize == copy_index + 2
+                {
+                    extract_flags = copied_number;
+                    value_count = 2;
+                    if let Some(&RunInstruction::CopyConstant {
+                        target_slot,
+                        constant_index,
+                    }) = run_instruction_items.get(copy_index + 2)
+                        && target_slot == copy_slot + 2
+                    {
+                        prefix_index = constant_index;
+                        value_count = 3;
+                    }
+                }
+                // The flags the quick way takes, two of them with a
+                // prefix.
+                let has_known_flags = match extract_flags {
+                    0 | 1 | 6 => true,
+                    3 | 4 => value_count == 3,
+                    _ => false,
+                };
+                let use_index = copy_index + value_count;
+                if let Some((ScopeUse::ExtractArray, target_slot, call_values, frame_index)) =
+                    find_scope_use(run_instruction_items, use_index)
+                    && has_known_flags
+                    && call_values == (copy_slot, value_count)
+                    && !(copy_slot..copy_slot + value_count as u32).contains(&target_slot)
+                    && has_ends(run_instruction_items, use_index, copy_slot, value_count)
+                {
+                    run_instruction_items[copy_index] = RunInstruction::ExtractSlot {
+                        target_slot,
+                        array_slot,
+                        copy_slot,
+                        prefix_index,
+                        frame_index,
+                        place_index: 0,
+                        after_index: (use_index + 1 + value_count) as u32,
+                        extract_flags: extract_flags as u8,
+                    };
+                }
+            }
+            RunInstruction::CopyNumber {
+                target_slot: number_slot,
+                next_index,
+                ..
+            } if number_slot >= variable_count && next_index as usize == copy_index + 1 => {
+                if let Some((ScopeUse::ListVariables, target_slot, call_values, frame_index)) =
+                    find_scope_use(run_instruction_items, copy_index + 1)
+                    && call_values == (number_slot, 1)
+                    && target_slot != number_slot
+                    && has_ends(run_instruction_items, copy_index + 1, number_slot, 1)
+                {
+                    run_instruction_items[copy_index] = RunInstruction::CountVariables {
+                        target_slot,
+                        frame_index,
+                        after_index: (copy_index + 3) as u32,
+                    };
+                }
+            }
+            _ => {}
         }
     }
 }

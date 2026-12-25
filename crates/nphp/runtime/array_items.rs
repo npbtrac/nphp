@@ -350,6 +350,22 @@ impl KeyText {
         }
     }
 
+    /// Where the string's block is.
+    #[inline(always)]
+    pub fn find_block_address(&self) -> u64 {
+        self.0 as u64
+    }
+
+    /// Where the string's block is, when it is one written in the
+    /// program, which stays where it is as it is: no other string is ever
+    /// at that address. `None` for any other.
+    #[inline(always)]
+    pub fn find_static_address(&self) -> Option<u64> {
+        // Safety: the block is live as long as this use of it.
+        (unsafe { (*self.0).reference_count } == crate::native_layout::STATIC_COUNT)
+            .then_some(self.0 as u64)
+    }
+
     #[inline(always)]
     pub fn find_bytes(&self) -> &[u8] {
         // Safety: the block is live as long as this use of it.
@@ -377,6 +393,20 @@ impl AsRef<[u8]> for KeyText {
     fn as_ref(&self) -> &[u8] {
         self.find_bytes()
     }
+}
+
+/// Whether more than one place uses a key's string, or it is one written
+/// in the program.
+#[inline(always)]
+pub fn is_shared_key(key_text: &KeyText) -> bool {
+    // Safety: the block is live as long as this use of it.
+    unsafe { (*key_text.0).reference_count != 1 }
+}
+
+/// Whether both keys are the same string in memory.
+#[inline(always)]
+pub fn is_same_key_block(left_key: &KeyText, right_key: &KeyText) -> bool {
+    left_key.0 == right_key.0
 }
 
 impl Clone for KeyText {

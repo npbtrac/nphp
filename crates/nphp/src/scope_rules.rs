@@ -3,7 +3,7 @@
 //! variables each has its own way ([`ScopeVariables`]).
 
 use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView, WalkStack, WalkedPair};
-use crate::array_items::{ItemValue, create_text_key, find_number_hints};
+use crate::array_items::{ItemValue, KeyText, create_text_key, find_number_hints};
 use crate::php_messages::{NoticeList, ValueNotice, find_level_constant};
 use crate::value_rules::{
     ArgumentSpot, FunctionFailure, GLOBALS_NAME, NameFailure, NumberValue, OperationFailure,
@@ -12,7 +12,7 @@ use crate::value_rules::{
     format_integer, is_same_name,
 };
 use core::fmt::Write;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU16, Ordering};
 
 /// What a scope has of a variable's name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +145,18 @@ fn find_hinted_place<Scope: ScopeVariables>(
     if scope_variables.check_place_name(hinted_place, name_parts) {
         return Some(hinted_place);
     }
+    find_searched_place(scope_variables, name_parts, place_hint)
+}
+
+/// [`find_hinted_place`] when the kept place is not the name's: the
+/// search, whose place is kept for the next time.
+#[cold]
+#[inline(never)]
+fn find_searched_place<Scope: ScopeVariables>(
+    scope_variables: &mut Scope,
+    name_parts: [&[u8]; 3],
+    place_hint: &AtomicU16,
+) -> Option<usize> {
     let variable_place = if name_parts[1].is_empty() {
         scope_variables.find_named_place(name_parts[2])?
     } else {
@@ -424,6 +436,89 @@ pub fn extract_checked<Scope: ScopeVariables>(
     }
     extract_items(array_view, extract_mode, prefix_bytes, scope_variables)
         .map_err(ScopeFailure::create_call_failure)
+}
+
+/// The most elements [`extract_named_places`] takes.
+const MAX_QUICK_ELEMENTS: usize = 16;
+
+/// `extract` the quick way, all of it or none: `None`, with nothing
+/// written, unless the flags and the prefix are ones PHP takes with no
+/// message, every key of the array is the name, after the prefix where
+/// there is one, of a variable the scope's code names by a plain name
+/// ([`find_hinted_place`]), none of them is the variable at `own_place`
+/// (the array's own, which a write would take away from under the
+/// walk), and the elements are few. A call it refuses runs as written,
+/// with PHP's messages. `keep_place` is shown each element's place in the
+/// array's order, its key and the place of its variable, as they are
+/// found.
+#[inline(always)]
+pub fn extract_named_places<Scope: ScopeVariables>(
+    array_view: ArrayView<'_>,
+    extract_flags: i64,
+    prefix_bytes: Option<&[u8]>,
+    own_place: usize,
+    scope_variables: &mut Scope,
+    mut keep_place: impl FnMut(usize, &KeyText, usize),
+) -> Option<i64> {
+    let extract_mode = *EXTRACT_MODE_ITEMS.get(usize::try_from(extract_flags).ok()?)?;
+    let (first_part, middle_part): (&[u8], &[u8]) = match extract_mode {
+        ExtractMode::OverwriteValue | ExtractMode::SkipExisting | ExtractMode::IfExists => {
+            (&[], &[])
+        }
+        ExtractMode::PrefixInvalid => {
+            prefix_bytes?;
+            (&[], &[])
+        }
+        ExtractMode::PrefixAll => (prefix_bytes?, b"_"),
+        ExtractMode::PrefixSame | ExtractMode::PrefixIfExists => return None,
+    };
+    if prefix_bytes
+        .is_some_and(|prefix_bytes| !prefix_bytes.is_empty() && !is_variable_name(prefix_bytes))
+    {
+        return None;
+    }
+    // Where each element is and where it goes, found before any is
+    // written.
+    let mut place_items = [(0u16, 0u16); MAX_QUICK_ELEMENTS];
+    let mut element_count = 0;
+    let mut next_place = 0;
+    while let Some((place_index, _, place_key)) = array_view.find_walked_place(next_place) {
+        next_place = place_index + 1;
+        let key_text = place_key.err()?;
+        let key_bytes = key_text.find_bytes();
+        if key_bytes.is_empty() || element_count == MAX_QUICK_ELEMENTS {
+            return None;
+        }
+        let variable_place =
+            find_hinted_place(scope_variables, [first_part, middle_part, key_bytes])?;
+        if variable_place == own_place {
+            return None;
+        }
+        keep_place(element_count, key_text, variable_place);
+        place_items[element_count] = (
+            u16::try_from(place_index).ok()?,
+            u16::try_from(variable_place).ok()?,
+        );
+        element_count += 1;
+    }
+    let mut variable_count = 0;
+    for &(place_index, variable_place) in &place_items[..element_count] {
+        let item_value = array_view.find_place_value(usize::from(place_index))?;
+        let variable_place = usize::from(variable_place);
+        let is_written = match extract_mode {
+            ExtractMode::SkipExisting => !scope_variables.has_place_value(variable_place),
+            ExtractMode::IfExists => scope_variables.has_place_value(variable_place),
+            _ => true,
+        };
+        if is_written {
+            // A write at a place gives no failure, in either scope.
+            scope_variables
+                .write_place(variable_place, item_value)
+                .ok()?;
+            variable_count += 1;
+        }
+    }
+    Some(variable_count)
 }
 
 /// The elements of `extract`'s array, one after the other. An element

@@ -10,7 +10,7 @@ use crate::native_layout::{ARRAY_TAG, INTEGER_TAG, STORE_TAG, TEXT_TAG, UNSET_TA
 use crate::php_messages::{E_WARNING, NoticeList};
 use crate::scope_rules::{
     ScopeFailure, ScopeVariables, VariableState, add_named_item, check_scope_name, collect_names,
-    extract_checked, extract_variables,
+    extract_checked, extract_named_places, extract_variables,
 };
 use crate::value_cells::{
     ValueCell, copy_cell, keep_message, keep_notices, read_tag, release_value, view_cell,
@@ -21,7 +21,7 @@ use crate::value_rules::{
     FunctionFailure, MAX_NAMED_VARIABLES, NameFailure, ScopeUse, ValueView, find_text_key,
 };
 use crate::variable_names::{
-    StoreFailure, find_plain_slot, find_store_slot, find_stored_cell, find_table_slot,
+    StoreFailure, count_table_names, find_plain_slot, find_store_slot, find_stored_cell, find_table_slot,
     is_plain_entry,
     make_stored_cell,
     visit_scope_variables,
@@ -130,10 +130,12 @@ impl ScopeVariables for FrameScope {
         self.name_table as usize
     }
 
+    #[inline(always)]
     fn check_place_name(&self, variable_place: usize, name_parts: [&[u8]; 3]) -> bool {
         is_plain_entry(self.name_table, variable_place, name_parts)
     }
 
+    #[inline(always)]
     fn has_place_value(&self, variable_place: usize) -> bool {
         // Safety: the place is a slot of the frame's table, a cell of the
         // frame.
@@ -298,6 +300,138 @@ pub unsafe extern "C" fn nphp_use_scope(
     0
 }
 
+/// What one place that calls `extract` the quick way found for the first
+/// [`EXTRACT_ENTRY_COUNT`] elements of its array, each by its order, in
+/// the program's memory ([`crate::native_layout::NAME_SITE_SIZE`] bytes,
+/// all zeros at the start: nothing kept). An entry is used only for the
+/// same string of the program, which no other string ever takes the
+/// place of, the same table of names and the same prefix: what it leads
+/// to never changes, so nothing is ever taken out.
+#[repr(C)]
+pub struct ExtractSiteCache {
+    entry_items: [ExtractEntry; EXTRACT_ENTRY_COUNT],
+    cache_padding: [u64; 2],
+}
+
+const _: () = assert!(
+    core::mem::size_of::<ExtractSiteCache>() == crate::native_layout::NAME_SITE_SIZE as usize
+);
+
+/// How many elements a place that calls `extract` keeps the variables
+/// of.
+const EXTRACT_ENTRY_COUNT: usize = 8;
+
+/// The variable an element of `extract`'s array goes to: the element
+/// whose key is the string at `key_block`, one written in the program,
+/// for the call whose frame and prefix `site_mark` stands for.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ExtractEntry {
+    key_block: u64,
+    site_mark: u64,
+    variable_place: u64,
+}
+
+/// `target = extract($array, <flags>, '<prefix>')` the quick way
+/// ([`extract_named_places`]), the array read where its variable is and
+/// the flags and the prefix as the script wrote them (at `extract_part`:
+/// the flags, then 256 with a prefix; the prefix's length; its bytes):
+/// 0 when it was done; 1, with nothing done, for a call that runs as
+/// written. `site_cache`, when the place has one of its own, keeps where
+/// the elements go ([`ExtractSiteCache`]).
+///
+/// # Safety
+/// `target_cell` and `array_cell` are cells; `frame_base` is the frame's
+/// first slot; `name_table` is its table; `extract_part` is as said;
+/// `site_cache` is null or the place's own.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_extract_slot(
+    target_cell: *mut ValueCell,
+    array_cell: *const ValueCell,
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+    extract_part: *const u64,
+    site_cache: *mut ExtractSiteCache,
+) -> u64 {
+    if read_tag(array_cell) != ARRAY_TAG {
+        return 1;
+    }
+    // Safety: the caller's promises; the array stays its variable's while
+    // its elements are read, as none is written there.
+    unsafe {
+        let array_view = ArrayView::from_address((*array_cell).cell_payload);
+        let extract_flags = *extract_part & 0xFF;
+        // The array's own place in the frame; a cell of another frame is
+        // at none of its places.
+        let own_place = (array_cell as usize).wrapping_sub(frame_base as usize)
+            / core::mem::size_of::<ValueCell>();
+        let site_mark = name_table as u64 ^ (extract_part as u64).rotate_left(32);
+        let kept_count = if site_cache.is_null() {
+            None
+        } else {
+            extract_by_site(
+                array_view,
+                frame_base,
+                (own_place as u64, extract_flags, site_mark),
+                site_cache,
+            )
+        };
+        let variable_count = match kept_count {
+            Some(variable_count) => variable_count,
+            None => {
+                match extract_and_keep(
+                    array_view,
+                    (frame_base, name_table, own_place),
+                    extract_part,
+                    (site_cache, site_mark),
+                ) {
+                    Some(variable_count) => variable_count,
+                    None => return 1,
+                }
+            }
+        };
+        release_value(target_cell);
+        *target_cell = ValueCell {
+            cell_payload: variable_count as u64,
+            cell_tag: u64::from(INTEGER_TAG),
+        };
+    }
+    0
+}
+
+/// `target = count(get_defined_vars())` of a frame with no variable made
+/// by name: 0 when it was done; 1, with nothing done, for a frame that
+/// has some, whose count is made as written.
+///
+/// # Safety
+/// `target_cell` is a cell; `frame_base` is the frame's first slot;
+/// `name_table` is its table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_count_variables(
+    target_cell: *mut ValueCell,
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+) -> u64 {
+    // Safety: the caller's promises; the names' slots are the first ones
+    // of the frame, one for each, and the hidden cell's is a cell of it.
+    unsafe {
+        if read_tag(frame_base.add(find_store_slot(name_table) as usize)) != UNSET_TAG {
+            return 1;
+        }
+        let variable_count = count_table_names(name_table);
+        let mut value_count = 0;
+        for variable_slot in 0..variable_count {
+            value_count += u64::from(read_tag(frame_base.add(variable_slot)) != UNSET_TAG);
+        }
+        release_value(target_cell);
+        *target_cell = ValueCell {
+            cell_payload: value_count,
+            cell_tag: u64::from(INTEGER_TAG),
+        };
+    }
+    0
+}
+
 /// `target = $GLOBALS`: the variables of the frame at `frame_base`, the
 /// script's own, by name, a whole number's name as that number. 0, or the
 /// message's length.
@@ -363,6 +497,115 @@ pub unsafe extern "C" fn nphp_compact_slot(
             Ok(()) => 0,
             Err(array_failure) => write_failure(array_failure.into()),
         }
+    }
+}
+
+/// `extract` of an array whose every key is the one `site_cache` kept
+/// for its order: each element written where the entry says, by the
+/// flags' rule. `None`, with nothing written, for any other array.
+///
+/// # Safety
+/// `frame_base` is the first slot of the frame the entries were kept for
+/// (`site_mark`); `site_cache` is the place's own.
+#[inline(always)]
+unsafe fn extract_by_site(
+    array_view: ArrayView<'_>,
+    frame_base: *mut ValueCell,
+    (own_place, extract_flags, site_mark): (u64, u64, u64),
+    site_cache: *const ExtractSiteCache,
+) -> Option<i64> {
+    // Safety: the caller's promises; an entry's place is one the search
+    // found in this frame's table.
+    unsafe {
+        let entry_items = &(*site_cache).entry_items;
+        let mut item_values = [core::ptr::null::<ItemValue>(); EXTRACT_ENTRY_COUNT];
+        let element_count = array_view.count_places();
+        if element_count > EXTRACT_ENTRY_COUNT {
+            return None;
+        }
+        for (place_index, kept_value) in item_values.iter_mut().enumerate().take(element_count) {
+            // A string of the program stays where it is, so the one at
+            // the address kept is that string.
+            let (item_value, place_key) = array_view.find_keyed_value(place_index)?;
+            let site_entry = &entry_items[place_index];
+            if site_entry.key_block != place_key.find_block_address()
+                || site_entry.site_mark != site_mark
+                || site_entry.variable_place == own_place
+            {
+                return None;
+            }
+            *kept_value = item_value;
+        }
+        let mut variable_count = 0;
+        for (site_entry, &item_value) in entry_items.iter().zip(&item_values[..element_count]) {
+            let variable_cell = frame_base.add(site_entry.variable_place as usize);
+            let has_value = read_tag(variable_cell) != UNSET_TAG;
+            // `EXTR_SKIP` and `EXTR_IF_EXISTS`; the other flags write.
+            let is_written = match extract_flags {
+                1 => !has_value,
+                6 => has_value,
+                _ => true,
+            };
+            if is_written {
+                let source_cell = (*item_value).find_cell();
+                if read_tag(variable_cell) < TEXT_TAG && read_tag(source_cell) < TEXT_TAG {
+                    variable_cell.write(read_cell_words(source_cell));
+                } else {
+                    copy_cell(variable_cell, source_cell);
+                }
+                variable_count += 1;
+            }
+        }
+        Some(variable_count)
+    }
+}
+
+/// [`nphp_extract_slot`] for an array the place kept nothing of: the
+/// rules' quick way, which looks for each variable; the place keeps what
+/// it finds for the keys written in the program.
+///
+/// # Safety
+/// As [`nphp_extract_slot`]'s.
+#[inline(never)]
+unsafe fn extract_and_keep(
+    array_view: ArrayView<'_>,
+    (frame_base, name_table, own_place): (*mut ValueCell, *const u8, usize),
+    extract_part: *const u64,
+    (site_cache, site_mark): (*mut ExtractSiteCache, u64),
+) -> Option<i64> {
+    let mut frame_scope = FrameScope {
+        frame_base,
+        name_table,
+        found_place: None,
+    };
+    // Safety: the caller's promises.
+    unsafe {
+        let prefix_bytes = (*extract_part & 256 != 0).then(|| {
+            core::slice::from_raw_parts(
+                extract_part.add(2) as *const u8,
+                *extract_part.add(1) as usize,
+            )
+        });
+        extract_named_places(
+            array_view,
+            (*extract_part & 0xFF) as i64,
+            prefix_bytes,
+            own_place,
+            &mut frame_scope,
+            |element_index, key_text, variable_place| {
+                if let (false, Some(key_block), true) = (
+                    site_cache.is_null(),
+                    key_text.find_static_address(),
+                    element_index < EXTRACT_ENTRY_COUNT,
+                ) {
+                    (*site_cache).entry_items[element_index] = ExtractEntry {
+                        key_block,
+                        site_mark,
+                        variable_place: variable_place as u64,
+                    };
+                }
+            },
+        )
     }
 }
 
