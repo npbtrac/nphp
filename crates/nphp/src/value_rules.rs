@@ -13,6 +13,7 @@ use core::fmt::Write;
 pub mod float_power;
 
 use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayView, WalkStack, WalkedPair};
+use crate::name_lists;
 use crate::php_messages::{
     E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, NoticeList, ThrownClass,
     ValueNotice, find_level_constant,
@@ -1491,6 +1492,14 @@ pub fn find_number_constant(constant_name: &[u8]) -> Option<ValueView<'static>> 
         }
         b"COUNT_NORMAL" => ValueView::IntegerNumber(0),
         b"COUNT_RECURSIVE" => ValueView::IntegerNumber(1),
+        b"EXTR_OVERWRITE" => ValueView::IntegerNumber(0),
+        b"EXTR_SKIP" => ValueView::IntegerNumber(1),
+        b"EXTR_PREFIX_SAME" => ValueView::IntegerNumber(2),
+        b"EXTR_PREFIX_ALL" => ValueView::IntegerNumber(3),
+        b"EXTR_PREFIX_INVALID" => ValueView::IntegerNumber(4),
+        b"EXTR_PREFIX_IF_EXISTS" => ValueView::IntegerNumber(5),
+        b"EXTR_IF_EXISTS" => ValueView::IntegerNumber(6),
+        b"EXTR_REFS" => ValueView::IntegerNumber(256),
         _ => return None,
     })
 }
@@ -3329,6 +3338,50 @@ pub const LIST_ARGUMENTS_FUNCTION: i64 = -44;
 pub const SPREAD_CALL: i64 = -45;
 /// `call_user_func_array(name, $values)`, as [`SPREAD_CALL`].
 pub const SPREAD_ARRAY_CALL: i64 = -46;
+pub const COMPACT_FUNCTION: i64 = -47;
+pub const EXTRACT_FUNCTION: i64 = -48;
+pub const DEFINED_VARIABLES_FUNCTION: i64 = -49;
+pub const INCLUDED_FILES_FUNCTION: i64 = -50;
+/// `get_required_files`, the same as `get_included_files`.
+pub const REQUIRED_FILES_FUNCTION: i64 = -51;
+pub const DEFINED_FUNCTIONS_FUNCTION: i64 = -52;
+pub const DEFINED_CONSTANTS_FUNCTION: i64 = -53;
+
+/// What a function that works on the variables of the scope that calls it
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ScopeUse {
+    /// `compact`.
+    CollectNames = 0,
+    /// `extract`.
+    ExtractArray = 1,
+    /// `get_defined_vars`.
+    ListVariables = 2,
+}
+
+impl ScopeUse {
+    /// What the function of a number does; `None` for the others.
+    pub fn find_use(function_number: i64) -> Option<ScopeUse> {
+        Some(match function_number {
+            COMPACT_FUNCTION => ScopeUse::CollectNames,
+            EXTRACT_FUNCTION => ScopeUse::ExtractArray,
+            DEFINED_VARIABLES_FUNCTION => ScopeUse::ListVariables,
+            _ => return None,
+        })
+    }
+
+    /// The use of a number, as compiled code gives it.
+    #[cfg_attr(not(nphp_runtime), allow(dead_code))]
+    pub fn find_number(use_number: u64) -> Option<ScopeUse> {
+        ScopeUse::find_use(COMPACT_FUNCTION.wrapping_sub_unsigned(use_number))
+    }
+
+    /// The function's number: the uses are in the order of theirs.
+    pub fn find_function(self) -> i64 {
+        COMPACT_FUNCTION - self as i64
+    }
+}
 
 /// What a function does with an array's own pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3431,7 +3484,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 79] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 86] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3474,6 +3527,13 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 79] = [
     ("end", END_FUNCTION),
     ("call_user_func_array", ARRAY_CALL_FUNCTION),
     ("func_get_args", LIST_ARGUMENTS_FUNCTION),
+    ("compact", COMPACT_FUNCTION),
+    ("extract", EXTRACT_FUNCTION),
+    ("get_defined_vars", DEFINED_VARIABLES_FUNCTION),
+    ("get_included_files", INCLUDED_FILES_FUNCTION),
+    ("get_required_files", REQUIRED_FILES_FUNCTION),
+    ("get_defined_functions", DEFINED_FUNCTIONS_FUNCTION),
+    ("get_defined_constants", DEFINED_CONSTANTS_FUNCTION),
     ("abs", ABSOLUTE_FUNCTION),
     ("ceil", ROUND_UP_FUNCTION),
     ("floor", ROUND_DOWN_FUNCTION),
@@ -3542,7 +3602,10 @@ pub enum OwnDefault {
     UnknownValue,
     NullValue,
     FalseValue,
+    TrueValue,
     IntegerNumber(i64),
+    /// A string with no bytes.
+    EmptyText,
     /// `...$args`: any number of values, and those whose names no
     /// parameter has.
     RestValues,
@@ -3555,6 +3618,8 @@ impl OwnDefault {
             OwnDefault::MustPass | OwnDefault::UnknownValue | OwnDefault::RestValues => None,
             OwnDefault::NullValue => Some(ValueView::NullValue),
             OwnDefault::FalseValue => Some(ValueView::BooleanValue(false)),
+            OwnDefault::TrueValue => Some(ValueView::BooleanValue(true)),
+            OwnDefault::EmptyText => Some(ValueView::TextBytes(b"")),
             OwnDefault::IntegerNumber(integer_value) => {
                 Some(ValueView::IntegerNumber(integer_value))
             }
@@ -3664,6 +3729,14 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 ]
             }
         }
+        ARRAY_CALL_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("callback", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("args", OwnDefault::MustPass),
+                ]
+            }
+        }
         REGISTER_SHUTDOWN_FUNCTION => {
             const {
                 &[
@@ -3726,6 +3799,49 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                     OwnParameter::create_parameter("value", OwnDefault::MustPass),
                     OwnParameter::create_parameter("mode", OwnDefault::IntegerNumber(0)),
                 ]
+            }
+        }
+        CURRENT_FUNCTION | POSITION_FUNCTION | KEY_FUNCTION | NEXT_FUNCTION | PREVIOUS_FUNCTION
+        | RESET_FUNCTION | END_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "array",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        COMPACT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("var_name", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("var_names", OwnDefault::RestValues),
+                ]
+            }
+        }
+        EXTRACT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("array", OwnDefault::MustPass),
+                    // `EXTR_OVERWRITE`.
+                    OwnParameter::create_parameter("flags", OwnDefault::IntegerNumber(0)),
+                    OwnParameter::create_parameter("prefix", OwnDefault::EmptyText),
+                ]
+            }
+        }
+        DEFINED_FUNCTIONS_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "exclude_disabled",
+                    OwnDefault::TrueValue,
+                )]
+            }
+        }
+        DEFINED_CONSTANTS_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "categorize",
+                    OwnDefault::FalseValue,
+                )]
             }
         }
         ABSOLUTE_FUNCTION
@@ -3890,20 +4006,6 @@ pub fn find_own_place(function_number: i64, argument_name: &[u8]) -> Option<Para
         .or(has_rest.then_some(ParameterPlace::RestValue))
 }
 
-/// PHP's error when names are left that nphp's own function `own_name`
-/// doesn't take: `min` and `max` look first whether they have a value.
-#[allow(dead_code)]
-pub fn describe_extra_names(
-    function_number: i64,
-    own_name: &'static str,
-    argument_count: usize,
-) -> FunctionFailure<'static> {
-    if argument_count == 0 && matches!(function_number, LEAST_FUNCTION | GREATEST_FUNCTION) {
-        return FunctionFailure::WrongCount(own_name, "at least 1 argument", 0);
-    }
-    FunctionFailure::ExtraNames(own_name)
-}
-
 /// What a parameter of nphp's own function `function_number` that a call
 /// left out before one it gave holds, or why the call fails.
 pub fn find_own_default(
@@ -4042,58 +4144,30 @@ pub fn find_own_name(function_number: i64) -> Option<&'static str> {
     })
 }
 
-/// The names of PHP 8.5.13's own constants (`PHP_EOL`, `E_ALL`), one a
-/// line, sorted: what `php -n` lists with `get_defined_constants()`. They
-/// exist, so `define` can't make them, and nphp doesn't have all their
-/// values yet.
-pub const PHP_CONSTANT_NAMES: &str = include_str!("php_constant_names.txt");
-/// The same bytes where [`is_php_constant`] reads them. Few scripts need
-/// them: a piece of the runtime has them after its code (`build.rs`), out
-/// of the pages every program reads.
-#[cfg_attr(nphp_runtime, unsafe(link_section = ".far_rodata"))]
-static PHP_CONSTANT_BYTES: [u8; PHP_CONSTANT_NAMES.len()] =
-    *include_bytes!("php_constant_names.txt");
-
-/// Whether PHP 8.5.13 has a constant of its own of this name.
+/// Whether PHP 8.5.13 has a constant of its own of this name. They exist,
+/// so `define` can't make them, and nphp doesn't have all their values yet.
 #[allow(dead_code)]
 pub fn is_php_constant(constant_name: &[u8]) -> bool {
-    static NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_CONSTANT_NAMES);
+    static NAME_FILTER: NameFilter = NameFilter::create_filter(name_lists::CONSTANT_NAMES);
     NAME_FILTER.may_have(constant_name)
-        // Safety: the bytes of a string.
-        && find_sorted_line(
-            unsafe { core::str::from_utf8_unchecked(&PHP_CONSTANT_BYTES) },
-            constant_name,
-        )
+        && find_sorted_line(name_lists::view_constant_names(), constant_name)
 }
-
-/// The names of PHP 8.5.13's built-in functions, in lower case, sorted:
-/// what `php -n` lists with `get_defined_functions()`. A call to one of
-/// them that nphp doesn't have is refused before the script runs, where a
-/// call to a function no file declares stops the script when it is
-/// reached, as in PHP; a script can't declare a function of the same name.
-pub const PHP_FUNCTION_NAMES: &str = include_str!("php_function_names.txt");
-/// The same bytes where [`has_php_function`] reads them, as
-/// [`PHP_CONSTANT_BYTES`].
-#[cfg_attr(nphp_runtime, unsafe(link_section = ".far_rodata.functions"))]
-static PHP_FUNCTION_BYTES: [u8; PHP_FUNCTION_NAMES.len()] =
-    *include_bytes!("php_function_names.txt");
 
 /// Whether PHP 8.5.13 has a built-in function of this name, in lower case:
-/// a search of the whole list, for a name a [`NameFilter`] let through.
+/// a search of the whole list, for a name a [`NameFilter`] let through. A
+/// call to one of them that nphp doesn't have is refused before the script
+/// runs, where a call to a function no file declares stops the script when
+/// it is reached, as in PHP; a script can't declare a function of the same
+/// name.
 #[allow(dead_code)]
 pub fn has_php_function(lower_name: &[u8]) -> bool {
-    find_sorted_line(
-        // Safety: the bytes of a string.
-        unsafe { core::str::from_utf8_unchecked(&PHP_FUNCTION_BYTES) },
-        lower_name,
-    )
+    find_sorted_line(name_lists::view_function_names(), lower_name)
 }
 
-/// Whether `sorted_text`, lines sorted by their bytes (each ending with a
+/// Whether `text_bytes`, lines sorted by their bytes (each ending with a
 /// newline), has the line `wanted_line`: a search that halves the text,
 /// with no memory taken.
-pub fn find_sorted_line(sorted_text: &str, wanted_line: &[u8]) -> bool {
-    let text_bytes = sorted_text.as_bytes();
+pub fn find_sorted_line(text_bytes: &[u8], wanted_line: &[u8]) -> bool {
     let (mut low_offset, mut high_offset) = (0, text_bytes.len());
     while low_offset < high_offset {
         // The line the middle byte is in.
@@ -4445,6 +4519,14 @@ pub enum FunctionFailure<'name> {
     ArrayCallback(FindKind, CallbackFault),
     /// `error_log` of type 2.
     NetworkLog,
+    /// `extract` with flags that are none of its own.
+    WrongExtractFlags,
+    /// `extract` with flags that need a prefix, and none.
+    MissingPrefix,
+    /// `extract` with a prefix no variable's name can start with.
+    WrongPrefix,
+    /// A variable `compact` or `extract` can't read or write.
+    NameFailed(NameFailure<'name>),
     /// `error_log` of type 3 with no file.
     EmptyLogPath,
     /// `error_log` of type 1, which sends a mail.
@@ -4510,7 +4592,13 @@ impl FunctionFailure<'_> {
             | FunctionFailure::WrongErrorLevel(_)
             | FunctionFailure::WrongCountMode(_)
             | FunctionFailure::NetworkLog
+            | FunctionFailure::WrongExtractFlags
+            | FunctionFailure::MissingPrefix
+            | FunctionFailure::WrongPrefix
             | FunctionFailure::EmptyLogPath => Some(ThrownClass::ValueError),
+            FunctionFailure::NameFailed(name_failure) => {
+                name_failure.is_thrown_error().then_some(ThrownClass::Error)
+            }
             FunctionFailure::MissingFunction(_)
             | FunctionFailure::IndirectCall(_)
             | FunctionFailure::MissingForm(_)
@@ -4611,6 +4699,14 @@ impl FunctionFailure<'_> {
                     "must be called from a function context"
                 }
             ),
+            FunctionFailure::WrongExtractFlags => message_writer
+                .write_str("extract(): Argument #2 ($flags) must be a valid extract type"),
+            FunctionFailure::MissingPrefix => message_writer.write_str(
+                "extract(): Argument #3 ($prefix) is required when using this extract type",
+            ),
+            FunctionFailure::WrongPrefix => message_writer
+                .write_str("extract(): Argument #3 ($prefix) must be a valid identifier"),
+            FunctionFailure::NameFailed(name_failure) => name_failure.write_message(message_writer),
             FunctionFailure::PositionBelowZero => message_writer.write_str(
                 "func_get_arg(): Argument #1 ($position) must be greater than or equal to 0",
             ),
@@ -5019,7 +5115,12 @@ pub fn find_named_function<'name>(
             | FindKind::ArrayCall,
         ) if matches!(
             function_number,
-            COUNT_ARGUMENTS_FUNCTION | READ_ARGUMENT_FUNCTION | LIST_ARGUMENTS_FUNCTION
+            COUNT_ARGUMENTS_FUNCTION
+                | READ_ARGUMENT_FUNCTION
+                | LIST_ARGUMENTS_FUNCTION
+                | COMPACT_FUNCTION
+                | EXTRACT_FUNCTION
+                | DEFINED_VARIABLES_FUNCTION
         ) =>
         {
             let function_name = find_own_name(function_number).unwrap_or("?");
@@ -5119,7 +5220,7 @@ pub fn convert_exit_argument<'text>(
         }
         Some(ValueView::IntegerNumber(integer_value)) => integer_value,
         Some(ValueView::BooleanValue(boolean_value)) => i64::from(boolean_value),
-        // Refused before ([`refuse_array_argument`]).
+        // Refused before ([`refuse_own_argument`]).
         Some(ValueView::ArrayItems(_)) => 0,
     };
     ExitRequest::GiveStatus(status_number as u8)
@@ -5163,25 +5264,36 @@ fn find_own_parameter(
         (TIME_LIMIT_FUNCTION, 0) => ("seconds", "int"),
         (EXIT_FUNCTION | DIE_FUNCTION, 0) => ("status", "string|int"),
         (COUNT_FUNCTION | SIZE_FUNCTION, 1) => ("mode", "int"),
+        (DEFINED_FUNCTIONS_FUNCTION, 0) => ("exclude_disabled", "bool"),
+        (DEFINED_CONSTANTS_FUNCTION, 0) => ("categorize", "bool"),
+        (READ_ARGUMENT_FUNCTION, 0) => ("position", "int"),
         _ => return None,
     })
 }
 
-/// PHP's TypeError for an array given to one of nphp's own functions that
-/// takes none there; `find_argument` gives the value at an index. A `null`
-/// given before it warns first, as PHP looks at the values in order.
-/// Callers ask only once one of the values is an array, as few calls have one.
+/// PHP's TypeError for a value of a type one of nphp's own functions
+/// doesn't take there: an array for a parameter that takes none, and in
+/// a call under `strict_types` (`is_strict`) any type but the
+/// parameter's. `find_argument` gives the value at an index. A `null`
+/// given before an array warns first, as PHP looks at the values in order.
+/// Callers ask only for a strict call, or once one of the values is an
+/// array, as few calls have one.
 #[cold]
 #[inline(never)]
-pub fn refuse_array_argument<'value>(
+pub fn refuse_own_argument<'value>(
     function_number: i64,
     argument_count: usize,
     find_argument: impl Fn(usize) -> ValueView<'value>,
+    is_strict: bool,
     notice_list: &NoticeList,
 ) -> Result<(), OperationFailure> {
     let refused_index = (0..argument_count).find(|&argument_index| {
-        matches!(find_argument(argument_index), ValueView::ArrayItems(_))
-            && find_own_parameter(function_number, argument_index).is_some()
+        find_own_parameter(function_number, argument_index).is_some_and(|(_, type_name)| {
+            match find_argument(argument_index) {
+                ValueView::ArrayItems(_) => true,
+                argument_view => is_strict && !is_type_named(type_name, argument_view),
+            }
+        })
     });
     let Some(refused_index) = refused_index else {
         return Ok(());
@@ -5200,16 +5312,38 @@ pub fn refuse_array_argument<'value>(
             return Err(OperationFailure::UnsupportedArgument(
                 argument_spot,
                 type_name,
-                "array",
+                find_given_name(find_argument(argument_index)),
             ));
         }
         if find_argument(argument_index) == ValueView::NullValue
-            && !(type_name.starts_with('?') || type_name.ends_with("null"))
+            && !is_type_named(type_name, ValueView::NullValue)
         {
             notice_list.add_notice(ValueNotice::NullArgument(argument_spot, type_name));
         }
     }
     Ok(())
+}
+
+/// Whether the type of a parameter in [`find_own_parameter`], as PHP
+/// writes it (`?int`, `string|int`), names the type of this value. Their
+/// types start with different letters, so the first one is enough, which
+/// keeps this small in every compiled program.
+fn is_type_named(type_name: &str, value_view: ValueView<'_>) -> bool {
+    let first_letter = match value_view {
+        ValueView::NullValue if type_name.starts_with('?') => return true,
+        ValueView::NullValue => b'n',
+        ValueView::BooleanValue(_) => b'b',
+        ValueView::IntegerNumber(_) => b'i',
+        ValueView::FloatNumber(_) => b'f',
+        ValueView::TextBytes(_) => b's',
+        ValueView::ArrayItems(_) => b'a',
+    };
+    let mut starts_name = true;
+    type_name.bytes().any(|name_byte| {
+        let is_named = starts_name && name_byte == first_letter;
+        starts_name = matches!(name_byte, b'?' | b'|');
+        is_named
+    })
 }
 
 /// `count(value, mode)` and `sizeof(value, mode)` (`function_number` says
@@ -5265,6 +5399,24 @@ pub fn write_missing_argument(
     message_writer.write_str(") not passed")
 }
 
+/// Why one of nphp's own functions refuses values whose names none of
+/// its parameters has, with `argument_count` values that have places.
+/// PHP counts the values of `compact`, `min` and `max` before it looks at
+/// the names; for the others the names come first.
+pub fn find_rest_failure(function_number: i64, argument_count: u32) -> FunctionFailure<'static> {
+    let own_name = find_own_name(function_number).unwrap_or("?");
+    match check_own_count(function_number, argument_count) {
+        Err(count_failure) if function_number == COMPACT_FUNCTION => count_failure,
+        // Their values are counted where they are called.
+        _ if argument_count == 0
+            && matches!(function_number, LEAST_FUNCTION | GREATEST_FUNCTION) =>
+        {
+            FunctionFailure::WrongCount(own_name, "at least 1 argument", 0)
+        }
+        _ => FunctionFailure::ExtraNames(own_name),
+    }
+}
+
 /// Whether one of nphp's own functions, called by its name, got as many
 /// values as it takes (`call_user_func` takes the name off first).
 pub fn check_own_count(
@@ -5282,11 +5434,43 @@ pub fn check_own_count(
             "exactly 2 arguments",
             argument_count,
         )),
-        LIST_ARGUMENTS_FUNCTION if argument_count != 0 => Err(FunctionFailure::WrongCount(
-            "func_get_args",
-            "exactly 0 arguments",
+        COMPACT_FUNCTION | EXTRACT_FUNCTION if argument_count == 0 => {
+            Err(FunctionFailure::WrongCount(
+                find_own_name(function_number).unwrap_or("?"),
+                "at least 1 argument",
+                argument_count,
+            ))
+        }
+        EXTRACT_FUNCTION if argument_count > 3 => Err(FunctionFailure::WrongCount(
+            "extract",
+            "at most 3 arguments",
             argument_count,
         )),
+        DEFINED_FUNCTIONS_FUNCTION | DEFINED_CONSTANTS_FUNCTION if argument_count > 1 => {
+            Err(FunctionFailure::WrongCount(
+                find_own_name(function_number).unwrap_or("?"),
+                "at most 1 argument",
+                argument_count,
+            ))
+        }
+        READ_ARGUMENT_FUNCTION if argument_count != 1 => Err(FunctionFailure::WrongCount(
+            "func_get_arg",
+            "exactly 1 argument",
+            argument_count,
+        )),
+        COUNT_ARGUMENTS_FUNCTION
+        | LIST_ARGUMENTS_FUNCTION
+        | DEFINED_VARIABLES_FUNCTION
+        | INCLUDED_FILES_FUNCTION
+        | REQUIRED_FILES_FUNCTION
+            if argument_count != 0 =>
+        {
+            Err(FunctionFailure::WrongCount(
+                find_own_name(function_number).unwrap_or("?"),
+                "exactly 0 arguments",
+                argument_count,
+            ))
+        }
         EXISTS_FUNCTION if argument_count != 1 => Err(FunctionFailure::WrongCount(
             "function_exists",
             "exactly 1 argument",
@@ -5480,8 +5664,19 @@ pub const NAMED_ARGUMENT_FAILURE: FunctionFailure<'static> =
 pub fn check_argument_position(
     position_view: ValueView<'_>,
     argument_count: u64,
+    is_strict: bool,
     notice_list: &NoticeList,
 ) -> Result<u64, FunctionFailure<'static>> {
+    if is_strict {
+        refuse_own_argument(
+            READ_ARGUMENT_FUNCTION,
+            1,
+            |_| position_view,
+            is_strict,
+            notice_list,
+        )
+        .map_err(FunctionFailure::OperationFailed)?;
+    }
     let position_number = convert_to_integer_argument(
         ArgumentSpot {
             function_name: "func_get_arg",
@@ -5578,44 +5773,28 @@ pub fn is_same_name(left_name: &[u8], right_name: &[u8]) -> bool {
     read_piece(left_name, byte_count - 8) == read_piece(right_name, byte_count - 8)
 }
 
-/// The two bits, of 128, that a name with this hash sets in the filter
-/// of a frame's table of names.
-pub fn find_filter_places(name_hash: u64) -> (u32, u32) {
-    (
-        (name_hash >> 40) as u32 & 127,
-        (name_hash >> 52) as u32 & 127,
-    )
+/// The bytes before the entries of a frame's table of names, in a
+/// compiled program: how many names, the slot of the frame's hidden
+/// store, where the table's index is, the shift that gives a hash's place
+/// in the index, the mask of the index's places, and four spare bytes.
+pub const NAME_TABLE_HEADER_SIZE: usize = 24;
+
+/// An entry of such a table: where the name's bytes are from the table's
+/// start, their length (with [`SPECIAL_NAME_FLAG`]), the variable's slot
+/// and the highest half of the name's hash.
+pub const NAME_TABLE_ENTRY_SIZE: usize = 16;
+
+/// The place a name's hash has in the index of such a table, before the
+/// index's mask: the hash is spread once more, as names that end the same
+/// way (`first_number`, `second_number`) have hashes that start alike.
+#[inline(always)]
+pub fn find_index_place(name_hash: u64, index_shift: u32) -> usize {
+    (name_hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> index_shift) as usize
 }
 
-/// The order of two names' bytes, as `[u8]`'s: eight bytes at a time,
-/// read with the first byte highest, so the numbers' order is the bytes'.
-#[inline]
-#[cfg_attr(not(nphp_runtime), allow(dead_code))]
-pub fn compare_name_bytes(left_name: &[u8], right_name: &[u8]) -> core::cmp::Ordering {
-    let shared_length = left_name.len().min(right_name.len());
-    let mut byte_offset = 0;
-    while byte_offset + 8 <= shared_length {
-        let read_piece = |name_bytes: &[u8]| {
-            u64::from_be_bytes(
-                name_bytes[byte_offset..byte_offset + 8]
-                    .try_into()
-                    .expect("8 bytes"),
-            )
-        };
-        let (left_piece, right_piece) = (read_piece(left_name), read_piece(right_name));
-        if left_piece != right_piece {
-            return left_piece.cmp(&right_piece);
-        }
-        byte_offset += 8;
-    }
-    while byte_offset < shared_length {
-        if left_name[byte_offset] != right_name[byte_offset] {
-            return left_name[byte_offset].cmp(&right_name[byte_offset]);
-        }
-        byte_offset += 1;
-    }
-    left_name.len().cmp(&right_name.len())
-}
+/// In an entry's length: the name is no plain one (`is_plain_name` of the
+/// scope's rules).
+pub const SPECIAL_NAME_FLAG: u32 = 1 << 31;
 
 /// Whether a name as written (any case) is `lower_name`, which is in
 /// lower case: a short one in a few steps, eight bytes at a time.
@@ -5686,6 +5865,9 @@ pub const MAX_NAMED_VARIABLES: usize = 1 << 20;
 const MAX_SHOWN_NAME: usize = 100;
 
 /// The superglobals: variables PHP gives every scope, which are arrays.
+/// `$GLOBALS`: the script's own variables, by name.
+pub const GLOBALS_NAME: &[u8] = b"GLOBALS";
+
 pub const SUPERGLOBAL_NAMES: [&[u8]; 9] = [
     b"GLOBALS",
     b"_GET",
@@ -5705,6 +5887,8 @@ pub enum NameFailure<'name> {
     /// No variable of the scope has the name, or it has no value (PHP
     /// warns and goes on with `null`).
     UnsetName(&'name [u8]),
+    /// The same of `$GLOBALS['name']`.
+    UnsetGlobal(&'name [u8]),
     /// `$this` given a value (PHP stops).
     ThisAssigned,
     /// A superglobal, which is an array in PHP.
@@ -5727,6 +5911,10 @@ impl NameFailure<'_> {
                 message_writer.write_str("Undefined variable $")?;
                 write_lossy_text(name_bytes, message_writer)
             }
+            NameFailure::UnsetGlobal(name_bytes) => {
+                message_writer.write_str("Undefined global variable $")?;
+                write_lossy_text(name_bytes, message_writer)
+            }
             NameFailure::ThisAssigned => message_writer.write_str("Cannot re-assign $this"),
             NameFailure::SpecialName(name_bytes) => {
                 message_writer.write_str("the variable $")?;
@@ -5745,9 +5933,10 @@ impl NameFailure<'_> {
 /// own: a superglobal, or `$this` when it is written.
 #[inline]
 pub fn check_special_name(name_bytes: &[u8], is_written: bool) -> Result<(), NameFailure<'_>> {
-    // Every superglobal's name starts with `_` but `GLOBALS`: any other
-    // name needs no search.
-    if matches!(name_bytes.first(), Some(b'_' | b'G')) && SUPERGLOBAL_NAMES.contains(&name_bytes) {
+    // Every other superglobal's name starts with `_`: no search for one
+    // that doesn't.
+    // `$$name` with 'GLOBALS' is a variable like any other in PHP.
+    if name_bytes.first() == Some(&b'_') && SUPERGLOBAL_NAMES.contains(&name_bytes) {
         return Err(NameFailure::SpecialName(name_bytes));
     }
     if is_written && name_bytes == b"this" {
@@ -5757,7 +5946,7 @@ pub fn check_special_name(name_bytes: &[u8], is_written: bool) -> Result<(), Nam
 }
 
 /// Bytes as text: what is not UTF-8 as U+FFFD.
-fn write_lossy_text(text_bytes: &[u8], message_writer: &mut impl Write) -> core::fmt::Result {
+pub fn write_lossy_text(text_bytes: &[u8], message_writer: &mut impl Write) -> core::fmt::Result {
     for text_chunk in text_bytes.utf8_chunks() {
         message_writer.write_str(text_chunk.valid())?;
         if !text_chunk.invalid().is_empty() {
@@ -5881,30 +6070,6 @@ mod value_rules_tests {
         }
     }
 
-    /// Names are put in the order of their bytes, eight at a time as
-    /// one at a time: every byte at every place, every length to 20.
-    #[test]
-    fn orders_names_as_bytes() {
-        for left_length in 0..=20 {
-            for right_length in [0, 1, 7, 8, 9, 16, 17, 20] {
-                for byte_place in 0..left_length.max(1) {
-                    for placed_byte in [0, 1, b'a', b'b', 127, 128, 255] {
-                        let mut left_name = vec![b'a'; left_length];
-                        if byte_place < left_length {
-                            left_name[byte_place] = placed_byte;
-                        }
-                        let right_name = vec![b'a'; right_length];
-                        assert_eq!(
-                            compare_name_bytes(&left_name, &right_name),
-                            left_name.cmp(&right_name),
-                            "{left_name:?} {right_name:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     /// A filter has every name of its list, in any case, read eight
     /// bytes at a time as when it was made one byte at a time.
     #[test]
@@ -6009,7 +6174,7 @@ mod value_rules_tests {
     /// Every line of a sorted list is found, and nothing between them.
     #[test]
     fn finds_sorted_lines() {
-        let sorted_text = "b\nbd\nf\nzz\n";
+        let sorted_text = b"b\nbd\nf\nzz\n";
         for wanted_line in ["b", "bd", "f", "zz"] {
             assert!(
                 find_sorted_line(sorted_text, wanted_line.as_bytes()),
@@ -6022,7 +6187,7 @@ mod value_rules_tests {
                 "{missing_line}"
             );
         }
-        assert!(!find_sorted_line("", b"a"));
+        assert!(!find_sorted_line(b"", b"a"));
     }
 
     fn format_text(float_value: f64) -> String {

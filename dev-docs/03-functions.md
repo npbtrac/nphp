@@ -54,7 +54,8 @@ Refused before the script runs, with the file and the line:
 | `return` outside a function | `not supported: "return" outside a function` |
 | a function named `assert` or `__autoload`, anywhere, also where it never runs | PHP's fatal error |
 | `if (...) function f() {}`, with no braces | `syntax error: unexpected "f", expecting "("`, as PHP refuses it |
-| a function without a name (`function () {}`, `fn () =>`), types, `&`, a function as a value (`name(...)`), a value given by its name after `...$values` in a call | `not supported: ...` |
+| a function without a name (`function () {}`, `fn () =>`), a type that is a class (`Store $store`), a type before `...$rest` other than `mixed` (`int ...$rest`), `&`, a function as a value (`name(...)`), a value given by its name after `...$values` in a call | `not supported: ...` |
+| a type PHP refuses: one written twice (`int\|INT`), `?mixed`, a `void` or `never` parameter, a default value of another type, a `return` with a value in a `void` function or with none in a typed one | PHP's fatal error, at its line |
 
 Stopped while it runs, as PHP stops, in both modes:
 
@@ -65,6 +66,7 @@ Stopped while it runs, as PHP stops, in both modes:
 | a declaration that runs for a name PHP has (`strlen`) | `Cannot redeclare function strlen()` |
 | no value for a parameter with no default value | PHP's `ArgumentCountError`: `Too few arguments to function f(), 1 passed in ... and exactly 2 expected` (`at least 2` when others have default values), or `f(): Argument #1 ($a) not passed` for one left out before a value given by name |
 | a name the function has no parameter of, or of one that has a value already | PHP's `Error`: `Unknown named parameter $size`, `Named parameter $size overwrites previous argument` |
+| a value of a wrong type, given or returned ([types](#types-of-parameters-and-of-returned-values)) | PHP's `TypeError`: `f(): Argument #1 ($a) must be of type int, string given, called in ... and defined in ...`, `f(): Return value must be of type int, none returned` |
 | calls that pass the memory limit (a function that calls itself without end, under PHP's built-in `128M`) | PHP's `Fatal error: Allowed memory size of 134217728 bytes exhausted`, with the call that ran (epic 16, story 5) |
 | with no memory limit or a very high one: calls nested deeper than 4,000,000 levels | `error: calls nested deeper than 4000000 levels, in f()` |
 | with no memory limit or a very high one: calls whose variables would take more than 1 GiB together (3,000 variables a call stop it at about 21,000 calls) | `error: calls nested so deep that their variables take more than 1024 MiB, in f()` |
@@ -90,6 +92,14 @@ echo show_list(items: [1, 2], title: 'two'), "\n"; // two: 20, 2
   the call's own values: a constant can be made after the function is
   declared, and one that doesn't exist stops only the call that needs it,
   inside the function, as in PHP.
+- The parameters a call leaves out before its last value get their default
+  values first, in order, before the type of any is checked, so
+  `f(d: 3, a: 'x')` stops for a constant that `$b` needs and that doesn't
+  exist, not for `$a`'s type. Then all are checked in order, those default
+  values too. Each parameter after the last value gets its default value
+  just before its own check, after the checks of those before it. A
+  parameter that must be given and is not stops the call before any of
+  this. All as in PHP.
 - A parameter with a default value before one with none must be given a
   value all the same. PHP says so with a deprecation when it reads the
   file, and so does nphp.
@@ -112,7 +122,11 @@ of the function's block, which give it one when the call didn't.
 `FillParameter` gives a value written in the script; `StartDefault`, the
 steps that work a value out, and `KeepDefault` do it for the others, and
 keep a value made of constants, when it is no string and no array, for the
-next call. A call of a function known when the script is read puts each value at its
+next call. A function whose types would be checked too early for a call
+that leaves out parameters before its last value has a second start for
+such calls (`skipped_block_items`): the same steps for those parameters
+with no check, then `EnterBody`, which goes on in the function's block. So
+no other call costs more. A call of a function known when the script is read puts each value at its
 parameter's place then, and passes the written default values it leaves
 out, so it costs what a call with no names does. A call of a function
 found by its name checks each name once its value is worked out
@@ -124,7 +138,57 @@ next. `count(value: $list)` counts an array in one step, and is a call only
 for PHP's error, whose stack trace shows it.
 
 A parameter is a record of its own (`FunctionParameter` in
-`script_program.rs`), with its default value and its line.
+`script_program.rs`), with its default value, its type and its line.
+
+### Types of parameters and of returned values
+
+Epic 19 (#129), story 2:
+
+```php
+<?php
+function make_label(int $number, ?string $end = null): string {
+    return $number . $end;
+}
+echo make_label('5'), "\n";    // the string 5 becomes a whole number
+echo make_label(5.0, 7), "\n"; // 57
+make_label('five');            // TypeError
+```
+
+- The types are `int`, `float`, `string`, `bool`, `array`, `mixed`,
+  `null`, `false`, `true`, `callable`, `iterable`, `?` before one of
+  them, several with `|`, and for the returned value `void` and `never`.
+  A class is refused until epic 22 (#132) brings classes.
+- Without `declare(strict_types=1)` a value of another type is converted
+  as PHP converts it: `'5'` and `5.0` become 5, 5 becomes `'5'`; 1.5 for
+  an `int` gives PHP's deprecation and 1; for several types the order is
+  PHP's. What can't be converted stops the call with a `TypeError`.
+- With `declare(strict_types=1)` nothing is converted but a whole number
+  to a `float`. The file of the call decides for its values, also for
+  those of nphp's own functions (`rand('1', 5)`); the file that declares
+  the function decides for the returned value. Each file, and each code
+  given to `eval`, has its own. What nphp calls itself (an error handler,
+  a function for the end) is called without it, as in PHP.
+- The function has the converted value: `func_get_arg` gives it, and the
+  stack trace shows it, but for the value that stopped the call and those
+  after it.
+- A default value has the parameter's type when it is written; one that is
+  worked out is checked when it is used. `int $a = null` takes `null`, with
+  PHP's deprecation.
+
+How it works: a type is a set of bits (`TypeSet` in `value_types.rs`), and
+the rules, for both modes, are in the same file. A function's block starts
+with a `CheckType` for each parameter whose type is not `mixed`, and each
+`return` of a typed function has one for its value. When the compiler
+knows that a value has the type (a number written there, a sum, what
+another typed function returned), there is no check. A body copied into its caller
+has the same checks there, so it is copied with types as without. In
+interpreter mode the checks of a call's values are one step
+(`CheckSlots`), a comparison of bits for each; in a compiled program a
+check compares the value's tag, and only a value of another type goes to
+the runtime's piece for types (`types_runtime.rs`), which only a program
+with such a check carries. A call that the compiler doesn't see
+(`$name()`, `call_user_func`, a handler) hands on the rule of its file.
+Nothing is kept from one call to the next.
 
 ## How a call works
 
@@ -323,7 +387,7 @@ this way.
 
 nphp's values carry their type, so a value keeps it across a call:
 whatever the call is given is what the parameter holds, and what
-`return` gives is what the caller gets. In a copied body, the
+`return` gives is what the caller gets, unless a type converts it. In a copied body, the
 instructions are the caller's own, so each one takes the fast form its
 operands' types allow, as anywhere else: Script 4's `$loop_value % 2` is
 worked out on a whole number with no division, `$loop_value / 8` is a

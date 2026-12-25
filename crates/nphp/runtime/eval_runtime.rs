@@ -8,6 +8,9 @@
 
 extern crate alloc;
 
+#[path = "../src/name_lists.rs"]
+#[allow(dead_code)]
+mod name_lists;
 #[path = "../src/native_layout.rs"]
 #[allow(dead_code)]
 mod native_layout;
@@ -17,6 +20,9 @@ mod text_heap;
 #[path = "../src/value_rules.rs"]
 #[allow(dead_code)]
 mod value_rules;
+#[path = "../src/value_types.rs"]
+#[allow(dead_code)]
+mod value_types;
 #[path = "../src/script_clock.rs"]
 #[allow(dead_code)]
 mod script_clock;
@@ -80,6 +86,12 @@ mod error_handlers;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/scope_rules.rs"]
+#[allow(dead_code)]
+mod scope_rules;
+#[path = "included_files.rs"]
+#[allow(dead_code)]
+mod included_files;
 #[path = "../src/array_paths.rs"]
 #[allow(dead_code)]
 mod array_paths;
@@ -122,6 +134,9 @@ mod constant_names;
 mod site_places;
 #[path = "eval_glue.rs"]
 mod eval_glue;
+#[path = "number_cells.rs"]
+#[allow(dead_code)]
+mod number_cells;
 #[path = "runtime_support.rs"]
 mod runtime_support;
 

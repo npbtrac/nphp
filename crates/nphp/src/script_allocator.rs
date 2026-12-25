@@ -46,6 +46,17 @@ pub fn keep_thread_blocks() {
     THREAD_BLOCKS.with(|thread_blocks| thread_blocks.keeps_blocks.set(true));
 }
 
+/// Runs `run_work` with lists of the thread's own, and leaves it with the
+/// shared ones after: for a thread that works for others. Memory must go
+/// back to the lists it came from: what `run_work` makes for another thread
+/// would leave this one's lists a little emptier each time.
+pub fn with_thread_blocks<Outcome>(run_work: impl FnOnce() -> Outcome) -> Outcome {
+    THREAD_BLOCKS.with(|thread_blocks| thread_blocks.keeps_blocks.set(true));
+    let work_outcome = run_work();
+    THREAD_BLOCKS.with(|thread_blocks| thread_blocks.keeps_blocks.set(false));
+    work_outcome
+}
+
 /// Runs `use_blocks` with the thread's lists.
 #[inline(always)]
 fn with_small_blocks<Outcome>(use_blocks: impl Fn(&mut SmallBlocks) -> Outcome) -> Outcome {
@@ -83,7 +94,7 @@ fn take_new_block(small_blocks: &mut SmallBlocks, byte_count: usize) -> *mut u8 
 }
 
 // Safety: memory of a small size and alignment comes from the lists, whose
-// pieces are as large as asked and on 16 bytes, and goes back to them (its
+// pieces are as large as asked and on 8 bytes, and goes back to them (its
 // layout says which it is); the rest is the system's.
 unsafe impl GlobalAlloc for ScriptAllocator {
     #[inline]

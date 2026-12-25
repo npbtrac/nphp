@@ -643,6 +643,26 @@ pub fn convert_whole(whole_number: i64) -> f64 {
     whole_float
 }
 
+/// One of two numbers' bits, with a conditional move and never a jump:
+/// `select_unpredictable` is a jump again once the profile of a build says
+/// that one side is rare.
+#[inline(always)]
+pub fn choose_bits(takes_first: bool, first_bits: u64, other_bits: u64) -> u64 {
+    let mut chosen_bits = other_bits;
+    // Safety: every x86-64 processor has this move.
+    unsafe {
+        core::arch::asm!(
+            "test {takes_first}, {takes_first}",
+            "cmovne {chosen_bits}, {first_bits}",
+            takes_first = in(reg_byte) u8::from(takes_first),
+            chosen_bits = inout(reg) chosen_bits,
+            first_bits = in(reg) first_bits,
+            options(pure, nomem, nostack),
+        );
+    }
+    chosen_bits
+}
+
 /// `x` as a whole number, with x's sign: the nearest one below, above, or
 /// toward 0 (`roundsd`'s 1, 2 and 3; 8 asks for no exception).
 ///

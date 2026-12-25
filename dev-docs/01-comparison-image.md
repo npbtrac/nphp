@@ -17,7 +17,7 @@ image, so anyone gets the same comparison with one command.
 | `comparison/script-epic-16.php` | everything epic 16 built (PHP's messages, `@`, the functions a script sets for them and for the end, settings, the limits on memory and time), in 1,000,000 turns |
 | `comparison/script-epic-17.php` | everything epic 17 built (the other operators, ways to give a value, strings, casts and statements), in 1,000,000 turns |
 | `comparison/script-epic-18.php` | what epic 18 has built of arrays, in 1,000,000 turns |
-| `comparison/script-epic-19.php` | what epic 19 has built of functions (default values, those worked out at the call too, arguments given by name, to functions found by their names too, and functions declared inside `if`), in 1,000,000 turns |
+| `comparison/script-epic-19.php` | what epic 19 has built of functions (default values, those worked out at the call too, arguments given by name, to functions found by their names too, types, and functions declared inside `if`), in 1,000,000 turns |
 | `comparison/script-epic-20.php` | what epic 20 built so far (the functions on numbers), in 1,000,000 turns |
 | `comparison/parts-epic-N/`, `compare_parts.py` | each part of an epic's script alone, measured against PHP by hand ([08-benchmarks.md](08-benchmarks.md)) |
 | `comparison/script-overall.php` | some of what each epic built, in 1,000,000 turns |

@@ -13,6 +13,9 @@
 
 #![no_std]
 
+#[path = "../src/name_lists.rs"]
+#[allow(dead_code)]
+mod name_lists;
 #[path = "../src/native_layout.rs"]
 #[allow(dead_code)]
 mod native_layout;
@@ -22,6 +25,9 @@ mod text_heap;
 #[path = "../src/value_rules.rs"]
 #[allow(dead_code)]
 mod value_rules;
+#[path = "../src/value_types.rs"]
+#[allow(dead_code)]
+mod value_types;
 #[path = "../src/script_clock.rs"]
 #[allow(dead_code)]
 mod script_clock;
@@ -46,6 +52,12 @@ mod error_handlers;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/scope_rules.rs"]
+#[allow(dead_code)]
+mod scope_rules;
+#[path = "included_files.rs"]
+#[allow(dead_code)]
+mod included_files;
 #[path = "../src/array_paths.rs"]
 #[allow(dead_code)]
 mod array_paths;
@@ -67,6 +79,8 @@ mod value_cells;
 mod runtime_support;
 #[path = "variable_names.rs"]
 mod variable_names;
+#[path = "scope_uses.rs"]
+mod scope_uses;
 #[path = "function_names.rs"]
 mod function_names;
 #[path = "named_arguments.rs"]

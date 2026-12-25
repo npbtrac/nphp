@@ -16,12 +16,15 @@ pub const RUNTIME_ADDRESS: u64 = CODE_ADDRESS + 0x1000;
 pub const DATA_ADDRESS: u64 = 0x4000_0000;
 /// Where the runtime's piece for variables found by name
 /// (`runtime/names_runtime.rs`) is loaded, in a program that has one:
-/// the last 1 MiB below the program's memory.
+/// 1 MiB below the program's memory.
 pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000;
 /// Where the runtime's piece for PHP's functions on numbers
 /// (`runtime/numbers_runtime.rs`) is loaded, in a program that can call
 /// one: the 1 MiB below the piece for names.
 pub const NUMBERS_RUNTIME_ADDRESS: u64 = NAMES_RUNTIME_ADDRESS - 0x10_0000;
+/// Where the runtime's piece for types (`runtime/types_runtime.rs`) is
+/// loaded, in a program that has one: the last 256 KiB there.
+pub const TYPES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x4_0000;
 /// Where the runtime's piece for `eval` (`runtime/eval_runtime.rs`: nphp's
 /// reader and interpreter) is loaded, in a program that uses `eval`.
 pub const EVAL_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x1000_0000;
@@ -88,46 +91,49 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = 4864;
+pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 4736;
+/// The state itself: the lists of freed blocks, and three numbers. Other
+/// fields of the program follow it.
+pub const HEAP_LISTS_SIZE: u32 = 568;
 /// The heap state's address, which the runtime uses directly.
 pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
 /// The address of the block of the settings the script changed
 /// (`runtime/program_settings.rs`), 0 until `ini_set` changes one (epic
-/// 16, story 4); in the heap state's 512 bytes, after the state itself.
-pub const SETTINGS_STATE_FIELD: u32 = HEAP_STATE_FIELD + 152;
+/// 16, story 4); after the heap's state.
+pub const SETTINGS_STATE_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE;
 pub const SETTINGS_STATE_ADDRESS: u64 = DATA_ADDRESS + SETTINGS_STATE_FIELD as u64;
 /// The address of the block of the error handler and the functions for
 /// the end of the script (`runtime/error_handlers.rs`), 0 until a
-/// function sets one (epic 16, story 3); in the heap state's 512 bytes,
-/// after the state itself.
-pub const HANDLER_STATE_FIELD: u32 = HEAP_STATE_FIELD + 160;
+/// function sets one (epic 16, story 3); after the
+/// heap's state.
+pub const HANDLER_STATE_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 8;
 pub const HANDLER_STATE_ADDRESS: u64 = DATA_ADDRESS + HANDLER_STATE_FIELD as u64;
 /// The address of the program's routine that calls a function by its
 /// number for the runtime, a C function (number, the first of the
 /// values' cells, how many, the record of the place the call shows, the
 /// frame it is made from): 0 in a program that calls nothing by name.
-pub const HANDLER_CALL_FIELD: u32 = HEAP_STATE_FIELD + 168;
+pub const HANDLER_CALL_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 16;
 pub const HANDLER_CALL_ADDRESS: u64 = DATA_ADDRESS + HANDLER_CALL_FIELD as u64;
 const _: () = assert!(HANDLER_CALL_FIELD + 8 <= SCRATCH_FIELD);
 /// How PHP's messages are shown (`display_errors`, `log_errors`), as
 /// [`crate::php_messages::ShowRule::create_field_value`] keeps it: zeros
 /// say PHP's built-in rule.
-pub const SHOW_RULE_FIELD: u32 = HEAP_STATE_FIELD + 176;
+pub const SHOW_RULE_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 24;
 pub const SHOW_RULE_ADDRESS: u64 = DATA_ADDRESS + SHOW_RULE_FIELD as u64;
 /// The address of the settings the program was compiled with, in its
 /// constant data: their length (8 bytes), then their records
 /// ([`crate::php_settings::SettingsBlock`]); 0 for PHP's built-in ones.
-pub const SETTINGS_BLOCK_FIELD: u32 = HEAP_STATE_FIELD + 184;
+pub const SETTINGS_BLOCK_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 32;
 pub const SETTINGS_BLOCK_ADDRESS: u64 = DATA_ADDRESS + SETTINGS_BLOCK_FIELD as u64;
 const _: () = assert!(SETTINGS_BLOCK_FIELD + 8 <= SCRATCH_FIELD);
 
 /// Room for a number's text, which the runtime writes when a number is
-/// printed (in the heap state's 512 bytes, after the state itself).
-pub const SCRATCH_FIELD: u32 = HEAP_STATE_FIELD + 192;
+/// printed (after the heap's state).
+pub const SCRATCH_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 40;
 pub const SCRATCH_SIZE: u32 = 64;
 pub const SCRATCH_ADDRESS: u64 = DATA_ADDRESS + SCRATCH_FIELD as u64;
 /// Where the runtime writes the message of an operation that fails.
-pub const MESSAGE_FIELD: u32 = HEAP_STATE_FIELD + 256;
+pub const MESSAGE_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 104;
 pub const MESSAGE_SIZE: u32 = 224;
 pub const MESSAGE_ADDRESS: u64 = DATA_ADDRESS + MESSAGE_FIELD as u64;
 /// The memory limit (epic 16, story 5), in bytes, kept xor
@@ -220,11 +226,53 @@ const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_
 pub const EVAL_PLACE_FIELD: u32 = EVAL_PARAMETER_FIELD + 8;
 pub const EVAL_PLACE_ADDRESS: u64 = DATA_ADDRESS + EVAL_PLACE_FIELD as u64;
 const _: () = assert!(EVAL_PLACE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// Who made the last call by name ([`crate::value_types::CallRule`]'s
+/// number), for the functions of code from `eval` and nphp's own (epic
+/// 19): a program none of whose code can have `declare(strict_types=1)`
+/// leaves it 0.
+pub const CALL_RULE_FIELD: u32 = EVAL_PLACE_FIELD + 8;
+pub const CALL_RULE_ADDRESS: u64 = DATA_ADDRESS + CALL_RULE_FIELD as u64;
+const _: () = assert!(CALL_RULE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// Added to the number of a use of a scope (`nphp_use_scope`) in a file
+/// with `declare(strict_types=1)`.
+pub const STRICT_SCOPE_USE: u64 = 0x100;
+/// The script's own scope (epic 18, story 6): the address of its first
+/// variable and of its table of names, 0 in a program that finds none of
+/// its variables by name; then whether a function of the program can reach
+/// them through `$GLOBALS`, or run code that arrives, which can (not 0).
+pub const GLOBAL_BASE_FIELD: u32 = CALL_RULE_FIELD + 8;
+pub const GLOBAL_TABLE_FIELD: u32 = CALL_RULE_FIELD + 16;
+pub const GLOBAL_USE_FIELD: u32 = CALL_RULE_FIELD + 24;
+pub const GLOBAL_BASE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_BASE_FIELD as u64;
+pub const GLOBAL_TABLE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_TABLE_FIELD as u64;
+pub const GLOBAL_USE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_USE_FIELD as u64;
+/// How many files were included: each file's mark is the number it was,
+/// for `get_included_files`.
+pub const INCLUDE_COUNT_FIELD: u32 = CALL_RULE_FIELD + 32;
+pub const INCLUDE_COUNT_ADDRESS: u64 = DATA_ADDRESS + INCLUDE_COUNT_FIELD as u64;
+/// The addresses of the table of the files the program carries and of
+/// their marks, 8 bytes each (`runtime/included_files.rs`).
+pub const INCLUDE_TABLE_FIELD: u32 = CALL_RULE_FIELD + 40;
+pub const INCLUDE_MARKS_FIELD: u32 = CALL_RULE_FIELD + 48;
+pub const INCLUDE_TABLE_ADDRESS: u64 = DATA_ADDRESS + INCLUDE_TABLE_FIELD as u64;
+pub const INCLUDE_MARKS_ADDRESS: u64 = DATA_ADDRESS + INCLUDE_MARKS_FIELD as u64;
+/// The routine of the piece for `eval` that adds the functions code that
+/// arrived declared, or the files it included, to a list; 0 until the
+/// first `eval`.
+pub const EVAL_LIST_FIELD: u32 = CALL_RULE_FIELD + 56;
+pub const EVAL_LIST_ADDRESS: u64 = DATA_ADDRESS + EVAL_LIST_FIELD as u64;
+const _: () = assert!(EVAL_LIST_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The list `get_included_files` gave last (`runtime/included_files.rs`):
+/// the address of its array, 0 for none, then how many files were
+/// included when it was made, 8 bytes each.
+pub const FILE_LIST_FIELD: u32 = CALL_RULE_FIELD + 64;
+pub const FILE_LIST_ADDRESS: u64 = DATA_ADDRESS + FILE_LIST_FIELD as u64;
+const _: () = assert!(FILE_LIST_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The address of the block that keeps the generator of `rand` and
 /// `mt_rand` once the script gave a seed (`src/seeded_source.rs`); 0 when
 /// it gave none.
-pub const SEEDED_STATE_FIELD: u32 = EVAL_PLACE_FIELD + 8;
+pub const SEEDED_STATE_FIELD: u32 = FILE_LIST_FIELD + 16;
 pub const SEEDED_STATE_ADDRESS: u64 = DATA_ADDRESS + SEEDED_STATE_FIELD as u64;
 /// The address of the routine that calls a number function found by its
 /// name (`runtime/numbers_runtime.rs`), in a program that carries it.
@@ -287,6 +335,19 @@ pub const STORE_TAG: u8 = 0x40;
 /// gives with the length of the message of why it fails.
 #[allow(dead_code)]
 pub const FAILED_CALL_TAG: u8 = 0x7F;
+
+/// In the record of a call (`runtime/stop_reports.rs`), for the slot that
+/// counts the values it gave: none does, and the parameters from the first
+/// with no value on got none.
+pub const GIVEN_COUNT_SLOT: u32 = u32::MAX - 1;
+
+/// In the length of the path of a place's record
+/// (`runtime/stop_reports.rs`): whether its file has
+/// `declare(strict_types=1)`, and whether what runs there is one of PHP's
+/// functions, which calls an error handler itself.
+pub const STRICT_PLACE_FLAG: u32 = 1 << 31;
+pub const INTERNAL_PLACE_FLAG: u32 = 1 << 30;
+pub const PLACE_LENGTH_MASK: u32 = INTERNAL_PLACE_FLAG - 1;
 
 /// The use count of a string that is never freed: one written in the
 /// script, kept in the program's constant data.

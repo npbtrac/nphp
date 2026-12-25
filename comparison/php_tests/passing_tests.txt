@@ -2,6 +2,7 @@
 # passes them, and nphp does in both modes (epic 17, story 1). CI runs
 # each of them and fails when one stops passing; a pull request that
 # makes more tests pass adds them. dev-docs/07-php-tests.md says how.
+Zend/tests/array_self_add_globals.phpt
 Zend/tests/bug29890.phpt
 Zend/tests/bug32428.phpt
 Zend/tests/bug34786.phpt
@@ -14,6 +15,7 @@ Zend/tests/bug43053.phpt
 Zend/tests/bug44913.phpt
 Zend/tests/bug47596.phpt
 Zend/tests/bug53632.phpt
+Zend/tests/bug55705.phpt
 Zend/tests/bug67111.phpt
 Zend/tests/bug69755.phpt
 Zend/tests/bug69788.phpt
@@ -38,7 +40,9 @@ Zend/tests/foreach/foreach_over_null.phpt
 Zend/tests/foreach/foreach_undefined.phpt
 Zend/tests/foreach/goto_in_foreach.phpt
 Zend/tests/gc/bug67314.phpt
+Zend/tests/gh13142.phpt
 Zend/tests/gh15712.phpt
+Zend/tests/globals_005.phpt
 Zend/tests/grammar/bug31341.phpt
 Zend/tests/grammar/bug35411.phpt
 Zend/tests/grammar/bug41401.phpt
@@ -77,6 +81,7 @@ Zend/tests/match/047.phpt
 Zend/tests/match/match_of_phi_optimization.phpt
 Zend/tests/named_params/defaults.phpt
 Zend/tests/namespaces/ns_039.phpt
+Zend/tests/nullable_types/nullable_type_parameters_do_not_have_default_value.phpt
 Zend/tests/oct_overflow_char.phpt
 Zend/tests/offset_assign.phpt
 Zend/tests/offsets/gh20194.phpt
@@ -85,23 +90,53 @@ Zend/tests/oss_fuzz_447521098.phpt
 Zend/tests/oss_fuzz_64209.phpt
 Zend/tests/php_tag_only.phpt
 Zend/tests/remove_predecessor_of_pi_node.phpt
+Zend/tests/replace_pred_pi_node.phpt
+Zend/tests/return_types/001.phpt
+Zend/tests/return_types/002.phpt
+Zend/tests/return_types/003.phpt
+Zend/tests/return_types/004.phpt
+Zend/tests/return_types/030.phpt
+Zend/tests/return_types/bug71092.phpt
+Zend/tests/return_types/rfc001.phpt
+Zend/tests/return_types/void_allowed.phpt
 Zend/tests/switch/bug26281.phpt
 Zend/tests/switch/bug26801.phpt
 Zend/tests/switch/bug29944.phpt
 Zend/tests/switch/continue_targeting_switch_warning.phpt
 Zend/tests/ternary_associativity.phpt
+Zend/tests/type_declarations/array_001.phpt
+Zend/tests/type_declarations/explicit_weak_include_strict.phpt
+Zend/tests/type_declarations/mixed/syntax/mixed_parameter_success.phpt
+Zend/tests/type_declarations/mixed/syntax/mixed_parameter_sucess4.phpt
+Zend/tests/type_declarations/mixed/syntax/mixed_return_success.phpt
+Zend/tests/type_declarations/strict_call_weak.phpt
+Zend/tests/type_declarations/strict_call_weak_explicit.phpt
+Zend/tests/type_declarations/strict_include_explicit_weak.phpt
+Zend/tests/type_declarations/strict_include_weak.phpt
+Zend/tests/type_declarations/union_types/null_false_union.phpt
+Zend/tests/type_declarations/union_types/standalone_null.phpt
+Zend/tests/type_declarations/union_types/standalone_nullable_false.phpt
+Zend/tests/type_declarations/weak_call_strict.phpt
+Zend/tests/type_declarations/weak_explicit_call_strict.phpt
+Zend/tests/type_declarations/weak_include_strict.phpt
 Zend/tests/unreachable_phi_cycle.phpt
 Zend/tests/unset/bug24773.phpt
+Zend/tests/unset/bug81377.phpt
 Zend/tests/unset/unset_cv01.phpt
+Zend/tests/unset/unset_cv02.phpt
 Zend/tests/unset/unset_cv03.phpt
 Zend/tests/unset/unset_cv04.phpt
+Zend/tests/unset/unset_cv12.phpt
 Zend/tests/zend_ini/gh16886.phpt
 Zend/tests/zend_ini/gh16892.phpt
+ext/opcache/tests/bug73654.phpt
 ext/opcache/tests/bug73668.phpt
 ext/opcache/tests/bug75255.phpt
+ext/opcache/tests/bug75570.phpt
 ext/opcache/tests/bug77058.phpt
 ext/opcache/tests/bug77310_1.phpt
 ext/opcache/tests/bug79475.phpt
+ext/opcache/tests/bug81015.phpt
 ext/opcache/tests/jit/gh15972.phpt
 ext/opcache/tests/jit/gh22004.phpt
 ext/opcache/tests/jmp_elim_002.phpt
@@ -112,6 +147,7 @@ ext/opcache/tests/ssa_bug_010.phpt
 ext/opcache/tests/ssa_bug_011.phpt
 ext/opcache/tests/switch_string_free_opt.phpt
 ext/opcache/tests/switch_with_coinciding_targets.phpt
+ext/opcache/tests/verify_return_dfg.phpt
 ext/standard/tests/file/bug35740.phpt
 ext/standard/tests/math/base_convert_basic.phpt
 ext/standard/tests/math/bug30069.phpt

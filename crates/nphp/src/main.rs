@@ -22,6 +22,7 @@ mod native_compiler;
 mod eval_code_store;
 mod included_code;
 mod name_hasher;
+mod name_lists;
 #[allow(dead_code)]
 mod native_layout;
 mod number_functions;
@@ -32,6 +33,7 @@ mod php_settings;
 mod random_source;
 mod request_protocol;
 mod scope_names;
+mod scope_rules;
 mod script_bytecode;
 mod script_clock;
 mod script_error;
@@ -62,6 +64,7 @@ mod source_words;
 #[path = "../runtime/text_heap.rs"]
 mod text_heap;
 mod value_rules;
+mod value_types;
 mod whole_loops;
 mod x86_assembler;
 
@@ -91,12 +94,13 @@ const RUN_STACK_SIZE: usize = if cfg!(debug_assertions) {
 /// The most bytes of a program's file given to the system in one write.
 ///
 /// Linux keeps what was just written in blocks as large as each write, up
-/// to 2 MiB, and a newer Linux maps a whole such block into a program that
-/// reads one page of it: a program written in one piece and run right
-/// after, as a test or a deploy does, then holds nearly its whole file in
-/// memory. Written a page at a time, it holds the 64 KiB around each page
-/// it reads, which is what the layout of the runtime's pieces counts on
-/// (`build.rs`).
+/// to 2 MiB, and some versions map a whole such block into a program that
+/// reads one page of it. On ext4 with Linux 6.18, `script-epic-15.php`'s
+/// program, run right after it is compiled as a test or a deploy does,
+/// holds 1,672 KiB when it was written in one piece, 1,404 in pieces of
+/// 64 KiB and 1,280 a page at a time: then only the 64 KiB around each
+/// page it reads. (With Linux 7.0 it holds the same however it is
+/// written.)
 const PROGRAM_WRITE_SIZE: usize = 4096;
 
 const USAGE_TEXT: &str = "\

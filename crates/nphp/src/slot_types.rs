@@ -12,9 +12,10 @@
 //!   ([`SlotTypes::find_slot_fact`]), from the ways that lead there, with
 //!   the range of a whole number: a product of small numbers stays one.
 //!
-//! As in [`crate::whole_loops`], a function has no way to the slots of
-//! another frame yet (`global`, a parameter by reference), and in a frame
-//! where variables are found by name nothing is known.
+//! As in [`crate::whole_loops`], a function has one way to the slots of
+//! another frame, `$GLOBALS`: nothing is known of the script's variables
+//! that one writes ([`BytecodeProgram::outside_slot_items`]), and in a
+//! frame where variables are found by name nothing is known of any.
 
 use crate::native_compiler::list_read_slots;
 use crate::script_bytecode::{BytecodeProgram, CodeInstruction, ValueOperand, find_jump_target};
@@ -38,35 +39,35 @@ const MAX_READER_DISTANCE: usize = 12;
 
 /// Types a value may have, a bit each.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TypeSet(u8);
+pub struct SlotKinds(u8);
 
-impl TypeSet {
+impl SlotKinds {
     /// What a temporary slot holds before its first write; nothing reads
     /// it.
-    pub const UNWRITTEN_SLOT: TypeSet = TypeSet(1);
+    pub const UNWRITTEN_SLOT: SlotKinds = SlotKinds(1);
     /// No value yet, or `null`, which a variable holds once it was read
     /// with none.
-    pub const UNSET_SLOT: TypeSet = TypeSet(1 | 2);
-    pub const BOOLEAN_VALUE: TypeSet = TypeSet(4);
-    pub const WHOLE_NUMBER: TypeSet = TypeSet(8);
-    pub const FLOAT_NUMBER: TypeSet = TypeSet(16);
+    pub const UNSET_SLOT: SlotKinds = SlotKinds(1 | 2);
+    pub const BOOLEAN_VALUE: SlotKinds = SlotKinds(4);
+    pub const WHOLE_NUMBER: SlotKinds = SlotKinds(8);
+    pub const FLOAT_NUMBER: SlotKinds = SlotKinds(16);
     /// A string or an array: what counts its uses, and is let go of.
-    pub const COUNTED_VALUE: TypeSet = TypeSet(32);
+    pub const COUNTED_VALUE: SlotKinds = SlotKinds(32);
     /// A whole number or a float.
-    pub const ANY_NUMBER: TypeSet = TypeSet(8 | 16);
-    pub const ANY_TYPE: TypeSet = TypeSet(u8::MAX);
+    pub const ANY_NUMBER: SlotKinds = SlotKinds(8 | 16);
+    pub const ANY_TYPE: SlotKinds = SlotKinds(u8::MAX);
 
-    pub const fn join_set(self, other_set: TypeSet) -> TypeSet {
-        TypeSet(self.0 | other_set.0)
+    pub const fn join_set(self, other_set: SlotKinds) -> SlotKinds {
+        SlotKinds(self.0 | other_set.0)
     }
 
     /// Whether a value of these types may be one of `other_set`.
-    pub fn may_be(self, other_set: TypeSet) -> bool {
+    pub fn may_be(self, other_set: SlotKinds) -> bool {
         self.0 & other_set.0 != 0
     }
 
     /// Whether a value of these types is surely one of `other_set`.
-    pub fn is_only(self, other_set: TypeSet) -> bool {
+    pub fn is_only(self, other_set: SlotKinds) -> bool {
         self.0 != 0 && self.0 & !other_set.0 == 0
     }
 }
@@ -75,7 +76,7 @@ impl TypeSet {
 /// the least and the greatest it can be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlotFact {
-    pub type_set: TypeSet,
+    pub type_set: SlotKinds,
     pub low_value: i64,
     pub high_value: i64,
     /// The float it is, as bits, when the script writes that very one.
@@ -83,9 +84,9 @@ pub struct SlotFact {
 }
 
 impl SlotFact {
-    pub const ANY_VALUE: SlotFact = SlotFact::create_fact(TypeSet::ANY_TYPE);
+    pub const ANY_VALUE: SlotFact = SlotFact::create_fact(SlotKinds::ANY_TYPE);
 
-    const fn create_fact(type_set: TypeSet) -> SlotFact {
+    const fn create_fact(type_set: SlotKinds) -> SlotFact {
         SlotFact {
             type_set,
             low_value: i64::MIN,
@@ -96,7 +97,7 @@ impl SlotFact {
 
     pub const fn create_range(low_value: i64, high_value: i64) -> SlotFact {
         SlotFact {
-            type_set: TypeSet::WHOLE_NUMBER,
+            type_set: SlotKinds::WHOLE_NUMBER,
             low_value,
             high_value,
             float_bits: None,
@@ -106,7 +107,7 @@ impl SlotFact {
     pub fn create_float(float_value: f64) -> SlotFact {
         SlotFact {
             float_bits: Some(float_value.to_bits()),
-            ..SlotFact::create_fact(TypeSet::FLOAT_NUMBER)
+            ..SlotFact::create_fact(SlotKinds::FLOAT_NUMBER)
         }
     }
 
@@ -114,24 +115,24 @@ impl SlotFact {
     fn create_wide(low_value: i128, high_value: i128) -> SlotFact {
         match (i64::try_from(low_value), i64::try_from(high_value)) {
             (Ok(low_value), Ok(high_value)) => SlotFact::create_range(low_value, high_value),
-            _ => SlotFact::create_fact(TypeSet::ANY_NUMBER),
+            _ => SlotFact::create_fact(SlotKinds::ANY_NUMBER),
         }
     }
 
     pub fn is_whole(self) -> bool {
-        self.type_set.is_only(TypeSet::WHOLE_NUMBER)
+        self.type_set.is_only(SlotKinds::WHOLE_NUMBER)
     }
 
     pub fn is_float(self) -> bool {
-        self.type_set.is_only(TypeSet::FLOAT_NUMBER)
+        self.type_set.is_only(SlotKinds::FLOAT_NUMBER)
     }
 
     pub fn is_number(self) -> bool {
-        self.type_set.is_only(TypeSet::ANY_NUMBER)
+        self.type_set.is_only(SlotKinds::ANY_NUMBER)
     }
 
     pub fn is_boolean(self) -> bool {
-        self.type_set.is_only(TypeSet::BOOLEAN_VALUE)
+        self.type_set.is_only(SlotKinds::BOOLEAN_VALUE)
     }
 
     /// Whether it is surely a whole number from `low_value` to `high_value`.
@@ -153,7 +154,7 @@ impl SlotFact {
     /// so that a loop's counter doesn't take a pass for each turn.
     fn join_fact(self, other_fact: SlotFact) -> SlotFact {
         let type_set = self.type_set.join_set(other_fact.type_set);
-        let has_whole = |slot_fact: SlotFact| slot_fact.type_set.may_be(TypeSet::WHOLE_NUMBER);
+        let has_whole = |slot_fact: SlotFact| slot_fact.type_set.may_be(SlotKinds::WHOLE_NUMBER);
         let (low_value, high_value) = match (has_whole(self), has_whole(other_fact)) {
             (true, false) => (self.low_value, self.high_value),
             (false, true) => (other_fact.low_value, other_fact.high_value),
@@ -189,7 +190,7 @@ impl SlotFact {
 pub struct SlotTypes {
     /// What each slot can hold, in every block of the frame; empty when an
     /// instruction may write any slot.
-    slot_set_items: Vec<TypeSet>,
+    slot_set_items: Vec<SlotKinds>,
     /// For each instruction, where its slots' facts start in `fact_items`.
     fact_offsets: Vec<u32>,
     /// Before each instruction, the slots it reads or writes.
@@ -198,6 +199,9 @@ pub struct SlotTypes {
     /// instruction's index, in order ([`SlotTypes::is_wanted_float`]).
     float_divisions: Vec<usize>,
     live_slots: LiveSlots,
+    /// The slots a function may write while an instruction of the block
+    /// runs, a call or one that warns ([`list_outside_slots`]).
+    outside_slots: Vec<u32>,
 }
 
 impl SlotTypes {
@@ -218,6 +222,7 @@ impl SlotTypes {
         let mut slot_types = SlotTypes {
             live_slots: LiveSlots::find_live_slots(bytecode_program, block_index),
             slot_set_items,
+            outside_slots: list_outside_slots(bytecode_program, block_index).unwrap_or_default(),
             ..SlotTypes::default()
         };
         if !slot_types.slot_set_items.is_empty() {
@@ -227,11 +232,11 @@ impl SlotTypes {
     }
 
     /// What a slot can hold anywhere.
-    pub fn find_slot_set(&self, slot_index: u32) -> TypeSet {
+    pub fn find_slot_set(&self, slot_index: u32) -> SlotKinds {
         self.slot_set_items
             .get(slot_index as usize)
             .copied()
-            .unwrap_or(TypeSet::ANY_TYPE)
+            .unwrap_or(SlotKinds::ANY_TYPE)
     }
 
     /// What `slot_index` holds when the instruction starts, which reads or
@@ -419,7 +424,7 @@ impl SlotTypes {
             callee_rules,
             slot_facts,
         ) {
-            given_fact = Some(SlotFact::create_fact(TypeSet::FLOAT_NUMBER));
+            given_fact = Some(SlotFact::create_fact(SlotKinds::FLOAT_NUMBER));
         }
         let (compared_operator, left_operand, right_operand, jump_when) = match code_instruction {
             CodeInstruction::JumpIfLess {
@@ -523,6 +528,11 @@ impl SlotTypes {
                 };
             }
         }
+        for &slot_index in &self.outside_slots {
+            if let Some(slot_fact) = slot_facts.get_mut(slot_index as usize) {
+                *slot_fact = SlotFact::ANY_VALUE;
+            }
+        }
     }
 
     /// Whether an instruction divides two whole numbers for a function that
@@ -590,7 +600,7 @@ impl SlotTypes {
                 })
                 && (argument_slot..argument_slot + argument_count).all(|value_slot| {
                     self.find_slot_set(value_slot)
-                        .is_only(TypeSet::ANY_NUMBER.join_set(TypeSet::UNSET_SLOT))
+                        .is_only(SlotKinds::ANY_NUMBER.join_set(SlotKinds::UNSET_SLOT))
                 })
                 && !self.live_slots.is_live(reader_index + 1, target_slot);
         }
@@ -677,7 +687,11 @@ impl LiveSlots {
                     live_words[target_slot as usize / 64] &= !(1 << (target_slot % 64));
                 }
                 for read_slot in list_read_slots(bytecode_program, code_instruction) {
-                    live_words[read_slot as usize / 64] |= 1 << (read_slot % 64);
+                    // One of the script's own variables may be past this
+                    // frame's slots.
+                    if let Some(live_word) = live_words.get_mut(read_slot as usize / 64) {
+                        *live_word |= 1 << (read_slot % 64);
+                    }
                 }
                 let own_words =
                     &mut live_slots.word_items[instruction_index * word_count..][..word_count];
@@ -708,6 +722,19 @@ fn join_head(head_facts: &mut Option<Vec<SlotFact>>, slot_facts: &[SlotFact]) ->
     is_changed
 }
 
+/// The slots of the block's frame that a function may write through
+/// `$GLOBALS`; `None` when it may write any of them.
+fn list_outside_slots(bytecode_program: &BytecodeProgram, block_index: usize) -> Option<Vec<u32>> {
+    let frame_index = bytecode_program.block_items[block_index].frame_index;
+    if bytecode_program.frame_items[frame_index]
+        .function_index
+        .is_some()
+    {
+        return Some(Vec::new());
+    }
+    bytecode_program.outside_slot_items.clone()
+}
+
 /// What each slot of the block's frame can hold, from every instruction of
 /// the frame's blocks: the types each gives, for the types its operands
 /// can have, until nothing is added. Empty when one may write any slot.
@@ -715,7 +742,7 @@ fn find_slot_sets(
     bytecode_program: &BytecodeProgram,
     block_index: usize,
     callee_rules: &CalleeRules,
-) -> Vec<TypeSet> {
+) -> Vec<SlotKinds> {
     let frame_index = bytecode_program.block_items[block_index].frame_index;
     let frame_layout = &bytecode_program.frame_items[frame_index];
     let slot_count = frame_layout.slot_count as usize;
@@ -736,15 +763,23 @@ fn find_slot_sets(
                 if (is_function && slot_index < frame_layout.variable_count)
                     || slot_index >= own_start
                 {
-                    TypeSet::ANY_TYPE
+                    SlotKinds::ANY_TYPE
                 } else if slot_index < frame_layout.variable_count {
-                    TypeSet::UNSET_SLOT
+                    SlotKinds::UNSET_SLOT
                 } else {
-                    TypeSet::UNWRITTEN_SLOT
+                    SlotKinds::UNWRITTEN_SLOT
                 },
             )
         })
         .collect();
+    let Some(outside_slots) = list_outside_slots(bytecode_program, block_index) else {
+        return Vec::new();
+    };
+    for slot_index in outside_slots {
+        if let Some(slot_fact) = slot_facts.get_mut(slot_index as usize) {
+            slot_fact.type_set = SlotKinds::ANY_TYPE;
+        }
+    }
     let mut written_items: Vec<(usize, usize, Vec<u32>)> = Vec::new();
     for (other_index, code_block) in bytecode_program.block_items.iter().enumerate() {
         if code_block.frame_index != frame_index {
@@ -758,7 +793,7 @@ fn find_slot_sets(
             };
             // Moving a value out leaves another there.
             if let Some(moved_slot) = find_moved_slot(code_instruction) {
-                slot_facts[moved_slot as usize].type_set = TypeSet::ANY_TYPE;
+                slot_facts[moved_slot as usize].type_set = SlotKinds::ANY_TYPE;
             }
             if !written_slots.is_empty() {
                 written_items.push((other_index, instruction_index, written_slots));
@@ -803,9 +838,9 @@ fn find_slot_sets(
                     Some(given_fact)
                         if matches!(code_instruction, CodeInstruction::StepInto { .. }) =>
                     {
-                        given_fact.type_set.join_set(TypeSet::ANY_NUMBER)
+                        given_fact.type_set.join_set(SlotKinds::ANY_NUMBER)
                     }
-                    _ => TypeSet::ANY_TYPE,
+                    _ => SlotKinds::ANY_TYPE,
                 };
                 let joined_set = slot_fact.type_set.join_set(written_set);
                 is_changed |= joined_set != slot_fact.type_set;
@@ -842,10 +877,10 @@ fn read_operand(
                     SlotFact::create_float(float_value)
                 }
                 Some(ScriptConstant::BooleanValue(_)) => {
-                    SlotFact::create_fact(TypeSet::BOOLEAN_VALUE)
+                    SlotFact::create_fact(SlotKinds::BOOLEAN_VALUE)
                 }
                 Some(ScriptConstant::TextBytes(_) | ScriptConstant::ArrayItems(_)) => {
-                    SlotFact::create_fact(TypeSet::COUNTED_VALUE)
+                    SlotFact::create_fact(SlotKinds::COUNTED_VALUE)
                 }
                 _ => SlotFact::ANY_VALUE,
             }
@@ -884,7 +919,7 @@ fn find_given_fact(
         | CodeInstruction::CastValue {
             cast_kind: CastKind::BooleanValue,
             ..
-        } => SlotFact::create_fact(TypeSet::BOOLEAN_VALUE),
+        } => SlotFact::create_fact(SlotKinds::BOOLEAN_VALUE),
         CodeInstruction::CastValue {
             cast_kind,
             source_operand,
@@ -893,9 +928,9 @@ fn find_given_fact(
             let source_fact = read_fact(source_operand);
             match cast_kind {
                 CastKind::IntegerNumber if source_fact.is_whole() => source_fact,
-                CastKind::IntegerNumber => SlotFact::create_fact(TypeSet::WHOLE_NUMBER),
-                CastKind::FloatNumber => SlotFact::create_fact(TypeSet::FLOAT_NUMBER),
-                _ => SlotFact::create_fact(TypeSet::COUNTED_VALUE),
+                CastKind::IntegerNumber => SlotFact::create_fact(SlotKinds::WHOLE_NUMBER),
+                CastKind::FloatNumber => SlotFact::create_fact(SlotKinds::FLOAT_NUMBER),
+                _ => SlotFact::create_fact(SlotKinds::COUNTED_VALUE),
             }
         }
         CodeInstruction::RandomInto {
@@ -908,7 +943,7 @@ fn find_given_fact(
             if minimum_fact.is_whole() && maximum_fact.is_whole() {
                 minimum_fact.cover_both(maximum_fact)
             } else {
-                SlotFact::create_fact(TypeSet::WHOLE_NUMBER)
+                SlotFact::create_fact(SlotKinds::WHOLE_NUMBER)
             }
         }
         CodeInstruction::StepSlot {
@@ -927,13 +962,13 @@ fn find_given_fact(
         | CodeInstruction::StartArray { .. }
         | CodeInstruction::AddElement { .. }
         | CodeInstruction::SetPlace { .. }
-        | CodeInstruction::LoadPlacePath { .. } => SlotFact::create_fact(TypeSet::COUNTED_VALUE),
+        | CodeInstruction::LoadPlacePath { .. } => SlotFact::create_fact(SlotKinds::COUNTED_VALUE),
         // A small list may stay there, with no value in it.
         CodeInstruction::UnsetSlot {
             keeps_room: true, ..
-        } => SlotFact::create_fact(TypeSet::UNSET_SLOT.join_set(TypeSet::COUNTED_VALUE)),
-        CodeInstruction::UnsetSlot { .. } => SlotFact::create_fact(TypeSet::UNSET_SLOT),
-        CodeInstruction::SilenceStart { .. } => SlotFact::create_fact(TypeSet::WHOLE_NUMBER),
+        } => SlotFact::create_fact(SlotKinds::UNSET_SLOT.join_set(SlotKinds::COUNTED_VALUE)),
+        CodeInstruction::UnsetSlot { .. } => SlotFact::create_fact(SlotKinds::UNSET_SLOT),
+        CodeInstruction::SilenceStart { .. } => SlotFact::create_fact(SlotKinds::WHOLE_NUMBER),
         CodeInstruction::CallFound {
             argument_slot,
             argument_count,
@@ -941,12 +976,12 @@ fn find_given_fact(
         } => {
             let own_number = own_callee?;
             if (callee_rules.gives_float)(own_number) {
-                return Some(SlotFact::create_fact(TypeSet::FLOAT_NUMBER));
+                return Some(SlotFact::create_fact(SlotKinds::FLOAT_NUMBER));
             }
             let read_argument = |argument_index: u32| read_slot(argument_slot + argument_index);
             match (own_number, argument_count) {
                 (IS_NAN_FUNCTION | IS_INFINITE_FUNCTION | IS_FINITE_FUNCTION, _) => {
-                    SlotFact::create_fact(TypeSet::BOOLEAN_VALUE)
+                    SlotFact::create_fact(SlotKinds::BOOLEAN_VALUE)
                 }
                 (ABSOLUTE_FUNCTION, 1) => {
                     let argument_fact = read_argument(0)?;
@@ -958,9 +993,9 @@ fn find_given_fact(
                             high_value.max(-low_value),
                         )
                     } else if argument_fact.is_float() {
-                        SlotFact::create_fact(TypeSet::FLOAT_NUMBER)
+                        SlotFact::create_fact(SlotKinds::FLOAT_NUMBER)
                     } else {
-                        SlotFact::create_fact(TypeSet::ANY_NUMBER)
+                        SlotFact::create_fact(SlotKinds::ANY_NUMBER)
                     }
                 }
                 (DIVIDE_WHOLE_FUNCTION, 2) => {
@@ -969,7 +1004,7 @@ fn find_given_fact(
                         let largest_size = left_fact.high_value.max(-left_fact.low_value).max(0);
                         SlotFact::create_range(-largest_size, largest_size)
                     } else {
-                        SlotFact::create_fact(TypeSet::WHOLE_NUMBER)
+                        SlotFact::create_fact(SlotKinds::WHOLE_NUMBER)
                     }
                 }
                 (MERSENNE_RAND_FUNCTION, 2) => {
@@ -977,7 +1012,7 @@ fn find_given_fact(
                     if first_fact.is_whole() && second_fact.is_whole() {
                         first_fact.cover_both(second_fact)
                     } else {
-                        SlotFact::create_fact(TypeSet::WHOLE_NUMBER)
+                        SlotFact::create_fact(SlotKinds::WHOLE_NUMBER)
                     }
                 }
                 (LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION, 2) => {
@@ -991,14 +1026,14 @@ fn find_given_fact(
                 (
                     RAISE_FUNCTION | READ_BINARY_FUNCTION | READ_HEX_FUNCTION | READ_OCTAL_FUNCTION,
                     _,
-                ) => SlotFact::create_fact(TypeSet::ANY_NUMBER),
+                ) => SlotFact::create_fact(SlotKinds::ANY_NUMBER),
                 (
                     WRITE_BINARY_FUNCTION
                     | WRITE_HEX_FUNCTION
                     | WRITE_OCTAL_FUNCTION
                     | CONVERT_BASE_FUNCTION,
                     _,
-                ) => SlotFact::create_fact(TypeSet::COUNTED_VALUE),
+                ) => SlotFact::create_fact(SlotKinds::COUNTED_VALUE),
                 _ => return None,
             }
         }
@@ -1046,15 +1081,15 @@ fn find_arithmetic_fact(
         | ArithmeticOperator::PowerOperator => {
             // Two arrays added give an array.
             let may_be_array = arithmetic_operator == ArithmeticOperator::AddOperator
-                && left_fact.type_set.may_be(TypeSet::COUNTED_VALUE)
-                && right_fact.type_set.may_be(TypeSet::COUNTED_VALUE);
+                && left_fact.type_set.may_be(SlotKinds::COUNTED_VALUE)
+                && right_fact.type_set.may_be(SlotKinds::COUNTED_VALUE);
             // A float on either side gives one.
             SlotFact::create_fact(if may_be_array {
-                TypeSet::ANY_NUMBER.join_set(TypeSet::COUNTED_VALUE)
+                SlotKinds::ANY_NUMBER.join_set(SlotKinds::COUNTED_VALUE)
             } else if left_fact.is_float() || right_fact.is_float() {
-                TypeSet::FLOAT_NUMBER
+                SlotKinds::FLOAT_NUMBER
             } else {
-                TypeSet::ANY_NUMBER
+                SlotKinds::ANY_NUMBER
             })
         }
         ArithmeticOperator::ModuloOperator => {
@@ -1074,28 +1109,28 @@ fn find_arithmetic_fact(
                     },
                 )
             } else {
-                SlotFact::create_fact(TypeSet::WHOLE_NUMBER)
+                SlotFact::create_fact(SlotKinds::WHOLE_NUMBER)
             }
         }
         ArithmeticOperator::ShiftLeftOperator | ArithmeticOperator::ShiftRightOperator => {
-            SlotFact::create_fact(TypeSet::WHOLE_NUMBER)
+            SlotFact::create_fact(SlotKinds::WHOLE_NUMBER)
         }
         ArithmeticOperator::OrderOperator => SlotFact::create_range(-1, 1),
         ArithmeticOperator::LogicXorOperator => {
-            SlotFact::create_fact(TypeSet::BOOLEAN_VALUE.join_set(TypeSet::WHOLE_NUMBER))
+            SlotFact::create_fact(SlotKinds::BOOLEAN_VALUE.join_set(SlotKinds::WHOLE_NUMBER))
         }
         // Of two strings, byte by byte.
         ArithmeticOperator::BitAndOperator
         | ArithmeticOperator::BitOrOperator
         | ArithmeticOperator::BitXorOperator
         | ArithmeticOperator::BitNotOperator => {
-            let may_be_text = left_fact.type_set.may_be(TypeSet::COUNTED_VALUE)
+            let may_be_text = left_fact.type_set.may_be(SlotKinds::COUNTED_VALUE)
                 && (arithmetic_operator == ArithmeticOperator::BitNotOperator
-                    || right_fact.type_set.may_be(TypeSet::COUNTED_VALUE));
+                    || right_fact.type_set.may_be(SlotKinds::COUNTED_VALUE));
             SlotFact::create_fact(if may_be_text {
-                TypeSet::WHOLE_NUMBER.join_set(TypeSet::COUNTED_VALUE)
+                SlotKinds::WHOLE_NUMBER.join_set(SlotKinds::COUNTED_VALUE)
             } else {
-                TypeSet::WHOLE_NUMBER
+                SlotKinds::WHOLE_NUMBER
             })
         }
     }
@@ -1117,10 +1152,10 @@ fn find_step_fact(
         );
     }
     if variable_fact.is_float() {
-        return SlotFact::create_fact(TypeSet::FLOAT_NUMBER);
+        return SlotFact::create_fact(SlotKinds::FLOAT_NUMBER);
     }
     // `--` leaves `null`.
-    SlotFact::create_fact(variable_fact.type_set.join_set(TypeSet::ANY_NUMBER))
+    SlotFact::create_fact(variable_fact.type_set.join_set(SlotKinds::ANY_NUMBER))
 }
 
 /// Whether `left / right` of two whole numbers is the same number as the
@@ -1157,6 +1192,12 @@ fn find_target_slot(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::ReadConstant { target_slot, .. }
         | CodeInstruction::LoadPlacePath { target_slot, .. }
         | CodeInstruction::ReadByName { target_slot, .. }
+        | CodeInstruction::ReadGlobal { target_slot, .. }
+        | CodeInstruction::ListGlobals { target_slot }
+        | CodeInstruction::CompactSlot { target_slot, .. }
+        | CodeInstruction::UseScope { target_slot, .. }
+        | CodeInstruction::CheckType { target_slot, .. }
+        | CodeInstruction::ListArguments { target_slot, .. }
         | CodeInstruction::FindFunction { target_slot, .. }
         | CodeInstruction::CheckFunction { target_slot, .. }
         | CodeInstruction::CountArguments { target_slot, .. }
@@ -1197,6 +1238,11 @@ fn find_moved_slot(code_instruction: CodeInstruction) -> Option<u32> {
         }
         | CodeInstruction::PassArgument {
             argument_operand: source_operand,
+            is_moved: true,
+            ..
+        }
+        | CodeInstruction::CheckType {
+            source_operand,
             is_moved: true,
             ..
         } => source_operand,
@@ -1248,5 +1294,8 @@ fn is_path_end(code_instruction: CodeInstruction) -> bool {
             | CodeInstruction::ReturnValue { .. }
             | CodeInstruction::ReturnFromFile { .. }
             | CodeInstruction::StopUnmatched { .. }
+            | CodeInstruction::StopReturn { .. }
+            | CodeInstruction::StopName { .. }
+            | CodeInstruction::StopMissing { .. }
     )
 }

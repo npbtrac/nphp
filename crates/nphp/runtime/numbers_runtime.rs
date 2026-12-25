@@ -7,10 +7,14 @@
 //!
 //! The compiled code calls the functions scripts use most through entries
 //! of their own, and the others through [`nphp_call_number`]. The piece
-//! for names calls that one too: the program puts its address in `NUMBER_CALL_FIELD` when it starts.
+//! for names calls that one too: the program puts its address in
+//! `NUMBER_CALL_FIELD` when it starts.
 
 #![no_std]
 
+#[path = "../src/name_lists.rs"]
+#[allow(dead_code)]
+mod name_lists;
 #[path = "../src/native_layout.rs"]
 #[allow(dead_code)]
 mod native_layout;
@@ -20,6 +24,9 @@ mod text_heap;
 #[path = "../src/value_rules.rs"]
 #[allow(dead_code)]
 mod value_rules;
+#[path = "../src/value_types.rs"]
+#[allow(dead_code)]
+mod value_types;
 #[path = "../src/float_functions.rs"]
 mod float_functions;
 #[path = "../src/number_functions.rs"]
@@ -65,31 +72,27 @@ mod name_hasher;
 #[path = "value_cells.rs"]
 #[allow(dead_code)]
 mod value_cells;
+#[path = "number_cells.rs"]
+mod number_cells;
 #[path = "runtime_support.rs"]
 mod runtime_support;
 
 use native_layout::{
-    DATA_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, TEXT_TAG, UNSET_TAG,
+    CALL_RULE_ADDRESS, DATA_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, TEXT_TAG, UNSET_TAG,
 };
+use number_cells::{NumberPair, call_number, create_text_block, give_number, give_pair, give_quickly, give_text};
 use number_functions::{
     DIGIT_GROUP_SIZE, GivenNumber, NumberCall, count_shifted_digits, make_digit_group, call_number_function, call_quick_function, takes_random_number,
     convert_shown_value, write_digits,
 };
-use php_messages::NoticeList;
 use random_source::{RandomSource, measure_range};
 use text_heap::TextBlock;
 use value_cells::{
     ValueCell, append_frame_views, copy_cell, find_heap_state, find_stop_kind, keep_notices, read_tag,
     view_cell, write_failure, write_stop,
 };
+use value_types::CallRule;
 use value_rules::{FunctionFailure, NumberValue, ValueBuffer, ValueView, find_own_name};
-
-/// Two numbers given back at once, in rax and rdx.
-#[repr(C)]
-pub struct NumberPair {
-    first_number: u64,
-    second_number: u64,
-}
 
 /// A number function the script names, by its number: gives the value's
 /// payload and its tag (a string counted once more), or the length of a
@@ -248,6 +251,8 @@ unsafe fn call_known_number(
     let number_call = NumberCall {
         function_number,
         argument_count: argument_count as u32,
+        // The usual values need no conversion: [`call_number`] asks.
+        is_strict: false,
     };
     // The numbers with no seed are of the row the compiled code's are.
     let random_state = DATA_ADDRESS as *mut u64;
@@ -303,6 +308,7 @@ unsafe fn give_shifted_digits(
         NumberCall {
             function_number,
             argument_count: argument_count as u32,
+            is_strict: false,
         },
         // Safety: a function reads only the values it got.
         |argument_index| unsafe { view_cell(argument_cells.add(argument_index as usize)) },
@@ -363,9 +369,7 @@ unsafe fn write_shifted_text<const BASE_SHIFT: u32>(
     }
     // Whole groups: a block's room after its header is so many times 8
     // bytes.
-    const _: () = assert!(
-        text_heap::SMALLEST_CLASS_SIZE % 8 == 0 && text_heap::TEXT_HEADER_SIZE % 8 == 0
-    );
+    const _: () = assert!(text_heap::TEXT_HEADER_SIZE.is_multiple_of(8));
     // Safety: a block with room for the digits, used by nothing else.
     let text_bytes = unsafe { text_heap::find_text_bytes(text_block) };
     for group_index in 0..digit_count.div_ceil(DIGIT_GROUP_SIZE) {
@@ -379,181 +383,4 @@ unsafe fn write_shifted_text<const BASE_SHIFT: u32>(
         }
     }
     Some(give_pair(text_block as u64, TEXT_TAG))
-}
-
-/// What a function gave ([`GivenNumber`]), for the compiled code.
-///
-/// # Safety
-/// `argument_cells` are the call's.
-#[inline(always)]
-unsafe fn give_quickly(given_number: GivenNumber, argument_cells: *const ValueCell) -> NumberPair {
-    match given_number {
-        GivenNumber::NullValue => give_pair(0, NULL_TAG),
-        GivenNumber::BooleanValue(boolean_value) => {
-            give_pair(0, FALSE_TAG + u8::from(boolean_value))
-        }
-        GivenNumber::NumberValue(number_value) => give_number(number_value),
-        GivenNumber::ArgumentValue(argument_index) => {
-            // Safety: one of the call's cells.
-            unsafe { give_shared(argument_cells.wrapping_add(argument_index as usize)) }
-        }
-        GivenNumber::ElementValue(place_index) => {
-            // Safety: the call's first cell, an array's.
-            let ValueView::ArrayItems(array_view) = (unsafe { view_cell(argument_cells) }) else {
-                unreachable!("an element is an array's");
-            };
-            match array_view.find_place_value(place_index as usize) {
-                // Safety: a value's cell, in an array that lives.
-                Some(item_value) => unsafe { give_shared(item_value.find_cell()) },
-                None => give_pair(0, NULL_TAG),
-            }
-        }
-        GivenNumber::NumberDigits(digit_number, base_number) => {
-            write_digits(digit_number, base_number, |digit_bytes| {
-                give_text(digit_bytes.len() as u64, |text_bytes| {
-                    text_bytes.copy_from_slice(digit_bytes);
-                    true
-                })
-            })
-        }
-        GivenNumber::SecureBytes(byte_count) => {
-            give_text(byte_count, seeded_source::fill_secure_bytes)
-        }
-    }
-}
-
-/// A cell's value, which has one use more from now on.
-///
-/// # Safety
-/// The cell has a value, which lives.
-#[inline(always)]
-unsafe fn give_shared(given_cell: *const ValueCell) -> NumberPair {
-    let cell_tag = read_tag(given_cell);
-    // Safety: the caller's promise.
-    unsafe {
-        if cell_tag >= TEXT_TAG {
-            let mut shared_cell = ValueCell {
-                cell_payload: 0,
-                cell_tag: u64::from(UNSET_TAG),
-            };
-            copy_cell(&mut shared_cell, given_cell);
-        }
-        give_pair((*given_cell).cell_payload, cell_tag)
-    }
-}
-
-/// A new string of `text_length` bytes, which `write_text` writes, or the
-/// error of having no memory for it.
-#[inline(always)]
-fn give_text(text_length: u64, write_text: impl FnOnce(&mut [u8]) -> bool) -> NumberPair {
-    let text_block = create_text_block(text_length, write_text);
-    if text_block.is_null() {
-        let message_length = write_failure(script_memory::find_text_failure());
-        return give_pair(message_length, FAILED_CALL_TAG);
-    }
-    give_pair(text_block as u64, TEXT_TAG)
-}
-
-#[inline(always)]
-fn give_number(number_value: NumberValue) -> NumberPair {
-    match number_value {
-        NumberValue::IntegerNumber(integer_value) => give_pair(integer_value as u64, INTEGER_TAG),
-        NumberValue::FloatNumber(float_value) => give_pair(float_value.to_bits(), FLOAT_TAG),
-    }
-}
-
-#[inline(always)]
-fn give_pair(cell_payload: u64, cell_tag: u8) -> NumberPair {
-    NumberPair {
-        first_number: cell_payload,
-        second_number: u64::from(cell_tag),
-    }
-}
-
-/// The call of any number function: PHP's warnings wait for the compiled
-/// code to print them, and an error's message has the call's frame.
-///
-/// # Safety
-/// As [`nphp_call_number`]'s.
-#[inline(never)]
-unsafe fn call_number(number_call: NumberCall, argument_cells: *const ValueCell) -> NumberPair {
-    let read_argument = |argument_index: u32| {
-        // Safety: a function reads only the values it got.
-        unsafe { view_cell(argument_cells.add(argument_index as usize)) }
-    };
-    let notice_list = NoticeList::default();
-    // The numbers with no seed are of the row the compiled code's are.
-    let random_state = DATA_ADDRESS as *mut u64;
-    // Safety: the first field of the program's memory.
-    let mut random_source = RandomSource::create_from_seed(unsafe { *random_state });
-    let given_result =
-        call_number_function(number_call, read_argument, &mut random_source, &notice_list);
-    // Safety: as above.
-    unsafe { *random_state = random_source.find_state() };
-    keep_notices(&notice_list);
-    match given_result {
-        // Safety: as this function's contract.
-        Ok(given_number) => unsafe { give_quickly(given_number, argument_cells) },
-        Err(function_failure) => {
-            let message_length = write_call_failure(number_call, function_failure, read_argument);
-            give_pair(message_length, FAILED_CALL_TAG)
-        }
-    }
-}
-
-/// An error's message, with the frame of the call that gives it; its
-/// length.
-#[cold]
-#[inline(never)]
-fn write_call_failure<'cell>(
-    number_call: NumberCall,
-    function_failure: FunctionFailure<'static>,
-    read_argument: impl Fn(u32) -> ValueView<'cell>,
-) -> u64 {
-    let message_length = write_stop(
-        find_stop_kind(function_failure.find_thrown_class()),
-        |message_writer| function_failure.write_message(message_writer),
-    );
-    let mut value_buffer = ValueBuffer::default();
-    let shown_first = convert_shown_value(
-        number_call.function_number,
-        &function_failure,
-        || read_argument(0),
-        &mut value_buffer,
-    );
-    append_frame_views(
-        message_length,
-        find_own_name(number_call.function_number).unwrap_or("?"),
-        (0..number_call.argument_count).map(|argument_index| match shown_first {
-            Some(shown_view) if argument_index == 0 => shown_view,
-            _ => read_argument(argument_index),
-        }),
-    )
-}
-
-/// A new string of `text_length` bytes, which `write_text` writes; null
-/// when there is no memory, or nothing to write.
-#[inline(always)]
-fn create_text_block(
-    text_length: u64,
-    write_text: impl FnOnce(&mut [u8]) -> bool,
-) -> *mut TextBlock {
-    // Safety: the program's only heap state.
-    let text_block = unsafe { text_heap::allocate_text(find_heap_state(), text_length) };
-    if text_block.is_null() {
-        return text_block;
-    }
-    // Safety: a new block of `text_length` bytes, used by nothing else.
-    let is_written = write_text(unsafe {
-        core::slice::from_raw_parts_mut(
-            text_heap::find_text_bytes(text_block),
-            text_length as usize,
-        )
-    });
-    if !is_written {
-        // Safety: the block's only use.
-        unsafe { text_heap::release_text(find_heap_state(), text_block) };
-        return core::ptr::null_mut();
-    }
-    text_block
 }

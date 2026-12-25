@@ -26,10 +26,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use crate::array_blocks::ArrayKey;
+use crate::name_lists;
 use crate::path_store::FolderStore;
+use crate::php_messages::NoticeList;
 use crate::php_messages::{E_DEPRECATED, E_WARNING};
 use crate::scope_names::ScopeNames;
-use crate::script_bytecode::{find_refused_key, find_refused_spread};
+use crate::script_bytecode::{
+    find_refused_key, find_refused_spread, fold_written_value, view_constant,
+};
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
     ArgumentName, ArrayElement, AssignTarget, CombineOperator, ConditionBranch, FixedKind,
@@ -43,10 +48,12 @@ use crate::source_lexer::{
 };
 use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, NameFilter, OwnDefault,
-    PHP_FUNCTION_NAMES, StepDirection, ValueView, find_own_parameters, has_php_function,
+    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GLOBALS_NAME, NameFilter,
+    OwnDefault, ScopeUse, StepDirection, ValueBuffer, ValueView, check_special_name,
+    find_own_parameters, find_text_key, find_type_name, format_value, has_php_function,
     is_php_constant,
 };
+use crate::value_types::TypeSet;
 
 /// How deep expressions, loops and includes may nest.
 pub const MAX_NESTING_DEPTH: u32 = 1000;
@@ -189,7 +196,7 @@ pub fn is_php_bit_function(lower_name: &[u8], name_bit: usize) -> bool {
 }
 
 /// Says at once, for most names, that PHP has no function of that name.
-static PHP_FUNCTION_FILTER: NameFilter = NameFilter::create_filter(PHP_FUNCTION_NAMES);
+static PHP_FUNCTION_FILTER: NameFilter = NameFilter::create_filter(name_lists::FUNCTION_NAMES);
 
 /// The variables of one scope: the script's own, or a function's.
 #[derive(Default)]
@@ -283,6 +290,18 @@ struct ProgramReader {
     /// Whether the code's top scope can reach any of its variables: by
     /// name, or by code that arrives while it runs.
     reaches_any_variable: bool,
+    /// The names `$GLOBALS['name']` has written in the script, in order,
+    /// and the place of each.
+    global_name_items: Vec<String>,
+    global_index_map: NameMap<String, usize>,
+    uses_globals: bool,
+    /// Whether an element of a variable found by name is written, in the
+    /// array that is in the variable.
+    changes_named_items: bool,
+    /// Which of them `unset($GLOBALS['name'])` names, and whether one
+    /// names any variable.
+    unset_global_items: Vec<usize>,
+    unsets_any_global: bool,
 }
 
 impl ProgramReader {
@@ -339,6 +358,26 @@ impl ProgramReader {
             self.function_items[start_index].is_called |= self.function_items[name_index].is_called;
         }
         let mut script_scope = self.scope_items.swap_remove(0);
+        // Variables only `$GLOBALS` names come after the script's own.
+        let global_slot_items: Vec<u32> = self
+            .global_name_items
+            .iter()
+            .map(|global_name| {
+                let script_names = &mut script_scope.variable_names;
+                script_names
+                    .find_slot(global_name)
+                    .unwrap_or_else(|| script_names.add_name(global_name)) as u32
+            })
+            .collect();
+        // One at a time: they are few, and gathering a set at once takes
+        // the library's sort, which every program with `eval` would carry.
+        for &global_index in &self.unset_global_items {
+            script_scope
+                .unset_scope
+                .outside_slots
+                .insert(global_slot_items[global_index] as usize);
+        }
+        script_scope.unset_scope.reaches_outside = self.unsets_any_global;
         Ok(ScriptProgram {
             file_items: self
                 .file_items
@@ -350,6 +389,10 @@ impl ProgramReader {
             finds_variables_by_name: script_scope.finds_variables_by_name,
             unset_scope: script_scope.unset_scope,
             uses_eval,
+            global_slot_items,
+            uses_globals: self.uses_globals,
+            changes_named_items: self.changes_named_items,
+            is_arriving_code: self.is_eval_code,
             shared_slot_items: (self.is_eval_code && !self.reaches_any_variable).then(|| {
                 (0..self.shared_variable_count as u32)
                     .filter(|&slot_index| self.named_shared_items[slot_index as usize])
@@ -452,18 +495,22 @@ impl ProgramReader {
             last_match: (0, 0),
             is_at_start: true,
             declared_function_items: Vec::new(),
+            is_strict: false,
+            returned_type: None,
             notice_items,
             program_reader: self,
         };
         let statement_list = file_parser.parse_statement_list(ListEnd::FileEnd)?;
         file_parser.check_labels()?;
         let declared_function_items = file_parser.declared_function_items;
+        let is_strict = file_parser.is_strict;
         let notice_items = file_parser.notice_items;
         self.reading_path_items.pop();
         self.file_items[file_index] = Some(ScriptFile {
             file_name: file_name.to_string(),
             file_path: file_path.to_string(),
             canonical_path,
+            is_strict,
             statement_list,
             frame_function,
             declared_function_items,
@@ -491,6 +538,54 @@ impl ProgramReader {
             .last_mut()
             .expect("the script's scope is always there")
             .finds_variables_by_name = true;
+    }
+
+    /// The name of a variable of the script's own, in `$GLOBALS[<name>]`:
+    /// one written in the script is a slot of that scope, known when the
+    /// program is read. Any other is found by its name when the code runs,
+    /// as all are in code that arrives while the script runs.
+    fn create_global_name(&mut self, name_value: ScriptExpression) -> ScriptExpression {
+        self.uses_globals = true;
+        let mut global_index = None;
+        if !self.is_eval_code {
+            if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) =
+                &name_value
+                && let Ok(global_name) = core::str::from_utf8(name_bytes)
+                && global_name != "this"
+                && check_special_name(name_bytes, true).is_ok()
+            {
+                let name_count = self.global_name_items.len();
+                let found_index = *self
+                    .global_index_map
+                    .entry(global_name.to_string())
+                    .or_insert(name_count);
+                if found_index == name_count {
+                    self.global_name_items.push(global_name.to_string());
+                }
+                global_index = Some(found_index);
+            } else {
+                self.scope_items[0].finds_variables_by_name = true;
+            }
+        }
+        ScriptExpression::GlobalName {
+            name_value: Box::new(name_value),
+            global_index,
+        }
+    }
+
+    /// `$GLOBALS` with no key: all the script's own variables, by name.
+    fn create_globals_list(&mut self, line_number: u32) -> ScriptExpression {
+        self.uses_globals = true;
+        self.scope_items[0].finds_variables_by_name = true;
+        ScriptExpression::ListGlobals { line_number }
+    }
+
+    /// `unset($GLOBALS[<name>])` with this name.
+    fn mark_global_unset(&mut self, global_index: Option<usize>) {
+        match global_index {
+            Some(global_index) => self.unset_global_items.push(global_index),
+            None => self.unsets_any_global = true,
+        }
     }
 
     /// Code in the scope being read can take any variable's value away.
@@ -558,6 +653,201 @@ struct ControlScope {
     jump_items: Vec<LabelJump>,
 }
 
+/// The parameters of a function, as its declaration gives them.
+#[derive(Default)]
+struct ParameterList {
+    parameter_names: Vec<String>,
+    /// None when there is a mistake.
+    parameter_items: Vec<FunctionParameter>,
+    /// The line of the last name when it is `...$rest`, which is no
+    /// parameter.
+    rest_line: Option<u32>,
+    /// What PHP stops for, which it looks at after the type of what the
+    /// function returns.
+    first_mistake: Option<ScriptError>,
+}
+
+/// A default value as its parameter gives it.
+struct WrittenDefault {
+    default_value: ScriptExpression,
+    /// Whether it reads a constant by its name (`PHP_INT_MAX`), which PHP
+    /// does when a call takes the value.
+    reads_constant: bool,
+    /// The parameter's line for PHP from there on: that of the last
+    /// constant it reads by its name, else the parameter's own.
+    line_number: u32,
+}
+
+/// A parameter, before those after it say whether each call must give it
+/// a value.
+struct WrittenParameter {
+    function_parameter: FunctionParameter,
+    /// Whether its type takes `null` only since it is its default value.
+    takes_null_silently: bool,
+}
+
+impl WrittenParameter {
+    /// The parameter, or PHP's words for what is wrong with its type or
+    /// with its default value.
+    fn create_parameter(
+        parameter_name: &str,
+        written_type: Option<WrittenType>,
+        written_default: Option<WrittenDefault>,
+        line_number: u32,
+    ) -> Result<WrittenParameter, String> {
+        let (default_value, reads_constant) = match written_default {
+            Some(WrittenDefault {
+                default_value,
+                reads_constant,
+                ..
+            }) => (Some(default_value), reads_constant),
+            None => (None, false),
+        };
+        let mut function_parameter = FunctionParameter {
+            default_value,
+            declared_type: None,
+            line_number,
+        };
+        let Some(written_type) = written_type else {
+            return Ok(WrittenParameter {
+                function_parameter,
+                takes_null_silently: false,
+            });
+        };
+        let default_constant = function_parameter
+            .default_value
+            .as_ref()
+            .and_then(fold_written_value);
+        let had_null = written_type.takes_null();
+        let has_null_default = matches!(default_constant, Some(ScriptConstant::NullValue));
+        let type_set = written_type.settle_type(has_null_default)?;
+        let standalone_name = [(TypeSet::VOID_TYPE, "void"), (TypeSet::NEVER_TYPE, "never")]
+            .into_iter()
+            .find(|&(standalone_type, _)| type_set == standalone_type);
+        if let Some((_, type_name)) = standalone_name {
+            return Err(format!("{type_name} cannot be used as a parameter type"));
+        }
+        if let Some(default_constant) = default_constant {
+            let default_view = view_constant(&default_constant);
+            if !type_set.has_types(TypeSet::find_value_type(default_view)) {
+                if reads_constant {
+                    // Known when a call takes it, for PHP: a whole number
+                    // is made a float there too, after the checks of the
+                    // parameters before it.
+                    function_parameter.declared_type = Some(type_set);
+                    return Ok(WrittenParameter {
+                        function_parameter,
+                        takes_null_silently: false,
+                    });
+                }
+                let (ValueView::IntegerNumber(integer_value), true) =
+                    (default_view, type_set.has_types(TypeSet::FLOAT_TYPE))
+                else {
+                    let mut type_text = String::new();
+                    let _ = type_set.write_text(&mut type_text);
+                    return Err(format!(
+                        "Cannot use {} as default value for parameter ${parameter_name} of type {type_text}",
+                        find_type_name(default_view),
+                    ));
+                };
+                function_parameter.default_value = Some(ScriptExpression::ConstantValue(
+                    ScriptConstant::FloatNumber(integer_value as f64),
+                ));
+            }
+        }
+        function_parameter.declared_type = Some(type_set);
+        Ok(WrittenParameter {
+            function_parameter,
+            takes_null_silently: has_null_default && !had_null,
+        })
+    }
+}
+
+/// A type as a declaration writes it.
+#[derive(Default)]
+struct WrittenType {
+    /// The types it names, joined.
+    type_set: TypeSet,
+    /// Whether it starts with `?`.
+    is_nullable: bool,
+    /// How many types it names.
+    type_count: usize,
+    /// PHP's words for the first thing wrong with it.
+    first_mistake: Option<String>,
+}
+
+impl WrittenType {
+    /// Joins one more type to those before it.
+    fn add_type(&mut self, added_type: TypeSet) {
+        self.type_count += 1;
+        let shared_types = self.type_set.find_shared_types(added_type);
+        let joined_types = self.type_set.join_types(added_type);
+        if self.type_count > 1 && [self.type_set, added_type].contains(&TypeSet::WRITTEN_MIXED_TYPE)
+        {
+            self.keep_mistake(String::from(
+                "Type mixed can only be used as a standalone type",
+            ));
+        } else if !shared_types.is_empty_set() {
+            // PHP names the `array` of `iterable` alone.
+            let named_types = if shared_types == TypeSet::ITERABLE_TYPE {
+                TypeSet::ARRAY_TYPE
+            } else {
+                shared_types
+            };
+            let mut type_text = String::new();
+            let _ = named_types.write_text(&mut type_text);
+            self.keep_mistake(format!("Duplicate type {type_text} is redundant"));
+        } else if self.type_count > 1
+            && joined_types.has_types(TypeSet::BOOLEAN_TYPE)
+            && added_type != TypeSet::BOOLEAN_TYPE
+            && !self.type_set.has_types(TypeSet::BOOLEAN_TYPE)
+        {
+            self.keep_mistake(String::from(
+                "Type contains both true and false, bool must be used instead",
+            ));
+        }
+        self.type_set = joined_types;
+    }
+
+    fn keep_mistake(&mut self, mistake_text: String) {
+        self.first_mistake.get_or_insert(mistake_text);
+    }
+
+    /// Whether it says that it takes `null`.
+    fn takes_null(&self) -> bool {
+        self.is_nullable || self.type_set.has_types(TypeSet::NULL_TYPE)
+    }
+
+    /// The types it takes, or PHP's words for what is wrong with it.
+    /// `has_null_default`: `null` is the default value of its parameter,
+    /// which it takes too.
+    fn settle_type(self, has_null_default: bool) -> Result<TypeSet, String> {
+        if let Some(first_mistake) = self.first_mistake {
+            return Err(first_mistake);
+        }
+        if self.is_nullable && self.type_set == TypeSet::WRITTEN_MIXED_TYPE {
+            return Err(String::from(
+                "Type mixed cannot be marked as nullable since mixed already includes null",
+            ));
+        }
+        if self.is_nullable && self.type_set == TypeSet::NULL_TYPE {
+            return Err(String::from("null cannot be marked as nullable"));
+        }
+        let mut type_set = self.type_set;
+        if self.is_nullable || has_null_default {
+            type_set = type_set.join_types(TypeSet::NULL_TYPE);
+        }
+        for (standalone_type, type_name) in
+            [(TypeSet::VOID_TYPE, "Void"), (TypeSet::NEVER_TYPE, "never")]
+        {
+            if type_set.has_types(standalone_type) && type_set != standalone_type {
+                return Err(format!("{type_name} can only be used as a standalone type"));
+            }
+        }
+        Ok(type_set)
+    }
+}
+
 /// Where a list of statements ends.
 #[derive(Clone, Copy)]
 enum ListEnd {
@@ -604,6 +894,10 @@ struct FileParser<'reader> {
     is_at_start: bool,
     /// The functions the file declares, with their lines.
     declared_function_items: Vec<(usize, u32)>,
+    /// Whether the file has `declare(strict_types=1)`.
+    is_strict: bool,
+    /// The type of what the function being read returns, if it has one.
+    returned_type: Option<TypeSet>,
     /// What PHP warns about in how the file is written, so far.
     notice_items: Vec<SourceNotice>,
     program_reader: &'reader mut ProgramReader,
@@ -991,11 +1285,26 @@ impl<'reader> FileParser<'reader> {
         }
     }
 
+    /// [`Self::create_assign_target`], which notes that the scope changes an
+    /// array or a string in place.
+    fn create_changed_target(
+        &mut self,
+        primary_value: ScriptExpression,
+        key_items: Vec<OffsetKey>,
+    ) -> Result<(AssignTarget, u32), (ScriptExpression, Vec<OffsetKey>)> {
+        let changed_target = self.create_assign_target(primary_value, key_items);
+        if let Ok((AssignTarget::TextOffset { .. }, _)) = changed_target {
+            self.program_reader.find_unset_scope().changes_in_place = true;
+        }
+        changed_target
+    }
+
     /// After `unset`: `(<variable>, <variable>)`, as one statement each.
     fn parse_unset(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
         self.expect_mark(mark!("("))?;
         let mut statement_list = Vec::new();
         loop {
+            self.refuse_globals_append("Cannot use [] for unsetting")?;
             let (assign_target, line_number) = self.parse_unset_target()?;
             match &assign_target {
                 AssignTarget::VariableSlot(variable_slot) => {
@@ -1004,7 +1313,12 @@ impl<'reader> FileParser<'reader> {
                         .slot_items
                         .insert(*variable_slot);
                 }
-                AssignTarget::NamedVariable { .. } => self.program_reader.mark_any_unset(),
+                AssignTarget::NamedVariable { name_value, .. } => match **name_value {
+                    ScriptExpression::GlobalName { global_index, .. } => {
+                        self.program_reader.mark_global_unset(global_index);
+                    }
+                    _ => self.program_reader.mark_any_unset(),
+                },
                 // The variable itself stays.
                 AssignTarget::TextOffset { .. } | AssignTarget::ElementList { .. } => {}
             }
@@ -1074,28 +1388,58 @@ impl<'reader> FileParser<'reader> {
         {
             return Err(refuse_target(self, "Cannot unset $this"));
         }
-        create_assign_target(primary_value, key_items).map_err(|(written_value, key_items)| {
-            let is_call = matches!(
-                written_value,
-                ScriptExpression::CallFunction { .. }
-                    | ScriptExpression::CallByName { .. }
-                    | ScriptExpression::NamedCall(_)
-            );
-            match (is_call, key_items.is_empty()) {
-                (true, true) => {
-                    refuse_target(self, "Can't use function return value in write context")
+        self.refuse_whole_globals(&primary_value, start_token.line_number)?;
+        self.create_changed_target(primary_value, key_items)
+            .map_err(|(written_value, key_items)| {
+                let is_call = matches!(
+                    written_value,
+                    ScriptExpression::CallFunction { .. }
+                        | ScriptExpression::CallByName { .. }
+                        | ScriptExpression::NamedCall(_)
+                );
+                match (is_call, key_items.is_empty()) {
+                    (true, true) => {
+                        refuse_target(self, "Can't use function return value in write context")
+                    }
+                    (true, false) => self.create_error(
+                        ErrorKind::NotSupported,
+                        "unset of an offset of what a call gives".to_string(),
+                        start_token.line_number,
+                    ),
+                    (false, true) => self.create_unexpected_error(start_token, "a variable"),
+                    (false, false) => {
+                        refuse_target(self, "Cannot use temporary expression in write context")
+                    }
                 }
-                (true, false) => self.create_error(
-                    ErrorKind::NotSupported,
-                    "unset of an offset of what a call gives".to_string(),
-                    start_token.line_number,
-                ),
-                (false, true) => self.create_unexpected_error(start_token, "a variable"),
-                (false, false) => {
-                    refuse_target(self, "Cannot use temporary expression in write context")
-                }
-            }
-        })
+            })
+    }
+
+    /// PHP's error for `$GLOBALS[]` as all that `isset`, `empty` or
+    /// `unset` is given; anywhere else it is [`Self::parse_globals`]'s.
+    fn refuse_globals_append(&self, error_message: &str) -> Result<(), ScriptError> {
+        let mut next_tokens = self.token_items[self.token_offset..]
+            .iter()
+            .skip_while(|source_token| source_token.is_mark(mark!("(")));
+        let is_globals_append = next_tokens.next().is_some_and(|source_token| {
+            matches!(&source_token.token_kind, TokenKind::VariableName(variable_name)
+                if is_globals_name(variable_name))
+        }) && next_tokens
+            .next()
+            .is_some_and(|source_token| source_token.is_mark(mark!("[")))
+            && next_tokens
+                .next()
+                .is_some_and(|source_token| source_token.is_mark(mark!("]")))
+            && next_tokens.next().is_some_and(|source_token| {
+                source_token.is_mark(mark!(")")) || source_token.is_mark(mark!(","))
+            });
+        if !is_globals_append {
+            return Ok(());
+        }
+        Err(self.create_error(
+            ErrorKind::DeclarationMistake,
+            error_message.to_string(),
+            self.peek_token().line_number,
+        ))
     }
 
     /// After `isset`: `(<variable>, <variable>)`.
@@ -1105,8 +1449,12 @@ impl<'reader> FileParser<'reader> {
         let mut checked_items = Vec::new();
         loop {
             let line_number = self.peek_token().line_number;
-            let checked_value = self.parse_expression()?;
-            if !matches!(
+            self.refuse_globals_append("Cannot use [] for reading")?;
+            let mut checked_value = self.parse_expression()?;
+            if matches!(checked_value, ScriptExpression::ListGlobals { .. }) {
+                // It is always there.
+                checked_value = ScriptExpression::ConstantValue(ScriptConstant::BooleanValue(true));
+            } else if !matches!(
                 checked_value,
                 ScriptExpression::VariableRead { .. }
                     | ScriptExpression::VariableByName { .. }
@@ -1134,6 +1482,7 @@ impl<'reader> FileParser<'reader> {
     /// After `empty`: `(<value>)`.
     fn parse_empty(&mut self) -> Result<ScriptExpression, ScriptError> {
         self.expect_mark(mark!("("))?;
+        self.refuse_globals_append("Cannot use [] for reading")?;
         let checked_value = self.parse_expression()?;
         self.expect_mark(mark!(")"))?;
         Ok(ScriptExpression::CheckEmpty(Box::new(checked_value)))
@@ -1182,11 +1531,49 @@ impl<'reader> FileParser<'reader> {
         };
         // PHP names the line of the value's last token.
         let line_number = self.token_items[self.token_offset.saturating_sub(1)].line_number;
+        self.check_returned_type(return_value.as_ref(), line_number)?;
         self.expect_statement_end()?;
         Ok(ScriptStatement::ReturnValue {
             return_value,
             line_number,
         })
+    }
+
+    /// Whether a `return` with this value, or with none, may be in the
+    /// function being read, by the type of what it returns.
+    fn check_returned_type(
+        &self,
+        return_value: Option<&ScriptExpression>,
+        line_number: u32,
+    ) -> Result<(), ScriptError> {
+        let Some(returned_type) = self.returned_type else {
+            return Ok(());
+        };
+        let error_message = match return_value {
+            _ if returned_type == TypeSet::NEVER_TYPE => {
+                "A never-returning function must not return"
+            }
+            Some(ScriptExpression::ConstantValue(ScriptConstant::NullValue))
+                if returned_type == TypeSet::VOID_TYPE =>
+            {
+                "A void function must not return a value (did you mean \"return;\" instead of \"return null;\"?)"
+            }
+            Some(_) if returned_type == TypeSet::VOID_TYPE => {
+                "A void function must not return a value"
+            }
+            None if returned_type.has_types(TypeSet::NULL_TYPE) => {
+                "A function with return type must return a value (did you mean \"return null;\" instead of \"return;\"?)"
+            }
+            None if returned_type != TypeSet::VOID_TYPE => {
+                "A function with return type must return a value"
+            }
+            _ => return Ok(()),
+        };
+        Err(self.create_error(
+            ErrorKind::DeclarationMistake,
+            error_message.to_string(),
+            line_number,
+        ))
     }
 
     /// `;` or `?>`, which ends a statement too.
@@ -1696,6 +2083,7 @@ impl<'reader> FileParser<'reader> {
         {
             return Err(refuse_target(self, "Cannot re-assign $this"));
         }
+        self.refuse_whole_globals(&primary_value, start_token.line_number)?;
         if self.is_mark_next(mark!("(")) {
             self.parse_argument_list()?;
             return Err(refuse_target(
@@ -1703,7 +2091,7 @@ impl<'reader> FileParser<'reader> {
                 "Can't use function return value in write context",
             ));
         }
-        match create_assign_target(primary_value, key_items) {
+        match self.create_changed_target(primary_value, key_items) {
             Ok((assign_target, _)) => Ok(assign_target),
             Err((
                 ScriptExpression::CallFunction { .. } | ScriptExpression::CallByName { .. },
@@ -2147,7 +2535,7 @@ impl<'reader> FileParser<'reader> {
     }
 
     /// After `declare`: `(strict_types=1);`, which may only come first
-    /// (`may_come`). What it changes comes with types (epic 19).
+    /// (`may_come`).
     fn parse_declare(&mut self, may_come: bool) -> Result<(), ScriptError> {
         self.expect_mark(mark!("("))?;
         let line_number = self.peek_token().line_number;
@@ -2186,7 +2574,12 @@ impl<'reader> FileParser<'reader> {
                 _ if !may_come => {
                     Some("strict_types declaration must be the very first statement in the script")
                 }
-                ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(0 | 1)) => None,
+                ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(
+                    strict_number @ (0 | 1),
+                )) => {
+                    self.is_strict = strict_number == 1;
+                    None
+                }
                 ScriptExpression::ConstantValue(_) => {
                     Some("strict_types declaration must have 0 or 1 as its value")
                 }
@@ -2292,6 +2685,7 @@ impl<'reader> FileParser<'reader> {
                         left_value: left_side,
                         right_value: right_side,
                         line_number,
+                        keeps_sides: false,
                     }),
                     right_value: Box::new(ScriptExpression::ConstantValue(
                         ScriptConstant::IntegerNumber(1),
@@ -2460,6 +2854,7 @@ impl<'reader> FileParser<'reader> {
                         left_value: Box::new(left_value),
                         right_value: Box::new(right_value),
                         line_number: operator_line,
+                        keeps_sides: false,
                     }
                 }
                 BinaryOperator::JoinMark => join_place_text(left_value, right_value, operator_line),
@@ -2548,7 +2943,7 @@ impl<'reader> FileParser<'reader> {
         }
         let source_token = &self.token_items[self.token_offset];
         let plain_value = match &source_token.token_kind {
-            TokenKind::VariableName(variable_name) => {
+            TokenKind::VariableName(variable_name) if !is_globals_name(variable_name) => {
                 let line_number = source_token.line_number;
                 let variable_slot = self.program_reader.find_variable_slot(variable_name);
                 ScriptExpression::VariableRead {
@@ -2618,6 +3013,7 @@ impl<'reader> FileParser<'reader> {
                 ScriptConstant::IntegerNumber(right_number),
             )),
             line_number: sign_line,
+            keeps_sides: false,
         })
     }
 
@@ -2640,6 +3036,7 @@ impl<'reader> FileParser<'reader> {
             left_value: Box::new(base_value),
             right_value: Box::new(exponent_value),
             line_number: power_line,
+            keeps_sides: false,
         })
     }
 
@@ -2648,6 +3045,7 @@ impl<'reader> FileParser<'reader> {
     /// `!$found = find_item()` is `!($found = find_item())`, as in PHP.
     fn parse_postfix(&mut self) -> Result<ScriptExpression, ScriptError> {
         // `($name) = 1` is a syntax error in PHP, `($name)[0] = 1` is not.
+        let start_line = self.peek_token().line_number;
         let is_bare_value = !self.is_mark_next(mark!("("));
         let takes_offset = !matches!(
             &self.peek_token().token_kind,
@@ -2666,7 +3064,8 @@ impl<'reader> FileParser<'reader> {
         let (primary_value, key_items) =
             if let Some(assign_kind) = self.peek_assign_kind().filter(|_| can_change) {
                 let operator_line = self.peek_token().line_number;
-                match create_assign_target(primary_value, key_items) {
+                self.refuse_whole_globals(&primary_value, start_line)?;
+                match self.create_changed_target(primary_value, key_items) {
                     Ok((assign_target, line_number)) => {
                         return self.parse_assignment(assign_target, assign_kind, line_number);
                     }
@@ -2707,9 +3106,10 @@ impl<'reader> FileParser<'reader> {
             let read_value = self.read_key_list(primary_value, key_items)?;
             return self.parse_value_tail(read_value);
         };
+        self.refuse_whole_globals(&primary_value, start_line)?;
         let step_token = self.take_token();
         let target_parts = if can_change {
-            create_assign_target(primary_value, key_items).ok()
+            self.create_changed_target(primary_value, key_items).ok()
         } else {
             None
         };
@@ -2918,6 +3318,23 @@ impl<'reader> FileParser<'reader> {
                 self.create_variable_read(&variable_name, line_number)
             }
         };
+        self.create_offset_read(variable_value, key_value, line_number)
+    }
+
+    /// `<variable>[<key>]` in a string: of `$GLOBALS`, the script's own
+    /// variable of that name.
+    fn create_offset_read(
+        &mut self,
+        variable_value: ScriptExpression,
+        key_value: ScriptExpression,
+        line_number: u32,
+    ) -> ScriptExpression {
+        if matches!(variable_value, ScriptExpression::ListGlobals { .. }) {
+            return ScriptExpression::VariableByName {
+                name_value: Box::new(self.program_reader.create_global_name(key_value)),
+                line_number,
+            };
+        }
         ScriptExpression::ReadOffset {
             container_value: Box::new(variable_value),
             key_value: Box::new(key_value),
@@ -2947,7 +3364,65 @@ impl<'reader> FileParser<'reader> {
         Ok(part_value)
     }
 
+    /// After `$GLOBALS`: `[<name>]`, one of the script's own variables,
+    /// with what follows it as after any variable; or nothing, for all of
+    /// them.
+    fn parse_globals(&mut self, line_number: u32) -> Result<ScriptExpression, ScriptError> {
+        if !self.is_mark_next(mark!("[")) {
+            return Ok(self.program_reader.create_globals_list(line_number));
+        }
+        let start_line = self.take_line();
+        if self.is_mark_next(mark!("]")) {
+            return Err(self.create_error(
+                ErrorKind::DeclarationMistake,
+                "Cannot append to $GLOBALS".to_string(),
+                line_number,
+            ));
+        }
+        self.enter_nesting(start_line)?;
+        let name_value = self.parse_expression()?;
+        self.leave_nesting();
+        self.expect_mark(mark!("]"))?;
+        Ok(ScriptExpression::VariableByName {
+            name_value: Box::new(self.program_reader.create_global_name(name_value)),
+            line_number,
+        })
+    }
+
+    /// [`create_assign_target`], which tells the program of a variable
+    /// found by name whose elements change.
+    fn create_assign_target(
+        &mut self,
+        primary_value: ScriptExpression,
+        key_items: Vec<OffsetKey>,
+    ) -> Result<(AssignTarget, u32), (ScriptExpression, Vec<OffsetKey>)> {
+        if !key_items.is_empty() && matches!(primary_value, ScriptExpression::VariableByName { .. })
+        {
+            self.program_reader.changes_named_items = true;
+        }
+        create_assign_target(primary_value, key_items)
+    }
+
+    /// PHP's error for `$GLOBALS` itself changed.
+    fn refuse_whole_globals(
+        &self,
+        changed_value: &ScriptExpression,
+        line_number: u32,
+    ) -> Result<(), ScriptError> {
+        if !matches!(changed_value, ScriptExpression::ListGlobals { .. }) {
+            return Ok(());
+        }
+        Err(self.create_error(
+            ErrorKind::DeclarationMistake,
+            "$GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax".to_string(),
+            line_number,
+        ))
+    }
+
     fn create_variable_read(&mut self, variable_name: &str, line_number: u32) -> ScriptExpression {
+        if is_globals_name(variable_name) {
+            return self.program_reader.create_globals_list(line_number);
+        }
         ScriptExpression::VariableRead {
             variable_slot: self.program_reader.find_variable_slot(variable_name),
             line_number,
@@ -3036,6 +3511,9 @@ impl<'reader> FileParser<'reader> {
                 line_number,
             },
             (AssignKind::CombineWith(combine_operator), assign_target) => {
+                if combine_operator == CombineOperator::JoinText {
+                    self.program_reader.find_unset_scope().changes_in_place = true;
+                }
                 ScriptExpression::CombineAssign {
                     assign_target,
                     combine_operator,
@@ -3068,8 +3546,9 @@ impl<'reader> FileParser<'reader> {
             return Err(self.create_unexpected_error(variable_token, "a variable"));
         }
         let primary_value = self.parse_primary()?;
+        self.refuse_whole_globals(&primary_value, variable_token.line_number)?;
         let key_items = self.parse_key_list()?;
-        let Ok((assign_target, line_number)) = create_assign_target(primary_value, key_items)
+        let Ok((assign_target, line_number)) = self.create_changed_target(primary_value, key_items)
         else {
             unreachable!("the token starts a variable");
         };
@@ -3097,6 +3576,9 @@ impl<'reader> FileParser<'reader> {
                 ScriptConstant::TextBytes(text_bytes.to_vec()),
             )),
             TokenKind::TemplateStart => self.parse_template(line_number),
+            TokenKind::VariableName(variable_name) if is_globals_name(variable_name) => {
+                self.parse_globals(line_number)
+            }
             TokenKind::VariableName(variable_name) => Ok(ScriptExpression::VariableRead {
                 variable_slot: self.program_reader.find_variable_slot(variable_name),
                 line_number,
@@ -3454,16 +3936,28 @@ impl<'reader> FileParser<'reader> {
             self.skip_token();
             let name_value = self.parse_expression()?;
             self.expect_mark(mark!("}"))?;
+            // A name written there is the variable of that name.
+            if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) =
+                &name_value
+                && let Ok(variable_name) = core::str::from_utf8(name_bytes)
+                && name_bytes != b"this"
+                && check_special_name(name_bytes, false).is_ok()
+            {
+                self.leave_nesting();
+                return match is_globals_name(variable_name) {
+                    true => self.parse_globals(line_number),
+                    false => Ok(self.create_variable_read(variable_name, line_number)),
+                };
+            }
             name_value
         } else {
             // `$$$name` is `${${$name}}`.
             let name_offset = self.token_offset;
             let name_token = self.take_token();
             match &name_token.token_kind {
-                TokenKind::VariableName(variable_name) => ScriptExpression::VariableRead {
-                    variable_slot: self.program_reader.find_variable_slot(variable_name),
-                    line_number: name_token.line_number,
-                },
+                TokenKind::VariableName(variable_name) => {
+                    self.create_variable_read(variable_name, name_token.line_number)
+                }
                 TokenKind::PunctuationMark(mark!("$")) => {
                     self.parse_variable_by_name(name_token.line_number)?
                 }
@@ -3704,13 +4198,16 @@ impl<'reader> FileParser<'reader> {
         }
         // `__FUNCTION__` in a default value is this function's name.
         let outer_function = self.running_function.replace(function_name.to_string());
-        let (parameter_names, parameter_items, rest_line) = self.parse_parameter_list()?;
-        if self.peek_token().is_mark(mark!(":")) {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                "a type of a function's result".to_string(),
-                self.peek_token().line_number,
-            ));
+        let ParameterList {
+            parameter_names,
+            parameter_items,
+            rest_line,
+            first_mistake,
+        } = self.parse_parameter_list()?;
+        let returned_type = self.parse_returned_type(line_number)?;
+        // PHP looks at the type of what the function returns first.
+        if let Some(first_mistake) = first_mistake {
+            return Err(first_mistake);
         }
         self.expect_mark(mark!("{"))?;
         self.enter_nesting(line_number)?;
@@ -3725,10 +4222,14 @@ impl<'reader> FileParser<'reader> {
         }
         self.program_reader.scope_items.push(function_scope);
         let outer_scope = core::mem::take(&mut self.control_scope);
+        let outer_type = core::mem::replace(&mut self.returned_type, returned_type);
         let body_result = self
             .parse_statement_list(ListEnd::CloseBrace)
             .and_then(|statement_list| self.check_labels().map(|()| statement_list));
         self.control_scope = outer_scope;
+        self.returned_type = outer_type;
+        // The body's end is the last token taken.
+        let last_line = self.token_items[self.token_offset.saturating_sub(1)].line_number;
         self.running_function = outer_function;
         let mut function_scope = self
             .program_reader
@@ -3757,6 +4258,8 @@ impl<'reader> FileParser<'reader> {
             declared_line: line_number,
             is_top_level,
             parameter_items,
+            returned_type,
+            last_line,
             finds_variables_by_name: function_scope.finds_variables_by_name,
             variable_names: function_scope.take_names(),
             statement_list,
@@ -3819,60 +4322,58 @@ impl<'reader> FileParser<'reader> {
         ))
     }
 
-    /// `($first, $second = 2)` after a function's name: the parameters'
-    /// names, what a call needs of each, and the line of the last name
-    /// when it is `...$rest`, which is no parameter: it has a name and
-    /// nothing else. Types and `&` are not on the list.
+    /// `($first, int $second = 2, ...$rest)` after a function's name: the
+    /// parameters' names, and what a call needs of each. `...$rest` is no
+    /// parameter: it has a name and nothing else. `&` is not on the list.
     fn parse_parameter_list(&mut self) -> Result<ParameterList, ScriptError> {
         self.expect_mark(mark!("("))?;
-        let mut parameter_names: Vec<String> = Vec::new();
-        let mut parameter_items: Vec<FunctionParameter> = Vec::new();
-        let mut rest_line = None;
+        let mut parameter_list = ParameterList::default();
+        let mut written_parameter_items: Vec<WrittenParameter> = Vec::new();
         loop {
             if self.is_mark_next(mark!(")")) {
                 self.skip_token();
-                self.settle_required_parameters(&parameter_names, &mut parameter_items);
-                return Ok((parameter_names, parameter_items, rest_line));
+                if parameter_list.first_mistake.is_none() {
+                    parameter_list.parameter_items = self.settle_parameters(
+                        &parameter_list.parameter_names,
+                        written_parameter_items,
+                    );
+                }
+                return Ok(parameter_list);
             }
-            if rest_line.is_some() {
-                return Err(self.create_error(
-                    ErrorKind::DeclarationMistake,
-                    "Only the last parameter can be variadic".to_string(),
-                    self.peek_token().line_number,
-                ));
+            let line_number = self.find_type_line();
+            let written_type = self.parse_written_type("a parameter")?;
+            let is_rest = self.peek_token().token_kind == TokenKind::UnknownOperator("...");
+            if is_rest {
+                self.skip_token();
             }
-            let mut parameter_token = self.take_token();
-            if parameter_token.token_kind == TokenKind::UnknownOperator("...") {
-                parameter_token = self.take_token();
-                rest_line = Some(parameter_token.line_number);
-            }
-            let line_number = parameter_token.line_number;
+            let parameter_token = self.take_token();
             let refusal_text = match &parameter_token.token_kind {
+                TokenKind::VariableName(parameter_name) if is_globals_name(parameter_name) => {
+                    return Err(self.create_error(
+                        ErrorKind::DeclarationMistake,
+                        "Cannot re-assign auto-global variable GLOBALS".to_string(),
+                        line_number,
+                    ));
+                }
                 TokenKind::VariableName(parameter_name) => {
-                    if parameter_name == "this" {
-                        return Err(self.create_error(
-                            ErrorKind::DeclarationMistake,
-                            String::from("Cannot use $this as parameter"),
-                            line_number,
-                        ));
-                    }
-                    if parameter_names
+                    let name_mistake = if parameter_name == "this" {
+                        Some(String::from("Cannot use $this as parameter"))
+                    } else if parameter_list
+                        .parameter_names
                         .iter()
                         .any(|earlier_name| earlier_name == parameter_name)
                     {
-                        return Err(self.create_error(
-                            ErrorKind::DeclarationMistake,
-                            format!("Redefinition of parameter ${parameter_name}"),
-                            line_number,
-                        ));
-                    }
-                    parameter_names.push(parameter_name.to_string());
+                        Some(format!("Redefinition of parameter ${parameter_name}"))
+                    } else {
+                        None
+                    };
+                    self.keep_mistake(&mut parameter_list, name_mistake, line_number);
+                    parameter_list
+                        .parameter_names
+                        .push(parameter_name.to_string());
                     None
                 }
                 TokenKind::PunctuationMark(mark!("&")) => Some("a parameter by reference (\"&\")"),
-                TokenKind::PunctuationMark(mark!("?")) | TokenKind::NameWord(_) => {
-                    Some("a type of a parameter")
-                }
                 other_kind => {
                     return Err(self.create_error(
                         ErrorKind::SyntaxMistake,
@@ -3880,7 +4381,7 @@ impl<'reader> FileParser<'reader> {
                             "unexpected {}, expecting a variable",
                             describe_token(other_kind)
                         ),
-                        line_number,
+                        parameter_token.line_number,
                     ));
                 }
             };
@@ -3888,54 +4389,260 @@ impl<'reader> FileParser<'reader> {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
                     refusal_text.to_string(),
-                    line_number,
+                    parameter_token.line_number,
                 ));
             }
-            if self.is_mark_next(mark!("=")) && rest_line.is_some() {
-                return Err(self.create_error(
-                    ErrorKind::DeclarationMistake,
-                    "Variadic parameter cannot have a default value".to_string(),
-                    line_number,
-                ));
+            if parameter_list.rest_line.is_some() {
+                let name_mistake = Some("Only the last parameter can be variadic".to_string());
+                self.keep_mistake(&mut parameter_list, name_mistake, line_number);
+            } else if is_rest && self.is_mark_next(mark!("=")) {
+                let value_mistake =
+                    Some("Variadic parameter cannot have a default value".to_string());
+                self.keep_mistake(&mut parameter_list, value_mistake, line_number);
             }
             let default_value = if self.is_mark_next(mark!("=")) {
                 self.skip_token();
-                Some(self.parse_default_value(line_number)?)
+                match self.parse_default_value(line_number) {
+                    Err(script_error)
+                        if script_error.error_kind == ErrorKind::DeclarationMistake =>
+                    {
+                        parameter_list.first_mistake.get_or_insert(script_error);
+                        None
+                    }
+                    default_result => Some(default_result?),
+                }
             } else {
                 None
             };
-            if rest_line.is_none() {
-                parameter_items.push(FunctionParameter {
-                    default_value,
-                    line_number,
-                });
+            if is_rest {
+                self.check_rest_type(written_type, line_number)?;
+                parameter_list.rest_line.get_or_insert(line_number);
+                self.skip_list_comma()?;
+                continue;
             }
-            if self.is_mark_next(mark!(",")) {
+            let line_number = default_value
+                .as_ref()
+                .map_or(line_number, |written_default| written_default.line_number);
+            let parameter_name = parameter_list
+                .parameter_names
+                .last()
+                .map_or("", String::as_str);
+            match WrittenParameter::create_parameter(
+                parameter_name,
+                written_type,
+                default_value,
+                line_number,
+            ) {
+                Ok(written_parameter) => written_parameter_items.push(written_parameter),
+                Err(type_mistake) => {
+                    self.keep_mistake(&mut parameter_list, Some(type_mistake), line_number);
+                }
+            }
+            self.skip_list_comma()?;
+        }
+    }
+
+    /// The comma after a parameter, or nothing before the list's end.
+    fn skip_list_comma(&mut self) -> Result<(), ScriptError> {
+        if self.is_mark_next(mark!(",")) {
+            self.skip_token();
+        } else if !self.is_mark_next(mark!(")")) {
+            return Err(self.create_unexpected_error(self.peek_token(), "\",\" or \")\""));
+        }
+        Ok(())
+    }
+
+    /// The type of `...$rest`: only one that takes every value is on the
+    /// list.
+    fn check_rest_type(
+        &self,
+        written_type: Option<WrittenType>,
+        line_number: u32,
+    ) -> Result<(), ScriptError> {
+        let takes_every = written_type.is_none_or(|written_type| {
+            written_type
+                .settle_type(false)
+                .is_ok_and(|type_set| type_set.has_types(TypeSet::MIXED_TYPE))
+        });
+        if takes_every {
+            return Ok(());
+        }
+        Err(self.create_error(
+            ErrorKind::NotSupported,
+            "a type of a parameter with \"...\"".to_string(),
+            line_number,
+        ))
+    }
+
+    /// Keeps the first mistake of a parameter list: the function's own
+    /// type, after the list, is looked at first.
+    fn keep_mistake(
+        &self,
+        parameter_list: &mut ParameterList,
+        mistake_text: Option<String>,
+        line_number: u32,
+    ) {
+        if parameter_list.first_mistake.is_none()
+            && let Some(mistake_text) = mistake_text
+        {
+            parameter_list.first_mistake =
+                Some(self.create_error(ErrorKind::DeclarationMistake, mistake_text, line_number));
+        }
+    }
+
+    /// The error for a type that is not on the list.
+    fn refuse_type<Value>(
+        &self,
+        (typed_thing, line_number): (&str, u32),
+        type_text: &str,
+    ) -> Result<Value, ScriptError> {
+        Err(self.create_error(
+            ErrorKind::NotSupported,
+            format!("the type {type_text} of {typed_thing}"),
+            line_number,
+        ))
+    }
+
+    /// The error for a class's name, whose first part (none when it starts
+    /// with a backslash) was taken.
+    fn refuse_class<Value>(
+        &mut self,
+        type_place: (&str, u32),
+        first_part: &str,
+    ) -> Result<Value, ScriptError> {
+        let mut class_name = String::from(first_part);
+        while self.is_name_longer() {
+            self.skip_token();
+            class_name.push('\\');
+            if let TokenKind::NameWord(name_part) = &self.peek_token().token_kind {
+                class_name.push_str(name_part);
                 self.skip_token();
-            } else if !self.is_mark_next(mark!(")")) {
-                return Err(self.create_unexpected_error(self.peek_token(), "\",\" or \")\""));
             }
+        }
+        self.refuse_type(type_place, &format!("\"{class_name}\" (a class)"))
+    }
+
+    /// Whether a backslash and another part of a name follow.
+    fn is_name_longer(&self) -> bool {
+        matches!(
+            self.peek_token().token_kind,
+            TokenKind::UnknownOperator("\\")
+        )
+    }
+
+    /// The line PHP names for a parameter: its type's (after `?`), or its
+    /// own.
+    fn find_type_line(&self) -> u32 {
+        if self.is_mark_next(mark!("?")) {
+            self.peek_next_token().line_number
+        } else {
+            self.peek_token().line_number
+        }
+    }
+
+    /// `: <type>` after a function's parameters.
+    fn parse_returned_type(&mut self, declared_line: u32) -> Result<Option<TypeSet>, ScriptError> {
+        if !self.is_mark_next(mark!(":")) {
+            return Ok(None);
+        }
+        self.skip_token();
+        let Some(written_type) = self.parse_written_type("a function's result")? else {
+            return Err(self.create_unexpected_error(self.peek_token(), "a type"));
+        };
+        written_type
+            .settle_type(false)
+            .map(Some)
+            .map_err(|type_mistake| {
+                self.create_error(ErrorKind::DeclarationMistake, type_mistake, declared_line)
+            })
+    }
+
+    /// A type, when one comes next: `int`, `?int`, `int|string|null`.
+    /// `typed_thing` is what has it, for the message about a type that is
+    /// not on the list.
+    fn parse_written_type(
+        &mut self,
+        typed_thing: &str,
+    ) -> Result<Option<WrittenType>, ScriptError> {
+        let mut written_type = WrittenType {
+            is_nullable: self.is_mark_next(mark!("?")),
+            ..WrittenType::default()
+        };
+        if written_type.is_nullable {
+            self.skip_token();
+        } else if !matches!(
+            self.peek_token().token_kind,
+            TokenKind::NameWord(_)
+                | TokenKind::UnknownOperator("\\")
+                | TokenKind::PunctuationMark(mark!("("))
+        ) {
+            return Ok(None);
+        }
+        loop {
+            let type_token = self.take_token();
+            let type_place = (typed_thing, type_token.line_number);
+            match &type_token.token_kind {
+                TokenKind::NameWord(type_name) => match TypeSet::find_named_type(type_name) {
+                    Some(type_set) if !self.is_name_longer() => written_type.add_type(type_set),
+                    _ => return self.refuse_class(type_place, type_name),
+                },
+                TokenKind::UnknownOperator("\\") => {
+                    let TokenKind::NameWord(type_name) = &self.peek_token().token_kind else {
+                        return Err(self.create_unexpected_error(self.peek_token(), "a type"));
+                    };
+                    if TypeSet::find_named_type(type_name).is_none()
+                        || matches!(
+                            self.peek_next_token().token_kind,
+                            TokenKind::UnknownOperator("\\")
+                        )
+                        || [word!("array"), word!("callable")]
+                            .contains(&self.peek_token().word_kind)
+                    {
+                        let first_part = format!("\\{type_name}");
+                        self.skip_token();
+                        return self.refuse_class(type_place, &first_part);
+                    }
+                    written_type.keep_mistake(format!(
+                        "Type declaration '{}' must be unqualified",
+                        type_name.to_ascii_lowercase()
+                    ));
+                    self.skip_token();
+                }
+                TokenKind::PunctuationMark(mark!("(")) => {
+                    return self.refuse_type(type_place, "\"(...)\" (classes joined with \"&\")");
+                }
+                _ => return Err(self.create_unexpected_error(type_token, "a type")),
+            }
+            // `int &$name` is a parameter by reference.
+            if self.is_mark_next(mark!("&"))
+                && !matches!(
+                    self.peek_next_token().token_kind,
+                    TokenKind::VariableName(_) | TokenKind::UnknownOperator("...")
+                )
+            {
+                return self.refuse_type(type_place, "with \"&\" (classes)");
+            }
+            if written_type.is_nullable || !self.is_mark_next(mark!("|")) {
+                return Ok(Some(written_type));
+            }
+            self.skip_token();
         }
     }
 
     /// After `$name =` in a parameter list: a constant expression, worked
     /// out when a call gives the parameter no value.
-    fn parse_default_value(
-        &mut self,
-        parameter_line: u32,
-    ) -> Result<ScriptExpression, ScriptError> {
+    fn parse_default_value(&mut self, parameter_line: u32) -> Result<WrittenDefault, ScriptError> {
         let start_offset = self.token_offset;
         let mut default_value = self.parse_expression()?;
         // PHP names the line of the last constant it reads.
         let value_tokens = &self.token_items[start_offset..self.token_offset];
-        let value_line = value_tokens
-            .iter()
-            .rev()
-            .find(|source_token| {
-                matches!(source_token.token_kind, TokenKind::NameWord(_))
-                    && find_constant_word(source_token.word_kind).is_none()
-                    && !source_token.word_kind.is_magic()
-            })
+        let last_constant = value_tokens.iter().rev().find(|source_token| {
+            matches!(source_token.token_kind, TokenKind::NameWord(_))
+                && find_constant_word(source_token.word_kind).is_none()
+                && !source_token.word_kind.is_magic()
+        });
+        let reads_constant = last_constant.is_some();
+        let value_line = last_constant
             .or(value_tokens.first())
             .map_or(parameter_line, |source_token| source_token.line_number);
         if !default_value.settle_constant_form(value_line) {
@@ -3945,40 +4652,65 @@ impl<'reader> FileParser<'reader> {
                 parameter_line,
             ));
         }
-        Ok(default_value)
+        Ok(WrittenDefault {
+            default_value,
+            reads_constant,
+            line_number: if reads_constant {
+                value_line
+            } else {
+                parameter_line
+            },
+        })
     }
 
-    /// A parameter with a default value before one with none gets a value
-    /// from each call all the same: PHP drops its default value, and says
-    /// so when it reads the declaration.
-    fn settle_required_parameters(
+    /// What a call needs of each parameter, once all are read. One with a
+    /// default value before one with none gets a value from each call all
+    /// the same: PHP drops its default value, and says so when it reads the
+    /// declaration, unless `null` was there to say that its type takes it.
+    fn settle_parameters(
         &mut self,
         parameter_names: &[String],
-        parameter_items: &mut [FunctionParameter],
-    ) {
-        let Some(last_required) = parameter_items
+        written_parameter_items: Vec<WrittenParameter>,
+    ) -> Vec<FunctionParameter> {
+        let last_required = written_parameter_items
             .iter()
-            .rposition(|function_parameter| function_parameter.default_value.is_none())
-        else {
-            return;
-        };
-        for (parameter_index, function_parameter) in
-            parameter_items[..last_required].iter_mut().enumerate()
+            .rposition(|written_parameter| {
+                written_parameter.function_parameter.default_value.is_none()
+            })
+            .unwrap_or(0);
+        let function_name = self.running_function.clone().unwrap_or_default();
+        let mut parameter_items = Vec::with_capacity(written_parameter_items.len());
+        for (parameter_index, written_parameter) in written_parameter_items.into_iter().enumerate()
         {
-            if function_parameter.default_value.take().is_none() {
-                continue;
+            let WrittenParameter {
+                mut function_parameter,
+                takes_null_silently,
+            } = written_parameter;
+            let parameter_name = &parameter_names[parameter_index];
+            let mut give_notice = |error_message| {
+                self.notice_items.push(SourceNotice {
+                    error_level: E_DEPRECATED,
+                    error_message,
+                    line_number: function_parameter.line_number,
+                });
+            };
+            if takes_null_silently {
+                give_notice(format!(
+                    "{function_name}(): Implicitly marking parameter ${parameter_name} as nullable is deprecated, the explicit nullable type must be used instead"
+                ));
             }
-            self.notice_items.push(SourceNotice {
-                error_level: E_DEPRECATED,
-                error_message: format!(
-                    "{}(): Optional parameter ${} declared before required parameter ${} is implicitly treated as a required parameter",
-                    self.running_function.as_deref().unwrap_or_default(),
-                    parameter_names[parameter_index],
+            if parameter_index < last_required
+                && function_parameter.default_value.take().is_some()
+                && !takes_null_silently
+            {
+                give_notice(format!(
+                    "{function_name}(): Optional parameter ${parameter_name} declared before required parameter ${} is implicitly treated as a required parameter",
                     parameter_names[last_required],
-                ),
-                line_number: function_parameter.line_number,
-            });
+                ));
+            }
+            parameter_items.push(function_parameter);
         }
+        parameter_items
     }
 
     /// A call's values, `(value, name: value)`.
@@ -4084,7 +4816,12 @@ impl<'reader> FileParser<'reader> {
     /// (in lower case).
     fn parse_own_call(&mut self, lower_name: &str) -> Result<ScriptExpression, ScriptError> {
         let mut argument_list = self.parse_argument_list()?;
+        let has_names = !argument_list.name_items.is_empty();
         argument_list.drop_own_names(lower_name);
+        // Moving an array's own pointer changes the array.
+        if matches!(lower_name, "next" | "prev" | "reset" | "end") {
+            self.program_reader.find_unset_scope().changes_in_place = true;
+        }
         if !argument_list.name_items.is_empty() {
             // `func_num_args` and `func_get_arg` can't be called by name.
             if matches!(lower_name, "func_num_args" | "func_get_arg") {
@@ -4103,6 +4840,10 @@ impl<'reader> FileParser<'reader> {
                     .found_argument_names
                     .insert(first_name.argument_name.as_str().into());
             }
+            // They work on the variables here, whatever their names are.
+            if matches!(lower_name, "compact" | "extract" | "get_defined_vars") {
+                self.program_reader.mark_any_variable();
+            }
             return Ok(argument_list.create_own_call(lower_name));
         }
         let ArgumentList {
@@ -4116,7 +4857,12 @@ impl<'reader> FileParser<'reader> {
         }) = argument_items.last()
             && matches!(
                 lower_name,
-                "func_num_args" | "func_get_arg" | "func_get_args"
+                "func_num_args"
+                    | "func_get_arg"
+                    | "func_get_args"
+                    | "compact"
+                    | "extract"
+                    | "get_defined_vars"
             )
         {
             return Err(self.create_error(
@@ -4143,11 +4889,12 @@ impl<'reader> FileParser<'reader> {
         };
         match (lower_name, argument_count) {
             ("call_user_func", 0) => Ok(call_by_name(argument_items)),
-            // With its name among the elements of an array.
-            ("call_user_func", usize::MAX) if argument_items.len() == 1 => {
-                Ok(call_by_name(argument_items))
-            }
-            ("call_user_func_array", 2) => {
+            // With `...$values`, PHP calls it as any function: it makes
+            // the call itself.
+            ("call_user_func", usize::MAX) => Ok(call_by_name(argument_items)),
+            // With names, PHP calls it as any function: it makes the call
+            // itself.
+            ("call_user_func_array", 2) if !has_names => {
                 let name_value = argument_items.remove(0);
                 Ok(ScriptExpression::CallByName {
                     name_value: Box::new(name_value),
@@ -4158,8 +4905,27 @@ impl<'reader> FileParser<'reader> {
                 })
             }
             ("call_user_func_array", _) => Ok(call_by_name(argument_items)),
+            ("compact" | "extract" | "get_defined_vars", _) => {
+                match self.create_scope_use(lower_name, argument_items, line_number) {
+                    Ok(scope_expression) => Ok(scope_expression),
+                    Err(argument_items) => Ok(call_by_name(argument_items)),
+                }
+            }
             ("call_user_func", _) => {
                 let name_value = argument_items.remove(0);
+                // PHP lets it call these too, on the variables here.
+                if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) =
+                    &name_value
+                    && argument_count != usize::MAX
+                    && let Some(own_name) = ["compact", "extract", "get_defined_vars"]
+                        .into_iter()
+                        .find(|own_name| name_bytes.eq_ignore_ascii_case(own_name.as_bytes()))
+                {
+                    match self.create_scope_use(own_name, argument_items, line_number) {
+                        Ok(scope_expression) => return Ok(scope_expression),
+                        Err(given_items) => argument_items = given_items,
+                    }
+                }
                 Ok(ScriptExpression::CallByName {
                     name_value: Box::new(name_value),
                     argument_items,
@@ -4178,6 +4944,26 @@ impl<'reader> FileParser<'reader> {
                 line_number,
             }),
             ("function_exists" | "is_callable", _) => Ok(call_by_name(argument_items)),
+            // PHP makes a string of a number written there as it compiles,
+            // whatever `strict_types` says.
+            ("defined", 1)
+                if let ScriptExpression::ConstantValue(
+                    number_constant @ (ScriptConstant::IntegerNumber(_)
+                    | ScriptConstant::FloatNumber(_)),
+                ) = &argument_items[0]
+                    // `NAN` and `INF` are names.
+                    && !matches!(number_constant, ScriptConstant::FloatNumber(float_value) if !float_value.is_finite()) =>
+            {
+                let name_bytes = format_value(
+                    view_constant(number_constant),
+                    &mut ValueBuffer::default(),
+                    &NoticeList::default(),
+                )
+                .to_vec();
+                Ok(call_by_name(vec![ScriptExpression::ConstantValue(
+                    ScriptConstant::TextBytes(name_bytes),
+                )]))
+            }
             // Made by name, by the function's number, which a constant
             // name gives without looking it up.
             (
@@ -4212,7 +4998,11 @@ impl<'reader> FileParser<'reader> {
                 | "next"
                 | "prev"
                 | "reset"
-                | "end",
+                | "end"
+                | "get_included_files"
+                | "get_required_files"
+                | "get_defined_functions"
+                | "get_defined_constants",
                 _,
             ) => Ok(call_by_name(argument_items)),
             ("func_num_args", 0) => {
@@ -4230,6 +5020,10 @@ impl<'reader> FileParser<'reader> {
                     line_number,
                 })
             }
+            // A wrong number of values: PHP's error, when the call runs.
+            ("func_num_args" | "func_get_args" | "func_get_arg", _) => {
+                Ok(call_by_name(argument_items))
+            }
             _ if crate::value_rules::is_number_name(lower_name) => Ok(call_by_name(argument_items)),
             (_, argument_count) => Err(self.create_error(
                 ErrorKind::NotSupported,
@@ -4237,6 +5031,44 @@ impl<'reader> FileParser<'reader> {
                 line_number,
             )),
         }
+    }
+
+    /// A call of `compact`, `extract` or `get_defined_vars`; its values
+    /// back when it has a wrong number of them.
+    fn create_scope_use(
+        &mut self,
+        lower_name: &str,
+        argument_items: Vec<ScriptExpression>,
+        line_number: u32,
+    ) -> Result<ScriptExpression, Vec<ScriptExpression>> {
+        let (scope_use, count_range) = match lower_name {
+            "compact" => (ScopeUse::CollectNames, 1..=usize::MAX),
+            "extract" => (ScopeUse::ExtractArray, 1..=3),
+            _ => (ScopeUse::ListVariables, 0..=0),
+        };
+        if !count_range.contains(&argument_items.len()) {
+            return Err(argument_items);
+        }
+        if scope_use == ScopeUse::CollectNames
+            && let Some(written_names) = find_written_names(&argument_items)
+        {
+            return Ok(ScriptExpression::CompactNames {
+                name_items: written_names
+                    .into_iter()
+                    .map(|variable_name| {
+                        let variable_slot = self.program_reader.find_variable_slot(&variable_name);
+                        (variable_name, variable_slot)
+                    })
+                    .collect(),
+                line_number,
+            });
+        }
+        self.program_reader.mark_any_variable();
+        Ok(ScriptExpression::UseScope {
+            scope_use,
+            argument_items,
+            line_number,
+        })
     }
 
     /// The scope asks for the values of its call.
@@ -4287,10 +5119,6 @@ impl<'reader> FileParser<'reader> {
     }
 }
 
-/// A function's parameters: their names, what a call needs of each, and
-/// the line of the last name when it is `...$rest`.
-type ParameterList = (Vec<String>, Vec<FunctionParameter>, Option<u32>);
-
 /// What a call gives: its values, `(value, name: value)`.
 #[derive(Default)]
 struct ArgumentList {
@@ -4309,7 +5137,10 @@ impl ArgumentList {
     /// no call when their values have no names: with one, a stack trace
     /// shows the call.
     fn drop_own_names(&mut self, lower_name: &str) {
-        if matches!(lower_name, "count" | "sizeof" | "call_user_func") {
+        if matches!(
+            lower_name,
+            "count" | "sizeof" | "defined" | "call_user_func"
+        ) {
             return;
         }
         let first_named = self.argument_items.len() - self.name_items.len();
@@ -4477,6 +5308,30 @@ fn describe_token(token_kind: &TokenKind) -> String {
     }
 }
 
+/// The names `compact` is given when they are all written in the script,
+/// each a variable's that the scope can have in a slot.
+fn find_written_names(argument_items: &[ScriptExpression]) -> Option<Vec<String>> {
+    argument_items
+        .iter()
+        .map(|argument_value| match argument_value {
+            ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes))
+                if name_bytes != b"this"
+                    && !is_globals_name(core::str::from_utf8(name_bytes).ok()?)
+                    && matches!(find_text_key(name_bytes), ArrayKey::TextKey(_)) =>
+            {
+                String::from_utf8(name_bytes.clone()).ok()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the variable is `$GLOBALS`, which is not one of its scope's.
+#[inline(always)]
+fn is_globals_name(variable_name: &str) -> bool {
+    variable_name.len() == GLOBALS_NAME.len() && variable_name.as_bytes() == GLOBALS_NAME
+}
+
 /// A variable, with the keys after it, as what an operator changes; the
 /// value back when it isn't one.
 fn create_assign_target(
@@ -4640,20 +5495,20 @@ pub fn read_file_bytes(file_path: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod script_reader_tests {
-    use super::{PHP_FUNCTION_NAMES, is_php_constant, is_php_function, read_script_source};
+    use super::{is_php_constant, is_php_function, read_script_source};
 
     /// The lists of PHP's names are sorted, so each of their names is
     /// found by halving them, and only those.
     #[test]
     fn find_every_php_name() {
-        for function_name in PHP_FUNCTION_NAMES.lines() {
+        for function_name in crate::name_lists::FUNCTION_NAMES.lines() {
             assert!(is_php_function(function_name), "{function_name}");
             assert!(
                 is_php_function(&function_name.to_ascii_uppercase()),
                 "{function_name}"
             );
         }
-        for constant_name in crate::value_rules::PHP_CONSTANT_NAMES.lines() {
+        for constant_name in crate::name_lists::CONSTANT_NAMES.lines() {
             assert!(is_php_constant(constant_name.as_bytes()), "{constant_name}");
         }
         assert!(!is_php_function("add_tax") && !is_php_constant(b"TAX_PERCENT"));

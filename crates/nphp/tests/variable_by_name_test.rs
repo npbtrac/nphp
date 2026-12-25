@@ -241,8 +241,8 @@ fn stop_where_php_warns() {
             "<?php\n${'GLOBALS'} = 1;",
             (
                 FAILURE_EXIT_CODE,
+                "\nFatal error: $GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
                 "",
-                "nphp: error: the variable $GLOBALS is an array in PHP, which nphp doesn't support yet in main.php on line 2\n",
             ),
         ),
         (
@@ -349,7 +349,8 @@ fn carry_the_piece_only_when_needed() {
         header_counts.push(u16::from_le_bytes([program_bytes[56], program_bytes[57]]));
     }
     let _ = std::fs::remove_dir_all(&test_folder);
-    assert_eq!(header_counts, [3, 4]);
+    // The constant data of the piece and its code have a header each.
+    assert_eq!(header_counts, [5, 7]);
 }
 
 /// `${'<text>' . $value}` read in a loop and in a function, where its

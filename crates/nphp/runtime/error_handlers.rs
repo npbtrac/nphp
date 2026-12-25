@@ -7,7 +7,9 @@
 //! when it is set, and its name, which `get_error_handler` gives: the
 //! script's own string, shared, as PHP keeps it.
 
+use crate::value_types::CallRule;
 use crate::native_layout::{
+    CALL_RULE_ADDRESS, INTERNAL_PLACE_FLAG, PLACE_LENGTH_MASK, STRICT_PLACE_FLAG,
     FALSE_TAG, HANDLER_CALL_ADDRESS, HANDLER_STATE_ADDRESS, INTEGER_TAG, PENDING_SIZE,
     RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
@@ -518,6 +520,26 @@ pub fn find_level_handler(error_level: i64) -> Option<&'static mut HandlerState>
     })
 }
 
+/// Whose rules the types of a function follow that the runtime calls for
+/// what happened at a place: its file's, or PHP's own for a call one of
+/// its functions makes.
+///
+/// # Safety
+/// The record is null or one nphp wrote.
+unsafe fn find_place_rule(place_record: *const u8) -> CallRule {
+    if place_record.is_null() {
+        return CallRule::InternalCall;
+    }
+    // Safety: the length of the path, with the place's flags, is 4 bytes
+    // into the record.
+    let place_flags = unsafe { *(place_record.add(4) as *const u32) };
+    if place_flags & INTERNAL_PLACE_FLAG != 0 {
+        CallRule::InternalCall
+    } else {
+        CallRule::create_code(place_flags & STRICT_PLACE_FLAG != 0)
+    }
+}
+
 /// Calls the function `function_number` with these values through the
 /// program's routine, as a call made at `place_record` (null: none) from
 /// the frame `frame_pointer`; gives 0, with its value in the return cell,
@@ -538,18 +560,24 @@ pub unsafe fn call_numbered_function(
     if routine_address == 0 {
         return 0;
     }
+    let rule_field = CALL_RULE_ADDRESS as *mut u64;
+    // Safety: the record is the program's; the field is in its memory.
+    let saved_rule = unsafe { rule_field.replace(find_place_rule(place_record) as u64) };
     // Safety: the program wrote there the address of its routine, a C
     // function of this type ([`HandlerCallRoutine`]).
     let call_routine: HandlerCallRoutine = unsafe { core::mem::transmute(routine_address) };
     // Safety: the caller's promises are the routine's.
     unsafe {
-        call_routine(
+        let message_length = call_routine(
             function_number,
             argument_cells,
             argument_count,
             place_record,
             frame_pointer,
-        )
+        );
+        // The call this one came in the middle of keeps its own.
+        *rule_field = saved_rule;
+        message_length
     }
 }
 
@@ -698,7 +726,7 @@ pub unsafe fn call_level_handler(
                 *(place_record as *const u32),
                 core::slice::from_raw_parts(
                     place_record.add(16),
-                    *(place_record.add(4) as *const u32) as usize,
+                    (*(place_record.add(4) as *const u32) & PLACE_LENGTH_MASK) as usize,
                 ),
             )
         }

@@ -28,7 +28,7 @@ $math_check = 0;
 $shifted_total = 0;
 $shifted_check = 0;
 if (!function_exists('shift_number')) {
-    function shift_number($given_number, $shift_size) {
+    function shift_number(int $given_number, int $shift_size): int {
         return $given_number + $shift_size;
     }
 }
@@ -120,7 +120,8 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $form_check += $form_kind + ($form_kind == 0);
     // Epic 18: an array written out, one that grows, elements read and
     // written by their keys, in a string and in arrays in it, count, a
-    // function that gives back a changed copy, and two values swapped.
+    // function that gives back a changed copy, two values swapped, and a
+    // total by its key in $GLOBALS.
     $item_number = rand(0, 9);
     $item_list = [$item_number, 'name' => $form_text];
     $item_list[] = $form_kind;
@@ -143,9 +144,11 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     [$item_place, $form_place] = $item_pair;
     $item_total += $form_kind * 2 + $item_number + $item_place;
     $item_check += $form_kind + $form_kind + $item_number + $form_place - 1;
+    $GLOBALS['item_total'] += $form_number;
+    $item_check += $form_number;
     // Epic 19: a default value used and not, arguments by name, to a
     // function found by its name too, default values worked out when the
-    // call needs them, and a function declared inside an if.
+    // call needs them, and a function declared inside an if, with types.
     $step_number = rand(1, 9);
     $default_total += add_step($item_number) + add_step($item_number, $step_number);
     $default_total += add_step(step_number: $form_kind, some_number: $step_number);
@@ -178,7 +181,7 @@ function change_item($given_list, $new_number) {
 function add_numbers($first_number, $second_number) {
     return $first_number + $second_number;
 }
-function add_step($some_number, $step_number = 3) {
+function add_step(int $some_number, int $step_number = 3): int {
     return $some_number + $step_number;
 }
 function grow_sum($some_number, $base_number = BASE_NUMBER * 2, $number_pair = [1, 2]) {

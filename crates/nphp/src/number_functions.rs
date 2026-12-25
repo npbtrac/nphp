@@ -136,6 +136,10 @@ const RAND_ITEM: NumberFunction = NumberFunction::create_item("rand", 0, 2, &["m
 pub struct NumberCall {
     pub function_number: i64,
     pub argument_count: u32,
+    /// Whether the call is in code with `declare(strict_types=1)`: a value
+    /// of another type than the parameter's then stops the script, but for
+    /// a whole number given for a float.
+    pub is_strict: bool,
 }
 
 /// What a number function gives.
@@ -466,6 +470,7 @@ pub fn call_number_function<'value>(
     let NumberCall {
         function_number,
         argument_count,
+        is_strict,
     } = number_call;
     let listed_number = match function_number {
         LEAST_PAIR_FUNCTION => LEAST_FUNCTION,
@@ -498,6 +503,7 @@ pub fn call_number_function<'value>(
     let argument_reader = ArgumentReader {
         number_function,
         argument_count,
+        is_strict,
         read_argument,
         notice_list,
     };
@@ -1096,6 +1102,7 @@ static DIGIT_VALUES: [u8; 256] = {
 struct ArgumentReader<'call, ReadArgument> {
     number_function: &'static NumberFunction,
     argument_count: u32,
+    is_strict: bool,
     read_argument: ReadArgument,
     notice_list: &'call NoticeList,
 }
@@ -1117,6 +1124,21 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
         rule_text: &'static str,
     ) -> FunctionFailure<'static> {
         FunctionFailure::RefusedValue(self.find_spot(argument_index), rule_text)
+    }
+
+    /// PHP's TypeError for a value of another type than `type_name`.
+    #[cold]
+    fn refuse_type(
+        &self,
+        argument_index: u32,
+        type_name: &'static str,
+        value_view: ValueView<'_>,
+    ) -> FunctionFailure<'static> {
+        FunctionFailure::WrongType(
+            self.find_spot(argument_index),
+            type_name,
+            find_given_name(value_view),
+        )
     }
 
     #[cold]
@@ -1147,6 +1169,9 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
         Ok(match value_view {
             ValueView::IntegerNumber(integer_value) => NumberValue::IntegerNumber(integer_value),
             ValueView::FloatNumber(float_value) => NumberValue::FloatNumber(float_value),
+            _ if self.is_strict => {
+                return Err(self.refuse_type(argument_index, type_name, value_view));
+            }
             ValueView::BooleanValue(boolean_value) => {
                 NumberValue::IntegerNumber(boolean_value.into())
             }
@@ -1156,20 +1181,10 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
             }
             ValueView::TextBytes(text_bytes) => match parse_numeric_text(text_bytes) {
                 TextNumber::WholeText(number_value) => number_value,
-                _ => {
-                    return Err(FunctionFailure::WrongType(
-                        self.find_spot(argument_index),
-                        type_name,
-                        "string",
-                    ));
-                }
+                _ => return Err(self.refuse_type(argument_index, type_name, value_view)),
             },
             ValueView::ArrayItems(_) => {
-                return Err(FunctionFailure::WrongType(
-                    self.find_spot(argument_index),
-                    type_name,
-                    "array",
-                ));
+                return Err(self.refuse_type(argument_index, type_name, value_view));
             }
         })
     }
@@ -1185,14 +1200,16 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
         if let ValueView::IntegerNumber(integer_value) = value_view {
             return Ok(integer_value);
         }
+        if self.is_strict {
+            return Err(self.refuse_type(argument_index, type_name, value_view));
+        }
         if value_view == ValueView::NullValue {
             self.add_null_notice(argument_index, type_name);
             return Ok(0);
         }
         let argument_spot = self.find_spot(argument_index);
-        convert_to_integer_argument(argument_spot, value_view, self.notice_list).map_err(|_| {
-            FunctionFailure::WrongType(argument_spot, type_name, find_given_name(value_view))
-        })
+        convert_to_integer_argument(argument_spot, value_view, self.notice_list)
+            .map_err(|_| self.refuse_type(argument_index, type_name, value_view))
     }
 
     /// A value for a parameter of type `string`.
@@ -1206,8 +1223,13 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
     {
         let value_view = (self.read_argument)(argument_index);
         let argument_spot = self.find_spot(argument_index);
-        if let ValueView::ArrayItems(_) = value_view {
-            return Err(FunctionFailure::WrongType(argument_spot, "string", "array"));
+        let is_refused = match value_view {
+            ValueView::TextBytes(_) => false,
+            ValueView::ArrayItems(_) => true,
+            _ => self.is_strict,
+        };
+        if is_refused {
+            return Err(self.refuse_type(argument_index, "string", value_view));
         }
         Ok(convert_to_text_argument(
             argument_spot,

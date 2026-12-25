@@ -169,6 +169,25 @@ unsafe fn release_array(value_cell: *mut ValueCell) {
     unsafe { drop(ArrayValue::from_address((*value_cell).cell_payload)) };
 }
 
+/// The two words of a cell, each loaded alone. The program's own code
+/// writes a cell as two words, and one load of both right after would
+/// wait until both are in the cache: the processor hands a load the
+/// bytes of one write that is on its way, never of two.
+///
+/// # Safety
+/// It is a cell.
+#[inline(always)]
+pub unsafe fn read_cell_words(value_cell: *const ValueCell) -> ValueCell {
+    // Safety: the caller's promise. Volatile only so that the compiler
+    // keeps them two loads.
+    unsafe {
+        ValueCell {
+            cell_payload: core::ptr::read_volatile(&raw const (*value_cell).cell_payload),
+            cell_tag: core::ptr::read_volatile(&raw const (*value_cell).cell_tag),
+        }
+    }
+}
+
 /// `target = source`: a string is shared, and counted once more.
 ///
 /// # Safety
@@ -183,13 +202,37 @@ pub unsafe fn copy_cell(target_cell: *mut ValueCell, source_cell: *const ValueCe
             let array_view = ArrayView::from_address((*source_cell).cell_payload);
             core::mem::forget(array_view.share_array());
         }
-        let (cell_payload, cell_tag) = ((*source_cell).cell_payload, (*source_cell).cell_tag);
+        let source_words = read_cell_words(source_cell);
+        release_value(target_cell);
+        (*target_cell) = source_words;
+    }
+}
+
+/// Puts a new string in a cell. 0, or the length of the message of why it
+/// fails.
+///
+/// # Safety
+/// `target_cell` is a cell of the program's memory, and `text_bytes` are
+/// not those of the string it holds.
+pub unsafe fn write_text(target_cell: *mut ValueCell, text_bytes: &[u8]) -> u64 {
+    // Safety: the block holds `text_bytes.len()` bytes.
+    unsafe {
+        let text_block = text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64);
+        if text_block.is_null() {
+            return write_failure(crate::script_memory::find_text_failure());
+        }
+        core::ptr::copy_nonoverlapping(
+            text_bytes.as_ptr(),
+            text_heap::find_text_bytes(text_block),
+            text_bytes.len(),
+        );
         release_value(target_cell);
         (*target_cell) = ValueCell {
-            cell_payload,
-            cell_tag,
+            cell_payload: text_block as u64,
+            cell_tag: u64::from(TEXT_TAG),
         };
     }
+    0
 }
 
 /// A message the runtime writes: in a fixed buffer, then, when it is
@@ -230,27 +273,7 @@ impl MessageWriter {
             self.spill_size
         };
         if needed_length > capacity_size {
-            let new_size = needed_length.max(capacity_size * 2).max(1024);
-            let new_block = allocate_uncounted(new_size as u64);
-            if new_block.is_null() {
-                return Err(core::fmt::Error);
-            }
-            // Safety: the new block holds `new_size` bytes, more than
-            // the `written_length` bytes written so far.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    self.find_start(),
-                    text_heap::find_text_bytes(new_block),
-                    self.written_length,
-                );
-            }
-            if !self.spill_block.is_null() {
-                // Safety: the old block came from allocate_uncounted, and
-                // its bytes are copied.
-                unsafe { release_uncounted(self.spill_block) };
-            }
-            self.spill_block = new_block;
-            self.spill_size = new_size;
+            self.grow_block(needed_length.max(capacity_size * 2).max(1024))?;
         }
         // Safety: the room is now at least `needed_length` bytes.
         unsafe {
@@ -284,6 +307,35 @@ impl MessageWriter {
             // Safety: the writer is taken, so its block is let go of once.
             unsafe { release_uncounted(self.spill_block) };
         }
+    }
+
+    /// Moves the message to a block of the heap of `new_size` bytes, more
+    /// than it had. Never copied into its callers: each word a message has
+    /// is written by a call of its own.
+    #[cold]
+    #[inline(never)]
+    fn grow_block(&mut self, new_size: usize) -> core::fmt::Result {
+        let new_block = allocate_uncounted(new_size as u64);
+        if new_block.is_null() {
+            return Err(core::fmt::Error);
+        }
+        // Safety: the new block holds `new_size` bytes, more than
+        // the `written_length` bytes written so far.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.find_start(),
+                text_heap::find_text_bytes(new_block),
+                self.written_length,
+            );
+        }
+        if !self.spill_block.is_null() {
+            // Safety: the old block came from allocate_uncounted, and
+            // its bytes are copied.
+            unsafe { release_uncounted(self.spill_block) };
+        }
+        self.spill_block = new_block;
+        self.spill_size = new_size;
+        Ok(())
     }
 }
 

@@ -17,6 +17,9 @@
 
 #![no_std]
 
+#[path = "../src/name_lists.rs"]
+#[allow(dead_code)]
+mod name_lists;
 #[path = "../src/native_layout.rs"]
 #[allow(dead_code)]
 mod native_layout;
@@ -26,6 +29,9 @@ mod text_heap;
 #[path = "../src/value_rules.rs"]
 #[allow(dead_code)]
 mod value_rules;
+#[path = "../src/value_types.rs"]
+#[allow(dead_code)]
+mod value_types;
 #[path = "../src/script_clock.rs"]
 #[allow(dead_code)]
 mod script_clock;
@@ -64,6 +70,9 @@ mod runtime_support;
 #[path = "site_places.rs"]
 #[allow(dead_code)]
 mod site_places;
+#[path = "call_places.rs"]
+#[allow(dead_code)]
+mod call_places;
 #[path = "stop_reports.rs"]
 mod stop_reports;
 
@@ -79,7 +88,7 @@ use text_heap::TextBlock;
 use php_messages::{E_WARNING, NoticeList, ValueNotice};
 use value_cells::{
     ValueCell, copy_cell, find_heap_state, is_same_view, keep_message, keep_notices, release_value,
-    view_cell, view_text_pair, write_failure,
+    view_cell, view_text_pair, write_failure, write_text,
 };
 use value_rules::{PointerUse, 
     ArgumentSpot, ArithmeticOperator, NumberValue, OperationFailure, StepDirection, StepOutcome,
@@ -197,6 +206,28 @@ pub unsafe extern "C" fn nphp_release_cell(value_cell: *mut ValueCell) {
 pub unsafe extern "C" fn nphp_copy_value(target_cell: *mut ValueCell, source_cell: *const ValueCell) {
     // Safety: the code's promise is copy_cell's.
     unsafe { copy_cell(target_cell, source_cell) }
+}
+
+/// `target = source`, where an array is moved, and the source has `[]`.
+///
+/// # Safety
+/// As [`nphp_copy_value`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_take_value(target_cell: *mut ValueCell, source_cell: *mut ValueCell) {
+    // Safety: the caller's promise; the array's use goes to the target, and
+    // the empty array needs no count.
+    unsafe {
+        if value_cells::read_tag(source_cell) != ARRAY_TAG {
+            copy_cell(target_cell, source_cell);
+            return;
+        }
+        release_value(target_cell);
+        *target_cell = ValueCell {
+            cell_payload: (*source_cell).cell_payload,
+            cell_tag: u64::from(ARRAY_TAG),
+        };
+        (*source_cell).cell_payload = array_blocks::ArrayValue::create_empty().into_address();
+    }
 }
 
 /// The numbers of two cells that each hold a whole number, a float or a
@@ -478,33 +509,6 @@ unsafe fn write_character(target_cell: *mut ValueCell, text_byte: u8) -> u64 {
         }
         write_text(target_cell, &[text_byte])
     }
-}
-
-/// Puts a new string in a cell. 0, or the length of the message of why it
-/// fails.
-///
-/// # Safety
-/// `target_cell` is a cell of the program's memory, and `text_bytes` are
-/// not those of the string it holds.
-unsafe fn write_text(target_cell: *mut ValueCell, text_bytes: &[u8]) -> u64 {
-    // Safety: the block holds `text_bytes.len()` bytes.
-    unsafe {
-        let text_block = text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64);
-        if text_block.is_null() {
-            return write_failure(crate::script_memory::find_text_failure());
-        }
-        core::ptr::copy_nonoverlapping(
-            text_bytes.as_ptr(),
-            text_heap::find_text_bytes(text_block),
-            text_bytes.len(),
-        );
-        release_value(target_cell);
-        (*target_cell) = ValueCell {
-            cell_payload: text_block as u64,
-            cell_tag: u64::from(TEXT_TAG),
-        };
-    }
-    0
 }
 
 /// `target = null`.
@@ -3518,6 +3522,14 @@ pub unsafe extern "C" fn nphp_is_identical(left_cell: *const ValueCell, right_ce
         // Safety: both come from view_text_pair.
         return u64::from(unsafe { is_same_view(left_bytes, right_bytes) });
     }
+    // Two values of one tag that says all of them, or of two tags.
+    let (left_tag, right_tag) = (value_cells::read_tag(left_cell), value_cells::read_tag(right_cell));
+    if left_tag != right_tag {
+        return 0;
+    }
+    if matches!(left_tag, NULL_TAG | FALSE_TAG | TRUE_TAG) {
+        return 1;
+    }
     // Safety: as above.
     unsafe { check_identical_generally(left_cell, right_cell) }
 }
@@ -3566,12 +3578,26 @@ pub unsafe extern "C" fn nphp_read_argument(
         parameter_name: if argument_number == 1 { "min" } else { "max" },
     };
     let notice_list = NoticeList::default();
-    let converted_result = value_rules::convert_to_integer_argument(
-        argument_spot,
-        // Safety: the code checked that the cell has a value.
-        unsafe { view_cell(value_cell) },
+    // Safety: the code checked that the cells have values, and the field is
+    // in the program's memory.
+    let (value_view, argument_views, is_strict) = unsafe {
+        (
+            view_cell(value_cell),
+            [view_cell(minimum_cell), view_cell(maximum_cell)],
+            *(native_layout::CALL_RULE_ADDRESS as *const u64)
+                == value_types::CallRule::StrictCode as u64,
+        )
+    };
+    let converted_result = value_rules::refuse_own_argument(
+        value_rules::RAND_FUNCTION,
+        if is_strict { 2 } else { 0 },
+        |argument_index| argument_views[argument_index],
+        is_strict,
         &notice_list,
-    );
+    )
+    .and_then(|()| {
+        value_rules::convert_to_integer_argument(argument_spot, value_view, &notice_list)
+    });
     keep_notices(&notice_list);
     match converted_result {
         Ok(integer_value) => NumberPair {
@@ -3581,12 +3607,8 @@ pub unsafe extern "C" fn nphp_read_argument(
         Err(operation_failure) => {
             // The stack trace's first frame: `rand(min, max)`.
             let message_length = write_failure(operation_failure);
-            let argument_views = [minimum_cell, maximum_cell]
-                .into_iter()
-                // Safety: both of `rand`'s values, which the code checked.
-                .map(|argument_cell| unsafe { view_cell(argument_cell) });
             NumberPair {
-                first_number: value_cells::append_frame_views(message_length, "rand", argument_views),
+                first_number: value_cells::append_frame_views(message_length, "rand", argument_views.into_iter()),
                 second_number: 0,
             }
         }

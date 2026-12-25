@@ -30,7 +30,9 @@ use crate::error_handlers::{
     DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_TAKEN, HandlerEntry,
     call_level_handler, create_handler_state, find_handler_state, find_level_handler,
 };
-use crate::native_layout::{
+use crate::value_types::CallRule;
+use crate::name_lists;
+use crate::native_layout::{CALL_RULE_ADDRESS, 
     ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_PLACE_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
     NULL_TAG, NUMBER_CALL_ADDRESS, SCRATCH_ADDRESS, STORE_TAG, TEXT_TAG, TRUE_TAG, UNSET_TAG,
@@ -53,24 +55,7 @@ use crate::value_cells::{
     write_failure, write_stop,
 };
 use crate::value_rules::{
-    ArgumentSpot, CALLABLE_FUNCTION, PointerUse, CONSTANT_FUNCTION, COUNT_FUNCTION, SIZE_FUNCTION, count_items,
-    refuse_array_argument, CallFailure, DEFINE_FUNCTION,
-    CONFIG_VALUE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, EXIT_FUNCTION, ExitRequest,
-    convert_exit_argument, ERROR_REPORTING_FUNCTION, GET_HANDLER_FUNCTION,
-    INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
-    MEMORY_USAGE_FUNCTION, PEAK_USAGE_FUNCTION, RESET_PEAK_FUNCTION, find_usage_value,
-    TIME_LIMIT_FUNCTION, convert_time_limit,
-    LOADED_FILE_FUNCTION, PARSE_QUANTITY_FUNCTION, SCANNED_FILES_FUNCTION, find_own_name,
-    format_integer, format_value,
-    REGISTER_SHUTDOWN_FUNCTION, RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION,
-    TRIGGER_ERROR_FUNCTION,
-    USER_ERROR_FUNCTION, convert_error_level, convert_to_text_argument, find_log_target,
-    find_user_level, ValueView,
-    DEFINED_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE,
-    ARRAY_CALL_FUNCTION, NAMED_ARGUMENT_FAILURE, SPREAD_ARRAY_CALL, SPREAD_CALL, refuse_call_values,
-    MISSING_FUNCTION, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION,
-    ValueBuffer, check_argument_position, check_own_count, is_number_function, is_same_function_name,
-    convert_to_integer_argument, find_named_function, has_php_function, NameFilter, PHP_FUNCTION_NAMES,
+    ARRAY_CALL_FUNCTION, ArgumentSpot, CALLABLE_FUNCTION, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION, COUNT_FUNCTION, CallFailure, DEFINED_CONSTANTS_FUNCTION, DEFINED_FUNCTION, DEFINED_FUNCTIONS_FUNCTION, DEFINE_FUNCTION, DIE_FUNCTION, ERROR_LOG_FUNCTION, ERROR_REPORTING_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, EXIT_FUNCTION, ExitRequest, FindKind, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, INCLUDED_FILES_FUNCTION, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, LOADED_FILE_FUNCTION, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NAMED_ARGUMENT_FAILURE, NameFilter, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, PointerUse, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, check_argument_position, check_own_count, convert_error_level, convert_exit_argument, convert_time_limit, convert_to_integer_argument, convert_to_text_argument, count_items, find_log_target, find_named_function, find_own_name, find_usage_value, find_user_level, format_integer, format_value, has_php_function, is_number_function, is_same_function_name, refuse_call_values, refuse_own_argument,
 };
 
 /// More bytes than the longest name of PHP's functions has.
@@ -157,13 +142,16 @@ pub unsafe extern "C" fn nphp_find_function(
     // Can't fail: the emitted code passes the number of a `FindKind`, a constant.
     let find_kind = FindKind::find_kind_of(find_kind as u8).expect("nphp passes a kind");
     let notice_list = NoticeList::default();
-    if find_kind == FindKind::ExistsCheck && read_tag(name_cell) == ARRAY_TAG {
-        // It is no string: PHP's error, with the call's frame.
-        return NumberPair {
-            // Safety: the cell has a value, the call's only one.
-            first_number: unsafe { refuse_named_array(name_cell) },
-            second_number: 0,
-        };
+    if find_kind == FindKind::ExistsCheck && read_tag(name_cell) != TEXT_TAG {
+        // It is no string: PHP's error, if it is one, with the call's frame.
+        // Safety: the cell has a value, the call's only one.
+        let message_length = unsafe { refuse_checked_name(name_cell) };
+        if message_length != 0 {
+            return NumberPair {
+                first_number: message_length,
+                second_number: 0,
+            };
+        }
     }
     // Safety: the emitted code passes a cell with a value and the program's table and switches.
     let found_result = unsafe {
@@ -274,12 +262,13 @@ pub unsafe extern "C" fn nphp_declare_function(
     })
 }
 
-/// The length of the message of `function_exists([...])`.
+/// The length of the message of `function_exists([...])`, or under
+/// `strict_types` of a value that is no string; 0 when it is a name.
 ///
 /// # Safety
-/// `name_cell` holds an array.
+/// `name_cell` has a value.
 #[cold]
-unsafe fn refuse_named_array(name_cell: *const ValueCell) -> u64 {
+unsafe fn refuse_checked_name(name_cell: *const ValueCell) -> u64 {
     let call_state = CallState {
         function_number: EXISTS_FUNCTION,
         argument_cells: name_cell as u64,
@@ -287,10 +276,11 @@ unsafe fn refuse_named_array(name_cell: *const ValueCell) -> u64 {
     };
     // Safety: the caller's promise.
     unsafe {
-        match refuse_array_argument(
+        match refuse_own_argument(
             EXISTS_FUNCTION,
             1,
             |_| view_cell(name_cell),
+            is_call_strict(),
             &NoticeList::default(),
         ) {
             Err(operation_failure) => {
@@ -299,6 +289,14 @@ unsafe fn refuse_named_array(name_cell: *const ValueCell) -> u64 {
             Ok(()) => 0,
         }
     }
+}
+
+/// Whether the call being made of one of nphp's own functions is under
+/// `strict_types`: its file kept that ([`CALL_RULE_ADDRESS`]).
+#[inline(always)]
+fn is_call_strict() -> bool {
+    // Safety: the field is in the program's memory.
+    unsafe { *(CALL_RULE_ADDRESS as *const u64) == CallRule::StrictCode as u64 }
 }
 
 /// Works out a call by name before the compiled code makes it: checks
@@ -335,7 +333,7 @@ pub unsafe extern "C" fn nphp_resolve_call(
     }
     // The usual calls of the handlers' functions and of some functions
     // for settings first; the others don't pay for a call.
-    if matches!(
+    if !is_call_strict() && matches!(
         call_state.function_number,
         GET_HANDLER_FUNCTION
             | RESTORE_HANDLER_FUNCTION
@@ -510,6 +508,11 @@ unsafe fn resolve_long_call(
     constant_cell: *mut ValueCell,
 ) -> u64 {
     let notice_list = NoticeList::default();
+    if matches!(call_state.function_number, USER_CALL_FUNCTION | ARRAY_CALL_FUNCTION) {
+        // PHP makes the call that `call_user_func` asks for itself.
+        // Safety: the field is in the program's memory.
+        unsafe { *(CALL_RULE_ADDRESS as *mut u64) = CallRule::InternalCall as u64 };
+    }
     loop {
         if let Err(function_failure) =
             check_own_count(call_state.function_number, call_state.argument_count as u32)
@@ -552,12 +555,14 @@ unsafe fn resolve_long_call(
     let has_array = (0..call_state.argument_count as usize)
         // Safety: the call state still holds the call's own cells.
         .any(|argument_index| unsafe { read_tag(argument_cells.add(argument_index)) } == ARRAY_TAG);
-    if has_array {
-        let refuse_result = refuse_array_argument(
+    let is_strict = is_call_strict();
+    if has_array || is_strict {
+        let refuse_result = refuse_own_argument(
             call_state.function_number,
             call_state.argument_count as usize,
             // Safety: the call state still holds the call's own cells.
             |argument_index| unsafe { view_cell(argument_cells.add(argument_index)) },
+            is_strict,
             &notice_list,
         );
         if let Err(operation_failure) = refuse_result {
@@ -601,7 +606,12 @@ unsafe fn call_known_function(
     };
     // Safety: as this function's contract.
     let message_length = unsafe {
-        match resolve_quick_call(&mut call_state, function_table, switch_base) {
+        let quick_result = if is_call_strict() {
+            None
+        } else {
+            resolve_quick_call(&mut call_state, function_table, switch_base)
+        };
+        match quick_result {
             Some(message_length) => message_length,
             None => resolve_long_call(&mut call_state, function_table, switch_base, constant_cell),
         }
@@ -650,6 +660,41 @@ pub unsafe extern "C" fn nphp_call_known(
     NumberPair {
         first_number: call_state.argument_cells,
         second_number: call_state.argument_count,
+    }
+}
+
+/// `get_included_files()` or `get_required_files()`, called directly:
+/// with no value, the kept list at once.
+///
+/// # Safety
+/// As [`nphp_call_known`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_list_files(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_table: *const u8,
+    switch_base: *const u8,
+    constant_cell: *mut ValueCell,
+    function_number: i64,
+) -> NumberPair {
+    if argument_count == 0
+        && let Ok(path_list) = crate::included_files::list_included_files()
+    {
+        return NumberPair {
+            first_number: path_list.into_address(),
+            second_number: u64::from(ARRAY_TAG),
+        };
+    }
+    // Safety: as this function's contract.
+    unsafe {
+        nphp_call_known(
+            argument_cells,
+            argument_count,
+            function_table,
+            switch_base,
+            constant_cell,
+            function_number,
+        )
     }
 }
 
@@ -1022,6 +1067,59 @@ unsafe fn resolve_own_call(
                     crate::pointer_uses::read_pointed_item(own_array.find_view(), pointer_use).into_cell();
                 give_value(call_state, pointed_cell.cell_payload, pointed_cell.cell_tag as u8);
             }
+        }
+        INCLUDED_FILES_FUNCTION | REQUIRED_FILES_FUNCTION => {
+            return give_array(call_state, crate::included_files::list_included_files());
+        }
+        DEFINED_FUNCTIONS_FUNCTION | DEFINED_CONSTANTS_FUNCTION => {
+            // Safety: check_own_count gives them 0 or 1 values.
+            let flag_view =
+                (call_state.argument_count > 0).then(|| unsafe { view_cell(argument_cells) });
+            if call_state.function_number == DEFINED_CONSTANTS_FUNCTION {
+                let is_grouped = crate::scope_rules::read_flag_argument(
+                    "get_defined_constants",
+                    "categorize",
+                    flag_view,
+                    notice_list,
+                );
+                return give_array(
+                    call_state,
+                    crate::scope_rules::list_constants(is_grouped, |own_array| {
+                        // Safety: the program's cell for its constants.
+                        unsafe { crate::constant_names::add_own_constants(own_array, constant_cell) }
+                    }),
+                );
+            }
+            crate::scope_rules::read_flag_argument(
+                "get_defined_functions",
+                "exclude_disabled",
+                flag_view,
+                notice_list,
+            );
+            keep_notices(notice_list);
+            if flag_view.is_some() {
+                keep_message(crate::php_messages::E_DEPRECATED, |message_writer| {
+                    message_writer.write_str(crate::scope_rules::FUNCTION_FLAG_MESSAGE)
+                });
+            }
+            let functions_result = crate::scope_rules::list_functions(|own_list| {
+                let mut add_result = Ok(());
+                // Safety: the table and switches are the program's.
+                unsafe {
+                    visit_table_functions(function_table, switch_base, &mut |lower_name| {
+                        if add_result.is_ok() {
+                            add_result = crate::scope_rules::add_listed_text(own_list, lower_name);
+                        }
+                    });
+                }
+                add_result?;
+                crate::included_files::add_eval_texts(
+                    own_list,
+                    crate::included_files::FUNCTION_LIST_KIND,
+                )
+                .map(|_| ())
+            });
+            return give_array(call_state, functions_result);
         }
         COUNT_FUNCTION | SIZE_FUNCTION => {
             // Safety: check_own_count gives `count` 1 or 2 values.
@@ -1698,6 +1796,19 @@ fn give_handler_name(call_state: &mut CallState, error_handler: &HandlerEntry) -
 }
 
 /// The value one of nphp's own functions gives: its payload and its tag.
+fn give_array(
+    call_state: &mut CallState,
+    array_result: Result<ArrayValue, crate::array_blocks::ArrayFailure>,
+) -> u64 {
+    match array_result {
+        Ok(given_array) => {
+            give_value(call_state, given_array.into_address(), ARRAY_TAG);
+            0
+        }
+        Err(array_failure) => write_failure(array_failure.into()),
+    }
+}
+
 fn give_value(call_state: &mut CallState, cell_payload: u64, cell_tag: u8) {
     call_state.function_number = GIVEN_VALUE;
     call_state.argument_cells = cell_payload;
@@ -1756,7 +1867,7 @@ unsafe fn view_own_call(
         .iter()
         .find(|(_, own_number)| *own_number == call_state.function_number)?;
     // A parameter of type `string` took `null` as "".
-    let is_text_first = matches!(
+    let is_text_first = !is_call_strict() && matches!(
         *own_name,
         "constant" | "defined" | "define" | "trigger_error" | "user_error" | "error_log"
             | "function_exists"
@@ -1926,10 +2037,12 @@ pub unsafe extern "C" fn nphp_read_argument_at(
         // Safety: the emitted code passes a cell with a value.
         unsafe { view_cell(position_cell) },
         argument_count,
+        is_call_strict(),
         &notice_list,
     ) {
         Ok(argument_position) => argument_position,
         Err(function_failure) => {
+            keep_notices(&notice_list);
             let message_length = write_function_failure(function_failure);
             // Safety: the position cell is one cell with a value.
             return unsafe { append_call_frame(message_length, "func_get_arg", position_cell, 1) };
@@ -2442,7 +2555,7 @@ unsafe fn find_switched_function(
     }
     // Most names a script asks about are none of PHP's: the filter says so
     // without a search.
-    static PHP_NAME_FILTER: NameFilter = NameFilter::create_filter(PHP_FUNCTION_NAMES);
+    static PHP_NAME_FILTER: NameFilter = NameFilter::create_filter(name_lists::FUNCTION_NAMES);
     if !PHP_NAME_FILTER.has_bit(name_bit) {
         return None;
     }
@@ -2524,6 +2637,44 @@ pub(crate) unsafe fn find_table_function(
         // Another declaration of the name may be on.
     }
     None
+}
+
+/// Shows `visit_name` the name, in lower case, of each function of the
+/// script that can be called now, in the order they are declared.
+///
+/// # Safety
+/// The table and switches are the program's.
+pub(crate) unsafe fn visit_table_functions(
+    function_table: *const u8,
+    switch_base: *const u8,
+    visit_name: &mut dyn FnMut(&[u8]),
+) {
+    let function_count = read_table_number(function_table, 0) as usize;
+    for listed_rank in 0..function_count {
+        // Above the flag of the entry at a place: which entry is listed
+        // at that place.
+        let rank_offset = TABLE_HEADER_SIZE + listed_rank * TABLE_ENTRY_SIZE;
+        let entry_index = (read_table_number(function_table, rank_offset + 12) >> 1) as usize;
+        if entry_index >= function_count {
+            continue;
+        }
+        let entry_offset = TABLE_HEADER_SIZE + entry_index * TABLE_ENTRY_SIZE;
+        let name_offset = read_table_number(function_table, entry_offset) as usize;
+        let name_length = read_table_number(function_table, entry_offset + 4) as usize;
+        let function_index = read_table_number(function_table, entry_offset + 8);
+        let function_flags = read_table_number(function_table, entry_offset + 12);
+        // Safety: the table nphp wrote has the name's bytes at that offset,
+        // and the program has a switch for each function of its table.
+        unsafe {
+            if function_flags & ALWAYS_ON_FLAG != 0 || *switch_base.add(function_index as usize) != 0
+            {
+                visit_name(core::slice::from_raw_parts(
+                    function_table.add(name_offset),
+                    name_length,
+                ));
+            }
+        }
+    }
 }
 
 /// Where the function of `function_number` is declared: its file's part

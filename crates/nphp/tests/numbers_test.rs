@@ -424,3 +424,89 @@ fn refuse_wrong_arguments() {
         );
     }
 }
+
+/// PHP's functions on numbers called from a file with `strict_types`: a
+/// value of another type stops the script, `null` too, but for a whole
+/// number given for a float; and so in a call by a name worked out, by
+/// `call_user_func` and with a value given by name. What the calls that
+/// fit give is checked by `comparison/same_output/strict_numbers.php`.
+#[test]
+fn stop_numbers_under_strict_types() {
+    for (case_index, (call_text, error_text, shown_call)) in [
+        (
+            "abs('5')",
+            "abs(): Argument #1 ($num) must be of type int|float, string given",
+            "abs('5')",
+        ),
+        (
+            "sqrt(null)",
+            "sqrt(): Argument #1 ($num) must be of type float, null given",
+            "sqrt(NULL)",
+        ),
+        (
+            "round(2.5, true)",
+            "round(): Argument #2 ($precision) must be of type int, true given",
+            "round(2.5, true)",
+        ),
+        (
+            "intdiv(7, 2.0)",
+            "intdiv(): Argument #2 ($num2) must be of type int, float given",
+            "intdiv(7, 2.0)",
+        ),
+        (
+            "hexdec(10)",
+            "hexdec(): Argument #1 ($hex_string) must be of type string, int given",
+            "hexdec(10)",
+        ),
+        (
+            "dechex('10')",
+            "dechex(): Argument #1 ($num) must be of type int, string given",
+            "dechex('10')",
+        ),
+        (
+            "mt_rand('1', 2)",
+            "mt_rand(): Argument #1 ($min) must be of type int, string given",
+            "mt_rand('1', 2)",
+        ),
+        (
+            "fmod(7, $number_text)",
+            "fmod(): Argument #2 ($num2) must be of type float, string given",
+            "fmod(7, '16')",
+        ),
+        (
+            "$function_name($number_text)",
+            "sqrt(): Argument #1 ($num) must be of type float, string given",
+            "sqrt('16')",
+        ),
+        (
+            "$function_name(num: $number_text)",
+            "sqrt(): Argument #1 ($num) must be of type float, string given",
+            "sqrt('16')",
+        ),
+        (
+            "call_user_func('floor', $number_text)",
+            "floor(): Argument #1 ($num) must be of type int|float, string given",
+            "floor('16')",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        check_answer(
+            &format!("strict-argument-{case_index}"),
+            &[(
+                "main.php",
+                &format!(
+                    "<?php\ndeclare(strict_types=1);\n$function_name = 'sqrt'; $number_text = '16';\necho sqrt(16), max('5', 4), \"\\n\";\necho {call_text};\n"
+                ),
+            )],
+            (
+                FAILURE_EXIT_CODE,
+                &format!(
+                    "45\n\nFatal error: Uncaught TypeError: {error_text} in ROOT/main.php:5\nStack trace:\n#0 ROOT/main.php(5): {shown_call}\n#1 {{main}}\n  thrown in ROOT/main.php on line 5\n"
+                ),
+                "",
+            ),
+        );
+    }
+}

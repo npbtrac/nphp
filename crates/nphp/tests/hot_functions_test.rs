@@ -90,8 +90,13 @@ fn keep_used_functions_together() {
         panic!("run with --release: the lists have a release build's symbols");
     }
     let output_folder = std::path::Path::new(env!("OUT_DIR"));
-    let piece_paths = ["native_runtime", "names_runtime", "eval_runtime"]
-        .map(|piece_name| output_folder.join(format!("{piece_name}.elf")));
+    let piece_paths = [
+        "native_runtime",
+        "names_runtime",
+        "types_runtime",
+        "eval_runtime",
+    ]
+    .map(|piece_name| output_folder.join(format!("{piece_name}.elf")));
     for (list_name, own_mark, program_paths) in [
         (
             "used_functions.txt",

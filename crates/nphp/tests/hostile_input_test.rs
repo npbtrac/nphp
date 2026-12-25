@@ -716,6 +716,135 @@ fn survive_hostile_strings() {
     ]);
 }
 
+/// Arrays that are huge, deeply nested, made without end or changed while
+/// something walks them, and the functions that work on a scope's
+/// variables with names and flags that are none.
+#[test]
+fn survive_hostile_arrays() {
+    check_hostile_cases(vec![
+        create_case(
+            "deep-literal",
+            &format!(
+                "<?php\n$a = {}{};\n",
+                "[".repeat(100_000),
+                "]".repeat(100_000)
+            ),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "open-literals",
+            &format!("<?php\n$a = {}", "['k' => [".repeat(50_000)),
+            (FAILURE_EXIT_CODE, "nphp: "),
+        ),
+        create_case(
+            "deep-pattern",
+            &format!(
+                "<?php\n{}$a{} = [];\n",
+                "[".repeat(100_000),
+                "]".repeat(100_000)
+            ),
+            (FAILURE_EXIT_CODE, NESTING_TEXT),
+        ),
+        create_case(
+            "many-elements",
+            &format!(
+                "<?php\n$a = [{}];\necho count($a), 'end';\n",
+                "1,".repeat(200_000)
+            ),
+            (0, "200000end"),
+        ),
+        create_case(
+            "largest-key",
+            "<?php\n$a = [PHP_INT_MAX => 1];\n$a[] = 2;\n",
+            (
+                FAILURE_EXIT_CODE,
+                "Cannot add element to the array as the next element is already occupied",
+            ),
+        ),
+        create_case(
+            "lowest-key",
+            "<?php\n$a = [PHP_INT_MIN => 1, PHP_INT_MAX - 1 => 2];\n$a[] = 3;\necho count($a), 'end';\n",
+            (0, "3end"),
+        ),
+        create_case(
+            "list-without-end",
+            "<?php\n$a = [];\nwhile (true) { $a[] = $a; }\n",
+            (FAILURE_EXIT_CODE, "Fatal error: "),
+        ),
+        create_case(
+            "table-without-end",
+            "<?php\nini_set('memory_limit', '2M');\n$a = [];\n$i = 0;\nwhile (true) { $a[\"k$i\"] = $i++; }\n",
+            (FAILURE_EXIT_CODE, SMALL_MEMORY_TEXT),
+        ),
+        create_case(
+            "spread-without-end",
+            "<?php\n$a = [1, 2];\nwhile (true) { $a = [...$a, ...$a]; }\n",
+            (FAILURE_EXIT_CODE, MEMORY_TEXT),
+        ),
+        create_case(
+            "deep-without-end",
+            "<?php\n$a = [];\nwhile (true) { $a = [$a]; }\n",
+            (FAILURE_EXIT_CODE, MEMORY_TEXT),
+        ),
+        create_case(
+            "changed-in-a-walk",
+            "<?php\n$a = [1, 2, 3];\nforeach ($a as $k => $v) { unset($a[$k]); $a[] = $v; $a = [$a]; }\necho count($a), 'end';\n",
+            (0, "1end"),
+        ),
+        create_case(
+            "extract-over-itself",
+            "<?php\n$a = ['a' => ['b' => 1], 'b' => 2, 'this ' => 1, '' => 1, \"\\0\" => 1, 5 => 1];\necho extract($a), extract($a), 'end';\n",
+            (0, "21end"),
+        ),
+        create_case(
+            "extract-this",
+            "<?php\nfunction f() { extract(['this' => 1]); }\nf();\necho 'end';\n",
+            (FAILURE_EXIT_CODE, "Error: Cannot re-assign $this"),
+        ),
+        create_case(
+            "extract-flags",
+            "<?php\nextract(['a' => 1], 99);\n",
+            (
+                FAILURE_EXIT_CODE,
+                "extract(): Argument #2 ($flags) must be a valid extract type",
+            ),
+        ),
+        create_case(
+            "extract-prefix",
+            "<?php\nextract(['a' => 1], EXTR_PREFIX_ALL, '1 2');\n",
+            (
+                FAILURE_EXIT_CODE,
+                "extract(): Argument #3 ($prefix) must be a valid identifier",
+            ),
+        ),
+        create_case(
+            "extract-many",
+            "<?php\n$a = [];\nfor ($i = 0; $i < 300000; $i++) { $a[\"v$i\"] = $i; }\necho extract($a), 'end';\n",
+            (0, "300000end"),
+        ),
+        create_case(
+            "compact-deep",
+            "<?php\n$x = 1;\n$a = ['x'];\nfor ($i = 0; $i < 200000; $i++) { $a = [$a]; }\necho count(compact($a)), 'end';\n",
+            (0, "1end"),
+        ),
+        create_case(
+            "globals-in-globals",
+            "<?php\n$a = 1;\nfor ($i = 0; $i < 5; $i++) { $GLOBALS['a'] = $GLOBALS; }\necho count($a['a']['a']) > 1, 'end';\n",
+            (0, "1end"),
+        ),
+        create_case(
+            "globals-without-end",
+            "<?php\n$i = 0;\nwhile (true) { $GLOBALS['g' . $i] = 'x'; $i++; }\n",
+            (FAILURE_EXIT_CODE, ""),
+        ),
+        create_case(
+            "list-of-itself-by-name",
+            "<?php\n$n = 'n';\n$$n = [$n, $GLOBALS['n']];\necho count($n), 'end';\n",
+            (0, "2end"),
+        ),
+    ]);
+}
+
 /// Functions on numbers (epic 20, story 6) with digits without end, sizes
 /// past the memory, modes, bases and types there are none of, hundreds of
 /// values, and calls inside calls.
@@ -1474,6 +1603,13 @@ const RANDOM_LINES: &[&str] = &[
     "$i = 0; while ($i < 5) {}",
     "echo 1e308 * 10, -1e308 * 10, 0.1 + 0.2, (int) 1e30, (string) 1e30;",
     "echo '1e1000' + 0, '9223372036854775808' + 0, ' 1' + 1, '1 ' + 1, 'x' + 1;",
+    "$i = [$i, 'k' => [1, $i]]; $GLOBALS['i'][] = $i; echo count($GLOBALS);",
+    "foreach ($i as $k => $v) { $GLOBALS[$k] = $v; unset($GLOBALS['i'], $i[$k]); }",
+    "extract($GLOBALS); extract(['i' => 5, '5' => 1], EXTR_PREFIX_ALL, 'v'); echo $v_i;",
+    "function take_all($a, ...$b) { extract($b, EXTR_SKIP); return compact('a', ['b', 'c']) + get_defined_vars(); } $i = take_all($i, 1, [2]);",
+    "[$i, [, $k]] = [[$i], $i] + [1, 2]; [$i, $k] = [$k, $i];",
+    "$n = 'i'; $$n[] = $GLOBALS[$n]; eval('$GLOBALS[\"n\"] = compact(\"i\", \"n\");');",
+    "echo count(get_included_files()), count(get_defined_constants(true)), count(get_defined_functions()['user']);",
 ];
 
 /// Values a number or a string of a line becomes.
