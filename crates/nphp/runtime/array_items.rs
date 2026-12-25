@@ -7,11 +7,11 @@ use core::sync::atomic::{AtomicU16, AtomicU64};
 use crate::array_blocks::{ArrayValue, ArrayView, LastMiss};
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG,
-    KEPT_BLOCKS_ADDRESS, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
+    KEPT_BLOCKS_ADDRESS, KEPT_KEYS_ADDRESS, KEPT_KEYS_SIZE, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
     RECENT_PLACES_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 pub use crate::native_layout::KEPT_BLOCK_COUNT;
-use crate::key_texts::pack_key_bytes;
+use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, pack_key_bytes};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell,
@@ -526,6 +526,21 @@ pub fn write_miss_numbers(miss_numbers: LastMiss) {
 pub fn forget_last_miss() {
     // Safety: as [`read_miss_numbers`].
     unsafe { *(LAST_MISS_ADDRESS as *mut u64) = 0 };
+}
+
+/// What is kept of the short keys read last (`src/key_texts.rs`), at a
+/// place.
+#[inline(always)]
+pub fn read_kept_key(key_place: usize) -> KeptKey {
+    // Safety: as [`read_miss_numbers`]; the place is one there is.
+    unsafe { *(KEPT_KEYS_ADDRESS as *const KeptKey).add(key_place % KEPT_KEY_COUNT) }
+}
+
+#[inline(always)]
+pub fn write_kept_key(key_place: usize, kept_key: KeptKey) {
+    const _: () = assert!(size_of::<[KeptKey; KEPT_KEY_COUNT]>() == KEPT_KEYS_SIZE as usize);
+    // Safety: as [`read_kept_key`].
+    unsafe { *(KEPT_KEYS_ADDRESS as *mut KeptKey).add(key_place % KEPT_KEY_COUNT) = kept_key };
 }
 
 /// The block kept at a place, which stays there

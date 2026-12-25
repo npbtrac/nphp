@@ -842,3 +842,26 @@ fn run_nphp_once(test_name: &str, script_line: &str) -> String {
     assert_ne!(run_answer.exit_code, Some(0), "{script_line}");
     format!("{}{}", run_answer.output_text, run_answer.error_text)
 }
+
+/// Variables that only ever get whole numbers, and arrays written with
+/// them: compiled code leaves out the looks at their types, and must not
+/// where one has no value (yet, or since `unset`), where a file included
+/// or a call gives it something else, or where a sum became a float.
+#[test]
+fn keep_variables_of_numbers() {
+    check_answer(
+        "number-variables",
+        &[
+            (
+                "main.php",
+                "<?php\nfunction list_pair($first, $count) { $number = $count % 5; $first_items = [$first, $number, 'k' => 7, $number]; $first = 'text'; unset($number); $second_items = [@$number, $first]; $number = 3; return [$first_items, $second_items, $number]; }\nfor ($i = 0; $i < 2; ++$i) { $rest = $i % 2; if ($i > 0) { unset($rest); } $pair = [$i, @$rest, 9]; echo $pair[1] === null ? 'null ' : 'number ', $pair[0] + $pair[2], ' '; }\n$changed = 5 % 3; include 'part.php'; $kept = [$changed, 1, $changed]; echo $kept[0], $kept[2], \"\\n\";\n$most = PHP_INT_MAX; $most++; $sum_items = [$most, 1, $most]; echo $sum_items[0] === $sum_items[2] ? 'same ' : 'other ', $sum_items[0], ' ';\n[$one, $two, $three] = list_pair('a', 13); echo $one[0], $one[1], $one['k'], $one[2], ' ', $two[0] ?? 'none', $two[1], $three, \"\\n\";\n$turn = 4 % 3; $turn_items = [$turn, $turn, [$turn, 'x' . $turn, $turn], $turn]; $other_items = $turn_items; $turn = 9 % 5; $turn_items[1] = $turn; echo $turn_items[1], $other_items[1], $turn_items[2][1], $other_items[2][2], $other_items[3], \"\\n\";\n",
+            ),
+            ("part.php", "<?php\n$changed = 'part';\n"),
+        ],
+        (
+            0,
+            "number 9 null 10 partpart\nsame 9.2233720368548E+18 a373 nonetext3\n41x111\n",
+            "",
+        ),
+    );
+}

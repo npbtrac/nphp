@@ -2111,6 +2111,10 @@ pub unsafe extern "C" fn nphp_write_key(target_cell: *mut ValueCell, key_word: u
     // Safety: the caller's promise; the tag says the payload is a live
     // block, whose string is let go of.
     unsafe {
+        if let Some(kept_block) = key_texts::share_kept_key(key_word) {
+            write_item(target_cell, ItemValue::take_cell(kept_block.into_cell()));
+            return 0;
+        }
         if value_cells::read_tag(target_cell) == TEXT_TAG {
             let key_bytes = key_text.find_bytes();
             let text_block = text_heap::reuse_text(
@@ -2127,7 +2131,8 @@ pub unsafe extern "C" fn nphp_write_key(target_cell: *mut ValueCell, key_word: u
                 return 0;
             }
         }
-        match key_text.read_text() {
+        let (key_number, key_length) = (key_word >> 8, key_text.find_bytes().len());
+        match array_items::KeyBlock::create_packed(key_number, key_length) {
             Some(key_block) => {
                 write_item(target_cell, ItemValue::take_cell(key_block.into_cell()));
                 0

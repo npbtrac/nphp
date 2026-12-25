@@ -15,9 +15,10 @@ use crate::array_blocks::{
     NO_NEXT_KEY, POINTER_PLACE_OFFSET, ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
+use crate::key_texts::{KEPT_KEY_FACTOR, KEPT_KEY_SHIFT, KeptKey};
 use crate::native_layout::{
-    NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET, TEXT_SIZE_OFFSET,
-    WALK_ADDS_KEY, WALK_STEPS_DOWN,
+    KEPT_KEYS_ADDRESS, NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET,
+    TEXT_SIZE_OFFSET, WALK_ADDS_KEY, WALK_STEPS_DOWN,
 };
 use crate::value_rules::{OffsetReadKind, PointerUse, StepDirection, find_text_key};
 
@@ -603,10 +604,9 @@ impl NativeCompiler<'_> {
         } else {
             general_label
         };
+        self.emit_integer_check(ValueOperand::SlotValue(key_read.right_slot), general_label);
         let slot_base = self.slot_base;
         let assembler = &mut self.code_assembler;
-        assembler.emit_compare_byte(find_tag_field(slot_base, key_read.right_slot), INTEGER_TAG);
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
         assembler.emit_compare_byte(
             find_tag_field(slot_base, key_read.container_slot),
             ARRAY_TAG,
@@ -876,7 +876,8 @@ impl NativeCompiler<'_> {
             assembler.place_label(ready_label);
             assembler.begin_cold_code();
             assembler.place_label(release_label);
-            assembler.emit_bytes(&[0x50, 0x52]); // push rax; push rdx
+            assembler.emit_push(RAX_REGISTER);
+            assembler.emit_push(RDX_REGISTER);
             emit_block_operation(
                 assembler,
                 LOAD_ADDRESS,
@@ -885,7 +886,8 @@ impl NativeCompiler<'_> {
                 cell_field,
             );
             assembler.emit_call_address(NPHP_RELEASE_CELL_ADDRESS);
-            assembler.emit_bytes(&[0x5A, 0x58]); // pop rdx; pop rax
+            assembler.emit_pop(RDX_REGISTER);
+            assembler.emit_pop(RAX_REGISTER);
             if is_filled {
                 // `null` until the program writes it.
                 emit_block_operation(assembler, CONSTANT_STORE, 0, RDX_REGISTER, tag_field);
@@ -920,17 +922,24 @@ impl NativeCompiler<'_> {
     /// or the string an earlier turn put there when the array is written
     /// again ([`Self::emit_refill_look`]): that one changes places with
     /// the string moved in ([`Self::emit_item_store`]).
+    ///
+    /// The label is where the runtime has to do it, if it ever has.
     pub(super) fn emit_place_store(
         &mut self,
         bytecode_program: &BytecodeProgram,
         (target_slot, place_index): (u32, u32),
         source_operand: ValueOperand,
-        is_moved: bool,
-    ) -> CodeLabel {
+        (is_moved, is_own_array): (bool, bool),
+    ) -> Option<CodeLabel> {
         let general_label = self.code_assembler.create_label();
         self.code_assembler
             .emit_load_memory(RAX_REGISTER, find_cell_field(self.slot_base, target_slot));
-        emit_own_check(&mut self.code_assembler, general_label);
+        if !is_own_array {
+            emit_own_check(&mut self.code_assembler, general_label);
+        }
+        if self.emit_whole_place(source_operand, place_index) {
+            return (!is_own_array).then_some(general_label);
+        }
         emit_place_address(&mut self.code_assembler, i64::from(place_index));
         self.emit_source_load(bytecode_program, source_operand, is_moved, general_label);
         match source_operand {
@@ -939,7 +948,44 @@ impl NativeCompiler<'_> {
             }
             _ => emit_value_store(&mut self.code_assembler),
         }
-        general_label
+        Some(general_label)
+    }
+
+    /// The element `place_index` of the array rax points at = a whole
+    /// number, where the source surely is one.
+    fn emit_whole_place(&mut self, source_operand: ValueOperand, place_index: u32) -> bool {
+        let place_offset = ARRAY_HEADER_SIZE as u32 + ARRAY_ITEM_SIZE as u32 * place_index;
+        let written_number = match source_operand {
+            ValueOperand::ConstantValue(integer_value) => match i32::try_from(integer_value) {
+                Ok(short_number) => Some(short_number),
+                Err(_) => return false,
+            },
+            ValueOperand::SlotValue(source_slot) if self.is_surely_whole(source_slot) => None,
+            _ => return false,
+        };
+        if written_number.is_none() {
+            self.emit_load_integer(RCX_REGISTER, source_operand);
+        }
+        let assembler = &mut self.code_assembler;
+        match written_number {
+            Some(short_number) => {
+                emit_block_constant(assembler, RAX_REGISTER, place_offset, short_number);
+            }
+            None => emit_block_operation(
+                assembler,
+                STORE_WORD,
+                RCX_REGISTER,
+                RAX_REGISTER,
+                place_offset,
+            ),
+        }
+        emit_block_constant(
+            assembler,
+            RAX_REGISTER,
+            place_offset + u32::from(TAG_OFFSET),
+            i32::from(INTEGER_TAG),
+        );
+        true
     }
 
     /// The next turn of a `foreach` ([`CodeInstruction::WalkNext`]): the
@@ -993,14 +1039,36 @@ impl NativeCompiler<'_> {
             assembler.place_label(table_label);
             // A short key, which the table keeps itself, becomes a string.
             let packed_label = assembler.create_label();
+            let kept_label = assembler.create_label();
+            let miss_label = assembler.create_label();
             let stub_label = self.add_runtime_stub(block_index, instruction_line);
             self.emit_table_key(place_field, packed_label);
+            self.code_assembler.place_label(kept_label);
             self.emit_pair_release(key_slot, (RAX_REGISTER, RCX_REGISTER));
             let assembler = &mut self.code_assembler;
             assembler.emit_store_memory(find_cell_field(slot_base, key_slot), RAX_REGISTER);
             assembler.emit_store_memory(find_tag_field(slot_base, key_slot), RCX_REGISTER);
             assembler.emit_jump(body_label);
+            // The string kept for it, as `key_texts::share_kept_key`.
             assembler.place_label(packed_label);
+            assembler.emit_load_constant(RCX_REGISTER, KEPT_KEY_FACTOR as i64);
+            assembler.emit_bytes(&[0x48, 0x0F, 0xAF, 0xC8]); // imul rcx, rax
+            assembler.emit_bytes(&[0x48, 0xC1, 0xE9, KEPT_KEY_SHIFT]); // shr rcx, imm8
+            const _: () = assert!(size_of::<KeptKey>() == 1 << 4);
+            assembler.emit_bytes(&[0xC1, 0xE1, 0x04]); // shl ecx, 4
+            let kept_address = KEPT_KEYS_ADDRESS as u32;
+            assembler.emit_bytes(&[0x48, 0x39, 0x81]); // cmp [rcx+disp32], rax
+            assembler.emit_bytes(&kept_address.to_le_bytes());
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, miss_label);
+            assembler.emit_bytes(&[0x48, 0x8B, 0x89]); // mov rcx, [rcx+disp32]
+            assembler.emit_bytes(&(kept_address + 8).to_le_bytes());
+            assembler.emit_register_operation(TEST_OPCODE, RCX_REGISTER, RCX_REGISTER);
+            assembler.emit_jump_if(EQUAL_CONDITION, miss_label);
+            assembler.emit_base_operation(STEP_WORD, STEP_NUMBER, RCX_REGISTER, 0);
+            assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RCX_REGISTER);
+            assembler.emit_load_constant(RCX_REGISTER, i64::from(TEXT_TAG));
+            assembler.emit_jump(kept_label);
+            assembler.place_label(miss_label);
             assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
             assembler.emit_load_effective(RDI_REGISTER, find_cell_field(slot_base, key_slot));
             self.emit_value_routine(NPHP_WRITE_KEY_ADDRESS, block_index);
@@ -1238,12 +1306,12 @@ impl NativeCompiler<'_> {
             }
             ItemKey::SlotValue(key_slot) => {
                 let slot_base = self.slot_base;
+                let is_whole = self.is_surely_whole(key_slot);
+                let text_label = self.code_assembler.create_label();
+                self.emit_integer_check(ValueOperand::SlotValue(key_slot), text_label);
                 let assembler = &mut self.code_assembler;
-                let text_label = assembler.create_label();
                 let key_field = find_cell_field(slot_base, key_slot);
                 let tag_field = find_tag_field(slot_base, key_slot);
-                assembler.emit_compare_byte(tag_field, INTEGER_TAG);
-                assembler.emit_jump_if(NOT_EQUAL_CONDITION, text_label);
                 assembler.emit_load_memory(RSI_REGISTER, key_field);
                 emit_form_compare(assembler);
                 assembler.emit_jump_if(NOT_EQUAL_CONDITION, table_label);
@@ -1272,14 +1340,16 @@ impl NativeCompiler<'_> {
                 if is_opening {
                     assembler.emit_jump(missing_label);
                 }
-                assembler.emit_compare_byte(tag_field, TEXT_TAG);
-                assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
-                assembler.emit_load_memory(RSI_REGISTER, key_field);
-                emit_search_call(
-                    assembler,
-                    NPHP_FIND_TEXT_ITEM_ADDRESS,
-                    (found_label, missing_label),
-                );
+                if !is_whole {
+                    assembler.emit_compare_byte(tag_field, TEXT_TAG);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+                    assembler.emit_load_memory(RSI_REGISTER, key_field);
+                    emit_search_call(
+                        assembler,
+                        NPHP_FIND_TEXT_ITEM_ADDRESS,
+                        (found_label, missing_label),
+                    );
+                }
                 assembler.end_cold_code();
             }
         }
@@ -1348,12 +1418,12 @@ impl NativeCompiler<'_> {
         assembler.emit_load_effective(RDX_REGISTER, hint_field);
         if is_opening {
             // The cell, for the runtime to open the element if it isn't there.
-            assembler.emit_bytes(&[0x41, 0x50]); // push r8
+            assembler.emit_push_extended(0);
         }
         assembler.emit_register_operation(MOV_OPCODE, RDI_REGISTER, RAX_REGISTER);
         assembler.emit_call_address(NPHP_FIND_WRITTEN_ITEM_ADDRESS);
         if is_opening {
-            assembler.emit_bytes(&[0x41, 0x58]); // pop r8
+            assembler.emit_pop_extended(0);
         }
         emit_search_end(assembler, (found_label, missing_label));
         assembler.end_cold_code();
@@ -1389,6 +1459,13 @@ impl NativeCompiler<'_> {
         };
         let value_field = find_cell_field(self.slot_base, source_slot);
         let tag_field = find_tag_field(self.slot_base, source_slot);
+        let is_text_free = self.is_text_free(source_slot);
+        if self.is_surely_whole(source_slot) {
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_memory(RAX_REGISTER, value_field);
+            assembler.emit_load_constant(RCX_REGISTER, i64::from(INTEGER_TAG));
+            return;
+        }
         let assembler = &mut self.code_assembler;
         let ready_label = assembler.create_label();
         assembler.emit_load_memory(RCX_REGISTER, tag_field);
@@ -1398,6 +1475,9 @@ impl NativeCompiler<'_> {
         assembler.emit_bytes(&[0x84, 0xC9]); // test cl, cl
         assembler.emit_jump_if(EQUAL_CONDITION, general_label);
         assembler.emit_load_memory(RAX_REGISTER, value_field);
+        if is_text_free {
+            return;
+        }
         if !is_moved {
             emit_block_use(assembler, ready_label, None);
             return;
@@ -1831,11 +1911,8 @@ impl NativeCompiler<'_> {
                 let source_operand = source_operand?;
                 match source_operand {
                     ValueOperand::SlotValue(source_slot) => {
-                        assembler.emit_compare_byte(
-                            find_tag_field(self.slot_base, source_slot),
-                            INTEGER_TAG,
-                        );
-                        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+                        self.emit_integer_check(source_operand, general_label);
+                        let assembler = &mut self.code_assembler;
                         assembler.emit_load_memory(
                             RCX_REGISTER,
                             find_cell_field(self.slot_base, source_slot),
@@ -1860,10 +1937,12 @@ impl NativeCompiler<'_> {
                 } else {
                     SUB_OPCODE
                 };
+                let assembler = &mut self.code_assembler;
                 assembler.emit_register_operation(operation_opcode, RAX_REGISTER, RCX_REGISTER);
             }
             _ => unreachable!("only the changes of numbers"),
         }
+        let assembler = &mut self.code_assembler;
         assembler.emit_jump_if(OVERFLOW_CONDITION, general_label);
         assembler.emit_base_operation(STORE_WORD, RAX_REGISTER, RDX_REGISTER, 0);
         if result_slot != NO_RESULT_SLOT {
@@ -1953,6 +2032,10 @@ fn emit_own_check(assembler: &mut CodeAssembler, general_label: CodeLabel) {
 /// rdx = the place `place_index` of the array rax points at.
 fn emit_place_address(assembler: &mut CodeAssembler, place_index: i64) {
     let place_offset = ARRAY_HEADER_SIZE as i64 + ARRAY_ITEM_SIZE as i64 * place_index;
+    if let Ok(short_offset) = i8::try_from(place_offset) {
+        assembler.emit_bytes(&[0x48, 0x8D, 0x50, short_offset as u8]); // lea rdx, [rax+disp8]
+        return;
+    }
     assembler.emit_bytes(&[0x48, 0x8D, 0x90]); // lea rdx, [rax+disp32]
     assembler.emit_bytes(&(place_offset as u32).to_le_bytes());
 }
@@ -1977,6 +2060,17 @@ fn emit_block_operation(
         assembler.emit_bytes(&[0x80 | (register_code << 3) | base_register]);
         assembler.emit_bytes(&block_offset.to_le_bytes());
     }
+}
+
+/// `mov qword [base + block_offset], simm32`.
+fn emit_block_constant(
+    assembler: &mut CodeAssembler,
+    base_register: RegisterCode,
+    block_offset: u32,
+    constant_value: i32,
+) {
+    emit_block_operation(assembler, &[0x48, 0xC7], 0, base_register, block_offset);
+    assembler.emit_bytes(&constant_value.to_le_bytes());
 }
 
 /// The cell at rdx = rax, of the type rcx.

@@ -86,7 +86,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// heap's state until improvement 18.3: [`LAST_MISS_FIELD`] is there now,
 /// and 120 bytes are used for nothing.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = 5632;
+pub const HEAP_STATE_SIZE: u32 = 5888;
 /// The heap state's address ([`crate::text_heap::HeapState`], at
 /// [`HEAP_BLOCKS_FIELD`]), which the runtime uses directly.
 pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_BLOCKS_FIELD as u64;
@@ -242,9 +242,15 @@ const _: () = assert!(EVAL_PLACE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
 pub const LAST_MISS_FIELD: u32 = HEAP_STATE_FIELD;
 pub const LAST_MISS_SIZE: u32 = 32;
 pub const LAST_MISS_ADDRESS: u64 = DATA_ADDRESS + LAST_MISS_FIELD as u64;
+/// The strings of the short keys read last (`key_texts.rs`, `KeptKey`,
+/// since improvement 18.3), 16 bytes for each.
+pub const KEPT_KEYS_FIELD: u32 = EVAL_PLACE_FIELD + 8;
+pub const KEPT_KEYS_SIZE: u32 = 256;
+pub const KEPT_KEYS_ADDRESS: u64 = DATA_ADDRESS + KEPT_KEYS_FIELD as u64;
+const _: () = assert!(KEPT_KEYS_FIELD + KEPT_KEYS_SIZE <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The fields arrays, the heap and the piece for `eval` have here, each
 /// with its size, in the order they are in: none may be where another is.
-const LAST_FIELD_ITEMS: [(u32, u32); 11] = [
+const LAST_FIELD_ITEMS: [(u32, u32); 12] = [
     (LAST_MISS_FIELD, LAST_MISS_SIZE),
     (SETTINGS_STATE_FIELD, 8),
     (NAME_SHAPE_FIELD, 8),
@@ -256,6 +262,7 @@ const LAST_FIELD_ITEMS: [(u32, u32); 11] = [
     (HEAP_BLOCKS_FIELD, HEAP_BLOCKS_SIZE),
     (EVAL_PARAMETER_FIELD, 8),
     (EVAL_PLACE_FIELD, 8),
+    (KEPT_KEYS_FIELD, KEPT_KEYS_SIZE),
 ];
 const _: () = {
     let mut field_index = 1;

@@ -8,6 +8,7 @@ use crate::array_blocks::{
     ARRAY_HEADER_SIZE, ArrayValue, ArrayView, LastMiss, TABLE_PLACE_SIZE, fill_table_index,
     find_block_size,
 };
+use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
 use crate::script_value::{ScriptValue, TextValue, release_block_bytes, reserve_block_bytes};
 use crate::value_rules::NumberValue;
 
@@ -37,6 +38,21 @@ thread_local! {
         const { [const { core::cell::Cell::new(core::ptr::null_mut()) }; KEPT_BLOCK_COUNT] };
     /// The last key a large table was found not to have.
     static LAST_MISS: core::cell::Cell<LastMiss> = const { core::cell::Cell::new([0; 4]) };
+    /// The strings of the short keys read last, as their blocks' addresses
+    /// (`key_texts.rs`): lost with their thread as the blocks above are.
+    static KEPT_KEYS: [core::cell::Cell<KeptKey>; KEPT_KEY_COUNT] =
+        const { [const { core::cell::Cell::new([0; 2]) }; KEPT_KEY_COUNT] };
+}
+
+/// What is kept of the short keys read last, at a place.
+#[inline(always)]
+pub fn read_kept_key(key_place: usize) -> KeptKey {
+    KEPT_KEYS.with(|kept_keys| kept_keys[key_place % KEPT_KEY_COUNT].get())
+}
+
+#[inline(always)]
+pub fn write_kept_key(key_place: usize, kept_key: KeptKey) {
+    KEPT_KEYS.with(|kept_keys| kept_keys[key_place % KEPT_KEY_COUNT].set(kept_key));
 }
 
 /// The numbers of the last key a large table was found not to have.
