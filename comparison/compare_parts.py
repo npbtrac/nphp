@@ -13,6 +13,8 @@ it gets, which takes time.
     python3 comparison/compare_parts.py [part.php ...]
 
 With no part named, every part of every comparison/parts-epic-N/ folder.
+The parts of large arrays (comparison/parts-epic-N-large/) are measured
+only when they are named: they are measured by hand, and take longer.
 
 NPHP_BINARY names nphp (target/release/nphp when not set) and
 PHP_BINARY names PHP (php when not set). Linux on x86-64 only.
@@ -128,7 +130,9 @@ def run_comparison():
     php_binary = os.environ.get("PHP_BINARY", "php")
     round_count = int(os.environ.get("ROUNDS", "10"))
     part_paths = [Path(part_name).resolve() for part_name in sys.argv[1:]] or sorted(
-        COMPARISON_FOLDER.glob("parts-epic-*/*.php")
+        part_path
+        for part_path in COMPARISON_FOLDER.glob("parts-epic-*/*.php")
+        if not part_path.parent.name.endswith("-large")
     )
     with tempfile.TemporaryDirectory() as work_folder:
         for part_path in part_paths:

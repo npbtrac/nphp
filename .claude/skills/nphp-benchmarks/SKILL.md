@@ -45,6 +45,14 @@ Each epic has:
 - `include` and `require` have one script, `script-epic-12-include.php`,
   which runs once, with no loop; a later epic adds its lines to the
   files it includes.
+- **`comparison/parts-epic-N-large/*.php`** (epic 18, since improvement
+  18.3): the same kinds of statements on arrays of 10,000 and 100,000
+  elements. They are measured by hand and not in CI (the owner,
+  2026-12-24): `compare_parts.py` measures them only when they are
+  named. Their time goals are those of every part; for memory, the
+  array's own (a part's peak less the peak of `empty-script.php`) is
+  not more than PHP's. Nothing nphp keeps of the places of keys may
+  have as many places as a large part has keys.
 
 ## Different inputs, never the same one again
 

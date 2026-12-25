@@ -57,6 +57,9 @@ mod site_places;
 #[path = "error_handlers.rs"]
 #[allow(dead_code)]
 mod error_handlers;
+#[path = "../src/key_texts.rs"]
+#[allow(dead_code)]
+mod key_texts;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;

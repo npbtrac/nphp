@@ -23,7 +23,7 @@ use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView};
 use crate::array_items::ItemValue;
 #[cfg(not(nphp_runtime))]
 use crate::array_items::{ItemValue, create_item, create_key_text, read_item};
-use crate::array_items::{KeyText, create_text_key, is_same_key_block, is_shared_key};
+use crate::array_items::{KeyText, create_text_key};
 use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode, StepNumbers};
 use crate::included_code::{IncludedCode, IncludedPlace};
@@ -112,13 +112,14 @@ mod direct_calls;
 #[path = "item_steps.rs"]
 mod item_steps;
 use item_steps::{
-    ComparedWalk, KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number,
-    append_number, append_number_turns, cast_to_list, change_path_at, change_path_quickly,
-    check_number_item, count_slot_items, create_number_item, find_plain_key, find_slot_append,
-    give_written_item, read_joined_item, read_known_item, read_nearby_keyed, read_nearby_known,
-    read_path_at, read_path_quickly, read_pointed_value, read_slot_item, remove_quick_number,
-    run_item_quickly, store_keyed_number, use_slot_pointer, walk_added_run, walk_to_compared,
-    walk_to_next, walk_whole_run, write_keyed_item, write_known_item, write_nearby_keyed,
+    ComparedWalk, KnownKey, NearbyValue, QuickKey, add_known_keys, add_list_turns, add_path_number,
+    append_number, append_number_turns, cast_to_list, change_keyed_number, change_path_at,
+    change_path_quickly, check_number_item, count_slot_items, create_number_item, find_plain_key,
+    find_slot_append, give_written_item, read_joined_item, read_known_item, read_nearby_keyed,
+    read_nearby_known, read_nearby_value, read_path_at, read_path_quickly, read_pointed_value,
+    read_slot_item, read_slot_slowly, remove_held_text, remove_quick_number, run_item_quickly,
+    store_keyed_number, use_slot_pointer, walk_added_run, walk_to_compared, walk_to_next,
+    walk_whole_run, write_held_text, write_keyed_item, write_known_item, write_nearby_keyed,
     write_nearby_known,
 };
 #[path = "number_steps.rs"]
@@ -808,7 +809,7 @@ fn share_constant_keys(mut constant_values: Vec<ScriptValue>) -> Vec<ScriptValue
             if let (Some(shared_text), ScriptValue::ArrayItems(array_value)) =
                 (shared_text, &mut constant_values[array_index])
             {
-                array_value.share_place_key(place_index, shared_text);
+                array_value.share_place_key(place_index, KeyText::share_text(&shared_text));
             }
         }
     }
@@ -1870,6 +1871,10 @@ pub(crate) struct ConstantStore {
 
 #[cfg(not(nphp_runtime))]
 impl ConstantStore {
+    // A function of its own, where `hot_functions.txt` has it: copying a
+    // string is short enough since improvement 18.3 that the build put
+    // this in its callers.
+    #[inline(never)]
     fn find_value(&self, name_bytes: &[u8]) -> Option<ScriptValue> {
         self.constant_map
             .get(name_bytes)
@@ -2695,7 +2700,9 @@ impl ExtractPlaceList {
         for (place_index, slot_item) in slot_items.iter_mut().enumerate().take(place_count) {
             let (kept_key, variable_slot) = self.entry_items[place_index].as_ref()?;
             let (_, place_key) = array_view.find_keyed_value(place_index)?;
-            if !is_same_key_block(kept_key, place_key) || u32::from(*variable_slot) == own_slot {
+            if kept_key.read_word() != place_key.read_word()
+                || u32::from(*variable_slot) == own_slot
+            {
                 return None;
             }
             *slot_item = *variable_slot;
@@ -4435,7 +4442,7 @@ impl CompareTest {
                 Some(is_jump_taken(self.jump_mask, *left_number, *right_number))
             }
             (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) => Some(
-                compare_text_values::<false>(self.comparison_operator, left_text, right_text)
+                compare_text_values(self.comparison_operator, left_text, right_text)
                     == self.is_jump_when(),
             ),
             _ => compare_present_cells(self.comparison_operator, left_cell, right_cell)
@@ -4456,7 +4463,7 @@ fn compare_text_pair(
     left_text: &TextValue,
     right_text: &TextValue,
 ) -> bool {
-    compare_text_values::<false>(comparison_operator, left_text, right_text)
+    compare_text_values(comparison_operator, left_text, right_text)
 }
 
 /// `left <operator> right` on two values, when both are there; `None`
@@ -8484,11 +8491,8 @@ impl<'run> ScriptInterpreter<'run> {
                 ) {
                     (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) => {
                         go_to_if!(
-                            compare_text_values::<false>(
-                                comparison_operator,
-                                left_text,
-                                right_text
-                            ) == jump_when,
+                            compare_text_values(comparison_operator, left_text, right_text)
+                                == jump_when,
                             target_index
                         )
                     }
@@ -8526,11 +8530,8 @@ impl<'run> ScriptInterpreter<'run> {
                     ) =>
                     {
                         go_to_if!(
-                            compare_text_values::<false>(
-                                comparison_operator,
-                                left_text,
-                                right_text
-                            ) == jump_when,
+                            compare_text_values(comparison_operator, left_text, right_text)
+                                == jump_when,
                             target_index
                         )
                     }
@@ -9358,10 +9359,19 @@ impl<'run> ScriptInterpreter<'run> {
                 RunInstruction::PrintText {
                     text_index,
                     turns_numbers,
-                } => match self.print_text(text_index) {
-                    Ok(()) if turns_numbers => turn_loop!(find_next_index!() as u32, true),
-                    print_result => print_result,
-                },
+                } => {
+                    // Looked at where it is: a copy of the whole result,
+                    // of which only the first byte was just written, would
+                    // wait for that byte.
+                    let print_result = self.print_text(text_index);
+                    if print_result.is_ok() {
+                        if turns_numbers {
+                            turn_loop!(find_next_index!() as u32, true)
+                        }
+                        go_next!()
+                    }
+                    print_result
+                }
                 RunInstruction::ReadByName {
                     target_slot,
                     name_operand,
@@ -12353,7 +12363,7 @@ impl<'run> ScriptInterpreter<'run> {
                 place_total = element_index + 1;
                 if let (Some(found_item), true, Ok(variable_place)) = (
                     found_items.get_mut(element_index),
-                    is_shared_key(key_text),
+                    key_text.is_shared_key(),
                     u16::try_from(variable_place),
                 ) {
                     *found_item = Some((key_text.clone(), variable_place));
@@ -18193,7 +18203,7 @@ fn create_digit_text(digit_number: NumberValue, base_number: u8) -> Option<TextV
 
 /// `random_bytes(byte_count)`; `None` when there is no memory for them.
 fn create_secure_text(byte_count: u64) -> Option<TextValue> {
-    TextValue::create_filled(byte_count, crate::seeded_source::fill_secure_bytes)
+    TextValue::create_written(byte_count, crate::seeded_source::fill_secure_bytes)
 }
 
 /// The value a view shows (of one of PHP's constants).
@@ -18227,29 +18237,47 @@ fn join_known_parts(
             .get_mut(target_slot as usize)
             .is_some_and(|target_value| write_packed_text(target_value, packed_text));
     }
+    join_gathered_parts(slot_cells, constant_values, target_slot, part_items)
+}
+
+/// [`join_known_parts`] for a string longer than one packed, in a
+/// function of its own: the buffer it needs is none of the short one's.
+#[inline(never)]
+fn join_gathered_parts(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    target_slot: u32,
+    part_items: &[PartOperand],
+) -> bool {
     let mut gathered_text = GatheredText::default();
+    let mut text_length = 0;
     for part_operand in part_items {
         let part_value = match part_operand.find_slot() {
             Some(slot_index) => slot_cells.get(slot_index as usize),
             None => constant_values.get(part_operand.find_constant_index()),
         };
-        let is_gathered = match part_value {
-            Some(ScriptValue::TextString(text_value)) => gathered_text.push_text(text_value),
-            Some(&ScriptValue::IntegerNumber(whole_number)) => {
-                gathered_text.push_number(whole_number)
+        let new_length = match part_value {
+            Some(ScriptValue::TextString(text_value)) => {
+                gathered_text.push_text(text_length, text_value)
             }
-            Some(&ScriptValue::FloatNumber(float_number)) => gathered_text.push_float(float_number),
-            Some(ScriptValue::BooleanValue(false) | ScriptValue::NullValue) => true,
-            Some(ScriptValue::BooleanValue(true)) => gathered_text.push_number(1),
-            _ => false,
+            Some(&ScriptValue::IntegerNumber(whole_number)) => {
+                gathered_text.push_number(text_length, whole_number)
+            }
+            Some(&ScriptValue::FloatNumber(float_number)) => {
+                gathered_text.push_float(text_length, float_number)
+            }
+            Some(ScriptValue::BooleanValue(false) | ScriptValue::NullValue) => Some(text_length),
+            Some(ScriptValue::BooleanValue(true)) => gathered_text.push_number(text_length, 1),
+            _ => None,
         };
-        if !is_gathered {
+        let Some(new_length) = new_length else {
             return join_other_parts(slot_cells, constant_values, target_slot, part_items);
-        }
+        };
+        text_length = new_length;
     }
     slot_cells
         .get_mut(target_slot as usize)
-        .is_some_and(|target_value| write_gathered_text(target_value, &gathered_text))
+        .is_some_and(|target_value| write_gathered_text(target_value, &gathered_text, text_length))
 }
 
 /// All parts as one [`PackedText`]; `None` for a longer string and for
@@ -18294,8 +18322,7 @@ fn compare_joined_parts(
         return None;
     };
     let packed_text = pack_known_parts(slot_cells, constant_values, part_items)?;
-    let (packed_bytes, joined_length) = packed_text.read_bytes();
-    Some(packed_bytes.get(..joined_length)? == compared_text.find_bytes())
+    Some(packed_text.is_text(compared_text))
 }
 
 /// [`join_known_parts`] for parts of any length and type. The string the
@@ -18418,13 +18445,17 @@ fn append_known_part(
 /// it is, when nothing else uses it. `false`, with nothing done, past a
 /// memory limit.
 #[inline(always)]
-fn write_gathered_text(target_value: &mut ScriptValue, gathered_text: &GatheredText) -> bool {
+fn write_gathered_text(
+    target_value: &mut ScriptValue,
+    gathered_text: &GatheredText,
+    text_length: usize,
+) -> bool {
     if let ScriptValue::TextString(target_text) = target_value
-        && target_text.replace_gathered(gathered_text)
+        && target_text.replace_gathered(gathered_text, text_length)
     {
         return true;
     }
-    replace_with_gathered(target_value, gathered_text)
+    replace_with_gathered(target_value, gathered_text.find_bytes(text_length))
 }
 
 /// [`write_gathered_text`] for a [`PackedText`].
@@ -18452,8 +18483,8 @@ fn replace_with_packed(target_value: &mut ScriptValue, packed_text: PackedText) 
 /// Out of the way: a loop makes most of its strings once.
 #[cold]
 #[inline(never)]
-fn replace_with_gathered(target_value: &mut ScriptValue, gathered_text: &GatheredText) -> bool {
-    let Some(text_value) = TextValue::create_joined(gathered_text.find_bytes(), b"") else {
+fn replace_with_gathered(target_value: &mut ScriptValue, joined_bytes: &[u8]) -> bool {
+    let Some(text_value) = TextValue::create_joined(joined_bytes, b"") else {
         return false;
     };
     *target_value = ScriptValue::TextString(text_value);
@@ -18514,9 +18545,16 @@ fn join_number_into(
         return write_packed_text(&mut slot_cells[target_slot as usize], packed_text);
     }
     let mut gathered_text = GatheredText::default();
-    gathered_text.push_text(left_text)
-        && gathered_text.push_number(right_number)
-        && write_gathered_text(&mut slot_cells[target_slot as usize], &gathered_text)
+    gathered_text
+        .push_text(0, left_text)
+        .and_then(|text_length| gathered_text.push_number(text_length, right_number))
+        .is_some_and(|text_length| {
+            write_gathered_text(
+                &mut slot_cells[target_slot as usize],
+                &gathered_text,
+                text_length,
+            )
+        })
 }
 
 /// The character of a string at an offset, from its end below 0; `None`
@@ -19084,10 +19122,9 @@ fn compute_all_integers(
 }
 
 /// `left <operator> right` on two strings: at once when it asks whether
-/// they are equal and one is a word. `ARE_PACKED` is for the loop of
-/// numbers ([`TextValue::is_same_packed`]).
+/// they are equal and one is a word.
 #[inline(always)]
-fn compare_text_values<const ARE_PACKED: bool>(
+fn compare_text_values(
     comparison_operator: ComparisonOperator,
     left_text: &TextValue,
     right_text: &TextValue,
@@ -19103,11 +19140,7 @@ fn compare_text_values<const ARE_PACKED: bool>(
         )
     {
         // The same bytes are equal, numbers or not.
-        let is_same = if ARE_PACKED {
-            left_text.is_same_packed(right_text)
-        } else {
-            left_text.is_same_text(right_text)
-        };
+        let is_same = left_text.is_same_text(right_text);
         if !is_same && !is_exact && !left_text.is_word_text() && !right_text.is_word_text() {
             return compare_texts_generally(comparison_operator, left_text, right_text);
         }
@@ -21448,8 +21481,11 @@ fn convert_slot_value(
                 return write_packed_text(target_value, packed_text);
             }
             let mut gathered_text = GatheredText::default();
-            gathered_text.push_number(whole_number)
-                && write_gathered_text(target_value, &gathered_text)
+            gathered_text
+                .push_number(0, whole_number)
+                .is_some_and(|text_length| {
+                    write_gathered_text(target_value, &gathered_text, text_length)
+                })
         }
     }
 }

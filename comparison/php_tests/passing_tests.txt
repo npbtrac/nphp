@@ -153,6 +153,7 @@ ext/standard/tests/math/base_convert_basic.phpt
 ext/standard/tests/math/bug30069.phpt
 ext/standard/tests/math/log.phpt
 ext/standard/tests/math/pi_basic.phpt
+ext/standard/tests/math/pow_basic_64bit.phpt
 ext/standard/tests/math/round_bug71201.phpt
 ext/standard/tests/strings/print_basic.phpt
 tests/basic/001.phpt

@@ -207,10 +207,11 @@ pub struct SlotTypes {
 impl SlotTypes {
     /// Works them out for the block `block_index`, whose calls by the
     /// script's own name are of the functions `callee_items` (by
-    /// instruction).
+    /// instruction), and whose first `parameter_count` slots are a
+    /// function's parameters.
     pub fn create_types(
         bytecode_program: &BytecodeProgram,
-        block_index: usize,
+        (block_index, parameter_count): (usize, u32),
         find_callee: &dyn Fn(&[CodeInstruction], usize) -> Option<i64>,
         gives_float: &dyn Fn(i64) -> bool,
     ) -> SlotTypes {
@@ -218,7 +219,11 @@ impl SlotTypes {
             find_callee,
             gives_float,
         };
-        let slot_set_items = find_slot_sets(bytecode_program, block_index, &callee_rules);
+        let slot_set_items = find_slot_sets(
+            bytecode_program,
+            (block_index, parameter_count),
+            &callee_rules,
+        );
         let mut slot_types = SlotTypes {
             live_slots: LiveSlots::find_live_slots(bytecode_program, block_index),
             slot_set_items,
@@ -740,7 +745,7 @@ fn list_outside_slots(bytecode_program: &BytecodeProgram, block_index: usize) ->
 /// can have, until nothing is added. Empty when one may write any slot.
 fn find_slot_sets(
     bytecode_program: &BytecodeProgram,
-    block_index: usize,
+    (block_index, parameter_count): (usize, u32),
     callee_rules: &CalleeRules,
 ) -> Vec<SlotKinds> {
     let frame_index = bytecode_program.block_items[block_index].frame_index;
@@ -748,7 +753,6 @@ fn find_slot_sets(
     let slot_count = frame_layout.slot_count as usize;
     // A function's parameters have the values its calls give, and the
     // slots after the temporary ones are nphp's own.
-    let is_function = frame_layout.function_index.is_some();
     let own_start = [
         frame_layout.name_store_slot,
         frame_layout.argument_list_slot,
@@ -759,17 +763,13 @@ fn find_slot_sets(
     .unwrap_or(u32::MAX);
     let mut slot_facts: Vec<SlotFact> = (0..frame_layout.slot_count)
         .map(|slot_index| {
-            SlotFact::create_fact(
-                if (is_function && slot_index < frame_layout.variable_count)
-                    || slot_index >= own_start
-                {
-                    SlotKinds::ANY_TYPE
-                } else if slot_index < frame_layout.variable_count {
-                    SlotKinds::UNSET_SLOT
-                } else {
-                    SlotKinds::UNWRITTEN_SLOT
-                },
-            )
+            SlotFact::create_fact(if slot_index < parameter_count || slot_index >= own_start {
+                SlotKinds::ANY_TYPE
+            } else if slot_index < frame_layout.variable_count {
+                SlotKinds::UNSET_SLOT
+            } else {
+                SlotKinds::UNWRITTEN_SLOT
+            })
         })
         .collect();
     let Some(outside_slots) = list_outside_slots(bytecode_program, block_index) else {
@@ -791,9 +791,9 @@ fn find_slot_sets(
             let Some(written_slots) = list_written_slots(bytecode_program, code_instruction) else {
                 return Vec::new();
             };
-            // Moving a value out leaves another there.
-            if let Some(moved_slot) = find_moved_slot(code_instruction) {
-                slot_facts[moved_slot as usize].type_set = SlotKinds::ANY_TYPE;
+            if let Some((moved_slot, left_set)) = find_moved_slot(code_instruction) {
+                let type_set = &mut slot_facts[moved_slot as usize].type_set;
+                *type_set = type_set.join_set(left_set);
             }
             if !written_slots.is_empty() {
                 written_items.push((other_index, instruction_index, written_slots));
@@ -1216,11 +1216,31 @@ fn find_target_slot(code_instruction: CodeInstruction) -> Option<u32> {
     }
 }
 
-/// The slot a value is moved out of ([`CodeInstruction::MoveValue`]): it
-/// holds nothing afterwards, or the string that changed places with it.
-fn find_moved_slot(code_instruction: CodeInstruction) -> Option<u32> {
-    let moved_operand = match code_instruction {
-        CodeInstruction::MoveValue { source_slot, .. } => ValueOperand::SlotValue(source_slot),
+/// The slot a value is moved out of ([`CodeInstruction::MoveValue`]), and
+/// what that leaves there. A store in an array may leave the string that
+/// changed places with the value, which is let go of later.
+fn find_moved_slot(code_instruction: CodeInstruction) -> Option<(u32, SlotKinds)> {
+    let (moved_operand, left_set) = match code_instruction {
+        CodeInstruction::MoveValue { source_slot, .. } => {
+            (ValueOperand::SlotValue(source_slot), SlotKinds::UNSET_SLOT)
+        }
+        CodeInstruction::CheckType {
+            source_operand,
+            is_moved: true,
+            ..
+        } => (source_operand, SlotKinds::UNSET_SLOT),
+        // A number stays there, and nothing reads it again; a string or
+        // an array is let go of.
+        CodeInstruction::CountItems {
+            source_operand,
+            is_moved: true,
+            ..
+        }
+        | CodeInstruction::PassArgument {
+            argument_operand: source_operand,
+            is_moved: true,
+            ..
+        } => (source_operand, SlotKinds::UNWRITTEN_SLOT),
         CodeInstruction::AddElement {
             source_operand,
             is_moved: true,
@@ -1230,22 +1250,7 @@ fn find_moved_slot(code_instruction: CodeInstruction) -> Option<u32> {
             source_operand,
             is_moved: true,
             ..
-        }
-        | CodeInstruction::CountItems {
-            source_operand,
-            is_moved: true,
-            ..
-        }
-        | CodeInstruction::PassArgument {
-            argument_operand: source_operand,
-            is_moved: true,
-            ..
-        }
-        | CodeInstruction::CheckType {
-            source_operand,
-            is_moved: true,
-            ..
-        } => source_operand,
+        } => (source_operand, SlotKinds::ANY_TYPE),
         CodeInstruction::ChangePath {
             stored_operand,
             is_moved: true,
@@ -1255,11 +1260,11 @@ fn find_moved_slot(code_instruction: CodeInstruction) -> Option<u32> {
             stored_operand,
             is_moved: true,
             ..
-        } => stored_operand.find_operand(),
+        } => (stored_operand.find_operand(), SlotKinds::ANY_TYPE),
         _ => return None,
     };
     match moved_operand {
-        ValueOperand::SlotValue(slot_index) => Some(slot_index),
+        ValueOperand::SlotValue(slot_index) => Some((slot_index, left_set)),
         _ => None,
     }
 }

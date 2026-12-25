@@ -989,11 +989,16 @@ fn keep_small_program() {
         // one array in another and in a call (`...`), and what PHP says
         // of a list taken apart from a value that is no array (5 KB;
         // 235.2 KB in all), of which this script runs none either.
+        // Improvement 18.3 adds a heap with four sizes of blocks for
+        // each doubling that gives the pages of large blocks back, and
+        // a table's own removal of a string key and search past its 32
+        // recent places (0.5 KB; 235.7 KB in all), of which this
+        // script runs none.
         // Story 6 adds `$GLOBALS` by key and the list of the included
         // files kept for the next call, and epic 19, story 2 the types'
         // messages (8 KB); each way to write a message no longer has a
         // copy of the code that gives it more memory, which takes 12 KB
-        // away (229.9 KB in all).
+        // away. With all of these and improvement 18.3 it is 225.9 KB.
         program_bytes.len() < 236 * 1024,
         "the file is {} bytes",
         program_bytes.len()
@@ -1047,6 +1052,9 @@ fn keep_small_program() {
         // more away (376.6 KB in all). Epic 20, story 6 adds the calls
         // of its functions on numbers; the functions are in a piece of
         // their own, which this program doesn't carry.
+        // Improvement 18.3 adds its code named above and, in the fixed
+        // memory, the 32 recent places of large tables, the strings of
+        // short keys and the last missed key (0.5 KB; 373.1 KB in all).
         memory_total < 383 * 1024,
         "the program asks for {memory_total} bytes"
     );

@@ -8,7 +8,9 @@ use super::{
     PartOperand, RunInstruction, ScriptValue, TextValue, compare_present_cells, pack_known_parts,
     view_value,
 };
-use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, hash_array_key};
+#[cfg(not(nphp_runtime))]
+use crate::array_blocks::HeldKey;
+use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, ByteKey, hash_array_key};
 use crate::array_items::{ItemValue, KeyText, create_text_key, find_hash_seed};
 #[cfg(not(nphp_runtime))]
 use crate::array_items::{
@@ -157,27 +159,30 @@ impl KnownKey {
             return None;
         };
         // An array of a compiled program keeps strings of its own.
-        #[cfg(nphp_runtime)]
-        let is_same_text = |_: &KeyText| false;
-        #[cfg(not(nphp_runtime))]
-        let is_same_text = |held_text: &KeyText| held_text.is_same_block(key_text);
+        let known_word = find_known_text(key_text);
+        let is_same_text = |held_text: &KeyText| Some(held_text.read_word()) == known_word;
         array_view.find_known_place(self.key_hash, is_same_text, || key_text.find_bytes())
     }
 }
 
 /// The string of a key written in the script as an array may keep it: an
-/// array of interpreter mode keeps that very string.
+/// array of interpreter mode keeps that very string, or a short key
+/// itself.
 #[cfg(not(nphp_runtime))]
 #[inline(always)]
-fn find_known_text(key_text: &TextValue) -> Option<&KeyText> {
-    Some(key_text)
+fn find_known_text(key_text: &TextValue) -> Option<u64> {
+    Some(KeyText::find_word(key_text))
 }
 
-/// An array of a compiled program keeps strings of its own.
+/// An array of a compiled program keeps strings of its own, or a short
+/// key itself.
 #[cfg(nphp_runtime)]
 #[inline(always)]
-fn find_known_text(_: &TextValue) -> Option<&KeyText> {
-    None
+fn find_known_text(key_text: &TextValue) -> Option<u64> {
+    match key_text.pack_word() {
+        0 => None,
+        key_word => Some(key_word),
+    }
 }
 
 /// A key of a path as [`read_path_quickly`] and [`change_path_quickly`]
@@ -262,6 +267,13 @@ impl QuickKey {
     pub(super) fn names_element(self, changed_slot: u16) -> bool {
         self.key_kind != QuickKind::NextPlace
             && (self.key_slot == NO_KEY_SLOT || self.key_slot != changed_slot)
+    }
+
+    /// The slot that has the key, if it is in one: never a slot for a
+    /// string written in the script.
+    #[inline(always)]
+    pub(super) fn find_key_slot(self) -> u16 {
+        self.key_slot
     }
 
     /// The key with its slot read; `None` for a slot that holds no whole
@@ -388,7 +400,7 @@ impl<'key> ReadKey<'key> {
 #[cfg(not(nphp_runtime))]
 #[inline(always)]
 fn take_kept_array(key_text: &TextValue, item_value: ItemValue) -> Result<ArrayValue, ItemValue> {
-    ArrayValue::create_from_kept(key_text, item_value)
+    ArrayValue::create_from_kept(KeyText::find_word(key_text), item_value)
 }
 
 /// In a compiled program's runtime a key's string is of another kind
@@ -504,17 +516,16 @@ pub(super) fn change_path_quickly<KeyStep>(
         Some(ScriptValue::NoValue | ScriptValue::NullValue)
             if path_action == PathAction::StoreValue =>
         {
-            let Some(root_value) = create_path_item(
+            let Some(root_array) = create_path_array(
                 slot_cells,
                 constant_values,
                 (key_steps, read_key),
                 stored_operand,
-            )
-            .and_then(take_item) else {
+            ) else {
                 return false;
             };
             match slot_cells.get_mut(container_index) {
-                Some(container_cell) => *container_cell = root_value,
+                Some(container_cell) => *container_cell = ScriptValue::ArrayItems(root_array),
                 None => return false,
             }
             true
@@ -636,12 +647,19 @@ fn change_own_path<KeyStep>(
                 if path_action != PathAction::StoreValue || !outer_array.is_unshared() {
                     return false;
                 }
-                let Some(inner_item) = create_path_item(
-                    slot_cells,
-                    constant_values,
-                    (&key_steps[key_index + 1..], read_key),
-                    stored_operand,
-                ) else {
+                let later_steps = &key_steps[key_index + 1..];
+                let inner_item = if later_steps.is_empty() {
+                    copy_stored_item(slot_cells, constant_values, stored_operand)
+                } else {
+                    create_path_array(
+                        slot_cells,
+                        constant_values,
+                        (later_steps, read_key),
+                        stored_operand,
+                    )
+                    .map(ItemValue::create_array)
+                };
+                let Some(inner_item) = inner_item else {
                     return false;
                 };
                 return quick_key.insert_item(outer_array, inner_item);
@@ -756,22 +774,26 @@ pub(super) fn give_written_item(
 /// its path is there yet: each array made with its one element, the
 /// innermost first, around what is stored. `None`, with nothing kept, for
 /// a key or a value that is to go the general way, and past a memory
-/// limit.
+/// limit. Its array alone, not the value that holds it: one pointer is
+/// given back in a register.
 #[inline(never)]
-fn create_path_item<KeyStep>(
+fn create_path_array<KeyStep>(
     slot_cells: &[ScriptValue],
     constant_values: ConstantValues<'_>,
     (key_steps, read_key): (&[KeyStep], impl Fn(&KeyStep) -> Option<QuickKey>),
     stored_operand: StoredOperand,
-) -> Option<ItemValue> {
-    let mut inner_item = copy_stored_item(slot_cells, constant_values, stored_operand)?;
-    for key_step in key_steps.iter().rev() {
-        let new_array = read_key(key_step)?
+) -> Option<ArrayValue> {
+    let (last_step, outer_steps) = key_steps.split_last()?;
+    let stored_item = copy_stored_item(slot_cells, constant_values, stored_operand)?;
+    let mut inner_array = read_key(last_step)?
+        .read_key(slot_cells, constant_values)?
+        .create_array(stored_item)?;
+    for key_step in outer_steps.iter().rev() {
+        inner_array = read_key(key_step)?
             .read_key(slot_cells, constant_values)?
-            .create_array(inner_item)?;
-        inner_item = ItemValue::create_array(new_array);
+            .create_array(ItemValue::create_array(inner_array))?;
     }
-    Some(inner_item)
+    Some(inner_array)
 }
 
 /// The number an operand is; `None` for any other value.
@@ -1028,6 +1050,18 @@ pub(super) fn write_keyed_item(
     (stored_operand, is_moved): (StoredOperand, bool),
 ) -> bool {
     let stored_operand = stored_operand.find_operand();
+    #[cfg(not(nphp_runtime))]
+    if let (ValueOperand::SlotValue(key_slot), ValueOperand::SlotValue(stored_slot)) =
+        (key_operand, stored_operand)
+        && write_held_text(
+            slot_cells,
+            (container_slot, key_slot),
+            stored_slot,
+            is_moved,
+        )
+    {
+        return true;
+    }
     // Apart from the write below: with the two in one function, the
     // value written was put together in memory first again.
     if is_moved
@@ -1049,6 +1083,106 @@ pub(super) fn write_keyed_item(
     )
 }
 
+/// `$container[$key] = $stored` for a short string in a variable as the
+/// key, in a table nothing else uses: the table is searched once, whether
+/// it has the key or not. A temporary string takes the place of a short
+/// one, which waits in the temporary slot, as in [`swap_moved_text`].
+/// `false`, with nothing done, for anything else.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn write_held_text(
+    slot_cells: &mut [ScriptValue],
+    (container_slot, key_slot): (u32, u32),
+    stored_slot: u32,
+    is_moved: bool,
+) -> bool {
+    // The array itself as its own element is the general way's.
+    if stored_slot == container_slot {
+        return false;
+    }
+    let stored_number = match slot_cells.get(stored_slot as usize) {
+        Some(&ScriptValue::IntegerNumber(stored_number)) => Some(stored_number),
+        None | Some(ScriptValue::NoValue) => return false,
+        Some(_) => None,
+    };
+    let slot_pair = [container_slot as usize, key_slot as usize];
+    let Ok(
+        [
+            ScriptValue::ArrayItems(array_value),
+            ScriptValue::TextString(key_text),
+        ],
+    ) = slot_cells.get_disjoint_mut(slot_pair)
+    else {
+        return false;
+    };
+    let Some(held_key) = HeldKey::create_key(key_text) else {
+        return false;
+    };
+    let Some(found_item) = array_value.search_own_text(held_key) else {
+        return false;
+    };
+    let missed_key = match found_item {
+        Ok(item_address) => {
+            // Safety: the element of an array nothing else uses, borrowed
+            // here alone: the slot of the array is not read below.
+            let held_item = unsafe { &mut *item_address.as_ptr() };
+            if let Some(stored_number) = stored_number {
+                held_item.write_over(ScriptValue::IntegerNumber(stored_number));
+                return true;
+            }
+            let stored_value = &mut slot_cells[stored_slot as usize];
+            match (&*held_item, &*stored_value) {
+                (ScriptValue::TextString(held_text), ScriptValue::TextString(_))
+                    if is_moved && held_text.is_short_text() =>
+                {
+                    core::mem::swap(held_item, stored_value);
+                }
+                _ => held_item.write_over(take_stored_value(stored_value, is_moved)),
+            }
+            return true;
+        }
+        Err(missed_key) => missed_key,
+    };
+    // More room is the general way's to make: it may be past the memory
+    // limit, and the value is still the slot's then.
+    if !array_value.has_free_place() {
+        return false;
+    }
+    let new_key = KeyText::share_text(key_text);
+    let new_item = take_stored_value(&mut slot_cells[stored_slot as usize], is_moved);
+    let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get_mut(container_slot as usize)
+    else {
+        return false;
+    };
+    // Safety: what the search just gave, of this array, with nothing of
+    // it changed since.
+    unsafe { array_value.add_missed_text(missed_key, new_key, new_item) }.is_ok()
+}
+
+/// Code from `eval` in a compiled program writes the general way.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+pub(super) fn write_held_text(
+    _slot_cells: &mut [ScriptValue],
+    _found_slots: (u32, u32),
+    _stored_slot: u32,
+    _is_moved: bool,
+) -> bool {
+    false
+}
+
+/// The value a slot gives to an array: a temporary one is given away, and
+/// a whole number stays, as in [`release_moved`].
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn take_stored_value(stored_value: &mut ScriptValue, is_moved: bool) -> ScriptValue {
+    if is_moved && !matches!(stored_value, ScriptValue::IntegerNumber(_)) {
+        core::mem::take(stored_value)
+    } else {
+        stored_value.clone()
+    }
+}
+
 /// [`swap_moved_text`] for [`write_keyed_item`].
 #[inline(never)]
 fn swap_keyed_text(
@@ -1067,9 +1201,30 @@ fn swap_keyed_text(
     )
 }
 
-/// The whole number of `$container['<key>']` where the key is found with
-/// no search ([`ArrayView::find_nearby_text`]): `None` for anything else,
-/// which says nothing of the element.
+/// The value of an element found with no search, of the types a slot is
+/// given with no call.
+pub(super) enum NearbyValue {
+    WholeNumber(i64),
+    TextString(TextValue),
+}
+
+impl NearbyValue {
+    /// `None` for an element of any other type, and for a string in code
+    /// from `eval` of a compiled program, whose arrays keep others.
+    #[inline(always)]
+    fn read_nearby(item_value: &ItemValue) -> Option<Self> {
+        if let Some(whole_number) = item_value.read_whole() {
+            return Some(NearbyValue::WholeNumber(whole_number));
+        }
+        #[cfg(not(nphp_runtime))]
+        if let ScriptValue::TextString(text_value) = item_value {
+            return Some(NearbyValue::TextString(text_value.clone()));
+        }
+        None
+    }
+}
+
+/// The whole number of `$container['<key>']`, as [`read_nearby_value`].
 #[inline(always)]
 pub(super) fn read_nearby_known(
     slot_cells: &[ScriptValue],
@@ -1077,6 +1232,31 @@ pub(super) fn read_nearby_known(
     container_slot: u16,
     known_key: KnownKey,
 ) -> Option<i64> {
+    find_nearby_known(slot_cells, constant_values, container_slot, known_key)?.read_whole()
+}
+
+/// The whole number or the string of `$container['<key>']` where the key
+/// is found with no search ([`ArrayView::find_nearby_text`]): `None` for
+/// anything else, which says nothing of the element.
+#[inline(always)]
+pub(super) fn read_nearby_value(
+    slot_cells: &[ScriptValue],
+    constant_values: ConstantValues<'_>,
+    container_slot: u16,
+    known_key: KnownKey,
+) -> Option<NearbyValue> {
+    find_nearby_known(slot_cells, constant_values, container_slot, known_key)
+        .and_then(NearbyValue::read_nearby)
+}
+
+/// The element of [`read_nearby_known`] and [`read_nearby_value`].
+#[inline(always)]
+fn find_nearby_known<'slot>(
+    slot_cells: &'slot [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    container_slot: u16,
+    known_key: KnownKey,
+) -> Option<&'slot ItemValue> {
     let (Some(ScriptValue::ArrayItems(array_value)), Some(ScriptValue::TextString(key_text))) = (
         slot_cells.get(usize::from(container_slot)),
         constant_values.get(known_key.constant_index as usize),
@@ -1085,8 +1265,7 @@ pub(super) fn read_nearby_known(
     };
     array_value
         .find_view()
-        .find_nearby_text(known_key.key_hash, find_known_text(key_text)?)?
-        .read_whole()
+        .find_nearby_text(known_key.key_hash, find_known_text(key_text)?)
 }
 
 /// The whole number of `$container[<whole number>]`, as
@@ -1185,9 +1364,77 @@ pub(super) fn store_keyed_number(
         .is_ok()
 }
 
+/// `$container[<key>] += <whole number>`, `-=`, `++` and `--`
+/// where the element holds a whole number and nothing else uses the
+/// array: changed in its place, with none of what a path of several keys
+/// needs (improvement 18.3). `false`, with nothing done, for any other.
+#[inline(always)]
+pub(super) fn change_keyed_number(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    (container_slot, quick_key): (u16, QuickKey),
+    (path_action, stored_operand): (PathAction, StoredOperand),
+) -> bool {
+    let is_adding = match path_action {
+        PathAction::ComputeNumber(ArithmeticOperator::AddOperator) => true,
+        PathAction::ComputeNumber(ArithmeticOperator::SubtractOperator) => false,
+        PathAction::StepValue { step_direction, .. } => step_direction == StepDirection::StepUp,
+        _ => return false,
+    };
+    let changed_by = match path_action {
+        PathAction::StepValue { .. } => 1,
+        _ if stored_operand == StoredOperand::NO_VALUE => return false,
+        _ => {
+            match read_operand_number(slot_cells, constant_values, stored_operand.find_operand()) {
+                Some(NumberValue::IntegerNumber(whole_number)) => whole_number,
+                _ => return false,
+            }
+        }
+    };
+    let Some(read_key) = quick_key.read_key(slot_cells, constant_values) else {
+        return false;
+    };
+    let Some(ScriptValue::ArrayItems(array_value)) =
+        slot_cells.get_mut(usize::from(container_slot))
+    else {
+        return false;
+    };
+    if !array_value.is_unshared() {
+        return false;
+    }
+    let found_item = match read_key {
+        ReadKey::WholeNumber(key_number) => array_value.find_number_item_mut(key_number),
+        ReadKey::KnownText(key_text, key_hash) => array_value.find_text_item_mut(
+            key_hash,
+            find_known_text(key_text),
+            (key_text, TextValue::find_bytes),
+        ),
+        ReadKey::NextPlace => return false,
+    };
+    let Ok(held_item) = found_item else {
+        return false;
+    };
+    let ValueView::IntegerNumber(held_number) = held_item.view_value() else {
+        return false;
+    };
+    let new_number = if is_adding {
+        held_number.checked_add(changed_by)
+    } else {
+        held_number.checked_sub(changed_by)
+    };
+    let Some(new_number) = new_number else {
+        return false;
+    };
+    held_item.write_over(ItemValue::create_number(NumberValue::IntegerNumber(
+        new_number,
+    )));
+    true
+}
+
 /// `unset($container[<whole number>])` where the table does it in place
-/// ([`ArrayValue::remove_number_item`]): `false`, with nothing done, for
-/// any other key and any other container.
+/// ([`ArrayValue::remove_number_item`]), and `unset($container[$key])`
+/// for a string in a variable ([`remove_keyed_text`]): `false`, with
+/// nothing done, for any other key and any other container.
 #[inline(never)]
 pub(super) fn remove_quick_number(
     slot_cells: &mut [ScriptValue],
@@ -1197,7 +1444,7 @@ pub(super) fn remove_quick_number(
 ) -> bool {
     let Some(ReadKey::WholeNumber(key_number)) = quick_key.read_key(slot_cells, constant_values)
     else {
-        return false;
+        return remove_keyed_text(slot_cells, container_slot, quick_key);
     };
     let Some(ScriptValue::ArrayItems(array_value)) =
         slot_cells.get_mut(usize::from(container_slot))
@@ -1205,6 +1452,74 @@ pub(super) fn remove_quick_number(
         return false;
     };
     array_value.remove_number_item(key_number)
+}
+
+/// `unset($container[$key])` for a string in a variable and an array in
+/// another: the array takes the element out itself, with none of what a
+/// path of several keys needs (improvement 18.3). `false`, with nothing
+/// done, for any other key and any other container.
+#[inline(never)]
+fn remove_keyed_text(
+    slot_cells: &mut [ScriptValue],
+    container_slot: u16,
+    quick_key: QuickKey,
+) -> bool {
+    // The usual key: a string of a few bytes, held in the variable.
+    if remove_held_text(slot_cells, (container_slot, quick_key.key_slot)) {
+        return true;
+    }
+    if quick_key.key_kind != QuickKind::WholeNumber || quick_key.key_slot == NO_KEY_SLOT {
+        return false;
+    }
+    // Never the same slot: one has an array, the other a string.
+    let Ok([container_value, key_value]) =
+        slot_cells.get_disjoint_mut([usize::from(container_slot), usize::from(quick_key.key_slot)])
+    else {
+        return false;
+    };
+    let (ScriptValue::ArrayItems(array_value), ScriptValue::TextString(key_text)) =
+        (container_value, &*key_value)
+    else {
+        return false;
+    };
+    match find_text_key(key_text.find_bytes()) {
+        ArrayKey::TextKey(key_bytes)
+            if array_value.remove_text_item(ByteKey::create_key(key_bytes)) =>
+        {
+            true
+        }
+        array_key => array_value.remove_item(array_key).is_ok(),
+    }
+}
+
+/// [`remove_keyed_text`] for a short string that the interpreter holds:
+/// `false`, with nothing done, for any other key and container, and for
+/// [`NO_KEY_SLOT`].
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn remove_held_text(
+    slot_cells: &mut [ScriptValue],
+    (container_slot, key_slot): (u16, u16),
+) -> bool {
+    let slot_pair = [usize::from(container_slot), usize::from(key_slot)];
+    if let Ok(
+        [
+            ScriptValue::ArrayItems(array_value),
+            ScriptValue::TextString(key_text),
+        ],
+    ) = slot_cells.get_disjoint_mut(slot_pair)
+        && let Some(held_key) = HeldKey::create_key(key_text)
+    {
+        return array_value.remove_text_item(held_key);
+    }
+    false
+}
+
+/// Code from `eval` in a compiled program looks for the key's bytes.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+pub(super) fn remove_held_text(_slot_cells: &mut [ScriptValue], _found_slots: (u16, u16)) -> bool {
+    false
 }
 
 /// Whether `$container[$key]` is an element with a value that is not
@@ -1261,11 +1576,25 @@ pub(super) fn read_slot_item(
 
 /// [`read_slot_item`] for a key that is no whole number.
 #[inline(never)]
-fn read_slot_slowly(
+pub(super) fn read_slot_slowly(
     slot_cells: &mut [ScriptValue],
     [target_slot, container_slot, key_slot]: [u32; 3],
     read_kind: OffsetReadKind,
 ) -> bool {
+    // A short string, as nearly every key is: by the string itself.
+    #[cfg(not(nphp_runtime))]
+    if let (Some(ScriptValue::ArrayItems(array_value)), Some(ScriptValue::TextString(key_text))) = (
+        slot_cells.get(container_slot as usize),
+        slot_cells.get(key_slot as usize),
+    ) && let Some(held_key) = HeldKey::create_key(key_text)
+    {
+        let found_item = array_value.find_view().find_held_text(held_key);
+        let Some(found_value) = give_found_item(found_item, read_kind) else {
+            return false;
+        };
+        write_found_item(slot_cells, target_slot, found_value);
+        return true;
+    }
     read_item_at(
         slot_cells,
         &[],
@@ -1493,7 +1822,9 @@ fn read_place_key(
     item_place: usize,
 ) -> Option<Result<i64, ScriptValue>> {
     match array_view.find_place_text(item_place) {
-        Some(key_text) => Some(Err(ScriptValue::TextString(read_key_text(key_text)?))),
+        Some(key_text) => Some(Err(ScriptValue::TextString(read_key_text(
+            item_place, key_text,
+        )?))),
         None => match array_view.find_place_key(item_place) {
             ArrayKey::WholeNumber(key_number) => Some(Ok(key_number)),
             ArrayKey::TextKey(_) => None,
@@ -1531,7 +1862,9 @@ pub(super) fn walk_to_next(
     } else {
         let found_key = match place_key {
             Ok(key_number) => Ok(key_number),
-            Err(key_text) => Err(ScriptValue::TextString(read_key_text(key_text)?)),
+            Err(key_text) => Err(ScriptValue::TextString(read_key_text(
+                item_place, key_text,
+            )?)),
         };
         write_found_item(slot_cells, value_slot, found_value);
         write_found_item(slot_cells, key_slot, found_key);
@@ -1609,7 +1942,7 @@ pub(super) fn walk_to_compared(
     // then the key, as PHP writes them.
     let is_same = is_compared_key(place_key, compared_value);
     let walked_value = read_walked_value(item_value)?;
-    let walked_key = read_walked_key(place_key)?;
+    let walked_key = read_walked_key(item_place, place_key)?;
     write_walked_number(&mut slot_cells[list_index + 1], item_place as i64 + 1);
     write_walked_value(&mut slot_cells[value_index], walked_value);
     write_walked_value(&mut slot_cells[key_index], walked_key);
@@ -1632,10 +1965,15 @@ fn read_walked_value(item_value: &ItemValue) -> Option<Result<i64, ScriptValue>>
 
 /// The key of an element a `foreach` walked to, for its variable.
 #[inline(always)]
-fn read_walked_key(place_key: Result<i64, &KeyText>) -> Option<Result<i64, ScriptValue>> {
+fn read_walked_key(
+    item_place: usize,
+    place_key: Result<i64, &KeyText>,
+) -> Option<Result<i64, ScriptValue>> {
     Some(match place_key {
         Ok(key_number) => Ok(key_number),
-        Err(key_text) => Err(ScriptValue::TextString(read_key_text(key_text)?)),
+        Err(key_text) => Err(ScriptValue::TextString(read_key_text(
+            item_place, key_text,
+        )?)),
     })
 }
 
@@ -1727,7 +2065,8 @@ pub(super) fn walk_added_run(
         None => (
             match added_item {
                 Some((item_number, place_key)) => {
-                    Some((Ok(item_number), read_walked_key(place_key)?))
+                    // It is the element before `walk_place`.
+                    Some((Ok(item_number), read_walked_key(walk_place - 1, place_key)?))
                 }
                 None => None,
             },
@@ -1736,7 +2075,10 @@ pub(super) fn walk_added_run(
         Some((item_place, item_value, place_key, is_same)) => {
             walk_place = item_place + 1;
             (
-                Some((read_walked_value(item_value)?, read_walked_key(place_key)?)),
+                Some((
+                    read_walked_value(item_value)?,
+                    read_walked_key(item_place, place_key)?,
+                )),
                 if is_same {
                     ComparedWalk::SameKey
                 } else {
@@ -1819,14 +2161,18 @@ pub(super) fn walk_whole_run(
         None => (
             match added_item {
                 Some((item_number, place_key)) => {
-                    Some((Ok(item_number), read_walked_key(place_key)?))
+                    // It is the element before `walk_place`.
+                    Some((Ok(item_number), read_walked_key(walk_place - 1, place_key)?))
                 }
                 None => None,
             },
             ComparedWalk::NoneLeft,
         ),
         Some((item_value, place_key)) => (
-            Some((read_walked_value(item_value)?, read_walked_key(place_key)?)),
+            Some((
+                read_walked_value(item_value)?,
+                read_walked_key(walk_place - 1, place_key)?,
+            )),
             ComparedWalk::SameKey,
         ),
     };
