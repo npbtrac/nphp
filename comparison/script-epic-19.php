@@ -3,7 +3,9 @@
 // default value, called with and without it, arguments given by name, to a
 // function found by its name too, default values worked out when the call
 // needs them, a function declared inside an if, and functions with a body
-// in each branch, most with types of parameters and of the returned value.
+// in each branch, most with types of parameters and of the returned value,
+// a function that adds into a total it gets by reference, and in every
+// hundredth turn a foreach by reference over a list of 100 values.
 // Every value comes from rand(), so no turn can use what another worked
 // out. Totals that must be the same are counted in two ways and printed in
 // pairs.
@@ -34,6 +36,11 @@ $found_total = 0;
 $found_check = 0;
 $worked_total = 0;
 $worked_check = 0;
+$shared_total = 0;
+$shared_check = 0;
+$changed_total = 0;
+$changed_check = 0;
+$changed_list = [];
 $turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $turn_count++;
@@ -76,6 +83,22 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $worked_number = rand(1, 1000);
     $worked_total += grow_sum($worked_number) + grow_sum($worked_number, 5);
     $worked_check += 2 * $worked_number + 5 + 2 * BASE_NUMBER + 8;
+
+    // By reference: a total a function adds into, and each element of a
+    // list.
+    $shared_number = rand(1, 1000);
+    add_into($shared_total, $shared_number);
+    $shared_check += $shared_number;
+    $changed_list[] = $shared_number;
+    if ($turn_index % 100 == 99) {
+        foreach ($changed_list as &$changed_value) {
+            $changed_value += $scale_factor;
+        }
+        unset($changed_value);
+        $changed_total += $changed_list[0] + $changed_list[99];
+        $changed_check += $changed_list[0] + $shared_number + $scale_factor;
+        $changed_list = [];
+    }
 }
 
 function add_step(int $some_number, int $step_number = 3): int {
@@ -91,6 +114,9 @@ function grow_sum($some_number, $base_number = BASE_NUMBER * 2, $number_pair = [
     $number_pair[] = $some_number;
     return $some_number + $base_number + $number_pair[0] + count($number_pair);
 }
+function add_into(&$some_total, $added_number) {
+    $some_total += $added_number;
+}
 echo "\ntotals\n";
 echo $default_total, ' ', $default_check, "\n";
 echo $named_total, ' ', $named_check, "\n";
@@ -98,4 +124,6 @@ echo $scaled_total, ' ', $scaled_check, "\n";
 echo $chosen_total, ' ', $chosen_check, "\n";
 echo $found_total, ' ', $found_check, "\n";
 echo $worked_total, ' ', $worked_check, "\n";
+echo $shared_total, ' ', $shared_check, "\n";
+echo $changed_total, ' ', $changed_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";

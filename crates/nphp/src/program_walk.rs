@@ -144,6 +144,13 @@ pub fn visit_expression_parts(
         Expression::NamedCall(named_call) => {
             visit_part(TreePart::ValueExpression(&mut named_call.call_expression));
         }
+        Expression::SharedCall(shared_call) => {
+            visit_part(TreePart::ValueExpression(&mut shared_call.call_expression));
+        }
+        Expression::AssignShared(assign_shared) => {
+            visit_part(TreePart::WrittenTarget(&mut assign_shared.assign_target));
+            visit_part(TreePart::ValueExpression(&mut assign_shared.source_value));
+        }
         Expression::SpreadCall(spread_call) => {
             visit_part(TreePart::ValueExpression(&mut spread_call.call_expression));
         }

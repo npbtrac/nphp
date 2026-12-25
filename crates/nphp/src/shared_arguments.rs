@@ -10,7 +10,8 @@ use crate::script_bytecode::find_changed_target;
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
     ArgumentName, AssignTarget, FoundArgument, FunctionBody, NamedCall, ScriptConstant,
-    ScriptExpression, ScriptFunction, ScriptProgram, ScriptStatement, SharingFunction, SpreadCall,
+    ScriptExpression, ScriptFunction, ScriptProgram, ScriptStatement, SharedCall, SharedUse,
+    SharingFunction, SpreadCall,
 };
 use crate::value_rules::FindKind;
 
@@ -126,6 +127,111 @@ impl SharedParameters {
             sharing_bytes.extend_from_slice(parameter_name.as_bytes());
         }
         Some(sharing_bytes)
+    }
+}
+
+/// Reads the value of each call that may give a reference
+/// (`function &name()`), where nothing takes the reference itself.
+pub fn settle_call_results(script_program: &mut ScriptProgram) {
+    let giving_names: Vec<String> = script_program
+        .function_items
+        .iter()
+        .filter(|script_function| {
+            script_function
+                .function_body
+                .as_ref()
+                .is_some_and(|function_body| function_body.gives_reference)
+        })
+        .map(|script_function| script_function.function_name.clone())
+        .collect();
+    if giving_names.is_empty() {
+        return;
+    }
+    let giving_items: Vec<bool> = script_program
+        .function_items
+        .iter()
+        .map(|script_function| {
+            giving_names
+                .iter()
+                .any(|giving_name| giving_name.eq_ignore_ascii_case(&script_function.function_name))
+        })
+        .collect();
+    let function_lists = script_program
+        .function_items
+        .iter_mut()
+        .filter_map(|script_function| script_function.function_body.as_mut())
+        .map(|function_body| &mut function_body.statement_list);
+    let file_lists = script_program
+        .file_items
+        .iter_mut()
+        .map(|script_file| &mut script_file.statement_list);
+    for statement_list in file_lists.chain(function_lists) {
+        visit_statement_parts(statement_list, &mut |tree_part| {
+            settle_part_result(tree_part, &giving_items);
+        });
+    }
+}
+
+fn settle_part_result(tree_part: TreePart<'_>, giving_items: &[bool]) {
+    let mut visit_inner = |inner_part: TreePart<'_>| settle_part_result(inner_part, giving_items);
+    let script_expression = match tree_part {
+        TreePart::WrittenTarget(assign_target) => {
+            visit_target_parts(assign_target, &mut visit_inner);
+            return;
+        }
+        TreePart::ValueExpression(script_expression) => script_expression,
+    };
+    // What takes the call as it is.
+    let held_call = match script_expression {
+        ScriptExpression::SharedCall(shared_call) => Some(&mut shared_call.call_expression),
+        ScriptExpression::ShareResult { shared_value, .. } => Some(&mut **shared_value),
+        _ => None,
+    };
+    if let Some(held_call) = held_call {
+        settle_inner_results(held_call, giving_items);
+        return;
+    }
+    settle_inner_results(script_expression, giving_items);
+    if let Some(line_number) = find_giving_call(script_expression, giving_items) {
+        *script_expression = ScriptExpression::SharedCall(Box::new(SharedCall {
+            call_expression: take_expression(script_expression),
+            shared_use: SharedUse::ReadValue,
+            line_number,
+        }));
+    }
+}
+
+/// [`settle_part_result`] of the parts of an expression: those of the call
+/// itself, for one with names or `...`.
+fn settle_inner_results(script_expression: &mut ScriptExpression, giving_items: &[bool]) {
+    let call_expression = match script_expression {
+        ScriptExpression::NamedCall(named_call) => &mut named_call.call_expression,
+        ScriptExpression::SpreadCall(spread_call) => &mut spread_call.call_expression,
+        _ => script_expression,
+    };
+    visit_expression_parts(call_expression, &mut |inner_part| {
+        settle_part_result(inner_part, giving_items);
+    });
+}
+
+/// The line of a call that may be one of a function that gives a reference.
+fn find_giving_call(script_expression: &ScriptExpression, giving_items: &[bool]) -> Option<u32> {
+    match script_expression {
+        ScriptExpression::CallFunction {
+            function_index,
+            line_number,
+            ..
+        } => giving_items[*function_index].then_some(*line_number),
+        // `call_user_func` gives values, but the step that makes its call is
+        // the function's own.
+        ScriptExpression::CallByName { line_number, .. } => Some(*line_number),
+        ScriptExpression::NamedCall(named_call) => {
+            find_giving_call(&named_call.call_expression, giving_items)
+        }
+        ScriptExpression::SpreadCall(spread_call) => {
+            find_giving_call(&spread_call.call_expression, giving_items)
+        }
+        _ => None,
     }
 }
 
@@ -439,7 +545,6 @@ fn share_found_values(
     let ScriptExpression::CallByName {
         name_value,
         argument_items,
-        argument_lines,
         find_kind,
         line_number,
         ..

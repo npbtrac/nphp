@@ -40,12 +40,13 @@ use crate::script_bytecode::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    ArgumentName, ArrayElement, AssignTarget, CombineOperator, ConditionBranch, FixedKind,
-    FunctionBody, FunctionParameter, IncludeKind, LogicOperator, MatchArm, NameMap, NamedCall,
-    PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
-    ScriptStatement, SwitchCase, TemplatePart, UnsetScope, has_shared_pattern,
+    ArgumentName, ArrayElement, AssignShared, AssignTarget, CombineOperator, ConditionBranch,
+    FixedKind, FunctionBody, FunctionParameter, IncludeKind, LogicOperator, MatchArm, NameMap,
+    NamedCall, PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction,
+    ScriptProgram, ScriptStatement, SharedCall, SharedUse, SwitchCase, TemplatePart, UnsetScope,
+    has_shared_pattern,
 };
-use crate::shared_variables::share_arguments;
+use crate::shared_variables::{settle_global_names, share_arguments};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::source_lexer::{
     SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
@@ -245,13 +246,7 @@ impl VariableScope {
             Some(reference_place)
                 if self.finds_variables_by_name || self.uses_names || is_reached_outside =>
             {
-                Err(ScriptError::create_error(
-                    ErrorKind::NotSupported,
-                    "a reference (\"&\") beside what finds variables by name (\"$$name\", \
-                     $GLOBALS, eval, compact and the like)",
-                    &reference_place.file_name,
-                    reference_place.line_number,
-                ))
+                Err(refuse_named_reference(reference_place))
             }
             _ => Ok(()),
         }
@@ -265,6 +260,16 @@ impl VariableScope {
         }
         Rc::new(variable_names)
     }
+}
+
+fn refuse_named_reference(reference_place: &CallPlace) -> ScriptError {
+    ScriptError::create_error(
+        ErrorKind::NotSupported,
+        "a reference (\"&\") beside what finds variables by name (\"$$name\", \
+         $GLOBALS, eval, compact and the like)",
+        &reference_place.file_name,
+        reference_place.line_number,
+    )
 }
 
 /// Where a function is first called: the file's name and the line.
@@ -403,7 +408,8 @@ impl ProgramReader {
             self.function_items[start_index].is_called |= self.function_items[name_index].is_called;
         }
         let mut script_scope = self.scope_items.swap_remove(0);
-        script_scope.refuse_named_references(self.uses_globals || uses_eval)?;
+        script_scope.refuse_named_references(uses_eval)?;
+        let reference_place = script_scope.reference_place.take();
         // Variables only `$GLOBALS` names come after the script's own.
         let global_slot_items: Vec<u32> = self
             .global_name_items
@@ -447,6 +453,11 @@ impl ProgramReader {
             }),
         };
         share_arguments(&mut script_program)?;
+        if let Some(reference_place) = reference_place.filter(|_| script_program.uses_globals)
+            && !settle_global_names(&mut script_program)
+        {
+            return Err(refuse_named_reference(&reference_place));
+        }
         Ok(script_program)
     }
 
@@ -546,6 +557,7 @@ impl ProgramReader {
             declared_function_items: Vec::new(),
             is_strict: false,
             returned_type: None,
+            gives_reference: false,
             notice_items,
             program_reader: self,
         };
@@ -956,6 +968,8 @@ struct FileParser<'reader> {
     is_strict: bool,
     /// The type of what the function being read returns, if it has one.
     returned_type: Option<TypeSet>,
+    /// Whether the function being read is `function &name()`.
+    gives_reference: bool,
     /// What PHP warns about in how the file is written, so far.
     notice_items: Vec<SourceNotice>,
     program_reader: &'reader mut ProgramReader,
@@ -1593,9 +1607,29 @@ impl<'reader> FileParser<'reader> {
         let line_number = self.token_items[self.token_offset.saturating_sub(1)].line_number;
         self.check_returned_type(return_value.as_ref(), line_number)?;
         self.expect_statement_end()?;
+        let return_value = match self.gives_reference {
+            true => Some(self.share_returned(return_value, line_number)?),
+            false => return_value,
+        };
         Ok(ScriptStatement::ReturnValue {
             return_value,
             line_number,
+        })
+    }
+
+    /// What `return` gives in a function that gives a reference: a
+    /// variable or an element itself.
+    fn share_returned(
+        &mut self,
+        return_value: Option<ScriptExpression>,
+        line_number: u32,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let return_value =
+            return_value.unwrap_or(ScriptExpression::ConstantValue(ScriptConstant::NullValue));
+        let shared_value = self.share_expression(return_value, line_number)?;
+        Ok(match shared_value.is_shared_element() {
+            true => shared_value,
+            false => create_shared_call(shared_value, SharedUse::GivenReference, line_number),
         })
     }
 
@@ -1880,7 +1914,13 @@ impl<'reader> FileParser<'reader> {
         };
         self.expect_mark(mark!(")"))?;
         let walked_value = if value_target.has_shared_target() {
-            self.share_expression(walked_value, line_number)?
+            // What a function that gives a reference gives is walked itself.
+            match self.share_expression(walked_value, line_number)? {
+                walked_value if walked_value.is_call_result() && !is_own_call(&walked_value) => {
+                    create_shared_call(walked_value, SharedUse::TakenReference, line_number)
+                }
+                walked_value => walked_value,
+            }
         } else {
             walked_value
         };
@@ -1974,15 +2014,29 @@ impl<'reader> FileParser<'reader> {
         )
     }
 
-    /// After `&`: the variable or the element to share.
-    fn parse_shared_value(&mut self, mark_line: u32) -> Result<AssignTarget, ScriptError> {
+    /// After `&`: the variable or the element to share, or the call of a
+    /// function of the script, or of one found by its name.
+    fn parse_shared_value(
+        &mut self,
+        mark_line: u32,
+    ) -> Result<Result<AssignTarget, ScriptExpression>, ScriptError> {
         self.note_reference(mark_line);
         let start_line = self.peek_token().line_number;
         let primary_value = self.parse_primary()?;
         self.refuse_whole_globals(&primary_value, mark_line)?;
         let key_items = self.parse_key_list()?;
-        match self.create_changed_target(primary_value, key_items) {
-            Ok((shared_target, _)) => self.check_shared_target(shared_target, mark_line),
+        let start_value = match key_items.is_empty() {
+            true => self.parse_value_tail(primary_value)?,
+            false => primary_value,
+        };
+        match self.create_changed_target(start_value, key_items) {
+            Ok((shared_target, _)) => self.check_shared_target(shared_target, mark_line).map(Ok),
+            Err((
+                call_value @ (ScriptExpression::CallFunction { .. }
+                | ScriptExpression::NamedCall(_)
+                | ScriptExpression::CallByName { .. }),
+                key_items,
+            )) if key_items.is_empty() && !is_own_call(&call_value) => Ok(Err(call_value)),
             Err(_) => Err(self.create_error(
                 ErrorKind::NotSupported,
                 "a reference (\"&\") to anything but a variable or an element".to_string(),
@@ -2180,6 +2234,13 @@ impl<'reader> FileParser<'reader> {
         self.leave_nesting();
         if has_shared_pattern(&pattern_items) {
             source_value = Box::new(self.share_expression(*source_value, operator_line)?);
+            if source_value.is_call_result() {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "a reference (\"&\") to an element of what a call gives".to_string(),
+                    line_number,
+                ));
+            }
             if !matches!(
                 *source_value,
                 ScriptExpression::ShareVariable { .. } | ScriptExpression::ShareElement { .. }
@@ -3691,11 +3752,21 @@ impl<'reader> FileParser<'reader> {
     ) -> Result<ScriptExpression, ScriptError> {
         let mark_line = self.take_line();
         let assign_target = self.check_shared_target(assign_target, mark_line)?;
-        let source_target = self.parse_shared_value(mark_line)?;
-        Ok(ScriptExpression::AssignReference {
-            assign_target,
-            source_target,
-            line_number,
+        Ok(match self.parse_shared_value(mark_line)? {
+            Ok(source_target) => ScriptExpression::AssignReference {
+                assign_target,
+                source_target,
+                line_number,
+            },
+            Err(call_value) => ScriptExpression::AssignShared(Box::new(AssignShared {
+                assign_target,
+                source_value: create_shared_call(
+                    call_value,
+                    SharedUse::AssignedReference,
+                    line_number,
+                ),
+                line_number,
+            })),
         })
     }
 
@@ -4047,13 +4118,20 @@ impl<'reader> FileParser<'reader> {
         }
         let mark_line = self.take_line();
         Ok(match self.parse_shared_value(mark_line)? {
-            AssignTarget::VariableSlot(variable_slot) => {
+            Ok(AssignTarget::VariableSlot(variable_slot)) => {
                 ScriptExpression::ShareVariable { variable_slot }
             }
-            element_target => ScriptExpression::ShareElement {
+            Ok(element_target) => ScriptExpression::ShareElement {
                 element_target,
                 is_argument: false,
             },
+            Err(_) => {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    "Can't use function return value in write context".to_string(),
+                    mark_line,
+                ));
+            }
         })
     }
 
@@ -4353,16 +4431,13 @@ impl<'reader> FileParser<'reader> {
         &mut self,
         line_number: u32,
     ) -> Result<Option<ScriptStatement>, ScriptError> {
+        let gives_reference = self.is_mark_next(mark!("&"));
+        if gives_reference {
+            self.skip_token();
+        }
         let name_token = self.peek_token();
         let declaration_token = self.token_offset;
         let function_name = match &name_token.token_kind {
-            TokenKind::PunctuationMark(mark!("&")) => {
-                return Err(self.create_error(
-                    ErrorKind::NotSupported,
-                    "a function that gives a reference (\"&\")".to_string(),
-                    name_token.line_number,
-                ));
-            }
             TokenKind::NameWord(name_word) if !name_token.word_kind.is_reserved() => {
                 name_word.clone()
             }
@@ -4429,13 +4504,26 @@ impl<'reader> FileParser<'reader> {
         self.program_reader.scope_items.push(function_scope);
         let outer_scope = core::mem::take(&mut self.control_scope);
         let outer_type = core::mem::replace(&mut self.returned_type, returned_type);
-        let body_result = self
+        let outer_giving = core::mem::replace(&mut self.gives_reference, gives_reference);
+        let mut body_result = self
             .parse_statement_list(ListEnd::CloseBrace)
             .and_then(|statement_list| self.check_labels().map(|()| statement_list));
+        self.gives_reference = outer_giving;
         self.control_scope = outer_scope;
         self.returned_type = outer_type;
         // The body's end is the last token taken.
         let last_line = self.token_items[self.token_offset.saturating_sub(1)].line_number;
+        // It gives `null` at its end, with the notice for that.
+        if gives_reference && let Ok(statement_list) = &mut body_result {
+            statement_list.push(ScriptStatement::ReturnValue {
+                return_value: Some(create_shared_call(
+                    ScriptExpression::ConstantValue(ScriptConstant::NullValue),
+                    SharedUse::GivenReference,
+                    last_line,
+                )),
+                line_number: last_line,
+            });
+        }
         self.running_function = outer_function;
         let mut function_scope = self
             .program_reader
@@ -4474,6 +4562,7 @@ impl<'reader> FileParser<'reader> {
             keeps_argument_list: function_scope.keeps_argument_list,
             rest_line,
             is_rest_reference,
+            gives_reference,
         });
         Ok(declare_statement)
     }
@@ -5483,6 +5572,30 @@ pub fn create_extension_constant(constant_value: ConstantValue) -> ScriptConstan
         ConstantValue::IntegerNumber(integer_value) => ScriptConstant::IntegerNumber(integer_value),
         ConstantValue::FloatNumber(float_value) => ScriptConstant::FloatNumber(float_value),
         ConstantValue::TextBytes(text_bytes) => ScriptConstant::TextBytes(text_bytes.to_vec()),
+    }
+}
+
+/// What a call gives, which may be a reference.
+fn create_shared_call(
+    call_expression: ScriptExpression,
+    shared_use: SharedUse,
+    line_number: u32,
+) -> ScriptExpression {
+    ScriptExpression::SharedCall(Box::new(SharedCall {
+        call_expression,
+        shared_use,
+        line_number,
+    }))
+}
+
+/// Whether it calls a function of PHP's by its name.
+fn is_own_call(call_value: &ScriptExpression) -> bool {
+    match call_value {
+        ScriptExpression::CallByName { name_value, .. } => {
+            matches!(**name_value, ScriptExpression::ConstantValue(_))
+        }
+        ScriptExpression::NamedCall(named_call) => is_own_call(&named_call.call_expression),
+        _ => false,
     }
 }
 

@@ -23,10 +23,10 @@ use crate::php_messages::{E_NOTICE, E_WARNING, NoticeList};
 use crate::reference_blocks::SpreadSharing;
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
-    ArgumentName, ArrayElement, AssignTarget, CombineOperator, FixedKind, FoundArgument,
-    FunctionBody, FunctionParameter, IncludeKind, LogicOperator, MatchArm, NameMap, NamedCall,
-    PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
-    ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
+    ArgumentName, ArrayElement, AssignShared, AssignTarget, CombineOperator, FixedKind,
+    FoundArgument, FunctionBody, FunctionParameter, IncludeKind, LogicOperator, MatchArm, NameMap,
+    NamedCall, PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction,
+    ScriptProgram, ScriptStatement, SharedCall, SharedUse, SwitchCase, TemplatePart, UnsetScope,
 };
 use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
@@ -723,6 +723,15 @@ pub enum CodeInstruction {
         array_slot: u32,
         source_slot: u32,
         text_index: u32,
+    },
+    /// What a call gave, in `source_slot`: a reference becomes that of
+    /// `target_slot`, any other value goes to that variable; with
+    /// [`NO_RESULT_SLOT`] for it, it stays where it is. Any other value
+    /// gives the notice, when `text_index` says one.
+    BindResult {
+        target_slot: u32,
+        source_slot: u32,
+        text_index: Option<u32>,
     },
     /// `$target = &$source`: the source's value becomes that of a
     /// reference (`null` when it has none), which both have from now on.
@@ -2046,7 +2055,7 @@ struct BlockCompiler {
     uses_eval: bool,
     /// What a call with `...` that is compiled next takes by reference
     /// ([`SpreadCall`](crate::script_program::SpreadCall)).
-    spread_sharing: Option<(Vec<(usize, Vec<u8>)>, bool)>,
+    spread_sharing: Option<(SharingTexts, bool)>,
     /// The function whose body is compiled, by index, and the type of what
     /// it returns; the body for calls to copy when the last is `true`.
     returned_check: Option<(u32, TypeSet, bool)>,
@@ -2222,6 +2231,7 @@ fn list_changed_slots(code_instruction: CodeInstruction) -> Option<[Option<u32>;
         | CodeInstruction::WriteShared { .. }
         | CodeInstruction::ShareSlot { .. }
         | CodeInstruction::ShareSpread { .. }
+        | CodeInstruction::BindResult { .. }
         | CodeInstruction::StartSharedWalk { .. }
         | CodeInstruction::WalkShared { .. }
         | CodeInstruction::EndSharedWalk { .. }
@@ -2823,6 +2833,7 @@ fn find_inline_bodies(
                 | CodeInstruction::WriteShared { .. }
                 | CodeInstruction::ShareSlot { .. }
                 | CodeInstruction::ShareSpread { .. }
+                | CodeInstruction::BindResult { .. }
                 | CodeInstruction::StartSharedWalk { .. }
                 | CodeInstruction::WalkShared { .. }
                 | CodeInstruction::EndSharedWalk { .. } => false,
@@ -3991,6 +4002,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
         | CodeInstruction::WriteShared { .. }
         | CodeInstruction::ShareSlot { .. }
         | CodeInstruction::ShareSpread { .. }
+        | CodeInstruction::BindResult { .. }
         | CodeInstruction::StartSharedWalk { .. }
         | CodeInstruction::WalkShared { .. }
         | CodeInstruction::EndSharedWalk { .. } => {
@@ -5615,7 +5627,9 @@ impl BlockCompiler {
             CodeInstruction::ReadGlobal { target_slot, .. }
             | CodeInstruction::ReadShared { target_slot, .. } => unknown_slot(target_slot),
             // No step but these reads a variable used with `&`.
-            CodeInstruction::WriteShared { .. } | CodeInstruction::ShareSlot { .. } => None,
+            CodeInstruction::WriteShared { .. }
+            | CodeInstruction::ShareSlot { .. }
+            | CodeInstruction::BindResult { .. } => None,
             CodeInstruction::ShareSpread {
                 array_slot,
                 source_slot,
@@ -8634,7 +8648,14 @@ impl BlockCompiler {
                         read_line: 0,
                     },
                 };
-                let compiled_value = self.check_returned(compiled_value, *line_number);
+                let compiled_value = if return_value
+                    .as_ref()
+                    .is_some_and(ScriptExpression::is_shared_element)
+                {
+                    self.check_given_reference(compiled_value, *line_number)
+                } else {
+                    self.check_returned(compiled_value, *line_number)
+                };
                 let return_operand = compiled_value.value_operand;
                 // A function's frame ends with it, and a file's goes on.
                 if !self.is_compiling_body {
@@ -8654,6 +8675,157 @@ impl BlockCompiler {
                 );
             }
         }
+    }
+
+    /// [`Self::check_returned`] in a function that gives a reference, whose
+    /// value is what the type is checked of.
+    #[cold]
+    #[inline(never)]
+    fn check_given_reference(
+        &mut self,
+        compiled_value: CompiledValue,
+        line_number: u32,
+    ) -> CompiledValue {
+        let ValueOperand::SlotValue(reference_slot) = compiled_value.value_operand else {
+            unreachable!("a reference is in a slot")
+        };
+        let held_slot = self.read_reference(reference_slot);
+        let instruction_count = self.instruction_items.len();
+        let checked_value = self.check_returned(
+            CompiledValue {
+                value_operand: ValueOperand::SlotValue(held_slot),
+                read_line: 0,
+            },
+            line_number,
+        );
+        if self.instruction_items.len() == instruction_count {
+            // It says no type: nothing was checked.
+            self.instruction_items.pop();
+            self.place_items.pop();
+        } else {
+            self.emit_instruction(
+                CodeInstruction::WriteShared {
+                    variable_slot: reference_slot,
+                    source_operand: checked_value.value_operand,
+                },
+                InstructionPlace::default(),
+            );
+        }
+        self.release_temporary(held_slot);
+        compiled_value
+    }
+
+    /// [`CodeInstruction::BindResult`].
+    fn bind_result(
+        &mut self,
+        target_slot: u32,
+        source_slot: u32,
+        (notice_text, line_number): (Option<&str>, u32),
+    ) {
+        let text_index = notice_text.map(|notice_text| {
+            self.text_items.push(notice_text.as_bytes().to_vec());
+            self.text_items.len() as u32 - 1
+        });
+        self.emit_instruction(
+            CodeInstruction::BindResult {
+                target_slot,
+                source_slot,
+                text_index,
+            },
+            create_place(line_number, [0, 0]),
+        );
+    }
+
+    /// What a call gives, as what is done with it needs it.
+    #[cold]
+    #[inline(never)]
+    fn compile_shared_call(&mut self, shared_call: &SharedCall, target_slot: u32) {
+        let result_slot = self.allocate_temporary();
+        self.compile_into(&shared_call.call_expression, result_slot);
+        let notice_text = shared_call.shared_use.find_notice();
+        if notice_text.is_some() {
+            self.bind_result(
+                NO_RESULT_SLOT,
+                result_slot,
+                (notice_text, shared_call.line_number),
+            );
+        }
+        self.emit_instruction(
+            match shared_call.shared_use {
+                SharedUse::ReadValue => CodeInstruction::ReadShared {
+                    target_slot,
+                    variable_slot: result_slot,
+                    frame_index: self.current_frame_index,
+                    is_quiet: true,
+                    is_taken: false,
+                },
+                _ => CodeInstruction::ShareSlot {
+                    target_slot,
+                    source_slot: result_slot,
+                },
+            },
+            InstructionPlace::default(),
+        );
+        // A reference kept there would count as one of the script's.
+        self.release_reference(result_slot);
+        self.release_temporary(result_slot);
+    }
+
+    /// Lets go of a reference in a temporary value.
+    fn release_reference(&mut self, reference_slot: u32) {
+        self.emit_instruction(
+            CodeInstruction::UnsetSlot {
+                variable_slot: reference_slot,
+                keeps_room: false,
+            },
+            InstructionPlace::default(),
+        );
+    }
+
+    /// `<target> = &<call>`; the slot of its value, if `gives_value`.
+    #[cold]
+    #[inline(never)]
+    fn compile_shared_result(&mut self, assign_shared: &AssignShared, gives_value: bool) -> u32 {
+        let AssignShared {
+            assign_target,
+            source_value: ScriptExpression::SharedCall(shared_call),
+            line_number,
+        } = assign_shared
+        else {
+            unreachable!("only a call is assigned so")
+        };
+        let place_items = match assign_target {
+            AssignTarget::TextOffset {
+                base_target,
+                key_items,
+                ..
+            } => Some((base_target, self.compile_key_list(base_target, key_items))),
+            _ => None,
+        };
+        let result_slot = self.allocate_temporary();
+        self.compile_into(&shared_call.call_expression, result_slot);
+        let target_slot = find_shared_slot(assign_target).unwrap_or(NO_RESULT_SLOT);
+        self.bind_result(
+            target_slot,
+            result_slot,
+            (shared_call.shared_use.find_notice(), *line_number),
+        );
+        let value_slot = match gives_value {
+            true => self.read_reference(match target_slot {
+                NO_RESULT_SLOT => result_slot,
+                _ => target_slot,
+            }),
+            false => NO_RESULT_SLOT,
+        };
+        if let Some((base_target, (name_operand, compiled_items))) = place_items {
+            self.emit_reference_store(
+                (base_target, name_operand),
+                &compiled_items,
+                (result_slot, *line_number),
+            );
+            self.release_reference(result_slot);
+        }
+        value_slot
     }
 
     /// A jump to aim later.
@@ -9586,7 +9758,7 @@ impl BlockCompiler {
     #[inline(never)]
     fn share_spread(
         &mut self,
-        spread_sharing: &Option<(Vec<(usize, Vec<u8>)>, bool)>,
+        spread_sharing: &Option<(SharingTexts, bool)>,
         callee_slot: u32,
         (array_slot, line_number): (u32, u32),
         spread_value: Option<&ScriptExpression>,
@@ -10347,6 +10519,9 @@ impl BlockCompiler {
             } => {
                 self.compile_reference(assign_target, source_target, false);
             }
+            ScriptExpression::AssignShared(assign_shared) => {
+                self.compile_shared_result(assign_shared, false);
+            }
             // `$name;` alone reads nothing in PHP: no warning.
             ScriptExpression::VariableRead { .. } => {}
             ScriptExpression::VariableByName { name_value, .. }
@@ -10673,7 +10848,7 @@ impl BlockCompiler {
                 source_value,
                 ..
             } => self.compile_take_apart(pattern_items, source_value, Some(target_slot)),
-            ScriptExpression::AssignReference { .. } => {
+            ScriptExpression::AssignReference { .. } | ScriptExpression::AssignShared(_) => {
                 let compiled_value = self.compile_value(script_expression);
                 self.emit_instruction(
                     CodeInstruction::CopyValue {
@@ -10714,7 +10889,11 @@ impl BlockCompiler {
                 }
                 // The parameter is the only variable with the value: it has
                 // no need of a reference.
-                self.give_reference_notice(*line_number);
+                self.bind_result(
+                    NO_RESULT_SLOT,
+                    target_slot,
+                    (Some(PASSED_NOTICE), *line_number),
+                );
             }
             ScriptExpression::ShareFound(_) => {
                 unreachable!("only a call by name has such a value")
@@ -10798,6 +10977,9 @@ impl BlockCompiler {
             ),
             ScriptExpression::NamedCall(named_call) => {
                 self.compile_named_call(named_call, target_slot);
+            }
+            ScriptExpression::SharedCall(shared_call) => {
+                self.compile_shared_call(shared_call, target_slot);
             }
             ScriptExpression::SpreadCall(spread_call) => {
                 self.spread_sharing =
@@ -11222,6 +11404,12 @@ impl BlockCompiler {
                 )),
                 read_line: 0,
             },
+            ScriptExpression::AssignShared(assign_shared) => CompiledValue {
+                value_operand: ValueOperand::SlotValue(
+                    self.compile_shared_result(assign_shared, true),
+                ),
+                read_line: 0,
+            },
             ScriptExpression::ListGlobals { .. }
             | ScriptExpression::UseScope { .. }
             | ScriptExpression::CompactNames { .. } => {
@@ -11382,7 +11570,8 @@ impl BlockCompiler {
             | ScriptExpression::ShareFound(_)
             | ScriptExpression::CallFunction { .. }
             | ScriptExpression::NamedCall(_)
-            | ScriptExpression::SpreadCall(_) => {
+            | ScriptExpression::SpreadCall(_)
+            | ScriptExpression::SharedCall(_) => {
                 let target_slot = self.allocate_temporary();
                 self.compile_into(script_expression, target_slot);
                 CompiledValue {
@@ -12680,6 +12869,17 @@ impl BlockCompiler {
         }
     }
 
+    /// The variable used with `&` that `name_operand` names, if it is one.
+    /// A path changes its value where it is
+    /// ([`crate::array_paths::change_path`]).
+    fn find_shared_container(&self, name_operand: Option<ValueOperand>) -> Option<u32> {
+        let name_index = find_global_name(name_operand?)?;
+        match self.global_name_items[name_index].1 {
+            Some(KnownPlace::SharedSlot(variable_slot)) => Some(variable_slot),
+            _ => None,
+        }
+    }
+
     /// The value a write puts in the array `name_operand` names, and
     /// whether the array may be taken out of its variable meanwhile
     /// ([`CodeInstruction::ReadByName`]'s `is_taken`). A value that is a
@@ -12809,7 +13009,7 @@ impl BlockCompiler {
                     );
                     return;
                 }
-                self.give_reference_notice(line_number);
+                self.give_notice(E_NOTICE, PASSED_NOTICE, line_number);
                 emit_use(
                     self,
                     CompiledValue {
@@ -12878,6 +13078,33 @@ impl BlockCompiler {
             self.patch_jump(end_jump, end_index);
             return;
         }
+        // A function that takes it by reference gets the call's reference.
+        if let ScriptExpression::SharedCall(shared_call) = argument_value
+            && !found_argument.is_user_call()
+        {
+            let mut end_jumps = Vec::new();
+            for sharing_function in sharing_items {
+                let next_jump =
+                    self.emit_function_look(callee_slot, sharing_function.function_index, false);
+                let mut branch_start = self.enter_branch();
+                self.compile_into(&shared_call.call_expression, target_slot);
+                self.bind_result(
+                    NO_RESULT_SLOT,
+                    target_slot,
+                    (Some(PASSED_NOTICE), *line_number),
+                );
+                self.leave_branch(&mut branch_start);
+                end_jumps.push(self.emit_jump());
+                let next_index = self.find_next_index();
+                self.patch_jump(next_jump, next_index);
+            }
+            self.compile_into(argument_value, target_slot);
+            let end_index = self.find_next_index();
+            for end_jump in end_jumps {
+                self.patch_jump(end_jump, end_index);
+            }
+            return;
+        }
         self.compile_into(argument_value, target_slot);
         for sharing_function in sharing_items {
             let next_jump =
@@ -12885,7 +13112,11 @@ impl BlockCompiler {
             if let Some(user_warning) = &sharing_function.user_warning {
                 self.give_notice(E_WARNING, user_warning, *line_number);
             } else if argument_value.is_call_result() {
-                self.give_reference_notice(*line_number);
+                self.bind_result(
+                    NO_RESULT_SLOT,
+                    target_slot,
+                    (Some(PASSED_NOTICE), *line_number),
+                );
             } else {
                 self.emit_instruction(
                     CodeInstruction::RefuseArgument {
@@ -12898,15 +13129,6 @@ impl BlockCompiler {
             let next_index = self.instruction_items.len() as u32;
             self.patch_jump(next_jump, next_index);
         }
-    }
-
-    /// PHP's notice for what a call gives where a variable should be.
-    fn give_reference_notice(&mut self, line_number: u32) {
-        self.give_notice(
-            E_NOTICE,
-            "Only variables should be passed by reference",
-            line_number,
-        );
     }
 
     #[cold]
@@ -12982,7 +13204,9 @@ impl BlockCompiler {
         (value_compiled, line_number): (CompiledValue, u32),
         result_slot: u32,
     ) {
-        let [Some(key_compiled)] = compiled_items else {
+        let ([Some(key_compiled)], None) =
+            (compiled_items, self.find_shared_container(name_operand))
+        else {
             self.emit_path_change(
                 (base_target, name_operand),
                 compiled_items,
@@ -13161,6 +13385,13 @@ impl BlockCompiler {
         (path_action, source_compiled, line_number): (PathAction, Option<CompiledValue>, u32),
         result_slot: u32,
     ) {
+        let shared_target = self
+            .find_shared_container(name_operand)
+            .map(|variable_slot| AssignTarget::VariableSlot(variable_slot as usize));
+        let (base_target, name_operand) = match &shared_target {
+            Some(shared_target) => (shared_target, None),
+            None => (base_target, name_operand),
+        };
         // One found by its name warns here when it has no value: then it is
         // `null`, of which `ChangePath` says nothing.
         let (source_compiled, is_taken) = self.settle_named_source(name_operand, source_compiled);
@@ -14051,6 +14282,10 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         ScriptExpression::SpreadCall(spread_call) => {
             find_expression_line(&spread_call.call_expression)
         }
+        ScriptExpression::SharedCall(shared_call) => {
+            find_expression_line(&shared_call.call_expression)
+        }
+        ScriptExpression::AssignShared(assign_shared) => assign_shared.line_number,
         ScriptExpression::VariableRead { line_number, .. }
         | ScriptExpression::VariableByName { line_number, .. }
         | ScriptExpression::CallByName { line_number, .. }
@@ -14143,6 +14378,13 @@ impl From<CombineOperator> for PathAction {
         }
     }
 }
+
+/// For each function a call with `...` may be of, by index, what it takes
+/// by reference.
+type SharingTexts = Vec<(usize, Vec<u8>)>;
+
+/// PHP's notice for what a call gives where a variable should be.
+const PASSED_NOTICE: &str = "Only variables should be passed by reference";
 
 /// An operation on two values.
 #[derive(Debug, Clone, Copy)]

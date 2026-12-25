@@ -22,20 +22,23 @@ pub fn share_arguments(script_program: &mut ScriptProgram) -> Result<(), ScriptE
         .function_items
         .iter()
         .filter_map(|script_function| script_function.function_body.as_ref())
-        .find(|function_body| function_body.has_references());
+        .find(|function_body| function_body.has_references() || function_body.gives_reference);
     let Some(sharing_function) = sharing_function else {
         return refuse_new_elements(script_program);
     };
     if script_program.uses_eval || script_program.is_arriving_code {
         return Err(ScriptError::create_error(
             ErrorKind::NotSupported,
-            "a parameter by reference (\"&\") beside eval, or a file whose name is worked out",
+            "a function with \"&\" beside eval, or a file whose name is worked out",
             &script_program.file_items[sharing_function.file_index].file_name,
             sharing_function.declared_line,
         ));
     }
     #[cfg(not(nphp_runtime))]
-    crate::shared_arguments::share_call_arguments(script_program)?;
+    {
+        crate::shared_arguments::share_call_arguments(script_program)?;
+        crate::shared_arguments::settle_call_results(script_program);
+    }
     refuse_new_elements(script_program)
 }
 
@@ -94,6 +97,79 @@ fn find_new_element(
             } = script_expression
             {
                 refused_place.get_or_insert((file_index, *line_number));
+            }
+        }
+    }
+}
+
+/// Makes `$GLOBALS['name']` in the script's own code the variable itself,
+/// where that is one used with `&`. `false` when a function names one so:
+/// its steps don't look for a reference yet.
+pub fn settle_global_names(script_program: &mut ScriptProgram) -> bool {
+    let mut shared_slots = BTreeSet::new();
+    for script_file in &mut script_program.file_items {
+        if script_file.frame_function.is_none() {
+            visit_statement_parts(&mut script_file.statement_list, &mut |tree_part| {
+                collect_shared_slots(tree_part, &mut shared_slots);
+            });
+        }
+    }
+    let global_slots = &script_program.global_slot_items;
+    let mut is_settled = true;
+    let function_lists = script_program
+        .function_items
+        .iter_mut()
+        .filter_map(|script_function| script_function.function_body.as_mut())
+        .map(|function_body| (true, &mut function_body.statement_list));
+    let file_lists = script_program.file_items.iter_mut().map(|script_file| {
+        (
+            script_file.frame_function.is_some(),
+            &mut script_file.statement_list,
+        )
+    });
+    for (is_inside, statement_list) in file_lists.chain(function_lists) {
+        visit_statement_parts(statement_list, &mut |tree_part| {
+            settle_global_name(
+                tree_part,
+                (global_slots, &shared_slots),
+                &mut |name_value, slot| {
+                    if is_inside {
+                        is_settled = false;
+                    } else {
+                        *name_value = ScriptExpression::SharedName {
+                            variable_slot: slot,
+                        };
+                    }
+                },
+            );
+        });
+    }
+    is_settled
+}
+
+/// Gives `settle_name` each `$GLOBALS['name']` of one of the slots.
+fn settle_global_name(
+    tree_part: TreePart<'_>,
+    (global_slots, shared_slots): (&[u32], &BTreeSet<usize>),
+    settle_name: &mut dyn FnMut(&mut ScriptExpression, usize),
+) {
+    let mut visit_inner = |inner_part: TreePart<'_>| {
+        settle_global_name(inner_part, (global_slots, shared_slots), settle_name);
+    };
+    match tree_part {
+        TreePart::WrittenTarget(assign_target) => {
+            visit_target_parts(assign_target, &mut visit_inner);
+        }
+        TreePart::ValueExpression(script_expression) => {
+            visit_expression_parts(script_expression, &mut visit_inner);
+            if let ScriptExpression::GlobalName {
+                global_index: Some(global_index),
+                ..
+            } = script_expression
+                && let variable_slot = global_slots[*global_index] as usize
+                && shared_slots.contains(&variable_slot)
+            {
+                settle_name(script_expression, variable_slot);
             }
         }
     }
@@ -197,6 +273,11 @@ fn collect_shared_slots(tree_part: TreePart<'_>, shared_slots: &mut BTreeSet<usi
                         _ => None,
                     }
                 }));
+            }
+            if let ScriptExpression::AssignShared(assign_shared) = script_expression
+                && let AssignTarget::VariableSlot(variable_slot) = assign_shared.assign_target
+            {
+                shared_slots.insert(variable_slot);
             }
             if let ScriptExpression::AssignReference {
                 assign_target,

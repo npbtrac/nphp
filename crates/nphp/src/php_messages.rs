@@ -241,6 +241,9 @@ pub enum ValueNotice {
     DeprecatedUse(&'static str),
     /// `[$first] = <value>` of what is no array: its type.
     NoArraySource(&'static str),
+    /// `count($list, COUNT_RECURSIVE)` came to an array it is in: the
+    /// function's name.
+    FoundRecursion(&'static str),
 }
 
 impl ValueNotice {
@@ -309,6 +312,9 @@ impl ValueNotice {
             ),
             ValueNotice::TextDecrement => message_writer
                 .write_str("Decrement on non-numeric string has no effect and is deprecated"),
+            ValueNotice::FoundRecursion(function_name) => {
+                write!(message_writer, "{function_name}(): Recursion detected")
+            }
             ValueNotice::DeprecatedUse(message_text) => message_writer.write_str(message_text),
             ValueNotice::ZeroNegativePower => {
                 message_writer.write_str("Power of base 0 and negative exponent is deprecated")

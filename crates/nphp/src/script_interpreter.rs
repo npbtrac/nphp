@@ -44,7 +44,7 @@ use crate::number_functions::{
 };
 use crate::path_store::PathStore;
 use crate::php_messages::{
-    E_DEPRECATED, E_ERROR, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, ReportHead,
+    E_DEPRECATED, E_ERROR, E_NOTICE, E_USER_ERROR, E_WARNING, FrameItem, NoticeList, ReportHead,
     SILENCE_MASK, ShowRule, ThrownClass, UNHANDLED_LEVELS, ValueNotice, write_call_frame,
     write_error_stream, write_fatal_report, write_log_message, write_message_line,
     write_named_frame, write_trace_value, write_unmatched_message,
@@ -11244,6 +11244,32 @@ impl<'run> ScriptInterpreter<'run> {
                 source_slot,
                 text_index,
             } => self.share_spread(array_slot, source_slot, text_index),
+            CodeInstruction::BindResult {
+                target_slot,
+                source_slot,
+                text_index,
+            } => {
+                let is_reference = matches!(
+                    self.slot_cells[source_slot as usize],
+                    ScriptValue::SharedValue(_)
+                );
+                if !is_reference && let Some(text_index) = text_index {
+                    let message_text = String::from_utf8_lossy(
+                        &self.bytecode_program.text_items[text_index as usize],
+                    )
+                    .into_owned();
+                    self.add_message(E_NOTICE, message_text);
+                }
+                if target_slot != NO_RESULT_SLOT {
+                    if is_reference {
+                        let source_value = self.take_slot(source_slot);
+                        self.write_slot(target_slot, source_value);
+                    } else {
+                        self.write_shared(target_slot, ValueOperand::SlotValue(source_slot))?;
+                    }
+                }
+                self.check_messages()
+            }
             CodeInstruction::StartSharedWalk { list_slot } => self.start_shared_walk(list_slot),
             CodeInstruction::WalkShared {
                 list_slot,

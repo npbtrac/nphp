@@ -2067,7 +2067,9 @@ fn compare_arrays(left_array: ArrayView<'_>, right_array: ArrayView<'_>, in_orde
                     continue;
                 }
                 let count_order = compare_counts(left_inner, right_inner);
+                // PHP stops with an error at an array it is in already.
                 if count_order == 0
+                    && !walk_stack.is_inside(left_inner)
                     && walk_stack.push_pair(WalkedPair::create_pair(left_inner, right_inner))
                 {
                     continue;
@@ -5426,7 +5428,11 @@ pub fn count_items(
     Ok(if count_mode == 0 {
         array_view.count_elements()
     } else {
-        crate::array_blocks::count_all_elements(array_view)
+        crate::array_blocks::count_all_elements(array_view, || {
+            notice_list.add_notice(ValueNotice::FoundRecursion(
+                find_own_name(function_number).unwrap_or("count"),
+            ));
+        })
     } as i64)
 }
 

@@ -632,6 +632,9 @@ pub struct FunctionBody {
     pub rest_line: Option<u32>,
     /// Whether that is `&...$rest`.
     pub is_rest_reference: bool,
+    /// Whether it is `function &name()`: what it gives is always a
+    /// reference.
+    pub gives_reference: bool,
 }
 
 impl FunctionBody {
@@ -1148,7 +1151,8 @@ impl ScriptExpression {
         matches!(
             self,
             ScriptExpression::ShareVariable { .. } | ScriptExpression::ShareElement { .. }
-        )
+        ) || matches!(self, ScriptExpression::SharedCall(shared_call)
+            if shared_call.shared_use != SharedUse::ReadValue)
     }
 }
 
@@ -1539,6 +1543,11 @@ pub enum ScriptExpression {
     /// A call with the values of an array, which may call a function with
     /// parameters by reference.
     SpreadCall(Box<SpreadCall>),
+    /// What a call gives, where it may be a reference.
+    SharedCall(Box<SharedCall>),
+    /// `$name = &call()`: a reference becomes the variable's, any other
+    /// value goes to it, with a notice.
+    AssignShared(Box<AssignShared>),
 }
 
 /// Of prepared code, the default values of parameters are left: here only
@@ -1566,6 +1575,49 @@ pub struct NamedCall {
     pub call_expression: ScriptExpression,
     /// The names of its last values, in order.
     pub name_items: Vec<ArgumentName>,
+}
+
+/// A call that may give a reference, or, for [`SharedUse::GivenReference`],
+/// any other value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedCall {
+    pub call_expression: ScriptExpression,
+    pub shared_use: SharedUse,
+    pub line_number: u32,
+}
+
+/// What is done with what a call gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedUse {
+    /// Its value is read.
+    ReadValue,
+    /// Its reference is taken, if it is one.
+    TakenReference,
+    /// `$name = &call()`.
+    AssignedReference,
+    /// `return` in a function that gives a reference.
+    GivenReference,
+}
+
+impl SharedUse {
+    /// PHP's notice for what is no reference.
+    pub fn find_notice(self) -> Option<&'static str> {
+        match self {
+            SharedUse::ReadValue | SharedUse::TakenReference => None,
+            SharedUse::AssignedReference => Some("Only variables should be assigned by reference"),
+            SharedUse::GivenReference => {
+                Some("Only variable references should be returned by reference")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignShared {
+    pub assign_target: AssignTarget,
+    /// A [`ScriptExpression::SharedCall`].
+    pub source_value: ScriptExpression,
+    pub line_number: u32,
 }
 
 /// `name(...$values)` or `call_user_func_array`, with the functions that
@@ -1640,6 +1692,7 @@ impl ScriptExpression {
             ScriptExpression::CallFunction { .. }
             | ScriptExpression::NamedCall(_)
             | ScriptExpression::SpreadCall(_)
+            | ScriptExpression::SharedCall(_)
             | ScriptExpression::CheckFunction { .. }
             | ScriptExpression::ReadArgument { .. }
             | ScriptExpression::RandomNumber { .. }

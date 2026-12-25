@@ -5074,6 +5074,8 @@ pub struct WalkStack<'array> {
     more_pairs: *mut WalkedPair<'array>,
     more_room: usize,
     pair_count: usize,
+    /// Whether one of them may have references.
+    has_references: bool,
 }
 
 const FIRST_PAIR_COUNT: usize = 8;
@@ -5087,6 +5089,7 @@ impl<'array> WalkStack<'array> {
             more_pairs: core::ptr::null_mut(),
             more_room: 0,
             pair_count: 1,
+            has_references: first_pair.left_view.has_references(),
         }
     }
 
@@ -5105,8 +5108,24 @@ impl<'array> WalkStack<'array> {
         }
     }
 
+    /// Whether the walk is in the left array `inner_view` already: only an
+    /// array with references can hold itself, straight or through others.
+    pub fn is_inside(&mut self, inner_view: ArrayView<'array>) -> bool {
+        let mut pair_items = self
+            .first_pairs
+            .iter()
+            .flatten()
+            .take(self.pair_count)
+            .chain((0..self.pair_count.saturating_sub(FIRST_PAIR_COUNT)).map(
+                // Safety: the pairs past the first ones are in this memory.
+                |pair_index| unsafe { &*self.more_pairs.add(pair_index) },
+            ));
+        self.has_references && pair_items.any(|walked_pair| walked_pair.left_view == inner_view)
+    }
+
     /// Goes into a pair: `false` when there is no memory for it.
     pub fn push_pair(&mut self, walked_pair: WalkedPair<'array>) -> bool {
+        self.has_references |= walked_pair.left_view.has_references();
         if self.pair_count < FIRST_PAIR_COUNT {
             self.first_pairs[self.pair_count] = Some(walked_pair);
             self.pair_count += 1;
@@ -5157,8 +5176,9 @@ impl Drop for WalkStack<'_> {
 }
 
 /// How many elements an array has, with those of the arrays inside it
-/// (`count($list, COUNT_RECURSIVE)`).
-pub fn count_all_elements(array_view: ArrayView<'_>) -> usize {
+/// (`count($list, COUNT_RECURSIVE)`). An array inside itself counts as one
+/// element, and `note_recursion` is told.
+pub fn count_all_elements(array_view: ArrayView<'_>, mut note_recursion: impl FnMut()) -> usize {
     let mut element_count = array_view.count_elements();
     let mut walk_stack = WalkStack::create_stack(WalkedPair::create_pair(array_view, array_view));
     while let Some(walked_pair) = walk_stack.find_last() {
@@ -5172,6 +5192,10 @@ pub fn count_all_elements(array_view: ArrayView<'_>) -> usize {
             .find_place_value(place_index)
             .and_then(ItemValue::view_array)
         {
+            if walk_stack.is_inside(inner_view) {
+                note_recursion();
+                continue;
+            }
             element_count += inner_view.count_elements();
             if !walk_stack.push_pair(WalkedPair::create_pair(inner_view, inner_view)) {
                 break;
@@ -5732,7 +5756,10 @@ mod tests {
                 .unwrap();
             outer_array = next_array;
         }
-        assert_eq!(count_all_elements(outer_array.find_view()), 1_000_000);
+        assert_eq!(
+            count_all_elements(outer_array.find_view(), || ()),
+            1_000_000
+        );
         drop(outer_array);
         release_kept_blocks();
         assert_eq!(count_thread_bytes(), bytes_before);

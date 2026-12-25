@@ -253,7 +253,9 @@ pub fn change_path<'value, Reader: PathReader<'value>>(
     if path_action == PathAction::RemoveItem {
         return remove_at_path(root_item, key_count, path_reader);
     }
-    let mut current_item = root_item;
+    // A variable used with `&` is changed where its value is: the path may
+    // come back to it (`$a[0] = &$a; $a[0][0][1] = 2;`).
+    let mut current_item = root_item.see_through_mut();
     for key_index in 0..key_count {
         let is_last = key_index + 1 == key_count;
         if let ValueView::TextBytes(text_bytes) = current_item.view_value() {
@@ -641,7 +643,7 @@ fn remove_at_path<'value, Reader: PathReader<'value>>(
     if root_item.is_unset() {
         path_reader.warn_missing_root();
     }
-    let mut current_item = root_item;
+    let mut current_item = root_item.see_through_mut();
     for key_index in 0..key_count {
         let is_last = key_index + 1 == key_count;
         if current_item.view_array().is_none() {

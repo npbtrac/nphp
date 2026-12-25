@@ -308,6 +308,44 @@ pub unsafe extern "C" fn nphp_share_value(
     0
 }
 
+/// What a call gave, in `source_cell`: a reference becomes that of
+/// `target_cell`, any other value goes to that variable, after the notice
+/// at `text_bytes`, if any. With no target it stays where it is.
+///
+/// # Safety
+/// The cells are the program's; the target is one of a variable used with
+/// `&`, or null; `text_length` bytes are at `text_bytes`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_bind_result(
+    target_cell: *mut ValueCell,
+    source_cell: *mut ValueCell,
+    text_bytes: *const u8,
+    text_length: u64,
+) {
+    // Safety: the caller's promise.
+    unsafe {
+        let is_reference = value_cells::read_tag(source_cell) == REFERENCE_TAG;
+        if !is_reference && text_length != 0 {
+            let notice_text = core::slice::from_raw_parts(text_bytes, text_length as usize);
+            value_cells::keep_message(crate::php_messages::E_NOTICE, |message_writer| {
+                core::fmt::Write::write_str(
+                    message_writer,
+                    core::str::from_utf8(notice_text).unwrap_or_default(),
+                )
+            });
+        }
+        if target_cell.is_null() {
+            return;
+        }
+        if is_reference {
+            copy_cell(target_cell, source_cell);
+            nphp_release_cell(source_cell);
+        } else {
+            nphp_write_shared(target_cell, source_cell);
+        }
+    }
+}
+
 /// Before `...$name` is read, with `source_cell`: its elements that a call
 /// takes by reference become references; `array_cell` has the call's values
 /// before them, if any. With none: the array of all of them in `array_cell`
