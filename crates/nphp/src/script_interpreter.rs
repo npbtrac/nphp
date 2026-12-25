@@ -1021,15 +1021,33 @@ fn add_light_program(
     (Some(Box::new(light_program)), run_block_items)
 }
 
+/// Empties a frame's cells. Most hold a number or nothing: only a string
+/// or an array is given back, with no call for the others (code from
+/// `eval` leaves some 25 cells each time it runs).
+#[inline(always)]
+fn release_values(value_items: &mut Vec<ScriptValue>) {
+    while let Some(script_value) = value_items.pop() {
+        match script_value {
+            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) => drop(script_value),
+            plain_value => core::mem::forget(plain_value),
+        }
+    }
+}
+
 /// The cells of the first file's own code. A temporary value is always
 /// written before it is read.
+#[inline(always)]
 fn create_first_cells(prepared_program: &PreparedProgram) -> Vec<ScriptValue> {
     let frame_layout = &prepared_program.bytecode_program.frame_items[0];
-    vec![ScriptValue::NoValue; frame_layout.slot_count as usize]
+    (0..frame_layout.slot_count)
+        .map(|_| ScriptValue::NoValue)
+        .collect()
 }
 
 /// An interpreter for `prepared_program`, at the start of its script, with
-/// the cells of its own code.
+/// the cells of its own code. Built where it is used: moving its lists
+/// there takes longer than making them.
+#[inline(always)]
 fn create_interpreter<'run>(
     prepared_program: &'run PreparedProgram,
     random_source: &'run mut RandomSource,
@@ -3119,6 +3137,7 @@ impl RunInstruction {
     /// Gives `visit_number` each whole number of the script the step
     /// holds, in order: those that say nothing about what kind of step it
     /// is ([`KeptCode`]).
+    #[inline(always)]
     fn visit_numbers(&mut self, visit_number: &mut dyn FnMut(&mut i64)) {
         match self {
             RunInstruction::GeneralStep(code_instruction)
@@ -10593,7 +10612,13 @@ impl<'run> ScriptInterpreter<'run> {
             }
             CodeInstruction::ReturnFromFile { return_operand } => {
                 // The file's variables stay: its value is copied.
-                self.file_return_value = Some(self.read_operand_value(return_operand)?);
+                self.file_return_value = Some(match self.read_operand_value(return_operand)? {
+                    // Written where it goes at once.
+                    ScriptValue::IntegerNumber(integer_value) => {
+                        ScriptValue::IntegerNumber(integer_value)
+                    }
+                    return_value => return_value,
+                });
                 // Past every block's end: the file's block ends here.
                 *instruction_index = usize::MAX;
                 Ok(())
@@ -12131,14 +12156,17 @@ impl<'run> ScriptInterpreter<'run> {
     fn take_script_scope(&mut self) -> Result<(), InstructionFailure> {
         let script_program = self.script_program;
         let mut script_cells = core::mem::take(self.find_script_cells());
-        let take_result = self
-            .eval_host
-            .as_deref_mut()
-            .map_or(Ok(Default::default()), |eval_host| {
-                take_scope_values(eval_host, script_program, &mut script_cells)
-            });
+        let mut given_slots = Vec::new();
+        let take_result = self.eval_host.as_deref_mut().map_or(Ok(None), |eval_host| {
+            take_scope_values(
+                eval_host,
+                script_program,
+                &mut script_cells,
+                &mut given_slots,
+            )
+        });
         *self.find_script_cells() = script_cells;
-        let (named_values, given_slots) = take_result?;
+        let named_values = take_result?;
         self.given_slot_items = given_slots;
         if let Some(variable_map) = named_values
             && !variable_map.is_empty()
@@ -16085,13 +16113,20 @@ pub(crate) fn run_eval_in(
     if prepared_program.bytecode_program.reaches_globals {
         shared_world.borrow_mut().reaches_globals = true;
     }
-    let (named_values, given_slots) =
-        take_scope_values(eval_host, &prepared_program.script_program, &mut slot_cells)?;
+    let mut given_slots = Vec::new();
+    let named_values = take_scope_values(
+        eval_host,
+        &prepared_program.script_program,
+        &mut slot_cells,
+        &mut given_slots,
+    )?;
     let is_script_scope = eval_host.is_script_running();
     let mut random_source = RandomSource::create_from_seed(random_seed);
     // The interpreter ends with its block, where it is: a `drop` of it
-    // would copy all of it first.
-    let (run_result, flush_result, file_return_value, mut left_cells, left_scope, given_slots) = {
+    // would copy all of it first. What it leaves is read where it is too:
+    // a list just written and then moved makes the processor wait for the
+    // write, longer than such short code runs.
+    let (eval_value, left_values, made_values) = {
         let mut nested_interpreter = create_interpreter(
             &prepared_program,
             &mut random_source,
@@ -16101,7 +16136,9 @@ pub(crate) fn run_eval_in(
             slot_cells,
             is_script_scope,
         );
-        nested_interpreter.given_slot_items = given_slots;
+        if !given_slots.is_empty() {
+            nested_interpreter.given_slot_items = given_slots;
+        }
         nested_interpreter.arrived_program = Some(&prepared_program);
         if let Some(variable_map) = named_values
             && !variable_map.is_empty()
@@ -16114,51 +16151,55 @@ pub(crate) fn run_eval_in(
         let run_result = nested_interpreter.run_block(0);
         let flush_result = nested_interpreter.flush_to_host();
         shared_world.borrow_mut().nesting_depth -= 1;
+        let eval_host = nested_interpreter.eval_host.take();
         // A run that failed in a function the code called: the code's own
         // variables are those its first call set aside.
         let left_cells = match nested_interpreter.call_record_items.first_mut() {
-            Some(first_record) => core::mem::take(&mut first_record.caller_cells),
-            None => core::mem::take(&mut nested_interpreter.slot_cells),
+            Some(first_record) => &mut first_record.caller_cells,
+            None => &mut nested_interpreter.slot_cells,
         };
-        (
-            run_result,
-            flush_result,
-            nested_interpreter.file_return_value.take(),
-            left_cells,
-            nested_interpreter.named_scope_items.pop(),
-            core::mem::take(&mut nested_interpreter.given_slot_items),
-        )
-    };
-    // After a failure too: the stack trace shows a call's values.
-    let give_result =
-        eval_host.give_scope_slots(shared_slot_items, &mut left_cells[..variable_count]);
-    run_result.map_err(|run_stop| match run_stop {
-        // The `eval` (or include) is a frame of the stack trace.
-        RunStop::PhpFatal(mut fatal_report) => {
-            if fatal_report.added_level != u32::MAX {
-                fatal_report.frame_items.push(TraceFrame {
-                    call_place: Some((String::from(eval_place.file_path), eval_place.line_number)),
-                    call_text: describe_eval_frame(include_frame),
-                });
+        // After a failure too: the stack trace shows a call's values.
+        let give_result = eval_host.map_or(Ok(()), |eval_host| {
+            eval_host.give_scope_slots(shared_slot_items, &mut left_cells[..variable_count])
+        });
+        run_result.map_err(|run_stop| match run_stop {
+            // The `eval` (or include) is a frame of the stack trace.
+            RunStop::PhpFatal(mut fatal_report) => {
+                if fatal_report.added_level != u32::MAX {
+                    fatal_report.frame_items.push(TraceFrame {
+                        call_place: Some((
+                            String::from(eval_place.file_path),
+                            eval_place.line_number,
+                        )),
+                        call_text: describe_eval_frame(include_frame),
+                    });
+                }
+                InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report))
             }
-            InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report))
-        }
-        run_stop => InstructionFailure::RunStopped(run_stop),
-    })?;
-    flush_result.map_err(InstructionFailure::RunStopped)?;
-    give_result?;
-    let eval_value = file_return_value.unwrap_or(value_when_none);
-    // The variables the code made, by name.
-    let left_scope = left_scope
-        .filter(|named_scope| named_scope.call_depth == 0)
-        .map(|named_scope| named_scope.variable_map)
-        .unwrap_or_default();
-    let (left_values, made_values) = split_left_values(
-        &prepared_program.script_program,
-        &mut left_cells,
-        left_scope,
-        &given_slots,
-    );
+            run_stop => InstructionFailure::RunStopped(run_stop),
+        })?;
+        flush_result.map_err(InstructionFailure::RunStopped)?;
+        give_result?;
+        // The variables the code made, by name.
+        let left_scope = nested_interpreter
+            .named_scope_items
+            .pop()
+            .filter(|named_scope| named_scope.call_depth == 0)
+            .map(|named_scope| named_scope.variable_map)
+            .unwrap_or_default();
+        let (left_values, made_values) = split_left_values(
+            &prepared_program.script_program,
+            left_cells,
+            left_scope,
+            &nested_interpreter.given_slot_items,
+        );
+        release_values(left_cells);
+        let eval_value = match nested_interpreter.file_return_value.take() {
+            Some(return_value) => return_value,
+            None => value_when_none,
+        };
+        (eval_value, left_values, made_values)
+    };
     if prepared_program
         .script_program
         .function_items
@@ -16179,12 +16220,13 @@ pub(crate) fn run_eval_in(
 /// code's variables: those in the scope's slots, then those it made by
 /// name, all of them (given back) when the code finds variables by name,
 /// or else those it names itself. These are slots of the code's, which
-/// start with their values: which ones, too.
+/// start with their values: which ones goes in `given_slots`.
 fn take_scope_values(
     eval_host: &mut dyn EvalHost,
     script_program: &ScriptProgram,
     slot_cells: &mut [ScriptValue],
-) -> Result<(Option<NamedValues>, Vec<usize>), InstructionFailure> {
+    given_slots: &mut Vec<usize>,
+) -> Result<Option<NamedValues>, InstructionFailure> {
     let shared_slot_items = script_program.shared_slot_items.as_deref();
     let variable_names = &script_program.variable_names;
     eval_host.take_scope_slots(
@@ -16192,13 +16234,12 @@ fn take_scope_values(
         &mut slot_cells[..variable_names.count_shared()],
     )?;
     if shared_slot_items.is_some() && !variable_names.has_own_names() {
-        return Ok((None, Vec::new()));
+        return Ok(None);
     }
     let mut named_values = match shared_slot_items {
         None => Some(eval_host.take_named_values()?),
         Some(_) => None,
     };
-    let mut given_slots: Vec<usize> = Vec::new();
     for (slot_index, variable_name) in variable_names.list_own_names() {
         let given_value = match &mut named_values {
             Some(named_values) => named_values.remove(variable_name.as_bytes()),
@@ -16209,7 +16250,7 @@ fn take_scope_values(
             given_slots.push(slot_index);
         }
     }
-    Ok((named_values, given_slots))
+    Ok(named_values)
 }
 
 /// What code that arrived leaves in variables that are no slot of the
@@ -16221,13 +16262,13 @@ fn split_left_values(
     left_scope: NamedValues,
     given_slots: &[usize],
 ) -> (Option<NamedValues>, NamedPairs) {
-    let mut made_values = NamedPairs::new();
     if script_program.shared_slot_items.is_some()
         && !script_program.variable_names.has_own_names()
         && left_scope.is_empty()
     {
-        return (None, made_values);
+        return (None, NamedPairs::new());
     }
+    let mut made_values = NamedPairs::new();
     let left_values = if script_program.shared_slot_items.is_none() {
         Some(left_scope)
     } else {
@@ -16712,6 +16753,7 @@ impl EvalHost for ScriptInterpreter<'_> {
 
 /// One more interpreter runs inside the others; too many stop the
 /// script.
+#[inline(always)]
 fn enter_nesting(shared_world: &RefCell<SharedWorld>) -> Result<(), InstructionFailure> {
     let mut shared_world = shared_world.borrow_mut();
     if shared_world.nesting_depth >= MAX_EVAL_DEPTH {
@@ -17353,6 +17395,7 @@ fn view_operand_in<'value>(
 
 /// A value given to a call by name, which always has one (it was
 /// checked when it was worked out).
+#[inline(always)]
 fn view_argument(script_value: &ScriptValue) -> ValueView<'_> {
     view_value(script_value).expect("a value given to a call has one")
 }

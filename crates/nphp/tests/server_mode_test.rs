@@ -444,11 +444,9 @@ fn give_back_shared_arrays() {
 /// in KiB: first what it asked for and wrote to (`Anonymous`), which is
 /// what a server that gives nothing back would grow by; then all that
 /// Linux counts as its alone (`Private_*`), for the message. The second
-/// has the pages of the server's own file too, and a newer Linux puts up
-/// to 2 MiB of a file in a program's memory when it reads one new page
-/// of it: one piece of code that runs for the first time after the first
-/// 1,000 requests then adds 2,000 KiB, of which the server asked for
-/// none.
+/// has the pages of the server's own file too: in CI some 2,000 KiB of
+/// them came into its memory after the first 1,000 requests, though the
+/// server asked for none.
 fn read_held_memory(process_id: u32) -> [u64; 2] {
     let started_items =
         std::fs::read_to_string(format!("/proc/{process_id}/task/{process_id}/children"))

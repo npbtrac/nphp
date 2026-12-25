@@ -124,6 +124,10 @@ fn build_runtime_piece(
                 "-C",
                 "debuginfo=0",
             ])
+            .args(match piece_name {
+                "native_runtime" => &[][..],
+                _ => &SMALL_PIECE_FLAGS[..],
+            })
             .arg(format!("runtime/{piece_name}.rs"))
             .arg("-o")
             .arg(&library_path),
@@ -172,6 +176,21 @@ fn build_runtime_piece(
     );
     add_symbol_lines(&linked_path, &exported_names, symbol_text);
 }
+
+/// How the pieces for `eval` and for variables found by name are built:
+/// for size where size and speed go apart, as they are most of a compiled
+/// program and all of it may be in memory. A function is copied into its
+/// callers up to 100 of LLVM's cost, or 150 with `#[inline]` (225 and 325
+/// as it sets them), and never where the code seldom runs; loops start
+/// where they fall. That is some 330 KiB less. What each `eval` calls and
+/// takes no more than a few steps has `#[inline(always)]`.
+const SMALL_PIECE_FLAGS: [&str; 5] = [
+    "-Copt-level=2",
+    "-Cllvm-args=-inline-threshold=100",
+    "-Cllvm-args=-inlinehint-threshold=150",
+    "-Cllvm-args=-inline-cold-callsite-threshold=0",
+    "-Cllvm-args=-align-loops=1",
+];
 
 /// The line of `used_runtime_functions.txt` after which the functions are
 /// not of the script nearest to its memory limit.

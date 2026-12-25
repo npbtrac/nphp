@@ -743,6 +743,7 @@ pub enum CodeInstruction {
 impl CodeInstruction {
     /// Gives `visit_number` each whole number of the script the step
     /// holds, in order ([`crate::eval_code_store::KeptCode`]).
+    #[inline(always)]
     pub(crate) fn visit_numbers(&mut self, visit_number: &mut dyn FnMut(&mut i64)) {
         let operand_items = match self {
             CodeInstruction::EchoValue { echo_operand } => [Some(echo_operand), None],

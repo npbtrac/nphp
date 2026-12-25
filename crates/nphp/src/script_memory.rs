@@ -243,6 +243,7 @@ mod program_memory {
     /// Compiled calls may take the stack as low as the limit leaves to
     /// them, with the strings and the frames of code from `eval`
     /// counted, and never lower than the stack's own margin.
+    #[inline(always)]
     pub fn update_stack_limit() {
         let stack_top = read_field(DATA_ADDRESS + u64::from(STACK_TOP_FIELD));
         if stack_top == 0 {
@@ -292,6 +293,7 @@ mod program_memory {
     /// counted before them, the frames now): `false`, with the shortage
     /// kept for the error, when they don't. Below one piece of memory
     /// there is nothing to look at.
+    #[inline(always)]
     pub fn check_memory(byte_count: u64) -> bool {
         let counted_bytes = find_text_bytes()
             .saturating_add(byte_count)
@@ -393,6 +395,7 @@ mod program_memory {
         reserve_memory(missing_bytes).then_some(missing_bytes)
     }
 
+    #[inline(always)]
     pub fn release_memory(byte_count: u64) {
         write_field(
             EVAL_FRAMES_ADDRESS,

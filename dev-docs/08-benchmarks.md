@@ -92,9 +92,10 @@ interpreted (47.5% of PHP's 1,143 ms there) and 266 ms compiled
 after its twelfth 509 ms (44.5%) and 233 ms (20.3%), below both
 limits; with story 3's lines and what was done for them it takes 572
 ms (43.7% of PHP's 1,311 ms) and 273 ms (20.8%), and with story 4's
-653 ms (44.9% of PHP's 1,452 ms) and 323 ms (22.3%), and with story
-5's 730 ms (44.5% of PHP's 1,640 ms) and 354 ms (21.6%); this table's
-row, and those of the three parts of each of stories 4 and 5, wait for
+653 ms (44.9% of PHP's 1,452 ms) and 323 ms (22.3%), with story
+5's 730 ms (44.5% of PHP's 1,640 ms) and 354 ms (21.6%), and with story
+6's 721 ms (43.7% of PHP's 1,650 ms) and 346 ms (21.0%); this table's
+row, and those of the parts of stories 4, 5 and 6, wait for
 a run on the i5-10400. The nearest of the others is `include` compiled, at 9.8%
 of PHP's memory against 10%; in CI's image PHP holds more (about 24,700
 KiB), so there every limit has more room. Measured by
@@ -2293,6 +2294,113 @@ the 300,000 functions ran past the time limit of
 `hostile_input_test`. `many_names_from_eval.php` in
 `comparison/same_output` has 400 names of each kind, made in no order
 and taken out again.
+
+#### Epic 18, story 6 after improvement 18.2: names and arrays
+
+Story 6 added four parts: `global-keys.php`, `compact-names.php`,
+`extract-values.php` and `file-lists.php`, and their lines in
+`script-epic-18.php`. Measured on Dec 24 and 25, 2026 on the same
+machine (the Xeon, PHP 8.5.13 as `php -n`, 10 rounds, in turn). "Before"
+is story 6 brought up to date with main (story 5 and what came with it)
+and nothing else, built with its own profile and its own order of
+functions.
+
+| Part | PHP | Interpreter mode, before | Interpreter mode, after | Compiler mode, before | Compiler mode, after |
+|---|---|---|---|---|---|
+| `global-keys.php` | 93.2 ms, 23,398 KiB | 189 ms (**204.2%**), 2,394 KiB (10.2%) | 30.1 ms (32.3%), 2,536 KiB (10.8%) | 64.0 ms (**69.1%**), 424 KiB (1.8%) | 10.8 ms (11.6%), 500 KiB (2.1%) |
+| `compact-names.php` | 233 ms, 23,398 KiB | 284 ms (**122.0%**), 2,336 KiB (10.0%) | 85.2 ms (36.6%), 2,530 KiB (10.8%) | 178 ms (**76.4%**), 544 KiB (2.3%) | 34.2 ms (14.7%), 228 KiB (1.0%) |
+| `extract-values.php` | 260 ms, 23,390 KiB | 472 ms (**182.2%**), 2,214 KiB (9.4%) | 118 ms (45.3%), 2,466 KiB (10.5%) | 422 ms (**162.8%**), 546 KiB (2.3%) | 56.7 ms (21.8%), 488 KiB (2.1%) |
+| `file-lists.php` | 75.8 ms, 23,432 KiB | 76.6 ms (**100.7%**), 2,004 KiB (8.6%) | 34.2 ms (45.1%), 2,260 KiB (9.6%) | 41.6 ms (**54.7%**), 540 KiB (2.3%) | 17.8 ms (23.4%), 358 KiB (1.5%) |
+| `script-epic-18.php` | 1,650 ms, 23,616 KiB | 738 ms (45.0%), 2,576 KiB (10.9%) | 721 ms (43.7%), 2,706 KiB (11.5%) | 350 ms (21.4%), 714 KiB (3.0%) | 346 ms (21.0%), 640 KiB (2.7%) |
+
+All four were over their time goals in both modes, and are below them
+now. The other parts, and the whole scripts, with the same build:
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `array-copies.php` | 158 ms, 23,396 KiB | 57.9 ms (36.6%), 2,400 KiB (10.3%) | 31.9 ms (20.1%), 304 KiB (1.3%) |
+| `array-literals.php` | 204 ms, 23,336 KiB | 93.1 ms (45.6%), 2,342 KiB (10.0%) | 30.2 ms (14.8%), 244 KiB (1.0%) |
+| `array-pointers.php` | 182 ms, 23,356 KiB | 69.0 ms (37.9%), 2,444 KiB (10.5%) | 21.8 ms (12.0%), 300 KiB (1.3%) |
+| `array-spreads.php` | 238 ms, 23,420 KiB | 91.8 ms (38.7%), 2,206 KiB (9.4%) | 28.1 ms (11.8%), 240 KiB (1.0%) |
+| `arrays-apart.php` | 263 ms, 23,378 KiB | 97.6 ms (37.1%), 2,470 KiB (10.6%) | 37.7 ms (14.3%), 252 KiB (1.1%) |
+| `foreach-lists.php` | 33.9 ms, 23,398 KiB | 13.1 ms (38.7%), 2,328 KiB (9.9%) | 6.7 ms (19.8%), 236 KiB (1.0%) |
+| `foreach-tables.php` | 144 ms, 23,454 KiB | 55.4 ms (38.4%), 2,388 KiB (10.2%) | 28.4 ms (19.7%), 228 KiB (1.0%) |
+| `item-counts.php` | 90.6 ms, 23,434 KiB | 38.8 ms (42.8%), 2,262 KiB (9.7%) | 16.2 ms (17.9%), 420 KiB (1.8%) |
+| `key-checks.php` | 141 ms, 23,432 KiB | 65.8 ms (46.7%), 2,328 KiB (9.9%) | 23.5 ms (16.7%), 228 KiB (1.0%) |
+| `list-items.php` | 208 ms, 23,320 KiB | 44.6 ms (21.4%), 2,260 KiB (9.7%) | 23.4 ms (11.2%), 288 KiB (1.2%) |
+| `nested-arrays.php` | 180 ms, 23,402 KiB | 84.8 ms (47.2%), 2,340 KiB (10.0%) | 40.4 ms (22.5%), 304 KiB (1.3%) |
+| `rest-arguments.php` | 228 ms, 23,414 KiB | 81.5 ms (35.8%), 2,484 KiB (10.6%) | 30.7 ms (13.5%), 438 KiB (1.9%) |
+| `table-labels.php` | 160 ms, 23,424 KiB | 72.0 ms (45.0%), 2,402 KiB (10.3%) | 29.3 ms (18.3%), 228 KiB (1.0%) |
+| `text-offsets.php` | 220 ms, 23,424 KiB | 91.0 ms (41.3%), 2,380 KiB (10.2%) | 40.3 ms (18.3%), 224 KiB (1.0%) |
+| `script-epic-17.php` | 1,989 ms, 23,590 KiB | 784 ms (39.4%), 2,710 KiB (11.5%) | 296 ms (14.9%), 652 KiB (2.8%) |
+| `script-epic-19.php` | 758 ms, 23,590 KiB | 293 ms (38.6%), 2,534 KiB (10.7%) | 127 ms (16.7%), 462 KiB (2.0%) |
+| `script-overall.php` | 2,822 ms, 23,650 KiB | 1,626 ms (**57.6%**), 2,850 KiB (12.1%) | 725 ms (**25.7%**), 728 KiB (3.1%) |
+| `script-epic-15.php` | 3,201 ms, 23,500 KiB | 775 ms (24.2%), 2,858 KiB (12.2%) | 764 ms (23.9%), 1,274 KiB (5.4%) |
+| `eval-code.php` | 1,344 ms, 23,392 KiB | 299 ms (22.3%), 2,680 KiB (11.5%) | 388 ms (28.9%), 1,094 KiB (4.7%) |
+
+Every part of epic 18 is below its goals in both modes on this machine.
+Nearest to 50% interpreted are `table-labels.php`, `nested-arrays.php`,
+`key-checks.php` and `array-literals.php`; `nested-arrays.php` was at
+50.3 to 51.2% in the runs of stories 4 and 5, and a run moves by 1 to 2%
+from one build to the next, so it is at its limit more than it is
+safely below it. **`script-overall.php` is over both its time limits on
+this machine**, as with story 5 and as on main; its limits are checked
+in CI, whose PHP takes far longer for it (31.6% and 14.6% there).
+
+What was done:
+
+- **`extract` in one step**, in both modes, for an array in a variable
+  with flags and a prefix written in the script. Each place that calls
+  it keeps where the first 8 elements of its array go, by the key's own
+  string in memory, so the next array made with the same keys is
+  neither hashed nor compared. Any array it can't take whole runs as
+  written, with PHP's messages.
+- **`count(get_defined_vars())`** counts the variables with a value,
+  with no array made.
+- **`$GLOBALS['text' . $number] += ...`** reads, adds and writes in one
+  step with no string made, and a short function with `$GLOBALS` steps
+  is copied into its calls.
+- **`compact` and `get_defined_vars`** copy an array of the names,
+  made once, and fill in the values; `get_included_files` gives the
+  same array until one more file is included.
+- **A small array** (room for 8 elements) is copied as its bytes are.
+
+What each of these keeps, and how much, is in the overview's "What nphp
+keeps".
+
+**Program size, and memory in CI**: a program with `eval` carries all of
+these steps for `eval`'s own interpreter, and was 2,245 KiB with them
+(1,959 with story 5). On this machine `script-epic-15.php`'s program held
+1,406 KiB. In CI it held 2,744 KiB, 11.1% of PHP's 24,717: over the 10%.
+There a program's whole file comes into its memory, though it asks for
+as many pages as here (121 page faults); the same program under CI's own
+version of Linux in a virtual machine held 1,364 KiB, so it isn't the
+kernel, and what it is could not be seen from inside CI's container. The
+cure doesn't depend on it: the pieces for `eval` and for names are built
+smaller (`SMALL_PIECE_FLAGS` in `build.rs`), so that program's file went
+from 2,305 to 1,967 KiB. That took the copies of small functions
+out of `eval`'s own path, which was then 38% slower; copying in the ones
+each `eval` runs, and no longer moving lists that were only just written
+(the processor waits for each such write), won most of it back. Left of
+it, against the build before: `eval-code.php` takes 388 ms compiled
+(352), 28.9% of PHP's time (goal 30%), and 299 ms interpreted (282);
+`script-epic-15.php` 764 ms compiled (711) and 775 interpreted (730). Of
+the parts of epics 15, 18 and 19 one more moved by over 4%:
+`function-checks.php`, 41.4 ms compiled against 39.3. Tried and left:
+`opt-level=s` (120 KiB less, but much slower when it was tried after
+story 4), 50 in place of 100 for the cost of what is
+copied (slower and no smaller), and a table of texts a quarter full
+rather than half (6 ms less, 48 KiB more).
+
+**Memory given for time**: interpreter mode holds more in all four of the
+story's parts than before, 2,536 KiB against 2,394 in `global-keys.php`,
+2,530 against 2,336 in `compact-names.php`, 2,466 against 2,214 in
+`extract-values.php` and 2,260 against 2,004 in `file-lists.php`, and
+2,706 against 2,576 in `script-epic-18.php`: most of it is code of
+nphp's own that is read now (Linux maps 64 KiB around each page), and
+the lists each place keeps are about 130 bytes. All stay far below the
+20% goal. Compiled programs hold less than before, but for
+`global-keys.php` (500 KiB against 424).
 
 #### Epic 19, stories 1 and 6, with story 3 of epic 18
 

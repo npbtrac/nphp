@@ -845,15 +845,15 @@ fn refuse_like_interpreter_mode() {
 
 /// A compiled program with `eval` carries the piece of the runtime that
 /// reads and runs code: its file is checked here, so that a change can't
-/// make it larger unseen. Where the comparison with PHP runs in CI (Linux
-/// 7.0), a program held its whole file in memory for as long as `nphp
-/// compile` wrote the file in one piece: Linux kept it in blocks of up to
-/// 2 MiB, and that Linux maps a whole block into a program that reads one
-/// page of it. So each KiB added to the piece was a KiB of every such
-/// program's memory, and `script-epic-15.php`'s program had 21 KiB of
-/// room below its limit there (10% of PHP's memory) after epic 18, story
-/// 4. The file is written a page at a time now (`main.rs`), and a program
-/// holds the 64 KiB around each page it reads.
+/// make it larger unseen. In CI a program holds its whole file in memory
+/// and some 430 KiB more, though it reads no more pages of it there than
+/// elsewhere (the same program, on the same version of Linux, held half
+/// of that in a virtual machine: what makes the difference isn't known).
+/// So each KiB of the piece is a KiB of every such program's memory
+/// there, and `script-epic-15.php`'s program, 2,305 KiB of file with
+/// epic 18, story 6, held 2,744 KiB: 11.1% of PHP's memory, over the 10%.
+/// The pieces for `eval` and for names are built smaller since
+/// (`SMALL_PIECE_FLAGS` in `build.rs`).
 #[test]
 fn keep_eval_program() {
     let test_folder = create_test_folder("eval-size");
@@ -894,12 +894,12 @@ fn keep_eval_program() {
         // with the 64 KiB around each page (PHP: 24,400 KiB): the story
         // lays what is seldom read (the names of all of PHP's functions,
         // constants and settings) apart from what is read. The
-        // comparison with PHP checks that memory. 2,251 KiB with the
+        // comparison with PHP checks that memory. 2,245 KiB with the
         // story's steps for `extract`, `count(get_defined_vars())` and
         // `$GLOBALS[...] +=` in one, and bodies with `$GLOBALS` copied
-        // into their calls: 22 KiB of code more, 17 KiB of it in the
-        // piece for `eval`.
-        program_size < 2_256 * 1024,
+        // into their calls, most of it in the piece for `eval`. 1,908
+        // KiB with both pieces built smaller: 1,408 and 259 KiB.
+        program_size < 1_920 * 1024,
         "the file is {program_size} bytes"
     );
 }

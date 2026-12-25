@@ -94,13 +94,11 @@ const PTRACE_O_TRACEEXIT: i64 = 0x40;
 const PTRACE_EVENT_EXIT: i32 = 6;
 const SIGTRAP_SIGNAL: i32 = 5;
 
-/// One run: its time, its peak memory in KiB, what it printed, and, when
-/// asked for, where its memory was when it was about to exit.
+/// One run: its time, its peak memory in KiB, what it printed.
 struct RunMeasure {
     run_time: Duration,
     peak_memory: i64,
     run_output: Vec<u8>,
-    memory_places: String,
 }
 
 /// Runs `program_path` with `argument_items` in `working_folder`, and
@@ -111,22 +109,6 @@ struct RunMeasure {
 /// give a peak that counts the memory of the process that started it, from
 /// before `exec`: a floor of a few MiB that would hide nphp's own number.
 fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Path) -> RunMeasure {
-    trace_one_run(program_path, argument_items, working_folder, false)
-}
-
-/// How long a program whose memory is described is held before its first
-/// instruction, to see whether pages come to be in its memory all the same.
-const STOPPED_TIME: Duration = Duration::from_secs(1);
-
-/// [`measure_run`], which also reads where the memory is when
-/// `reads_places` is set ([`read_memory_places`]): that takes time, so
-/// such a run's time is not one to compare.
-fn trace_one_run(
-    program_path: &Path,
-    argument_items: &[&str],
-    working_folder: &Path,
-    reads_places: bool,
-) -> RunMeasure {
     let mut run_command = Command::new(program_path);
     run_command
         .args(argument_items)
@@ -178,8 +160,6 @@ fn trace_one_run(
         }
     };
     let mut peak_memory = None;
-    let mut memory_places = String::new();
-    let mut start_pages = String::new();
     let exit_status = loop {
         let mut wait_status = 0;
         let waited_id = unsafe { waitpid(process_id, &mut wait_status, 0) };
@@ -197,24 +177,8 @@ fn trace_one_run(
         let mut resume_signal = 0;
         if stop_signal == SIGTRAP_SIGNAL && wait_status >> 16 == PTRACE_EVENT_EXIT {
             peak_memory = Some(read_peak_memory(process_id));
-            if reads_places {
-                memory_places = read_memory_places(process_id) + &start_pages;
-            }
         } else if stop_signal == SIGTRAP_SIGNAL && peak_memory.is_none() {
             // The stop at exec: ask for the stop at exit too.
-            if reads_places && start_pages.is_empty() {
-                start_pages = format!(
-                    "    before its first instruction:\n{}",
-                    describe_file_pages(process_id)
-                );
-                // It is stopped, and runs nothing: a page that comes to be
-                // in its memory now is put there by something else.
-                std::thread::sleep(STOPPED_TIME);
-                start_pages.push_str(&format!(
-                    "    stopped there for {STOPPED_TIME:?} more:\n{}",
-                    describe_file_pages(process_id)
-                ));
-            }
             check_trace(
                 unsafe { ptrace(PTRACE_SETOPTIONS, process_id, 0usize, PTRACE_O_TRACEEXIT) },
                 "ptrace(PTRACE_SETOPTIONS)",
@@ -237,11 +201,9 @@ fn trace_one_run(
     // waitpid reaped it; this only lets std know (it gives an error).
     let _ = child_process.wait();
     let run_output = output_thread.join().expect("its output");
-    // A run that only says where the memory is may be of a copy of the
-    // program in another folder, which a script that reads its place
-    // can tell.
-    assert!(
-        exit_status == 0 || reads_places,
+    assert_eq!(
+        exit_status,
+        0,
         "{} {argument_items:?} did not exit with 0",
         program_path.display()
     );
@@ -249,341 +211,7 @@ fn trace_one_run(
         run_time,
         peak_memory: peak_memory.expect("the stop at exit"),
         run_output,
-        memory_places,
     }
-}
-
-/// Where the memory of a living process is, for the report of a memory
-/// limit that is not met: its totals by kind (its own pages, a file's),
-/// then each mapping with pages in memory, with how much of it they are
-/// and how many of them are in huge pages.
-fn read_memory_places(process_id: i32) -> String {
-    let mut place_text = String::new();
-    let status_text = std::fs::read_to_string(format!("/proc/{process_id}/status"))
-        .unwrap_or_else(|read_error| format!("its status: {read_error}"));
-    for status_line in status_text.lines() {
-        if ["VmHWM:", "VmRSS:", "RssAnon:", "RssFile:", "RssShmem:"]
-            .iter()
-            .any(|field_name| status_line.starts_with(field_name))
-        {
-            place_text.push_str(&format!("    {}\n", status_line.replace('\t', " ")));
-        }
-    }
-    let map_text = std::fs::read_to_string(format!("/proc/{process_id}/smaps"))
-        .unwrap_or_else(|read_error| format!("its mappings: {read_error}"));
-    let mut mapping_name = String::new();
-    let mut field_items: Vec<String> = Vec::new();
-    let mut is_resident = false;
-    let mut add_mapping = |mapping_name: &str, field_items: &[String], is_resident: bool| {
-        if is_resident {
-            place_text.push_str(&format!("    {mapping_name}: {}\n", field_items.join(", ")));
-        }
-    };
-    for map_line in map_text.lines() {
-        let Some((field_name, field_value)) = map_line.split_once(':') else {
-            continue;
-        };
-        // A mapping's first line is its addresses, which have no space
-        // before the colon of a device's numbers; a field's name has none
-        // at all.
-        if field_name.contains(' ') || field_name.contains('-') {
-            add_mapping(&mapping_name, &field_items, is_resident);
-            mapping_name = map_line.split_whitespace().collect::<Vec<_>>().join(" ");
-            field_items.clear();
-            is_resident = false;
-            continue;
-        }
-        let field_value = field_value.trim();
-        let is_named = [
-            "Size",
-            "Rss",
-            "Referenced",
-            "Anonymous",
-            "AnonHugePages",
-            "FilePmdMapped",
-            "ShmemPmdMapped",
-        ]
-        .contains(&field_name);
-        if !is_named {
-            continue;
-        }
-        if field_name == "Rss" {
-            is_resident = field_value != "0 kB";
-        }
-        if field_value != "0 kB" {
-            field_items.push(format!("{field_name} {field_value}"));
-        }
-    }
-    add_mapping(&mapping_name, &field_items, is_resident);
-    place_text.push_str(&describe_file_pages(process_id));
-    place_text
-}
-
-/// The pages of each file a living process has mapped that are in its
-/// memory, 64 KiB (what Linux maps around a page that is read) a
-/// character: `.` for none, `#` for all 16, else how many, in base 16.
-/// Before them, how many times the process asked for a page.
-fn describe_file_pages(process_id: i32) -> String {
-    use std::os::unix::fs::FileExt;
-    let mut page_text = String::new();
-    let stat_text = std::fs::read_to_string(format!("/proc/{process_id}/stat")).unwrap_or_default();
-    let stat_items: Vec<&str> = stat_text
-        .rsplit_once(") ")
-        .map_or("", |(_, later_text)| later_text)
-        .split_whitespace()
-        .collect();
-    if stat_items.len() > 9 {
-        page_text.push_str(&format!(
-            "    pages asked for: {} in memory, {} read from the disk\n",
-            stat_items[7], stat_items[9]
-        ));
-    }
-    let Ok(page_file) = std::fs::File::open(format!("/proc/{process_id}/pagemap")) else {
-        page_text.push_str("    its pages cannot be read\n");
-        return page_text;
-    };
-    let map_text = std::fs::read_to_string(format!("/proc/{process_id}/maps")).unwrap_or_default();
-    for map_line in map_text.lines().filter(|map_line| map_line.contains('/')) {
-        let Some((start_text, end_text)) = map_line
-            .split_whitespace()
-            .next()
-            .and_then(|range_text| range_text.split_once('-'))
-        else {
-            continue;
-        };
-        let (Ok(start_address), Ok(end_address)) = (
-            u64::from_str_radix(start_text, 16),
-            u64::from_str_radix(end_text, 16),
-        ) else {
-            continue;
-        };
-        let page_count = ((end_address - start_address) / 4096) as usize;
-        let mut entry_bytes = vec![0u8; page_count * 8];
-        if page_file
-            .read_exact_at(&mut entry_bytes, start_address / 4096 * 8)
-            .is_err()
-        {
-            page_text.push_str(&format!("    {start_text}: its pages cannot be read\n"));
-            continue;
-        }
-        let window_text: String = entry_bytes
-            .chunks(16 * 8)
-            .map(|window_bytes| {
-                let present_count = window_bytes
-                    .chunks(8)
-                    .filter(|entry| entry[7] & 0x80 != 0)
-                    .count();
-                match present_count {
-                    0 => '.',
-                    16 => '#',
-                    _ => char::from_digit(present_count as u32, 16).unwrap_or('?'),
-                }
-            })
-            .collect();
-        page_text.push_str(&format!(
-            "    {start_text}, 64 KiB a character: {window_text}\n"
-        ));
-    }
-    page_text
-}
-
-/// A part in the list [`split_program_parts`] writes: its 56 bytes, and
-/// for a mapping of 64 KiB where its bytes are in the program and how
-/// many they are.
-type SplitPart = (Vec<u8>, Option<(u64, u64)>);
-
-/// The bytes of the program at `program_bytes` with each part of it that
-/// is only read and run, of more than 64 KiB, loaded as mappings of
-/// 64 KiB each: the bytes of each are written once more after the
-/// program's, the last first, so that no two that are neighbours in
-/// memory are neighbours in the file (the kernel makes one mapping of
-/// two that are), and the list of the parts is written anew at the end.
-/// `None` for a file that is no program of 64 bits.
-fn split_program_parts(program_bytes: &[u8]) -> Option<Vec<u8>> {
-    const HEADER_SIZE: usize = 56;
-    const WINDOW_SIZE: u64 = 65536;
-    const PAGE_SIZE: usize = 4096;
-    let read_number = |byte_offset: usize, byte_count: usize| -> Option<u64> {
-        let number_bytes = program_bytes.get(byte_offset..byte_offset + byte_count)?;
-        let mut whole_bytes = [0u8; 8];
-        whole_bytes[..byte_count].copy_from_slice(number_bytes);
-        Some(u64::from_le_bytes(whole_bytes))
-    };
-    if program_bytes.get(..5)? != b"\x7fELF\x02" || read_number(54, 2)? != HEADER_SIZE as u64 {
-        return None;
-    }
-    let (list_offset, part_count) = (read_number(32, 8)? as usize, read_number(56, 2)? as usize);
-    // Each part of the new list, and for a window where its bytes are in
-    // the program and how many they are.
-    let mut new_parts: Vec<SplitPart> = Vec::new();
-    for part_index in 0..part_count {
-        let part_offset = list_offset + part_index * HEADER_SIZE;
-        let part_bytes = program_bytes.get(part_offset..part_offset + HEADER_SIZE)?;
-        let part_kind = read_number(part_offset, 4)?;
-        let part_flags = read_number(part_offset + 4, 4)?;
-        let file_offset = read_number(part_offset + 8, 8)?;
-        let part_address = read_number(part_offset + 16, 8)?;
-        let file_size = read_number(part_offset + 32, 8)?;
-        let memory_size = read_number(part_offset + 40, 8)?;
-        // `PT_LOAD`, with no `PF_W`.
-        let is_split = part_kind == 1
-            && part_flags & 2 == 0
-            && file_size == memory_size
-            && file_size > WINDOW_SIZE;
-        if !is_split {
-            new_parts.push((part_bytes.to_vec(), None));
-            continue;
-        }
-        let mut done_size = 0;
-        while done_size < file_size {
-            let window_size = WINDOW_SIZE.min(file_size - done_size);
-            let mut window_bytes = part_bytes.to_vec();
-            for (field_offset, field_value) in [
-                (16, part_address + done_size),
-                (24, part_address + done_size),
-                (32, window_size),
-                (40, window_size),
-            ] {
-                window_bytes[field_offset..field_offset + 8]
-                    .copy_from_slice(&field_value.to_le_bytes());
-            }
-            new_parts.push((window_bytes, Some((file_offset + done_size, window_size))));
-            done_size += window_size;
-        }
-    }
-    let mut split_bytes = program_bytes.to_vec();
-    for (window_bytes, window_place) in new_parts.iter_mut().rev() {
-        let Some((source_offset, window_size)) = *window_place else {
-            continue;
-        };
-        split_bytes.resize(split_bytes.len().next_multiple_of(PAGE_SIZE), 0);
-        let copy_offset = split_bytes.len() as u64;
-        let source_end = usize::try_from(source_offset + window_size).ok()?;
-        split_bytes.extend_from_slice(program_bytes.get(source_offset as usize..source_end)?);
-        window_bytes[8..16].copy_from_slice(&copy_offset.to_le_bytes());
-    }
-    let new_offset = split_bytes.len() as u64;
-    let new_count = u16::try_from(new_parts.len()).ok()?;
-    for (window_bytes, _) in &new_parts {
-        split_bytes.extend_from_slice(window_bytes);
-    }
-    split_bytes[32..40].copy_from_slice(&new_offset.to_le_bytes());
-    split_bytes[56..58].copy_from_slice(&new_count.to_le_bytes());
-    Some(split_bytes)
-}
-
-/// How much a copy of `program_path` holds when each part of it is loaded
-/// as mappings of 64 KiB ([`split_program_parts`]), and how many of them
-/// have pages in memory: for a memory limit that is not met only where
-/// the kernel puts in memory more of a mapping than what is around the
-/// pages a program reads.
-fn describe_split_copy(
-    program_path: &Path,
-    argument_items: &[&str],
-    working_folder: &Path,
-) -> String {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let program_bytes = std::fs::read(program_path).expect("the program");
-    let Some(split_bytes) = split_program_parts(&program_bytes) else {
-        return "    its parts cannot be split\n".to_string();
-    };
-    let copy_path = working_folder.join(format!("memory-copy-{}", std::process::id()));
-    let _ = std::fs::remove_file(&copy_path);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o755)
-        .open(&copy_path)
-        .and_then(|mut copy_file| copy_file.write_all(&split_bytes))
-        .expect("writes the copy");
-    let place_measure = trace_one_run(&copy_path, argument_items, working_folder, true);
-    let _ = std::fs::remove_file(&copy_path);
-    let mut total_items = Vec::new();
-    let mut window_count = 0;
-    let mut used_count = 0;
-    let mut picture_text = String::new();
-    // The pages before its first instruction come after those at its end.
-    let end_text = place_measure
-        .memory_places
-        .split("before its first instruction:")
-        .next()
-        .unwrap_or_default();
-    for place_line in end_text.lines().map(str::trim) {
-        if ["VmHWM:", "RssAnon:", "RssFile:", "pages asked for:"]
-            .iter()
-            .any(|field_name| place_line.starts_with(field_name))
-        {
-            total_items.push(place_line);
-        }
-        if let Some((_, window_text)) = place_line.split_once(", 64 KiB a character: ") {
-            window_count += window_text.len();
-            picture_text.push_str(window_text);
-            used_count += window_text
-                .matches(|window_mark| window_mark != '.')
-                .count();
-        }
-    }
-    format!(
-        "    loaded as mappings of 64 KiB: {}; {used_count} of its {window_count} mappings have pages in memory: {picture_text}\n",
-        total_items.join(", ")
-    )
-}
-
-/// What of the machine decides how much of a file or of its own memory
-/// a program holds: the kernel, its settings for huge pages, and the
-/// file system below `program_folder`.
-fn describe_memory_settings(program_folder: &Path) -> String {
-    let read_setting = |setting_path: &str| {
-        std::fs::read_to_string(setting_path)
-            .map(|setting_text| setting_text.trim().to_string())
-            .unwrap_or_else(|read_error| read_error.to_string())
-    };
-    let mut setting_text = format!("    kernel: {}\n", read_setting("/proc/version"));
-    let huge_folder = "/sys/kernel/mm/transparent_hugepage";
-    for setting_name in ["enabled", "defrag", "shmem_enabled"] {
-        setting_text.push_str(&format!(
-            "    huge pages, {setting_name}: {}\n",
-            read_setting(&format!("{huge_folder}/{setting_name}"))
-        ));
-    }
-    let mut size_items: Vec<String> = std::fs::read_dir(huge_folder)
-        .map(|folder_entries| {
-            folder_entries
-                .filter_map(|folder_entry| folder_entry.ok())
-                .filter_map(|folder_entry| folder_entry.file_name().into_string().ok())
-                .filter(|entry_name| entry_name.starts_with("hugepages-"))
-                .map(|entry_name| {
-                    format!(
-                        "{entry_name} {}",
-                        read_setting(&format!("{huge_folder}/{entry_name}/enabled"))
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    size_items.sort();
-    setting_text.push_str(&format!(
-        "    huge pages by size: {}\n",
-        size_items.join("; ")
-    ));
-    // The mount with the longest path that holds the folder.
-    let mount_text = read_setting("/proc/self/mountinfo");
-    let folder_mount = mount_text
-        .lines()
-        .filter(|mount_line| {
-            mount_line
-                .split_whitespace()
-                .nth(4)
-                .is_some_and(|mount_path| program_folder.starts_with(mount_path))
-        })
-        .max_by_key(|mount_line| mount_line.split_whitespace().nth(4).map_or(0, str::len))
-        .unwrap_or("unknown");
-    setting_text.push_str(&format!(
-        "    {} is on: {folder_mount}\n",
-        program_folder.display()
-    ));
-    setting_text
 }
 
 /// `VmHWM` of a living process, in KiB.
@@ -792,30 +420,6 @@ fn compare_script(
                     "{script_label} in {mode_name}: {measured_name} {used_percent:.1}%"
                 ));
             }
-            if (!is_met || std::env::var_os("NPHP_REPORT_MEMORY").is_some())
-                && measured_name == "memory"
-            {
-                // One more run, not measured, to say where the memory is.
-                let place_measure = trace_one_run(
-                    compared_mode.run_program,
-                    compared_mode.run_arguments,
-                    script_folder,
-                    true,
-                );
-                let program_size = std::fs::metadata(compared_mode.run_program)
-                    .map_or(0, |program_metadata| program_metadata.len());
-                println!(
-                    "  where it is ({}, {program_size} bytes):\n{}{}{}",
-                    compared_mode.run_program.display(),
-                    place_measure.memory_places,
-                    describe_memory_settings(script_folder),
-                    describe_split_copy(
-                        compared_mode.run_program,
-                        compared_mode.run_arguments,
-                        script_folder
-                    )
-                );
-            }
         }
     }
     println!();
@@ -1002,80 +606,4 @@ fn compare_scripts_with_php() {
         "limits not met:\n{}",
         failure_items.join("\n")
     );
-}
-
-/// The report of a memory limit that is not met says where the memory
-/// is: the totals of a run, its mappings, and the machine's settings.
-#[test]
-fn read_places_of_a_run() {
-    let test_program = std::env::current_exe().expect("this test's own program");
-    let program_folder = test_program.parent().expect("its folder");
-    let place_measure = trace_one_run(&test_program, &["--list"], program_folder, true);
-    assert!(place_measure.peak_memory > 0);
-    for expected_part in [
-        "VmHWM:",
-        "RssAnon:",
-        "RssFile:",
-        "Rss ",
-        "pages asked for: ",
-        ", 64 KiB a character: #",
-    ] {
-        assert!(
-            place_measure.memory_places.contains(expected_part),
-            "{expected_part} in:\n{}",
-            place_measure.memory_places
-        );
-    }
-    // A run that is only measured reads none of it.
-    let plain_measure = measure_run(&test_program, &["--list"], program_folder);
-    assert_eq!(plain_measure.memory_places, "");
-    let setting_text = describe_memory_settings(program_folder);
-    for expected_part in ["kernel: ", "huge pages, enabled: ", " is on: "] {
-        assert!(
-            setting_text.contains(expected_part),
-            "{expected_part} in:\n{setting_text}"
-        );
-    }
-    println!("{}{setting_text}", place_measure.memory_places);
-}
-
-/// A compiled program whose parts are loaded as mappings of 64 KiB runs
-/// as the program does, and the report says how much it holds.
-#[test]
-fn split_parts_of_a_program() {
-    let work_folder = std::env::temp_dir().join(format!("nphp-split-parts-{}", std::process::id()));
-    std::fs::create_dir_all(&work_folder).expect("the folder");
-    let script_path = work_folder.join("split.php");
-    std::fs::write(&script_path, "<?php eval('echo 6 * 7;'); echo \"\\n\";\n").expect("the script");
-    let program_path = work_folder.join("split");
-    let compile_status = Command::new(env!("CARGO_BIN_EXE_nphp"))
-        .args(["compile", "-n"])
-        .arg(&script_path)
-        .arg("-o")
-        .arg(&program_path)
-        .status()
-        .expect("nphp compiles");
-    assert!(compile_status.success());
-    let program_bytes = std::fs::read(&program_path).expect("the program");
-    let split_bytes = split_program_parts(&program_bytes).expect("a program of 64 bits");
-    assert!(split_bytes.len() > program_bytes.len());
-    assert_eq!(split_bytes[64..program_bytes.len()], program_bytes[64..]);
-    let plain_measure = trace_one_run(&program_path, &[], &work_folder, true);
-    assert_eq!(plain_measure.run_output, b"42\n");
-    assert!(
-        plain_measure
-            .memory_places
-            .contains("before its first instruction:"),
-        "{}",
-        plain_measure.memory_places
-    );
-    let split_text = describe_split_copy(&program_path, &[], &work_folder);
-    println!("{}{split_text}", plain_measure.memory_places);
-    assert!(
-        split_text.contains("loaded as mappings of 64 KiB: VmHWM:"),
-        "{split_text}"
-    );
-    assert!(!split_text.contains(" 0 of its "), "{split_text}");
-    assert!(split_program_parts(b"no program").is_none());
-    let _ = std::fs::remove_dir_all(&work_folder);
 }

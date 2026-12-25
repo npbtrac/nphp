@@ -1466,6 +1466,7 @@ fn report_error(script_error: &ScriptError) -> ! {
 ///
 /// # Safety
 /// The cell has a value.
+#[inline(always)]
 unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, InstructionFailure> {
     // Safety: the caller passes a cell; a text cell's payload is its
     // block, and any other tag is read without its payload as a pointer.
@@ -1489,6 +1490,7 @@ unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, I
 ///
 /// # Safety
 /// As [`read_cell_value`].
+#[inline(always)]
 unsafe fn take_cell_value(value_cell: *mut ValueCell) -> Result<ScriptValue, InstructionFailure> {
     // Safety: the caller's promise; the array's use goes with it.
     unsafe {
