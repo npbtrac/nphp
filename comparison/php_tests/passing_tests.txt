@@ -60,6 +60,8 @@ Zend/tests/jump/jump03.phpt
 Zend/tests/jump/jump04.phpt
 Zend/tests/jump/jump05.phpt
 Zend/tests/jump/jump14.phpt
+Zend/tests/list/bug40899.phpt
+Zend/tests/list/list_006.phpt
 Zend/tests/loop_free_on_return.phpt
 Zend/tests/match/001.phpt
 Zend/tests/match/002.phpt
@@ -98,6 +100,7 @@ ext/opcache/tests/bug73668.phpt
 ext/opcache/tests/bug75255.phpt
 ext/opcache/tests/bug77058.phpt
 ext/opcache/tests/bug77310_1.phpt
+ext/opcache/tests/bug79475.phpt
 ext/opcache/tests/jit/gh15972.phpt
 ext/opcache/tests/jit/gh22004.phpt
 ext/opcache/tests/jmp_elim_002.phpt

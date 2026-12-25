@@ -4,7 +4,10 @@
 //! at all: `None` or `false` sends it the general way, which gives PHP's
 //! messages and errors. Both of the interpreter's loops run them.
 
-use super::{PartOperand, RunInstruction, ScriptValue, TextValue, pack_known_parts};
+use super::{
+    PartOperand, RunInstruction, ScriptValue, TextValue, compare_present_cells, pack_known_parts,
+    view_value,
+};
 use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, hash_array_key};
 use crate::array_items::{ItemValue, KeyText, create_text_key, find_hash_seed};
 #[cfg(not(nphp_runtime))]
@@ -16,11 +19,12 @@ use crate::array_paths::PathAction;
 use crate::item_crossing::{
     create_item, create_key_text, is_same_key, read_item, read_key_text, take_item,
 };
+use crate::php_messages::NoticeList;
 use crate::script_bytecode::{CodeInstruction, NO_RESULT_SLOT, StoredOperand, ValueOperand};
 use crate::script_program::ScriptConstant;
 use crate::value_rules::{
     ArithmeticOperator, CastKind, NumberValue, OffsetReadKind, PointerUse, StepDirection,
-    ValueView, compute_plain_numbers, find_text_key,
+    ValueView, cast_value, compute_plain_numbers, find_text_key,
 };
 
 /// The interpreter's values: its variables and temporaries, and the
@@ -1993,6 +1997,9 @@ pub(super) fn run_item_quickly(
                     (source_operand, is_moved),
                 ),
             },
+            CodeInstruction::SpreadArray { .. } => {
+                spread_items(slot_cells, constant_values, code_instruction)
+            }
             CodeInstruction::StartArray {
                 target_slot,
                 element_count,
@@ -2072,6 +2079,48 @@ pub(super) fn run_item_quickly(
                 slot_cells[list_slot as usize + 1] = ScriptValue::IntegerNumber(0);
                 true
             }
+            CodeInstruction::CompareValues {
+                comparison_operator,
+                target_slot,
+                left_operand,
+                right_operand: ValueOperand::ConstantItem(right_index),
+            } => {
+                let ValueOperand::SlotValue(left_slot) = left_operand else {
+                    return None;
+                };
+                let compare_result = compare_present_cells(
+                    comparison_operator,
+                    &slot_cells[left_slot as usize],
+                    &constant_values[right_index as usize],
+                )?;
+                slot_cells[target_slot as usize] = ScriptValue::BooleanValue(compare_result);
+                true
+            }
+            // `(int)` of what never gives a message.
+            CodeInstruction::CastValue {
+                cast_kind: CastKind::IntegerNumber,
+                target_slot,
+                source_operand: ValueOperand::SlotValue(source_slot),
+            } => {
+                let integer_value = match &slot_cells[source_slot as usize] {
+                    ScriptValue::BooleanValue(boolean_value) => i64::from(*boolean_value),
+                    ScriptValue::IntegerNumber(integer_value) => *integer_value,
+                    source_value @ ScriptValue::TextString(_) => {
+                        let source_view = view_value(source_value)?;
+                        match cast_value(
+                            CastKind::IntegerNumber,
+                            source_view,
+                            &NoticeList::default(),
+                        ) {
+                            Some(ValueView::IntegerNumber(integer_value)) => integer_value,
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                slot_cells[target_slot as usize] = ScriptValue::IntegerNumber(integer_value);
+                true
+            }
             // `(array)` of a number or a string: a list of it.
             CodeInstruction::CastValue {
                 cast_kind: CastKind::ArrayItems,
@@ -2142,6 +2191,36 @@ pub(super) fn run_item_quickly(
         _ => false,
     };
     is_done.then_some(next_index)
+}
+
+/// [`CodeInstruction::SpreadArray`] of an array.
+#[inline(never)]
+fn spread_items(
+    slot_cells: &mut [ScriptValue],
+    constant_values: ConstantValues<'_>,
+    code_instruction: CodeInstruction,
+) -> bool {
+    let CodeInstruction::SpreadArray {
+        target_slot,
+        source_operand,
+        later_count,
+        ..
+    } = code_instruction
+    else {
+        return false;
+    };
+    let Some(source_array) = find_container(slot_cells, constant_values, source_operand).cloned()
+    else {
+        return false;
+    };
+    let ScriptValue::ArrayItems(array_value) = &mut slot_cells[target_slot as usize] else {
+        return false;
+    };
+    // A failure leaves some elements: the general step starts with them,
+    // and fails too.
+    array_value
+        .add_spread(source_array.find_view(), later_count as usize)
+        .is_ok()
 }
 
 /// Adds the elements of the steps that follow [`CodeInstruction::StartArray`]

@@ -1,10 +1,9 @@
-Missing in nphp: 492 functions, 53 classes, 181 constants, 2 settings
+Missing in nphp: 490 functions, 53 classes, 181 constants, 2 settings
 Core:
   function class_alias: 36 files, first wp-includes/Requests/src/Autoload.php:181
   function class_exists: 173 files, first wp-admin/includes/ajax-actions.php:1611
   function debug_backtrace: 6 files, first wp-includes/Requests/src/Exception/ArgumentCount.php:34
   function extension_loaded: 25 files, first wp-admin/includes/class-ftp.php:909
-  function func_get_args: 7 files, first wp-admin/includes/class-pclzip.php:292
   function gc_enabled: 2 files, first wp-includes/SimplePie/src/Item.php:92
   function get_class: 33 files, first wp-admin/includes/class-wp-comments-list-table.php:601
   function get_class_methods: 3 files, first wp-includes/SimplePie/src/Parse/Date.php:564
@@ -113,7 +112,6 @@ standard:
   function basename: 72 files, first wp-admin/admin-functions.php:17
   function bin2hex: 5 files, first wp-admin/includes/class-pclzip.php:2859
   function bindec: 4 files, first wp-includes/ID3/module.audio-video.riff.php:1306
-  function call_user_func_array: 25 files, first wp-admin/includes/ajax-actions.php:2470
   function ceil: 36 files, first wp-admin/includes/ajax-actions.php:582
   function chdir: 1 file, first wp-admin/includes/class-wp-filesystem-direct.php:114
   function chgrp: 1 file, first wp-admin/includes/class-wp-filesystem-direct.php:134

@@ -758,9 +758,9 @@ impl NativeCompiler<'_> {
         self.code_assembler
             .emit_load_memory(RAX_REGISTER, find_cell_field(self.slot_base, target_slot));
         let full_label = self.code_assembler.create_label();
-        emit_own_check(&mut self.code_assembler, full_label);
         self.code_assembler
             .emit_load_extended_effective(0, find_cell_field(self.slot_base, target_slot));
+        emit_own_check(&mut self.code_assembler, full_label);
         self.emit_item_append(
             bytecode_program,
             source_operand,

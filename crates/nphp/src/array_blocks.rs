@@ -705,6 +705,37 @@ impl<'array> ArrayView<'array> {
         self.find_next_place(self.find_header().pointer_place as usize)
     }
 
+    /// The first of its values, one after the other, when it is a list; the
+    /// others are at once after it.
+    #[allow(dead_code)]
+    pub fn find_first_item(self) -> Option<*const ItemValue> {
+        (self.is_list() && self.count_places() == self.count_elements())
+            .then(|| self.find_items() as *const ItemValue)
+    }
+
+    /// Whether its keys are those `[...$array]` gives its elements: whole
+    /// numbers from 0 on, or strings; and its pointer at the first.
+    fn is_renumbered(self) -> bool {
+        let array_header = self.find_header();
+        if array_header.pointer_place != 0 || self.count_places() != self.count_elements() {
+            return false;
+        }
+        if self.is_list() {
+            return array_header.next_key == self.count_places() as i64;
+        }
+        array_header.next_key == NO_NEXT_KEY
+            && (0..self.count_places())
+                .all(|place_index| self.find_place_text(place_index).is_some())
+    }
+
+    /// Whether one of its keys is a string.
+    pub fn has_text_keys(self) -> bool {
+        !self.is_list()
+            && (0..self.count_places()).any(|place_index| {
+                self.find_place_value(place_index).is_some()
+                    && self.find_place_text(place_index).is_some()
+            })
+    }
     /// The array at an address, looked at for as long as the caller says.
     ///
     /// # Safety
@@ -2836,6 +2867,168 @@ impl ArrayValue {
         Ok(unsafe { &mut *self.find_view().find_items().add(place_index) })
     }
 
+    /// A list of `value_count` values, each from `give_value` by its place;
+    /// `None` past a memory limit.
+    #[inline(always)]
+    pub fn create_list(
+        value_count: usize,
+        mut give_value: impl FnMut(usize) -> ItemValue,
+    ) -> Option<ArrayValue> {
+        if value_count == 0 {
+            return Some(ArrayValue::create_empty());
+        }
+        let array_value = ArrayValue::create_with_room(false, value_count)?;
+        // Safety: a list of ours, with room for them all; it has a place
+        // only once its value is written.
+        unsafe {
+            let item_start = array_value.find_view().find_items();
+            for place_index in 0..value_count {
+                item_start.add(place_index).write(give_value(place_index));
+            }
+            let array_header = array_value.header_address.as_ptr();
+            (*array_header).used_count = value_count as u32;
+            (*array_header).element_count = value_count as u32;
+            (*array_header).next_key = value_count as i64;
+        }
+        Some(array_value)
+    }
+
+    /// `[..., ...$other]`: the elements of another array, those with whole
+    /// numbers for keys after the last one, the others at their keys.
+    /// `later_count`: how many elements are written after it.
+    pub fn add_spread(
+        &mut self,
+        other_view: ArrayView<'_>,
+        later_count: usize,
+    ) -> Result<(), ArrayFailure> {
+        let other_count = other_view.count_elements();
+        if other_count == 0 {
+            return Ok(());
+        }
+        let own_header = self.find_view().find_header();
+        let is_new = own_header.used_count == 0 && own_header.next_key == NO_NEXT_KEY;
+        if is_new && other_view.is_renumbered() {
+            return self.take_spread(other_view, later_count);
+        }
+        let used_count = own_header.used_count;
+        if own_header.block_form == LIST_FORM
+            && (is_new || own_header.next_key == i64::from(used_count))
+            && !other_view.has_text_keys()
+        {
+            self.reserve_list(used_count as usize + other_count + later_count)?;
+            // Safety: the header and the places of a list of its own, with
+            // room for them; each value is one use more.
+            unsafe {
+                let mut next_item = self.find_view().find_items().add(used_count as usize);
+                for place_index in 0..other_view.count_places() {
+                    if let Some(item_value) = other_view.find_place_value(place_index) {
+                        next_item.write(item_value.clone());
+                        next_item = next_item.add(1);
+                    }
+                }
+                let array_header = self.header_address.as_ptr();
+                let new_count = used_count + other_count as u32;
+                (*array_header).used_count = new_count;
+                (*array_header).element_count += other_count as u32;
+                (*array_header).next_key = i64::from(new_count);
+            }
+            return Ok(());
+        }
+        self.add_each(other_view)
+    }
+
+    /// The elements of [`Self::add_spread`], one by one.
+    fn add_each(&mut self, other_view: ArrayView<'_>) -> Result<(), ArrayFailure> {
+        // The hashes of an array written in the script are of another seed.
+        let has_hashes = other_view.find_header().block_form == TABLE_FORM;
+        for place_index in 0..other_view.count_places() {
+            let Some(item_value) = other_view.find_place_value(place_index) else {
+                continue;
+            };
+            let Some(key_text) = other_view.find_place_text(place_index) else {
+                self.append_item(item_value.clone())?;
+                continue;
+            };
+            let array_key = other_view.find_place_key(place_index);
+            if !has_hashes || self.find_view().find_header().block_form != TABLE_FORM {
+                self.set_item(array_key, || Some(key_text.clone()), item_value.clone())?;
+                continue;
+            }
+            // Safety: a place that is used of a table, which has its hash
+            // and the address of its key's string.
+            let (key_hash, key_address) = unsafe {
+                (
+                    *other_view.find_hashes().add(place_index),
+                    *other_view.find_keys().add(place_index),
+                )
+            };
+            // Safety: a place of keys holds the address of its string.
+            let is_same_text = |held_text: &KeyText| unsafe {
+                *(held_text as *const KeyText as *const u64) == key_address
+            };
+            let found_place = self
+                .find_view()
+                .find_known_place(key_hash, is_same_text, || key_text.find_bytes());
+            match found_place {
+                Some(found_place) => self.replace_item(found_place, item_value.clone())?,
+                None => {
+                    self.insert_hashed(
+                        array_key,
+                        Some(key_text.clone()),
+                        item_value.clone(),
+                        Some(key_hash),
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The first elements of an array being made: another one's, whose keys
+    /// stay. Alone, it is that array, once more.
+    fn take_spread(
+        &mut self,
+        other_view: ArrayView<'_>,
+        later_count: usize,
+    ) -> Result<(), ArrayFailure> {
+        let mut new_array = other_view.share_array();
+        if later_count != 0 {
+            let room_count = other_view.count_places() + later_count;
+            if room_count as u64 > MOST_ROOM {
+                return Err(ArrayFailure::MemoryShortage);
+            }
+            if other_view.find_header().block_form == WRITTEN_FORM {
+                new_array.rebuild_block(true, room_count as u32)?;
+            } else {
+                new_array.copy_block(room_count as u32)?;
+            }
+        }
+        *self = new_array;
+        Ok(())
+    }
+
+    /// Makes this list one of its own with room for this many values.
+    fn reserve_list(&mut self, wanted_room: usize) -> Result<(), ArrayFailure> {
+        let own_header = self.find_view().find_header();
+        let is_unshared = self.is_unshared();
+        if is_unshared && own_header.room_count as usize >= wanted_room {
+            return Ok(());
+        }
+        if own_header.used_count == 0 {
+            *self = ArrayValue::create_with_room(false, wanted_room)
+                .ok_or(ArrayFailure::MemoryShortage)?;
+            return Ok(());
+        }
+        if wanted_room as u64 > MOST_ROOM {
+            return Err(ArrayFailure::MemoryShortage);
+        }
+        if is_unshared {
+            self.resize_list(wanted_room as u32)
+        } else {
+            self.copy_block(wanted_room as u32)
+        }
+    }
+
     /// Writes an element, new or not.
     #[cfg(not(nphp_runtime))]
     #[inline(always)]
@@ -3409,11 +3602,23 @@ impl ArrayValue {
         key_text: Option<KeyText>,
         item_value: ItemValue,
     ) -> Result<usize, ArrayFailure> {
+        self.insert_hashed(array_key, key_text, item_value, None)
+    }
+
+    /// [`Self::insert_item`], of a key whose hash may be known.
+    #[inline(always)]
+    fn insert_hashed(
+        &mut self,
+        array_key: ArrayKey<'_>,
+        key_text: Option<KeyText>,
+        item_value: ItemValue,
+        known_hash: Option<u32>,
+    ) -> Result<usize, ArrayFailure> {
         if matches!(array_key, ArrayKey::TextKey(_)) && key_text.is_none() {
             return Err(ArrayFailure::MemoryShortage);
         }
         // Once, for both ways: a list keeps a whole number's hash unused.
-        let key_hash = hash_array_key(find_hash_seed(), array_key);
+        let key_hash = known_hash.unwrap_or_else(|| hash_array_key(find_hash_seed(), array_key));
         let array_header = self.find_view().find_header();
         if array_header.room_count == 0 && array_header.block_form == LIST_FORM {
             // The keys 1 to 7 make a list too, with places before them

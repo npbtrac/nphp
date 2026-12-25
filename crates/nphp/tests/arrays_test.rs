@@ -477,6 +477,74 @@ const STOPPED_LINES: &[(&str, &str)] = &[
         "echo 'a'; count(true);",
         "a\nFatal error: Uncaught TypeError: count(): Argument #1 ($value) must be of type Countable|array, true given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
+    (
+        "$pair_items = [...5];",
+        "\nFatal error: Only arrays and Traversables can be unpacked, int given in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "$given_text = 'ab'; $pair_items = [1, ...$given_text];",
+        "\nFatal error: Uncaught Error: Only arrays and Traversables can be unpacked, string given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function take_items($first_item) {} take_items(...null);",
+        "\nFatal error: Uncaught TypeError: Only arrays and Traversables can be unpacked, null given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function take_items($first_item, $second_item) {} take_items(...[1]);",
+        "\nFatal error: Uncaught ArgumentCountError: Too few arguments to function take_items(), 1 passed in ROOT/main.php on line 2 and exactly 2 expected in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): take_items(1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function take_items($first_item, $second_item) {} call_user_func_array('take_items', [1]);",
+        "\nFatal error: Uncaught ArgumentCountError: Too few arguments to function take_items(), 1 passed in ROOT/main.php on line 2 and exactly 2 expected in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): take_items(1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function take_items($first_item) { trigger_error('x', $first_item); } take_items(...[5]);",
+        "\nFatal error: Uncaught ValueError: trigger_error(): Argument #2 ($error_level) must be one of E_USER_ERROR, E_USER_WARNING, E_USER_NOTICE, or E_USER_DEPRECATED in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): trigger_error('x', 5)\n#1 ROOT/main.php(2): take_items(5)\n#2 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "call_user_func_array('no_function', [1, 2]);",
+        "\nFatal error: Uncaught TypeError: call_user_func_array(): Argument #1 ($callback) must be a valid callback, function \"no_function\" not found or invalid function name in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "call_user_func_array('rand', 5);",
+        "\nFatal error: Uncaught TypeError: call_user_func_array(): Argument #2 ($args) must be of type array, int given in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo func_get_args();",
+        "\nFatal error: Uncaught Error: func_get_args() cannot be called from the global scope in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): func_get_args()\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function take_items(...$rest_items, $last_item) {}",
+        "\nFatal error: Only the last parameter can be variadic in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "function take_items(...$rest_items = []) {}",
+        "\nFatal error: Variadic parameter cannot have a default value in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "[] = [1];",
+        "\nFatal error: Cannot use empty list in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "[$first_item, 'last' => $last_item] = [1, 'last' => 2];",
+        "\nFatal error: Cannot mix keyed and unkeyed array entries in assignments in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "[$first_item, ...$rest_items] = [1, 2];",
+        "\nFatal error: Spread operator is not supported in assignments in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "list(1) = [1];",
+        "\nFatal error: Assignments can only happen to writable values in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "[$first_item, [$second_item]] = [1, 2]; echo rand(...[1]);",
+        "\nWarning: Cannot use int as array in ROOT/main.php on line 2\n\nFatal error: Uncaught ArgumentCountError: rand() expects exactly 2 arguments, 1 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): rand(1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$no_name = 'no_function'; $no_name(...[1, [2]]);",
+        "\nFatal error: Uncaught Error: Call to undefined function no_function() in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
 ];
 
 #[test]
@@ -684,6 +752,31 @@ fn walk_like_php_with_warnings() {
     );
 }
 
+/// An array taken apart with keys it hasn't, or that is no array, warns at
+/// each variable's line, also in `foreach`, in code from `eval` and in an
+/// included file, where `...` and `func_get_args` work too.
+#[test]
+fn take_apart_with_warnings() {
+    check_answer(
+        "apart",
+        &[
+            (
+                "main.php",
+                "<?php\n[$first_item, $second_item] = [1];\n['name' => $first_item,\n 'none' => $second_item] = ['name' => 5];\n[$first_item, [$second_item]] = [1, 2];\n[$first_item] = 'text';\n[$first_item, $second_item] = null;\nforeach ([[1, 2], [3], 4] as [$first_item, $second_item]) {\n  echo $first_item, $second_item, \"\\n\";\n}\neval('[$first_item, $second_item] = [7];');\nfunction list_rest($first_item, ...$rest_items) {\n  return count($rest_items) . count(func_get_args());\n}\necho list_rest(...[1, 2],\n  ...[$no_variable, 4]), \"\\n\";\ninclude 'part.php';\necho $first_item, $third_item, \"\\n\";\n",
+            ),
+            (
+                "part.php",
+                "<?php\n\n[$first_item, , $third_item] = [...[8], 9];\nfunction show_values() { return implode_items(func_get_args()); }\nfunction implode_items($value_items) {\n  $value_text = '';\n  foreach ($value_items as $value_item) { $value_text .= $value_item . ','; }\n  return $value_text;\n}\necho call_user_func_array('show_values', [1, 2.5, [3]]), \"\\n\";\n",
+            ),
+        ],
+        (
+            0,
+            "\nWarning: Undefined array key 1 in ROOT/main.php on line 2\n\nWarning: Undefined array key \"none\" in ROOT/main.php on line 4\n\nWarning: Cannot use int as array in ROOT/main.php on line 5\n\nWarning: Cannot use string as array in ROOT/main.php on line 6\n12\n\nWarning: Undefined array key 1 in ROOT/main.php on line 8\n3\n\nWarning: Cannot use int as array in ROOT/main.php on line 8\n\nWarning: Cannot use int as array in ROOT/main.php on line 8\n\n\nWarning: Undefined array key 1 in ROOT/main.php(11) : eval()'d code on line 1\n\nWarning: Undefined variable $no_variable in ROOT/main.php on line 16\n34\n\nWarning: Undefined array key 2 in ROOT/part.php on line 3\n\nWarning: Array to string conversion in ROOT/part.php on line 7\n1,2.5,Array,\n8\n",
+            "",
+        ),
+    );
+}
+
 /// What a `foreach` can't be given yet, or never, is refused where it is
 /// read, and so is a function that moves an array's pointer by a name in a
 /// variable.
@@ -695,8 +788,8 @@ fn refuse_other_walks() {
             "not supported: foreach by reference",
         ),
         (
-            "foreach ([[1]] as [$item_value]) { }",
-            "not supported: taking an array apart in foreach",
+            "foreach ([[1]] as [&$item_value]) { }",
+            "not supported: taking an array apart by reference",
         ),
         ("foreach ([1] as $this) { }", "Cannot re-assign $this"),
         (
