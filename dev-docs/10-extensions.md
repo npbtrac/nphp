@@ -311,6 +311,11 @@ Not in the interface yet, because nphp itself doesn't have them:
 - **waiting** for something with other requests going on;
 - parameters by reference (`&$matches`: epic 19, story 3), and an array
   given by reference that is changed in place;
+- the values of `...$values` in a function that calls the script: each other
+  value has a use of its own while the function runs, these don't. Nothing a
+  function of the script does can change its caller's variables yet; with
+  references or `global` (epic 19) it can, and `call_slowly` must then keep
+  these too;
 - `...$values` of another type than `mixed` or `array`;
 - resources, streams and files (epic 27): an extension may not call the
   system, so these come through the interface.
