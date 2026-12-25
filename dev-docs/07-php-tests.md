@@ -131,23 +131,23 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 20, story 6 (2026-12-24), with PHP 8.5.14:
+After epic 18, story 4, with epic 19, stories 1 and 6 (2026-12-24):
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5264 | 82 | 109 | 5073 | 163 |
-| `tests` | 895 | 756 | 55 | 12 | 689 | 139 |
-| `ext/standard/tests` | 3900 | 3236 | 7 | 6 | 3223 | 664 |
-| `ext/spl/tests` | 801 | 791 | 0 | 0 | 791 | 10 |
-| `ext/reflection/tests` | 540 | 527 | 0 | 0 | 527 | 13 |
-| `ext/pcre/tests` | 174 | 167 | 0 | 0 | 167 | 7 |
-| `ext/date/tests` | 707 | 613 | 0 | 3 | 610 | 94 |
-| `ext/json/tests` | 97 | 93 | 0 | 0 | 93 | 4 |
+| `Zend/tests` | 5427 | 5287 | 92 | 116 | 5079 | 140 |
+| `tests` | 895 | 758 | 75 | 13 | 670 | 137 |
+| `ext/standard/tests` | 3900 | 3215 | 3 | 7 | 3205 | 685 |
+| `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
+| `ext/reflection/tests` | 540 | 534 | 0 | 0 | 534 | 6 |
+| `ext/pcre/tests` | 174 | 166 | 0 | 0 | 166 | 8 |
+| `ext/date/tests` | 707 | 692 | 0 | 3 | 689 | 15 |
+| `ext/json/tests` | 97 | 95 | 0 | 0 | 95 | 2 |
 | `ext/hash/tests` | 85 | 82 | 0 | 0 | 82 | 3 |
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
-| `ext/opcache/tests` | 998 | 952 | 11 | 1 | 940 | 46 |
-| **All** | 14029 | 12879 | 155 | 131 | 12593 | 1150 |
+| `ext/opcache/tests` | 998 | 952 | 14 | 1 | 937 | 46 |
+| **All** | 14029 | 12975 | 184 | 140 | 12651 | 1054 |
 
 "PHP passes" is the tests PHP 8.5.14 passes here: passes, differs and
 refused; how many depends on the machine too (its PHP's extensions, its

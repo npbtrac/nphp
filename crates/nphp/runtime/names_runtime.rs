@@ -52,6 +52,8 @@ mod array_paths;
 #[path = "array_items.rs"]
 #[allow(dead_code)]
 mod array_items;
+#[path = "pointer_uses.rs"]
+mod pointer_uses;
 #[path = "../src/name_hasher.rs"]
 #[allow(dead_code)]
 mod name_hasher;

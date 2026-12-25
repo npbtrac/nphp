@@ -59,8 +59,8 @@ use crate::script_reader::{
 };
 use crate::script_value::{GatheredText, PackedText, ScriptValue, TextValue};
 use crate::slot_paths::{
-    SlotChange, SlotSource, change_slot_path, describe_illegal_key, describe_missing_key,
-    find_unset_slot, give_read_value, read_slot_path,
+    SlotChange, SlotFailure, SlotSource, change_slot_path, describe_illegal_key,
+    describe_missing_key, find_unset_slot, give_read_value, read_slot_path,
 };
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::value_rules::MERSENNE_RAND_FUNCTION;
@@ -75,7 +75,7 @@ use crate::value_rules::{
     INI_RESTORE_FUNCTION, INI_SET_FUNCTION, KeyUse, LOADED_FILE_FUNCTION, MAX_HANDLER_DEPTH,
     MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION, NameFailure, NamedConstant,
     NumberValue, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OffsetReadKind, OperationFailure,
-    PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, ParameterPlace, RAND_FUNCTION,
+    PARSE_QUANTITY_FUNCTION, PEAK_USAGE_FUNCTION, ParameterPlace, PointerUse, RAND_FUNCTION,
     REGISTER_SHUTDOWN_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION,
     SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION, STACK_LIMIT_MESSAGE,
     StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
@@ -89,7 +89,7 @@ use crate::value_rules::{
     format_float, format_integer, format_value, increment_text, is_number_function,
     is_text_operation, measure_text_operation, raise_whole_number, read_digit_text,
     read_plain_number, refuse_array_argument, step_value, test_condition, warn_other_container,
-    write_missing_argument,
+    write_missing_argument, write_walk_warning,
 };
 
 #[path = "direct_calls.rs"]
@@ -98,12 +98,13 @@ mod direct_calls;
 #[path = "item_steps.rs"]
 mod item_steps;
 use item_steps::{
-    KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number, append_number,
-    append_number_turns, cast_to_list, change_path_at, change_path_quickly, count_slot_items,
-    create_number_item, find_plain_key, find_slot_append, give_written_item, read_joined_item,
-    read_known_item, read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly,
-    read_slot_item, remove_quick_number, run_item_quickly, store_keyed_number, write_keyed_item,
-    write_known_item, write_nearby_keyed, write_nearby_known,
+    ComparedWalk, KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number,
+    append_number, append_number_turns, cast_to_list, change_path_at, change_path_quickly,
+    count_slot_items, create_number_item, find_plain_key, find_slot_append, give_written_item,
+    read_joined_item, read_known_item, read_nearby_keyed, read_nearby_known, read_path_at,
+    read_path_quickly, read_pointed_value, read_slot_item, remove_quick_number, run_item_quickly,
+    store_keyed_number, use_slot_pointer, walk_added_run, walk_to_compared, walk_to_next,
+    walk_whole_run, write_keyed_item, write_known_item, write_nearby_keyed, write_nearby_known,
 };
 #[path = "number_steps.rs"]
 mod number_steps;
@@ -2003,6 +2004,17 @@ fn fail_function_call(
     )
 }
 
+/// PHP's TypeError for `next` and the others of a value that is no array.
+#[cold]
+fn refuse_pointer_value(pointer_use: PointerUse, given_value: &ScriptValue) -> InstructionFailure {
+    let spot_failure = pointer_use.refuse_value(view_argument(given_value));
+    fail_function_call(
+        FunctionFailure::OperationFailed(spot_failure),
+        pointer_use.find_spot().function_name,
+        core::slice::from_ref(given_value),
+    )
+}
+
 /// A call of one of nphp's own functions as a stack trace shows it, with
 /// the values `...$args` took by name after the others.
 fn describe_named_call(
@@ -2790,6 +2802,16 @@ enum RunInstruction {
     },
     /// `target = count($source)`.
     CountSlot { target_slot: u32, source_slot: u32 },
+    /// The next turn of a `foreach` ([`CodeInstruction::WalkNext`]).
+    WalkNext {
+        list_slot: u32,
+        value_slot: u32,
+        key_slot: u32,
+        target_index: u32,
+        /// Whether the turns go to the loop of number steps
+        /// ([`mark_number_loops`]).
+        turns_numbers: bool,
+    },
     /// `echo $variable`.
     EchoSlot { slot_index: u32 },
     /// Text outside the tags, or `echo` of a string written in the script:
@@ -8092,6 +8114,17 @@ impl<'run> ScriptInterpreter<'run> {
                         find_next_index!(),
                     ))
                 }
+                RunInstruction::WalkNext {
+                    list_slot,
+                    value_slot,
+                    key_slot,
+                    target_index,
+                    turns_numbers,
+                } => match walk_to_next(&mut self.slot_cells, [list_slot, value_slot, key_slot]) {
+                    Some(true) => turn_loop!(target_index, turns_numbers),
+                    Some(false) => go_next!(),
+                    None => Err(create_text_failure()),
+                },
                 RunInstruction::ItemStep(code_instruction) => {
                     let next_index = find_next_index!();
                     match run_item_quickly(
@@ -9074,6 +9107,57 @@ impl<'run> ScriptInterpreter<'run> {
                 self.write_slot(target_slot, moved_value);
                 Ok(())
             }
+            CodeInstruction::WalkNext {
+                list_slot,
+                value_slot,
+                key_slot,
+                target_index,
+            } => {
+                return match walk_to_next(&mut self.slot_cells, [list_slot, value_slot, key_slot]) {
+                    Some(true) => Ok(target_index as usize),
+                    Some(false) => Ok(next_index),
+                    None => Err(create_text_failure()),
+                };
+            }
+            // An array is `use_array_pointer`'s, up to a memory limit.
+            CodeInstruction::UsePointer {
+                source_operand,
+                pointer_use,
+                ..
+            } => {
+                let given_value = match self.view_operand(source_operand) {
+                    Some(ValueView::ArrayItems(_)) => return Err(create_text_failure()),
+                    Some(_) => self.read_operand_value(source_operand)?,
+                    None if pointer_use.is_moving() => ScriptValue::NullValue,
+                    None => return Err(InstructionFailure::UnsetOperand(0)),
+                };
+                return Err(refuse_pointer_value(pointer_use, &given_value));
+            }
+            CodeInstruction::RefuseReference { pointer_use } => {
+                return Err(OperationFailure::ValueByReference(pointer_use.find_spot()).into());
+            }
+            CodeInstruction::StartWalk {
+                list_slot,
+                source_operand,
+                is_moved,
+            } => {
+                let walked_value = match self.view_operand(source_operand) {
+                    Some(ValueView::ArrayItems(_)) => self.read_operand_value(source_operand)?,
+                    Some(other_view) => {
+                        let mut warning_text = String::new();
+                        let _ = write_walk_warning(other_view, &mut warning_text);
+                        self.add_message(E_WARNING, warning_text);
+                        ScriptValue::ArrayItems(ArrayValue::create_empty())
+                    }
+                    None => return Err(InstructionFailure::UnsetOperand(0)),
+                };
+                if is_moved {
+                    self.release_operand(source_operand);
+                }
+                self.write_slot(list_slot, walked_value);
+                self.write_slot(list_slot + 1, ScriptValue::IntegerNumber(0));
+                self.check_messages()
+            }
             CodeInstruction::CountItems {
                 target_slot,
                 source_operand,
@@ -9685,7 +9769,13 @@ impl<'run> ScriptInterpreter<'run> {
             (self.constant_values, key_items),
             slot_change,
             (&self.notice_list, &mut self.pending_message_items),
-        )?;
+        )
+        .map_err(|slot_failure| match slot_failure {
+            SlotFailure::FailedOperation(operation_failure) => operation_failure.into(),
+            SlotFailure::RefusedPointer(pointer_use, given_value) => {
+                refuse_pointer_value(pointer_use, &given_value)
+            }
+        })?;
         if is_moved && let Some(stored_operand) = slot_change.stored_operand {
             self.release_operand(stored_operand);
         }
@@ -10610,6 +10700,12 @@ impl<'run> ScriptInterpreter<'run> {
         find_kind: FindKind,
     ) -> Result<i64, InstructionFailure> {
         let found_number = self.find_any_function(name_view, find_kind)?;
+        if find_kind == FindKind::VariableCall
+            && let Some(pointer_use) = found_number.and_then(PointerUse::find_use)
+            && pointer_use.is_moving()
+        {
+            return Err(describe_function_failure(pointer_use.refuse_dynamic_call()));
+        }
         Ok(found_number.expect("a call finds a function, or fails"))
     }
 
@@ -11713,6 +11809,27 @@ impl<'run> ScriptInterpreter<'run> {
             return Err(fail_own(FunctionFailure::OperationFailed(
                 operation_failure,
             )));
+        }
+        if let Some(pointer_use) = PointerUse::find_use(function_number) {
+            // A call of the script's own is `UsePointer`: this one is by
+            // `call_user_func`, which gives a copy.
+            if pointer_use.is_moving() {
+                let mut warning_text = String::new();
+                let _ = pointer_use.write_value_warning(&mut warning_text);
+                self.add_message(E_WARNING, warning_text);
+            }
+            let ScriptValue::ArrayItems(given_array) = &argument_values[0] else {
+                return Err(refuse_pointer_value(pointer_use, &argument_values[0]));
+            };
+            let mut own_array = given_array.clone();
+            own_array
+                .move_pointer(pointer_use)
+                .map_err(|_| create_text_failure())?;
+            let pointed_value = read_pointed_value(own_array.find_view(), pointer_use)
+                .ok_or_else(create_text_failure)?;
+            return Ok(
+                pointed_value.map_or_else(|script_value| script_value, ScriptValue::IntegerNumber)
+            );
         }
         match function_number {
             COUNT_FUNCTION | SIZE_FUNCTION => {
@@ -19926,6 +20043,18 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             target_index,
         ),
         CodeInstruction::JumpTo { target_index } => RunInstruction::JumpAlways { target_index },
+        CodeInstruction::WalkNext {
+            list_slot,
+            value_slot,
+            key_slot,
+            target_index,
+        } => RunInstruction::WalkNext {
+            list_slot,
+            value_slot,
+            key_slot,
+            target_index,
+            turns_numbers: false,
+        },
         CodeInstruction::JumpIfPresent {
             checked_slot,
             jump_when,
@@ -20010,6 +20139,8 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
         | CodeInstruction::SetPlace { .. }
         | CodeInstruction::MoveValue { .. }
         | CodeInstruction::CountItems { .. }
+        | CodeInstruction::StartWalk { .. }
+        | CodeInstruction::UsePointer { .. }
         | CodeInstruction::CastValue {
             cast_kind: CastKind::ArrayItems,
             ..

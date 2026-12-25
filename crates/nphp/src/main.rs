@@ -27,6 +27,7 @@ mod native_layout;
 mod number_functions;
 mod path_store;
 mod php_messages;
+mod php_name_catalogue;
 mod php_settings;
 mod random_source;
 mod request_protocol;
@@ -45,6 +46,9 @@ mod script_allocator;
 mod script_value;
 mod seeded_source;
 mod setting_files;
+mod site_check;
+mod site_lexer;
+mod site_reader;
 mod slot_paths;
 mod small_blocks;
 // A compiled program finds paths and the time with it too.
@@ -84,6 +88,17 @@ const RUN_STACK_SIZE: usize = if cfg!(debug_assertions) {
     256 * 1024 * 1024
 };
 
+/// The most bytes of a program's file given to the system in one write.
+///
+/// Linux keeps what was just written in blocks as large as each write, up
+/// to 2 MiB, and a newer Linux maps a whole such block into a program that
+/// reads one page of it: a program written in one piece and run right
+/// after, as a test or a deploy does, then holds nearly its whole file in
+/// memory. Written a page at a time, it holds the 64 KiB around each page
+/// it reads, which is what the layout of the runtime's pieces counts on
+/// (`build.rs`).
+const PROGRAM_WRITE_SIZE: usize = 4096;
+
 const USAGE_TEXT: &str = "\
 nphp - a new, simple PHP engine with two modes
 
@@ -101,6 +116,10 @@ Usage:
                                           Serve them to Apache or nginx
                                           (FastCGI); the host is 127.0.0.1
                                           when left out
+  nphp check <folder> [--leave-out <folder>]... [--format text|json]
+                                          List what the folder's PHP files
+                                          use that nphp doesn't have; runs
+                                          none of them
   nphp -h, --help                         Print this help
   nphp -V, --version                      Print nphp's version
 
@@ -143,7 +162,24 @@ fn main() -> ExitCode {
                 ExitCode::from(2)
             }
         },
+        Some("check") => check_site(&argument_items[1..]),
         Some(_) => run_interpreter(&argument_items),
+    }
+}
+
+/// `nphp check <folder>`. Never a part of `main`: a script would hold
+/// its code in memory too.
+#[cold]
+#[inline(never)]
+fn check_site(argument_items: &[String]) -> ExitCode {
+    match site_check::read_check_options(argument_items) {
+        Ok(check_options) => {
+            run_on_large_stack(move || site_check::check_site_folder(&check_options))
+        }
+        Err(usage_message) => {
+            eprintln!("nphp: {usage_message}\n\n{USAGE_TEXT}");
+            ExitCode::from(2)
+        }
     }
 }
 
@@ -446,11 +482,74 @@ fn report_outside_files(script_program: &script_program::ScriptProgram, site_roo
 
 /// Writes the program, which its owner can run (mode 755).
 fn write_program_file(program_path: &Path, program_bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(program_path, program_bytes)?;
+    write_in_pieces(&mut std::fs::File::create(program_path)?, program_bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(program_path, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+/// Writes all the bytes, at most [`PROGRAM_WRITE_SIZE`] of them at a time.
+fn write_in_pieces(byte_writer: &mut impl Write, written_bytes: &[u8]) -> std::io::Result<()> {
+    for byte_piece in written_bytes.chunks(PROGRAM_WRITE_SIZE) {
+        byte_writer.write_all(byte_piece)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod program_file_tests {
+    use super::{PROGRAM_WRITE_SIZE, write_in_pieces};
+
+    /// Keeps the bytes it is given, and how many came in each write.
+    struct PieceRecorder {
+        kept_bytes: Vec<u8>,
+        piece_sizes: Vec<usize>,
+    }
+
+    impl std::io::Write for PieceRecorder {
+        fn write(&mut self, given_bytes: &[u8]) -> std::io::Result<usize> {
+            self.kept_bytes.extend_from_slice(given_bytes);
+            self.piece_sizes.push(given_bytes.len());
+            Ok(given_bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A program's file goes to the system a page at a time, whatever
+    /// its size, and all of it.
+    #[test]
+    fn write_small_pieces() {
+        for byte_count in [
+            0,
+            1,
+            PROGRAM_WRITE_SIZE - 1,
+            PROGRAM_WRITE_SIZE,
+            PROGRAM_WRITE_SIZE + 1,
+            7 * PROGRAM_WRITE_SIZE + 5,
+        ] {
+            let program_bytes: Vec<u8> = (0..byte_count).map(|index| (index % 251) as u8).collect();
+            let mut piece_recorder = PieceRecorder {
+                kept_bytes: Vec::new(),
+                piece_sizes: Vec::new(),
+            };
+            write_in_pieces(&mut piece_recorder, &program_bytes).expect("written");
+            assert_eq!(piece_recorder.kept_bytes, program_bytes);
+            assert_eq!(
+                piece_recorder.piece_sizes.len(),
+                byte_count.div_ceil(PROGRAM_WRITE_SIZE)
+            );
+            assert!(
+                piece_recorder
+                    .piece_sizes
+                    .iter()
+                    .all(|&piece_size| piece_size <= PROGRAM_WRITE_SIZE)
+            );
+        }
+    }
 }
