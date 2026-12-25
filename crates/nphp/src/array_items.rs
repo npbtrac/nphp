@@ -129,12 +129,12 @@ impl ScriptValue {
         matches!(self, ScriptValue::NoValue | ScriptValue::NullValue)
     }
 
-    /// Whether it is a string or an array.
+    /// Whether it is a string, an array or a reference: what is counted.
     #[inline(always)]
     pub fn is_block(&self) -> bool {
         matches!(
             self,
-            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_)
+            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) | ScriptValue::SharedValue(_)
         )
     }
 

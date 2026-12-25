@@ -23,6 +23,8 @@ pub fn create_item(script_value: ScriptValue) -> Option<ItemValue> {
             return Some(unsafe { ItemValue::take_cell(item_text.into_cell()) });
         }
         ScriptValue::ArrayItems(array_value) => return Some(ItemValue::create_array(array_value)),
+        // The value: an element that shares it is made by the steps for `&`.
+        ScriptValue::SharedValue(shared_value) => return Some(shared_value.find_value().clone()),
     };
     // Safety: a cell with no block.
     Some(unsafe {

@@ -19821,6 +19821,7 @@ fn view_value(script_value: &ScriptValue) -> Option<ValueView<'_>> {
         ScriptValue::FloatNumber(float_value) => ValueView::FloatNumber(*float_value),
         ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
         ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
+        ScriptValue::SharedValue(shared_value) => shared_value.find_value().view_value(),
     })
 }
 
@@ -21083,9 +21084,10 @@ impl LightCell {
                 (LightCell::TRUTH_KIND, u64::from(truth_value))
             }
             ScriptValue::NullValue => (LightCell::NULL_KIND, 0),
-            ScriptValue::NoValue | ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) => {
-                return None;
-            }
+            ScriptValue::NoValue
+            | ScriptValue::TextString(_)
+            | ScriptValue::ArrayItems(_)
+            | ScriptValue::SharedValue(_) => return None,
         };
         Some(LightCell {
             cell_kind,
@@ -22556,6 +22558,14 @@ fn find_kind_bit(script_value: &ScriptValue) -> u8 {
         ScriptValue::FloatNumber(_) => 1 << 3,
         ScriptValue::TextString(_) => 1 << 4,
         ScriptValue::ArrayItems(_) => 1 << 5,
+        ScriptValue::SharedValue(shared_value) => match shared_value.find_value().view_value() {
+            ValueView::NullValue => NULL_KIND_BIT,
+            ValueView::BooleanValue(_) => 1 << 1,
+            ValueView::IntegerNumber(_) => 1 << 2,
+            ValueView::FloatNumber(_) => 1 << 3,
+            ValueView::TextBytes(_) => 1 << 4,
+            ValueView::ArrayItems(_) => 1 << 5,
+        },
     }
 }
 

@@ -19,6 +19,7 @@ use core::ptr::NonNull;
 use crate::array_blocks::ArrayValue;
 use crate::key_texts::{MOST_PACKED_KEY, join_key_word};
 use crate::native_layout::MAX_TEXT_TOTAL;
+use crate::reference_blocks::ReferenceValue;
 use crate::small_blocks::LARGEST_SMALL_SIZE;
 use crate::value_rules::{
     ValueView, format_float, format_integer, pack_long_number, pack_short_number,
@@ -37,6 +38,9 @@ pub enum ScriptValue {
     TextString(TextValue),
     /// An array (epic 18), shared as a string is.
     ArrayItems(ArrayValue),
+    /// A value other variables or elements have too (`&`, epic 19): in a
+    /// variable or an element only, never in a temporary value.
+    SharedValue(ReferenceValue),
 }
 
 /// nphp doesn't build when a value of a script could be handed to another
@@ -69,6 +73,7 @@ impl ScriptValue {
             ScriptValue::FloatNumber(float_value) => ValueView::FloatNumber(*float_value),
             ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
             ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
+            ScriptValue::SharedValue(shared_value) => shared_value.find_value().view_value(),
         }
     }
 
