@@ -15,11 +15,12 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use crate::array_blocks::ArrayValue;
-use crate::scope_names::ScopeNames;
+use crate::scope_names::{ScopeNames, sort_by_order};
 use crate::source_files::FileCheck;
 use crate::source_lexer::SourceNotice;
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, StepDirection, is_integer_range,
+    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, ScopeUse, StepDirection,
+    is_integer_range,
 };
 use crate::value_types::TypeSet;
 
@@ -529,6 +530,20 @@ pub struct ScriptProgram {
     /// scope that runs it which the code can read or change, by slot;
     /// `None` for all of them (it finds variables by name).
     pub shared_slot_items: Option<Vec<u32>>,
+    /// The slot, in the script's own scope, of each variable
+    /// `$GLOBALS['name']` names in the script, by the index
+    /// [`ScriptExpression::GlobalName`] gives.
+    pub global_slot_items: Vec<u32>,
+    /// Whether the program has `$GLOBALS`: a call to one of its functions
+    /// may then read or change the script's own variables.
+    pub uses_globals: bool,
+    /// Whether it writes an element of a variable found by name: a value
+    /// read by name is then let go of as soon as it is used, or the array
+    /// would be copied when it is written.
+    pub changes_named_items: bool,
+    /// Whether it is code that arrives while the script runs: its own
+    /// scope is that of whatever runs it.
+    pub is_arriving_code: bool,
 }
 
 /// A function a call or a declaration names.
@@ -721,6 +736,51 @@ impl ScriptProgram {
         Some((function_body.file_index, function_body.declared_line))
     }
 
+    /// The functions that have a body, in the order they are listed in
+    /// (`get_defined_functions`): file by file, a file's declarations at
+    /// its top level first, then those a run declares (inside an `if`, a
+    /// loop or a function), each as written.
+    #[cfg_attr(nphp_runtime, allow(dead_code))]
+    pub fn list_declared_order(&self) -> Vec<usize> {
+        let mut is_listed_items: Vec<bool> =
+            core::iter::repeat_n(false, self.function_items.len()).collect();
+        for &(function_index, _) in self
+            .file_items
+            .iter()
+            .flat_map(|script_file| &script_file.declared_function_items)
+        {
+            is_listed_items[function_index] = true;
+        }
+        let mut later_file_items: Vec<Vec<(u32, usize)>> =
+            self.file_items.iter().map(|_| Vec::new()).collect();
+        for (function_index, &is_listed) in is_listed_items.iter().enumerate() {
+            if !is_listed
+                && let Some((file_index, declared_line)) = self.find_declared_spot(function_index)
+                && let Some(later_items) = later_file_items.get_mut(file_index)
+            {
+                later_items.push((declared_line, function_index));
+            }
+        }
+        let mut ordered_items = Vec::new();
+        for (script_file, mut later_items) in self.file_items.iter().zip(later_file_items) {
+            ordered_items.extend(
+                script_file
+                    .declared_function_items
+                    .iter()
+                    .map(|&(function_index, _)| function_index),
+            );
+            sort_by_order(&mut later_items, |&(declared_line, function_index)| {
+                u64::from(declared_line) << 32 | function_index as u64
+            });
+            ordered_items.extend(
+                later_items
+                    .into_iter()
+                    .map(|(_, function_index)| function_index),
+            );
+        }
+        ordered_items
+    }
+
     /// Which variables of a scope can lose their values: a function's, or
     /// the script's own.
     #[cfg_attr(nphp_runtime, allow(dead_code))]
@@ -798,6 +858,11 @@ pub struct UnsetScope {
     /// Whether the scope has labels, which `goto` reaches from places
     /// where fewer variables have a value.
     pub has_labels: bool,
+    /// The variables of the script's own scope `unset($GLOBALS['name'])`
+    /// names, in any scope: no place in the code surely has them set.
+    pub outside_slots: BTreeSet<usize>,
+    /// Whether `unset($GLOBALS[<value>])` can name any of them.
+    pub reaches_outside: bool,
     /// Whether the scope changes an array or a string where it is: writes
     /// or takes out an element, moves an array's pointer, or `.=`. That
     /// copies one that something else holds too, so in such a scope what a
@@ -806,6 +871,11 @@ pub struct UnsetScope {
 }
 
 impl UnsetScope {
+    /// Whether the code of a function can take the variable's value away.
+    pub fn is_reached_outside(&self, variable_slot: usize) -> bool {
+        self.reaches_outside || self.outside_slots.contains(&variable_slot)
+    }
+
     /// Whether what calls hold must go when they end: also when code that
     /// arrives while the scope runs may change its variables.
     pub fn may_change_in_place(&self) -> bool {
@@ -1061,6 +1131,33 @@ pub enum ScriptExpression {
     /// text, in the scope that runs; stops the script if it has no value.
     VariableByName {
         name_value: Box<ScriptExpression>,
+        line_number: u32,
+    },
+    /// The name in `$GLOBALS[<name>]`, as the name of a
+    /// [`ScriptExpression::VariableByName`] and of the others by name: the
+    /// variable is the script's own, whatever scope runs. `global_index`:
+    /// its place in [`ScriptProgram::global_slot_items`], when the name is
+    /// written in the script.
+    GlobalName {
+        name_value: Box<ScriptExpression>,
+        global_index: Option<usize>,
+    },
+    /// `$GLOBALS`: a copy of the script's own variables, as an array by
+    /// their names.
+    ListGlobals {
+        line_number: u32,
+    },
+    /// `compact(...)`, `extract(...)` or `get_defined_vars()`: works on
+    /// the variables of the scope that runs.
+    UseScope {
+        scope_use: ScopeUse,
+        argument_items: Vec<ScriptExpression>,
+        line_number: u32,
+    },
+    /// `compact('first', 'second')` with only names written in the script:
+    /// each with the slot of its variable.
+    CompactNames {
+        name_items: Vec<(String, usize)>,
         line_number: u32,
     },
     /// `$$name = <value>` or `${<name>} = <value>`: the name is worked

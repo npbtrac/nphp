@@ -22,8 +22,7 @@
 
 pub use crate::native_layout::TEXT_HEADER_SIZE;
 use crate::native_layout::{
-    HEAP_BLOCKS_SIZE, HEAP_CLASS_COUNT, MAX_TEXT_TOTAL, STATIC_COUNT, TEXT_LENGTH_OFFSET,
-    TEXT_SIZE_OFFSET,
+    HEAP_LISTS_SIZE, MAX_TEXT_TOTAL, STATIC_COUNT, TEXT_LENGTH_OFFSET, TEXT_SIZE_OFFSET,
 };
 
 /// The header of a string's block; its bytes follow.
@@ -53,7 +52,7 @@ const EXACT_CLASS_SIZE: u64 = 128;
 pub const LARGEST_KEPT_SIZE: u64 = 64;
 /// The largest block with a list of its own: 1 MiB.
 pub const LARGEST_CLASS_SIZE: u64 = 1 << 20;
-const CLASS_COUNT: usize = HEAP_CLASS_COUNT;
+const CLASS_COUNT: usize = find_class(LARGEST_CLASS_SIZE) + 1;
 /// The smallest block whose memory is given back to Linux when what it
 /// holds grows out of it ([`extend_block`]): the block stays in its
 /// list, with no memory behind its whole pages until it is used again.
@@ -61,8 +60,8 @@ const SMALLEST_RETURNED_SIZE: u64 = 64 * 1024;
 /// The memory asked from Linux at a time for the small blocks.
 const PIECE_SIZE: u64 = 1 << 20;
 
-// The size of its field of the program's memory (`HEAP_BLOCKS_FIELD`).
-const _: () = assert!(core::mem::size_of::<HeapState>() == HEAP_BLOCKS_SIZE as usize);
+// The size of its field of the program's memory (`HEAP_STATE_FIELD`).
+const _: () = assert!(core::mem::size_of::<HeapState>() == HEAP_LISTS_SIZE as usize);
 
 /// What the heap knows. All zeros is an empty heap, so a compiled
 /// program's memory needs no setting up.
@@ -952,6 +951,26 @@ mod text_heap_tests {
                 let least_size = find_class_size(class_index - 1) + 1;
                 assert!(class_size * 4 <= least_size * 5, "{class_size}");
             }
+        }
+        for (needed_size, given_size) in [
+            (1, 8),
+            (24, 24),
+            (25, 32),
+            (128, 128),
+            (129, 160),
+            (161, 192),
+            (256, 256),
+            (257, 320),
+            (513, 640),
+            (LARGEST_CLASS_SIZE - 1, LARGEST_CLASS_SIZE),
+        ] {
+            assert_eq!(find_given_size(needed_size), given_size, "{needed_size}");
+        }
+        // Each size holds what it is for, and the one before doesn't.
+        for needed_size in 1..=LARGEST_CLASS_SIZE {
+            let class_index = find_class(needed_size);
+            assert!(find_class_size(class_index) >= needed_size);
+            assert!(class_index == 0 || find_class_size(class_index - 1) < needed_size);
         }
     }
 }

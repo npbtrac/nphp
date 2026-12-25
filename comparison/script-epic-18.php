@@ -1,9 +1,9 @@
 <?php
 // Everything epic 18 has built, in 1,000,000 turns, which are 10,000 passes
 // of a foreach over a list of 100 values: arrays made, read and changed by
-// their keys, and gone through. Every value comes from rand(), so no
-// turn can use what another worked out. Totals that must be the same are
-// counted in two ways and printed in pairs.
+// their keys, gone through, and made of variables by their names. Every
+// value comes from rand(), so no turn can use what another worked out.
+// Totals that must be the same are counted in two ways and printed in pairs.
 const SIZE_LISTS = [[], [7], [7, 'eight' => 8]];
 $literal_total = 0;
 $literal_check = 0;
@@ -27,6 +27,10 @@ $walk_total = 0;
 $walk_check = 0;
 $apart_total = 0;
 $apart_check = 0;
+$names_total = 0;
+$names_check = 0;
+$global_total = 0;
+$global_check = 0;
 $turn_count = 0;
 $turn_index = 0;
 for ($pass_index = 0; $pass_index < 10000; $pass_index++) {
@@ -129,6 +133,28 @@ for ($pass_index = 0; $pass_index < 10000; $pass_index++) {
         $apart_check += $first_number + $second_number + 5;
         $turn_index = $pass_index * 100 + $turn_place + 1;
     }
+
+    // Once a pass: variables put in an array by their names and taken out
+    // of one again, and a total a function keeps in $GLOBALS.
+    $pass_number = rand(1, 1000);
+    $packed_items = pack_values($pass_number, 'p' . $pass_number);
+    $names_total += unpack_values($packed_items);
+    $names_check += $pass_number + 3;
+    $global_check += add_global($pass_number);
+}
+
+function pack_values($pass_number, $pass_label) {
+    return compact('pass_number', 'pass_label');
+}
+
+function unpack_values($packed_items) {
+    $taken_count = extract($packed_items);
+    return $taken_count + $pass_number + ($pass_label === 'p' . $pass_number);
+}
+
+function add_global($added_number) {
+    $GLOBALS['global_total'] += $added_number;
+    return $added_number;
 }
 
 function change_copy($given_list, $place_number, $new_number) {
@@ -158,4 +184,6 @@ echo $size_total, ' ', $size_check, "\n";
 echo $copy_total, ' ', $copy_check, "\n";
 echo $walk_total, ' ', $walk_check, "\n";
 echo $apart_total, ' ', $apart_check, "\n";
+echo $names_total, ' ', $names_check, "\n";
+echo $global_total, ' ', $global_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";

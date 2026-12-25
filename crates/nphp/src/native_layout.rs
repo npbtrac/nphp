@@ -84,52 +84,52 @@ pub const ROOT_LENGTH_ADDRESS: u64 = DATA_ADDRESS + ROOT_LENGTH_FIELD as u64;
 pub const RETURN_CELL_FIELD: u32 = 104;
 pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 
-/// The fields of the heap and of what the runtime keeps beside it, at
-/// this offset of the program's memory. Its first 152 bytes were the
-/// heap's state until improvement 18.3: [`LAST_MISS_FIELD`] is there now,
-/// and 120 bytes are used for nothing.
+/// The strings' heap state ([`crate::text_heap::HeapState`]), at this
+/// offset of the program's memory, and what the runtime keeps after it.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = 5888;
-/// The heap state's address ([`crate::text_heap::HeapState`], at
-/// [`HEAP_BLOCKS_FIELD`]), which the runtime uses directly.
-pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_BLOCKS_FIELD as u64;
+pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 5264;
+/// The state itself: the lists of freed blocks, and three numbers. Other
+/// fields of the program follow it.
+pub const HEAP_LISTS_SIZE: u32 = 568;
+/// The heap state's address, which the runtime uses directly.
+pub const HEAP_STATE_ADDRESS: u64 = DATA_ADDRESS + HEAP_STATE_FIELD as u64;
 /// The address of the block of the settings the script changed
 /// (`runtime/program_settings.rs`), 0 until `ini_set` changes one (epic
-/// 16, story 4); in the heap state's 512 bytes, after the state itself.
-pub const SETTINGS_STATE_FIELD: u32 = HEAP_STATE_FIELD + 152;
+/// 16, story 4); after the heap's state.
+pub const SETTINGS_STATE_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE;
 pub const SETTINGS_STATE_ADDRESS: u64 = DATA_ADDRESS + SETTINGS_STATE_FIELD as u64;
 /// The address of the block of the error handler and the functions for
 /// the end of the script (`runtime/error_handlers.rs`), 0 until a
-/// function sets one (epic 16, story 3); in the heap state's 512 bytes,
-/// after the state itself.
-pub const HANDLER_STATE_FIELD: u32 = HEAP_STATE_FIELD + 160;
+/// function sets one (epic 16, story 3); after the
+/// heap's state.
+pub const HANDLER_STATE_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 8;
 pub const HANDLER_STATE_ADDRESS: u64 = DATA_ADDRESS + HANDLER_STATE_FIELD as u64;
 /// The address of the program's routine that calls a function by its
 /// number for the runtime, a C function (number, the first of the
 /// values' cells, how many, the record of the place the call shows, the
 /// frame it is made from): 0 in a program that calls nothing by name.
-pub const HANDLER_CALL_FIELD: u32 = HEAP_STATE_FIELD + 168;
+pub const HANDLER_CALL_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 16;
 pub const HANDLER_CALL_ADDRESS: u64 = DATA_ADDRESS + HANDLER_CALL_FIELD as u64;
 const _: () = assert!(HANDLER_CALL_FIELD + 8 <= SCRATCH_FIELD);
 /// How PHP's messages are shown (`display_errors`, `log_errors`), as
 /// [`crate::php_messages::ShowRule::create_field_value`] keeps it: zeros
 /// say PHP's built-in rule.
-pub const SHOW_RULE_FIELD: u32 = HEAP_STATE_FIELD + 176;
+pub const SHOW_RULE_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 24;
 pub const SHOW_RULE_ADDRESS: u64 = DATA_ADDRESS + SHOW_RULE_FIELD as u64;
 /// The address of the settings the program was compiled with, in its
 /// constant data: their length (8 bytes), then their records
 /// ([`crate::php_settings::SettingsBlock`]); 0 for PHP's built-in ones.
-pub const SETTINGS_BLOCK_FIELD: u32 = HEAP_STATE_FIELD + 184;
+pub const SETTINGS_BLOCK_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 32;
 pub const SETTINGS_BLOCK_ADDRESS: u64 = DATA_ADDRESS + SETTINGS_BLOCK_FIELD as u64;
 const _: () = assert!(SETTINGS_BLOCK_FIELD + 8 <= SCRATCH_FIELD);
 
 /// Room for a number's text, which the runtime writes when a number is
-/// printed (in the heap state's 512 bytes, after the state itself).
-pub const SCRATCH_FIELD: u32 = HEAP_STATE_FIELD + 192;
+/// printed (after the heap's state).
+pub const SCRATCH_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 40;
 pub const SCRATCH_SIZE: u32 = 64;
 pub const SCRATCH_ADDRESS: u64 = DATA_ADDRESS + SCRATCH_FIELD as u64;
 /// Where the runtime writes the message of an operation that fails.
-pub const MESSAGE_FIELD: u32 = HEAP_STATE_FIELD + 256;
+pub const MESSAGE_FIELD: u32 = HEAP_STATE_FIELD + HEAP_LISTS_SIZE + 104;
 pub const MESSAGE_SIZE: u32 = 224;
 pub const MESSAGE_ADDRESS: u64 = DATA_ADDRESS + MESSAGE_FIELD as u64;
 /// The memory limit (epic 16, story 5), in bytes, kept xor
@@ -219,20 +219,12 @@ const _: () = assert!(
     RECENT_PLACES_FIELD + 8 * RECENT_PLACE_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
 );
 const _: () = assert!(RECENT_PLACES_FIELD.is_multiple_of(8));
-/// The heap's state (`text_heap.rs`): a list of freed blocks for each of
-/// its [`HEAP_CLASS_COUNT`] sizes (the address of the first block of
-/// each, 0 for none), then three numbers of 8 bytes. All zeros is an
-/// empty heap.
-pub const HEAP_BLOCKS_FIELD: u32 = RECENT_PLACES_FIELD + 8 * RECENT_PLACE_COUNT as u32;
-pub const HEAP_CLASS_COUNT: usize = 68;
-pub const HEAP_BLOCKS_SIZE: u32 = 8 * HEAP_CLASS_COUNT as u32 + 24;
-const _: () = assert!(HEAP_BLOCKS_FIELD + HEAP_BLOCKS_SIZE <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () =
     assert!(KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The routine of the piece for `eval` that finds a parameter of a
 /// function code from `eval` declared, by its name (epic 19): 0 until
 /// that piece starts.
-pub const EVAL_PARAMETER_FIELD: u32 = HEAP_BLOCKS_FIELD + HEAP_BLOCKS_SIZE;
+pub const EVAL_PARAMETER_FIELD: u32 = RECENT_PLACES_FIELD + 8 * RECENT_PLACE_COUNT as u32;
 pub const EVAL_PARAMETER_ADDRESS: u64 = DATA_ADDRESS + EVAL_PARAMETER_FIELD as u64;
 const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The routine of the piece for `eval` that says where a function code
@@ -247,21 +239,56 @@ const _: () = assert!(EVAL_PLACE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
 pub const CALL_RULE_FIELD: u32 = EVAL_PLACE_FIELD + 8;
 pub const CALL_RULE_ADDRESS: u64 = DATA_ADDRESS + CALL_RULE_FIELD as u64;
 const _: () = assert!(CALL_RULE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
-/// The last string key a large table was found not to have
-/// (`array_blocks.rs`, `LastMiss`, since improvement 18.3).
-pub const LAST_MISS_FIELD: u32 = HEAP_STATE_FIELD;
-pub const LAST_MISS_SIZE: u32 = 32;
-pub const LAST_MISS_ADDRESS: u64 = DATA_ADDRESS + LAST_MISS_FIELD as u64;
+const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// Added to the number of a use of a scope (`nphp_use_scope`) in a file
+/// with `declare(strict_types=1)`.
+pub const STRICT_SCOPE_USE: u64 = 0x100;
+/// The script's own scope (epic 18, story 6): the address of its first
+/// variable and of its table of names, 0 in a program that finds none of
+/// its variables by name; then whether a function of the program can reach
+/// them through `$GLOBALS`, or run code that arrives, which can (not 0).
+pub const GLOBAL_BASE_FIELD: u32 = CALL_RULE_FIELD + 8;
+pub const GLOBAL_TABLE_FIELD: u32 = CALL_RULE_FIELD + 16;
+pub const GLOBAL_USE_FIELD: u32 = CALL_RULE_FIELD + 24;
+pub const GLOBAL_BASE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_BASE_FIELD as u64;
+pub const GLOBAL_TABLE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_TABLE_FIELD as u64;
+pub const GLOBAL_USE_ADDRESS: u64 = DATA_ADDRESS + GLOBAL_USE_FIELD as u64;
+/// How many files were included: each file's mark is the number it was,
+/// for `get_included_files`.
+pub const INCLUDE_COUNT_FIELD: u32 = CALL_RULE_FIELD + 32;
+pub const INCLUDE_COUNT_ADDRESS: u64 = DATA_ADDRESS + INCLUDE_COUNT_FIELD as u64;
+/// The addresses of the table of the files the program carries and of
+/// their marks, 8 bytes each (`runtime/included_files.rs`).
+pub const INCLUDE_TABLE_FIELD: u32 = CALL_RULE_FIELD + 40;
+pub const INCLUDE_MARKS_FIELD: u32 = CALL_RULE_FIELD + 48;
+pub const INCLUDE_TABLE_ADDRESS: u64 = DATA_ADDRESS + INCLUDE_TABLE_FIELD as u64;
+pub const INCLUDE_MARKS_ADDRESS: u64 = DATA_ADDRESS + INCLUDE_MARKS_FIELD as u64;
+/// The routine of the piece for `eval` that adds the functions code that
+/// arrived declared, or the files it included, to a list; 0 until the
+/// first `eval`.
+pub const EVAL_LIST_FIELD: u32 = CALL_RULE_FIELD + 56;
+pub const EVAL_LIST_ADDRESS: u64 = DATA_ADDRESS + EVAL_LIST_FIELD as u64;
+const _: () = assert!(EVAL_LIST_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The list `get_included_files` gave last (`runtime/included_files.rs`):
+/// the address of its array, 0 for none, then how many files were
+/// included when it was made, 8 bytes each.
+pub const FILE_LIST_FIELD: u32 = CALL_RULE_FIELD + 64;
+pub const FILE_LIST_ADDRESS: u64 = DATA_ADDRESS + FILE_LIST_FIELD as u64;
 /// The strings of the short keys read last (`key_texts.rs`, `KeptKey`,
 /// since improvement 18.3), 16 bytes for each.
-pub const KEPT_KEYS_FIELD: u32 = CALL_RULE_FIELD + 8;
+pub const KEPT_KEYS_FIELD: u32 = FILE_LIST_FIELD + 16;
 pub const KEPT_KEYS_SIZE: u32 = 256;
 pub const KEPT_KEYS_ADDRESS: u64 = DATA_ADDRESS + KEPT_KEYS_FIELD as u64;
-const _: () = assert!(KEPT_KEYS_FIELD + KEPT_KEYS_SIZE <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
-/// The fields arrays, the heap and the piece for `eval` have here, each
-/// with its size, in the order they are in: none may be where another is.
-const LAST_FIELD_ITEMS: [(u32, u32); 13] = [
-    (LAST_MISS_FIELD, LAST_MISS_SIZE),
+/// The last string key a table was found not to have (`array_blocks.rs`,
+/// `LastMiss`, since improvement 18.3).
+pub const LAST_MISS_FIELD: u32 = KEPT_KEYS_FIELD + KEPT_KEYS_SIZE;
+pub const LAST_MISS_SIZE: u32 = 32;
+pub const LAST_MISS_ADDRESS: u64 = DATA_ADDRESS + LAST_MISS_FIELD as u64;
+/// The fields of the heap, of arrays, of scopes and of the piece for
+/// `eval`, each with its size, in the order they are in: none may be where
+/// another is, and the last ends where the fields here do.
+const LAST_FIELD_ITEMS: [(u32, u32); 20] = [
+    (HEAP_STATE_FIELD, HEAP_LISTS_SIZE),
     (SETTINGS_STATE_FIELD, 8),
     (NAME_SHAPE_FIELD, 8),
     (HASH_SEED_FIELD, 16),
@@ -269,10 +296,17 @@ const LAST_FIELD_ITEMS: [(u32, u32); 13] = [
     (CHECKED_BYTES_FIELD, 8),
     (KEPT_BLOCKS_FIELD, 8 * KEPT_BLOCK_COUNT as u32),
     (RECENT_PLACES_FIELD, 8 * RECENT_PLACE_COUNT as u32),
-    (HEAP_BLOCKS_FIELD, HEAP_BLOCKS_SIZE),
     (EVAL_PARAMETER_FIELD, 8),
     (EVAL_PLACE_FIELD, 8),
     (CALL_RULE_FIELD, 8),
+    (GLOBAL_BASE_FIELD, 8),
+    (GLOBAL_TABLE_FIELD, 8),
+    (GLOBAL_USE_FIELD, 8),
+    (INCLUDE_COUNT_FIELD, 8),
+    (INCLUDE_TABLE_FIELD, 8),
+    (INCLUDE_MARKS_FIELD, 8),
+    (EVAL_LIST_FIELD, 8),
+    (FILE_LIST_FIELD, 16),
     (KEPT_KEYS_FIELD, KEPT_KEYS_SIZE),
 ];
 const _: () = {
@@ -282,8 +316,10 @@ const _: () = {
         assert!(last_field + last_size <= LAST_FIELD_ITEMS[field_index].0);
         field_index += 1;
     }
+    let (last_field, last_size) = LAST_FIELD_ITEMS[LAST_FIELD_ITEMS.len() - 1];
+    assert!(last_field + last_size <= LAST_MISS_FIELD);
+    assert!(LAST_MISS_FIELD + LAST_MISS_SIZE == HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 };
-const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 pub const EXIT_STATUS_ADDRESS: u64 = DATA_ADDRESS + EXIT_STATUS_FIELD as u64;

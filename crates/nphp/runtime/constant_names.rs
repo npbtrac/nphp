@@ -12,6 +12,8 @@
 //! The messages are those of interpreter mode: both write them with
 //! `value_rules.rs`.
 
+use crate::array_blocks::{ArrayFailure, ArrayValue};
+use crate::array_items::ItemValue;
 use crate::function_names::write_function_failure;
 use crate::name_lists;
 use crate::native_layout::{FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG};
@@ -22,7 +24,7 @@ use crate::value_rules::{
     ConstantKind, FunctionFailure, MAX_CONSTANTS, NamedConstant, OperationFailure, ValueBuffer,
     NameFilter, ValueView, find_named_constant, find_sorted_line,
 };
-use crate::variable_names::{StoreFailure, find_stored_cell, make_stored_cell};
+use crate::variable_names::{StoreFailure, find_stored_cell, make_stored_cell, visit_ordered_cells};
 
 /// Says at once that most names are none of PHP's constants.
 static PHP_NAME_FILTER: NameFilter = NameFilter::create_filter(name_lists::CONSTANT_NAMES);
@@ -116,6 +118,31 @@ pub(crate) unsafe fn define_constant(
         }
         Err(StoreFailure::NoMemory) => write_failure(crate::script_memory::find_text_failure()),
     }
+}
+
+/// Adds the constants the script made to an array, by name, in the order
+/// they were made.
+///
+/// # Safety
+/// `store_cell` is the program's cell for its constants.
+pub(crate) unsafe fn add_own_constants(
+    own_array: &mut ArrayValue,
+    store_cell: *mut ValueCell,
+) -> Result<(), ArrayFailure> {
+    let mut add_result = Ok(());
+    // Safety: the caller's promise; a constant has a value.
+    let is_listed = unsafe {
+        visit_ordered_cells(store_cell, |constant_name, constant_cell| {
+            if add_result.is_ok() {
+                add_result = crate::scope_rules::add_named_item(
+                    own_array,
+                    constant_name,
+                    ItemValue::copy_from(constant_cell),
+                );
+            }
+        })
+    };
+    if is_listed { add_result } else { Err(ArrayFailure::MemoryShortage) }
 }
 
 /// The longest name [`nphp_read_constant_named`] puts together on the

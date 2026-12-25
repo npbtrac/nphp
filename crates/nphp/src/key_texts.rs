@@ -83,6 +83,25 @@ impl KeyText {
         }
     }
 
+    /// [`Self::create_text`] of strings joined.
+    #[cfg(nphp_runtime)]
+    #[allow(dead_code)]
+    pub fn create_joined<const PART_COUNT: usize>(
+        text_parts: [&[u8]; PART_COUNT],
+    ) -> Option<KeyText> {
+        let mut key_bytes = [0; MOST_PACKED_KEY];
+        let mut key_length = 0;
+        for text_part in text_parts {
+            let part_end = key_length + text_part.len();
+            let Some(key_part) = key_bytes.get_mut(key_length..part_end) else {
+                return KeyBlock::join_bytes(text_parts).map(KeyText::keep_block);
+            };
+            key_part.copy_from_slice(text_part);
+            key_length = part_end;
+        }
+        KeyText::create_text(&key_bytes[..key_length])
+    }
+
     /// The packed key of a word a table has.
     #[allow(dead_code)]
     #[inline(always)]
@@ -133,6 +152,26 @@ impl KeyText {
     #[inline(always)]
     pub fn read_word(&self) -> u64 {
         self.0
+    }
+
+    /// The word, when it always stands for the very same string: a packed
+    /// key is its string, and a string written in the program stays where
+    /// it is. `None` for any other, whose address another may have later.
+    #[cfg(nphp_runtime)]
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn find_lasting_word(&self) -> Option<u64> {
+        self.find_block()
+            .is_none_or(KeyBlock::is_static)
+            .then_some(self.0)
+    }
+
+    /// Whether other arrays may have this very key: a packed one, or a
+    /// string that more than one place uses, as one written in the script.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn is_shared_key(&self) -> bool {
+        self.find_block().is_none_or(KeyBlock::is_shared_block)
     }
 
     /// The key's string, when it has a block.
@@ -235,6 +274,12 @@ fn read_block_word(key_block: &KeyBlock) -> u64 {
     const _: () = assert!(size_of::<KeyBlock>() == 8 && align_of::<KeyBlock>() == 8);
     // Safety: a string of either mode is one address, 8 bytes.
     unsafe { core::mem::transmute_copy::<KeyBlock, u64>(key_block) }
+}
+
+impl AsRef<[u8]> for KeyText {
+    fn as_ref(&self) -> &[u8] {
+        self.find_bytes()
+    }
 }
 
 impl Clone for KeyText {

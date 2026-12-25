@@ -7,7 +7,7 @@
 /// The largest piece kept in lists, in bytes.
 pub const LARGEST_SMALL_SIZE: usize = 512;
 /// Sizes are whole numbers of these, and so are addresses.
-pub const SMALL_STEP_SIZE: usize = 16;
+pub const SMALL_STEP_SIZE: usize = 8;
 const LIST_COUNT: usize = LARGEST_SMALL_SIZE / SMALL_STEP_SIZE;
 
 /// Whether memory of this size and alignment is kept in lists.
@@ -40,15 +40,15 @@ impl SmallBlocks {
         spare_size: 0,
     };
 
-    /// A piece of `byte_count` bytes, on 16 bytes; null when there is none
+    /// A piece of `byte_count` bytes, on 8 bytes; null when there is none
     /// to give: a larger one must be added first.
     #[inline(always)]
     pub fn take_block(&mut self, byte_count: usize) -> *mut u8 {
         let list_index = find_small_list(byte_count);
         let free_block = self.free_items[list_index];
         if !free_block.is_null() {
-            // Safety: a piece in a list is free, at least 16 bytes long and
-            // on 16 bytes, and its first 8 bytes are the next one's
+            // Safety: a piece in a list is free, at least 8 bytes long and
+            // on 8 bytes, and its first 8 bytes are the next one's
             // address, which `give_block` wrote.
             self.free_items[list_index] = unsafe { *(free_block as *const *mut u8) };
             return free_block;
@@ -73,7 +73,7 @@ impl SmallBlocks {
     #[inline(always)]
     pub unsafe fn give_block(&mut self, small_block: *mut u8, byte_count: usize) {
         let list_index = find_small_list(byte_count);
-        // Safety: the piece is free, at least 16 bytes long and on 16
+        // Safety: the piece is free, at least 8 bytes long and on 8
         // bytes.
         unsafe { *(small_block as *mut *mut u8) = self.free_items[list_index] };
         self.free_items[list_index] = small_block;
@@ -83,7 +83,7 @@ impl SmallBlocks {
     /// goes to a list.
     ///
     /// # Safety
-    /// The piece is memory nothing else uses, on 16 bytes, for as long as
+    /// The piece is memory nothing else uses, on 8 bytes, for as long as
     /// the lists and what they give are used.
     pub unsafe fn add_piece(&mut self, piece_start: *mut u8, piece_size: usize) {
         let left_size = self.spare_size / SMALL_STEP_SIZE * SMALL_STEP_SIZE;
@@ -102,7 +102,7 @@ impl SmallBlocks {
 mod small_blocks_tests {
     use super::{LARGEST_SMALL_SIZE, SmallBlocks, is_small_size};
 
-    /// Pieces don't overlap, are on 16 bytes, and a freed one is given
+    /// Pieces don't overlap, are on 8 bytes, and a freed one is given
     /// again for its size.
     #[test]
     fn gives_freed_blocks_again() {
@@ -114,7 +114,7 @@ mod small_blocks_tests {
         let mut given_items: Vec<(usize, usize)> = Vec::new();
         for byte_count in (1..=LARGEST_SMALL_SIZE).step_by(7) {
             let small_block = small_blocks.take_block(byte_count) as usize;
-            assert!(small_block != 0 && small_block.is_multiple_of(16));
+            assert!(small_block != 0 && small_block.is_multiple_of(8));
             assert!(given_items.iter().all(|&(other_block, other_size)| {
                 small_block + byte_count <= other_block || other_block + other_size <= small_block
             }));
@@ -127,6 +127,6 @@ mod small_blocks_tests {
         for &(small_block, byte_count) in given_items.iter().rev() {
             assert_eq!(small_blocks.take_block(byte_count) as usize, small_block);
         }
-        assert!(is_small_size(512, 16) && !is_small_size(513, 8) && !is_small_size(8, 32));
+        assert!(is_small_size(512, 8) && !is_small_size(513, 8) && !is_small_size(8, 16));
     }
 }

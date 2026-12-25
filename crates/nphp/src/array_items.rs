@@ -123,6 +123,12 @@ impl ScriptValue {
         matches!(self, ScriptValue::NoValue)
     }
 
+    /// Whether it has no value, or `null`: what `isset` says no to.
+    #[inline(always)]
+    pub fn is_missing(&self) -> bool {
+        matches!(self, ScriptValue::NoValue | ScriptValue::NullValue)
+    }
+
     /// Whether it is a string or an array.
     #[inline(always)]
     pub fn is_block(&self) -> bool {

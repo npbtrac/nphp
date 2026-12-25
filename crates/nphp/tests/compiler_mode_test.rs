@@ -994,6 +994,11 @@ fn keep_small_program() {
         // a table's own removal of a string key and search past its 32
         // recent places (0.5 KB; 235.7 KB in all), of which this
         // script runs none.
+        // Story 6 adds `$GLOBALS` by key and the list of the included
+        // files kept for the next call, and epic 19, story 2 the types'
+        // messages (8 KB); each way to write a message no longer has a
+        // copy of the code that gives it more memory, which takes 12 KB
+        // away. With all of these and improvement 18.3 it is 225.9 KB.
         program_bytes.len() < 236 * 1024,
         "the file is {} bytes",
         program_bytes.len()
@@ -1040,12 +1045,15 @@ fn keep_small_program() {
         // the rounds before it, then 2.8 KB; 374.4 KB in all): address
         // space again, of pages this script never reads. Epic 18, story
         // 4 adds its code named above (377.4 KB in all), the same way,
-        // and so does story 5 (5 KB; 382.4 KB in all). Improvement 18.3
-        // adds its code named above (0.5 KB) and, in the program's
-        // fixed memory, the heap's 68 lists of free blocks where it had
-        // 16 and the 32 recent places of large tables (0.7 KB;
-        // 383.6 KB in all).
-        memory_total < 384 * 1024,
+        // and so does story 5 (5 KB; 382.4 KB in all). Story 6 adds
+        // its code named above and 416 bytes of the program's own
+        // state, for the variables found by a name and the list of
+        // the included files, and the copies it no longer has take
+        // more away (376.6 KB in all).
+        // Improvement 18.3 adds its code named above and, in the fixed
+        // memory, the 32 recent places of large tables, the strings of
+        // short keys and the last missed key (0.5 KB; 373.1 KB in all).
+        memory_total < 383 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

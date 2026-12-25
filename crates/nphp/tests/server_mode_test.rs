@@ -23,10 +23,21 @@ const CGI_OK_HEAD: &str = "Status: 200 OK\r\nContent-Type: text/html; charset=UT
 struct RunningServer {
     server_process: Child,
     server_port: u16,
+    /// What the server writes of its own errors.
+    error_path: PathBuf,
 }
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
+        // Why a test fails is often what its server says of its own end.
+        if std::thread::panicking() {
+            eprintln!(
+                "the server on {}: {:?}; it wrote: {}",
+                self.server_port,
+                self.server_process.try_wait(),
+                std::fs::read_to_string(&self.error_path).unwrap_or_default()
+            );
+        }
         // SIGTERM first, so a web server stops its own children.
         let _ = Command::new("kill")
             .arg(self.server_process.id().to_string())
@@ -74,12 +85,13 @@ fn copy_web_script(test_name: &str) -> PathBuf {
 /// A free port no other test of this run takes: tests run at the same
 /// time, so each takes the next one from a counter. The ports are below
 /// Linux's ephemeral ones (32768 and up by default), so a client socket
-/// of another test never takes one before its server listens on it.
+/// of another test never takes one before its server listens on it. Test
+/// programs that run side by side start 64 ports apart.
 fn find_free_port() -> u16 {
     static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
     let _ = NEXT_PORT.compare_exchange(
         0,
-        10_000 + (std::process::id() % 20_000) as u16,
+        10_000 + (std::process::id() % 340 * 64) as u16,
         Ordering::SeqCst,
         Ordering::SeqCst,
     );
@@ -111,38 +123,77 @@ fn compile_index(script_folder: &Path) -> PathBuf {
 }
 
 /// Starts the folder's server, in `serve_mode`, with `protocol_option`
-/// (`--http` or `--fastcgi`), and waits until it takes connections.
+/// (`--http` or `--fastcgi`), and waits until it takes connections. A
+/// server whose port another program took first is started again on the
+/// next one: the test would talk to that other program.
 fn start_server(
     script_folder: &Path,
     serve_mode: ServeMode,
     protocol_option: &str,
 ) -> RunningServer {
-    let server_port = find_free_port();
-    let address_text = format!("127.0.0.1:{server_port}");
-    let mut server_command = match serve_mode {
-        ServeMode::Interpreter => {
-            let mut server_command = Command::new(env!("CARGO_BIN_EXE_nphp"));
-            server_command
-                .env_remove("PHPRC")
-                .env_remove("PHP_INI_SCAN_DIR");
-            server_command.arg("serve").arg(script_folder);
-            server_command
+    let compiled_path = match serve_mode {
+        ServeMode::Interpreter => None,
+        ServeMode::Compiled => Some(compile_index(script_folder)),
+    };
+    let error_path = script_folder.with_extension("log");
+    for _ in 0..20 {
+        let server_port = find_free_port();
+        let mut server_command = match &compiled_path {
+            None => {
+                let mut server_command = Command::new(env!("CARGO_BIN_EXE_nphp"));
+                server_command
+                    .env_remove("PHPRC")
+                    .env_remove("PHP_INI_SCAN_DIR");
+                server_command.arg("serve").arg(script_folder);
+                server_command
+            }
+            Some(program_path) => Command::new(program_path),
+        };
+        let error_file = std::fs::File::create(&error_path).expect("a file for its errors");
+        let server_process = server_command
+            .args([protocol_option, &format!("127.0.0.1:{server_port}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(error_file)
+            .spawn()
+            .expect("the server starts");
+        let mut running_server = RunningServer {
+            server_process,
+            server_port,
+            error_path: error_path.clone(),
+        };
+        if wait_for_serving(&mut running_server) {
+            wait_for_port(server_port);
+            return running_server;
         }
-        ServeMode::Compiled => Command::new(compile_index(script_folder)),
-    };
-    let server_process = server_command
-        .args([protocol_option, &address_text])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the server starts");
-    let running_server = RunningServer {
-        server_process,
-        server_port,
-    };
-    wait_for_port(server_port);
-    running_server
+    }
+    panic!("no port is free");
+}
+
+/// Waits until the server says that it has its port: `false` when it
+/// ended because another program has it.
+fn wait_for_serving(running_server: &mut RunningServer) -> bool {
+    let start_time = Instant::now();
+    loop {
+        let has_ended = running_server
+            .server_process
+            .try_wait()
+            .expect("a process of the test's own")
+            .is_some();
+        let error_text = std::fs::read_to_string(&running_server.error_path).unwrap_or_default();
+        if error_text.contains("nphp: serving ") {
+            return true;
+        }
+        if has_ended {
+            assert!(error_text.contains("cannot serve on"), "{error_text}");
+            return false;
+        }
+        assert!(
+            start_time.elapsed() < Duration::from_secs(10),
+            "the server doesn't start: {error_text}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn wait_for_port(server_port: u16) {
@@ -348,6 +399,128 @@ fn answer_concurrent_requests() {
             thread_item.join().expect("every answer is right");
         }
     }
+}
+
+/// The script of [`give_back_shared_arrays`]: it copies, changes and drops
+/// the texts and arrays written in its code, which its workers share or
+/// prepared once, and prints a sum of what it saw.
+const SHARED_ARRAYS_TEXT: &str = r#"<?php
+$label_items = ['first' => 'alpha', 'second' => 'beta', 'inner' => [1, 2, ['deep' => 'gamma']]];
+$number_items = [3, 1, 4, 1, 5, 9, 2, 6];
+$long_text = 'a text that is written in the code, longer than a short one';
+function change_items($given_items, $turn_index)
+{
+    $given_items['inner'][2]['deep'] .= $turn_index;
+    $given_items[] = $given_items['inner'];
+    return $given_items;
+}
+$total_count = 0;
+for ($turn_index = 0; $turn_index < 20; $turn_index++) {
+    $copied_items = $label_items;
+    $changed_items = change_items($copied_items, $turn_index);
+    $copied_items = [...$number_items, $long_text];
+    $copied_items[0] += $turn_index;
+    $changed_text = $long_text;
+    $changed_text[0] = 'A';
+    $total_count += count($changed_items) + $copied_items[0] + count($copied_items);
+    if ($changed_text !== 'A text that is written in the code, longer than a short one'
+        || $label_items['inner'][2]['deep'] !== 'gamma' || $number_items[0] !== 3 || $long_text[0] !== 'a') {
+        echo 'changed';
+    }
+    extract($label_items);
+    $second = null;
+    unset($copied_items, $changed_items);
+}
+echo $total_count, $first, $label_items['second'], count($number_items), $long_text;
+"#;
+
+/// The most the system's allocator takes for the server's threads after
+/// the first 1,000 requests, in KiB: a few pages for each. Losing 80 bytes
+/// at each request is more.
+const THREAD_MEMORY: u64 = 512;
+
+/// 10,000 requests, 16 at a time, to a script that works on the texts and
+/// arrays written in its code: every answer is PHP's, and the server holds
+/// no more memory at the end than after the first 1,000: 5% more at most,
+/// and what the system's allocator keeps for each thread, which it takes
+/// once; 5% at most, with nothing for that, over the second half.
+#[test]
+fn give_back_shared_arrays() {
+    // What PHP 8.5 prints: 20 turns of 4 elements, 3 and the turn, 9
+    // elements.
+    let turn_total = 20 * (4 + 3 + 9) + 190;
+    let expected_body = format!(
+        "{turn_total}alphabeta8a text that is written in the code, longer than a short one"
+    );
+    for serve_mode in BOTH_MODES {
+        let script_folder = create_test_folder(&format!("shared-{serve_mode:?}"));
+        std::fs::write(script_folder.join("index.php"), SHARED_ARRAYS_TEXT).expect("a script");
+        let running_server = start_server(&script_folder, serve_mode, "--http");
+        let server_port = running_server.server_port;
+        let send_requests = |request_count: usize| {
+            std::thread::scope(|thread_scope| {
+                for _ in 0..16 {
+                    thread_scope.spawn(|| {
+                        for _ in 0..request_count / 16 {
+                            let answer_text = send_http_get(server_port, "/");
+                            let body_text = answer_text.split("\r\n\r\n").nth(1);
+                            assert_eq!(body_text, Some(expected_body.as_str()), "{serve_mode:?}");
+                        }
+                    });
+                }
+            });
+        };
+        let server_id = running_server.server_process.id();
+        send_requests(1_008);
+        let [first_memory, first_private] = read_held_memory(server_id);
+        send_requests(4_000);
+        let [middle_memory, middle_private] = read_held_memory(server_id);
+        send_requests(4_992);
+        let [last_memory, last_private] = read_held_memory(server_id);
+        assert!(first_memory > 0, "{serve_mode:?}: the server runs");
+        let memory_text = format!(
+            "{serve_mode:?}: {first_memory}, {middle_memory}, then {last_memory} KiB of its own; \
+             with the pages of its file that it alone has, {first_private}, {middle_private}, \
+             then {last_private} KiB"
+        );
+        assert!(
+            last_memory * 100 <= first_memory * 105 + 100 * THREAD_MEMORY,
+            "{memory_text}"
+        );
+        assert!(last_memory * 100 <= middle_memory * 105, "{memory_text}");
+    }
+}
+
+/// The memory a process holds now and that of the processes it started,
+/// in KiB: first what it asked for and wrote to (`Anonymous`), which is
+/// what a server that gives nothing back would grow by; then all that
+/// Linux counts as its alone (`Private_*`), for the message. The second
+/// has the pages of the server's own file too: in CI some 2,000 KiB of
+/// them came into its memory after the first 1,000 requests, though the
+/// server asked for none.
+fn read_held_memory(process_id: u32) -> [u64; 2] {
+    let started_items =
+        std::fs::read_to_string(format!("/proc/{process_id}/task/{process_id}/children"))
+            .unwrap_or_default();
+    // One that answered its request and ended meanwhile holds nothing.
+    let rollup_text =
+        std::fs::read_to_string(format!("/proc/{process_id}/smaps_rollup")).unwrap_or_default();
+    let sum_lines = |line_start: &str| -> u64 {
+        rollup_text
+            .lines()
+            .filter(|memory_line| memory_line.starts_with(line_start))
+            .filter_map(|memory_line| memory_line.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .sum()
+    };
+    let mut held_memory = [sum_lines("Anonymous:"), sum_lines("Private_")];
+    for started_id in started_items.split_whitespace() {
+        if let Ok(started_id) = started_id.parse() {
+            let [started_memory, started_private] = read_held_memory(started_id);
+            held_memory[0] += started_memory;
+            held_memory[1] += started_private;
+        }
+    }
+    held_memory
 }
 
 /// Silent clients, more than there are workers, hold no worker: a
@@ -824,6 +997,7 @@ fn serve_behind_nginx() {
         let mut nginx_server = RunningServer {
             server_process: nginx_process,
             server_port: web_port,
+            error_path: nginx_folder.join("error.log"),
         };
         wait_for_web_server(&mut nginx_server, &nginx_folder, "nginx");
         check_web_server_logged(web_port, "nginx", serve_mode, &nginx_folder);
@@ -900,6 +1074,7 @@ fn serve_behind_apache() {
         let mut apache_server = RunningServer {
             server_process: apache_process,
             server_port: web_port,
+            error_path: apache_folder.join("error.log"),
         };
         wait_for_web_server(&mut apache_server, &apache_folder, "Apache");
         check_web_server_logged(web_port, "Apache", serve_mode, &apache_folder);

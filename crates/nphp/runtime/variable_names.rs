@@ -25,14 +25,18 @@ use crate::value_cells::{
 };
 use crate::value_rules::{
     MAX_NAMED_VARIABLES, NameFailure, OperationFailure, ValueBuffer, check_special_name,
-    compare_name_bytes, find_filter_places, format_value, hash_name_bytes, is_same_name,
+    NAME_TABLE_ENTRY_SIZE, NAME_TABLE_HEADER_SIZE, SPECIAL_NAME_FLAG, find_index_place,
+    format_value,
+    hash_name_bytes, is_same_name,
 };
 
 /// The bytes before a name table's entries: how many, the hidden
-/// cell's slot, and the filter of its names (128 bits).
-const TABLE_HEADER_SIZE: usize = 24;
-/// A name table's entry: the name's offset and length, the slot.
-const TABLE_ENTRY_SIZE: usize = 12;
+/// cell's slot, then where its index is, the shift that gives a hash's
+/// place in it and the mask of its places.
+const TABLE_HEADER_SIZE: usize = NAME_TABLE_HEADER_SIZE;
+/// A name table's entry: the name's offset and length, the slot, and the
+/// highest half of the name's hash.
+const TABLE_ENTRY_SIZE: usize = NAME_TABLE_ENTRY_SIZE;
 /// The places of a new hash table; a power of two.
 const FIRST_CAPACITY: u64 = 8;
 
@@ -50,6 +54,8 @@ struct NameStore {
 /// A variable made by name. A place with no name block is free.
 #[repr(C)]
 struct StoredVariable {
+    /// The name's hash, but for its lowest [`ORDER_BITS`] bits: the
+    /// name's place in the order they were added.
     name_hash: u64,
     /// The name's bytes, in a string block the heap doesn't count
     /// (interpreter mode keeps names apart from strings too).
@@ -57,6 +63,10 @@ struct StoredVariable {
     value_cell: ValueCell,
 }
 
+/// A table has fewer names than these bits count.
+const ORDER_BITS: u32 = 21;
+const _: () = assert!(MAX_NAMED_VARIABLES < 1 << ORDER_BITS);
+const _: () = assert!(crate::value_rules::MAX_CONSTANTS < 1 << ORDER_BITS);
 const _: () = assert!(core::mem::size_of::<NameStore>() == 32);
 const _: () = assert!(core::mem::size_of::<StoredVariable>() == 32);
 
@@ -122,18 +132,38 @@ fn change_store_shape() {
     }
 }
 
+/// The 1 to 8 bytes of `name_bytes` as the low bytes of a word, the
+/// rest 0: two reads that may overlap, with nothing written to memory
+/// first (a copy into 8 bytes read back as a word waits for the copy's
+/// small writes, about 5 nanoseconds each time).
+#[inline(always)]
+fn read_short_word(name_bytes: &[u8]) -> u64 {
+    let name_length = name_bytes.len();
+    let first_byte = name_bytes.as_ptr();
+    // Safety: each read lies inside the 1 to 8 bytes of the slice.
+    unsafe {
+        if name_length >= 4 {
+            let low_half = u64::from((first_byte as *const u32).read_unaligned());
+            let high_half =
+                u64::from((first_byte.add(name_length - 4) as *const u32).read_unaligned());
+            low_half | high_half << ((name_length - 4) * 8)
+        } else if name_length >= 2 {
+            let low_half = u64::from((first_byte as *const u16).read_unaligned());
+            let high_half =
+                u64::from((first_byte.add(name_length - 2) as *const u16).read_unaligned());
+            low_half | high_half << ((name_length - 2) * 8)
+        } else {
+            u64::from(*first_byte)
+        }
+    }
+}
+
 /// The key of a name's bytes; `None` for an empty one or one past 16
 /// bytes, which no place keeps.
 fn create_site_key(name_bytes: &[u8]) -> Option<SiteKey> {
     let name_length = name_bytes.len();
     let (name_head, name_tail) = match name_length {
-        1..=8 => {
-            let mut head_bytes = [0u8; 8];
-            for (head_byte, &name_byte) in head_bytes.iter_mut().zip(name_bytes) {
-                *head_byte = name_byte;
-            }
-            (u64::from_le_bytes(head_bytes), 0)
-        }
+        1..=8 => (read_short_word(name_bytes), 0),
         9..=16 => (
             u64::from_le_bytes(name_bytes[..8].try_into().ok()?),
             u64::from_le_bytes(name_bytes[name_length - 8..].try_into().ok()?),
@@ -202,6 +232,49 @@ unsafe fn find_site_cell(
         .map(|site_entry| site_entry.found_cell as *mut ValueCell)
 }
 
+/// The cell `site_cache` kept for the whole number of `site_key`
+/// ([`create_number_key`]) in the frame at `frame_base`, if the shape is
+/// the same: a number has one entry it may be in
+/// ([`keep_number_cell`]), so nothing is searched.
+///
+/// # Safety
+/// `site_cache` is a place's cache in the program's memory.
+#[inline(always)]
+unsafe fn find_number_cell(
+    site_cache: *const NameSiteCache,
+    site_key: SiteKey,
+    frame_base: *mut ValueCell,
+) -> Option<*mut ValueCell> {
+    // Safety: as the caller promises.
+    let site_entry =
+        unsafe { &(*site_cache).entry_items[site_key.name_head as usize % SITE_ENTRY_COUNT] };
+    (site_entry.site_key == site_key
+        && site_entry.frame_base == frame_base as u64
+        && site_entry.store_shape == read_store_shape())
+    .then_some(site_entry.found_cell as *mut ValueCell)
+}
+
+/// Keeps the cell found for the whole number of `site_key`, in the entry
+/// [`find_number_cell`] looks at.
+///
+/// # Safety
+/// `site_cache` is a place's cache in the program's memory.
+unsafe fn keep_number_cell(
+    site_cache: *mut NameSiteCache,
+    site_key: SiteKey,
+    frame_base: *mut ValueCell,
+    found_cell: *mut ValueCell,
+) {
+    // Safety: as the caller promises.
+    let site_cache = unsafe { &mut *site_cache };
+    site_cache.entry_items[site_key.name_head as usize % SITE_ENTRY_COUNT] = SiteEntry {
+        site_key,
+        frame_base: frame_base as u64,
+        store_shape: read_store_shape(),
+        found_cell: found_cell as u64,
+    };
+}
+
 /// Keeps the cell found for `site_key`, in place of the oldest.
 ///
 /// # Safety
@@ -230,6 +303,10 @@ const QUIET_FLAG: u64 = 1;
 /// An array `$$name` reads is taken out of its variable, to be given back
 /// once it is changed.
 const TAKEN_FLAG: u64 = 2;
+
+/// The variable is the script's own, which `$GLOBALS[<name>]` names: its
+/// warning says so.
+const GLOBAL_FLAG: u64 = 4;
 
 /// Moves the array of the variable at `found_cell` to `target_cell`, or
 /// copies a value of another type.
@@ -336,7 +413,11 @@ unsafe fn read_by_name_slowly(
     if found_cell.is_null() || read_tag(found_cell) == UNSET_TAG {
         if read_flags & QUIET_FLAG == 0 {
             keep_message(E_WARNING, |message_writer| {
-                NameFailure::UnsetName(name_bytes).write_message(message_writer)
+                if read_flags & GLOBAL_FLAG != 0 {
+                    NameFailure::UnsetGlobal(name_bytes).write_message(message_writer)
+                } else {
+                    NameFailure::UnsetName(name_bytes).write_message(message_writer)
+                }
             });
         }
         // Safety: the target is the compiled code's cell; the name's bytes
@@ -395,7 +476,7 @@ pub unsafe extern "C" fn nphp_read_by_joined_name(
     // place's cache; a kept cell is one of the frame or of its table now.
     unsafe {
         if let Some(site_key) = create_number_key(right_cell)
-            && let Some(found_cell) = find_site_cell(site_cache, site_key, frame_base)
+            && let Some(found_cell) = find_number_cell(site_cache, site_key, frame_base)
             && read_tag(found_cell) != UNSET_TAG
         {
             copy_cell(target_cell, found_cell);
@@ -421,10 +502,87 @@ pub unsafe extern "C" fn nphp_read_by_joined_name(
 unsafe fn read_joined_slowly(
     target_cell: *mut ValueCell,
     right_cell: *const ValueCell,
+    frame_parts: (*mut ValueCell, *const u8),
+    left_parts: (*const u8, u64),
+    site_cache: *mut NameSiteCache,
+) -> u64 {
+    // Safety: the caller's promise.
+    let found_cell = unsafe { find_joined_cell(right_cell, frame_parts, left_parts, site_cache) };
+    if found_cell.is_null() {
+        return 1;
+    }
+    // Safety: both are cells with values.
+    unsafe { copy_cell(target_cell, found_cell) };
+    0
+}
+
+/// `${'<text>' . $right} += $added`, when the joined name and the sum are
+/// read nowhere else: the name is put together on the stack, with no
+/// string made, and the sum is written where the variable is. 0 when it
+/// was; 1, with nothing done, when the variable or what is added is no
+/// whole number, the sum is none, or [`nphp_read_by_joined_name`] would
+/// give 1: the join, the read, the addition and the write then run as
+/// written, with PHP's messages.
+///
+/// # Safety
+/// As [`nphp_read_by_joined_name`]; `added_cell` is a cell.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_add_by_joined_name(
+    added_cell: *const ValueCell,
+    right_cell: *const ValueCell,
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+    left_part: *const u64,
+    site_cache: *mut NameSiteCache,
+) -> u64 {
+    // Safety: the compiled code passes the cells and its place's cache; a
+    // kept cell is one of the frame or of its table now.
+    unsafe {
+        if read_tag(added_cell) != INTEGER_TAG {
+            return 1;
+        }
+        let kept_cell = match create_number_key(right_cell) {
+            Some(site_key) => find_number_cell(site_cache, site_key, frame_base),
+            None => None,
+        };
+        let found_cell = match kept_cell {
+            Some(kept_cell) => kept_cell,
+            // The left part's length, then its bytes, in constant data.
+            None => find_joined_cell(
+                right_cell,
+                (frame_base, name_table),
+                (left_part.add(1) as *const u8, *left_part),
+                site_cache,
+            ),
+        };
+        if found_cell.is_null() || read_tag(found_cell) != INTEGER_TAG {
+            return 1;
+        }
+        let held_number = (*found_cell).cell_payload as i64;
+        match held_number.checked_add((*added_cell).cell_payload as i64) {
+            Some(number_sum) => {
+                (*found_cell).cell_payload = number_sum as u64;
+                0
+            }
+            None => 1,
+        }
+    }
+}
+
+/// The cell of the variable `'<text>' . $right` names, kept for the
+/// number on the right; null when there is none with a value, the right
+/// side is not a whole number or a string, or the name doesn't fit.
+///
+/// # Safety
+/// As [`nphp_read_by_joined_name`]; `left_bytes` is `left_length` bytes
+/// of constant data.
+#[inline(never)]
+unsafe fn find_joined_cell(
+    right_cell: *const ValueCell,
     (frame_base, name_table): (*mut ValueCell, *const u8),
     (left_bytes, left_length): (*const u8, u64),
     site_cache: *mut NameSiteCache,
-) -> u64 {
+) -> *mut ValueCell {
     let mut value_buffer = ValueBuffer::default();
     let right_bytes = match read_tag(right_cell) {
         // Safety: the right cell has a value of that type.
@@ -432,12 +590,12 @@ unsafe fn read_joined_slowly(
             let notice_list = NoticeList::default();
             format_value(unsafe { view_cell(right_cell) }, &mut value_buffer, &notice_list)
         }
-        _ => return 1,
+        _ => return core::ptr::null_mut(),
     };
     let left_length = left_length as usize;
     let name_length = left_length + right_bytes.len();
     if name_length > JOINED_NAME_SIZE {
-        return 1;
+        return core::ptr::null_mut();
     }
     let mut name_buffer = [0u8; JOINED_NAME_SIZE];
     // Safety: the caller gives `left_length` bytes of constant data, and
@@ -452,7 +610,7 @@ unsafe fn read_joined_slowly(
     }
     let name_bytes = &name_buffer[..name_length];
     if check_special_name(name_bytes, false).is_err() {
-        return 1;
+        return core::ptr::null_mut();
     }
     let name_hash = hash_name(name_bytes);
     let found_cell = match find_hashed_slot(name_bytes, name_hash, name_table) {
@@ -467,15 +625,13 @@ unsafe fn read_joined_slowly(
         }
     };
     if found_cell.is_null() || read_tag(found_cell) == UNSET_TAG {
-        return 1;
+        return core::ptr::null_mut();
     }
     if let Some(site_key) = create_number_key(right_cell) {
         // Safety: as in [`read_by_name_slowly`].
-        unsafe { keep_site_cell(site_cache, site_key, frame_base, found_cell) };
+        unsafe { keep_number_cell(site_cache, site_key, frame_base, found_cell) };
     }
-    // Safety: both are cells with values.
-    unsafe { copy_cell(target_cell, found_cell) };
-    0
+    found_cell
 }
 
 /// `$$name = source`: the variable of the frame at `frame_base`, whose
@@ -635,19 +791,29 @@ pub unsafe extern "C" fn nphp_release_store(store_cell: *mut ValueCell) {
 
 /// Each variable a name table has: its name, and its slot.
 pub(crate) fn list_table_variables(name_table: *const u8) -> impl Iterator<Item = (&'static [u8], u32)> {
-    (0..read_table_number(name_table, 0) as usize).map(move |entry_index| {
-        let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * entry_index;
-        // Safety: the entry is below the table's count, and its offset and
-        // length are those nphp wrote for the name's bytes, in the
-        // constant data, which lives as long as the program.
-        let entry_name = unsafe {
-            core::slice::from_raw_parts(
-                name_table.add(read_table_number(name_table, entry_offset) as usize),
-                read_table_number(name_table, entry_offset + 4) as usize,
-            )
-        };
-        (entry_name, read_table_number(name_table, entry_offset + 8))
-    })
+    (0..read_table_number(name_table, 0) as usize)
+        .map(move |entry_index| read_table_entry(name_table, entry_index))
+}
+
+/// The name and the slot of a name table's entry, below its count.
+fn read_table_entry(name_table: *const u8, entry_index: usize) -> (&'static [u8], u32) {
+    let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * entry_index;
+    // Safety: the entry is below the table's count, and its offset and
+    // length are those nphp wrote for the name's bytes, in the constant
+    // data, which lives as long as the program.
+    let entry_name = unsafe {
+        core::slice::from_raw_parts(
+            name_table.add(read_table_number(name_table, entry_offset) as usize),
+            (read_table_number(name_table, entry_offset + 4) & !SPECIAL_NAME_FLAG) as usize,
+        )
+    };
+    (entry_name, read_table_number(name_table, entry_offset + 8))
+}
+
+/// How many variables the code of a name table's scope names: their
+/// slots are the first ones of its frame.
+pub(crate) fn count_table_names(name_table: *const u8) -> usize {
+    read_table_number(name_table, 0) as usize
 }
 
 /// The slot of the hidden cell of the scope a name table is of.
@@ -684,6 +850,156 @@ pub(crate) unsafe fn visit_stored_cells(
             }
         }
     }
+}
+
+/// [`visit_stored_cells`], in the order the names were added; `false`,
+/// with nothing shown, when there is no memory for the order.
+///
+/// # Safety
+/// As [`visit_stored_cells`]'s.
+pub(crate) unsafe fn visit_ordered_cells(
+    store_cell: *mut ValueCell,
+    mut visit_variable: impl FnMut(&[u8], *mut ValueCell),
+) -> bool {
+    if read_tag(store_cell) != STORE_TAG {
+        return true;
+    }
+    // Safety: as in [`visit_stored_cells`]; each used entry has another
+    // place in the order, all below the count of the names, which is the
+    // room the list of their entries has.
+    unsafe {
+        let name_store = (*store_cell).cell_payload as *mut NameStore;
+        let used_count = (*name_store).used_count as usize;
+        visit_in_order(
+            used_count,
+            |entry_items| {
+                for entry_index in 0..(*name_store).entry_capacity {
+                    let stored_variable = find_entry(name_store, entry_index);
+                    if (*stored_variable).name_block != 0 {
+                        let name_order = (*stored_variable).name_hash & ((1 << ORDER_BITS) - 1);
+                        *entry_items.add(name_order as usize) = entry_index as u32;
+                    }
+                }
+            },
+            |entry_index| {
+                let stored_variable = find_entry(name_store, u64::from(entry_index));
+                let name_block = (*stored_variable).name_block as *mut TextBlock;
+                let name_bytes = core::slice::from_raw_parts(
+                    text_heap::find_text_bytes(name_block),
+                    (*name_block).text_length as usize,
+                );
+                visit_variable(name_bytes, &raw mut (*stored_variable).value_cell);
+            },
+        )
+    }
+}
+
+/// Shows `visit_index` the `index_count` numbers `fill_indexes` writes, in
+/// order; `false` when there is no memory to keep them.
+///
+/// # Safety
+/// `fill_indexes` writes each of the `index_count` numbers it is given
+/// room for.
+unsafe fn visit_in_order(
+    index_count: usize,
+    fill_indexes: impl FnOnce(*mut u32),
+    mut visit_index: impl FnMut(u32),
+) -> bool {
+    if index_count == 0 {
+        return true;
+    }
+    let index_block = allocate_uncounted(4 * index_count as u64);
+    if index_block.is_null() {
+        return false;
+    }
+    // Safety: the block, not null, has room for the numbers, all written
+    // before they are read; it is given back once, after.
+    unsafe {
+        let index_items = text_heap::find_text_bytes(index_block) as *mut u32;
+        fill_indexes(index_items);
+        for item_index in 0..index_count {
+            visit_index(*index_items.add(item_index));
+        }
+        release_uncounted(index_block);
+    }
+    true
+}
+
+/// Shows `visit_variable` each variable with a value of the frame at
+/// `frame_base`, whose names are in `name_table`: those its code names, in
+/// the order it does, then those made by name. `false` when there is no
+/// memory for the order. `visit_variable` changes no variable.
+///
+/// # Safety
+/// `frame_base` is the frame's first slot; `name_table` is its table.
+pub(crate) unsafe fn visit_scope_variables(
+    frame_base: *mut ValueCell,
+    name_table: *const u8,
+    mut visit_variable: impl FnMut(&[u8], *mut ValueCell),
+) -> bool {
+    let variable_count = read_table_number(name_table, 0) as usize;
+    let find_entry_slot = |entry_index: usize| {
+        read_table_number(
+            name_table,
+            TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * entry_index + 8,
+        ) as usize
+    };
+    // A table whose entries are in the order of their slots, as a
+    // function's is, needs no list of the order.
+    let is_ordered = (0..variable_count).all(|entry_index| find_entry_slot(entry_index) == entry_index);
+    // Safety: the names' slots are the first ones of the frame, from 0 up,
+    // one for each; the hidden cell's slot is a cell of the frame.
+    unsafe {
+        let is_shown = if is_ordered {
+            for entry_index in 0..variable_count {
+                let variable_cell = frame_base.add(entry_index);
+                if read_tag(variable_cell) != UNSET_TAG {
+                    visit_variable(read_table_entry(name_table, entry_index).0, variable_cell);
+                }
+            }
+            true
+        } else {
+            visit_in_order(
+            variable_count,
+            |entry_items| {
+                for entry_index in 0..variable_count {
+                    let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * entry_index;
+                    let variable_slot = read_table_number(name_table, entry_offset + 8);
+                    *entry_items.add(variable_slot as usize) = entry_index as u32;
+                }
+            },
+            |entry_index| {
+                let (variable_name, variable_slot) =
+                    read_table_entry(name_table, entry_index as usize);
+                let variable_cell = frame_base.add(variable_slot as usize);
+                if read_tag(variable_cell) != UNSET_TAG {
+                    visit_variable(variable_name, variable_cell);
+                }
+            },
+            )
+        };
+        is_shown && visit_ordered_cells(
+            frame_base.add(find_store_slot(name_table) as usize),
+            |variable_name, variable_cell| {
+                if read_tag(variable_cell) != UNSET_TAG {
+                    visit_variable(variable_name, variable_cell);
+                }
+            },
+        )
+    }
+}
+
+/// The script's own scope: its first slot, and its table of names; `None`
+/// in a program that finds none of its variables by name.
+pub(crate) fn find_global_scope() -> Option<(*mut ValueCell, *const u8)> {
+    // Safety: the program stored them when it started, or has zeros there.
+    let (frame_base, name_table) = unsafe {
+        (
+            *(crate::native_layout::GLOBAL_BASE_ADDRESS as *const *mut ValueCell),
+            *(crate::native_layout::GLOBAL_TABLE_ADDRESS as *const *const u8),
+        )
+    };
+    (!name_table.is_null()).then_some((frame_base, name_table))
 }
 
 /// Why a name can't be added to a hash table.
@@ -820,7 +1136,7 @@ unsafe fn make_hashed_cell(
                 name_bytes.len(),
             );
             (*find_entry(name_store, entry_index)) = StoredVariable {
-                name_hash,
+                name_hash: name_hash >> ORDER_BITS << ORDER_BITS | used_count,
                 name_block: name_block as u64,
                 value_cell: ValueCell {
                     cell_payload: 0,
@@ -856,36 +1172,83 @@ pub(crate) fn find_table_slot(name_bytes: &[u8], name_table: *const u8) -> Optio
     find_hashed_slot(name_bytes, hash_name(name_bytes), name_table)
 }
 
-/// [`find_table_slot`], with the name's hash: the table's filter says at
-/// once that it has none of most names it doesn't have.
+/// The slot of the variable a name table has for `name_bytes`, when the
+/// name is a plain one (`is_plain_name` of the rules): `extract` has
+/// nothing more to check of it.
+pub(crate) fn find_plain_slot(name_bytes: &[u8], name_table: *const u8) -> Option<u32> {
+    let entry_offset = find_hashed_entry(name_bytes, hash_name(name_bytes), name_table)?;
+    (read_table_number(name_table, entry_offset + 4) & SPECIAL_NAME_FLAG == 0)
+        .then(|| read_table_number(name_table, entry_offset + 8))
+}
+
+/// Whether a name table's entry for the slot `variable_slot` has the
+/// plain name `name_parts` make together. Any slot may be asked for.
+#[inline(always)]
+pub(crate) fn is_plain_entry(
+    name_table: *const u8,
+    variable_slot: usize,
+    name_parts: [&[u8]; 3],
+) -> bool {
+    // The entries are in the order of the slots.
+    if variable_slot >= read_table_number(name_table, 0) as usize {
+        return false;
+    }
+    let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * variable_slot;
+    let name_length = read_table_number(name_table, entry_offset + 4);
+    if name_length & SPECIAL_NAME_FLAG != 0
+        || read_table_number(name_table, entry_offset + 8) as usize != variable_slot
+    {
+        return false;
+    }
+    // Safety: as in [`read_table_entry`].
+    let entry_name = unsafe {
+        core::slice::from_raw_parts(
+            name_table.add(read_table_number(name_table, entry_offset) as usize),
+            name_length as usize,
+        )
+    };
+    crate::scope_rules::is_joined_name(entry_name, name_parts)
+}
+
+/// [`find_table_slot`], with the name's hash.
 #[inline(always)]
 fn find_hashed_slot(name_bytes: &[u8], name_hash: u64, name_table: *const u8) -> Option<u32> {
-    // Safety: the filter is the 16 bytes after the table's count and slot.
-    let name_filter = unsafe { core::ptr::read_unaligned(name_table.add(8) as *const u128) };
-    let (first_place, second_place) = find_filter_places(name_hash);
-    if name_filter >> first_place & name_filter >> second_place & 1 == 0 {
-        return None;
-    }
-    let (mut low_index, mut high_index) = (0usize, read_table_number(name_table, 0) as usize);
-    while low_index < high_index {
-        let middle_index = low_index + (high_index - low_index) / 2;
-        let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * middle_index;
-        // Safety: as in [`list_table_variables`].
-        let entry_name = unsafe {
-            core::slice::from_raw_parts(
-                name_table.add(read_table_number(name_table, entry_offset) as usize),
-                read_table_number(name_table, entry_offset + 4) as usize,
-            )
-        };
-        match compare_name_bytes(entry_name, name_bytes) {
-            core::cmp::Ordering::Less => low_index = middle_index + 1,
-            core::cmp::Ordering::Greater => high_index = middle_index,
-            core::cmp::Ordering::Equal => {
-                return Some(read_table_number(name_table, entry_offset + 8));
+    find_hashed_entry(name_bytes, name_hash, name_table)
+        .map(|entry_offset| read_table_number(name_table, entry_offset + 8))
+}
+
+/// Where the entry of `name_bytes` is in a name table: the hash gives a
+/// place of the table's index, which has an entry's number, or 0 for
+/// none; a name that isn't one of the table's is told at once at most
+/// places, and by the half of its hash an entry keeps at the others.
+#[inline(always)]
+fn find_hashed_entry(name_bytes: &[u8], name_hash: u64, name_table: *const u8) -> Option<usize> {
+    let index_offset = read_table_number(name_table, 8) as usize;
+    let index_mask = read_table_number(name_table, 16) as usize;
+    let mut index_place =
+        find_index_place(name_hash, read_table_number(name_table, 12)) & index_mask;
+    loop {
+        let entry_number = read_table_number(name_table, index_offset + 4 * index_place) as usize;
+        if entry_number == 0 {
+            return None;
+        }
+        let entry_offset = TABLE_HEADER_SIZE + TABLE_ENTRY_SIZE * (entry_number - 1);
+        if read_table_number(name_table, entry_offset + 12) == (name_hash >> 32) as u32 {
+            let name_length =
+                (read_table_number(name_table, entry_offset + 4) & !SPECIAL_NAME_FLAG) as usize;
+            // Safety: as in [`read_table_entry`].
+            let entry_name = unsafe {
+                core::slice::from_raw_parts(
+                    name_table.add(read_table_number(name_table, entry_offset) as usize),
+                    name_length,
+                )
+            };
+            if is_same_name(entry_name, name_bytes) {
+                return Some(entry_offset);
             }
         }
+        index_place = (index_place + 1) & index_mask;
     }
-    None
 }
 
 /// A name's hash, for the tables of names and the hash tables.
@@ -931,7 +1294,7 @@ unsafe fn find_stored_entry(
             return (entry_index, false);
         }
         // Safety: an entry of the table.
-        if unsafe { (*stored_variable).name_hash } == name_hash {
+        if (unsafe { (*stored_variable).name_hash } ^ name_hash) >> ORDER_BITS == 0 {
             // Safety: a used place's name block holds the name's bytes.
             let stored_name = unsafe {
                 core::slice::from_raw_parts(

@@ -9,6 +9,11 @@
 # changed since the profile was written is built with no profile, as it
 # was before there was one.
 #
+# The interpreter's loop itself (run_instructions) is in it again: epic 18,
+# story 6 left it out (found-names.php took 80 ms against 87), and with
+# the jump settings of .cargo/config.toml (improvement 18.3) it is the
+# other way round: script-overall.php takes 7% less time with it.
+#
 # It needs llvm-profdata of the Rust the project is built with:
 #   rustup component add llvm-tools
 set -eu

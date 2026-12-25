@@ -72,6 +72,10 @@ const NUMBER_KEYS_MARK: u8 = 1;
 /// and a place that has a key has a string (improvement 18.3). A table
 /// that is not known to is without it, whatever its keys.
 const TEXT_KEYS_MARK: u8 = 2;
+/// The most room of an array copied as its bytes are
+/// ([`ArrayValue::copy_block`]): a larger one may have much room with
+/// nothing in it, which is not worth copying.
+const SMALL_COPY_ROOM: u32 = 8;
 /// The most elements an array has room for: more than fit in all the
 /// memory a script may hold, so no sum of sizes below can overflow.
 const MOST_ROOM: u64 = 1 << 30;
@@ -791,6 +795,34 @@ impl<'array> ArrayView<'array> {
         // Safety: the place is one of those used, which all hold a value.
         let item_value = unsafe { &*self.find_items().add(place_index) };
         (!item_value.is_unset()).then_some(item_value)
+    }
+
+    /// The value and the string key of a place of a table: `None` for a
+    /// list's, one past the last, one with no value and one whose key is
+    /// a whole number.
+    #[inline(always)]
+    pub fn find_keyed_value(
+        self,
+        place_index: usize,
+    ) -> Option<(&'array ItemValue, &'array KeyText)> {
+        let array_header = self.find_header();
+        if array_header.block_form == LIST_FORM || place_index >= array_header.used_count as usize {
+            return None;
+        }
+        // Safety: the place is one of those used of a table, which hold a
+        // value, a key and a hash; a key with the flag of a string that
+        // is not 0 is a string's block, as in [`Self::find_place_key`].
+        unsafe {
+            let item_value = &*self.find_items().add(place_index);
+            let key_address = self.find_keys().add(place_index);
+            if item_value.is_unset()
+                || *self.find_hashes().add(place_index) & TEXT_KEY_FLAG == 0
+                || *key_address == 0
+            {
+                return None;
+            }
+            Some((item_value, &*(key_address as *const KeyText)))
+        }
     }
 
     /// What the next turn of a `foreach` is given: the first place with a
@@ -4273,6 +4305,45 @@ impl ArrayValue {
             return Ok(());
         }
         let is_table = !old_view.is_list();
+        // A small one with the same room: its bytes as they are, then
+        // each value and key counted once more.
+        if room_count == old_header.room_count && room_count <= SMALL_COPY_ROOM {
+            let block_size = find_block_size(is_table, room_count);
+            let new_header = NonNull::new(allocate_bytes(block_size) as *mut ArrayHeader)
+                .ok_or(ArrayFailure::MemoryShortage)?;
+            // Safety: both blocks are of this size, and the new one is
+            // ours; the places below the count of those used hold values,
+            // and in a table their keys and hashes.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.header_address.as_ptr() as *const u8,
+                    new_header.as_ptr() as *mut u8,
+                    block_size,
+                );
+                let mut new_array = ArrayValue {
+                    header_address: new_header,
+                };
+                (*new_header.as_ptr()).use_count = 1;
+                (*new_header.as_ptr()).collector_marks = 0;
+                new_array.copy_header_from(old_header);
+                let new_view = new_array.find_view();
+                for place_index in 0..old_header.used_count as usize {
+                    let item_address = new_view.find_items().add(place_index);
+                    if (*item_address).is_block() {
+                        core::mem::forget((*item_address).clone());
+                    }
+                    if is_table
+                        && *new_view.find_hashes().add(place_index) & TEXT_KEY_FLAG != 0
+                        && *new_view.find_keys().add(place_index) != 0
+                    {
+                        let key_address = new_view.find_keys().add(place_index) as *const KeyText;
+                        core::mem::forget((*key_address).clone());
+                    }
+                }
+                *self = new_array;
+            }
+            return Ok(());
+        }
         let mut new_array = ArrayValue::create_with_room(is_table, room_count as usize)
             .ok_or(ArrayFailure::MemoryShortage)?;
         // Safety: the new block has room for the places of the old one, and

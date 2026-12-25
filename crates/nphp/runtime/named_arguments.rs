@@ -29,9 +29,7 @@ use crate::value_cells::{
     release_uncounted, view_cell, write_failure, write_message, write_stop,
 };
 use crate::value_rules::{
-    ARRAY_CALL_FUNCTION, CallFailure, EVAL_FUNCTION_BASE, FindKind, FunctionFailure,
-    NAMED_ARGUMENT_FAILURE, ParameterPlace, USER_CALL_FUNCTION,
-    ValueView, find_own_default, find_own_name, find_own_place, write_missing_argument,
+    ARRAY_CALL_FUNCTION, CallFailure, EVAL_FUNCTION_BASE, FindKind, FunctionFailure, NAMED_ARGUMENT_FAILURE, ParameterPlace, USER_CALL_FUNCTION, ValueView, find_own_default, find_own_name, find_own_place, find_rest_failure, write_missing_argument,
 };
 
 /// What starts a frame whose place the compiled code gives, in a report
@@ -232,9 +230,6 @@ pub unsafe extern "C" fn nphp_place_arguments(
             unsafe { *(CALL_RULE_ADDRESS as *mut u64) = CallRule::InternalCall as u64 };
         }
     }
-    if function_number == ARRAY_CALL_FUNCTION {
-        return write_name_failure(NAMED_ARGUMENT_FAILURE);
-    }
     let found_places = match user_places {
         Some(found_places) => found_places,
         // Safety: as this function's contract.
@@ -425,7 +420,8 @@ unsafe fn fill_own_defaults(
             )
         })
     };
-    let message_length = write_name_failure(FunctionFailure::ExtraNames(own_name));
+    let rest_failure = find_rest_failure(function_number, argument_count as u32);
+    let message_length = write_name_failure(rest_failure);
     append_frame_text(message_length, |frame_writer| {
         write_named_frame(
             own_name.as_bytes(),

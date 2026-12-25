@@ -79,6 +79,12 @@ impl ItemValue {
         read_tag(&self.0) == UNSET_TAG
     }
 
+    /// Whether it has no value, or `null`: what `isset` says no to.
+    #[inline(always)]
+    pub fn is_missing(&self) -> bool {
+        matches!(read_tag(&self.0), UNSET_TAG | NULL_TAG)
+    }
+
     /// Whether it is a string or an array.
     #[inline(always)]
     pub fn is_block(&self) -> bool {
@@ -323,18 +329,28 @@ impl KeyBlock {
 
     /// A string of its own; `None` past a memory limit.
     pub fn copy_bytes(text_bytes: &[u8]) -> Option<KeyBlock> {
+        KeyBlock::join_bytes([text_bytes])
+    }
+
+    /// [`Self::copy_bytes`] of strings joined.
+    pub fn join_bytes<const PART_COUNT: usize>(
+        text_parts: [&[u8]; PART_COUNT],
+    ) -> Option<KeyBlock> {
         // Safety: the program's only heap state; the new block has room
-        // for the bytes.
+        // for the bytes of both.
         unsafe {
-            let text_block = text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64);
+            let text_block = text_heap::allocate_text(
+                find_heap_state(),
+                text_parts.iter().map(|text_part| text_part.len()).sum::<usize>() as u64,
+            );
             if text_block.is_null() {
                 return None;
             }
-            core::ptr::copy_nonoverlapping(
-                text_bytes.as_ptr(),
-                text_heap::find_text_bytes(text_block),
-                text_bytes.len(),
-            );
+            let mut text_end = text_heap::find_text_bytes(text_block);
+            for text_part in text_parts {
+                core::ptr::copy_nonoverlapping(text_part.as_ptr(), text_end, text_part.len());
+                text_end = text_end.add(text_part.len());
+            }
             Some(KeyBlock(text_block))
         }
     }
@@ -374,6 +390,24 @@ impl KeyBlock {
     /// memory limit.
     pub fn create_packed(key_number: u64, key_length: usize) -> Option<KeyBlock> {
         KeyBlock::copy_bytes(key_number.to_le_bytes().get(..key_length)?)
+    }
+
+    /// Whether it is a string written in the program, which stays where
+    /// it is as it is: no other string is ever at its address.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn is_static(&self) -> bool {
+        // Safety: the block is live as long as this use of it.
+        unsafe { (*self.0).reference_count == crate::native_layout::STATIC_COUNT }
+    }
+
+    /// Whether more than one place uses the string, or it is one written
+    /// in the program.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn is_shared_block(&self) -> bool {
+        // Safety: the block is live as long as this use of it.
+        unsafe { (*self.0).reference_count != 1 }
     }
 
     #[inline(always)]
