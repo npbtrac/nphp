@@ -476,3 +476,17 @@ pub const MOST_EXTENSIONS: u64 = 29;
 const _: () = assert!(
     EXTENSION_PIECES_ADDRESS + MOST_EXTENSIONS * EXTENSION_PIECE_SIZE <= NAMES_RUNTIME_ADDRESS
 );
+
+/// The table of the functions a compiled program can find by name starts
+/// with how many it has and how many of them are the script's own, which
+/// come first, then a filter of the extensions' names.
+pub const FUNCTION_FILTER_START: usize = 8;
+/// The bytes of that filter: a bit for each name, the one
+/// [`crate::value_rules::NameFilter::find_name_bit`] gives, wrapped to it.
+/// A name with no bit there is no extension's, however many they have.
+pub const FUNCTION_FILTER_SIZE: usize = 64;
+/// Where the entries of the table start, and the bytes of each: the
+/// name's offset and length, the function's number, its flags, its
+/// record's offset.
+pub const FUNCTION_ENTRIES_START: usize = FUNCTION_FILTER_START + FUNCTION_FILTER_SIZE;
+pub const FUNCTION_ENTRY_SIZE: usize = 20;

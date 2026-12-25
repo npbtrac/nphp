@@ -3528,6 +3528,9 @@ struct ExtensionStep {
     target_slot: u32,
     target_index: u32,
     next_jump: NextJump,
+    /// Whether nothing reads the value after the call
+    /// ([`release_given_value`]).
+    is_temporary: bool,
 }
 
 #[cfg(not(nphp_runtime))]
@@ -3540,11 +3543,29 @@ impl PartialEq for ExtensionStep {
             && self.target_slot == other_step.target_slot
             && self.next_jump == other_step.next_jump
             && self.target_index == other_step.target_index
+            && self.is_temporary == other_step.is_temporary
     }
 }
 
 #[cfg(not(nphp_runtime))]
 impl Eq for ExtensionStep {}
+
+/// Lets go of a temporary value a function of an extension was given, when
+/// it holds memory of its own. A short string stays, for the next one made
+/// in its slot to be written over it: with no memory taken, the call of a
+/// loop takes half the time.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn release_given_value(slot_cell: &mut ScriptValue) {
+    let has_memory = match slot_cell {
+        ScriptValue::TextString(text_value) => text_value.is_long_text(),
+        ScriptValue::ArrayItems(_) => true,
+        _ => false,
+    };
+    if has_memory {
+        *slot_cell = ScriptValue::NoValue;
+    }
+}
 
 /// An instruction as the loop runs it: a [`CodeInstruction`] whose
 /// operands' kinds are known, so it reads them without asking. A run
@@ -8956,7 +8977,9 @@ impl<'run> ScriptInterpreter<'run> {
                         ScriptValue::ArrayItems(_)
                     ) && read_slot_item(
                         &mut self.slot_cells,
-                        [checked_slot, container_slot, offset_slot],
+                        checked_slot,
+                        container_slot,
+                        offset_slot,
                         OffsetReadKind::PresentTest,
                     ) {
                         go_next!();
@@ -9545,7 +9568,9 @@ impl<'run> ScriptInterpreter<'run> {
                     ScriptValue::ArrayItems(_)
                 ) && read_slot_item(
                     &mut self.slot_cells,
-                    [target_slot, container_slot, offset_slot],
+                    target_slot,
+                    container_slot,
+                    offset_slot,
                     read_kind,
                 ) =>
                 {
@@ -14248,6 +14273,11 @@ impl<'run> ScriptInterpreter<'run> {
                 &mut call_place,
             ))
         };
+        if extension_step.is_temporary
+            && let Some(slot_index) = argument_operand.find_slot()
+        {
+            release_given_value(&mut self.slot_cells[slot_index as usize]);
+        }
         // Most give `true` or `false`, and warn of nothing.
         if let ScriptValue::BooleanValue(is_true) = given_value
             && self.pending_message_items.is_empty()
@@ -14353,7 +14383,7 @@ impl<'run> ScriptInterpreter<'run> {
                 if call_bits >> argument_index & 1 != 0
                     && let Some(slot_index) = argument_operand.find_slot()
                 {
-                    self.slot_cells[slot_index as usize] = ScriptValue::NoValue;
+                    release_given_value(&mut self.slot_cells[slot_index as usize]);
                 }
             }
         }
@@ -20674,9 +20704,6 @@ fn add_extension_jumps(
         let Some(short_routine) = function_entry.short_routine else {
             continue;
         };
-        if call_bits & 1 != 0 {
-            continue;
-        }
         let read_counts = read_counts
             .get_or_insert_with(|| count_slot_reads(code_block, inline_site_items, variable_count));
         let is_read_once = target_slot >= variable_count
@@ -20705,6 +20732,7 @@ fn add_extension_jumps(
             target_slot,
             target_index,
             next_jump,
+            is_temporary: call_bits & 1 != 0,
         });
     }
 }

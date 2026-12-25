@@ -1,4 +1,4 @@
-Missing in nphp: 463 functions, 53 classes, 179 constants, 2 settings
+Missing in nphp: 459 functions, 53 classes, 179 constants, 2 settings
 Core:
   function class_alias: 36 files, first wp-includes/Requests/src/Autoload.php:181
   function class_exists: 173 files, first wp-admin/includes/ajax-actions.php:1611
@@ -380,11 +380,6 @@ standard:
   constant STREAM_CRYPTO_METHOD_TLSv1_1_CLIENT: 1 file, first wp-includes/PHPMailer/SMTP.php:501
   constant STR_PAD_LEFT: 10 files, first wp-admin/includes/class-wp-filesystem-base.php:456
   constant STR_PAD_RIGHT: 15 files, first wp-includes/ID3/getid3.lib.php:184
-ctype:
-  function ctype_alnum: 1 file, first wp-includes/PHPMailer/PHPMailer.php:2029
-  function ctype_digit: 3 files, first wp-includes/ID3/getid3.lib.php:1639
-  function ctype_print: 2 files, first wp-includes/SimplePie/src/Enclosure.php:255
-  function ctype_upper: 1 file, first wp-includes/html-api/class-wp-html-open-elements.php:229
 curl:
   function curl_close: 3 files, first wp-includes/Requests/src/Transport/Curl.php:130
   function curl_errno: 3 files, first wp-includes/Requests/src/Transport/Curl.php:210

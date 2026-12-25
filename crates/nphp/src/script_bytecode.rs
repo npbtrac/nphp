@@ -13796,7 +13796,8 @@ pub fn find_whole_cast(
     })
 }
 
-/// The joins and casts to a string into a temporary slot (from
+/// The joins, casts to a string and reads of an element into a temporary
+/// slot (from
 /// `temporary_start`) whose value one instruction reads, by index: one
 /// pass from the end, which counts the reads of each slot up to the
 /// instruction that writes it next. An instruction whose writes aren't
@@ -13823,6 +13824,7 @@ pub fn find_once_read_texts(
                     code_instruction,
                     CodeInstruction::JoinParts { .. }
                         | CodeInstruction::JoinValues { .. }
+                        | CodeInstruction::ReadOffset { .. }
                         | CodeInstruction::CastValue {
                             cast_kind: CastKind::TextBytes,
                             ..

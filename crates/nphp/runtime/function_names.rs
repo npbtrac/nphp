@@ -33,6 +33,7 @@ use crate::error_handlers::{
 use crate::value_types::CallRule;
 use crate::name_lists;
 use crate::native_layout::{EXTENSION_NAME_INDEX, EXTENSION_RECORD_LINE, USER_CALL_ADDRESS};
+use crate::native_layout::{FUNCTION_ENTRIES_START, FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, FUNCTION_FILTER_START};
 use crate::native_layout::{CALL_RULE_ADDRESS, 
     ARRAY_TAG, ERROR_LEVEL_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_PLACE_ADDRESS, FAILED_CALL_TAG, FALSE_TAG, INTEGER_TAG,
     PENDING_ADDRESS,
@@ -61,11 +62,6 @@ use crate::value_rules::{
 
 /// More bytes than the longest name of PHP's functions has.
 const MAX_PHP_NAME_LENGTH: usize = 64;
-/// The bytes before a function table's entries: how many.
-const TABLE_HEADER_SIZE: usize = 4;
-/// A function table's entry: the name's offset and length, the
-/// function's number, its flags, its record's offset.
-const TABLE_ENTRY_SIZE: usize = 20;
 /// The flag of a function that is on from the start.
 const ALWAYS_ON_FLAG: u32 = 1;
 /// The places of a new list of a call's extra values.
@@ -2569,7 +2565,14 @@ unsafe fn find_switched_function(
     if script_number.is_some() {
         return script_number;
     }
+    // No code of `eval` can declare a function of an extension.
     let name_bit = NameFilter::find_name_bit(bare_name);
+    // Safety: as above.
+    if let Some(function_index) =
+        unsafe { find_extension_function(bare_name, name_bit, function_table, switch_base) }
+    {
+        return Some(function_index);
+    }
     if OWN_NAME_FILTER.has_bit(name_bit) {
         for (own_name, own_number) in OWN_FUNCTION_ITEMS {
             if is_same_function_name(bare_name, own_name.as_bytes()) {
@@ -2602,9 +2605,10 @@ unsafe fn find_script_function(
     function_table: *const u8,
     switch_base: *const u8,
 ) -> Option<i64> {
+    let own_count = read_table_number(function_table, 4) as usize;
     if let Some(function_index) =
         // Safety: the table and switches are the program's, as the caller promises.
-        unsafe { find_table_function(bare_name, function_table, switch_base) }
+        unsafe { search_table(bare_name, function_table, switch_base, 0..own_count) }
     {
         return Some(function_index);
     }
@@ -2632,9 +2636,55 @@ pub(crate) unsafe fn find_table_function(
     function_table: *const u8,
     switch_base: *const u8,
 ) -> Option<i64> {
-    let function_count = read_table_number(function_table, 0) as usize;
-    for entry_index in 0..function_count {
-        let entry_offset = TABLE_HEADER_SIZE + entry_index * TABLE_ENTRY_SIZE;
+    let own_count = read_table_number(function_table, 4) as usize;
+    // Safety: as this function's contract.
+    unsafe {
+        search_table(bare_name, function_table, switch_base, 0..own_count).or_else(|| {
+            let name_bit = NameFilter::find_name_bit(bare_name);
+            find_extension_function(bare_name, name_bit, function_table, switch_base)
+        })
+    }
+}
+
+/// [`find_table_function`] among the functions of the extensions, whose
+/// names the table has a filter of: a script may carry hundreds of them,
+/// and most names it looks for are its own. `name_bit` is the name's
+/// ([`NameFilter::find_name_bit`]).
+///
+/// # Safety
+/// The table and switches are the program's.
+#[inline(always)]
+unsafe fn find_extension_function(
+    bare_name: &[u8],
+    name_bit: usize,
+    function_table: *const u8,
+    switch_base: *const u8,
+) -> Option<i64> {
+    let filter_bit = name_bit % (8 * FUNCTION_FILTER_SIZE);
+    // Safety: the filter is in every table, and the bit in the filter.
+    let filter_byte = unsafe { *function_table.add(FUNCTION_FILTER_START + filter_bit / 8) };
+    if filter_byte >> (filter_bit % 8) & 1 == 0 {
+        return None;
+    }
+    let [function_count, own_count] =
+        [0, 4].map(|field_offset| read_table_number(function_table, field_offset) as usize);
+    // Safety: as this function's contract.
+    unsafe { search_table(bare_name, function_table, switch_base, own_count..function_count) }
+}
+
+/// [`find_table_function`] among the entries of `entry_range`.
+///
+/// # Safety
+/// The table and switches are the program's, and the table has the entries.
+#[inline(always)]
+unsafe fn search_table(
+    bare_name: &[u8],
+    function_table: *const u8,
+    switch_base: *const u8,
+    entry_range: core::ops::Range<usize>,
+) -> Option<i64> {
+    for entry_index in entry_range {
+        let entry_offset = FUNCTION_ENTRIES_START + entry_index * FUNCTION_ENTRY_SIZE;
         let name_length = read_table_number(function_table, entry_offset + 4) as usize;
         if name_length != bare_name.len() {
             continue;
@@ -2673,16 +2723,17 @@ pub(crate) unsafe fn visit_table_functions(
     switch_base: *const u8,
     visit_name: &mut dyn FnMut(&[u8]),
 ) {
-    let function_count = read_table_number(function_table, 0) as usize;
+    // The extensions' functions come after the script's.
+    let function_count = read_table_number(function_table, 4) as usize;
     for listed_rank in 0..function_count {
         // Above the flag of the entry at a place: which entry is listed
         // at that place.
-        let rank_offset = TABLE_HEADER_SIZE + listed_rank * TABLE_ENTRY_SIZE;
+        let rank_offset = FUNCTION_ENTRIES_START + listed_rank * FUNCTION_ENTRY_SIZE;
         let entry_index = (read_table_number(function_table, rank_offset + 12) >> 1) as usize;
         if entry_index >= function_count {
             continue;
         }
-        let entry_offset = TABLE_HEADER_SIZE + entry_index * TABLE_ENTRY_SIZE;
+        let entry_offset = FUNCTION_ENTRIES_START + entry_index * FUNCTION_ENTRY_SIZE;
         let name_offset = read_table_number(function_table, entry_offset) as usize;
         let name_length = read_table_number(function_table, entry_offset + 4) as usize;
         let function_index = read_table_number(function_table, entry_offset + 8);
@@ -2775,7 +2826,7 @@ pub(crate) unsafe fn find_function_record(
     let (mut first_entry, mut end_entry) = (0, read_table_number(function_table, 0) as usize);
     while first_entry < end_entry {
         let entry_index = (first_entry + end_entry) / 2;
-        let entry_offset = TABLE_HEADER_SIZE + entry_index * TABLE_ENTRY_SIZE;
+        let entry_offset = FUNCTION_ENTRIES_START + entry_index * FUNCTION_ENTRY_SIZE;
         let entry_number = i64::from(read_table_number(function_table, entry_offset + 8));
         if entry_number < function_number {
             first_entry = entry_index + 1;

@@ -28,8 +28,7 @@ sh comparison/php_tests/fetch_php_tests.sh [php-src clone]
 The tests of nphp's extensions come beside them:
 [`comparison/php_tests/extension_tests.txt`](../comparison/php_tests/extension_tests.txt)
 names each extension whose `ext/<name>/tests` is fetched and run, with the
-checksum of its tests (a line for `ctype`, the first to come, is there
-already). An epic that adds an extension adds its line; the core's tests
+checksum of its tests (`ctype` is the first). An epic that adds an extension adds its line; the core's tests
 and their checksum stay as they are.
 
 CI fetches them once on its runner and keeps them in its cache until the
@@ -164,9 +163,14 @@ numbers:
 | `ext/opcache/tests` | 998 | 952 | 19 | 1 | 932 | 46 |
 | **All** | 14029 | 12975 | 229 | 202 | 12544 | 1054 |
 
-`ext/ctype/tests` (epic 34, story 1, only to show that an extension's tests
-run; not in the table's sum): 49 tests, PHP passes 48, nphp refuses all
-48 and passes none, as it has no `ctype` yet; 1 left out.
+`ext/ctype/tests` (epic 34, story 3; not in the table's sum): 49 tests,
+PHP passes 48, 1 left out (it needs a German locale). nphp has all of
+`ctype` and still refuses the 48, each for a function of PHP's core it
+has not yet: `setlocale` with its constants (46), `chr` and `var_dump`.
+They go on the list of passing tests when those come. Until then they were
+run by hand with these swapped for functions of the script's own, and
+without the lines that make an object or open a file: all 48 print in both
+modes what PHP prints for the same files.
 
 "PHP passes" is the tests PHP 8.5.13 passes here: passes, differs and
 refused; how many depends on the machine too (its PHP's extensions, its

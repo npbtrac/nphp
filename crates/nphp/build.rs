@@ -130,9 +130,10 @@ fn build_runtime_piece(
         .arg(format!("--emit=link={}", library_path.display()))
         .arg(format!("--emit=dep-info={}", source_list_path.display()));
     // The compiler makes the functions no measured script runs small, not
-    // fast: a third of the code of the piece for `eval` is theirs. Those
-    // that read and compile code run once for each form of code, and come
-    // between the two. Not in the pieces of extensions: the list is of the runtime's functions, and
+    // fast: more than a third of the code of the piece for `eval` is theirs.
+    // Those that read and compile code run once for each form of code, and
+    // come between the two. Not in
+    // the pieces of extensions: the list is of the runtime's functions, and
     // one of Rust's library that is rare there may be an extension's hottest.
     if source_name != build_extensions::PIECE_SOURCE {
         let size_path = output_folder.join(format!("{piece_name}_small.csv"));
@@ -305,7 +306,7 @@ const CODE_START_NAME: &str = "nphp_code_start";
 /// includes files, and no more time.
 ///
 /// The functions the list has after its line `# rare`, which no measured
-/// script runs, come after those, one right after the other: they are made
+/// loop runs, come after those, one right after the other: they are made
 /// small, and a start on 16 bytes took 7 KiB of the piece for `eval`.
 fn create_linker_script(
     piece_name: &str,
@@ -414,7 +415,7 @@ fn cut_cold_mark(symbol_name: &str) -> &str {
 }
 
 /// `used_runtime_functions.txt` in its two parts: the functions measured
-/// scripts run, and after its line `# rare` the others.
+/// loops run, and after its line `# rare` the others.
 fn split_used_text(used_text: &str) -> (&str, &str) {
     let (measured_text, rare_text) = used_text.split_once("\n# rare").unwrap_or((used_text, ""));
     // The end of the mark's own line isn't a name.

@@ -3297,6 +3297,59 @@ about 110 KiB more where its whole file is read into memory, as in CI
 (`script-epic-15.php`: 2,316 KiB for main's 2,208, 9.8% of the Xeon's PHP;
 2,280 KiB, 9.2%, in CI).
 
+### Epic 34: `ctype` (`comparison/parts-epic-34/`)
+
+Each part asks one function about a string made in that turn from two
+random pieces, either of which may be empty, and counts the same in a
+second way. A cloud machine of 4 cores, 2026-12-25; the average of 7
+rounds.
+
+| Part | PHP | nphp interpreter | nphp compiled |
+|---|---|---|---|
+| `ctype_alnum` (`alnum-strings`) | 135.7 ms, 23,384 KiB | 62.8 ms (46.3%), 2,200 KiB (9.4%) | 29.0 ms (21.3%), 280 KiB (1.2%) |
+| `ctype_alpha` (`alpha-strings`) | 121.4 ms, 23,336 KiB | 55.4 ms (45.7%), 2,200 KiB (9.4%) | 20.6 ms (16.9%), 276 KiB (1.2%) |
+| `ctype_cntrl` (`cntrl-strings`) | 125.0 ms, 23,312 KiB | 54.5 ms (43.6%), 2,204 KiB (9.5%) | 19.1 ms (15.3%), 248 KiB (1.1%) |
+| `ctype_digit` (`digit-strings`) | 119.1 ms, 23,276 KiB | 54.3 ms (45.5%), 2,204 KiB (9.5%) | 18.8 ms (15.8%), 244 KiB (1.0%) |
+| `ctype_graph` (`graph-strings`) | 136.5 ms, 23,260 KiB | 60.2 ms (44.1%), 2,204 KiB (9.5%) | 23.9 ms (17.5%), 280 KiB (1.2%) |
+| `ctype_lower` (`lower-strings`) | 129.0 ms, 23,400 KiB | 56.1 ms (43.5%), 2,204 KiB (9.4%) | 20.4 ms (15.8%), 248 KiB (1.1%) |
+| `ctype_print` (`print-strings`) | 135.2 ms, 23,344 KiB | 58.5 ms (43.3%), 2,204 KiB (9.4%) | 24.1 ms (17.8%), 280 KiB (1.2%) |
+| `ctype_punct` (`punct-strings`) | 124.6 ms, 23,280 KiB | 55.4 ms (44.5%), 2,200 KiB (9.5%) | 20.3 ms (16.3%), 248 KiB (1.1%) |
+| `ctype_space` (`space-strings`) | 116.6 ms, 23,348 KiB | 53.0 ms (45.5%), 2,204 KiB (9.4%) | 17.6 ms (15.1%), 248 KiB (1.1%) |
+| `ctype_upper` (`upper-strings`) | 122.8 ms, 23,388 KiB | 54.9 ms (44.7%), 2,204 KiB (9.4%) | 18.4 ms (15.0%), 248 KiB (1.1%) |
+| `ctype_xdigit` (`xdigit-strings`) | 124.7 ms, 23,400 KiB | 59.1 ms (47.3%), 2,204 KiB (9.4%) | 22.9 ms (18.4%), 248 KiB (1.1%) |
+| the epic's script (`script-epic-34.php`) | 1293.4 ms, 23,460 KiB | 510.1 ms (39.4%), 2,428 KiB (10.3%) | 249.0 ms (19.3%), 368 KiB (1.6%) |
+
+Most of a turn is not `ctype`: two `rand()`, four elements read and a
+join. Before what follows the parts took 44 to 57% of PHP's time
+interpreted and 25 to 32% compiled. What brought them down:
+
+- **a compiled join of two short strings** (up to 16 bytes each) is put
+  together over the string the variable held with no jump on how long the
+  parts are, which nothing can foresee: from about 26 to 12 ns with the
+  two `rand()` before it;
+- **a compiled join of two elements** (`$list[$i] . $list[$j]`) reads two
+  strings from their places in the lists, where each was copied to a
+  temporary value, counted and let go of again: the epic's script went
+  from 24.4% to 19.4% of PHP's time;
+- **an element read from a list at a whole number**, in interpreter mode,
+  takes no call and keeps no register aside when it is a number or a
+  string: from about 67 instructions to 48, the call around it 7 fewer;
+- **an extension's call on a value made for it** (`ctype_digit($a . $b)`)
+  and the `if` around it are one step in interpreter mode; the string
+  stays in its place and the next one is written over it;
+- **`ctype_alnum`, `ctype_alpha`, `ctype_graph` and `ctype_print`**, the
+  kinds most text is of, look at a string of up to 8 bytes in 8 steps,
+  with no jump that depends on where it ends or fails. For the other
+  kinds, which mostly fail at the first byte, that was slower.
+
+The compiled program with `include` came over its memory limit (10.03%):
+the compiler had put other functions of the piece for `eval` into their
+callers. `write_used_functions.py` now counts a function that of the
+measured scripts only `script-epic-12-include.php` takes among the rare
+ones, which are built small: that script has no loop, and takes 12% of
+PHP's time where 30% is allowed. Read whole it holds 2,274 KiB, 2,366
+before `ctype` and 2,384 with it before this.
+
 ## What to look at next
 
 Ordered by how far each part is from its goal, or by how much it would

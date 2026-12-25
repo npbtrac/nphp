@@ -394,6 +394,64 @@ impl JoinedKeyRead {
     }
 }
 
+/// `target = $left[<key>] . $right[<key>]`: two reads of an element, each
+/// into a temporary slot that [`find_once_read_texts`] found read only by
+/// the join right after ([`NativeCompiler::emit_joined_items`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct JoinedItems {
+    target_slot: u32,
+    /// The slot of each element's array, and its key.
+    side_items: [(u32, ValueOperand); 2],
+}
+
+impl JoinedItems {
+    /// The [`JoinedItems`] whose first read is at `read_index`.
+    pub(super) fn find_items(
+        instruction_items: &[CodeInstruction],
+        once_read_items: &[bool],
+        read_index: usize,
+    ) -> Option<JoinedItems> {
+        let find_read =
+            |instruction_index: usize| match *instruction_items.get(instruction_index)? {
+                CodeInstruction::ReadOffset {
+                    target_slot,
+                    container_operand: ValueOperand::SlotValue(container_slot),
+                    key_operand:
+                        key_operand @ (ValueOperand::SlotValue(_) | ValueOperand::ConstantValue(_)),
+                    read_kind: OffsetReadKind::PlainRead,
+                    is_compared: false,
+                } if once_read_items[instruction_index] => {
+                    Some((target_slot, (container_slot, key_operand)))
+                }
+                _ => None,
+            };
+        let (left_slot, left_item) = find_read(read_index)?;
+        let (right_slot, right_item) = find_read(read_index + 1)?;
+        let CodeInstruction::JoinValues {
+            target_slot,
+            left_operand,
+            right_operand,
+        } = *instruction_items.get(read_index + 2)?
+        else {
+            return None;
+        };
+        // The second read may not use what the first one gave, and the
+        // arrays have to be there until the join is done.
+        let is_apart = left_slot != right_slot
+            && right_item.0 != left_slot
+            && right_item.1 != ValueOperand::SlotValue(left_slot)
+            && left_item.0 != target_slot
+            && right_item.0 != target_slot;
+        (is_apart
+            && left_operand == ValueOperand::SlotValue(left_slot)
+            && right_operand == ValueOperand::SlotValue(right_slot))
+        .then_some(JoinedItems {
+            target_slot,
+            side_items: [left_item, right_item],
+        })
+    }
+}
+
 /// The key of an element.
 #[derive(Debug, Clone, Copy)]
 enum ItemKey {
@@ -647,6 +705,71 @@ impl NativeCompiler<'_> {
             (missing_label, general_label),
         );
         let assembler = &mut self.code_assembler;
+        assembler.emit_jump(after_label);
+        assembler.place_label(general_label);
+    }
+
+    /// `target = $left[<key>] . $right[<key>]` when both arrays are lists,
+    /// both keys whole numbers of theirs and both elements strings: the
+    /// runtime joins them from their places, with no copy counted and let
+    /// go of, then on to `after_label` past the three instructions; on to
+    /// them, as written, for anything else. No code of the script runs in
+    /// a join of strings, so the lists stay as they are.
+    pub(super) fn emit_joined_items(
+        &mut self,
+        block_index: usize,
+        joined_items: JoinedItems,
+        join_line: u32,
+        after_label: CodeLabel,
+    ) {
+        let slot_base = self.slot_base;
+        let general_label = self.code_assembler.create_label();
+        for (side_index, (container_slot, key_operand)) in
+            joined_items.side_items.into_iter().enumerate()
+        {
+            self.emit_array_load(container_slot, general_label);
+            let assembler = &mut self.code_assembler;
+            match key_operand {
+                ValueOperand::SlotValue(key_slot) => {
+                    assembler.emit_compare_byte(find_tag_field(slot_base, key_slot), INTEGER_TAG);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+                    assembler.emit_load_memory(RSI_REGISTER, find_cell_field(slot_base, key_slot));
+                }
+                ValueOperand::ConstantValue(key_number) => {
+                    assembler.emit_load_constant(RSI_REGISTER, key_number);
+                }
+                ValueOperand::ConstantItem(_) => unreachable!("no such key is found"),
+            }
+            emit_form_compare(assembler);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_base_operation(
+                LOAD_HALF,
+                RCX_REGISTER,
+                RAX_REGISTER,
+                USED_COUNT_OFFSET as u8,
+            );
+            assembler.emit_register_operation(CMP_OPCODE, RSI_REGISTER, RCX_REGISTER);
+            assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, general_label);
+            assembler.emit_bytes(&[0x48, 0xC1, 0xE6, 0x04]); // shl rsi, 4
+            assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x30, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rsi+32]
+            // A place whose element was taken out is no string either.
+            emit_tag_compare(assembler, RDX_REGISTER, TEXT_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            if side_index == 0 {
+                assembler.emit_bytes(&[0x49, 0x89, 0xD0]); // mov r8, rdx
+            }
+        }
+        let stub_label = self.add_runtime_stub(block_index, join_line);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_bytes(&[0x4C, 0x89, 0xC6]); // mov rsi, r8
+        assembler.emit_load_effective(
+            RDI_REGISTER,
+            find_cell_field(slot_base, joined_items.target_slot),
+        );
+        // Two strings give no warning.
+        assembler.emit_call_address(NPHP_JOIN_VALUES_ADDRESS);
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
         assembler.emit_jump(after_label);
         assembler.place_label(general_label);
     }

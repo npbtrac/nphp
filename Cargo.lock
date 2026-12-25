@@ -6,10 +6,18 @@ version = 4
 name = "nphp"
 version = "0.1.0"
 dependencies = [
+ "nphp-ctype",
  "nphp-extension",
  "nphp-loaded-extensions",
  "nphp-test-probe",
  "nphp-test-twins",
+]
+
+[[package]]
+name = "nphp-ctype"
+version = "0.1.0"
+dependencies = [
+ "nphp-extension",
 ]
 
 [[package]]

@@ -8423,11 +8423,9 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 }
                 if !read_slot_item(
                     slot_cells,
-                    [
-                        u32::from(first_target),
-                        u32::from(container_slot),
-                        u32::from(key_slot),
-                    ],
+                    u32::from(first_target),
+                    u32::from(container_slot),
+                    u32::from(key_slot),
                     OffsetReadKind::PlainRead,
                 ) {
                     run_aside!()
@@ -8501,11 +8499,9 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 }
                 if !read_slot_item(
                     slot_cells,
-                    [
-                        u32::from(first_target),
-                        u32::from(container_slot),
-                        u32::from(key_slot),
-                    ],
+                    u32::from(first_target),
+                    u32::from(container_slot),
+                    u32::from(key_slot),
                     OffsetReadKind::PlainRead,
                 ) {
                     run_aside!()
@@ -8980,11 +8976,9 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     }
                 } else if !read_slot_item(
                     slot_cells,
-                    [
-                        u32::from(target_slot),
-                        u32::from(container_slot),
-                        u32::from(key_slot),
-                    ],
+                    u32::from(target_slot),
+                    u32::from(container_slot),
+                    u32::from(key_slot),
                     read_kind,
                 ) {
                     run_aside!()

@@ -15,7 +15,9 @@
 //! `comparison/script-epic-19.php` (default values, and arguments given by
 //! name, to functions found by their names too),
 //! `comparison/script-epic-20.php` (what epic 20 built so far: the
-//! functions on numbers) and
+//! functions on numbers),
+//! `comparison/script-epic-34.php` (the functions of the extension
+//! `ctype`) and
 //! `comparison/script-overall.php` (some of what each epic built), run
 //! by `php -n` and by nphp in both of its modes, in 3 rounds. Each round
 //! runs PHP once, then each mode. Only the averages decide: over the 3
@@ -542,6 +544,13 @@ fn compare_scripts_with_php() {
             ScriptPart::WholeScript,
             "",
             "script-epic-20.php",
+            TURN_COUNT,
+        ),
+        (
+            "script-epic-34.php",
+            ScriptPart::WholeScript,
+            "",
+            "script-epic-34.php",
             TURN_COUNT,
         ),
         (
