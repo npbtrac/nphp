@@ -245,7 +245,7 @@ fn judge_each_kind_of_test() {
         (
             "refused.phpt",
             TestOutcome::NphpRefuses,
-            "nphp: not supported: the function \"intdiv()\"",
+            "nphp: not supported: the function \"strlen()\"",
         ),
         (
             "environment.phpt",

@@ -16,6 +16,7 @@ mod array_blocks;
 mod array_items;
 mod array_paths;
 mod direct_lexer;
+mod float_functions;
 mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
 mod eval_code_store;
@@ -25,6 +26,7 @@ mod name_hasher;
 mod name_lists;
 #[allow(dead_code)]
 mod native_layout;
+mod number_functions;
 mod path_store;
 mod php_messages;
 mod php_name_catalogue;
@@ -45,6 +47,7 @@ mod script_server;
 mod script_allocator;
 #[allow(dead_code)]
 mod script_value;
+mod seeded_source;
 mod setting_files;
 mod site_check;
 mod site_lexer;
@@ -52,6 +55,7 @@ mod site_reader;
 mod slot_paths;
 mod small_blocks;
 // A compiled program finds paths and the time with it too.
+mod slot_types;
 #[allow(dead_code)]
 #[path = "../runtime/source_files.rs"]
 mod source_files;

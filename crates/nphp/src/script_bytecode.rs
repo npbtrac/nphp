@@ -29,12 +29,14 @@ use crate::script_program::{
 use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
     ComparisonOperator, FindKind, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
-    KeyUse, LIST_ARGUMENTS_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind,
-    ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL,
-    SPREAD_CALL, ScopeUse, StepDirection, TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer,
-    ValueView, cast_value, check_own_count, combine_text_bytes, compare_values, compute_arithmetic,
-    find_array_key, find_given_name, find_own_default, find_own_name, find_own_place, format_value,
-    is_integer_range, is_text_operation, measure_text_operation, test_condition,
+    KeyUse, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS,
+    OffsetReadKind, ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION, SIZE_FUNCTION,
+    SPREAD_ARRAY_CALL, SPREAD_CALL, ScopeUse, StepDirection, TIME_LIMIT_FUNCTION,
+    USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value, check_own_count, combine_text_bytes,
+    compare_values, compute_arithmetic, find_array_key, find_given_name, find_named_number,
+    find_own_default, find_own_name, find_own_place, format_value, is_integer_range,
+    is_number_function, is_text_operation, measure_text_operation, reads_values_late,
+    test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use crate::value_types::{StrictRule, TypeSet};
@@ -1433,6 +1435,22 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         named_call_items: block_compiler.named_call_items,
         may_limit_time: block_compiler.may_limit_time || script_program.uses_eval,
     }
+}
+
+/// The values of `mt_rand(<minimum>, <maximum>)` when they are two whole
+/// numbers from 0 up, written in the script in their order: then it gives
+/// what `rand` gives, with no error to report.
+fn find_written_range(argument_items: &[ScriptExpression]) -> Option<[ValueOperand; 2]> {
+    let [
+        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(minimum_value)),
+        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(maximum_value)),
+    ] = argument_items
+    else {
+        return None;
+    };
+    (0..=*maximum_value)
+        .contains(minimum_value)
+        .then_some([minimum_value, maximum_value].map(|&value| ValueOperand::ConstantValue(value)))
 }
 
 /// [`BytecodeProgram::outside_slot_items`]. Code that arrives may write
@@ -5756,6 +5774,7 @@ impl BlockCompiler {
                 name_value: Box::new(name_value),
                 argument_items: argument_items.to_vec(),
                 find_kind: FindKind::VariableCall,
+                is_named: false,
                 line_number,
             };
             self.compile_into(&call_expression, target_slot);
@@ -9296,6 +9315,15 @@ impl BlockCompiler {
         }
     }
 
+    /// The number of one of nphp's own functions, for the call that takes
+    /// it from `callee_slot`.
+    fn emit_own_number(&mut self, own_number: i64, callee_slot: u32) {
+        self.compile_into(
+            &ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(own_number)),
+            callee_slot,
+        );
+    }
+
     /// An expression whose value goes into `target_slot`.
     fn compile_into(&mut self, script_expression: &ScriptExpression, target_slot: u32) {
         if let Some(known_value) = self.find_known_value(script_expression) {
@@ -9571,6 +9599,7 @@ impl BlockCompiler {
                 argument_items,
                 find_kind,
                 line_number,
+                ..
             } if has_spread(argument_items) || *find_kind == FindKind::ArrayCall => {
                 self.may_limit_time = true;
                 match find_own_number(name_value).filter(|_| *find_kind == FindKind::VariableCall) {
@@ -9682,6 +9711,7 @@ impl BlockCompiler {
                 argument_items,
                 line_number,
                 find_kind,
+                ..
             } if let [
                 ScriptExpression::UseScope {
                     scope_use: ScopeUse::ListVariables,
@@ -9718,6 +9748,7 @@ impl BlockCompiler {
                 argument_items,
                 line_number,
                 find_kind,
+                ..
             } if let [counted_value] = &argument_items[..]
                 // `call_user_func` really calls it: a trace shows it.
                 && *find_kind == FindKind::VariableCall
@@ -9740,6 +9771,7 @@ impl BlockCompiler {
                 argument_items,
                 line_number,
                 find_kind,
+                ..
             } if let [pointed_value] = &argument_items[..]
                 && *find_kind == FindKind::VariableCall
                 && let Some(pointer_use) =
@@ -9751,22 +9783,68 @@ impl BlockCompiler {
                 name_value,
                 argument_items,
                 find_kind,
+                is_named,
                 line_number,
             } => {
+                let own_number = find_own_number(name_value);
+                if *is_named
+                    && own_number == Some(MERSENNE_RAND_FUNCTION)
+                    && let Some([minimum_operand, maximum_operand]) =
+                        find_written_range(argument_items)
+                {
+                    self.emit_instruction(
+                        CodeInstruction::RandomInto {
+                            target_slot,
+                            minimum_operand,
+                            maximum_operand,
+                        },
+                        create_place(*line_number, [0, 0]),
+                    );
+                    return;
+                }
                 // The function is found first, then the values are worked
                 // out, one after the other, as PHP does.
-                let callee_slot = self.compile_callee(
-                    name_value,
-                    *find_kind,
-                    *line_number,
-                    Some(argument_items.len() as u32),
-                );
+                // A function on numbers is written right before the call,
+                // after its values: one step can then do all of it.
+                let argument_count = argument_items.len() as u32;
+                let late_number = own_number
+                    .map(|own_number| {
+                        if *is_named {
+                            find_named_number(own_number, argument_count)
+                        } else {
+                            own_number
+                        }
+                    })
+                    .filter(|&own_number| is_number_function(own_number, argument_count));
+                let callee_slot = if late_number.is_some() {
+                    self.allocate_temporary()
+                } else {
+                    self.compile_callee(name_value, *find_kind, *line_number, Some(argument_count))
+                };
                 let argument_slot = self.slot_count;
                 for _ in argument_items {
                     self.allocate_temporary();
                 }
-                for (argument_index, argument_value) in argument_items.iter().enumerate() {
-                    self.compile_into(argument_value, argument_slot + argument_index as u32);
+                let reads_first_late = late_number.is_some_and(reads_values_late)
+                    && matches!(
+                        &argument_items[..],
+                        [ScriptExpression::VariableRead { .. }, second_value]
+                            if !matches!(
+                                second_value,
+                                ScriptExpression::VariableRead { .. }
+                                    | ScriptExpression::ConstantValue(_)
+                            )
+                    );
+                if reads_first_late {
+                    self.compile_into(&argument_items[1], argument_slot + 1);
+                    self.compile_into(&argument_items[0], argument_slot);
+                } else {
+                    for (argument_index, argument_value) in argument_items.iter().enumerate() {
+                        self.compile_into(argument_value, argument_slot + argument_index as u32);
+                    }
+                }
+                if let Some(own_number) = late_number {
+                    self.emit_own_number(own_number, callee_slot);
                 }
                 self.emit_instruction(
                     CodeInstruction::CallFound {

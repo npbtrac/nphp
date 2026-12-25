@@ -16,9 +16,10 @@ pub const CONSTANT_NAMES: &str = include_str!("php_constant_names.txt");
 /// (none: `null`).
 pub const SETTING_ITEMS: &str = include_str!("php_setting_items.txt");
 
-/// The lists where a running program has them. (The constants above are
-/// for what is worked out when nphp is built: a use of one while a program
-/// runs would bring a copy of the list to its piece.)
+/// The lists where a running program has them, away from the tables most
+/// programs read (`build.rs`). (The constants above are for what is worked
+/// out when nphp is built: a use of one while a program runs would bring a
+/// copy of the list to its piece.)
 #[cfg(nphp_runtime)]
 mod kept_lists {
     use super::{CONSTANT_NAMES, FUNCTION_NAMES, SETTING_ITEMS};
@@ -31,12 +32,15 @@ mod kept_lists {
 
     #[cfg(not(nphp_borrows_lists))]
     #[unsafe(no_mangle)]
+    #[unsafe(link_section = ".far_rodata.functions")]
     pub static NPHP_FUNCTION_NAMES: [u8; FUNCTION_NAMES.len()] = copy_bytes(FUNCTION_NAMES);
     #[cfg(not(nphp_borrows_lists))]
     #[unsafe(no_mangle)]
+    #[unsafe(link_section = ".far_rodata.constants")]
     pub static NPHP_CONSTANT_NAMES: [u8; CONSTANT_NAMES.len()] = copy_bytes(CONSTANT_NAMES);
     #[cfg(not(nphp_borrows_lists))]
     #[unsafe(no_mangle)]
+    #[unsafe(link_section = ".far_rodata.settings")]
     pub static NPHP_SETTING_ITEMS: [u8; SETTING_ITEMS.len()] = copy_bytes(SETTING_ITEMS);
 
     // Safety: build.rs links these to the lists above in the piece for

@@ -20,7 +20,7 @@ use crate::function_names::{find_function_number, find_function_record};
 use crate::native_layout::{
     EVAL_PARAMETER_ADDRESS, FALSE_TAG, INTEGER_TAG, MESSAGE_ADDRESS, NULL_TAG, UNSET_TAG,
 };
-use crate::php_messages::{NoticeList, write_call_frame, write_lossy_path, write_named_frame};
+use crate::php_messages::{ValueNotice, NoticeList, write_call_frame, write_lossy_path, write_named_frame};
 use crate::text_heap::TextBlock;
 use crate::named_calls::{LeftValues, PLACE_CELL_COUNT, NameList, NamedState, write_user_call};
 use crate::value_cells::{
@@ -29,7 +29,7 @@ use crate::value_cells::{
     release_uncounted, view_cell, write_failure, write_message, write_stop,
 };
 use crate::value_rules::{
-    ARRAY_CALL_FUNCTION, CallFailure, EVAL_FUNCTION_BASE, FindKind, FunctionFailure, NAMED_ARGUMENT_FAILURE, ParameterPlace, USER_CALL_FUNCTION, ValueView, find_own_default, find_own_name, find_own_place, find_rest_failure, write_missing_argument,
+    ARRAY_CALL_FUNCTION, COMBINED_FRACTION_FUNCTION, COMBINED_FRACTION_NOTICE, CallFailure, EVAL_FUNCTION_BASE, FindKind, FunctionFailure, NAMED_ARGUMENT_FAILURE, ParameterPlace, USER_CALL_FUNCTION, ValueView, find_own_default, find_own_name, find_own_place, find_rest_failure, write_missing_argument,
 };
 
 /// What starts a frame whose place the compiled code gives, in a report
@@ -348,7 +348,15 @@ unsafe fn find_user_function(
         let argument_name = name_list.find_name(name_index);
         let name_failure =
             match found_places.find_place(name_index) {
-                None => FunctionFailure::UnknownParameter(argument_name),
+                None => {
+                    // PHP warns of it before it looks at the names.
+                    if function_number == COMBINED_FRACTION_FUNCTION {
+                        let use_notice = NoticeList::default();
+                        use_notice.add_notice(ValueNotice::DeprecatedUse(COMBINED_FRACTION_NOTICE));
+                        keep_notices(&use_notice);
+                    }
+                    FunctionFailure::UnknownParameter(argument_name)
+                }
                 Some(ParameterPlace::KnownParameter(parameter_index))
                     if (parameter_index as usize) < first_named =>
                 {

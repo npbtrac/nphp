@@ -758,6 +758,11 @@ impl CodeAssembler {
         self.emit_field_operation((&[0xF2], 0), &[0x0F, 0x10], float_register, memory_offset);
     }
 
+    /// `movsd [memory], xmm0`.
+    pub fn emit_store_first_float(&mut self, memory_offset: u32) {
+        self.emit_field_operation((&[0xF2], 0), &[0x0F, 0x11], 0, memory_offset);
+    }
+
     /// `addsd`, `subsd`, `mulsd` or `divsd` (`FLOAT_*_OPCODE`) `xmm0, xmm1`.
     pub fn emit_float_operation(&mut self, operation_opcode: u8) {
         self.emit_bytes(&[0xF2, 0x0F, operation_opcode, 0xC1]);
@@ -767,6 +772,11 @@ impl CodeAssembler {
     /// xmm1 is 0 (or NAN, which also sets ZF).
     pub fn emit_compare_float_zero(&mut self) {
         self.emit_bytes(&[0x66, 0x0F, 0x57, 0xD2, 0x66, 0x0F, 0x2E, 0xCA]);
+    }
+
+    /// `movaps xmm1, xmm0`.
+    pub fn emit_copy_float(&mut self) {
+        self.emit_bytes(&[0x0F, 0x28, 0xC8]);
     }
 
     /// `movq xmm, reg`: a float from its bits.

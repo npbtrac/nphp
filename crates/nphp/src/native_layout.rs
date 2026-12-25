@@ -18,6 +18,10 @@ pub const DATA_ADDRESS: u64 = 0x4000_0000;
 /// (`runtime/names_runtime.rs`) is loaded, in a program that has one:
 /// 1 MiB below the program's memory.
 pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000;
+/// Where the runtime's piece for PHP's functions on numbers
+/// (`runtime/numbers_runtime.rs`) is loaded, in a program that can call
+/// one: the 1 MiB below the piece for names.
+pub const NUMBERS_RUNTIME_ADDRESS: u64 = NAMES_RUNTIME_ADDRESS - 0x10_0000;
 /// Where the runtime's piece for types (`runtime/types_runtime.rs`) is
 /// loaded, in a program that has one: the last 256 KiB there.
 pub const TYPES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x4_0000;
@@ -87,7 +91,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory, and what the runtime keeps after it.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 5264;
+pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 5280;
 /// The state itself: the lists of freed blocks, and three numbers. Other
 /// fields of the program follow it.
 pub const HEAP_LISTS_SIZE: u32 = 568;
@@ -284,6 +288,15 @@ pub const KEPT_KEYS_ADDRESS: u64 = DATA_ADDRESS + KEPT_KEYS_FIELD as u64;
 pub const LAST_MISS_FIELD: u32 = KEPT_KEYS_FIELD + KEPT_KEYS_SIZE;
 pub const LAST_MISS_SIZE: u32 = 32;
 pub const LAST_MISS_ADDRESS: u64 = DATA_ADDRESS + LAST_MISS_FIELD as u64;
+/// The address of the block that keeps the generator of `rand` and
+/// `mt_rand` once the script gave a seed (`src/seeded_source.rs`); 0 when
+/// it gave none.
+pub const SEEDED_STATE_FIELD: u32 = LAST_MISS_FIELD + LAST_MISS_SIZE;
+pub const SEEDED_STATE_ADDRESS: u64 = DATA_ADDRESS + SEEDED_STATE_FIELD as u64;
+/// The address of the routine that calls a number function found by its
+/// name (`runtime/numbers_runtime.rs`), in a program that carries it.
+pub const NUMBER_CALL_FIELD: u32 = SEEDED_STATE_FIELD + 8;
+pub const NUMBER_CALL_ADDRESS: u64 = DATA_ADDRESS + NUMBER_CALL_FIELD as u64;
 /// The fields of the heap, of arrays, of scopes and of the piece for
 /// `eval`, each with its size, in the order they are in: none may be where
 /// another is, and the last ends where the fields here do.
@@ -318,7 +331,8 @@ const _: () = {
     }
     let (last_field, last_size) = LAST_FIELD_ITEMS[LAST_FIELD_ITEMS.len() - 1];
     assert!(last_field + last_size <= LAST_MISS_FIELD);
-    assert!(LAST_MISS_FIELD + LAST_MISS_SIZE == HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+    assert!(LAST_MISS_FIELD + LAST_MISS_SIZE <= SEEDED_STATE_FIELD);
+    assert!(NUMBER_CALL_FIELD + 8 == HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 };
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);

@@ -571,8 +571,10 @@ fn carry_the_piece_only_when_needed() {
         header_counts.push(u16::from_le_bytes([program_bytes[56], program_bytes[57]]));
     }
     let _ = std::fs::remove_dir_all(&test_folder);
-    // The constant data of the piece and its code have a header each.
-    assert_eq!(header_counts, [5, 7]);
+    // The constant data of a piece and its code have a header each. The
+    // second program has the piece for the functions on numbers too, which
+    // a name may be of.
+    assert_eq!(header_counts, [5, 9]);
 }
 
 /// Compiled programs keep the functions the last 8 calls by name found:

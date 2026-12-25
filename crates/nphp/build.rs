@@ -2,7 +2,9 @@
 //! every program carries (`runtime/native_runtime.rs`, at
 //! `RUNTIME_ADDRESS`), the one only a program that finds variables
 //! or functions by name carries (`runtime/names_runtime.rs`, with its
-//! modules, at `NAMES_RUNTIME_ADDRESS`), and the one only a program that
+//! modules, at `NAMES_RUNTIME_ADDRESS`), the one only a program that can
+//! call a function on numbers carries (`runtime/numbers_runtime.rs`, at
+//! `NUMBERS_RUNTIME_ADDRESS`), and the one only a program that
 //! uses `eval` carries (`runtime/eval_runtime.rs`: nphp's reader and
 //! interpreter, at `EVAL_RUNTIME_ADDRESS`). Each is compiled with the
 //! Rust compiler that builds nphp, with no standard library (and
@@ -60,6 +62,9 @@ fn main() {
         "src/script_bytecode.rs",
         "src/script_value.rs",
         "src/random_source.rs",
+        "src/seeded_source.rs",
+        "src/float_functions.rs",
+        "src/number_functions.rs",
         "src/script_interpreter.rs",
         "src/number_steps.rs",
         "src/php_function_names.txt",
@@ -85,6 +90,11 @@ fn main() {
                 "named_arguments",
                 "constant_names",
             ][..],
+        ),
+        (
+            "numbers_runtime",
+            native_layout::NUMBERS_RUNTIME_ADDRESS,
+            &[][..],
         ),
         (
             "types_runtime",
@@ -187,7 +197,13 @@ fn build_runtime_piece(
     let script_path = output_folder.join(format!("{piece_name}.ld"));
     std::fs::write(
         &script_path,
-        create_linker_script(&exported_names[0], piece_address, &used_text),
+        create_linker_script(
+            piece_name,
+            &exported_names[0],
+            piece_address,
+            &used_text,
+            &list_section_names(&library_path),
+        ),
     )
     .expect("OUT_DIR is writable");
     let linked_path = output_folder.join(format!("{piece_name}.elf"));
@@ -286,41 +302,125 @@ const CODE_START_NAME: &str = "nphp_code_start";
 /// as few pages of the piece as it can. Each function is in a section of
 /// its own, and one the piece doesn't have is passed by.
 ///
-/// They start on a page of 4096 bytes, each on a 64-byte line, the
+/// Large tables that few programs read (`link_section = ".far_rodata"`)
+/// come first of the constant data, away from what the used functions
+/// read: Linux maps 64 KiB around each page that is touched. So do the
+/// tables the compiler made for functions no measured script runs
+/// ([`list_idle_tables`]).
+///
+/// The used functions start on a page of 4096 bytes, each on a 64-byte line, the
 /// processor's unit of code: otherwise where each starts, and with it its
 /// time, changes with the constants and the functions before it (compiled
-/// `string-joins` took 1% more).
+/// `string-joins` took 1% more). Those of the piece for `eval` start on 32
+/// bytes: closer together they take 64 KiB less memory in a program that
+/// includes files, and no more time.
 ///
 /// The functions the list has after its line `# rare`, which no measured
 /// script runs, come after those, close together.
-fn create_linker_script(entry_name: &str, piece_address: u64, used_text: &str) -> String {
+fn create_linker_script(
+    piece_name: &str,
+    entry_name: &str,
+    piece_address: u64,
+    used_text: &str,
+    section_names: &[String],
+) -> String {
     let (measured_text, rare_text) = split_used_text(used_text);
     let list_sections = |list_text: &str| -> String {
         list_used_functions(list_text)
-            // One marked cold is in a section of another name.
-            .map(|symbol_name| format!("*(.text.{symbol_name} .text.unlikely.{symbol_name}) "))
+            // One marked cold is in a section of another name. Of two with
+            // one name, the compiler numbers one, anew in each build.
+            .map(|symbol_name| {
+                let plain_name = cut_copy_number(symbol_name);
+                format!(
+                    "*(.text.{plain_name} .text.{plain_name}.[0-9]* .text.unlikely.{plain_name} \
+                     .text.unlikely.{plain_name}.[0-9]*) "
+                )
+            })
             .collect()
     };
     let used_sections = list_sections(measured_text);
     let rare_sections = list_sections(rare_text);
-    let used_values: String = list_used_functions(used_text)
+    let used_values: String = list_used_functions(measured_text)
         .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
         .collect();
+    let far_tables = match piece_name {
+        // Every program has it, and its other tables end just before a
+        // page does: nothing is won there.
+        "native_runtime" => String::new(),
+        _ => format!(
+            "*(.far_rodata .far_rodata.*) {}",
+            list_idle_tables(section_names, measured_text)
+        ),
+    };
+    // The piece for `eval` has many functions, whose ends would leave
+    // 9 KiB empty among those an included file takes.
+    let function_unit = if piece_name == "eval_runtime" { 32 } else { 64 };
     format!(
         "ENTRY({entry_name})
 SECTIONS {{
   . = {piece_address:#x};
-  .rodata : {{ {used_values}*(.rodata .rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
+  .rodata : {{ {far_tables} {used_values}*(.rodata .rodata.*) *(.far_rodata .far_rodata.*) *(.data.rel.ro .data.rel.ro.*) *(.got) *(.got.plt) }}
   {VALUES_END_NAME} = .;
   . = ALIGN(4096);
   {CODE_START_NAME} = .;
-  .used_text : SUBALIGN(64) {{ {used_sections}}}
+  .used_text : SUBALIGN({function_unit}) {{ {used_sections}}}
   .rare_text ALIGN(64) : SUBALIGN(16) {{ {rare_sections}}}
   .text : {{ *(.text .text.*) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
 "
     )
+}
+
+/// The names of the sections of a library's object files, each once.
+fn list_section_names(library_path: &Path) -> Vec<String> {
+    let section_output = Command::new("readelf")
+        .args(["--section-headers", "--wide"])
+        .arg(library_path)
+        .output()
+        .expect("readelf runs");
+    let mut found_names = std::collections::HashSet::new();
+    String::from_utf8_lossy(&section_output.stdout)
+        .lines()
+        // `  [ 5] .text.name PROGBITS ...`
+        .filter_map(|section_line| section_line.split_once("] ")?.1.split_whitespace().next())
+        .filter(|section_name| found_names.insert(section_name.to_string()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The sections of the tables that stand away from what the used
+/// functions read: those of functions `measured_text` doesn't list, and
+/// core's table for floats written with many digits, `..._128`: 10 KiB few
+/// scripts read.
+fn list_idle_tables(section_names: &[String], measured_text: &str) -> String {
+    let used_names: std::collections::HashSet<&str> = list_used_functions(measured_text)
+        .map(cut_copy_number)
+        .collect();
+    let function_names: std::collections::HashSet<&str> = section_names
+        .iter()
+        .filter_map(|section_name| section_name.strip_prefix(".text."))
+        .map(cut_cold_mark)
+        .collect();
+    section_names
+        .iter()
+        .filter(|section_name| {
+            section_name
+                .strip_prefix(".rodata.")
+                .map(cut_cold_mark)
+                .is_some_and(|table_name| {
+                    table_name.ends_with("_128")
+                        || function_names.contains(table_name)
+                            && !used_names.contains(cut_copy_number(table_name))
+                })
+        })
+        .map(|section_name| format!("*({section_name}) "))
+        .collect()
+}
+
+/// A section's name without the mark of one for code that seldom runs.
+fn cut_cold_mark(symbol_name: &str) -> &str {
+    symbol_name.strip_prefix("unlikely.").unwrap_or(symbol_name)
 }
 
 /// `used_runtime_functions.txt` in its two parts: the functions measured
@@ -444,6 +544,22 @@ fn order_hot_functions() {
     println!("cargo::rustc-link-arg-bins=-Wl,-z,max-page-size=65536");
     // Another C library has other functions: those it lacks are passed by.
     println!("cargo::rustc-link-arg-bins=-Wl,--no-warn-symbol-ordering");
+}
+
+/// A symbol's name without the number the compiler puts after one of two
+/// functions with the same name (`....2903`).
+fn cut_copy_number(symbol_name: &str) -> &str {
+    match symbol_name.rsplit_once('.') {
+        Some((plain_name, copy_number))
+            if !copy_number.is_empty()
+                && copy_number
+                    .bytes()
+                    .all(|name_byte| name_byte.is_ascii_digit()) =>
+        {
+            plain_name
+        }
+        _ => symbol_name,
+    }
 }
 
 /// The functions a list of used functions names, in its order.
