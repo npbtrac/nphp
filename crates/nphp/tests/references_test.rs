@@ -209,3 +209,46 @@ fn refuse_unbuilt_parameters() {
         );
     }
 }
+
+/// A parameter by reference of the wrong type, and a call with too few
+/// values, whose stack traces show the variables' values.
+#[test]
+fn stop_wrong_arguments() {
+    for (test_name, script_lines, shown_items) in [
+        (
+            "wrong-type",
+            "function f(array &$n, $q) {}\n$v = 1; f($v);\n",
+            [
+                "TypeError: f(): Argument #1 ($n) must be of type array, int given, called in ",
+                "main.php(3): f(1)\n",
+            ],
+        ),
+        (
+            "too-few",
+            "function f(array &$n, int &$k, $q, $z = 1) { return func_num_args(); }\n\
+             $v = [1]; $w = '2'; f($v, $w);\n",
+            [
+                "ArgumentCountError: Too few arguments to function f(), 2 passed in ",
+                "main.php(3): f(Array, 2)\n",
+            ],
+        ),
+        (
+            "unset-variable",
+            "function f(int &$n) {}\nf($none);\n",
+            [
+                "TypeError: f(): Argument #1 ($n) must be of type int, null given, called in ",
+                "main.php(3): f(NULL)\n",
+            ],
+        ),
+    ] {
+        let script_text = format!("<?php\n{script_lines}");
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
+        for shown_text in shown_items {
+            assert!(
+                run_answer.output_text.contains(shown_text),
+                "{test_name}: {run_answer:?}"
+            );
+        }
+    }
+}
