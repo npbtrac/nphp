@@ -9,6 +9,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -702,6 +703,26 @@ pub struct FunctionParameter {
     pub line_number: u32,
 }
 
+/// PHP's error for a value that is no variable given to a parameter
+/// `&$name`.
+pub fn describe_shared_argument(
+    script_program: &ScriptProgram,
+    function_index: usize,
+    parameter_index: usize,
+) -> String {
+    let script_function = &script_program.function_items[function_index];
+    let parameter_name = script_function
+        .function_body
+        .as_ref()
+        .and_then(|function_body| function_body.list_parameter_names().nth(parameter_index))
+        .unwrap_or_default();
+    format!(
+        "{}(): Argument #{} (${parameter_name}) could not be passed by reference",
+        script_function.function_name,
+        parameter_index + 1
+    )
+}
+
 impl FunctionParameter {
     /// Whether its type is checked on a copy of its value: it is by
     /// reference, and some value is not of the type.
@@ -919,7 +940,8 @@ impl UnsetScope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(nphp_runtime), derive(PartialEq))]
 pub enum ScriptStatement {
     /// Text outside the tags.
     PrintText(Vec<u8>),
@@ -1016,6 +1038,15 @@ pub enum ScriptStatement {
         return_value: Option<ScriptExpression>,
         line_number: u32,
     },
+}
+
+/// The program's runtime compares prepared code only, whose statements are
+/// thrown away: two lists that have some are not the same.
+#[cfg(nphp_runtime)]
+impl PartialEq for ScriptStatement {
+    fn eq(&self, _: &ScriptStatement) -> bool {
+        false
+    }
 }
 
 /// A value written in the script.
@@ -1123,7 +1154,8 @@ pub enum CombineOperator {
     JoinText,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(nphp_runtime), derive(PartialEq))]
 pub enum ScriptExpression {
     ConstantValue(ScriptConstant),
     /// `[<value>, <key> => <value>]` or `array(...)`.
@@ -1194,6 +1226,8 @@ pub enum ScriptExpression {
     CallByName {
         name_value: Box<ScriptExpression>,
         argument_items: Vec<ScriptExpression>,
+        /// The line each value ends on, when one is not on the call's.
+        argument_lines: Box<[u32]>,
         find_kind: FindKind,
         /// Whether it is a call of one of nphp's own functions as any
         /// other's, `min(1, 2)`
@@ -1293,6 +1327,18 @@ pub enum ScriptExpression {
     ShareVariable {
         variable_slot: usize,
     },
+    /// Any other value given to the parameter `&$name` with this index of
+    /// this function: PHP's notice when a call gives it, its error when
+    /// not.
+    ShareResult {
+        shared_value: Box<ScriptExpression>,
+        function_index: usize,
+        parameter_index: usize,
+        line_number: u32,
+    },
+    /// A value of a call that finds its function while the script runs,
+    /// where one it may find has a parameter `&$name`.
+    ShareFound(Box<FoundArgument>),
     /// `<checked> ?? <other>`: the first value, or, when it is `null` or a
     /// variable with no value (no warning), the other one, worked out only
     /// then.
@@ -1431,11 +1477,29 @@ pub enum ScriptExpression {
         /// exist as its call does.
         written_name: Option<Box<str>>,
         argument_items: Vec<ScriptExpression>,
+        /// The line each value ends on, when one is not on the call's.
+        argument_lines: Box<[u32]>,
         /// The line of the call's start, where PHP names a failed call.
         line_number: u32,
     },
     /// A call that gives its last values by name: `name(1, size: 2)`.
     NamedCall(Box<NamedCall>),
+}
+
+/// Of prepared code, the default values of parameters are left: here only
+/// constants are ever the same. Any other two make the runtime prepare the
+/// code again, in place of using what it kept.
+#[cfg(nphp_runtime)]
+impl PartialEq for ScriptExpression {
+    fn eq(&self, other_expression: &ScriptExpression) -> bool {
+        match (self, other_expression) {
+            (
+                ScriptExpression::ConstantValue(left_constant),
+                ScriptExpression::ConstantValue(right_constant),
+            ) => left_constant == right_constant,
+            _ => false,
+        }
+    }
 }
 
 /// A call whose last values each name their parameter.
@@ -1447,6 +1511,49 @@ pub struct NamedCall {
     pub call_expression: ScriptExpression,
     /// The names of its last values, in order.
     pub name_items: Vec<ArgumentName>,
+}
+
+/// A value for a function a call finds while the script runs.
+#[derive(Debug, PartialEq)]
+pub struct FoundArgument {
+    pub argument_value: ScriptExpression,
+    /// The functions that take it by reference.
+    pub sharing_items: Vec<SharingFunction>,
+    pub line_number: u32,
+}
+
+impl Clone for FoundArgument {
+    /// Its own code, which few scripts run: the copy of an expression is
+    /// four times as long with this one's in it.
+    #[cold]
+    #[inline(never)]
+    fn clone(&self) -> FoundArgument {
+        FoundArgument {
+            argument_value: self.argument_value.clone(),
+            sharing_items: self.sharing_items.clone(),
+            line_number: self.line_number,
+        }
+    }
+}
+
+impl FoundArgument {
+    /// Whether `call_user_func` gives it.
+    pub fn is_user_call(&self) -> bool {
+        self.sharing_items
+            .iter()
+            .any(|sharing_function| sharing_function.user_warning.is_some())
+    }
+}
+
+/// A function with a parameter `&$name` a call may find.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharingFunction {
+    pub function_index: usize,
+    /// The parameter the value is for.
+    pub parameter_index: usize,
+    /// PHP's warning when `call_user_func` calls it, which always gives
+    /// values.
+    pub user_warning: Option<String>,
 }
 
 /// The name of a value of a call: `size` in `name(size: 2)`.
@@ -1481,7 +1588,8 @@ impl ScriptExpression {
             {
                 !matches!(
                     (name_bytes.as_slice(), argument_items.as_slice()),
-                    (b"count" | b"sizeof", [_])
+                    (b"count" | b"sizeof" | b"dechex", [_])
+                        | (b"min" | b"max", [_, _])
                         | (b"defined", [ScriptExpression::ConstantValue(_)])
                 )
             }

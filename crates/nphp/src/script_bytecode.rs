@@ -19,13 +19,13 @@ use crate::array_blocks::{ArrayKey, ArrayValue};
 use crate::array_items::ItemValue;
 use crate::array_paths::{PathAction, cast_to_array};
 use crate::extension_registry::FunctionIndex;
-use crate::php_messages::{E_NOTICE, NoticeList};
+use crate::php_messages::{E_NOTICE, E_WARNING, NoticeList};
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
-    ArgumentName, ArrayElement, AssignTarget, CombineOperator, FixedKind, FunctionBody,
-    FunctionParameter, IncludeKind, LogicOperator, MatchArm, NameMap, NamedCall, PatternElement,
-    ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement,
-    SwitchCase, TemplatePart, UnsetScope,
+    ArgumentName, ArrayElement, AssignTarget, CombineOperator, FixedKind, FoundArgument,
+    FunctionBody, FunctionParameter, IncludeKind, LogicOperator, MatchArm, NameMap, NamedCall,
+    PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
+    ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
 };
 use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
@@ -599,6 +599,12 @@ pub enum CodeInstruction {
     /// `next(<value>)` of a value that is no variable: PHP's error.
     RefuseReference {
         pointer_use: PointerUse,
+    },
+    /// `name(<value>)` of a value that is no variable, for a parameter
+    /// `&$name`: PHP's error.
+    RefuseArgument {
+        function_index: u32,
+        parameter_index: u32,
     },
     /// The start of a `foreach` over `source`: the array, or `[]` with
     /// PHP's warning for any other value, goes into `list_slot`, and the
@@ -5471,6 +5477,7 @@ impl BlockCompiler {
             | CodeInstruction::CheckGiven { .. }
             | CodeInstruction::EnterBody { .. }
             | CodeInstruction::RefuseReference { .. }
+            | CodeInstruction::RefuseArgument { .. }
             // What was worked out stays in the parameter.
             | CodeInstruction::KeepDefault { .. } => None,
             CodeInstruction::CopyValue {
@@ -6055,6 +6062,7 @@ impl BlockCompiler {
             let call_expression = ScriptExpression::CallByName {
                 name_value: Box::new(name_value),
                 argument_items: argument_items.to_vec(),
+                argument_lines: Box::default(),
                 find_kind: FindKind::VariableCall,
                 is_named: false,
                 line_number,
@@ -6133,6 +6141,7 @@ impl BlockCompiler {
                 written_name,
                 argument_items,
                 line_number,
+                ..
             } => self.compile_program_call(
                 (*function_index, written_name.as_deref()),
                 (argument_items, name_items),
@@ -6219,7 +6228,10 @@ impl BlockCompiler {
             self.allocate_temporary();
         }
         for (argument_index, argument_value) in argument_items.iter().enumerate() {
-            self.compile_into(argument_value, argument_slot + argument_index as u32);
+            self.compile_found_value(
+                argument_value,
+                (argument_slot + argument_index as u32, callee_slot),
+            );
             if let Some(name_index) = argument_index.checked_sub(positional_count)
                 && !own_number.is_some_and(|own_number| {
                     is_own_name_right(own_number, positional_count, name_items, name_index)
@@ -8241,11 +8253,13 @@ impl BlockCompiler {
                 function_index,
                 written_name,
                 argument_items,
+                argument_lines,
                 line_number,
             } if has_spread(argument_items) => Some(ScriptExpression::CallFunction {
                 function_index: *function_index,
                 written_name: written_name.clone(),
                 argument_items: self.flatten_call_spreads(argument_items)?,
+                argument_lines: argument_lines.clone(),
                 line_number: *line_number,
             }),
             _ => None,
@@ -10058,6 +10072,7 @@ impl BlockCompiler {
                 written_name,
                 argument_items,
                 line_number,
+                ..
             } if has_spread(argument_items) => {
                 // Found by its name when it runs, before its values are
                 // worked out, unless it exists from the script's start.
@@ -10142,6 +10157,30 @@ impl BlockCompiler {
                     InstructionPlace::default(),
                 );
             }
+            ScriptExpression::ShareResult {
+                shared_value,
+                function_index,
+                parameter_index,
+                line_number,
+            } => {
+                self.compile_into(shared_value, target_slot);
+                if !shared_value.is_call_result() {
+                    self.emit_instruction(
+                        CodeInstruction::RefuseArgument {
+                            function_index: *function_index as u32,
+                            parameter_index: *parameter_index as u32,
+                        },
+                        create_place(*line_number, [0, 0]),
+                    );
+                    return;
+                }
+                // The parameter is the only variable with the value: it has
+                // no need of a reference.
+                self.give_reference_notice(*line_number);
+            }
+            ScriptExpression::ShareFound(_) => {
+                unreachable!("only a call by name has such a value")
+            }
             ScriptExpression::GlobalName { .. } | ScriptExpression::SharedName { .. } => {
                 unreachable!("only a variable found by its name has it as its name")
             }
@@ -10211,6 +10250,7 @@ impl BlockCompiler {
                 written_name,
                 argument_items,
                 line_number,
+                ..
             } => self.compile_program_call(
                 (*function_index, written_name.as_deref()),
                 (argument_items, &[]),
@@ -10316,6 +10356,7 @@ impl BlockCompiler {
                 find_kind,
                 is_named,
                 line_number,
+                ..
             } => {
                 let own_number = find_own_number(name_value);
                 if *is_named
@@ -10372,7 +10413,10 @@ impl BlockCompiler {
                     self.compile_into(&argument_items[0], argument_slot);
                 } else {
                     for (argument_index, argument_value) in argument_items.iter().enumerate() {
-                        self.compile_into(argument_value, argument_slot + argument_index as u32);
+                        self.compile_found_value(
+                            argument_value,
+                            (argument_slot + argument_index as u32, callee_slot),
+                        );
                     }
                 }
                 if let Some(own_number) = late_number {
@@ -10793,6 +10837,8 @@ impl BlockCompiler {
             | ScriptExpression::IncludeFile { .. }
             | ScriptExpression::IncludePath { .. }
             | ScriptExpression::ShareVariable { .. }
+            | ScriptExpression::ShareResult { .. }
+            | ScriptExpression::ShareFound(_)
             | ScriptExpression::CallFunction { .. }
             | ScriptExpression::NamedCall(_) => {
                 let target_slot = self.allocate_temporary();
@@ -12210,16 +12256,7 @@ impl BlockCompiler {
                     );
                     return;
                 }
-                let text_index = self.text_items.len() as u32;
-                self.text_items
-                    .push(b"Only variables should be passed by reference".to_vec());
-                self.emit_instruction(
-                    CodeInstruction::GiveNotice {
-                        error_level: E_NOTICE as u32,
-                        text_index,
-                    },
-                    create_place(line_number, [0, 0]),
-                );
+                self.give_reference_notice(line_number);
                 emit_use(
                     self,
                     CompiledValue {
@@ -12229,6 +12266,127 @@ impl BlockCompiler {
                 );
             }
         }
+    }
+
+    /// A value of a call of the function found in `callee_slot`.
+    fn compile_found_value(
+        &mut self,
+        argument_value: &ScriptExpression,
+        (target_slot, callee_slot): (u32, u32),
+    ) {
+        if let ScriptExpression::ShareFound(found_argument) = argument_value {
+            self.compile_found_argument(found_argument, (target_slot, callee_slot));
+        } else {
+            self.compile_into(argument_value, target_slot);
+        }
+    }
+
+    /// A value for the function found in `callee_slot`, by reference when
+    /// that is one that takes it so.
+    #[cold]
+    #[inline(never)]
+    fn compile_found_argument(
+        &mut self,
+        found_argument: &FoundArgument,
+        (target_slot, callee_slot): (u32, u32),
+    ) {
+        let FoundArgument {
+            argument_value,
+            sharing_items,
+            line_number,
+        } = found_argument;
+        let emit_look = |block_compiler: &mut Self, function_index: usize, jump_when: bool| {
+            block_compiler.emit_instruction(
+                CodeInstruction::JumpIfCompare {
+                    comparison_operator: ComparisonOperator::IsIdentical,
+                    jump_when,
+                    left_operand: ValueOperand::SlotValue(callee_slot),
+                    right_operand: ValueOperand::ConstantValue(function_index as i64),
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            )
+        };
+        let shared_slot = match argument_value {
+            ScriptExpression::VariableByName { name_value, .. }
+                if !found_argument.is_user_call() =>
+            {
+                match **name_value {
+                    ScriptExpression::SharedName { variable_slot } => Some(variable_slot as u32),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(source_slot) = shared_slot {
+            let share_jumps: Vec<usize> = sharing_items
+                .iter()
+                .map(|sharing_function| emit_look(self, sharing_function.function_index, true))
+                .collect();
+            let mut branch_start = self.enter_branch();
+            self.compile_into(argument_value, target_slot);
+            self.leave_branch(&mut branch_start);
+            let end_jump = self.emit_instruction(
+                CodeInstruction::JumpTo { target_index: 0 },
+                InstructionPlace::default(),
+            );
+            let share_index = self.instruction_items.len() as u32;
+            for share_jump in share_jumps {
+                self.patch_jump(share_jump, share_index);
+            }
+            self.emit_instruction(
+                CodeInstruction::ShareSlot {
+                    target_slot,
+                    source_slot,
+                },
+                InstructionPlace::default(),
+            );
+            let end_index = self.instruction_items.len() as u32;
+            self.patch_jump(end_jump, end_index);
+            return;
+        }
+        self.compile_into(argument_value, target_slot);
+        for sharing_function in sharing_items {
+            let next_jump = emit_look(self, sharing_function.function_index, false);
+            if let Some(user_warning) = &sharing_function.user_warning {
+                self.give_notice(E_WARNING, user_warning, *line_number);
+            } else if argument_value.is_call_result() {
+                self.give_reference_notice(*line_number);
+            } else {
+                self.emit_instruction(
+                    CodeInstruction::RefuseArgument {
+                        function_index: sharing_function.function_index as u32,
+                        parameter_index: sharing_function.parameter_index as u32,
+                    },
+                    create_place(*line_number, [0, 0]),
+                );
+            }
+            let next_index = self.instruction_items.len() as u32;
+            self.patch_jump(next_jump, next_index);
+        }
+    }
+
+    /// PHP's notice for what a call gives where a variable should be.
+    fn give_reference_notice(&mut self, line_number: u32) {
+        self.give_notice(
+            E_NOTICE,
+            "Only variables should be passed by reference",
+            line_number,
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn give_notice(&mut self, error_level: i64, notice_text: &str, line_number: u32) {
+        let text_index = self.text_items.len() as u32;
+        self.text_items.push(notice_text.as_bytes().to_vec());
+        self.emit_instruction(
+            CodeInstruction::GiveNotice {
+                error_level: error_level as u32,
+                text_index,
+            },
+            create_place(line_number, [0, 0]),
+        );
     }
 
     /// The name of the variable an offset is written in, when it is found
@@ -13393,7 +13551,9 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::CheckEmpty(inner_value) => find_expression_line(inner_value),
         ScriptExpression::GlobalName { name_value, .. } => find_expression_line(name_value),
         ScriptExpression::SharedName { .. } | ScriptExpression::ShareVariable { .. } => 0,
-        ScriptExpression::AssignReference { line_number, .. } => *line_number,
+        ScriptExpression::ShareFound(found_argument) => found_argument.line_number,
+        ScriptExpression::AssignReference { line_number, .. }
+        | ScriptExpression::ShareResult { line_number, .. } => *line_number,
         ScriptExpression::CastValue { line_number, .. } => *line_number,
         ScriptExpression::CheckPresent { checked_items } => checked_items
             .iter()

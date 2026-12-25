@@ -68,6 +68,14 @@ pub fn visit_expression_parts(
         | Expression::SharedName { .. }
         | Expression::ShareVariable { .. }
         | Expression::IncludeFile { .. } => {}
+        Expression::ShareResult { shared_value, .. } => {
+            visit_part(TreePart::ValueExpression(shared_value));
+        }
+        Expression::ShareFound(found_argument) => {
+            visit_part(TreePart::ValueExpression(
+                &mut found_argument.argument_value,
+            ));
+        }
         Expression::ArrayLiteral { element_items, .. } => {
             for array_element in element_items {
                 if let Some(key_value) = &mut array_element.key_value {

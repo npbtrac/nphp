@@ -67,7 +67,9 @@ use crate::script_bytecode::{
     list_shown_slots, read_direct_program, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
-use crate::script_program::{FunctionBody, IncludeKind, NameMap, ScriptConstant, ScriptProgram};
+use crate::script_program::{
+    FunctionBody, IncludeKind, NameMap, ScriptConstant, ScriptProgram, describe_shared_argument,
+};
 use crate::script_reader::{
     is_php_bit_function, is_php_constant, is_php_function, is_php_lower_function,
     name_include_file, read_eval_code, read_file_bytes, read_included_code, resolve_include_path,
@@ -10856,6 +10858,21 @@ impl<'run> ScriptInterpreter<'run> {
             }
             CodeInstruction::RefuseReference { pointer_use } => {
                 return Err(OperationFailure::ValueByReference(pointer_use.find_spot()).into());
+            }
+            CodeInstruction::RefuseArgument {
+                function_index,
+                parameter_index,
+            } => {
+                return Err(InstructionFailure::ThrownError(Box::new(ThrownError {
+                    thrown_class: Some(ThrownClass::Error),
+                    error_message: describe_shared_argument(
+                        self.script_program,
+                        function_index as usize,
+                        parameter_index as usize,
+                    ),
+                    call_frame: None,
+                    error_place: None,
+                })));
             }
             CodeInstruction::StartWalk {
                 list_slot,

@@ -182,14 +182,16 @@ echo g(7);
 #[test]
 fn refuse_unbuilt_parameters() {
     for (test_name, script_line) in [
-        ("found-call", "$n = 'f'; $n($a);"),
-        ("user-call", "call_user_func('f', $a);"),
         ("handler", "set_error_handler('f');"),
-        ("named-argument", "f(p: $a);"),
+        ("array-call", "call_user_func_array('f', [$a]);"),
+        (
+            "found-array-call",
+            "$n = 'f'; call_user_func_array($n, [$a]);",
+        ),
         ("spread", "f(...[$a]);"),
+        ("found-spread", "$n = 'f'; $n(...[$a]);"),
+        ("found-element", "$n = 'f'; $n($a[0]);"),
         ("element", "f($a[0]);"),
-        ("literal", "f(5);"),
-        ("call-value", "f(f($a));"),
         ("eval", "eval('f($a);');"),
         ("path", "$p = 'none.php'; include $p;"),
         ("scope-name", "$n = 'a'; $$n = 2; f($a);"),
@@ -250,5 +252,57 @@ fn stop_wrong_arguments() {
                 "{test_name}: {run_answer:?}"
             );
         }
+    }
+}
+
+/// A value that is no variable, given to a parameter by reference: it is
+/// worked out, then the call stops, before the values after it.
+#[test]
+fn refuse_plain_values() {
+    let function_text =
+        "function f(&$first, &$second = 1) { return 1; }\nfunction g() { return 2; }\n";
+    for (test_name, call_text, shown_text) in [
+        (
+            "written-value",
+            "f(5, print 'never');",
+            "f(): Argument #1 ($first) could not be passed by reference in ",
+        ),
+        (
+            "worked-out-value",
+            "f($a = 2);",
+            "f(): Argument #1 ($first) could not be passed by reference in ",
+        ),
+        (
+            "second-value",
+            "f($a, $a . 'b');",
+            "f(): Argument #2 ($second) could not be passed by reference in ",
+        ),
+        (
+            "value-by-name",
+            "f(second: 5, first: g());",
+            "f(): Argument #2 ($second) could not be passed by reference in ",
+        ),
+        // PHP works these functions out with no call.
+        (
+            "own-function",
+            "f(count([1]));",
+            "f(): Argument #1 ($first) could not be passed by reference in ",
+        ),
+        (
+            "pair-function",
+            "f(min(1, 2));",
+            "f(): Argument #1 ($first) could not be passed by reference in ",
+        ),
+    ] {
+        let script_text = format!("<?php\n{function_text}{call_text}\n");
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
+        assert!(
+            run_answer
+                .output_text
+                .starts_with(&format!("\nFatal error: Uncaught Error: {shown_text}"))
+                && run_answer.output_text.contains("main.php:4\n"),
+            "{test_name}: {run_answer:?}"
+        );
     }
 }

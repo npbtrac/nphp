@@ -7,15 +7,21 @@ use crate::program_walk::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    FunctionBody, NamedCall, ScriptConstant, ScriptExpression, ScriptFunction, ScriptProgram,
-    ScriptStatement,
+    ArgumentName, FoundArgument, FunctionBody, NamedCall, ScriptConstant, ScriptExpression,
+    ScriptFunction, ScriptProgram, ScriptStatement, SharingFunction,
 };
+use crate::value_rules::FindKind;
 
 /// What makes nphp refuse a script with `&` it can't run as PHP does yet.
 struct ReferenceRefusal {
     refusal_text: &'static str,
     line_number: u32,
 }
+
+const REFUSED_SEARCH: &str =
+    "a function of PHP's that calls one with a parameter by reference (\"&\")";
+const REFUSED_SPREAD: &str = "an argument by reference beside \"...\"";
+const REFUSED_PART: &str = "an argument by reference that is an element or a variable by its name";
 
 /// Functions of PHP's that call one by its name.
 const CALLING_NAMES: [&str; 4] = [
@@ -78,21 +84,27 @@ pub fn share_call_arguments(script_program: &mut ScriptProgram) -> Result<(), Sc
     Ok(())
 }
 
+/// The names of a function's parameters, and whether each is `&$name`.
+type SharedParameters = Vec<(String, bool)>;
+
 /// What a call of each function gives variables to.
 struct SharingCalls {
-    /// By the function's index: which parameters are `&$name`; `None` when
-    /// two functions of that name differ in it.
-    parameter_items: Vec<Option<Vec<bool>>>,
-    /// The names of those with one.
-    sharing_names: Vec<String>,
+    /// By the function's index: the first function of that name with a
+    /// body, and the name of each of its parameters, with whether it is
+    /// `&$name`; `None` when two functions of that name differ in those.
+    parameter_items: Vec<Option<(usize, SharedParameters)>>,
+    /// Those with one: the index, the name and the parameters of each.
+    sharing_functions: Vec<(usize, String, SharedParameters)>,
 }
 
 fn list_sharing_calls(function_items: &[ScriptFunction]) -> SharingCalls {
-    let list_shared = |function_body: &FunctionBody| -> Vec<bool> {
+    let list_shared = |function_body: &FunctionBody| -> SharedParameters {
         function_body
-            .parameter_items
-            .iter()
-            .map(|function_parameter| function_parameter.is_reference)
+            .list_parameter_names()
+            .zip(&function_body.parameter_items)
+            .map(|(parameter_name, function_parameter)| {
+                (parameter_name.to_string(), function_parameter.is_reference)
+            })
             .collect()
     };
     let parameter_items = function_items
@@ -100,36 +112,42 @@ fn list_sharing_calls(function_items: &[ScriptFunction]) -> SharingCalls {
         .map(|called_function| {
             let mut same_named = function_items
                 .iter()
-                .filter(|script_function| {
+                .enumerate()
+                .filter(|(_, script_function)| {
                     script_function
                         .function_name
                         .eq_ignore_ascii_case(&called_function.function_name)
                 })
-                .filter_map(|script_function| script_function.function_body.as_ref())
-                .map(list_shared);
-            let Some(first_shared) = same_named.next() else {
-                return Some(Vec::new());
+                .filter_map(|(function_index, script_function)| {
+                    Some((function_index, script_function.function_body.as_ref()?))
+                });
+            let Some((first_index, first_body)) = same_named.next() else {
+                return Some((0, Vec::new()));
             };
-            let is_same = same_named.all(|other_shared| {
-                other_shared == first_shared
-                    || !other_shared.contains(&true) && !first_shared.contains(&true)
+            let is_same = same_named.all(|(_, other_body)| {
+                !first_body.has_references() && !other_body.has_references()
+                    || list_shared(first_body) == list_shared(other_body)
             });
-            is_same.then_some(first_shared)
+            is_same.then(|| (first_index, list_shared(first_body)))
         })
         .collect();
-    let sharing_names = function_items
+    let sharing_functions = function_items
         .iter()
-        .filter(|script_function| {
-            script_function
-                .function_body
-                .as_ref()
-                .is_some_and(FunctionBody::has_references)
+        .enumerate()
+        .filter_map(|(function_index, script_function)| {
+            let function_body = script_function.function_body.as_ref()?;
+            function_body.has_references().then(|| {
+                (
+                    function_index,
+                    script_function.function_name.clone(),
+                    list_shared(function_body),
+                )
+            })
         })
-        .map(|script_function| script_function.function_name.clone())
         .collect();
     SharingCalls {
         parameter_items,
-        sharing_names,
+        sharing_functions,
     }
 }
 
@@ -188,95 +206,291 @@ fn share_part_arguments(
         }
         TreePart::ValueExpression(script_expression) => script_expression,
     };
-    visit_expression_parts(script_expression, &mut visit_inner);
+    match script_expression {
+        // The call in it is part of it: its values have places by name.
+        ScriptExpression::NamedCall(named_call) => {
+            visit_expression_parts(&mut named_call.call_expression, &mut visit_inner);
+        }
+        _ => visit_expression_parts(script_expression, &mut visit_inner),
+    }
     match script_expression {
         ScriptExpression::CompactNames { .. } => share_scope.collects_names = true,
         ScriptExpression::NamedCall(named_call) => {
             let NamedCall {
-                call_expression, ..
-            } = &**named_call;
-            if let ScriptExpression::CallFunction {
-                function_index,
-                line_number,
-                ..
-            } = call_expression
-                && has_shared(sharing_calls, *function_index)
-            {
-                first_refusal.get_or_insert(ReferenceRefusal {
-                    refusal_text: "an argument by reference with a name",
-                    line_number: *line_number,
-                });
-            }
+                call_expression,
+                name_items,
+            } = &mut **named_call;
+            share_found_values(
+                call_expression,
+                name_items,
+                sharing_calls,
+                share_scope,
+                first_refusal,
+            );
+            share_values(
+                call_expression,
+                name_items,
+                sharing_calls,
+                share_scope,
+                first_refusal,
+            );
         }
-        ScriptExpression::CallByName {
-            name_value,
-            line_number,
-            ..
-        } => {
-            let sharing_names = sharing_calls.sharing_names.iter().map(String::as_str);
-            let is_other = match &**name_value {
-                ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) => {
-                    !CALLING_NAMES
-                        .into_iter()
-                        .chain(sharing_names)
-                        .any(|refused_name| {
-                            name_bytes.eq_ignore_ascii_case(refused_name.as_bytes())
-                        })
-                }
-                _ => false,
-            };
-            if !is_other {
-                first_refusal.get_or_insert(ReferenceRefusal {
-                    refusal_text: "a call that finds its function by name beside a parameter by \
-                                   reference (\"&\")",
-                    line_number: *line_number,
-                });
-            }
+        ScriptExpression::CallByName { .. } => {
+            share_found_values(
+                script_expression,
+                &[],
+                sharing_calls,
+                share_scope,
+                first_refusal,
+            );
         }
-        ScriptExpression::CallFunction {
-            function_index,
-            argument_items,
-            line_number,
-            ..
-        } => {
-            let Some(shared_items) = &sharing_calls.parameter_items[*function_index] else {
-                first_refusal.get_or_insert(ReferenceRefusal {
-                    refusal_text: "functions of one name with other parameters by reference",
-                    line_number: *line_number,
-                });
-                return;
-            };
-            if !shared_items.contains(&true) {
-                return;
-            }
-            let has_spread = argument_items.iter().any(|argument_value| {
-                matches!(argument_value, ScriptExpression::SpreadValue { .. })
-            });
-            for (argument_value, _) in argument_items
-                .iter_mut()
-                .zip(shared_items)
-                .filter(|(_, is_shared)| **is_shared)
-            {
-                match argument_value {
-                    &mut ScriptExpression::VariableRead { variable_slot, .. } if !has_spread => {
-                        *argument_value = ScriptExpression::ShareVariable { variable_slot };
-                        share_scope.first_shared.get_or_insert(*line_number);
-                    }
-                    _ => {
-                        first_refusal.get_or_insert(ReferenceRefusal {
-                            refusal_text: "an argument by reference that isn't a variable",
-                            line_number: *line_number,
-                        });
-                    }
-                }
-            }
+        ScriptExpression::CallFunction { .. } => {
+            share_values(
+                script_expression,
+                &[],
+                sharing_calls,
+                share_scope,
+                first_refusal,
+            );
         }
         _ => {}
     }
 }
 
-fn has_shared(sharing_calls: &SharingCalls, function_index: usize) -> bool {
-    sharing_calls.parameter_items[function_index]
-        .as_ref()
-        .is_none_or(|shared_items| shared_items.contains(&true))
+/// Gives the parameters `&$name` of a call their variables. `name_items`:
+/// the names of its last values.
+fn share_values(
+    call_expression: &mut ScriptExpression,
+    name_items: &[ArgumentName],
+    sharing_calls: &SharingCalls,
+    share_scope: &mut ShareScope,
+    first_refusal: &mut Option<ReferenceRefusal>,
+) {
+    let ScriptExpression::CallFunction {
+        function_index,
+        argument_items,
+        argument_lines,
+        line_number,
+        ..
+    } = call_expression
+    else {
+        return;
+    };
+    let Some((body_index, parameter_items)) = &sharing_calls.parameter_items[*function_index]
+    else {
+        first_refusal.get_or_insert(ReferenceRefusal {
+            refusal_text: "functions of one name with other parameters by reference",
+            line_number: *line_number,
+        });
+        return;
+    };
+    if parameter_items.iter().all(|(_, is_shared)| !is_shared) {
+        return;
+    }
+    let has_spread = argument_items
+        .iter()
+        .any(|argument_value| matches!(argument_value, ScriptExpression::SpreadValue { .. }));
+    let first_named = argument_items.len() - name_items.len();
+    let find_argument_line = |argument_index: usize| {
+        argument_lines
+            .get(argument_index)
+            .copied()
+            .unwrap_or(*line_number)
+    };
+    for (argument_index, argument_value) in argument_items.iter_mut().enumerate() {
+        let parameter_index = match argument_index.checked_sub(first_named) {
+            None => Some(argument_index),
+            Some(name_index) => find_named_parameter(parameter_items, &name_items[name_index]),
+        };
+        let Some(parameter_index) = parameter_index.filter(|&parameter_index| {
+            parameter_items
+                .get(parameter_index)
+                .is_some_and(|&(_, is_shared)| is_shared)
+        }) else {
+            continue;
+        };
+        if has_spread || is_variable_part(argument_value) {
+            first_refusal.get_or_insert(ReferenceRefusal {
+                refusal_text: if has_spread {
+                    REFUSED_SPREAD
+                } else {
+                    REFUSED_PART
+                },
+                line_number: *line_number,
+            });
+        } else if let ScriptExpression::VariableRead { variable_slot, .. } = *argument_value {
+            *argument_value = ScriptExpression::ShareVariable { variable_slot };
+            share_scope.first_shared.get_or_insert(*line_number);
+        } else {
+            let held_value = take_expression(argument_value);
+            *argument_value = ScriptExpression::ShareResult {
+                shared_value: Box::new(held_value),
+                function_index: *body_index,
+                parameter_index,
+                line_number: find_argument_line(argument_index),
+            };
+        }
+    }
+}
+
+/// Gives the variables of a call that finds its function while the script
+/// runs, when it is one with parameters `&$name`.
+fn share_found_values(
+    call_expression: &mut ScriptExpression,
+    name_items: &[ArgumentName],
+    sharing_calls: &SharingCalls,
+    share_scope: &mut ShareScope,
+    first_refusal: &mut Option<ReferenceRefusal>,
+) {
+    let ScriptExpression::CallByName {
+        name_value,
+        argument_items,
+        argument_lines,
+        find_kind,
+        line_number,
+        ..
+    } = call_expression
+    else {
+        return;
+    };
+    let mut refuse_call = |refusal_text: &'static str| {
+        first_refusal.get_or_insert(ReferenceRefusal {
+            refusal_text,
+            line_number: *line_number,
+        });
+    };
+    let called_name = find_written_name(name_value);
+    if let Some(called_name) = called_name
+        && CALLING_NAMES
+            .iter()
+            .any(|calling_name| called_name.eq_ignore_ascii_case(calling_name.as_bytes()))
+    {
+        // The function it calls gets values, with a warning for each.
+        let calls_other = match argument_items.first() {
+            Some(ScriptExpression::ConstantValue(ScriptConstant::NullValue)) => true,
+            Some(callback_value) => find_written_name(callback_value).is_some_and(|name_bytes| {
+                !sharing_calls
+                    .sharing_functions
+                    .iter()
+                    .any(|(_, function_name, _)| is_same_name(name_bytes, function_name))
+            }),
+            None => true,
+        };
+        if !calls_other || !name_items.is_empty() {
+            refuse_call(REFUSED_SEARCH);
+        }
+        return;
+    }
+    let found_functions: Vec<_> = sharing_calls
+        .sharing_functions
+        .iter()
+        .filter(|(_, function_name, _)| {
+            called_name.is_none_or(|name_bytes| is_same_name(name_bytes, function_name))
+        })
+        .collect();
+    // Its array's elements may be references.
+    if *find_kind == FindKind::ArrayCall && !found_functions.is_empty() {
+        refuse_call(REFUSED_SEARCH);
+        return;
+    }
+    let first_named = argument_items.len() - name_items.len();
+    let find_argument_line = |argument_index: usize| {
+        argument_lines
+            .get(argument_index)
+            .copied()
+            .unwrap_or(*line_number)
+    };
+    for (argument_index, argument_value) in argument_items.iter_mut().enumerate() {
+        let is_spread = matches!(argument_value, ScriptExpression::SpreadValue { .. });
+        let mut sharing_items = Vec::new();
+        for (function_index, function_name, parameter_items) in &found_functions {
+            let parameter_index = match argument_index.checked_sub(first_named) {
+                None if is_spread => (argument_index..parameter_items.len())
+                    .find(|&parameter_index| parameter_items[parameter_index].1),
+                None => Some(argument_index),
+                Some(name_index) => find_named_parameter(parameter_items, &name_items[name_index]),
+            };
+            let Some(parameter_index) = parameter_index else {
+                continue;
+            };
+            let Some((parameter_name, true)) = parameter_items.get(parameter_index) else {
+                continue;
+            };
+            sharing_items.push(SharingFunction {
+                function_index: *function_index,
+                parameter_index,
+                user_warning: (*find_kind == FindKind::UserCall).then(|| {
+                    format!(
+                        "{function_name}(): Argument #{} (${parameter_name}) must be passed by \
+                         reference, value given",
+                        parameter_index + 1
+                    )
+                }),
+            });
+        }
+        if sharing_items.is_empty() {
+            continue;
+        }
+        if is_spread {
+            refuse_call(REFUSED_SPREAD);
+            return;
+        }
+        if *find_kind != FindKind::UserCall {
+            if is_variable_part(argument_value) {
+                refuse_call(REFUSED_PART);
+                return;
+            }
+            if matches!(argument_value, ScriptExpression::VariableRead { .. }) {
+                share_scope.first_shared.get_or_insert(*line_number);
+            }
+        }
+        let held_value = take_expression(argument_value);
+        *argument_value = ScriptExpression::ShareFound(Box::new(FoundArgument {
+            argument_value: held_value,
+            sharing_items,
+            line_number: find_argument_line(argument_index),
+        }));
+    }
+}
+
+/// The name of a function, when it is written in the script.
+fn find_written_name(name_value: &ScriptExpression) -> Option<&[u8]> {
+    match name_value {
+        ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) => Some(name_bytes),
+        _ => None,
+    }
+}
+
+fn is_same_name(name_bytes: &[u8], function_name: &str) -> bool {
+    name_bytes
+        .strip_prefix(b"\\")
+        .unwrap_or(name_bytes)
+        .eq_ignore_ascii_case(function_name.as_bytes())
+}
+
+fn find_named_parameter(
+    parameter_items: &SharedParameters,
+    argument_name: &ArgumentName,
+) -> Option<usize> {
+    parameter_items
+        .iter()
+        .position(|(parameter_name, _)| *parameter_name == argument_name.argument_name)
+}
+
+/// Whether it is a variable nphp can't give to a parameter `&$name` yet: an
+/// element, which the call would make, or one found by its name.
+fn is_variable_part(argument_value: &ScriptExpression) -> bool {
+    matches!(
+        argument_value,
+        ScriptExpression::ReadOffset { .. }
+            | ScriptExpression::VariableByName { .. }
+            | ScriptExpression::ListGlobals { .. }
+    )
+}
+
+fn take_expression(script_expression: &mut ScriptExpression) -> ScriptExpression {
+    core::mem::replace(
+        script_expression,
+        ScriptExpression::ConstantValue(ScriptConstant::NullValue),
+    )
 }

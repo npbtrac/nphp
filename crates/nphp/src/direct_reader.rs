@@ -31,8 +31,9 @@ use crate::script_reader::{
 };
 use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
-    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, OWN_FUNCTION_ITEMS, OffsetReadKind,
-    StepDirection, ValueView, find_named_number, find_number_constant, is_number_function,
+    ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GREATEST_PAIR_FUNCTION,
+    LEAST_PAIR_FUNCTION, OWN_FUNCTION_ITEMS, OffsetReadKind, StepDirection, ValueView,
+    WRITE_HEX_FUNCTION, find_named_number, find_number_constant, is_number_function,
     reads_values_late,
 };
 use alloc::boxed::Box;
@@ -2709,7 +2710,12 @@ impl DirectReader<'_> {
             reads_values_late(own_number),
             line_number,
         )?;
-        call_value.is_call_result = !is_written_check;
+        // Nor does it call these.
+        call_value.is_call_result = !is_written_check
+            && !matches!(
+                own_number,
+                LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION | WRITE_HEX_FUNCTION
+            );
         if is_late {
             self.emit_copy((ValueOperand::ConstantValue(own_number), 0), callee_slot);
         }

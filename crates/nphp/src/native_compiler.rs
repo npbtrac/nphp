@@ -63,7 +63,7 @@ use crate::script_bytecode::{
     view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
-use crate::script_program::{NameMap, ScriptConstant, ScriptProgram};
+use crate::script_program::{NameMap, ScriptConstant, ScriptProgram, describe_shared_argument};
 use crate::script_reader::is_php_function;
 use crate::seeded_source::{NEXT_INDEX_OFFSET, READY_WORD_COUNT, READY_WORDS_OFFSET};
 use crate::slot_types::{SlotFact, SlotKinds, SlotTypes};
@@ -5163,6 +5163,23 @@ impl NativeCompiler<'_> {
                 self.code_assembler
                     .emit_load_constant(RDI_REGISTER, pointer_use as i64);
                 self.emit_offset_call(NPHP_REFUSE_REFERENCE_ADDRESS, block_index, instruction_line);
+            }
+            CodeInstruction::RefuseArgument {
+                function_index,
+                parameter_index,
+            } => {
+                let error_message = describe_shared_argument(
+                    self.script_program,
+                    function_index as usize,
+                    parameter_index as usize,
+                );
+                let stub_label = self.add_static_stub(
+                    (block_index, instruction_line),
+                    (ThrownClass::Error as u8, 0),
+                    &error_message,
+                    "",
+                );
+                self.code_assembler.emit_jump(stub_label);
             }
             CodeInstruction::StartWalk {
                 list_slot,
@@ -13834,6 +13851,7 @@ pub(crate) fn list_read_slots(
         | CodeInstruction::SilenceStart { .. }
         | CodeInstruction::LoadPlacePath { .. }
         | CodeInstruction::RefuseReference { .. }
+        | CodeInstruction::RefuseArgument { .. }
         | CodeInstruction::ListArguments { .. }
         | CodeInstruction::CountArguments { .. } => (None, None, None),
         // The array a `foreach` goes over, and the place it is at.

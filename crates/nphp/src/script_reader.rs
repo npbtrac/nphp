@@ -2573,6 +2573,7 @@ impl<'reader> FileParser<'reader> {
                 ScriptExpression::CallByName {
                     name_value: Box::new(create_text_constant("define")),
                     argument_items: vec![create_text_constant(constant_name), constant_value],
+                    argument_lines: Box::default(),
                     find_kind: FindKind::VariableCall,
                     is_named: false,
                     line_number,
@@ -4112,6 +4113,7 @@ impl<'reader> FileParser<'reader> {
             return Ok(ScriptExpression::CallByName {
                 name_value: Box::new(create_text_constant("rand")),
                 argument_items: argument_list.argument_items,
+                argument_lines: argument_list.argument_lines,
                 find_kind: FindKind::VariableCall,
                 is_named: true,
                 line_number,
@@ -4839,9 +4841,11 @@ impl<'reader> FileParser<'reader> {
         self.expect_mark(mark!("("))?;
         let mut argument_list = ArgumentList {
             argument_items: Vec::new(),
+            argument_lines: Box::default(),
             name_items: Vec::new(),
             line_number: call_line,
         };
+        let mut argument_lines = Vec::new();
         let mut has_spread = false;
         loop {
             if self.is_mark_next(mark!(")")) {
@@ -4920,6 +4924,11 @@ impl<'reader> FileParser<'reader> {
                 ));
             }
             argument_list.argument_items.push(self.parse_expression()?);
+            let last_line = self.find_value_line();
+            if last_line != call_line || !argument_lines.is_empty() {
+                argument_lines.resize(argument_list.argument_items.len() - 1, call_line);
+                argument_lines.push(last_line);
+            }
             if self.is_mark_next(mark!(",")) {
                 self.skip_token();
             } else if !self.is_mark_next(mark!(")")) {
@@ -4927,7 +4936,22 @@ impl<'reader> FileParser<'reader> {
             }
         }
         self.skip_token();
+        argument_list.argument_lines = argument_lines.into_boxed_slice();
         Ok(argument_list)
+    }
+
+    /// The line of the last value or name read: where PHP is once it has
+    /// compiled an expression.
+    fn find_value_line(&self) -> u32 {
+        self.token_items[..self.token_offset]
+            .iter()
+            .rev()
+            .find(|source_token| {
+                ![mark!("("), mark!(")"), mark!("["), mark!("]"), mark!(",")]
+                    .into_iter()
+                    .any(|mark_kind| source_token.is_mark(mark_kind))
+            })
+            .map_or(0, |source_token| source_token.line_number)
     }
 
     /// After the name of one of nphp's own functions about functions and
@@ -4968,6 +4992,7 @@ impl<'reader> FileParser<'reader> {
         }
         let ArgumentList {
             mut argument_items,
+            argument_lines,
             line_number,
             ..
         } = argument_list;
@@ -5003,6 +5028,7 @@ impl<'reader> FileParser<'reader> {
                 lower_name.as_bytes().to_vec(),
             ))),
             argument_items,
+            argument_lines: Box::default(),
             find_kind: FindKind::VariableCall,
             is_named: true,
             line_number,
@@ -5019,6 +5045,7 @@ impl<'reader> FileParser<'reader> {
                 Ok(ScriptExpression::CallByName {
                     name_value: Box::new(name_value),
                     argument_items,
+                    argument_lines: Box::default(),
                     find_kind: FindKind::ArrayCall,
                     is_named: false,
                     line_number,
@@ -5049,6 +5076,8 @@ impl<'reader> FileParser<'reader> {
                 Ok(ScriptExpression::CallByName {
                     name_value: Box::new(name_value),
                     argument_items,
+                    // The first is the function's name.
+                    argument_lines: argument_lines.get(1..).unwrap_or_default().into(),
                     find_kind: FindKind::UserCall,
                     is_named: false,
                     line_number,
@@ -5209,6 +5238,7 @@ impl<'reader> FileParser<'reader> {
     ) -> Result<ScriptExpression, ScriptError> {
         let ArgumentList {
             argument_items,
+            argument_lines,
             name_items,
             line_number,
         } = self.parse_argument_list()?;
@@ -5233,6 +5263,7 @@ impl<'reader> FileParser<'reader> {
                 function_index,
                 written_name,
                 argument_items,
+                argument_lines,
                 line_number,
             },
             name_items,
@@ -5244,6 +5275,8 @@ impl<'reader> FileParser<'reader> {
 #[derive(Default)]
 struct ArgumentList {
     argument_items: Vec<ScriptExpression>,
+    /// The line each of them ends on, when one is not on the call's.
+    argument_lines: Box<[u32]>,
     /// The names of the last of them, in order.
     name_items: Vec<ArgumentName>,
     /// The line of the call's start (the function's name, or the variable
@@ -5294,6 +5327,7 @@ impl ArgumentList {
             ScriptExpression::CallByName {
                 name_value: Box::new(name_value),
                 argument_items: self.argument_items,
+                argument_lines: self.argument_lines,
                 find_kind: FindKind::VariableCall,
                 is_named,
                 line_number: self.line_number,

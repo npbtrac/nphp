@@ -102,6 +102,13 @@ fn collect_shared_slots(tree_part: TreePart<'_>, shared_slots: &mut BTreeSet<usi
             if let ScriptExpression::ShareVariable { variable_slot } = script_expression {
                 shared_slots.insert(*variable_slot);
             }
+            if let ScriptExpression::ShareFound(found_argument) = script_expression
+                && !found_argument.is_user_call()
+                && let ScriptExpression::VariableRead { variable_slot, .. } =
+                    found_argument.argument_value
+            {
+                shared_slots.insert(variable_slot);
+            }
             if let ScriptExpression::AssignReference {
                 assign_target,
                 source_target,

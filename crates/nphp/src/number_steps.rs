@@ -5308,7 +5308,7 @@ fn starts_with_numbers(
             return true;
         }
         let number_step = create_number_step(step_items, step_index, 0);
-        if number_step == NumberStep::LeaveLoop {
+        if matches!(number_step, NumberStep::LeaveLoop) {
             return number_count >= LEAST_STEPS_TO_LEAVE;
         }
         if number_count >= least_count && !has_slow_steps {
@@ -5324,7 +5324,7 @@ fn starts_with_numbers(
                     | RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { .. })
             )
         );
-        if number_step == NumberStep::RunAside {
+        if matches!(number_step, NumberStep::RunAside) {
             aside_count += usize::from(!is_look);
         } else {
             number_count += 1;
