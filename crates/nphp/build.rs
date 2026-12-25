@@ -266,7 +266,8 @@ const CODE_START_NAME: &str = "nphp_code_start";
 /// `string-joins` took 1% more).
 ///
 /// The functions the list has after its line `# rare`, which no measured
-/// script runs, come after those, close together.
+/// script runs, come after those, one right after the other: they are made
+/// small, and a start on 16 bytes took 7 KiB of the piece for `eval`.
 fn create_linker_script(entry_name: &str, piece_address: u64, used_text: &str) -> String {
     let (measured_text, rare_text) = split_used_text(used_text);
     let list_sections = |list_text: &str| -> String {
@@ -289,7 +290,7 @@ SECTIONS {{
   . = ALIGN(4096);
   {CODE_START_NAME} = .;
   .used_text : SUBALIGN(64) {{ {used_sections}}}
-  .rare_text ALIGN(64) : SUBALIGN(16) {{ {rare_sections}}}
+  .rare_text ALIGN(64) : SUBALIGN(1) {{ {rare_sections}}}
   .text : {{ *(.text .text.*) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}

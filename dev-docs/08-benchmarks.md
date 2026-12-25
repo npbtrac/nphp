@@ -2172,6 +2172,11 @@ large change it is measured twice, with a build between
 (`write_used_functions.py`): `script-epic-12-include.php` held 1,864 KiB
 alone after once and 1,724 after twice (epic 34, story 1).
 
+How much of a program's file Linux maps, and so how much it holds "alone",
+also depends on how the file is in its cache: the same program held 1,360
+to 2,350 KiB here. The last is all of it, as in CI. The functions made small
+are now one right after the other, not each on 16 bytes: 8 KiB less.
+
 No measured script takes longer. `keep_eval_program` holds the code of a
 small program with `eval` to less than 1,650 KiB now. Tried and left: the whole piece with
 shorter functions only put into others (`-inline-threshold=75`): 210 KiB
