@@ -94,11 +94,13 @@ const PTRACE_O_TRACEEXIT: i64 = 0x40;
 const PTRACE_EVENT_EXIT: i32 = 6;
 const SIGTRAP_SIGNAL: i32 = 5;
 
-/// One run: its time, its peak memory in KiB, what it printed.
+/// One run: its time, its peak memory in KiB, what it printed, and, when
+/// asked for, where its memory was when it was about to exit.
 struct RunMeasure {
     run_time: Duration,
     peak_memory: i64,
     run_output: Vec<u8>,
+    memory_places: String,
 }
 
 /// Runs `program_path` with `argument_items` in `working_folder`, and
@@ -109,6 +111,18 @@ struct RunMeasure {
 /// give a peak that counts the memory of the process that started it, from
 /// before `exec`: a floor of a few MiB that would hide nphp's own number.
 fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Path) -> RunMeasure {
+    trace_one_run(program_path, argument_items, working_folder, false)
+}
+
+/// [`measure_run`], which also reads where the memory is when
+/// `reads_places` is set ([`read_memory_places`]): that takes time, so
+/// such a run's time is not one to compare.
+fn trace_one_run(
+    program_path: &Path,
+    argument_items: &[&str],
+    working_folder: &Path,
+    reads_places: bool,
+) -> RunMeasure {
     let mut run_command = Command::new(program_path);
     run_command
         .args(argument_items)
@@ -160,6 +174,7 @@ fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Pa
         }
     };
     let mut peak_memory = None;
+    let mut memory_places = String::new();
     let exit_status = loop {
         let mut wait_status = 0;
         let waited_id = unsafe { waitpid(process_id, &mut wait_status, 0) };
@@ -177,6 +192,9 @@ fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Pa
         let mut resume_signal = 0;
         if stop_signal == SIGTRAP_SIGNAL && wait_status >> 16 == PTRACE_EVENT_EXIT {
             peak_memory = Some(read_peak_memory(process_id));
+            if reads_places {
+                memory_places = read_memory_places(process_id);
+            }
         } else if stop_signal == SIGTRAP_SIGNAL && peak_memory.is_none() {
             // The stop at exec: ask for the stop at exit too.
             check_trace(
@@ -211,7 +229,129 @@ fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Pa
         run_time,
         peak_memory: peak_memory.expect("the stop at exit"),
         run_output,
+        memory_places,
     }
+}
+
+/// Where the memory of a living process is, for the report of a memory
+/// limit that is not met: its totals by kind (its own pages, a file's),
+/// then each mapping with pages in memory, with how much of it they are
+/// and how many of them are in huge pages.
+fn read_memory_places(process_id: i32) -> String {
+    let mut place_text = String::new();
+    let status_text = std::fs::read_to_string(format!("/proc/{process_id}/status"))
+        .unwrap_or_else(|read_error| format!("its status: {read_error}"));
+    for status_line in status_text.lines() {
+        if ["VmHWM:", "VmRSS:", "RssAnon:", "RssFile:", "RssShmem:"]
+            .iter()
+            .any(|field_name| status_line.starts_with(field_name))
+        {
+            place_text.push_str(&format!("    {}\n", status_line.replace('\t', " ")));
+        }
+    }
+    let map_text = std::fs::read_to_string(format!("/proc/{process_id}/smaps"))
+        .unwrap_or_else(|read_error| format!("its mappings: {read_error}"));
+    let mut mapping_name = String::new();
+    let mut field_items: Vec<String> = Vec::new();
+    let mut is_resident = false;
+    let mut add_mapping = |mapping_name: &str, field_items: &[String], is_resident: bool| {
+        if is_resident {
+            place_text.push_str(&format!("    {mapping_name}: {}\n", field_items.join(", ")));
+        }
+    };
+    for map_line in map_text.lines() {
+        let Some((field_name, field_value)) = map_line.split_once(':') else {
+            continue;
+        };
+        // A mapping's first line is its addresses, which have no space
+        // before the colon of a device's numbers; a field's name has none
+        // at all.
+        if field_name.contains(' ') || field_name.contains('-') {
+            add_mapping(&mapping_name, &field_items, is_resident);
+            mapping_name = map_line.split_whitespace().collect::<Vec<_>>().join(" ");
+            field_items.clear();
+            is_resident = false;
+            continue;
+        }
+        let field_value = field_value.trim();
+        let is_named = [
+            "Size",
+            "Rss",
+            "Referenced",
+            "Anonymous",
+            "AnonHugePages",
+            "FilePmdMapped",
+            "ShmemPmdMapped",
+        ]
+        .contains(&field_name);
+        if !is_named {
+            continue;
+        }
+        if field_name == "Rss" {
+            is_resident = field_value != "0 kB";
+        }
+        if field_value != "0 kB" {
+            field_items.push(format!("{field_name} {field_value}"));
+        }
+    }
+    add_mapping(&mapping_name, &field_items, is_resident);
+    place_text
+}
+
+/// What of the machine decides how much of a file or of its own memory
+/// a program holds: the kernel, its settings for huge pages, and the
+/// file system below `program_folder`.
+fn describe_memory_settings(program_folder: &Path) -> String {
+    let read_setting = |setting_path: &str| {
+        std::fs::read_to_string(setting_path)
+            .map(|setting_text| setting_text.trim().to_string())
+            .unwrap_or_else(|read_error| read_error.to_string())
+    };
+    let mut setting_text = format!("    kernel: {}\n", read_setting("/proc/version"));
+    let huge_folder = "/sys/kernel/mm/transparent_hugepage";
+    for setting_name in ["enabled", "defrag", "shmem_enabled"] {
+        setting_text.push_str(&format!(
+            "    huge pages, {setting_name}: {}\n",
+            read_setting(&format!("{huge_folder}/{setting_name}"))
+        ));
+    }
+    let mut size_items: Vec<String> = std::fs::read_dir(huge_folder)
+        .map(|folder_entries| {
+            folder_entries
+                .filter_map(|folder_entry| folder_entry.ok())
+                .filter_map(|folder_entry| folder_entry.file_name().into_string().ok())
+                .filter(|entry_name| entry_name.starts_with("hugepages-"))
+                .map(|entry_name| {
+                    format!(
+                        "{entry_name} {}",
+                        read_setting(&format!("{huge_folder}/{entry_name}/enabled"))
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    size_items.sort();
+    setting_text.push_str(&format!(
+        "    huge pages by size: {}\n",
+        size_items.join("; ")
+    ));
+    // The mount with the longest path that holds the folder.
+    let mount_text = read_setting("/proc/self/mountinfo");
+    let folder_mount = mount_text
+        .lines()
+        .filter(|mount_line| {
+            mount_line
+                .split_whitespace()
+                .nth(4)
+                .is_some_and(|mount_path| program_folder.starts_with(mount_path))
+        })
+        .max_by_key(|mount_line| mount_line.split_whitespace().nth(4).map_or(0, str::len))
+        .unwrap_or("unknown");
+    setting_text.push_str(&format!(
+        "    {} is on: {folder_mount}\n",
+        program_folder.display()
+    ));
+    setting_text
 }
 
 /// `VmHWM` of a living process, in KiB.
@@ -420,6 +560,23 @@ fn compare_script(
                     "{script_label} in {mode_name}: {measured_name} {used_percent:.1}%"
                 ));
             }
+            if !is_met && measured_name == "memory" {
+                // One more run, not measured, to say where the memory is.
+                let place_measure = trace_one_run(
+                    compared_mode.run_program,
+                    compared_mode.run_arguments,
+                    script_folder,
+                    true,
+                );
+                let program_size = std::fs::metadata(compared_mode.run_program)
+                    .map_or(0, |program_metadata| program_metadata.len());
+                println!(
+                    "  where it is ({}, {program_size} bytes):\n{}{}",
+                    compared_mode.run_program.display(),
+                    place_measure.memory_places,
+                    describe_memory_settings(script_folder)
+                );
+            }
         }
     }
     println!();
@@ -606,4 +763,32 @@ fn compare_scripts_with_php() {
         "limits not met:\n{}",
         failure_items.join("\n")
     );
+}
+
+/// The report of a memory limit that is not met says where the memory
+/// is: the totals of a run, its mappings, and the machine's settings.
+#[test]
+fn read_places_of_a_run() {
+    let test_program = std::env::current_exe().expect("this test's own program");
+    let program_folder = test_program.parent().expect("its folder");
+    let place_measure = trace_one_run(&test_program, &["--list"], program_folder, true);
+    assert!(place_measure.peak_memory > 0);
+    for expected_part in ["VmHWM:", "RssAnon:", "RssFile:", "Rss "] {
+        assert!(
+            place_measure.memory_places.contains(expected_part),
+            "{expected_part} in:\n{}",
+            place_measure.memory_places
+        );
+    }
+    // A run that is only measured reads none of it.
+    let plain_measure = measure_run(&test_program, &["--list"], program_folder);
+    assert_eq!(plain_measure.memory_places, "");
+    let setting_text = describe_memory_settings(program_folder);
+    for expected_part in ["kernel: ", "huge pages, enabled: ", " is on: "] {
+        assert!(
+            setting_text.contains(expected_part),
+            "{expected_part} in:\n{setting_text}"
+        );
+    }
+    println!("{}{setting_text}", place_measure.memory_places);
 }
