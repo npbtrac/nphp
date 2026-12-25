@@ -3273,7 +3273,9 @@ fn join_choice(number_steps: &[NumberStep], step_index: usize) -> Option<NumberS
 /// break; } $total += $value; }` and nothing else: the walk to the first
 /// element with its comparison, then the sum joined with the walk to the
 /// next, which comes back to itself; both let go of the array at the
-/// loop's end, and the total is none of the slots the loop writes.
+/// loop's end, where the `break` goes too (a `continue`, or anything else
+/// done for that key, goes elsewhere), and the total is none of the slots
+/// the loop writes.
 fn find_whole_walk(number_steps: &[NumberStep], step_index: usize) -> Option<u32> {
     let NumberStep::StartWalk {
         list_slot,
@@ -3310,7 +3312,15 @@ fn find_whole_walk(number_steps: &[NumberStep], step_index: usize) -> Option<u32
     else {
         return None;
     };
-    let is_whole = other_index != 0
+    let is_break = matches!(
+        number_steps.get(equal_index as usize),
+        Some(&NumberStep::UnsetSlot {
+            keeps_room: false,
+            variable_slot,
+        }) if variable_slot == list_slot
+    );
+    let is_whole = is_break
+        && other_index != 0
         && added_other == other_index
         && added_equal == equal_index
         && added_compared == compared_key
@@ -9487,17 +9497,9 @@ fn turn_number_steps<const IS_WIDE: bool>(
                         compared_value,
                     ) {
                         // The `break`: past the step that lets go of the
-                        // array, which holds none.
+                        // array, which holds none ([`find_whole_walk`]).
                         Some(ComparedWalk::SameKey) => {
-                            step_index = equal_index as usize;
-                            if let Some(NumberStep::UnsetSlot {
-                                keeps_room: false,
-                                variable_slot,
-                            }) = number_steps.get(step_index)
-                                && *variable_slot == list_slot
-                            {
-                                step_index += 1;
-                            }
+                            step_index = equal_index as usize + 1;
                             go_on!();
                         }
                         // Past the walk and the step that lets go of the
