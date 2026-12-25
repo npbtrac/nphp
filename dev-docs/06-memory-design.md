@@ -33,10 +33,11 @@ part names the story that builds it.
 | 0 to 3 | `use_count` | how many places use the block; all ones: never counted, never freed |
 | 4 | `block_kind` | 0 string, 1 array, 2 reference, 3 object |
 | 5 | `block_form` | an array's form (0 list, 1 table, 3 a table written in a compiled program); 1 for an object that is a closure |
-| 6 to 7 | `collector_marks` | the collector's colour, and whether the block is on its list (epic 22) |
+| 6 | `key_marks` | a table's: 1 when every key it ever had is a whole number, 2 when every one is a string, else 0 (see "Large tables"). A list's: the room PHP's own array has for it, as a power of two in the six bits above those two, 0 for a list that never had more than 8 places (see "A list becomes a table") |
+| 7 | `collector_marks` | the collector's colour, and whether the block is on its list (epic 22) |
 
-A string's header stays what it is today: 8 bytes of count, 8 of length, 8
-of the block's size. Read with the new fields, its kind is 0 and its marks
+A compiled program's string has 8 bytes of count, 4 of length, 4 of the
+block's size (see "A string"). Read with the new fields, its kind is 0 and its marks
 are 0, so its count is the same number whether 4 or 8 bytes are read. **No
 instruction for strings changes, so the header costs a string nothing**, in
 time or memory.
@@ -56,19 +57,55 @@ written once, and works on 16-byte values of either mode.
 
 ## A string
 
-24 bytes and the string's own in a compiled program; in interpreter mode
-40 bytes for up to 22, else 40 and the string's own.
+16 bytes and the string's own in a compiled program: 8 of count, 4 of
+length and 4 of the block's size (24 until improvement 18.3, as PHP's: all
+the strings of a program are at most 1 GiB, so a length fits in 4). In
+interpreter mode (`script_value.rs`: `TextValue`), since improvement 18.3, a string is one
+block: 4 bytes of count, 1 byte that says its length, and the string's
+bytes from there on, so
 
-**The sizes blocks come in** changed with story 6. Before it a compiled
-program's blocks were powers of two (32, 64, 128, ...). For the strings of
-the two pages below that would hold 2.46 MB where PHP holds 2.04, and 3.28
-where PHP holds 2.41: 21 and 36% more than PHP. In steps of 8 bytes up to
-128, then 4 sizes to each doubling, up to 1 MiB, it is 1.95 and 2.33 MB: 5
-and 3% less than PHP. Interpreter mode's steps went from 16 to 8 bytes:
-2.48 to 2.16 MB, and 2.73 to 2.51, which leaves it 6 and 4% above PHP on
-strings alone. Arrays give back more than that. (These are worked out from
-the lengths of the pages' strings, not measured in nphp, which can't run
-the pages yet.)
+| The string | Block in interpreter mode | PHP's block |
+|---|---|---|
+| up to 7 bytes | 16 bytes | 32 |
+| 8 to 11 bytes | 16 | 40 |
+| 12 to 27 bytes | 32 | 40 to 56 |
+| longer | 16 and the string's own | 24 and the string's own, and 1 |
+
+A longer string has 255 in that byte, and its length in 8 bytes after it.
+The bytes a short string does not use are 0, so two of them are compared
+as two or four numbers, with no loop. (Until improvement 18.3 a string
+took 48 bytes at least: the count was the library's shared pointer, which
+keeps a second count that a string never uses, and a string of more than
+22 bytes had a second block.)
+
+**The sizes blocks come in.** A compiled program's blocks, for strings
+and arrays alike, are every multiple of 8 bytes up to 128, then 4 sizes to
+each doubling (160, 192, 224, 256, 320, ...), since improvement 18.3 and
+story 6, which came to the same sizes apart:
+each size PHP's own memory has is one of them, and a string's header is no
+larger than PHP's, so no block is larger than PHP's would be. Until then they
+were powers of two (32, 64, 128, ...): for the strings of the two pages
+below that held 2.46 MB where PHP holds 2.04, and 3.28 where PHP holds
+2.41, 21 and 36% more than PHP; in the new sizes it is 1.95 and 2.33 MB, 5
+and 3% less. A string that grows out of its block moves to one half as
+large again at least, so `.=` in a loop copies it a few times, as it did
+when each block was twice the one before. A block of 64 KiB or more that
+is grown out of gives its memory back to Linux at once.
+
+The interpreter a compiled program carries for `eval` and `include` takes
+its memory from this heap: a block of its own for what is over 512 bytes,
+and small pieces cut from larger blocks. A block for small pieces is first
+one the heap has free, the smallest of 1 KiB to 64 KiB, and a new block of
+16 KiB only when it has none (`take_piece_block`): with four sizes for each
+doubling, a block that a list of the interpreter grew out of is seldom
+asked for again at its own size, and would stay in its list, held and
+unused.
+
+Interpreter mode's blocks went from steps of 16 bytes to 8 with story 6
+(`small_blocks.rs`). For strings as they were kept before improvement 18.3
+that takes the two pages' from 2.48 to 2.16 MB, and from 2.73 to 2.51.
+(All of these are worked out from the lengths of the pages' strings, not
+measured in nphp, which can't run the pages yet.)
 
 ## An array
 
@@ -83,9 +120,9 @@ One block:
 | 20 to 23 | `pointer_place` | the array's own pointer (`current`, `next`; story 4) |
 | 24 to 31 | `next_key` | the key `$list[] = ...` takes |
 | 32 on | values | 16 bytes for each place |
-| after them, a table only | keys | 8 bytes each: a whole number, or a string's block |
+| after them, a table only | keys | 8 bytes each: a whole number, a string of up to 7 bytes itself, or the address of a longer string's block |
 | | hashes | 4 bytes each; one bit says the key is a string |
-| | index | at least 1.5 places for each element, a power of two: 1 byte each up to 128 elements, 4 past that |
+| | index | at least 1.5 places for each element, a power of two: 1 byte each up to 128 elements, 4 past that. A place of 4 bytes has the element's place in its low bits and the top bits of the key's hash above them |
 
 - **A list** has the keys 0, 1, 2, ... in order: an element's place is its
   key. A place whose element was taken out keeps no value (its type says
@@ -102,7 +139,10 @@ One block:
     gives the keys 0, 1 and 2). A table keeps its largest key.
 - **A table** keeps the elements in the order they came. Its index gives a
   key's place: the hash picks where to look first, then the next ones in
-  turn.
+  turn. The index has no place of an element that was taken out: taking
+  one out moves each place that follows it back to where a search for
+  its key still reaches it, so a table whose elements are taken out and
+  added by turns keeps its searches as short as they were.
 - **A list becomes a table** when it gets a key that is a string or below
   0, the key of an element that was taken out of its middle (the order of
   the keys would change), or a key too far past its end, by PHP's rule:
@@ -120,8 +160,11 @@ One block:
 - **Room** doubles when it runs out (4, 8, 16, ...). An array written in
   the code, or a copy, has just the room it needs. A block over 1 MiB
   grows where it is or is moved by Linux without a copy (`mremap`), as a
-  long string does today. When half of the places used have no element,
-  they are closed up, and the room is not made larger.
+  long string does today. When the room runs out and more than one place
+  in 33 of those used has no element, the places are closed up where they
+  are and the room is not made larger: PHP's own rule. When the last
+  elements are taken out, their places are given back at once, so adding
+  and taking out the last element by turns never closes anything up.
 - **An empty array** is one block that all share and nobody counts.
 - An array written in the code is a list when its keys make one in PHP
   (`[0 => 'a', 1 => 'b']`, and `[5 => 'a']`, with five places that hold
@@ -144,6 +187,27 @@ a copy and freeing have one way for both, in the interpreter and in the
 code the compiler writes. An element of a table takes 28 bytes and 2 or 8
 for its index, where PHP takes 32 and 4.
 
+### Short keys are in the table itself
+
+Since improvement 18.3 (`key_texts.rs`), in both modes: a string key of up
+to 7 bytes (`name`, `id`, `k9999`) is kept in the 8 bytes a table has for
+each key, its lowest byte twice the length and one more. A block's address
+is even, so that byte says which of the two it is (a compiled program
+puts the strings written in the script at even addresses of its constant
+data for the same reason). Such a key takes no
+memory of its own, and a search reads nothing outside the table to
+compare it. A short key is never kept as an address, so two keys are the
+same exactly when their 8 bytes are, or when both are addresses of
+strings with the same bytes.
+
+`foreach ($rows as $key => $value)` has to give `$key` a string, so one is
+made when a short key is read. For a key read twice, the string is kept
+and given again (16 at most, see "What nphp keeps" in the overview): the
+usual loop over rows with the same few keys makes no string for each row.
+Each is kept at the place its key has in its table, not by a hash of the
+key: by a hash, two keys of one row could share a place, and each then
+took the other's on every row.
+
 ### Why the index starts at one element
 
 Nine out of ten tables of a WordPress page have 8 elements or fewer, so a
@@ -156,6 +220,54 @@ table with no index was measured: looking at each hash in turn.
 | 16 | 9.3 ns | 2.6 ns |
 
 The index wins at every size, and 1-byte places make it 4 to 16 bytes.
+
+### Large tables
+
+What improvement 18.3 changed, for tables whose keys no longer fit what
+the processor keeps near (10,000 keys and more). A search of such a table
+waits for memory, not for instructions, so each piece of memory a search
+does not read counts:
+
+- **The hash's top bits are in the index.** A search compares them before
+  it reads anything of the table: with 10,000 keys 17 bits are kept, so a
+  search reads the key of the element it looks for, and no other.
+- **A table knows what its keys are** (`key_marks`). In a table of whole
+  numbers only, or of strings only, a search does not read the row of
+  hashes to know what a key is, and a key of the other kind is not looked
+  for at all.
+- **No place is kept for each key of a large table.** The 2,048 places
+  where keys were last found are used by a table only while it is
+  small enough: up to 16,384 used places for a whole number or a string
+  written in the script, up to 1,024 for a string worked out when the
+  script runs. A larger table found another key's place there more
+  often than its own, and looking at it was a wait for memory with
+  nothing found: one read for a whole number, two for a string (the
+  table's key, then that key's bytes), which is why a string's limit is
+  lower. Both limits were timed, on 10,000 keys: with 16,384 for all
+  keys the part of `isset` and `unset` took a sixth longer compiled,
+  with 1,024 for all the part of whole numbers a sixth longer. For the
+  keys it used last (the statement after `$labels[$key] = $text` reads
+  `$labels[$key]`) a larger table has 32 places of 8 bytes: 256 bytes,
+  the same for a table of a million keys. Each has a number that says
+  whose it is, so a search reads nothing of the table for another key.
+- **A string key is hashed once** where a script takes an element out
+  (`unset($labels[$key])`) or writes one that is not there: the search
+  that finds nothing gives the place of the index to write.
+- **The last string key a table did not have is kept**, one for a thread
+  or a program (`LastMiss`, 32 bytes), for tables of every size:
+  `isset($labels[$key])`, then `empty` and `??` of the same key, or
+  writing it, asks for it again, and the answer reads nothing of the
+  table and hashes nothing. It is forgotten when the index of any table
+  changes and when any table's memory is given back or used again.
+
+The time goals of small arrays hold up to about 1,000 whole-number keys
+and 10,000 string keys. From 3,000 to 30,000 keys nphp waits for memory
+more than PHP does: it reads the index, the key and the value from three
+rows where PHP reads its index and one element, and its index is twice
+as large. At 100,000 keys both wait as long, and nphp's lead is what its
+shorter instructions leave. The numbers, and what would come next (the
+key, the hash and the value of an element in one piece), are in
+`08-benchmarks.md`.
 
 ### Lists of plain whole numbers or floats
 

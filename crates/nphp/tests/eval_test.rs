@@ -230,6 +230,40 @@ fn share_functions_and_constants() {
     );
 }
 
+/// A function code from `eval` declared, called with named arguments and
+/// with too few after a table of thousands of keys was written and read:
+/// what the program keeps for its large tables and for its code from
+/// `eval` are not in one place.
+#[test]
+fn keep_eval_beside_large_tables() {
+    let run_answer = run_both_modes(
+        "large_tables",
+        r#"<?php
+eval('function join_pair($left, $right = 5) { return $left * 10 + $right; }');
+$items = [];
+$total = 0;
+for ($index = 0; $index < 3000; $index++) {
+    $items['some key ' . $index] = $index;
+}
+for ($index = 0; $index < 4000; $index++) {
+    $total += $items['some key ' . $index] ?? 1;
+}
+echo $total, "\n";
+$name = 'join_pair';
+echo join_pair(right: 2, left: 1), ' ', $name(right: 3, left: 4), "\n";
+echo join_pair();
+"#,
+    );
+    // Both modes gave this; the numbers and the message are PHP's.
+    assert_eq!(run_answer.exit_code, Some(255));
+    let output_text = run_answer.output_text;
+    assert!(output_text.starts_with("4499500\n12 43\n"), "{output_text}");
+    let message_text = "Too few arguments to function join_pair(), 0 passed in";
+    assert!(output_text.contains(message_text), "{output_text}");
+    let place_text = "ROOT/main.php(2) : eval()'d code:1";
+    assert!(output_text.contains(place_text), "{output_text}");
+}
+
 /// Where PHP stops (or warns), nphp stops with its message, at that
 /// moment: what was printed before stays printed.
 #[test]

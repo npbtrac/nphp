@@ -62,6 +62,9 @@ pub struct CodeLabel(usize);
 pub struct CodeAssembler {
     pub code_bytes: Vec<u8>,
     label_offsets: Vec<Option<usize>>,
+    /// The labels of the addresses calls return to
+    /// ([`CodeAssembler::place_return_label`]).
+    return_labels: Vec<CodeLabel>,
     /// (where a rel32 is, the label it points to).
     jump_fixups: Vec<(usize, CodeLabel)>,
     /// (where an imm32 address is, the offset in the constant data).
@@ -88,9 +91,17 @@ pub struct CodeAssembler {
     /// ends, in `code_bytes`: the processor runs it and the conditional
     /// jump after it as one.
     joined_range: (usize, usize),
+    /// Where each conditional jump of the code that is not cold starts,
+    /// after where the instruction it runs as one with does
+    /// ([`Self::note_line_jump`]), in order.
+    line_jump_items: Vec<(usize, usize)>,
     /// The last `jmp` written in the code and in the cold code, if
     /// nothing came after it there: where it ends, and its label.
     last_jump_items: [Option<(usize, CodeLabel)>; 2],
+    /// In the code of a block of the script or of a function: how many
+    /// bytes lower the stack is than where the block starts, where it is
+    /// 8 bytes from being aligned to 16 ([`CodeAssembler::begin_body`]).
+    body_depth: Option<i64>,
 }
 
 /// The processor keeps the code it has decoded by lines of this many
@@ -98,7 +109,11 @@ pub struct CodeAssembler {
 /// them, or ends where one does, again each time it runs, which made the
 /// same loop 15 % slower when what came before it grew.
 const CODE_LINE_SIZE: usize = 32;
+/// The sizes of `jcc rel32`, of `jmp rel32`, and of both with one byte of
+/// offset.
 const CONDITIONAL_JUMP_SIZE: usize = 6;
+const PLAIN_JUMP_SIZE: usize = 5;
+const SHORT_JUMP_SIZE: usize = 2;
 /// Instructions that do nothing, by their size less one.
 const FILLING_ITEMS: [&[u8]; 9] = [
     &[0x90],
@@ -111,6 +126,81 @@ const FILLING_ITEMS: [&[u8]; 9] = [
     &[0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
     &[0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
 ];
+
+/// A jump to a label, as [`CodeAssembler::shorten_jumps`] looks at it; the
+/// positions are those before anything moved.
+struct JumpItem {
+    /// Where the instruction it runs as one with starts, or it does, for
+    /// one that must not cross two lines.
+    line_start: Option<usize>,
+    start_position: usize,
+    end_position: usize,
+    code_label: CodeLabel,
+    target_position: usize,
+    is_short: bool,
+    /// How many bytes that do nothing go before `line_start`.
+    filling_size: usize,
+}
+
+/// How far the code from each position on moved, up to the next one, in
+/// order.
+#[derive(Default)]
+struct MovedPlaces {
+    move_items: Vec<(usize, i64)>,
+}
+
+impl MovedPlaces {
+    /// Where the jumps leave the code, and the bytes to put before them.
+    fn arrange_jumps(&mut self, jump_items: &mut [JumpItem]) {
+        self.move_items.clear();
+        let mut moved_size = 0i64;
+        for jump_item in jump_items {
+            let long_size = jump_item.end_position - jump_item.start_position;
+            let jump_size = if jump_item.is_short {
+                SHORT_JUMP_SIZE
+            } else {
+                long_size
+            };
+            if let Some(line_start) = jump_item.line_start {
+                let start_position = (line_start as i64 + moved_size) as usize;
+                let end_position =
+                    start_position + (jump_item.start_position - line_start) + jump_size;
+                jump_item.filling_size =
+                    if start_position / CODE_LINE_SIZE == end_position / CODE_LINE_SIZE {
+                        0
+                    } else {
+                        CODE_LINE_SIZE - start_position % CODE_LINE_SIZE
+                    };
+                if jump_item.filling_size > 0 {
+                    moved_size += jump_item.filling_size as i64;
+                    self.move_items.push((line_start, moved_size));
+                }
+            }
+            if jump_item.is_short {
+                moved_size -= (long_size - SHORT_JUMP_SIZE) as i64;
+                self.move_items.push((jump_item.end_position, moved_size));
+            }
+        }
+    }
+
+    /// How far a jump of [`SHORT_JUMP_SIZE`] goes, from its own end: what
+    /// follows it may start later, after bytes that do nothing.
+    fn find_short_offset(&self, jump_item: &JumpItem) -> i64 {
+        self.find_position(jump_item.target_position) as i64
+            - (self.find_position(jump_item.start_position) + SHORT_JUMP_SIZE) as i64
+    }
+
+    fn find_position(&self, code_position: usize) -> usize {
+        let later_index = self
+            .move_items
+            .partition_point(|&(first_position, _)| first_position <= code_position);
+        let moved_size = match later_index {
+            0 => 0,
+            _ => self.move_items[later_index - 1].1,
+        };
+        (code_position as i64 + moved_size) as usize
+    }
+}
 
 /// The bytes of the script's slots that one register reaches with an
 /// 8-bit offset: 16 cells.
@@ -149,6 +239,14 @@ impl CodeAssembler {
         self.label_offsets[code_label.0] = Some(self.find_position());
         // A jump to here skips the instruction before: it can't move.
         self.joined_range = (0, 0);
+    }
+
+    /// Places a label right after a call, where the call returns to:
+    /// [`Self::shorten_jumps`] keeps it there, while any other label goes
+    /// after the bytes it puts before a jump.
+    pub fn place_return_label(&mut self, code_label: CodeLabel) {
+        self.place_label(code_label);
+        self.return_labels.push(code_label);
     }
 
     /// From here, code goes after all the rest, out of the way of the
@@ -191,6 +289,43 @@ impl CodeAssembler {
     /// from the window registers, which [`Self::emit_load_windows`] sets.
     pub fn set_slot_windows(&mut self, first_field: u32) {
         self.window_field = Some(first_field);
+    }
+
+    /// From here, the code of a block of the script or of a function: the
+    /// stack is 8 bytes from being aligned to 16 there, as the `call` of
+    /// an aligned caller leaves it. The script's own block is called from
+    /// the top of its stack, a function's frame and what a call keeps are
+    /// multiples of 16 bytes, and what else moves the stack does so for a
+    /// few instructions, which are counted.
+    pub fn begin_body(&mut self) {
+        self.body_depth = Some(0);
+    }
+
+    /// The end of what [`CodeAssembler::begin_body`] started.
+    pub fn end_body(&mut self) {
+        self.body_depth = None;
+    }
+
+    /// The start of an instruction of the script: what the one before put
+    /// on the stack for a while is off it.
+    pub fn check_body_depth(&mut self) {
+        debug_assert!(
+            self.body_depth
+                .is_none_or(|body_depth| body_depth.rem_euclid(16) == 0),
+            "the stack is not where an instruction starts"
+        );
+    }
+
+    /// The program stops where the last push was made: what follows runs
+    /// without it.
+    pub fn drop_push(&mut self) {
+        self.move_body_depth(-8);
+    }
+
+    fn move_body_depth(&mut self, byte_count: i64) {
+        if let Some(body_depth) = &mut self.body_depth {
+            *body_depth += byte_count;
+        }
     }
 
     /// `mov r13, address` and so on: each window register to the middle
@@ -318,8 +453,18 @@ impl CodeAssembler {
 
     /// `sub rsp, imm32` (`add` when `is_adding`).
     pub fn emit_move_stack(&mut self, byte_count: u32, is_adding: bool) {
-        self.emit_bytes(&[0x48, 0x81, if is_adding { 0xC4 } else { 0xEC }]);
-        self.emit_bytes(&byte_count.to_le_bytes());
+        let direction_byte = if is_adding { 0xC4 } else { 0xEC };
+        match i8::try_from(byte_count) {
+            Ok(short_count) => {
+                self.emit_bytes(&[0x48, 0x83, direction_byte, short_count as u8]);
+            }
+            Err(_) => {
+                self.emit_bytes(&[0x48, 0x81, direction_byte]);
+                self.emit_bytes(&byte_count.to_le_bytes());
+            }
+        }
+        let moved_bytes = i64::from(byte_count);
+        self.move_body_depth(if is_adding { -moved_bytes } else { moved_bytes });
     }
 
     /// `inc qword [rbx + disp]` (`dec` when `is_down`).
@@ -422,10 +567,24 @@ impl CodeAssembler {
 
     pub fn emit_push(&mut self, register_code: RegisterCode) {
         self.emit_bytes(&[0x50 + register_code]);
+        self.move_body_depth(8);
     }
 
     pub fn emit_pop(&mut self, register_code: RegisterCode) {
         self.emit_bytes(&[0x58 + register_code]);
+        self.move_body_depth(-8);
+    }
+
+    /// `push r8..r15` (`extended_index` 0 is r8).
+    pub fn emit_push_extended(&mut self, extended_index: u8) {
+        self.emit_bytes(&[0x41, 0x50 + extended_index]);
+        self.move_body_depth(8);
+    }
+
+    /// `pop r8..r15`.
+    pub fn emit_pop_extended(&mut self, extended_index: u8) {
+        self.emit_bytes(&[0x41, 0x58 + extended_index]);
+        self.move_body_depth(-8);
     }
 
     /// `lea reg, [rip + label]`: the address of code, to call it later.
@@ -454,7 +613,13 @@ impl CodeAssembler {
         base_offset: u8,
     ) {
         self.emit_bytes(operation_bytes);
-        self.emit_bytes(&[0x40 | (register_code << 3) | base_register, base_offset]);
+        let register_bits = (register_code << 3) | base_register;
+        // rbp has no form without an offset.
+        if base_offset == 0 && base_register != RBP_REGISTER {
+            self.emit_bytes(&[register_bits]);
+        } else {
+            self.emit_bytes(&[0x40 | register_bits, base_offset]);
+        }
     }
 
     /// `movzx reg32, byte [rbx + disp]`.
@@ -478,6 +643,11 @@ impl CodeAssembler {
 
     /// `cmp qword [rbx + disp], simm32`.
     pub fn emit_compare_memory_constant(&mut self, memory_offset: u32, constant_value: i32) {
+        if let Ok(short_value) = i8::try_from(constant_value) {
+            self.emit_field_operation((&[], 0x48), &[0x83], 7, memory_offset);
+            self.emit_bytes(&[short_value as u8]);
+            return;
+        }
         self.emit_field_operation((&[], 0x48), &[0x81], 7, memory_offset);
         self.emit_bytes(&constant_value.to_le_bytes());
     }
@@ -509,7 +679,7 @@ impl CodeAssembler {
 
     pub fn emit_jump_if(&mut self, condition_code: u8, code_label: CodeLabel) {
         if !self.is_cold {
-            self.keep_jump_in_line();
+            self.note_line_jump();
         }
         self.emit_bytes(&[0x0F, 0x80 + condition_code]);
         self.emit_label_offset(code_label);
@@ -622,9 +792,23 @@ impl CodeAssembler {
 
     /// `call` to an absolute address (a routine of the runtime), with the
     /// stack aligned to 16 bytes as the System V convention wants:
-    /// `push rbp; mov rbp, rsp; and rsp, -16; call; mov rsp, rbp; pop rbp`.
+    /// `push rbp; mov rbp, rsp; and rsp, -16; call; mov rsp, rbp; pop rbp`,
+    /// or `push rbp; call; pop rbp` where the 8 bytes of the push are what
+    /// it takes ([`CodeAssembler::begin_body`]).
     /// rax, rcx, rdx, rsi, rdi and r8 to r11 may change; rbx does not.
     pub fn emit_call_address(&mut self, target_address: u64) {
+        if self
+            .body_depth
+            .is_some_and(|body_depth| body_depth.rem_euclid(16) == 0)
+        {
+            self.emit_bytes(&[0x55]); // push rbp
+            self.emit_bytes(&[0xE8]);
+            self.runtime_fixups
+                .push((self.find_position(), target_address));
+            self.emit_bytes(&[0; 4]);
+            self.emit_bytes(&[0x5D]); // pop rbp
+            return;
+        }
         self.emit_bytes(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xE4, 0xF0, 0xE8]);
         self.runtime_fixups
             .push((self.find_position(), target_address));
@@ -656,29 +840,7 @@ impl CodeAssembler {
         data_address: u32,
         wanted_labels: &[CodeLabel],
     ) -> (Vec<u8>, Vec<u64>) {
-        assert!(!self.is_cold, "cold code was ended");
-        let hot_size = self.code_bytes.len();
-        let cold_bytes = std::mem::take(&mut self.cold_bytes);
-        self.code_bytes.extend_from_slice(&cold_bytes);
-        let place_position = |code_position: usize| {
-            if code_position & COLD_POSITION_FLAG == 0 {
-                code_position
-            } else {
-                hot_size + (code_position & !COLD_POSITION_FLAG)
-            }
-        };
-        for label_offset in self.label_offsets.iter_mut().flatten() {
-            *label_offset = place_position(*label_offset);
-        }
-        for (fixup_offset, _) in &mut self.jump_fixups {
-            *fixup_offset = place_position(*fixup_offset);
-        }
-        for (fixup_offset, _) in &mut self.address_fixups {
-            *fixup_offset = place_position(*fixup_offset);
-        }
-        for (fixup_offset, _) in &mut self.runtime_fixups {
-            *fixup_offset = place_position(*fixup_offset);
-        }
+        self.join_cold_code();
         for (fixup_offset, target_address) in std::mem::take(&mut self.runtime_fixups) {
             let relative_offset =
                 target_address as i64 - (code_address as i64 + fixup_offset as i64 + 4);
@@ -686,29 +848,8 @@ impl CodeAssembler {
             self.code_bytes[fixup_offset..fixup_offset + 4]
                 .copy_from_slice(&relative_offset.to_le_bytes());
         }
-        // Where each `jmp rel32` to a label starts, and its label: a jump
-        // to such a jump goes straight to where that one goes.
-        let jump_labels: std::collections::HashMap<usize, CodeLabel> = self
-            .jump_fixups
-            .iter()
-            .filter(|(fixup_offset, _)| {
-                *fixup_offset > 0 && self.code_bytes[fixup_offset - 1] == JUMP_OPCODE
-            })
-            .map(|&(fixup_offset, code_label)| (fixup_offset - 1, code_label))
-            .collect();
-        for (fixup_offset, code_label) in std::mem::take(&mut self.jump_fixups) {
-            let mut target_offset =
-                self.label_offsets[code_label.0].expect("every label is placed");
-            // A few steps at most: a jump to itself stays as it is.
-            for _ in 0..8 {
-                match jump_labels.get(&target_offset) {
-                    Some(next_label) => {
-                        target_offset =
-                            self.label_offsets[next_label.0].expect("every label is placed");
-                    }
-                    None => break,
-                }
-            }
+        for (fixup_offset, code_label) in self.follow_jumps() {
+            let target_offset = self.find_label_offset(code_label);
             let relative_offset = target_offset as i64 - (fixup_offset as i64 + 4);
             let relative_offset = i32::try_from(relative_offset).expect("code under 2 GiB");
             self.code_bytes[fixup_offset..fixup_offset + 4]
@@ -721,12 +862,190 @@ impl CodeAssembler {
         }
         let label_addresses = wanted_labels
             .iter()
-            .map(|code_label| {
-                code_address
-                    + self.label_offsets[code_label.0].expect("every label is placed") as u64
-            })
+            .map(|code_label| code_address + self.find_label_offset(*code_label) as u64)
             .collect();
         (self.code_bytes, label_addresses)
+    }
+
+    /// Puts the cold code after the rest: every position is one of
+    /// `code_bytes` then.
+    fn join_cold_code(&mut self) {
+        assert!(!self.is_cold, "cold code was ended");
+        let hot_size = self.code_bytes.len();
+        let cold_bytes = std::mem::take(&mut self.cold_bytes);
+        self.code_bytes.extend_from_slice(&cold_bytes);
+        let place_position = |code_position: &mut usize| {
+            if *code_position & COLD_POSITION_FLAG != 0 {
+                *code_position = hot_size + (*code_position & !COLD_POSITION_FLAG);
+            }
+        };
+        self.label_offsets
+            .iter_mut()
+            .flatten()
+            .for_each(place_position);
+        for (fixup_offset, _) in &mut self.jump_fixups {
+            place_position(fixup_offset);
+        }
+        for (fixup_offset, _) in &mut self.address_fixups {
+            place_position(fixup_offset);
+        }
+        for (fixup_offset, _) in &mut self.runtime_fixups {
+            place_position(fixup_offset);
+        }
+    }
+
+    fn find_label_offset(&self, code_label: CodeLabel) -> usize {
+        self.label_offsets[code_label.0].expect("every label is placed")
+    }
+
+    /// Every offset to a label, with the label it goes to in the end: a
+    /// jump to a `jmp` goes straight to where that one goes. The cold
+    /// code was joined.
+    fn follow_jumps(&mut self) -> Vec<(usize, CodeLabel)> {
+        // Where each `jmp rel32` to a label starts, and its label.
+        let jump_labels: std::collections::HashMap<usize, CodeLabel> = self
+            .jump_fixups
+            .iter()
+            .filter(|(fixup_offset, _)| {
+                *fixup_offset > 0 && self.code_bytes[fixup_offset - 1] == JUMP_OPCODE
+            })
+            .map(|&(fixup_offset, code_label)| (fixup_offset - 1, code_label))
+            .collect();
+        let mut jump_fixups = std::mem::take(&mut self.jump_fixups);
+        for (_, code_label) in &mut jump_fixups {
+            // A few steps at most: a jump to itself stays as it is.
+            for _ in 0..8 {
+                match jump_labels.get(&self.find_label_offset(*code_label)) {
+                    Some(&next_label) => *code_label = next_label,
+                    None => break,
+                }
+            }
+        }
+        jump_fixups
+    }
+
+    /// Writes each jump that goes no farther than one byte of offset says
+    /// in 2 bytes, not in 5 or 6, and puts bytes that do nothing before a
+    /// conditional jump that would cross two lines of [`CODE_LINE_SIZE`]
+    /// in the code that is not cold, before the instruction it runs as one
+    /// with. The code starts a line. Called once, when all of it is
+    /// written.
+    pub fn shorten_jumps(&mut self) {
+        self.join_cold_code();
+        let mut jump_fixups = self.follow_jumps();
+        jump_fixups.sort_unstable_by_key(|&(fixup_offset, _)| fixup_offset);
+        let mut line_jumps = std::mem::take(&mut self.line_jump_items)
+            .into_iter()
+            .peekable();
+        let mut other_fixups = Vec::new();
+        let mut jump_items = Vec::new();
+        for (fixup_offset, code_label) in jump_fixups {
+            let last_byte = self.code_bytes[fixup_offset - 1];
+            let jump_size = if last_byte == JUMP_OPCODE {
+                PLAIN_JUMP_SIZE
+            } else if last_byte & 0xF0 == 0x80
+                && fixup_offset > 1
+                && self.code_bytes[fixup_offset - 2] == 0x0F
+            {
+                CONDITIONAL_JUMP_SIZE
+            } else {
+                // A call, or the address of code.
+                other_fixups.push((fixup_offset, code_label));
+                continue;
+            };
+            let end_position = fixup_offset + 4;
+            let start_position = end_position - jump_size;
+            let line_start = line_jumps
+                .next_if(|&(_, jump_position)| jump_position == start_position)
+                .map(|(line_start, _)| line_start);
+            jump_items.push(JumpItem {
+                line_start,
+                start_position,
+                end_position,
+                code_label,
+                target_position: self.find_label_offset(code_label),
+                is_short: true,
+                filling_size: 0,
+            });
+        }
+        assert!(line_jumps.next().is_none(), "every jump has its place");
+        // Each is short until it turns out not to reach its label; one
+        // made long moves what comes after it, so all are looked at again.
+        let mut moved_places = MovedPlaces::default();
+        loop {
+            moved_places.arrange_jumps(&mut jump_items);
+            let mut has_change = false;
+            for jump_item in jump_items.iter_mut().filter(|jump_item| jump_item.is_short) {
+                let jump_offset = moved_places.find_short_offset(jump_item);
+                if i8::try_from(jump_offset).is_err() {
+                    jump_item.is_short = false;
+                    has_change = true;
+                }
+            }
+            if !has_change {
+                break;
+            }
+        }
+        let long_bytes = std::mem::take(&mut self.code_bytes);
+        let mut copied_end = 0;
+        for jump_item in &jump_items {
+            if let Some(line_start) = jump_item.line_start {
+                self.code_bytes
+                    .extend_from_slice(&long_bytes[copied_end..line_start]);
+                copied_end = line_start;
+                self.emit_filling(jump_item.filling_size);
+            }
+            if !jump_item.is_short {
+                continue;
+            }
+            self.code_bytes
+                .extend_from_slice(&long_bytes[copied_end..jump_item.start_position]);
+            let jump_offset = moved_places.find_short_offset(jump_item);
+            let short_opcode = match long_bytes[jump_item.start_position] {
+                JUMP_OPCODE => 0xEB,
+                _ => 0x70 | (long_bytes[jump_item.start_position + 1] & 0x0F),
+            };
+            self.code_bytes
+                .extend_from_slice(&[short_opcode, jump_offset as i8 as u8]);
+            copied_end = jump_item.end_position;
+        }
+        self.code_bytes.extend_from_slice(&long_bytes[copied_end..]);
+        let return_places: Vec<(CodeLabel, usize)> = std::mem::take(&mut self.return_labels)
+            .into_iter()
+            .map(|return_label| {
+                let last_position = self.find_label_offset(return_label) - 1;
+                (return_label, moved_places.find_position(last_position) + 1)
+            })
+            .collect();
+        for label_offset in self.label_offsets.iter_mut().flatten() {
+            *label_offset = moved_places.find_position(*label_offset);
+        }
+        for (return_label, return_position) in return_places {
+            self.label_offsets[return_label.0] = Some(return_position);
+        }
+        self.jump_fixups = jump_items
+            .iter()
+            .filter(|jump_item| !jump_item.is_short)
+            .map(|jump_item| (jump_item.end_position - 4, jump_item.code_label))
+            .chain(other_fixups)
+            .collect();
+        for (fixup_offset, _) in &mut self.jump_fixups {
+            *fixup_offset = moved_places.find_position(*fixup_offset);
+        }
+        for (fixup_offset, _) in &mut self.address_fixups {
+            *fixup_offset = moved_places.find_position(*fixup_offset);
+        }
+        for (fixup_offset, _) in &mut self.runtime_fixups {
+            *fixup_offset = moved_places.find_position(*fixup_offset);
+        }
+    }
+
+    fn emit_filling(&mut self, mut filling_size: usize) {
+        while filling_size > 0 {
+            let filling_bytes = FILLING_ITEMS[filling_size.min(FILLING_ITEMS.len()) - 1];
+            self.code_bytes.extend_from_slice(filling_bytes);
+            filling_size -= filling_bytes.len();
+        }
     }
 
     fn emit_memory_operation(
@@ -801,31 +1120,17 @@ impl CodeAssembler {
         (base_register, displacement as i32)
     }
 
-    /// Before a conditional jump: bytes that do nothing when it would
-    /// cross two lines of [`CODE_LINE_SIZE`], with the instruction it
-    /// runs as one with, if that comes just before. The code starts a
-    /// line.
-    fn keep_jump_in_line(&mut self) {
+    /// Before a conditional jump: notes where it starts, with the
+    /// instruction it runs as one with if that comes just before, for
+    /// [`Self::shorten_jumps`] to keep both in one line.
+    fn note_line_jump(&mut self) {
         let jump_position = self.code_bytes.len();
         let start_position = if self.joined_range.1 == jump_position {
             self.joined_range.0
         } else {
             jump_position
         };
-        let end_position = jump_position + CONDITIONAL_JUMP_SIZE;
-        if start_position / CODE_LINE_SIZE == end_position / CODE_LINE_SIZE {
-            return;
-        }
-        // A label where the moved instruction was stays: what is filled
-        // in runs before it.
-        let moved_bytes = self.code_bytes.split_off(start_position);
-        let mut filling_size = CODE_LINE_SIZE - start_position % CODE_LINE_SIZE;
-        while filling_size > 0 {
-            let filling_bytes = FILLING_ITEMS[filling_size.min(FILLING_ITEMS.len()) - 1];
-            self.code_bytes.extend_from_slice(filling_bytes);
-            filling_size -= filling_bytes.len();
-        }
-        self.code_bytes.extend_from_slice(&moved_bytes);
+        self.line_jump_items.push((start_position, jump_position));
     }
 
     /// Where the next byte goes: flagged when it is cold code.
@@ -856,6 +1161,33 @@ fn split_plain_offset(memory_offset: u32) -> (RegisterCode, u32) {
 #[cfg(test)]
 mod x86_assembler_tests {
     use super::*;
+
+    /// The label after a call stays where the call returns to, whatever
+    /// is put before the jump that follows: stack traces look for it.
+    #[test]
+    fn keeps_return_labels_after_calls() {
+        let mut filled_count = 0;
+        for head_size in 0..CODE_LINE_SIZE {
+            let mut code_assembler = CodeAssembler::default();
+            let called_label = code_assembler.create_label();
+            let return_label = code_assembler.create_label();
+            let jump_label = code_assembler.create_label();
+            code_assembler.emit_bytes(&vec![0x90; head_size]);
+            code_assembler.emit_call(called_label);
+            code_assembler.place_return_label(return_label);
+            code_assembler.place_label(jump_label);
+            code_assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+            code_assembler.emit_jump_if(EQUAL_CONDITION, called_label);
+            code_assembler.place_label(called_label);
+            code_assembler.emit_return();
+            code_assembler.shorten_jumps();
+            let (_, label_addresses) =
+                code_assembler.finish_with_labels(0, 0, &[return_label, jump_label]);
+            assert_eq!(label_addresses[0], head_size as u64 + 5);
+            filled_count += usize::from(label_addresses[1] > label_addresses[0]);
+        }
+        assert!(filled_count > 0, "some jump had bytes put before it");
+    }
 
     /// Encodings checked by decoding them with objdump (GNU as picks a
     /// shorter 8-bit offset for small addresses; both are valid).
@@ -956,7 +1288,7 @@ mod x86_assembler_tests {
                 0xFF, 0xD0, //
                 0x0F, 0xB6, 0x8B, 0x20, 0, 0, 0, //
                 0x88, 0xA3, 0x20, 0, 0, 0, //
-                0x48, 0x81, 0xBB, 0x20, 0, 0, 0, 2, 0, 0, 0, //
+                0x48, 0x83, 0xBB, 0x20, 0, 0, 0, 2, //
                 0x41, 0xBA, 8, 0, 0, 0,
             ]
         );
@@ -992,7 +1324,7 @@ mod x86_assembler_tests {
                 0x48, 0xC1, 0xEA, 0x20, //
                 0x48, 0x81, 0xE2, 7, 0, 0, 0, //
                 0x48, 0xF7, 0xC0, 7, 0, 0, 0, //
-                0x48, 0x81, 0xBB, 0x20, 0, 0, 0, 10, 0, 0, 0,
+                0x48, 0x83, 0xBB, 0x20, 0, 0, 0, 10,
             ]
         );
     }
@@ -1062,7 +1394,7 @@ mod x86_assembler_tests {
         for is_label_between in [false, true] {
             let mut code_assembler = CodeAssembler::default();
             let end_label = code_assembler.create_label();
-            code_assembler.emit_bytes(&[0x90; 19]);
+            code_assembler.emit_bytes(&[0x90; 23]);
             code_assembler.emit_compare_constant(RAX_REGISTER, 5);
             if is_label_between {
                 let between_label = code_assembler.create_label();
@@ -1071,13 +1403,111 @@ mod x86_assembler_tests {
             code_assembler.emit_jump_if(LESS_CONDITION, end_label);
             code_assembler.place_label(end_label);
             code_assembler.emit_return();
+            code_assembler.shorten_jumps();
             let code_bytes = code_assembler.finish_code(0, 0);
             let compare_bytes = [0x48, 0x81, 0xF8, 5, 0, 0, 0];
-            let compare_position = if is_label_between { 19 } else { 32 };
+            let compare_position = if is_label_between { 23 } else { 32 };
             let jump_position = if is_label_between { 32 } else { 39 };
             assert_eq!(code_bytes[compare_position..][..7], compare_bytes);
-            assert_eq!(code_bytes[jump_position..], [0x0F, 0x8C, 0, 0, 0, 0, 0xC3]);
+            assert_eq!(code_bytes[jump_position..], [0x7C, 0, 0xC3]);
         }
+    }
+
+    /// Jumps near and far, forward and back, from the code and the cold
+    /// code: each still lands on its label, the near ones in 2 bytes, and
+    /// no conditional jump of the code crosses two lines.
+    #[test]
+    fn lands_shortened_jumps() {
+        const LABEL_COUNT: usize = 400;
+        const MARK_OPCODE: u8 = 0xB8; // mov eax, imm32
+        let mut code_assembler = CodeAssembler::default();
+        let mark_labels: Vec<CodeLabel> = (0..LABEL_COUNT)
+            .map(|_| code_assembler.create_label())
+            .collect();
+        let mut random_state = 12345u32;
+        let mut give_random = |most_value: usize| {
+            random_state = random_state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            (random_state >> 16) as usize % most_value
+        };
+        let mut wanted_items = Vec::new();
+        for (mark_index, &mark_label) in mark_labels.iter().enumerate() {
+            code_assembler.place_label(mark_label);
+            code_assembler.emit_bytes(&[MARK_OPCODE]);
+            code_assembler.emit_bytes(&(mark_index as u32).to_le_bytes());
+            let is_cold = give_random(4) == 0;
+            if is_cold {
+                code_assembler.begin_cold_code();
+            }
+            for _ in 0..give_random(4) {
+                let target_index = match give_random(8) {
+                    0 => give_random(LABEL_COUNT),
+                    near_step => (mark_index + near_step).clamp(3, LABEL_COUNT + 2) - 3,
+                };
+                code_assembler.emit_compare_constant(RAX_REGISTER, target_index as i32);
+                code_assembler.emit_jump_if(LESS_CONDITION, mark_labels[target_index]);
+                wanted_items.push((is_cold, target_index as u32));
+            }
+            if is_cold {
+                code_assembler.emit_jump(mark_label);
+                wanted_items.push((true, mark_index as u32));
+                code_assembler.end_cold_code();
+            }
+        }
+        code_assembler.emit_return();
+        let long_size = code_assembler.find_code_size();
+        code_assembler.shorten_jumps();
+        assert!(code_assembler.find_code_size() < long_size);
+        let hot_size = code_assembler.find_label_offset(mark_labels[LABEL_COUNT - 1]);
+        let code_bytes = code_assembler.finish_code(0, 0);
+        let read_number = |position: usize| {
+            i32::from_le_bytes(code_bytes[position..position + 4].try_into().unwrap())
+        };
+        // The jumps in the order they are in the code, then in the cold
+        // code: where each lands.
+        let mut landed_items = Vec::new();
+        let mut code_position = 0;
+        while code_position < code_bytes.len() {
+            let start_position = code_position;
+            let (instruction_size, jump_offset) = match code_bytes[code_position..] {
+                [0x7C | 0xEB, short_offset, ..] => (2, Some(i32::from(short_offset as i8))),
+                [0x0F, 0x8C, ..] => (6, Some(read_number(code_position + 2))),
+                [JUMP_OPCODE, ..] => (5, Some(read_number(code_position + 1))),
+                [MARK_OPCODE, ..] => (5, None),
+                [0x48, 0x83, ..] => (4, None),
+                [0x48, 0x81, ..] => (7, None),
+                [0xC3, ..] => (1, None),
+                _ => {
+                    let filling_size = FILLING_ITEMS
+                        .iter()
+                        .rev()
+                        .find(|filling_bytes| {
+                            code_bytes[code_position..].starts_with(filling_bytes)
+                        })
+                        .expect("an instruction the test writes")
+                        .len();
+                    (filling_size, None)
+                }
+            };
+            code_position += instruction_size;
+            let Some(jump_offset) = jump_offset else {
+                continue;
+            };
+            let landed_position = (code_position as i64 + i64::from(jump_offset)) as usize;
+            assert_eq!(code_bytes[landed_position], MARK_OPCODE);
+            landed_items.push(read_number(landed_position + 1) as u32);
+            if start_position < hot_size {
+                assert_eq!(
+                    start_position / CODE_LINE_SIZE,
+                    code_position / CODE_LINE_SIZE
+                );
+            }
+            if instruction_size > SHORT_JUMP_SIZE {
+                assert!(i8::try_from(jump_offset).is_err());
+            }
+        }
+        wanted_items.sort_by_key(|&(is_cold, _)| is_cold);
+        let wanted_marks: Vec<u32> = wanted_items.iter().map(|&(_, mark)| mark).collect();
+        assert_eq!(landed_items, wanted_marks);
     }
 
     /// Cold code goes after all the rest, with its jumps, calls and

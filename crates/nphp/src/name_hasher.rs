@@ -81,6 +81,34 @@ impl NameHasher {
         name_hasher.finish()
     }
 
+    /// [`Self::hash_bytes`] of a string of at most 16 bytes given as one
+    /// number, its first byte the lowest and 0 past its last: the same
+    /// hash, with no byte of the string read from memory again.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn hash_packed(seed_numbers: (u64, u64), packed_bytes: u128, byte_count: usize) -> u64 {
+        let mut name_hasher = NameHasher::create_hasher(seed_numbers);
+        let read_from = |byte_offset: usize| (packed_bytes >> ((8 * byte_offset) & 127)) as u64;
+        if byte_count >= 8 {
+            name_hasher.fold_numbers(
+                packed_bytes as u64,
+                read_from(byte_count - 8) ^ byte_count as u64,
+            );
+        } else {
+            let short_number = if byte_count >= 4 {
+                u64::from(packed_bytes as u32) | read_from(byte_count - 4) << 32
+            } else if byte_count > 0 {
+                (packed_bytes as u64 & 0xFF) << 16
+                    | (read_from(byte_count / 2) & 0xFF) << 8
+                    | read_from(byte_count - 1)
+            } else {
+                0
+            };
+            name_hasher.fold_numbers(short_number, byte_count as u64);
+        }
+        name_hasher.finish()
+    }
+
     /// Mixes 16 bytes into the hash: both halves of a product of 128
     /// bits, each number changed first by one nobody outside knows.
     #[inline]

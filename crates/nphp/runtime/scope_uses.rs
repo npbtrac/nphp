@@ -323,12 +323,12 @@ const _: () = assert!(
 const EXTRACT_ENTRY_COUNT: usize = 8;
 
 /// The variable an element of `extract`'s array goes to: the element
-/// whose key is the string at `key_block`, one written in the program,
+/// whose key has the word `key_word`, a short one or a string of the program,
 /// for the call whose frame and prefix `site_mark` stands for.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ExtractEntry {
-    key_block: u64,
+    key_word: u64,
     site_mark: u64,
     variable_place: u64,
 }
@@ -529,7 +529,7 @@ unsafe fn extract_by_site(
             // the address kept is that string.
             let (item_value, place_key) = array_view.find_keyed_value(place_index)?;
             let site_entry = &entry_items[place_index];
-            if site_entry.key_block != place_key.find_block_address()
+            if site_entry.key_word != place_key.read_word()
                 || site_entry.site_mark != site_mark
                 || site_entry.variable_place == own_place
             {
@@ -594,13 +594,13 @@ unsafe fn extract_and_keep(
             own_place,
             &mut frame_scope,
             |element_index, key_text, variable_place| {
-                if let (false, Some(key_block), true) = (
+                if let (false, Some(key_word), true) = (
                     site_cache.is_null(),
-                    key_text.find_static_address(),
+                    key_text.find_lasting_word(),
                     element_index < EXTRACT_ENTRY_COUNT,
                 ) {
                     (*site_cache).entry_items[element_index] = ExtractEntry {
-                        key_block,
+                        key_word,
                         site_mark,
                         variable_place: variable_place as u64,
                     };

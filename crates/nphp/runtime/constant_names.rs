@@ -308,7 +308,7 @@ pub(crate) unsafe fn find_constant_value(
                     text_heap::find_text_bytes(text_block),
                     text_bytes.len(),
                 );
-                (*text_block).text_length = text_bytes.len() as u64;
+                (*text_block).text_length = text_bytes.len() as u32;
                 *target_cell = ValueCell {
                     cell_payload: text_block as u64,
                     cell_tag: u64::from(crate::native_layout::TEXT_TAG),

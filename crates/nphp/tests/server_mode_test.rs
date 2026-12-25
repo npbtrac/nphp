@@ -23,10 +23,21 @@ const CGI_OK_HEAD: &str = "Status: 200 OK\r\nContent-Type: text/html; charset=UT
 struct RunningServer {
     server_process: Child,
     server_port: u16,
+    /// What the server writes of its own errors.
+    error_path: PathBuf,
 }
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
+        // Why a test fails is often what its server says of its own end.
+        if std::thread::panicking() {
+            eprintln!(
+                "the server on {}: {:?}; it wrote: {}",
+                self.server_port,
+                self.server_process.try_wait(),
+                std::fs::read_to_string(&self.error_path).unwrap_or_default()
+            );
+        }
         // SIGTERM first, so a web server stops its own children.
         let _ = Command::new("kill")
             .arg(self.server_process.id().to_string())
@@ -74,12 +85,13 @@ fn copy_web_script(test_name: &str) -> PathBuf {
 /// A free port no other test of this run takes: tests run at the same
 /// time, so each takes the next one from a counter. The ports are below
 /// Linux's ephemeral ones (32768 and up by default), so a client socket
-/// of another test never takes one before its server listens on it.
+/// of another test never takes one before its server listens on it. Test
+/// programs that run side by side start 64 ports apart.
 fn find_free_port() -> u16 {
     static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
     let _ = NEXT_PORT.compare_exchange(
         0,
-        10_000 + (std::process::id() % 20_000) as u16,
+        10_000 + (std::process::id() % 340 * 64) as u16,
         Ordering::SeqCst,
         Ordering::SeqCst,
     );
@@ -111,38 +123,77 @@ fn compile_index(script_folder: &Path) -> PathBuf {
 }
 
 /// Starts the folder's server, in `serve_mode`, with `protocol_option`
-/// (`--http` or `--fastcgi`), and waits until it takes connections.
+/// (`--http` or `--fastcgi`), and waits until it takes connections. A
+/// server whose port another program took first is started again on the
+/// next one: the test would talk to that other program.
 fn start_server(
     script_folder: &Path,
     serve_mode: ServeMode,
     protocol_option: &str,
 ) -> RunningServer {
-    let server_port = find_free_port();
-    let address_text = format!("127.0.0.1:{server_port}");
-    let mut server_command = match serve_mode {
-        ServeMode::Interpreter => {
-            let mut server_command = Command::new(env!("CARGO_BIN_EXE_nphp"));
-            server_command
-                .env_remove("PHPRC")
-                .env_remove("PHP_INI_SCAN_DIR");
-            server_command.arg("serve").arg(script_folder);
-            server_command
+    let compiled_path = match serve_mode {
+        ServeMode::Interpreter => None,
+        ServeMode::Compiled => Some(compile_index(script_folder)),
+    };
+    let error_path = script_folder.with_extension("log");
+    for _ in 0..20 {
+        let server_port = find_free_port();
+        let mut server_command = match &compiled_path {
+            None => {
+                let mut server_command = Command::new(env!("CARGO_BIN_EXE_nphp"));
+                server_command
+                    .env_remove("PHPRC")
+                    .env_remove("PHP_INI_SCAN_DIR");
+                server_command.arg("serve").arg(script_folder);
+                server_command
+            }
+            Some(program_path) => Command::new(program_path),
+        };
+        let error_file = std::fs::File::create(&error_path).expect("a file for its errors");
+        let server_process = server_command
+            .args([protocol_option, &format!("127.0.0.1:{server_port}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(error_file)
+            .spawn()
+            .expect("the server starts");
+        let mut running_server = RunningServer {
+            server_process,
+            server_port,
+            error_path: error_path.clone(),
+        };
+        if wait_for_serving(&mut running_server) {
+            wait_for_port(server_port);
+            return running_server;
         }
-        ServeMode::Compiled => Command::new(compile_index(script_folder)),
-    };
-    let server_process = server_command
-        .args([protocol_option, &address_text])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the server starts");
-    let running_server = RunningServer {
-        server_process,
-        server_port,
-    };
-    wait_for_port(server_port);
-    running_server
+    }
+    panic!("no port is free");
+}
+
+/// Waits until the server says that it has its port: `false` when it
+/// ended because another program has it.
+fn wait_for_serving(running_server: &mut RunningServer) -> bool {
+    let start_time = Instant::now();
+    loop {
+        let has_ended = running_server
+            .server_process
+            .try_wait()
+            .expect("a process of the test's own")
+            .is_some();
+        let error_text = std::fs::read_to_string(&running_server.error_path).unwrap_or_default();
+        if error_text.contains("nphp: serving ") {
+            return true;
+        }
+        if has_ended {
+            assert!(error_text.contains("cannot serve on"), "{error_text}");
+            return false;
+        }
+        assert!(
+            start_time.elapsed() < Duration::from_secs(10),
+            "the server doesn't start: {error_text}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn wait_for_port(server_port: u16) {
@@ -946,6 +997,7 @@ fn serve_behind_nginx() {
         let mut nginx_server = RunningServer {
             server_process: nginx_process,
             server_port: web_port,
+            error_path: nginx_folder.join("error.log"),
         };
         wait_for_web_server(&mut nginx_server, &nginx_folder, "nginx");
         check_web_server_logged(web_port, "nginx", serve_mode, &nginx_folder);
@@ -1022,6 +1074,7 @@ fn serve_behind_apache() {
         let mut apache_server = RunningServer {
             server_process: apache_process,
             server_port: web_port,
+            error_path: apache_folder.join("error.log"),
         };
         wait_for_web_server(&mut apache_server, &apache_folder, "Apache");
         check_web_server_logged(web_port, "Apache", serve_mode, &apache_folder);

@@ -2962,6 +2962,24 @@ pub fn pack_short_number(short_number: u32) -> ([u8; 4], usize) {
     (packed_digits.to_le_bytes(), 4 - zero_count)
 }
 
+/// A number below 100,000,000 in decimal as one number of 8 bytes, its
+/// first digit the lowest byte and 0 past its last, and how many digits
+/// it has: with no branch and no table.
+#[inline(always)]
+pub fn pack_long_number(long_number: u32) -> (u64, usize) {
+    // Four digits in each half, then two in each quarter, then one in
+    // each byte, the first of them the lowest.
+    let half_items = u64::from(long_number / 10_000) | u64::from(long_number % 10_000) << 32;
+    let hundred_items = ((half_items * 5243) >> 19) & 0x0000_007F_0000_007F;
+    let quarter_items = hundred_items | (half_items - 100 * hundred_items) << 16;
+    let ten_items = ((quarter_items * 103) >> 10) & 0x000F_000F_000F_000F;
+    let digit_items = ten_items | (quarter_items - 10 * ten_items) << 8;
+    // The zeros before the first digit; the last digit is always shown.
+    let zero_count = (digit_items | 1 << 56).trailing_zeros() as usize / 8;
+    let shown_digits = digit_items | 0x3030_3030_3030_3030;
+    (shown_digits >> (8 * zero_count), 8 - zero_count)
+}
+
 /// Where the first digit of a number below 10,000 is, when its four
 /// digits end at `end_offset` (the last one for 0).
 #[inline(always)]

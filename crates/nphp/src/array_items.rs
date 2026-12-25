@@ -2,21 +2,29 @@
 //! values, in memory of nphp's allocator, counted as its strings are.
 
 use std::alloc::{Layout, alloc, dealloc, realloc};
-use std::sync::atomic::AtomicU16;
+use std::sync::atomic::{AtomicU16, AtomicU64};
 
 use crate::array_blocks::{
-    ARRAY_HEADER_SIZE, ArrayValue, ArrayView, TABLE_PLACE_SIZE, fill_table_index, find_block_size,
+    ARRAY_HEADER_SIZE, ArrayValue, ArrayView, LastMiss, TABLE_PLACE_SIZE, fill_table_index,
+    find_block_size,
 };
+use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
 use crate::script_value::{ScriptValue, TextValue, release_block_bytes, reserve_block_bytes};
 use crate::value_rules::NumberValue;
 
 pub type ItemValue = ScriptValue;
-pub type KeyText = TextValue;
+/// A string as the interpreter has it, whose block a longer key uses.
+pub type KeyBlock = TextValue;
+
+pub use crate::key_texts::KeyText;
 
 pub use crate::name_hasher::find_process_seed as find_hash_seed;
 
 /// How many places [`find_number_hints`] keeps, of two bytes each.
 const NUMBER_HINT_COUNT: usize = 2048;
+
+/// How many places [`find_recent_places`] keeps, of eight bytes each.
+const RECENT_PLACE_COUNT: usize = 32;
 
 /// How many freed arrays of one element a thread keeps
 /// ([`crate::array_blocks::ArrayValue::create_with_text`]).
@@ -28,6 +36,51 @@ thread_local! {
     /// (`script_allocator.rs`).
     static KEPT_FIRST_BLOCKS: [core::cell::Cell<*mut u8>; KEPT_BLOCK_COUNT] =
         const { [const { core::cell::Cell::new(core::ptr::null_mut()) }; KEPT_BLOCK_COUNT] };
+    /// The last key a large table was found not to have.
+    static LAST_MISS: [core::cell::Cell<u64>; 4] = const { [const { core::cell::Cell::new(0) }; 4] };
+    /// The strings of the short keys read last, as their blocks' addresses
+    /// (`key_texts.rs`): lost with their thread as the blocks above are.
+    static KEPT_KEYS: [core::cell::Cell<KeptKey>; KEPT_KEY_COUNT] =
+        const { [const { core::cell::Cell::new([0; 2]) }; KEPT_KEY_COUNT] };
+}
+
+/// What is kept of the short keys read last, at a place.
+#[inline(always)]
+pub fn read_kept_key(key_place: usize) -> KeptKey {
+    KEPT_KEYS.with(|kept_keys| kept_keys[key_place % KEPT_KEY_COUNT].get())
+}
+
+#[inline(always)]
+pub fn write_kept_key(key_place: usize, kept_key: KeptKey) {
+    KEPT_KEYS.with(|kept_keys| kept_keys[key_place % KEPT_KEY_COUNT].set(kept_key));
+}
+
+/// The numbers of the last key a large table was found not to have.
+#[inline(always)]
+pub fn read_miss_numbers() -> LastMiss {
+    LAST_MISS.with(|miss_numbers| {
+        [
+            miss_numbers[0].get(),
+            miss_numbers[1].get(),
+            miss_numbers[2].get(),
+            miss_numbers[3].get(),
+        ]
+    })
+}
+
+#[inline(always)]
+pub fn write_miss_numbers(miss_numbers: LastMiss) {
+    LAST_MISS.with(|kept_numbers| {
+        for (kept_number, miss_number) in kept_numbers.iter().zip(miss_numbers) {
+            kept_number.set(miss_number);
+        }
+    });
+}
+
+/// No table has the address 0.
+#[inline(always)]
+pub fn forget_last_miss() {
+    LAST_MISS.with(|kept_numbers| kept_numbers[0].set(0));
 }
 
 /// The block kept at a place, which stays there.
@@ -50,6 +103,15 @@ pub fn find_number_hints() -> &'static [AtomicU16; NUMBER_HINT_COUNT] {
     static NUMBER_PLACE_HINTS: [AtomicU16; NUMBER_HINT_COUNT] =
         [const { AtomicU16::new(0) }; NUMBER_HINT_COUNT];
     &NUMBER_PLACE_HINTS
+}
+
+/// Where the places the keys of large tables were last found at are
+/// kept ([`crate::array_blocks::ArrayView::read_recent_place`]).
+#[inline(always)]
+pub fn find_recent_places() -> &'static [AtomicU64; RECENT_PLACE_COUNT] {
+    static RECENT_KEY_PLACES: [AtomicU64; RECENT_PLACE_COUNT] =
+        [const { AtomicU64::new(0) }; RECENT_PLACE_COUNT];
+    &RECENT_KEY_PLACES
 }
 
 impl ScriptValue {
@@ -199,37 +261,27 @@ pub fn read_item(item_value: &ItemValue) -> Option<ScriptValue> {
 /// The key a string of the interpreter's is.
 #[inline(always)]
 pub fn create_key_text(text_value: &TextValue) -> Option<KeyText> {
-    Some(text_value.clone())
+    Some(KeyText::share_text(text_value))
 }
 
-/// The string a key of an array is, as the interpreter's.
+/// The string the key at a place of an array is, as the interpreter's.
 #[inline(always)]
-pub fn read_key_text(key_text: &KeyText) -> Option<TextValue> {
-    Some(key_text.clone())
+pub fn read_key_text(key_place: usize, key_text: &KeyText) -> Option<TextValue> {
+    key_text.read_text(key_place)
 }
 
 /// Whether a key of an array is a string of the interpreter's.
 #[inline(always)]
 pub fn is_same_key(key_text: &KeyText, text_value: &TextValue) -> bool {
-    key_text.is_same_text(text_value)
-}
-
-/// Whether more than one place uses a key's string: a key of an array
-/// written in the script is also its program's.
-#[inline(always)]
-pub fn is_shared_key(key_text: &KeyText) -> bool {
-    key_text.is_shared_block()
-}
-
-/// Whether both keys are the same string in memory.
-#[inline(always)]
-pub fn is_same_key_block(left_key: &KeyText, right_key: &KeyText) -> bool {
-    left_key.is_same_block(right_key)
+    key_text.read_word() == KeyText::find_word(text_value)
+        || key_text
+            .find_block()
+            .is_some_and(|held_text| held_text.is_same_text(text_value))
 }
 
 /// The string an array keeps of a key; `None` past a memory limit.
 pub fn create_text_key(key_bytes: &[u8]) -> Option<KeyText> {
-    TextValue::create_joined(key_bytes, b"")
+    KeyText::create_text(key_bytes)
 }
 
 /// The layout of an array's block; `None` for a size no block has.

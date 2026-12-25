@@ -7,17 +7,22 @@
 //! compiled program, so a script that would use more stops with an
 //! error instead of running out of memory.
 
-use alloc::boxed::Box;
-use alloc::rc::Rc;
+use alloc::alloc::{Layout, alloc, dealloc, handle_alloc_error, realloc};
 use alloc::vec::Vec;
 #[cfg(not(nphp_runtime))]
 use core::cell::Cell;
 #[cfg(not(nphp_runtime))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use core::ptr::NonNull;
+
 use crate::array_blocks::ArrayValue;
+use crate::key_texts::{MOST_PACKED_KEY, join_key_word};
 use crate::native_layout::MAX_TEXT_TOTAL;
-use crate::value_rules::{ValueView, format_float, format_integer, pack_short_number};
+use crate::small_blocks::LARGEST_SMALL_SIZE;
+use crate::value_rules::{
+    ValueView, format_float, format_integer, pack_long_number, pack_short_number,
+};
 
 /// A variable's or a temporary value's value.
 #[derive(Debug, Clone, Default)]
@@ -84,23 +89,265 @@ const _: () = {
 };
 
 /// A string: its bytes, shared by every place that uses it.
-#[derive(Debug, Clone)]
-pub struct TextValue(Rc<TextBlock>);
+///
+/// One block of memory, of which the string's length says all: 4 bytes
+/// of how many places use it, 1 of its form, then
+///
+/// - up to [`TINY_TEXT_SIZE`] bytes, the string's own, in a block of 16
+///   bytes (PHP's is 32 for such a string, and 40 past 7 bytes);
+/// - up to [`SHORT_TEXT_SIZE`] bytes, the same in a block of 32;
+/// - for a longer one ([`LONG_FORM`]) its length, in the block's bytes 8
+///   to 15, and its bytes after them.
+///
+/// The form of the first two is their length, and the bytes they don't
+/// use are 0. A string is never in a larger block than its length asks
+/// for, so two equal strings are the same from the form on. (Improvement
+/// 18.3: until then every string was a block of 32 bytes at least, and
+/// one over 22 bytes had a second block.)
+pub struct TextValue(NonNull<TextHead>);
 
-/// The bytes of a string: a short one inside the same memory as its
-/// count of users (one allocation), a longer one in memory of its own.
-#[derive(Debug)]
-enum TextBlock {
-    ShortText {
-        text_length: u8,
-        inline_bytes: [u8; SHORT_TEXT_SIZE],
-    },
-    LongText(Box<[u8]>),
+/// The first 16 bytes of a string's block.
+#[repr(C, align(8))]
+struct TextHead {
+    use_count: core::cell::Cell<u32>,
+    /// The form, and the first 3 bytes of a string that is not long.
+    form_word: u32,
+    /// The next 8 bytes, or a long string's length.
+    next_word: u64,
 }
 
-/// The most bytes a string holds inside its count's memory: 22 keeps a
-/// block at 24 bytes, as large as a long one's.
-const SHORT_TEXT_SIZE: usize = 22;
+const HEAD_SIZE: usize = 16;
+const _: () = assert!(size_of::<TextHead>() == HEAD_SIZE);
+
+/// Where the form is in the block, and the bytes of a string that is not
+/// long: in the order a number is kept in memory, lowest byte first.
+const FORM_OFFSET: usize = 4;
+const INLINE_OFFSET: usize = FORM_OFFSET + 1;
+const _: () = assert!(cfg!(target_endian = "little"));
+
+/// The most bytes of a string in a block of 16 bytes.
+const TINY_TEXT_SIZE: usize = HEAD_SIZE - INLINE_OFFSET;
+/// The most bytes of a string whose block has nothing else but its count
+/// and its form: a block of 32 bytes.
+const SHORT_TEXT_SIZE: usize = 2 * HEAD_SIZE - INLINE_OFFSET;
+/// The form of a longer string.
+const LONG_FORM: u8 = 0xFF;
+
+/// The bytes of the block of a string of `text_length` bytes.
+#[inline(always)]
+const fn find_text_size(text_length: usize) -> usize {
+    if text_length <= TINY_TEXT_SIZE {
+        HEAD_SIZE
+    } else if text_length <= SHORT_TEXT_SIZE {
+        2 * HEAD_SIZE
+    } else {
+        HEAD_SIZE + text_length
+    }
+}
+
+/// The layout of a block of `block_size` bytes: at most
+/// [`MAX_TEXT_TOTAL`] and a head, so it is one.
+#[inline(always)]
+fn find_text_layout(block_size: usize) -> Layout {
+    // Safety: 8 is a power of two, and the size is far below the most a
+    // layout has.
+    unsafe { Layout::from_size_align_unchecked(block_size, 8) }
+}
+
+/// A block for a string of `text_length` bytes, used by one place, its
+/// form written and all the bytes of a string that is not long 0.
+#[inline(always)]
+fn take_text_block(text_length: usize) -> NonNull<TextHead> {
+    let block_layout = find_text_layout(find_text_size(text_length));
+    // Safety: the size isn't 0.
+    let Some(text_head) = NonNull::new(unsafe { alloc(block_layout) } as *mut TextHead) else {
+        handle_alloc_error(block_layout);
+    };
+    let is_long = text_length > SHORT_TEXT_SIZE;
+    // Safety: the block was just given, is on 8 bytes, and has a head;
+    // one of a short string has as many bytes again.
+    unsafe {
+        text_head.write(TextHead {
+            use_count: core::cell::Cell::new(1),
+            form_word: if is_long {
+                u32::from(LONG_FORM)
+            } else {
+                text_length as u32
+            },
+            next_word: if is_long { text_length as u64 } else { 0 },
+        });
+        if !is_long && text_length > TINY_TEXT_SIZE {
+            text_head.add(1).cast::<[u64; 2]>().write([0; 2]);
+        }
+    }
+    text_head
+}
+
+impl TextValue {
+    /// How many places use the string.
+    #[inline(always)]
+    fn count_text_uses(&self) -> u32 {
+        // Safety: the block is live while this uses it.
+        unsafe { self.0.as_ref() }.use_count.get()
+    }
+
+    /// The string's form: its length, or [`LONG_FORM`].
+    #[inline(always)]
+    fn read_form(&self) -> u8 {
+        // Safety: as above.
+        unsafe { (*self.0.as_ptr()).form_word as u8 }
+    }
+
+    /// The string's length, when this is the only place that uses it and
+    /// it is not a long one: its block may be written over.
+    #[inline(always)]
+    fn find_own_short(&self) -> Option<usize> {
+        let text_form = self.read_form();
+        (text_form != LONG_FORM && self.count_text_uses() == 1).then_some(usize::from(text_form))
+    }
+
+    /// The block's own bytes from `byte_offset` on.
+    #[inline(always)]
+    fn find_block_bytes(&self, byte_offset: usize) -> *mut u8 {
+        // Safety: every offset asked for is one inside the block.
+        unsafe { (self.0.as_ptr() as *mut u8).add(byte_offset) }
+    }
+
+    /// The string's bytes to change, when this is the only place that
+    /// uses it.
+    #[inline(always)]
+    fn find_own_bytes(&mut self) -> Option<&mut [u8]> {
+        if self.count_text_uses() != 1 {
+            return None;
+        }
+        let text_bytes = self.find_bytes();
+        let (bytes_start, text_length) = (text_bytes.as_ptr() as *mut u8, text_bytes.len());
+        // Safety: the string's own bytes; no other place can read them
+        // while they are changed.
+        Some(unsafe { core::slice::from_raw_parts_mut(bytes_start, text_length) })
+    }
+
+    /// Writes a string of at most 16 bytes, with 0 after its last one,
+    /// over the whole block, which is one for its length.
+    ///
+    /// # Safety
+    /// Nothing else uses the block.
+    #[inline(always)]
+    unsafe fn write_packed(&mut self, packed_bytes: u128, text_length: usize) {
+        // Safety: the caller's promise; the block of more bytes than a
+        // tiny string has is 32 bytes.
+        unsafe {
+            let text_head = self.0.as_ptr();
+            (*text_head).form_word = text_length as u32 | (packed_bytes as u32) << 8;
+            (*text_head).next_word = (packed_bytes >> 24) as u64;
+            if text_length > TINY_TEXT_SIZE {
+                text_head
+                    .add(1)
+                    .cast::<[u64; 2]>()
+                    .write([(packed_bytes >> 88) as u64, 0]);
+            }
+        }
+    }
+
+    /// Writes `text_items` one after the other as the whole string.
+    ///
+    /// # Safety
+    /// Nothing else uses the block, which is one for all their bytes, and
+    /// none of them is in it.
+    #[inline(always)]
+    unsafe fn write_items(&mut self, text_items: &[&[u8]], joined_length: usize) {
+        // Safety: the caller's promise; the bytes from here on are as
+        // many as the string has.
+        unsafe {
+            if joined_length > SHORT_TEXT_SIZE {
+                let mut next_bytes = self.find_block_bytes(HEAD_SIZE);
+                for part_bytes in text_items {
+                    core::ptr::copy_nonoverlapping(
+                        part_bytes.as_ptr(),
+                        next_bytes,
+                        part_bytes.len(),
+                    );
+                    next_bytes = next_bytes.add(part_bytes.len());
+                }
+                return;
+            }
+            let inline_bytes = core::slice::from_raw_parts_mut(
+                self.find_block_bytes(INLINE_OFFSET),
+                joined_length,
+            );
+            write_part_bytes(inline_bytes, text_items);
+        }
+    }
+
+    /// Frees the block its last use let go of. A function of its own:
+    /// in the code of every place that lets go of a value, it made the
+    /// interpreter's loops longer and slower.
+    ///
+    /// # Safety
+    /// Nothing uses the block, which is freed once.
+    #[inline(never)]
+    unsafe fn free_text_block(text_head: NonNull<TextHead>) {
+        // Safety: the caller's promise; the block was taken for the
+        // length it says.
+        unsafe {
+            let text_form = (*text_head.as_ptr()).form_word as u8;
+            let text_length = if text_form == LONG_FORM {
+                (*text_head.as_ptr()).next_word as usize
+            } else {
+                usize::from(text_form)
+            };
+            dealloc(
+                text_head.as_ptr() as *mut u8,
+                find_text_layout(find_text_size(text_length)),
+            );
+            release_text_bytes(text_length as u64);
+        }
+    }
+
+    /// Whether both are the same string in memory, so that copying one
+    /// over the other changes nothing.
+    #[inline(always)]
+    pub fn is_same_block(&self, other_text: &TextValue) -> bool {
+        self.0 == other_text.0
+    }
+}
+
+impl Clone for TextValue {
+    #[inline(always)]
+    fn clone(&self) -> TextValue {
+        // Safety: the block is live while this uses it.
+        let use_count = unsafe { &self.0.as_ref().use_count };
+        // Each use is 8 bytes at least of memory that is counted, of
+        // which a script has 1 GiB: 4 bytes hold their count.
+        use_count.set(use_count.get() + 1);
+        TextValue(self.0)
+    }
+}
+
+impl Drop for TextValue {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // Safety: the block is live while this uses it; the last use
+        // frees it.
+        unsafe {
+            let use_count = &self.0.as_ref().use_count;
+            let left_count = use_count.get() - 1;
+            use_count.set(left_count);
+            if left_count == 0 {
+                TextValue::free_text_block(self.0);
+            }
+        }
+    }
+}
+
+impl core::fmt::Debug for TextValue {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_tuple("TextValue")
+            .field(&self.find_bytes())
+            .finish()
+    }
+}
 
 /// How many bytes [`GatheredText`] has room for.
 const GATHERED_TEXT_SIZE: usize = 128;
@@ -108,8 +355,11 @@ const GATHERED_TEXT_SIZE: usize = 128;
 /// The parts of a string put one after the other before it is written:
 /// each is copied whole, with no test of how long it is, and the bytes
 /// past the last one are 0.
+///
+/// How long it is, each call is told and says: a number in memory beside
+/// the bytes would be written and read again for every part, as the rare
+/// parts are added by functions that are given the bytes.
 pub struct GatheredText {
-    text_length: usize,
     text_bytes: [u8; GATHERED_TEXT_SIZE],
 }
 
@@ -117,90 +367,88 @@ impl Default for GatheredText {
     #[inline(always)]
     fn default() -> GatheredText {
         GatheredText {
-            text_length: 0,
             text_bytes: [0; GATHERED_TEXT_SIZE],
         }
     }
 }
 
 impl GatheredText {
-    /// Adds a string: `false`, with nothing done, when it has no room.
+    /// Adds a string after the first `text_length` bytes and gives how many
+    /// there are then: `None`, with nothing done, when it has no room.
     #[inline(always)]
-    pub fn push_text(&mut self, text_value: &TextValue) -> bool {
-        let Some(free_bytes) = self.text_bytes.get_mut(self.text_length..) else {
-            return false;
-        };
-        match &*text_value.0 {
-            // All its bytes: those it doesn't use are 0.
-            TextBlock::ShortText {
-                text_length,
-                inline_bytes,
-            } => {
-                let Some(part_target) = free_bytes.first_chunk_mut::<SHORT_TEXT_SIZE>() else {
-                    return false;
-                };
-                *part_target = *inline_bytes;
-                self.text_length += usize::from(*text_length);
-            }
-            TextBlock::LongText(part_bytes) => {
-                let Some(part_target) = free_bytes.get_mut(..part_bytes.len()) else {
-                    return false;
-                };
-                part_target.copy_from_slice(part_bytes);
-                self.text_length += part_bytes.len();
-            }
+    pub fn push_text(&mut self, text_length: usize, text_value: &TextValue) -> Option<usize> {
+        /// All the bytes a block of this size has for its string: those
+        /// it doesn't use are 0.
+        #[inline(always)]
+        fn copy_inline<const N: usize>(free_bytes: &mut [u8], text_value: &TextValue) -> bool {
+            let Some(part_target) = free_bytes.first_chunk_mut::<N>() else {
+                return false;
+            };
+            // Safety: the string's block has `N` bytes after its form.
+            *part_target = unsafe { *text_value.find_block_bytes(INLINE_OFFSET).cast::<[u8; N]>() };
+            true
         }
-        true
+        let text_form = text_value.read_form();
+        if text_form == LONG_FORM {
+            return self.push_bytes(text_length, text_value.find_bytes());
+        }
+        let free_bytes = self.text_bytes.get_mut(text_length..)?;
+        let is_copied = if usize::from(text_form) <= TINY_TEXT_SIZE {
+            copy_inline::<TINY_TEXT_SIZE>(free_bytes, text_value)
+        } else {
+            copy_inline::<SHORT_TEXT_SIZE>(free_bytes, text_value)
+        };
+        is_copied.then_some(text_length + usize::from(text_form))
+    }
+
+    /// [`GatheredText::push_text`] of any bytes.
+    #[inline(never)]
+    fn push_bytes(&mut self, text_length: usize, part_bytes: &[u8]) -> Option<usize> {
+        let new_length = text_length + part_bytes.len();
+        self.text_bytes
+            .get_mut(text_length..new_length)?
+            .copy_from_slice(part_bytes);
+        Some(new_length)
     }
 
     /// Adds a whole number in decimal, as [`GatheredText::push_text`].
     #[inline(always)]
-    pub fn push_number(&mut self, whole_number: i64) -> bool {
-        let Some(part_target) = self
-            .text_bytes
-            .get_mut(self.text_length..)
-            .and_then(|free_bytes| free_bytes.first_chunk_mut::<20>())
-        else {
-            return false;
-        };
+    pub fn push_number(&mut self, text_length: usize, whole_number: i64) -> Option<usize> {
         if let Ok(group_number @ 0..=9999) = u32::try_from(whole_number) {
+            let digit_target = self
+                .text_bytes
+                .get_mut(text_length..)
+                .and_then(|free_bytes| free_bytes.first_chunk_mut::<4>())?;
             let (digit_bytes, digit_count) = pack_short_number(group_number);
-            if let Some(digit_target) = part_target.first_chunk_mut::<4>() {
-                *digit_target = digit_bytes;
-            }
-            self.text_length += digit_count;
-        } else {
-            let mut integer_buffer = [0; 20];
-            let digit_bytes = format_integer(whole_number, &mut integer_buffer);
-            part_target[..digit_bytes.len()].copy_from_slice(digit_bytes);
-            self.text_length += digit_bytes.len();
+            *digit_target = digit_bytes;
+            return Some(text_length + digit_count);
         }
-        true
+        self.push_long_number(text_length, whole_number)
+    }
+
+    /// [`GatheredText::push_number`] of any number.
+    #[inline(never)]
+    fn push_long_number(&mut self, text_length: usize, whole_number: i64) -> Option<usize> {
+        let mut integer_buffer = [0; 20];
+        self.push_bytes(
+            text_length,
+            format_integer(whole_number, &mut integer_buffer),
+        )
     }
 
     /// Adds a float as PHP writes it, as [`GatheredText::push_text`]; NAN,
     /// which warns, is not added.
-    #[inline(always)]
-    pub fn push_float(&mut self, float_number: f64) -> bool {
-        let Some(part_target) = self
-            .text_bytes
-            .get_mut(self.text_length..)
-            .and_then(|free_bytes| free_bytes.first_chunk_mut::<32>())
-        else {
-            return false;
-        };
+    #[inline(never)]
+    pub fn push_float(&mut self, text_length: usize, float_number: f64) -> Option<usize> {
         let mut float_buffer = [0; 32];
-        let Ok(float_bytes) = format_float(float_number, &mut float_buffer) else {
-            return false;
-        };
-        part_target[..float_bytes.len()].copy_from_slice(float_bytes);
-        self.text_length += float_bytes.len();
-        true
+        let float_bytes = format_float(float_number, &mut float_buffer).ok()?;
+        self.push_bytes(text_length, float_bytes)
     }
 
+    /// The first `text_length` bytes.
     #[inline(always)]
-    pub fn find_bytes(&self) -> &[u8] {
-        &self.text_bytes[..self.text_length.min(GATHERED_TEXT_SIZE)]
+    pub fn find_bytes(&self, text_length: usize) -> &[u8] {
+        &self.text_bytes[..text_length.min(GATHERED_TEXT_SIZE)]
     }
 }
 
@@ -219,8 +467,8 @@ const SPARE_BATCH_SIZE: u64 = crate::script_memory::SPARE_MEMORY_SIZE;
 #[cfg(not(nphp_runtime))]
 thread_local! {
     /// The bytes this thread has counted in [`LIVE_TEXT_BYTES`] but not
-    /// used yet. A string is freed on the thread that made it (`Rc` does
-    /// not cross threads), so its bytes come back here.
+    /// used yet. A string is freed on the thread that made it (its
+    /// block does not cross threads), so its bytes come back here.
     static SPARE_TEXT_BYTES: SpareBytes = const { SpareBytes(Cell::new(0)) };
 }
 
@@ -407,33 +655,34 @@ impl PackedText {
     /// Adds a string: `false`, with nothing done, when it has no room.
     #[inline(always)]
     pub fn push_text(&mut self, text_value: &TextValue) -> bool {
-        let TextBlock::ShortText {
-            text_length,
-            inline_bytes,
-        } = &*text_value.0
-        else {
-            return false;
-        };
-        let Some(first_bytes) = inline_bytes.first_chunk::<{ PackedText::MOST_BYTES }>() else {
-            return false;
-        };
-        self.push_packed(u128::from_le_bytes(*first_bytes), usize::from(*text_length))
+        text_value.read_first_bytes().is_some_and(|first_bytes| {
+            self.push_packed(first_bytes, usize::from(text_value.read_form()))
+        })
     }
 
-    /// Adds a whole number of up to four digits in decimal, with its sign,
-    /// as [`PackedText::push_text`]. With no branch for the sign, which
-    /// numbers of both signs in turn would have guessed wrong.
+    /// Adds a whole number of up to eight digits in decimal, with its
+    /// sign, as [`PackedText::push_text`]. With no branch for the sign,
+    /// which numbers of both signs in turn would have guessed wrong.
     #[inline(always)]
     pub fn push_number(&mut self, whole_number: i64) -> bool {
-        let Ok(number_size @ 0..=9999) = u32::try_from(whole_number.unsigned_abs()) else {
-            return false;
-        };
-        let (digit_bytes, digit_count) = pack_short_number(number_size);
         let sign_count = usize::from(whole_number < 0);
-        let sign_byte = u64::from(b'-') * sign_count as u64;
-        let shown_bytes = u64::from(u32::from_le_bytes(digit_bytes)) << (8 * sign_count);
+        // All bits of the sign's byte, or none.
+        let sign_byte = u64::from(b'-') & (whole_number >> 63) as u64;
+        let (shown_bytes, digit_count) = match u32::try_from(whole_number.unsigned_abs()) {
+            // Four digits and a sign: in one register.
+            Ok(number_size @ 0..=9999) => {
+                let (digit_bytes, digit_count) = pack_short_number(number_size);
+                let digit_bytes = u64::from(u32::from_le_bytes(digit_bytes));
+                (u128::from(digit_bytes << (8 * sign_count)), digit_count)
+            }
+            Ok(number_size @ 10_000..=99_999_999) => {
+                let (digit_bytes, digit_count) = pack_long_number(number_size);
+                (u128::from(digit_bytes) << (8 * sign_count), digit_count)
+            }
+            _ => return false,
+        };
         self.push_packed(
-            u128::from(shown_bytes | sign_byte),
+            shown_bytes | u128::from(sign_byte),
             digit_count + sign_count,
         )
     }
@@ -450,6 +699,16 @@ impl PackedText {
         true
     }
 
+    /// Whether another string is this one: as numbers, with neither put in
+    /// memory for the comparison.
+    #[inline(always)]
+    pub fn is_text(self, other_text: &TextValue) -> bool {
+        other_text
+            .read_first_bytes()
+            .is_some_and(|other_bytes| other_bytes == self.packed_bytes)
+            && usize::from(other_text.read_form()) == self.text_length
+    }
+
     /// The bytes, with 0 after the last one, and how many there are.
     #[inline(always)]
     pub fn read_bytes(self) -> ([u8; PackedText::MOST_BYTES], usize) {
@@ -458,8 +717,10 @@ impl PackedText {
 
     /// The string as one of its own; `None` past a memory limit.
     pub fn create_text(self) -> Option<TextValue> {
-        let text_bytes = self.packed_bytes.to_le_bytes();
-        TextValue::create_joined(text_bytes.get(..self.text_length)?, b"")
+        let mut text_value = TextValue::create_filled(self.text_length)?;
+        // Safety: a new block, for as many bytes.
+        unsafe { text_value.write_packed(self.packed_bytes, self.text_length) };
+        Some(text_value)
     }
 }
 
@@ -564,203 +825,201 @@ impl TextValue {
         TextValue::create_joined(&text_bytes, b"")
     }
 
-    /// The string `left_bytes` then `right_bytes`, built in place: no
-    /// memory is taken for the two parts on their own.
-    pub fn create_joined(left_bytes: &[u8], right_bytes: &[u8]) -> Option<TextValue> {
-        let joined_length = left_bytes.len() + right_bytes.len();
-        let text_length = joined_length as u64;
-        if !reserve_text_bytes(text_length) {
+    /// A new string of `text_length` bytes that are still to be written;
+    /// `None` past a memory limit.
+    #[inline(always)]
+    fn create_filled(text_length: usize) -> Option<TextValue> {
+        if !reserve_text_bytes(text_length as u64) {
             return None;
         }
         #[cfg(test)]
-        THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() + text_length));
-        if joined_length <= SHORT_TEXT_SIZE {
-            // The bytes are written in the block itself: bytes just
-            // written and then moved make the processor wait for them.
-            let mut text_block = Rc::new(TextBlock::ShortText {
-                text_length: joined_length as u8,
-                inline_bytes: [0; SHORT_TEXT_SIZE],
-            });
-            if let Some(TextBlock::ShortText { inline_bytes, .. }) = Rc::get_mut(&mut text_block) {
-                inline_bytes[..left_bytes.len()].copy_from_slice(left_bytes);
-                inline_bytes[left_bytes.len()..joined_length].copy_from_slice(right_bytes);
-            }
-            return Some(TextValue(text_block));
-        }
-        let mut joined_bytes = Vec::with_capacity(joined_length);
-        joined_bytes.extend_from_slice(left_bytes);
-        joined_bytes.extend_from_slice(right_bytes);
-        Some(TextValue(Rc::new(TextBlock::LongText(
-            joined_bytes.into_boxed_slice(),
-        ))))
+        THREAD_TEXT_BYTES
+            .with(|thread_bytes| thread_bytes.set(thread_bytes.get() + text_length as u64));
+        Some(TextValue(take_text_block(text_length)))
+    }
+
+    /// The string `left_bytes` then `right_bytes`, built in place: no
+    /// memory is taken for the two parts on their own.
+    pub fn create_joined(left_bytes: &[u8], right_bytes: &[u8]) -> Option<TextValue> {
+        TextValue::create_from_parts(
+            &[left_bytes, right_bytes],
+            left_bytes.len() + right_bytes.len(),
+        )
     }
 
     /// The string of all `text_items`, `joined_length` bytes: built at once.
     pub fn create_from_parts(text_items: &[&[u8]], joined_length: usize) -> Option<TextValue> {
-        let text_length = joined_length as u64;
-        if !reserve_text_bytes(text_length) {
-            return None;
-        }
-        #[cfg(test)]
-        THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() + text_length));
-        let text_block = if joined_length <= SHORT_TEXT_SIZE {
-            let mut inline_bytes = [0; SHORT_TEXT_SIZE];
-            write_part_bytes(&mut inline_bytes, text_items);
-            TextBlock::ShortText {
-                text_length: joined_length as u8,
-                inline_bytes,
-            }
-        } else {
-            let mut joined_bytes = Vec::with_capacity(joined_length);
-            for text_bytes in text_items {
-                joined_bytes.extend_from_slice(text_bytes);
-            }
-            TextBlock::LongText(joined_bytes.into_boxed_slice())
-        };
-        Some(TextValue(Rc::new(text_block)))
+        assert!(joined_length == text_items.iter().map(|part_bytes| part_bytes.len()).sum());
+        let mut text_value = TextValue::create_filled(joined_length)?;
+        // Safety: a new block, for as many bytes as the parts have.
+        unsafe { text_value.write_items(text_items, joined_length) };
+        Some(text_value)
     }
 
     /// Makes a short string, which nothing else uses, the string of all
     /// `text_items`, `new_length` bytes: `false`, with nothing done, for any
-    /// other string, for a long one and past a memory limit.
+    /// other string, for one whose block is of another size and past a
+    /// memory limit.
     #[inline(always)]
     pub fn replace_short(&mut self, text_items: &[&[u8]], new_length: usize) -> bool {
-        if new_length > SHORT_TEXT_SIZE {
-            return false;
-        }
-        let Some(TextBlock::ShortText {
-            text_length,
-            inline_bytes,
-        }) = Rc::get_mut(&mut self.0)
-        else {
+        let Some(old_length) = self.find_own_short() else {
             return false;
         };
-        if !change_short_bytes(usize::from(*text_length), new_length) {
+        if new_length > SHORT_TEXT_SIZE
+            || (new_length <= TINY_TEXT_SIZE) != (old_length <= TINY_TEXT_SIZE)
+            || !change_short_bytes(old_length, new_length)
+        {
             return false;
         }
-        // The bytes a short string doesn't use are 0.
-        *inline_bytes = [0; SHORT_TEXT_SIZE];
-        write_part_bytes(inline_bytes, text_items);
-        *text_length = new_length as u8;
+        // Safety: nothing else uses the block, which is of the size for
+        // the new length too; the parts are borrowed apart from it. The
+        // bytes a short string doesn't use are 0.
+        unsafe {
+            self.write_packed(0, new_length);
+            self.write_items(text_items, new_length);
+        }
         true
     }
 
     /// Makes a long string, which nothing else uses, the string of all
     /// `text_items`, `joined_length` bytes: `false`, with nothing done, for
-    /// any other string, for a short one and past a memory limit. One of the same length is
-    /// written over.
+    /// any other string, for a short one and past a memory limit. One of
+    /// the same length is written over.
     #[inline(always)]
     pub fn replace_long(&mut self, text_items: &[&[u8]], joined_length: usize) -> bool {
-        if joined_length <= SHORT_TEXT_SIZE {
+        if joined_length <= SHORT_TEXT_SIZE
+            || self.read_form() != LONG_FORM
+            || self.count_text_uses() != 1
+            || !self.resize_long(joined_length, false)
+        {
             return false;
         }
-        let Some(TextBlock::LongText(text_bytes)) = Rc::get_mut(&mut self.0) else {
+        debug_assert!(
+            joined_length
+                == text_items
+                    .iter()
+                    .map(|part_bytes| part_bytes.len())
+                    .sum::<usize>()
+        );
+        // Safety: nothing else uses the block, which is one for the new
+        // length now; the parts are borrowed apart from it.
+        unsafe { self.write_items(text_items, joined_length) };
+        true
+    }
+
+    /// Makes the block of a long string that nothing else uses one for
+    /// `new_length` bytes, more than a short string has, with the bytes it
+    /// has when `keeps_bytes`: `false`, with nothing done, past a memory
+    /// limit.
+    #[inline(always)]
+    fn resize_long(&mut self, new_length: usize, keeps_bytes: bool) -> bool {
+        let old_length = self.find_bytes().len();
+        new_length == old_length || self.move_long(old_length, new_length, keeps_bytes)
+    }
+
+    /// [`Self::resize_long`] for another length.
+    #[inline(never)]
+    fn move_long(&mut self, old_length: usize, new_length: usize, keeps_bytes: bool) -> bool {
+        if !change_text_bytes(old_length, new_length) {
             return false;
-        };
-        let old_length = text_bytes.len();
-        if joined_length == old_length {
-            write_part_bytes(text_bytes, text_items);
-            return true;
         }
-        if !reserve_text_bytes(joined_length as u64) {
-            return false;
+        let (old_size, new_size) = (find_text_size(old_length), find_text_size(new_length));
+        // Safety: the block was taken for the old length, and only this
+        // uses it; the new size isn't 0. The head stays, or is written
+        // again.
+        unsafe {
+            let old_block = self.0.as_ptr() as *mut u8;
+            let new_block = if keeps_bytes || old_size.max(new_size) <= LARGEST_SMALL_SIZE {
+                realloc(old_block, find_text_layout(old_size), new_size)
+            } else {
+                // The old bytes go first: the two are never held at once.
+                dealloc(old_block, find_text_layout(old_size));
+                alloc(find_text_layout(new_size))
+            };
+            let Some(text_head) = NonNull::new(new_block as *mut TextHead) else {
+                handle_alloc_error(find_text_layout(new_size));
+            };
+            text_head.write(TextHead {
+                use_count: core::cell::Cell::new(1),
+                form_word: u32::from(LONG_FORM),
+                next_word: new_length as u64,
+            });
+            self.0 = text_head;
         }
-        #[cfg(test)]
-        THREAD_TEXT_BYTES
-            .with(|thread_bytes| thread_bytes.set(thread_bytes.get() + joined_length as u64));
-        // The old bytes go first: the two are never held at once.
-        *text_bytes = Box::default();
-        release_text_bytes(old_length as u64);
-        let mut joined_bytes = Vec::with_capacity(joined_length);
-        for part_bytes in text_items {
-            joined_bytes.extend_from_slice(part_bytes);
-        }
-        *text_bytes = joined_bytes.into_boxed_slice();
         true
     }
 
     /// Whether the string is a short one, kept in its block.
     #[inline(always)]
     pub fn is_short_text(&self) -> bool {
-        matches!(*self.0, TextBlock::ShortText { .. })
+        self.read_form() != LONG_FORM
     }
 
     /// Whether [`Self::replace_short`] may write over this string: a short
     /// one that nothing else uses.
     #[inline(always)]
     pub fn is_replaceable(&self) -> bool {
-        Rc::strong_count(&self.0) == 1 && matches!(*self.0, TextBlock::ShortText { .. })
+        self.find_own_short().is_some()
     }
 
     /// Makes a short string that nothing else uses the one packed:
-    /// `false`, with nothing done, for any other and past a memory limit.
+    /// `false`, with nothing done, for any other, for one whose block is
+    /// of another size and past a memory limit.
     #[inline(always)]
     pub fn replace_packed(&mut self, packed_text: PackedText) -> bool {
-        let Some(TextBlock::ShortText {
-            text_length,
-            inline_bytes,
-        }) = Rc::get_mut(&mut self.0)
-        else {
+        let Some(old_length) = self.find_own_short() else {
             return false;
         };
-        let (old_length, new_length) = (usize::from(*text_length), packed_text.text_length);
-        if !change_short_bytes(old_length, new_length) {
+        let new_length = packed_text.text_length;
+        if (new_length <= TINY_TEXT_SIZE) != (old_length <= TINY_TEXT_SIZE)
+            || !change_short_bytes(old_length, new_length)
+        {
             return false;
         }
-        if let Some((first_bytes, last_bytes)) =
-            inline_bytes.split_first_chunk_mut::<{ PackedText::MOST_BYTES }>()
-        {
-            *first_bytes = packed_text.packed_bytes.to_le_bytes();
-            if let Some(last_bytes) = last_bytes.first_chunk_mut::<6>() {
-                *last_bytes = [0; 6];
-            }
-        }
-        *text_length = new_length as u8;
+        // Safety: nothing else uses the block, which is of the size for
+        // the new length too.
+        unsafe { self.write_packed(packed_text.packed_bytes, new_length) };
         true
     }
 
     /// Makes a string that nothing else uses the one gathered, when both
-    /// are short or both are long: `false`, with nothing done, for any
-    /// other and past a memory limit.
+    /// have blocks of one size or both are long: `false`, with nothing
+    /// done, for any other and past a memory limit.
     #[inline(always)]
-    pub fn replace_gathered(&mut self, gathered_text: &GatheredText) -> bool {
-        let new_length = gathered_text.text_length;
-        match Rc::get_mut(&mut self.0) {
-            Some(TextBlock::ShortText {
-                text_length,
-                inline_bytes,
-            }) if new_length <= SHORT_TEXT_SIZE => {
-                let old_length = usize::from(*text_length);
-                if !change_short_bytes(old_length, new_length) {
-                    return false;
-                }
-                if let Some(short_bytes) = gathered_text.text_bytes.first_chunk::<SHORT_TEXT_SIZE>()
-                {
-                    *inline_bytes = *short_bytes;
-                }
-                *text_length = new_length as u8;
-                true
-            }
-            Some(TextBlock::LongText(text_bytes)) if new_length > SHORT_TEXT_SIZE => {
-                let new_bytes = gathered_text.find_bytes();
-                if text_bytes.len() == new_length {
-                    text_bytes.copy_from_slice(new_bytes);
-                    return true;
-                }
-                if !change_text_bytes(text_bytes.len(), new_length) {
-                    return false;
-                }
-                *text_bytes = Box::from(new_bytes);
-                true
-            }
-            _ => false,
+    pub fn replace_gathered(&mut self, gathered_text: &GatheredText, new_length: usize) -> bool {
+        if new_length > SHORT_TEXT_SIZE {
+            return self.replace_long(&[gathered_text.find_bytes(new_length)], new_length);
         }
+        let Some(old_length) = self.find_own_short() else {
+            return false;
+        };
+        let is_tiny = new_length <= TINY_TEXT_SIZE;
+        if is_tiny != (old_length <= TINY_TEXT_SIZE) || !change_short_bytes(old_length, new_length)
+        {
+            return false;
+        }
+        // Safety: nothing else uses the block, which has as many bytes
+        // after its form; those gathered past the last one are 0.
+        unsafe {
+            let inline_bytes = self.find_block_bytes(INLINE_OFFSET);
+            *self.find_block_bytes(FORM_OFFSET) = new_length as u8;
+            if is_tiny {
+                if let Some(tiny_bytes) = gathered_text.text_bytes.first_chunk::<TINY_TEXT_SIZE>() {
+                    *inline_bytes.cast::<[u8; TINY_TEXT_SIZE]>() = *tiny_bytes;
+                }
+            } else if let Some(short_bytes) =
+                gathered_text.text_bytes.first_chunk::<SHORT_TEXT_SIZE>()
+            {
+                *inline_bytes.cast::<[u8; SHORT_TEXT_SIZE]>() = *short_bytes;
+            }
+        }
+        true
     }
 
-    /// Whether the string has memory of its own beside its count's.
+    /// Whether the string is a long one: its block has its length.
     #[inline(always)]
     pub fn is_long_text(&self) -> bool {
-        matches!(*self.0, TextBlock::LongText(_))
+        self.read_form() == LONG_FORM
     }
 
     /// Adds `added_bytes` at the end, when nothing else uses the string
@@ -769,158 +1028,188 @@ impl TextValue {
     /// when it can be, so a string that grows bit by bit (`.=`) is not
     /// copied each time.
     pub fn append_bytes(&mut self, added_bytes: &[u8]) -> bool {
-        let Some(text_block) = Rc::get_mut(&mut self.0) else {
+        if self.count_text_uses() != 1 {
             return false;
-        };
-        let last_length = text_block.find_bytes().len();
+        }
+        let last_length = self.find_bytes().len();
         let grown_length = last_length + added_bytes.len();
-        // A short string that becomes a long one is made again.
-        if matches!(text_block, TextBlock::ShortText { .. }) && grown_length > SHORT_TEXT_SIZE
-            || !reserve_text_bytes(added_bytes.len() as u64)
+        let is_long = self.is_long_text();
+        // A short string whose block has no room is made again.
+        if is_long {
+            if !self.resize_long(grown_length, true) {
+                return false;
+            }
+        } else if find_text_size(last_length) != find_text_size(grown_length)
+            || grown_length > SHORT_TEXT_SIZE
+            || !change_text_bytes(last_length, grown_length)
         {
             return false;
         }
-        #[cfg(test)]
-        THREAD_TEXT_BYTES.with(|thread_bytes| {
-            thread_bytes.set(thread_bytes.get() + added_bytes.len() as u64);
-        });
-        match text_block {
-            TextBlock::ShortText {
-                text_length,
-                inline_bytes,
-            } => {
-                inline_bytes[last_length..grown_length].copy_from_slice(added_bytes);
-                *text_length = grown_length as u8;
-            }
-            TextBlock::LongText(text_bytes) => {
-                let mut grown_bytes = core::mem::take(text_bytes).into_vec();
-                grown_bytes.reserve_exact(added_bytes.len());
-                grown_bytes.extend_from_slice(added_bytes);
-                *text_bytes = grown_bytes.into_boxed_slice();
-            }
+        // Safety: nothing else uses the block, which is one for the grown
+        // length now, so what is added is not in it.
+        unsafe {
+            let bytes_offset = if is_long {
+                HEAD_SIZE
+            } else {
+                *self.find_block_bytes(FORM_OFFSET) = grown_length as u8;
+                INLINE_OFFSET
+            };
+            core::ptr::copy_nonoverlapping(
+                added_bytes.as_ptr(),
+                self.find_block_bytes(bytes_offset + last_length),
+                added_bytes.len(),
+            );
         }
         true
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn find_bytes(&self) -> &[u8] {
-        self.0.find_bytes()
+        let text_form = self.read_form();
+        // Safety: a live block has as many bytes at these places as its
+        // form, or its length, says.
+        unsafe {
+            if text_form == LONG_FORM {
+                core::slice::from_raw_parts(
+                    self.find_block_bytes(HEAD_SIZE),
+                    (*self.0.as_ptr()).next_word as usize,
+                )
+            } else {
+                core::slice::from_raw_parts(
+                    self.find_block_bytes(INLINE_OFFSET),
+                    usize::from(text_form),
+                )
+            }
+        }
+    }
+
+    /// The first 16 bytes of a string that is not long as one number, its
+    /// first byte the lowest, 0 for those it doesn't have; `None` for a
+    /// long one.
+    #[inline(always)]
+    fn read_first_bytes(&self) -> Option<u128> {
+        let text_form = self.read_form();
+        if text_form == LONG_FORM {
+            return None;
+        }
+        // Safety: a live block has a head, and one of more bytes than a
+        // tiny string's as many bytes again.
+        unsafe {
+            let text_head = self.0.as_ptr();
+            let head_bytes =
+                u128::from((*text_head).form_word >> 8) | u128::from((*text_head).next_word) << 24;
+            Some(if usize::from(text_form) <= TINY_TEXT_SIZE {
+                head_bytes
+            } else {
+                head_bytes | u128::from(*text_head.add(1).cast::<u64>()) << 88
+            })
+        }
+    }
+
+    /// A string of at most 16 bytes as [`Self::read_first_bytes`] gives
+    /// it, and its length: what a table's search for a key reads.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn read_packed(&self) -> Option<(u128, usize)> {
+        let text_length = usize::from(self.read_form());
+        if text_length > PackedText::MOST_BYTES {
+            return None;
+        }
+        self.read_first_bytes()
+            .map(|first_bytes| (first_bytes, text_length))
+    }
+
+    /// The first byte of a string of at most 16 bytes, 0 for one with
+    /// none, and its length.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn read_key_start(&self) -> Option<(u8, usize)> {
+        // Safety: the block is live while this uses it.
+        let form_word = unsafe { self.0.as_ref() }.form_word;
+        let text_length = usize::from(form_word as u8);
+        (text_length <= PackedText::MOST_BYTES).then_some(((form_word >> 8) as u8, text_length))
+    }
+
+    /// The word an array has for the string as its key when it is one of
+    /// at most 7 bytes ([`crate::key_texts::join_key_word`]); 0 for a
+    /// longer one.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn pack_word(&self) -> u64 {
+        let text_length = usize::from(self.read_form());
+        if text_length > MOST_PACKED_KEY {
+            return 0;
+        }
+        // Safety: the block is live while this uses it.
+        let text_head = unsafe { self.0.as_ref() };
+        let first_bytes = u64::from(text_head.form_word >> 8) | text_head.next_word << 24;
+        // Those past its last one are 0, as in every short string.
+        debug_assert!(first_bytes >> (8 * text_length) == 0);
+        join_key_word(first_bytes, text_length)
+    }
+
+    /// The string of an array's key of at most 7 bytes, 0 past the last;
+    /// `None` past a memory limit.
+    #[allow(dead_code)]
+    pub fn create_packed(key_number: u64, key_length: usize) -> Option<TextValue> {
+        PackedText {
+            packed_bytes: u128::from(key_number),
+            text_length: key_length,
+        }
+        .create_text()
+    }
+
+    /// The string of these bytes; `None` past a memory limit.
+    #[allow(dead_code)]
+    pub fn copy_bytes(text_bytes: &[u8]) -> Option<TextValue> {
+        TextValue::create_joined(text_bytes, b"")
     }
 
     /// Makes a string of one byte, which nothing else uses, the string
     /// `text_byte`: `false`, with nothing done, for any other string.
     #[inline(always)]
     pub fn replace_character(&mut self, text_byte: u8) -> bool {
-        match Rc::get_mut(&mut self.0) {
-            Some(TextBlock::ShortText {
-                text_length: 1,
-                inline_bytes,
-            }) => {
-                inline_bytes[0] = text_byte;
-                true
-            }
-            _ => false,
+        if self.find_own_short() != Some(1) {
+            return false;
         }
+        // Safety: nothing else uses the block, which has that byte.
+        unsafe { *self.find_block_bytes(INLINE_OFFSET) = text_byte };
+        true
     }
 
     /// Whether more than one place uses the string's block: a key of an
     /// array written in the script is also its program's.
+    #[allow(dead_code)]
     #[inline(always)]
     pub fn is_shared_block(&self) -> bool {
-        Rc::strong_count(&self.0) > 1
+        self.count_text_uses() > 1
     }
 
-    /// Whether both are the same string in memory, so that copying one
-    /// over the other changes nothing.
-    #[inline(always)]
-    pub fn is_same_block(&self, other_text: &TextValue) -> bool {
-        Rc::ptr_eq(&self.0, &other_text.0)
-    }
-
-    /// Whether both hold the same bytes. Two short strings are compared
-    /// whole, with their count, at once: the bytes a short one doesn't
-    /// use are 0.
+    /// Whether both hold the same bytes. Two equal strings are the same
+    /// from their form on, so most that differ are told apart by the
+    /// first 12 bytes after their count, read as they are written.
     #[inline(always)]
     pub fn is_same_text(&self, other_text: &TextValue) -> bool {
-        match (&*self.0, &*other_text.0) {
-            (
-                TextBlock::ShortText {
-                    text_length: left_length,
-                    inline_bytes: left_bytes,
-                },
-                TextBlock::ShortText {
-                    text_length: right_length,
-                    inline_bytes: right_bytes,
-                },
-            ) => {
-                // Eight bytes at a time; the last two reads overlap. Written
-                // out, with one test at the end: a loop over the three
-                // places became a call of 60 instructions.
-                let read_start = |inline_bytes: &[u8; SHORT_TEXT_SIZE]| {
-                    inline_bytes
-                        .first_chunk::<16>()
-                        .map(|start_bytes| u128::from_ne_bytes(*start_bytes))
-                };
-                let read_end = |inline_bytes: &[u8; SHORT_TEXT_SIZE]| {
-                    inline_bytes
-                        .last_chunk::<8>()
-                        .map(|end_bytes| u64::from_ne_bytes(*end_bytes))
-                };
-                left_length == right_length
-                    && read_start(left_bytes) == read_start(right_bytes)
-                    && read_end(left_bytes) == read_end(right_bytes)
+        // Safety: live blocks have a head each, and one of a short string
+        // that is not tiny as many bytes again.
+        unsafe {
+            let (left_head, right_head) = (self.0.as_ptr(), other_text.0.as_ptr());
+            if (*left_head).form_word != (*right_head).form_word
+                || (*left_head).next_word != (*right_head).next_word
+            {
+                return false;
             }
-            (TextBlock::LongText(left_bytes), TextBlock::LongText(right_bytes)) => {
-                left_bytes.len() == right_bytes.len()
-                    && (Rc::ptr_eq(&self.0, &other_text.0) || left_bytes == right_bytes)
+            let text_form = self.read_form();
+            if usize::from(text_form) <= TINY_TEXT_SIZE {
+                return true;
             }
-            // A short string and a long one: never as many bytes.
-            _ => false,
+            if text_form != LONG_FORM {
+                let [left_word, left_end] = *left_head.add(1).cast::<[u64; 2]>();
+                let [right_word, right_end] = *right_head.add(1).cast::<[u64; 2]>();
+                return (left_word ^ right_word) | (left_end ^ right_end) == 0;
+            }
         }
-    }
-
-    /// [`Self::is_same_text`] in the loop of numbers, where the strings
-    /// are most often just written ([`Self::replace_packed`]). Apart from
-    /// it, for it costs the interpreter's loop a register that every step
-    /// uses.
-    #[inline(always)]
-    pub fn is_same_packed(&self, other_text: &TextValue) -> bool {
-        let (
-            TextBlock::ShortText {
-                text_length: left_length,
-                inline_bytes: left_bytes,
-            },
-            TextBlock::ShortText {
-                text_length: right_length,
-                inline_bytes: right_bytes,
-            },
-        ) = (&*self.0, &*other_text.0)
-        else {
-            return self.is_same_text(other_text);
-        };
-        // The first 16 bytes, then the others, as they are written: a read
-        // across two writes waits for both.
-        let read_start = |inline_bytes: &[u8; SHORT_TEXT_SIZE]| {
-            inline_bytes
-                .first_chunk::<16>()
-                .map(|start_bytes| u128::from_ne_bytes(*start_bytes))
-        };
-        let read_end = |inline_bytes: &[u8; SHORT_TEXT_SIZE]| {
-            inline_bytes
-                .last_chunk::<6>()
-                .and_then(|end_bytes| end_bytes.split_first_chunk::<4>())
-                .map(|(four_bytes, two_bytes)| {
-                    (
-                        u32::from_ne_bytes(*four_bytes),
-                        two_bytes
-                            .first_chunk::<2>()
-                            .map(|two_bytes| u16::from_ne_bytes(*two_bytes)),
-                    )
-                })
-        };
-        left_length == right_length
-            && read_start(left_bytes) == read_start(right_bytes)
-            && read_end(left_bytes) == read_end(right_bytes)
+        self.is_same_block(other_text) || self.find_bytes() == other_text.find_bytes()
     }
 
     /// `$text[offset] = byte` in a string that has that character (from its
@@ -928,13 +1217,8 @@ impl TextValue {
     /// for any other.
     #[inline(always)]
     pub fn change_byte(&mut self, offset_value: i64, text_byte: u8) -> bool {
-        let text_bytes = match Rc::get_mut(&mut self.0) {
-            Some(TextBlock::ShortText {
-                text_length,
-                inline_bytes,
-            }) => &mut inline_bytes[..usize::from(*text_length)],
-            Some(TextBlock::LongText(text_bytes)) => &mut text_bytes[..],
-            None => return false,
+        let Some(text_bytes) = self.find_own_bytes() else {
+            return false;
         };
         let byte_offset = if offset_value < 0 {
             offset_value.wrapping_add(text_bytes.len() as i64)
@@ -968,17 +1252,14 @@ impl TextValue {
             };
             return is_grown || self.write_past_end(byte_offset, text_byte);
         }
-        if Rc::get_mut(&mut self.0).is_none() {
+        if self.count_text_uses() != 1 {
             let Some(copied_text) = TextValue::create_joined(self.find_bytes(), b"") else {
                 return false;
             };
             *self = copied_text;
         }
-        match Rc::get_mut(&mut self.0) {
-            Some(TextBlock::ShortText { inline_bytes, .. }) => {
-                inline_bytes[byte_offset] = text_byte
-            }
-            Some(TextBlock::LongText(text_bytes)) => text_bytes[byte_offset] = text_byte,
+        match self.find_own_bytes() {
+            Some(text_bytes) => text_bytes[byte_offset] = text_byte,
             None => unreachable!("the copy is this value's alone"),
         }
         true
@@ -987,32 +1268,27 @@ impl TextValue {
     /// A copy of the string, with spaces up to `byte_offset` and
     /// `text_byte` there.
     fn write_past_end(&mut self, byte_offset: usize, text_byte: u8) -> bool {
-        let padded_length = byte_offset as u64 + 1;
         // Counted, and refused past the limit, before any memory is taken.
-        if !reserve_text_bytes(padded_length) {
+        let Some(padded_text) = TextValue::create_filled(byte_offset + 1) else {
             return false;
-        }
-        #[cfg(test)]
-        THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() + padded_length));
-        let text_length = self.find_bytes().len();
-        let text_block = if byte_offset < SHORT_TEXT_SIZE {
-            // The bytes a short string doesn't use are 0.
-            let mut inline_bytes = [0; SHORT_TEXT_SIZE];
-            inline_bytes[..text_length].copy_from_slice(self.find_bytes());
-            inline_bytes[text_length..byte_offset].fill(b' ');
-            inline_bytes[byte_offset] = text_byte;
-            TextBlock::ShortText {
-                text_length: padded_length as u8,
-                inline_bytes,
-            }
-        } else {
-            let mut padded_bytes = Vec::with_capacity(byte_offset + 1);
-            padded_bytes.extend_from_slice(self.find_bytes());
-            padded_bytes.resize(byte_offset, b' ');
-            padded_bytes.push(text_byte);
-            TextBlock::LongText(padded_bytes.into_boxed_slice())
         };
-        *self = TextValue(Rc::new(text_block));
+        let text_bytes = self.find_bytes();
+        let bytes_offset = if padded_text.is_long_text() {
+            HEAD_SIZE
+        } else {
+            INLINE_OFFSET
+        };
+        // Safety: a new block, for `byte_offset` bytes and one more, of
+        // which the string has fewer.
+        unsafe {
+            let padded_bytes = padded_text.find_block_bytes(bytes_offset);
+            core::ptr::copy_nonoverlapping(text_bytes.as_ptr(), padded_bytes, text_bytes.len());
+            padded_bytes
+                .add(text_bytes.len())
+                .write_bytes(b' ', byte_offset - text_bytes.len());
+            *padded_bytes.add(byte_offset) = text_byte;
+        }
+        *self = padded_text;
         true
     }
 
@@ -1023,9 +1299,8 @@ impl TextValue {
     pub fn compare_at_once(&self, other_text: &TextValue) -> Option<bool> {
         // Two long strings first: their kind is looked at once, for both
         // questions.
-        if let (TextBlock::LongText(left_bytes), TextBlock::LongText(right_bytes)) =
-            (&*self.0, &*other_text.0)
-        {
+        if self.is_long_text() && other_text.is_long_text() {
+            let (left_bytes, right_bytes) = (self.find_bytes(), other_text.find_bytes());
             if left_bytes.len() == right_bytes.len() && left_bytes == right_bytes {
                 return Some(true);
             }
@@ -1046,12 +1321,8 @@ impl TextValue {
     /// it: the bytes a short string doesn't use are 0, below any other.
     #[inline(always)]
     pub fn order_short_text(&self, other_text: &TextValue) -> Option<core::cmp::Ordering> {
-        let read_start = |text_value: &TextValue| match &*text_value.0 {
-            TextBlock::ShortText { inline_bytes, .. } => inline_bytes
-                .first_chunk::<16>()
-                .map(|start_bytes| u128::from_be_bytes(*start_bytes)),
-            TextBlock::LongText(_) => None,
-        };
+        let read_start =
+            |text_value: &TextValue| text_value.read_first_bytes().map(u128::swap_bytes);
         match (read_start(self)?, read_start(other_text)?) {
             (left_start, right_start) if left_start == right_start => None,
             (left_start, right_start) => Some(left_start.cmp(&right_start)),
@@ -1062,35 +1333,19 @@ impl TextValue {
     /// ([`crate::value_rules::is_word_text`]).
     #[inline(always)]
     pub fn is_word_text(&self) -> bool {
-        match &*self.0 {
-            TextBlock::ShortText { inline_bytes, .. } => inline_bytes[0] > b'9',
-            TextBlock::LongText(text_bytes) => crate::value_rules::is_word_text(text_bytes),
-        }
+        let bytes_offset = if self.is_long_text() {
+            HEAD_SIZE
+        } else {
+            INLINE_OFFSET
+        };
+        // Safety: every block has a byte there: an empty string's is 0.
+        unsafe { *self.find_block_bytes(bytes_offset) > b'9' }
     }
 
     /// The bytes of the strings this thread holds.
     #[cfg(test)]
     pub fn count_thread_bytes() -> u64 {
         THREAD_TEXT_BYTES.with(Cell::get)
-    }
-}
-
-impl TextBlock {
-    #[inline]
-    fn find_bytes(&self) -> &[u8] {
-        match self {
-            TextBlock::ShortText {
-                text_length,
-                inline_bytes,
-            } => &inline_bytes[..usize::from(*text_length)],
-            TextBlock::LongText(text_bytes) => text_bytes,
-        }
-    }
-}
-
-impl Drop for TextBlock {
-    fn drop(&mut self) {
-        release_text_bytes(self.find_bytes().len() as u64);
     }
 }
 
@@ -1113,8 +1368,10 @@ mod script_value_tests {
             ("", 0, "-".to_string()),
             ("ab", 2, "ab-".to_string()),
             ("ab", 5, "ab   -".to_string()),
-            ("ab", 21, format!("ab{}-", " ".repeat(19))),
-            ("ab", 22, format!("ab{}-", " ".repeat(20))),
+            ("ab", 10, format!("ab{}-", " ".repeat(8))),
+            ("ab", 11, format!("ab{}-", " ".repeat(9))),
+            ("ab", 26, format!("ab{}-", " ".repeat(24))),
+            ("ab", 27, format!("ab{}-", " ".repeat(25))),
             ("ab", 500, format!("ab{}-", " ".repeat(498))),
         ] {
             for is_shared in [false, true] {
@@ -1150,8 +1407,10 @@ mod script_value_tests {
         for (left_text, right_text) in [
             ("", ""),
             ("n", "8"),
-            ("0123456789", "012345678901"),
-            ("0123456789", "0123456789012"),
+            ("0123456789", "0"),
+            ("0123456789", "01"),
+            ("0123456789", "01234567890123456"),
+            ("0123456789", "012345678901234567"),
             (long_part.as_str(), "y"),
             ("", long_part.as_str()),
         ] {
@@ -1172,23 +1431,61 @@ mod script_value_tests {
         let create_text =
             |text: &str| TextValue::create_text(text.as_bytes().to_vec()).expect("room");
         let mut gathered_text = super::GatheredText::default();
-        assert!(gathered_text.push_text(&create_text("n")));
-        assert!(gathered_text.push_number(7));
-        assert!(gathered_text.push_text(&create_text("")));
-        assert!(gathered_text.push_number(-12345));
-        assert!(gathered_text.push_text(&create_text(&"y".repeat(40))));
-        assert!(gathered_text.push_float(1.5));
-        assert!(!gathered_text.push_float(f64::NAN));
+        let text_length = gathered_text
+            .push_text(0, &create_text("n"))
+            .and_then(|length| gathered_text.push_number(length, 7))
+            .and_then(|length| gathered_text.push_text(length, &create_text("")))
+            .and_then(|length| gathered_text.push_number(length, -12345))
+            .and_then(|length| gathered_text.push_text(length, &create_text(&"y".repeat(40))))
+            .and_then(|length| gathered_text.push_float(length, 1.5))
+            .expect("room");
+        assert_eq!(gathered_text.push_float(text_length, f64::NAN), None);
         let expected_text = format!("n7-12345{}1.5", "y".repeat(40));
-        assert_eq!(gathered_text.find_bytes(), expected_text.as_bytes());
-        assert!(!gathered_text.push_text(&create_text(&"z".repeat(90))));
-        assert_eq!(gathered_text.find_bytes(), expected_text.as_bytes());
-        let mut turn_count = 0;
-        while gathered_text.push_number(i64::MIN) {
-            turn_count += 1;
-            assert!(turn_count < 10, "it never fills");
+        assert_eq!(
+            gathered_text.find_bytes(text_length),
+            expected_text.as_bytes()
+        );
+        let long_text = create_text(&"z".repeat(90));
+        assert_eq!(gathered_text.push_text(text_length, &long_text), None);
+        assert_eq!(
+            gathered_text.find_bytes(text_length),
+            expected_text.as_bytes()
+        );
+        for whole_number in [i64::MIN, 7] {
+            let mut last_length = text_length;
+            while let Some(new_length) = gathered_text.push_number(last_length, whole_number) {
+                assert!(new_length > last_length, "it never fills");
+                last_length = new_length;
+            }
+            assert!(last_length <= super::GATHERED_TEXT_SIZE);
         }
-        assert!(gathered_text.find_bytes().len() <= super::GATHERED_TEXT_SIZE);
+    }
+
+    /// A number packed into a string is written as PHP writes it, up to
+    /// eight digits; a longer one is left out.
+    #[test]
+    fn packs_numbers_in_decimal() {
+        let edge_numbers = (0..9).flat_map(|digit_count| {
+            let edge_number = 10i64.pow(digit_count);
+            [
+                edge_number - 1,
+                edge_number,
+                edge_number + 1,
+                edge_number * 7 / 3,
+            ]
+        });
+        for whole_number in edge_numbers.chain((0..100_000_000).step_by(9_973)) {
+            for signed_number in [whole_number, -whole_number] {
+                let mut packed_text = super::PackedText::default();
+                let is_packed = packed_text.push_number(signed_number);
+                assert_eq!(is_packed, whole_number < 100_000_000, "{signed_number}");
+                if is_packed {
+                    let (text_bytes, text_length) = packed_text.read_bytes();
+                    let shown_number = signed_number.to_string();
+                    assert_eq!(&text_bytes[..text_length], shown_number.as_bytes());
+                }
+            }
+        }
     }
 
     /// A string grows in place when nothing else uses it, and its bytes
@@ -1196,22 +1493,106 @@ mod script_value_tests {
     #[test]
     fn appends_to_unshared_strings() {
         let start_bytes = TextValue::count_thread_bytes();
-        let mut short_text = TextValue::create_joined(b"ab", b"").expect("room for it");
-        assert!(short_text.append_bytes(b"01234567890123456789"));
+        // In its block of 16 bytes, then in one of 32: full, each is made
+        // again.
+        let mut tiny_text = TextValue::create_joined(b"ab", b"").expect("room for it");
+        assert!(tiny_text.append_bytes(b"012345678"));
+        assert!(!tiny_text.append_bytes(b"x"));
+        assert_eq!(tiny_text.find_bytes(), b"ab012345678");
+        let mut short_text = TextValue::create_joined(b"ab0123456789", b"").expect("room for it");
+        assert!(short_text.append_bytes(b"012345678901234"));
         assert!(!short_text.append_bytes(b"x"));
-        assert_eq!(short_text.find_bytes(), b"ab01234567890123456789");
+        assert_eq!(short_text.find_bytes(), b"ab0123456789012345678901234");
         let mut long_text = TextValue::create_joined(&[b'l'; 30], b"").expect("room for it");
         for _ in 0..1000 {
             assert!(long_text.append_bytes(b"more"));
         }
         assert_eq!(long_text.find_bytes().len(), 4030);
         assert!(long_text.find_bytes().ends_with(b"moremore"));
-        assert_eq!(TextValue::count_thread_bytes(), start_bytes + 22 + 4030);
+        assert_eq!(
+            TextValue::count_thread_bytes(),
+            start_bytes + 11 + 27 + 4030
+        );
         let shared_text = long_text.clone();
         assert!(!long_text.append_bytes(b"x"));
         drop(shared_text);
         assert!(long_text.append_bytes(b"x"));
-        drop((short_text, long_text));
+        drop((tiny_text, short_text, long_text));
+        assert_eq!(TextValue::count_thread_bytes(), start_bytes);
+    }
+
+    /// A string's block is 16 bytes up to 11 bytes, 32 up to 27, then its
+    /// own bytes and 16.
+    #[test]
+    fn keeps_short_strings_small() {
+        for (text_length, block_size) in [(0, 16), (11, 16), (12, 32), (27, 32), (28, 44)] {
+            assert_eq!(super::find_text_size(text_length), block_size);
+        }
+    }
+
+    /// Writing one string over another gives the new one whatever the two
+    /// lengths are, or changes nothing: then the block is one of another
+    /// size, or another place uses it. The bytes are counted.
+    #[test]
+    fn writes_strings_over_others() {
+        let start_bytes = TextValue::count_thread_bytes();
+        let text_items: Vec<Vec<u8>> = [0, 1, 4, 11, 12, 16, 17, 27, 28, 29, 60, 600, 700]
+            .into_iter()
+            .map(|text_length| {
+                (0..text_length)
+                    .map(|index| b'a' + (index % 26) as u8)
+                    .collect()
+            })
+            .collect();
+        for old_bytes in &text_items {
+            for new_bytes in &text_items {
+                let (first_part, last_part) = new_bytes.split_at(new_bytes.len() / 3);
+                let has_same_form = |text_length: usize| match text_length {
+                    0..=11 => 0,
+                    12..=27 => 1,
+                    _ => 2,
+                };
+                let is_same_form = has_same_form(old_bytes.len()) == has_same_form(new_bytes.len());
+                let create_old = || TextValue::create_joined(old_bytes, b"").expect("room");
+                let check_text = |held_text: &TextValue, is_replaced: bool| {
+                    assert_eq!(is_replaced, is_same_form);
+                    let kept_bytes = if is_replaced { new_bytes } else { old_bytes };
+                    assert_eq!(held_text.find_bytes(), kept_bytes);
+                    let same_text = TextValue::create_joined(kept_bytes, b"").expect("room");
+                    assert!(held_text.is_same_text(&same_text));
+                };
+                let mut held_text = create_old();
+                let part_items = [first_part, last_part];
+                let is_replaced = held_text.replace_short(&part_items, new_bytes.len())
+                    || held_text.replace_long(&part_items, new_bytes.len());
+                check_text(&held_text, is_replaced);
+                let new_text = TextValue::create_joined(new_bytes, b"").expect("room");
+                let mut gathered_text = super::GatheredText::default();
+                if let Some(new_length) = gathered_text.push_text(0, &new_text) {
+                    let mut held_text = create_old();
+                    let is_replaced = held_text.replace_gathered(&gathered_text, new_length);
+                    check_text(&held_text, is_replaced);
+                    let other_text = held_text.clone();
+                    assert!(!held_text.replace_gathered(&gathered_text, new_length));
+                    assert!(held_text.is_same_text(&other_text));
+                }
+                let mut packed_text = super::PackedText::default();
+                assert_eq!(packed_text.push_text(&new_text), new_bytes.len() <= 16);
+                if new_bytes.len() <= 16 {
+                    let mut held_text = create_old();
+                    let is_replaced = held_text.replace_packed(packed_text);
+                    check_text(&held_text, is_replaced);
+                    let packed_value = packed_text.create_text().expect("room");
+                    assert!(packed_value.is_same_text(&new_text));
+                    assert!(packed_text.is_text(&new_text));
+                    let old_text = create_old();
+                    assert_eq!(
+                        packed_text.is_text(&old_text),
+                        old_text.find_bytes() == new_bytes
+                    );
+                }
+            }
+        }
         assert_eq!(TextValue::count_thread_bytes(), start_bytes);
     }
 
@@ -1270,8 +1651,8 @@ mod script_value_tests {
     fn compares_strings_at_once() {
         let create_text =
             |text_bytes: &str| TextValue::create_text(text_bytes.into()).expect("small");
-        let long_word = "a string of more than 22 bytes";
-        let long_number = "100000000000000000000000000";
+        let long_word = "a string of more than 27 bytes";
+        let long_number = "1000000000000000000000000000";
         for (left_bytes, right_bytes, expected_answer) in [
             ("abc", "abc", Some(true)),
             ("abc", "abd", Some(false)),
@@ -1279,11 +1660,11 @@ mod script_value_tests {
             ("10", "1e1", None),
             ("10", "ten", Some(false)),
             (long_word, long_word, Some(true)),
-            (long_word, "a string of more than 22 bytez", Some(false)),
+            (long_word, "a string of more than 27 bytez", Some(false)),
             (long_word, "a string", Some(false)),
             (long_number, long_number, Some(true)),
-            (long_number, "100000000000000000000000000.0", None),
-            (long_number, "1e26", None),
+            (long_number, "1000000000000000000000000000.0", None),
+            (long_number, "1e27", None),
             (long_number, long_word, Some(false)),
         ] {
             let (left_text, right_text) = (create_text(left_bytes), create_text(right_bytes));

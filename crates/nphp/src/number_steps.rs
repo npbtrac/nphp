@@ -7,20 +7,21 @@
 
 use super::{
     ArithmeticOperator, CharacterKey, CodeInstruction, CompareTest, ComparedValue, ComparedWalk,
-    ComparisonOperator, KnownKey, MAX_CHAIN_SLOTS, NO_RESULT_SLOT, OffsetReadKind, PartOperand,
-    PathAction, PointerUse, QuickKey, RandomSource, RunInstruction, ScriptValue, SmallStep,
-    StepDirection, StoredOperand, ValueOperand, add_list_turns, add_path_number, add_slot_numbers,
-    add_to_slot, append_known_part, append_number, append_number_turns, cast_to_list,
-    change_path_at, change_path_quickly, compare_joined_parts, compare_joined_text,
-    compare_present_cells, compare_text_values, compute_all_integers, compute_floats,
-    convert_slot_value, copy_constant_into, count_slot_items, create_jump_mask, create_number_item,
-    create_number_value, divide_number, find_kind_bit, find_plain_key, find_slot_append,
-    format_integer, give_written_item, is_jump_taken, is_whole_made_float, join_known_parts,
-    join_number_into, read_character_into, read_character_of, read_digit_text, read_joined_item,
-    read_known_item, read_nearby_keyed, read_nearby_known, read_path_at, read_path_quickly,
-    read_slot_item, read_whole_value, remove_quick_number, run_item_quickly, store_keyed_number,
-    take_remainder, unset_slot_value, use_slot_pointer, walk_added_run, walk_to_compared,
-    walk_to_next, walk_whole_run, write_joined_text, write_keyed_item, write_known_character,
+    ComparisonOperator, KnownKey, MAX_CHAIN_SLOTS, NO_RESULT_SLOT, NearbyValue, OffsetReadKind,
+    PartOperand, PathAction, PointerUse, QuickKey, RandomSource, RunInstruction, ScriptValue,
+    SmallStep, StepDirection, StoredOperand, ValueOperand, add_list_turns, add_path_number,
+    add_slot_numbers, add_to_slot, append_known_part, append_number, append_number_turns,
+    cast_to_list, change_keyed_number, change_path_at, change_path_quickly, compare_joined_parts,
+    compare_joined_text, compare_present_cells, compare_text_values, compute_all_integers,
+    compute_floats, convert_slot_value, copy_constant_into, count_slot_items, create_jump_mask,
+    create_number_item, create_number_value, divide_number, find_kind_bit, find_plain_key,
+    find_slot_append, format_integer, give_written_item, is_jump_taken, is_whole_made_float,
+    join_known_parts, join_number_into, read_character_into, read_character_of, read_digit_text,
+    read_joined_item, read_known_item, read_nearby_keyed, read_nearby_known, read_nearby_value,
+    read_path_at, read_path_quickly, read_slot_item, read_slot_slowly, read_whole_value,
+    remove_held_text, remove_quick_number, run_item_quickly, store_keyed_number, take_remainder,
+    unset_slot_value, use_slot_pointer, walk_added_run, walk_to_compared, walk_to_next,
+    walk_whole_run, write_held_text, write_joined_text, write_keyed_item, write_known_character,
     write_known_item, write_nearby_keyed, write_nearby_known,
 };
 use crate::php_messages::NoticeList;
@@ -3605,7 +3606,7 @@ fn run_walk_turns(slot_cells: &mut [ScriptValue], walk_step: &NumberStep) -> boo
     let mut write_number = |slot_index: usize, new_number: i64| match slot_cells.get_mut(slot_index)
     {
         Some(ScriptValue::IntegerNumber(slot_number)) => *slot_number = new_number,
-        Some(slot_cell) => replace_value(slot_cell, ScriptValue::IntegerNumber(new_number)),
+        Some(slot_cell) => replace_with_whole(slot_cell, new_number),
         None => {}
     };
     write_number(place_slot, place_index as i64);
@@ -5016,6 +5017,35 @@ fn change_number_path(
     )
 }
 
+/// [`change_keyed_number`] for a [`NumberStep::ChangePathItem`] of one
+/// key, the first of `path_steps`, with its key after it.
+#[inline(never)]
+fn change_keyed_step(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    path_steps: &[NumberStep],
+) -> bool {
+    let &[
+        NumberStep::ChangePathItem {
+            container_slot,
+            path_action,
+            stored_operand,
+            ..
+        },
+        NumberStep::PathKey { quick_key },
+        ..,
+    ] = path_steps
+    else {
+        return false;
+    };
+    change_keyed_number(
+        slot_cells,
+        constant_values,
+        (container_slot, quick_key),
+        (path_action, stored_operand),
+    )
+}
+
 /// [`add_path_number`] for a [`NumberStep::ChangePathItem`] that adds a
 /// number, the first of `path_steps`, with the keys of the steps after
 /// it: the whole number the element held before.
@@ -5051,6 +5081,13 @@ fn add_number_path(
 #[inline(never)]
 fn replace_value(slot_cell: &mut ScriptValue, new_value: ScriptValue) {
     *slot_cell = new_value;
+}
+
+/// [`replace_value`] by a whole number, given as it is: a value put in
+/// memory in two parts is waited for where it is read as one.
+#[inline(never)]
+fn replace_with_whole(slot_cell: &mut ScriptValue, new_number: i64) {
+    *slot_cell = ScriptValue::IntegerNumber(new_number);
 }
 
 /// A whole number, or `true` and `false` as 1 and 0.
@@ -5855,7 +5892,7 @@ fn compare_any_cells(
 ) -> Option<bool> {
     match (left_cell, right_cell) {
         (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) => Some(
-            compare_text_values::<true>(comparison_operator, left_text, right_text),
+            compare_text_values(comparison_operator, left_text, right_text),
         ),
         (ScriptValue::BooleanValue(is_left), ScriptValue::BooleanValue(is_right)) => {
             let jump_mask = create_jump_mask(comparison_operator, true);
@@ -6099,7 +6136,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 match slot_cells.get_mut(usize::from($slot_index)) {
                     Some(ScriptValue::IntegerNumber(slot_number)) => *slot_number = new_number,
                     Some(slot_cell) => {
-                        replace_value(slot_cell, ScriptValue::IntegerNumber(new_number));
+                        replace_with_whole(slot_cell, new_number);
                     }
                     None => break 'step_loop,
                 }
@@ -7731,20 +7768,34 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 container_slot,
                 known_key,
             } if IS_WIDE => {
-                if let Some(found_number) = read_nearby_known(
+                match read_nearby_value(
                     slot_cells,
                     aside_source.constant_values,
                     container_slot,
                     known_key,
                 ) {
-                    write_whole!(target_slot, found_number);
-                } else if !read_known_item(
-                    slot_cells,
-                    aside_source.constant_values,
-                    [u32::from(target_slot), u32::from(container_slot)],
-                    (known_key, read_kind),
-                ) {
-                    break;
+                    Some(NearbyValue::WholeNumber(found_number)) => {
+                        write_whole!(target_slot, found_number);
+                    }
+                    Some(NearbyValue::TextString(found_text)) => {
+                        match slot_cells.get_mut(usize::from(target_slot)) {
+                            Some(ScriptValue::TextString(held_text)) => *held_text = found_text,
+                            Some(slot_cell) => {
+                                replace_value(slot_cell, ScriptValue::TextString(found_text));
+                            }
+                            None => break 'step_loop,
+                        }
+                    }
+                    None => {
+                        if !read_known_item(
+                            slot_cells,
+                            aside_source.constant_values,
+                            [u32::from(target_slot), u32::from(container_slot)],
+                            (known_key, read_kind),
+                        ) {
+                            break;
+                        }
+                    }
                 }
             }
             NumberStep::WriteKnownItem {
@@ -7836,12 +7887,18 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     && matches!(path_action, PathAction::RemoveItem)
                     && let Some(&NumberStep::PathKey { quick_key }) =
                         number_steps.get(step_index + 1)
-                    && remove_quick_number(
+                    && (matches!(
+                        slot_cells.get(usize::from(quick_key.find_key_slot())),
+                        Some(ScriptValue::TextString(_))
+                    ) && remove_held_text(
+                        slot_cells,
+                        (container_slot, quick_key.find_key_slot()),
+                    ) || remove_quick_number(
                         slot_cells,
                         aside_source.constant_values,
                         container_slot,
                         quick_key,
-                    )
+                    ))
                 {
                     step_index += 2;
                     go_on!();
@@ -7852,8 +7909,17 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     NO_READ_SLOT => None,
                     _ => read_stored_number(slot_cells, stored_operand),
                 };
-                if let Some(path_steps) = number_steps.get(step_index..)
-                    && change_number_path(slot_cells, aside_source.constant_values, path_steps)
+                if (key_count == 1
+                    && matches!(
+                        path_action,
+                        PathAction::ComputeNumber(_) | PathAction::StepValue { .. }
+                    )
+                    && number_steps.get(step_index..).is_some_and(|path_steps| {
+                        change_keyed_step(slot_cells, aside_source.constant_values, path_steps)
+                    }))
+                    || number_steps.get(step_index..).is_some_and(|path_steps| {
+                        change_number_path(slot_cells, aside_source.constant_values, path_steps)
+                    })
                 {
                     step_index += usize::from(key_count);
                     // The path read after this one, with its keys.
@@ -7895,6 +7961,16 @@ fn turn_number_steps<const IS_WIDE: bool>(
                         slot_cells.get(usize::from(key_slot))
                     && (write_nearby_keyed(slot_cells, container_slot, key_number, new_number)
                         || store_keyed_number(slot_cells, container_slot, key_number, new_number))
+                {
+                } else if let Some(ScriptValue::TextString(_)) =
+                    slot_cells.get(usize::from(key_slot))
+                    && let StoredOperand::SlotValue(stored_slot) = stored_operand
+                    && write_held_text(
+                        slot_cells,
+                        (u32::from(container_slot), u32::from(key_slot)),
+                        stored_slot,
+                        is_moved,
+                    )
                 {
                 } else if !write_keyed_item(
                     slot_cells,
@@ -8077,6 +8153,20 @@ fn turn_number_steps<const IS_WIDE: bool>(
                         read_nearby_keyed(slot_cells, container_slot, key_number)
                 {
                     write_whole!(target_slot, found_number);
+                } else if let Some(ScriptValue::TextString(_)) =
+                    slot_cells.get(usize::from(key_slot))
+                {
+                    if !read_slot_slowly(
+                        slot_cells,
+                        [
+                            u32::from(target_slot),
+                            u32::from(container_slot),
+                            u32::from(key_slot),
+                        ],
+                        read_kind,
+                    ) {
+                        run_aside!()
+                    }
                 } else if read_kind.is_quiet()
                     && let Some(ScriptValue::IntegerNumber(_)) =
                         slot_cells.get(usize::from(key_slot))
@@ -8360,6 +8450,11 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     Some(ScriptValue::ArrayItems(array_value)) => {
                         array_value.find_view().count_elements() != 0
                     }
+                    // `empty` of an element that is not there.
+                    Some(ScriptValue::NullValue) => false,
+                    Some(ScriptValue::TextString(text_value)) => {
+                        !matches!(text_value.find_bytes(), b"" | b"0")
+                    }
                     _ => break,
                 };
                 go_to_either!(is_true, true_index, false_index)
@@ -8376,6 +8471,11 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     Some(&ScriptValue::IntegerNumber(condition_number)) => condition_number != 0,
                     Some(ScriptValue::ArrayItems(array_value)) => {
                         array_value.find_view().count_elements() != 0
+                    }
+                    // `empty` of an element that is not there.
+                    Some(ScriptValue::NullValue) => false,
+                    Some(ScriptValue::TextString(text_value)) => {
+                        !matches!(text_value.find_bytes(), b"" | b"0")
                     }
                     _ => break,
                 };

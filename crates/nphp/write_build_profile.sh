@@ -9,10 +9,10 @@
 # changed since the profile was written is built with no profile, as it
 # was before there was one.
 #
-# The interpreter's loop itself (run_instructions) is left out: with its
-# counts the compiler kept the address of the step that runs on the stack,
-# where every step then waited for it, and with none it keeps it in a
-# register (found-names.php: 80 ms against 87).
+# The interpreter's loop itself (run_instructions) is in it again: epic 18,
+# story 6 left it out (found-names.php took 80 ms against 87), and with
+# the jump settings of .cargo/config.toml (improvement 18.3) it is the
+# other way round: script-overall.php takes 7% less time with it.
 #
 # It needs llvm-profdata of the Rust the project is built with:
 #   rustup component add llvm-tools
@@ -36,15 +36,6 @@ for training_script in comparison/script-overall.php comparison/script-epic-*.ph
     target/profile-build/release/nphp "$training_script" > /dev/null 2>&1 || true
 done
 # Only nphp's own counts: its build script wrote a file of its own.
-"$profile_tools/llvm-profdata" merge --sparse --text \
-    -o "$profile_folder/all.txt" "$profile_folder"/nphp-*.profraw
-# A function's counts are a paragraph that starts with its name.
-awk 'BEGIN { RS = ""; ORS = "\n\n" } !/^[^\n]*17ScriptInterpreter16run_instructions\n/' \
-    "$profile_folder/all.txt" > "$profile_folder/kept.txt"
-if grep -q "17ScriptInterpreter16run_instructions$" "$profile_folder/kept.txt"; then
-    echo "the profile still has the interpreter's loop" >&2
-    exit 1
-fi
 "$profile_tools/llvm-profdata" merge --sparse \
-    -o crates/nphp/build_profile.profdata "$profile_folder/kept.txt"
+    -o crates/nphp/build_profile.profdata "$profile_folder"/nphp-*.profraw
 ls -l crates/nphp/build_profile.profdata

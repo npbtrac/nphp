@@ -165,6 +165,9 @@ fn build_runtime_piece(
                 "llvm-args=-forceattrs-csv-path={}",
                 size_path.display()
             ))
+            // Blocks in the order with the fewest jumps taken: programs
+            // are smaller and a little faster with it.
+            .args(["-C", "llvm-args=-enable-ext-tsp-block-placement"])
             .args(match piece_name {
                 "names_runtime" => &["-Cllvm-args=-inline-threshold=50"][..],
                 _ => &[],
