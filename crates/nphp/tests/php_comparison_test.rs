@@ -376,6 +376,11 @@ fn describe_file_pages(process_id: i32) -> String {
     page_text
 }
 
+/// A part in the list [`split_program_parts`] writes: its 56 bytes, and
+/// for a mapping of 64 KiB where its bytes are in the program and how
+/// many they are.
+type SplitPart = (Vec<u8>, Option<(u64, u64)>);
+
 /// The bytes of the program at `program_bytes` with each part of it that
 /// is only read and run, of more than 64 KiB, loaded as mappings of
 /// 64 KiB each: the bytes of each are written once more after the
@@ -399,7 +404,7 @@ fn split_program_parts(program_bytes: &[u8]) -> Option<Vec<u8>> {
     let (list_offset, part_count) = (read_number(32, 8)? as usize, read_number(56, 2)? as usize);
     // Each part of the new list, and for a window where its bytes are in
     // the program and how many they are.
-    let mut new_parts: Vec<(Vec<u8>, Option<(u64, u64)>)> = Vec::new();
+    let mut new_parts: Vec<SplitPart> = Vec::new();
     for part_index in 0..part_count {
         let part_offset = list_offset + part_index * HEADER_SIZE;
         let part_bytes = program_bytes.get(part_offset..part_offset + HEADER_SIZE)?;
