@@ -2166,6 +2166,12 @@ Two more changes:
 | `script-epic-18.php` | 572 | 556 | 680 | 652 |
 | `script-web.php` | 196 | 128 | 256 | 224 |
 
+Which functions are made small changes which functions there are, so the
+list fits the build it was measured in and not quite the next one. After a
+large change it is measured twice, with a build between
+(`write_used_functions.py`): `script-epic-12-include.php` held 1,864 KiB
+alone after once and 1,724 after twice (epic 34, story 1).
+
 No measured script takes longer. `keep_eval_program` holds the code of a
 small program with `eval` to less than 1,650 KiB now. Tried and left: the whole piece with
 shorter functions only put into others (`-inline-threshold=75`): 210 KiB
