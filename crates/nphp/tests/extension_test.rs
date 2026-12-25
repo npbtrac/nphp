@@ -358,6 +358,57 @@ fn gives_php_answers() {
     }
 }
 
+/// `loaded_extensions.txt` has PHP's extensions in PHP's order, and the
+/// functions it gives an extension are PHP's of that extension, in PHP's
+/// order.
+#[test]
+#[ignore = "needs PHP 8.5.13"]
+fn lists_extensions_in_order() {
+    let list_text = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("loaded_extensions.txt"),
+    )
+    .expect("the list");
+    let ask_names = |php_code: &str| -> Vec<String> {
+        let php_path = std::env::var("PHP_BINARY").unwrap_or_else(|_| "php".to_string());
+        let php_output = Command::new(php_path)
+            .args(["-n", "-r", php_code])
+            .output_within_limit()
+            .expect("PHP runs");
+        assert!(php_output.status.success(), "{php_output:?}");
+        String::from_utf8(php_output.stdout)
+            .expect("names")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+    let mut listed_names = Vec::new();
+    for list_line in list_text.lines() {
+        if list_line.starts_with('#') || list_line.trim().is_empty() {
+            continue;
+        }
+        let (extension_name, function_text) = list_line.split_once(':').unwrap_or((list_line, ""));
+        listed_names.push(extension_name.trim().to_string());
+        let own_names: Vec<&str> = function_text.split_whitespace().collect();
+        if own_names.is_empty() {
+            continue;
+        }
+        let php_names = ask_names(&format!(
+            "echo implode(PHP_EOL, get_extension_funcs('{}'));",
+            extension_name.trim()
+        ));
+        let known_names: Vec<&str> = php_names
+            .iter()
+            .map(String::as_str)
+            .filter(|php_name| own_names.contains(php_name))
+            .collect();
+        assert_eq!(own_names, known_names, "{extension_name}");
+    }
+    assert_eq!(
+        listed_names,
+        ask_names("echo implode(PHP_EOL, get_loaded_extensions());")
+    );
+}
+
 #[test]
 #[ignore = "writes PHP's answers in call_cases.txt again"]
 fn write_php_answers() {
