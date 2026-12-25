@@ -29,7 +29,7 @@ use crate::value_cells::{
     release_uncounted, view_cell, write_failure, write_message, write_stop,
 };
 use crate::value_rules::{
-    CallFailure, EVAL_FUNCTION_BASE, FindKind, FunctionFailure, ParameterPlace, USER_CALL_FUNCTION,
+    ARRAY_CALL_FUNCTION, CallFailure, EVAL_FUNCTION_BASE, FindKind, FunctionFailure, NAMED_ARGUMENT_FAILURE, ParameterPlace, USER_CALL_FUNCTION,
     ValueView, find_own_default, find_own_name, find_own_place, write_missing_argument,
 };
 
@@ -233,6 +233,9 @@ pub unsafe extern "C" fn nphp_place_arguments(
             // Safety: the field is in the program's memory.
             unsafe { *(CALL_RULE_ADDRESS as *mut u64) = CallRule::InternalCall as u64 };
         }
+    }
+    if function_number == ARRAY_CALL_FUNCTION {
+        return write_name_failure(NAMED_ARGUMENT_FAILURE);
     }
     let found_places = match user_places {
         Some(found_places) => found_places,

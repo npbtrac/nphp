@@ -494,6 +494,29 @@ fn carries_needed_extensions() {
             "$c = 'PROBE_' . 'MOST_TIMES'; echo constant($c);",
             &["probe"],
         ),
+        // The values of an array: the name may be among them.
+        ("$l = [-1]; echo twin_abs(...$l);", &["Test twins"]),
+        (
+            "$l = [-1]; echo call_user_func_array('twin_abs', $l);",
+            &["Test twins"],
+        ),
+        (
+            "$l = [-1]; echo call_user_func('twin_abs', ...$l);",
+            &["Test twins"],
+        ),
+        (
+            "function g($l) { echo call_user_func(...$l); } g(['twin_abs', -1]);",
+            EVERY_NAME,
+        ),
+        (
+            "function g($l) { echo ini_get(...$l); } g(['probe.separator']);",
+            &["probe"],
+        ),
+        (
+            "function g($l) { echo call_user_func_array('ini_get', $l); } g(['x']);",
+            EVERY_NAME,
+        ),
+        ("function g(...$l) { return func_get_args(); } g(1);", &[]),
         ("eval('echo 1;');", EVERY_NAME),
         ("$n = 'other' . '.php'; if (0) include $n;", EVERY_NAME),
     ] {
@@ -565,6 +588,97 @@ fn opens_found_extensions() {
         );
         assert!(count_maps(" r--p ") >= 3, "{output_text}");
         assert_eq!(count_maps(" rw"), 0, "{output_text}");
+    }
+}
+
+/// Refuses `mprotect` to what the calling process runs next, as a machine
+/// with no memory left would.
+#[cfg(target_os = "linux")]
+fn refuse_opening() -> std::io::Result<()> {
+    #[repr(C)]
+    struct FilterStep {
+        step_code: u16,
+        true_jump: u8,
+        false_jump: u8,
+        step_value: u32,
+    }
+    #[repr(C)]
+    struct FilterProgram {
+        step_count: u16,
+        first_step: *const FilterStep,
+    }
+    unsafe extern "C" {
+        fn prctl(option_number: i32, ...) -> i32;
+    }
+    const SET_SECCOMP: i32 = 22;
+    const SET_NO_NEW_PRIVILEGES: i32 = 38;
+    const FILTER_MODE: u64 = 2;
+    const MPROTECT_NUMBER: u32 = 10;
+    const MEMORY_ERROR: u32 = 12;
+    let create_step = |step_code, false_jump, step_value| FilterStep {
+        step_code,
+        true_jump: 0,
+        false_jump,
+        step_value,
+    };
+    let filter_steps = [
+        // The system call's number; is it that one?
+        create_step(0x20, 0, 0),
+        create_step(0x15, 1, MPROTECT_NUMBER),
+        // It fails; any other goes on.
+        create_step(0x06, 0, 0x0005_0000 | MEMORY_ERROR),
+        create_step(0x06, 0, 0x7FFF_0000),
+    ];
+    let filter_program = FilterProgram {
+        step_count: filter_steps.len() as u16,
+        first_step: filter_steps.as_ptr(),
+    };
+    // Safety: the numbers are Linux's, and it copies the filter.
+    let is_set = unsafe {
+        prctl(SET_NO_NEW_PRIVILEGES, 1u64, 0u64, 0u64, 0u64) == 0
+            && prctl(SET_SECCOMP, FILTER_MODE, &raw const filter_program) == 0
+    };
+    if is_set {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// A program that Linux doesn't let run the code of an extension it finds
+/// says so, after its output, and ends as nphp's other stops do.
+#[test]
+#[cfg(target_os = "linux")]
+fn says_opening_failure() {
+    use std::os::unix::process::CommandExt;
+    let nphp_path = find_tested_nphp();
+    for found_text in [
+        "$n = 'twin'; $f = $n . '_abs'; echo $f(-1);",
+        "$n = 'probe'; echo ini_get($n . '.separator');",
+        "eval('echo twin_abs(-1);');",
+    ] {
+        let test_folder = TestFolder::create_folder("refused");
+        test_folder.write_file(
+            "main.php",
+            &format!("<?php\necho 'before';\n{found_text}\n"),
+        );
+        let (program_path, _) = test_folder.compile_script(nphp_path, "main.php");
+        let mut run_command = Command::new(program_path);
+        // Safety: it only calls the system, between fork and exec.
+        unsafe { run_command.pre_exec(refuse_opening) };
+        let program_output = run_command.output_within_limit().expect("the program runs");
+        assert_eq!(program_output.status.code(), Some(255), "{found_text}");
+        assert_eq!(
+            (
+                String::from_utf8_lossy(&program_output.stdout).as_ref(),
+                String::from_utf8_lossy(&program_output.stderr).as_ref(),
+            ),
+            (
+                "before",
+                "nphp: cannot make the code of an extension ready to run\n"
+            ),
+            "{found_text}"
+        );
     }
 }
 

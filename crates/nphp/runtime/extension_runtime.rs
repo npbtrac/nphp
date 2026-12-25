@@ -84,9 +84,9 @@ use crate::extension_calls::{FunctionTable, ShortRoutine, call_listed};
 use crate::extension_links::{ITEM_DONE, ITEM_REFUSED, ItemRequest, NO_ITEM, NO_MEMORY};
 use crate::extension_place::{CallTrace, PlaceData};
 use crate::native_layout::{
-    FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, TEXT_TAG, TRUE_TAG, USER_CALL_FLAG,
+    FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, TEXT_TAG, TRUE_TAG, USER_CALL_ADDRESS, USER_CALL_FLAG,
 };
-use crate::value_cells::{ValueCell, allocate_uncounted, release_uncounted};
+use crate::value_cells::{UserCall, ValueCell, allocate_uncounted, release_uncounted};
 
 const FUNCTION_COUNT: usize = ExtensionEntry::FUNCTION_ITEMS.len();
 
@@ -127,6 +127,10 @@ pub unsafe extern "C" fn nphp_call_extension_slots(
     call_trace: *mut CallTrace,
 ) -> RawValue {
     let value_count = call_facts as u32 as usize;
+    // Read before the function can call another that way.
+    let user_call = (call_facts & USER_CALL_FLAG != 0)
+        // Safety: the piece for names wrote it for this call.
+        .then(|| unsafe { *(USER_CALL_ADDRESS as *const UserCall) });
     let mut few_places = [core::ptr::null::<ItemValue>(); FEW_VALUES];
     let mut place_block = core::ptr::null_mut();
     let cell_list = if value_count <= FEW_VALUES {
@@ -159,10 +163,10 @@ pub unsafe extern "C" fn nphp_call_extension_slots(
         if !place_block.is_null() {
             release_uncounted(place_block);
         }
-        if call_facts & USER_CALL_FLAG != 0 {
-            return extension_place::add_user_call(given_value, first_cell, value_count);
+        match user_call {
+            Some(user_call) => extension_place::add_user_call(given_value, user_call),
+            None => given_value,
         }
-        given_value
     }
 }
 

@@ -246,16 +246,18 @@ answer first, and a small program second:
 
 | The script has | The program carries |
 |---|---|
-| a call of the function, or its name written where a function is looked for (`call_user_func('x')`, `function_exists('x')`, `is_callable('x')`, `set_error_handler('x')`) | that extension |
+| a call of the function, or its name written where a function is looked for (`call_user_func('x')`, `call_user_func_array('x', $list)`, `function_exists('x')`, `is_callable('x')`, `set_error_handler('x')`) | that extension |
 | `ini_get('name')`, `ini_set('name', ...)`, `defined('NAME')`, `constant('NAME')` | the extension of that setting or constant |
 | the constant itself (`NAME`) | nothing: its value is in the program |
-| one of these with a name in a variable or worked out (`$f(...)`, `ini_get($name)`) | every extension that has functions, or settings, or constants |
+| a function in a variable or worked out (`$f(...)`, also among the values of an array: `call_user_func(...$list)`) | every extension: that function may itself look for a setting or a constant |
+| a setting or a constant with a name in a variable or worked out (`ini_get($name)`) | every extension that has settings, or constants |
 | `eval`, or an `include` of a path worked out while it runs | every extension nphp has |
 
-A program that names none carries none. In those last two rows an
+A program that names none carries none. In those last three rows an
 extension is there because it could be named: its code is mapped only to
 be read, so it holds no memory, and is made ready to run the first time
-the script finds something of it. The program's file is larger, by about
+the script finds something of it. When Linux refuses that, the program
+says so on the error output, after its own output, and ends with 255. The program's file is larger, by about
 110 KB for `Core`'s three functions and as much and more for each
 extension to come: most of it is the same in each (arrays, printing of
 floats, errors). When there are several, one piece for what they share is

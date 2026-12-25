@@ -4,6 +4,7 @@
 //! functions by name carries. Each piece builds this file into itself.
 
 use crate::array_blocks::{ArrayValue, ArrayView};
+use crate::array_items::ItemValue;
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HEAP_STATE_ADDRESS, INTEGER_TAG, MESSAGE_ADDRESS, MESSAGE_SIZE,
     PENDING_ADDRESS, PENDING_SIZE, TEXT_TAG, TRUE_TAG,
@@ -29,6 +30,18 @@ pub const FEW_ARGUMENTS_KIND: u8 = 10;
 /// Around the frame of a call `call_user_func` made with values given by
 /// name, in a message: its own frame follows (PHP shows both).
 pub const USER_CALL_MARK: u8 = 1;
+
+/// A call of `call_user_func` or `call_user_func_array` (its number) that
+/// calls a function of an extension: the cells of its own values
+/// ([`crate::native_layout::USER_CALL_FIELD`]).
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct UserCall {
+    pub function_number: i64,
+    pub first_cell: *const ItemValue,
+    pub value_count: u64,
+}
 
 /// The frames of a failed call: those that have [`USER_CALL_MARK`] already,
 /// and the last, which has no mark yet.

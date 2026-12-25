@@ -32,11 +32,15 @@
 //! root between [`PATH_START`] and [`PATH_END`]: the root is put before
 //! it when the text is printed.
 
+use crate::array_blocks::ArrayView;
 use crate::named_calls::NamedState;
 use crate::native_layout::{
     DATA_ADDRESS, INTERNAL_PLACE_FLAG, PLACE_LENGTH_MASK, STRICT_PLACE_FLAG, TRACE_TABLE_FIELD,
 };
 use crate::value_cells::ValueCell;
+use crate::value_rules::{
+    ARRAY_CALL_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, USER_CALL_FUNCTION,
+};
 
 /// The bytes of a copied call's record before its parameters.
 pub const INLINE_HEADER_SIZE: usize = 24;
@@ -64,6 +68,9 @@ pub const HANDLER_KIND: u64 = 3;
 /// code from `eval`, which kept who calls at [`CALL_RULE_ADDRESS`].
 pub const EVAL_KIND: u64 = 5;
 
+/// The name of a call of `call_user_func`, and where its values are.
+pub type UserValues = (&'static str, *const ValueCell, usize);
+
 /// The record of a call by name: its place, then where the number of the
 /// function it found and the first of its values are (a kind and a value
 /// each, as [`read_parameter_cell`] reads them), and how many values.
@@ -76,22 +83,47 @@ pub struct FoundRecord {
 }
 
 impl FoundRecord {
-    /// The values of the call when it found `call_user_func` by name,
-    /// which PHP shows as a call of its own, in the frame `frame_pointer`.
+    /// The name and the values of the call when it is one of
+    /// `call_user_func` or `call_user_func_array` that a name or the
+    /// values of an array give, which PHP shows as a call of its own, in
+    /// the frame `frame_pointer`.
     ///
     /// # Safety
     /// The record is one nphp wrote, of a call that runs in that frame.
-    pub unsafe fn find_user_values(&self, frame_pointer: u64) -> Option<(*const ValueCell, usize)> {
+    pub unsafe fn find_user_values(&self, frame_pointer: u64) -> Option<UserValues> {
+        let first_cell = read_parameter_cell(self.argument_place, frame_pointer);
         // Safety: the callee's slot holds the number found while the call
-        // runs.
-        let callee_cell = read_parameter_cell(self.callee_place, frame_pointer);
-        let function_number = unsafe { (*callee_cell).cell_payload } as i64;
-        (function_number == crate::value_rules::USER_CALL_FUNCTION).then(|| {
-            (
-                read_parameter_cell(self.argument_place, frame_pointer),
-                self.argument_count as usize,
-            )
-        })
+        // runs; of a call with the values of an array, the first value is
+        // the number, and the second the array, a list by then.
+        unsafe {
+            let callee_cell = read_parameter_cell(self.callee_place, frame_pointer);
+            match (*callee_cell).cell_payload as i64 {
+                SPREAD_CALL | SPREAD_ARRAY_CALL => {
+                    let own_name = find_user_name((*first_cell).cell_payload as i64)?;
+                    let array_view = ArrayView::from_address((*first_cell.add(1)).cell_payload);
+                    let first_item = array_view.find_first_item()?;
+                    Some((
+                        own_name,
+                        first_item as *const ValueCell,
+                        array_view.count_elements(),
+                    ))
+                }
+                function_number => Some((
+                    find_user_name(function_number)?,
+                    first_cell,
+                    self.argument_count as usize,
+                )),
+            }
+        }
+    }
+}
+
+/// The name of `call_user_func` or `call_user_func_array`, by its number.
+fn find_user_name(function_number: i64) -> Option<&'static str> {
+    match function_number {
+        USER_CALL_FUNCTION => Some("call_user_func"),
+        ARRAY_CALL_FUNCTION => Some("call_user_func_array"),
+        _ => None,
     }
 }
 

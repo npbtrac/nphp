@@ -607,6 +607,13 @@ unsafe fn read_any_offset<const IS_QUIET: bool>(
         }
         return 0;
     }
+    if read_kind == value_rules::OffsetReadKind::ListRead {
+        value_rules::warn_other_source(container_view, &notice_list);
+        keep_notices(&notice_list);
+        // Safety: the view is not used any more.
+        unsafe { write_null(target_cell) };
+        return 0;
+    }
     let value_rules::ValueView::TextBytes(text_bytes) = container_view else {
         value_rules::warn_other_container(container_view, IS_QUIET, &notice_list);
         keep_notices(&notice_list);
@@ -1260,6 +1267,36 @@ pub unsafe extern "C" fn nphp_add_element(
             })
         };
         add_result.map_or_else(write_failure, |_| 0)
+    }
+}
+
+/// `[..., ...source]`: the source's elements in the array being made in
+/// `target_cell`, which is of the values of a call when `use_number` is odd;
+/// its half is how many elements are written after. 0, or the length of the message
+/// of why it fails.
+///
+/// # Safety
+/// The target is a cell with an array; the source has a value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_spread_array(
+    target_cell: *mut ValueCell,
+    source_cell: *const ValueCell,
+    use_number: u64,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let Some(array_value) = (*(target_cell as *mut ItemValue)).find_array_mut() else {
+            return 0;
+        };
+        let value_rules::ValueView::ArrayItems(source_view) = view_cell(source_cell) else {
+            return write_failure(OperationFailure::NotUnpacked(
+                value_rules::find_given_name(view_cell(source_cell)),
+                use_number & 1 != 0,
+            ));
+        };
+        array_value
+            .add_spread(source_view, (use_number >> 1) as usize)
+            .map_or_else(|array_failure| write_failure(array_failure.into()), |_| 0)
     }
 }
 

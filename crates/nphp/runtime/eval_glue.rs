@@ -1305,13 +1305,13 @@ fn handle_failure(instruction_failure: InstructionFailure) -> u64 {
             message_writer.write_char(char::from(OWN_LIMIT_KIND))?;
             message_writer.write_str(&error_message)
         }),
-        other_failure => {
-            let error_message = format!("{other_failure:?}");
-            write_message(|message_writer| {
-                message_writer.write_char(char::from(OWN_LIMIT_KIND))?;
-                message_writer.write_str(&error_message)
-            })
-        }
+        // One the cases above leave out: none is known. Its name is not
+        // printed, which would bring the code that prints every failure
+        // and everything inside one into each program with `eval`.
+        _ => write_message(|message_writer| {
+            message_writer.write_char(char::from(OWN_LIMIT_KIND))?;
+            message_writer.write_str("a failure of the code that arrived, of a kind with no message")
+        }),
     }
 }
 

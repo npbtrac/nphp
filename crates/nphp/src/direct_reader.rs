@@ -2467,6 +2467,7 @@ impl DirectReader<'_> {
                 first_name: None,
                 function_body: None,
                 is_called: true,
+                is_spread_called: false,
                 call_index: self.function_items.len(),
                 is_contested: true,
             });

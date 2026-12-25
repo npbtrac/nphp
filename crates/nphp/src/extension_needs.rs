@@ -10,8 +10,8 @@ use crate::extension_registry::{
 use crate::script_bytecode::{CodeInstruction, ValueOperand};
 use crate::script_program::{ScriptConstant, ScriptExpression};
 use crate::value_rules::{
-    CALLABLE_FUNCTION, CONSTANT_FUNCTION, DEFINE_FUNCTION, DEFINED_FUNCTION, EXISTS_FUNCTION,
-    INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
+    ARRAY_CALL_FUNCTION, CALLABLE_FUNCTION, CONSTANT_FUNCTION, DEFINE_FUNCTION, DEFINED_FUNCTION,
+    EXISTS_FUNCTION, INI_ALTER_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
     REGISTER_SHUTDOWN_FUNCTION, SET_HANDLER_FUNCTION, USER_CALL_FUNCTION,
 };
 use crate::value_types::TypeSet;
@@ -106,7 +106,7 @@ impl ExtensionNeeds {
                     self.note_function_name(name_bytes);
                 }
             }
-            ValueOperand::SlotValue(_) => self.finds_functions = true,
+            ValueOperand::SlotValue(_) => self.note_any_name(),
         }
     }
 
@@ -119,10 +119,16 @@ impl ExtensionNeeds {
         if let Some(function_index) = find_lower_function(&lower_name) {
             self.note_function(function_index);
         } else if crate::script_bytecode::find_named_own(&lower_name).is_some_and(finds_names) {
-            self.finds_functions = true;
-            self.finds_settings = true;
-            self.finds_constants = true;
+            self.note_any_name();
         }
+    }
+
+    /// A function nobody knows here: it may be one of nphp's own that
+    /// looks for a function, a setting or a constant.
+    fn note_any_name(&mut self) {
+        self.finds_functions = true;
+        self.finds_settings = true;
+        self.finds_constants = true;
     }
 
     /// A call of nphp's own function `own_number`, which may look for a
@@ -177,7 +183,7 @@ impl ExtensionNeeds {
                         });
                     }
                 }
-                (_, None) => self.finds_functions = true,
+                (_, None) => self.note_any_name(),
                 (_, Some(function_name)) => self.note_function_name(function_name),
             }
         }
@@ -197,6 +203,7 @@ fn finds_names(own_number: i64) -> bool {
         EXISTS_FUNCTION
             | CALLABLE_FUNCTION
             | USER_CALL_FUNCTION
+            | ARRAY_CALL_FUNCTION
             | SET_HANDLER_FUNCTION
             | REGISTER_SHUTDOWN_FUNCTION
             | INI_GET_FUNCTION

@@ -402,6 +402,9 @@ pub enum OperationFailure {
     NextKeyTaken,
     /// `++` or `--` on an array.
     ArrayStep(StepDirection),
+    /// `...<value>` of what is no array: the value as PHP names it, and
+    /// whether it is in a call.
+    NotUnpacked(&'static str, bool),
     /// A string that would take all strings past `MAX_TEXT_TOTAL`.
     TextTooLarge,
     /// PHP's fatal error for the memory limit (epic 16, story 5): the
@@ -424,9 +427,11 @@ impl OperationFailure {
             OperationFailure::UnsupportedOperands(..)
             | OperationFailure::UnsupportedArgument(..) => Some(ThrownClass::TypeError),
             OperationFailure::UnsupportedOffset
+            | OperationFailure::NotUnpacked(_, true)
             | OperationFailure::ArrayAsKey(_)
             | OperationFailure::ArrayStep(_) => Some(ThrownClass::TypeError),
             OperationFailure::ValueByReference(_)
+            | OperationFailure::NotUnpacked(_, false)
             | OperationFailure::EmptyOffsetText
             | OperationFailure::RefusedOffset(_)
             | OperationFailure::ScalarContainer
@@ -510,6 +515,10 @@ impl OperationFailure {
             }),
             OperationFailure::NextKeyTaken => message_writer.write_str(
                 "Cannot add element to the array as the next element is already occupied",
+            ),
+            OperationFailure::NotUnpacked(value_name, _) => write!(
+                message_writer,
+                "Only arrays and Traversables can be unpacked, {value_name} given"
             ),
             OperationFailure::ArrayStep(StepDirection::StepUp) => {
                 message_writer.write_str("Cannot increment array")
@@ -735,6 +744,9 @@ pub enum OffsetReadKind {
     /// With PHP's warnings, for a condition: an array gives what
     /// [`OffsetReadKind::PresentTest`] gives.
     ConditionTest = 3,
+    /// For `[$first] = <value>`: as [`OffsetReadKind::PlainRead`], but
+    /// only an array has elements.
+    ListRead = 4,
 }
 
 impl OffsetReadKind {
@@ -761,7 +773,8 @@ impl OffsetReadKind {
             0 => OffsetReadKind::PlainRead,
             1 => OffsetReadKind::FallbackCheck,
             2 => OffsetReadKind::PresentTest,
-            _ => OffsetReadKind::ConditionTest,
+            3 => OffsetReadKind::ConditionTest,
+            _ => OffsetReadKind::ListRead,
         }
     }
 
@@ -862,7 +875,12 @@ pub fn find_text_offset<'key>(
         }
         ValueView::FloatNumber(_) | ValueView::BooleanValue(_) | ValueView::NullValue => {
             match (read_kind, key_view) {
-                (OffsetReadKind::PlainRead | OffsetReadKind::ConditionTest, _) => {
+                (
+                    OffsetReadKind::PlainRead
+                    | OffsetReadKind::ConditionTest
+                    | OffsetReadKind::ListRead,
+                    _,
+                ) => {
                     notice_list.add_notice(ValueNotice::OffsetCast);
                 }
                 (OffsetReadKind::PresentTest, ValueView::FloatNumber(float_value)) => {
@@ -892,6 +910,15 @@ pub fn find_text_offset<'key>(
         offset_value,
         illegal_key,
     }))
+}
+
+/// What `[$first] = <value>` takes from a value that is no array: PHP's
+/// warning, unless it is `null`; what it gives is `null`.
+#[cold]
+pub fn warn_other_source(source_view: ValueView<'_>, notice_list: &NoticeList) {
+    if source_view != ValueView::NullValue {
+        notice_list.add_notice(ValueNotice::NoArraySource(find_type_name(source_view)));
+    }
 }
 
 /// What `<container>[<key>]` gives for a container that is not a string:
@@ -3181,6 +3208,13 @@ pub const NEXT_FUNCTION: i64 = -39;
 pub const PREVIOUS_FUNCTION: i64 = -40;
 pub const RESET_FUNCTION: i64 = -41;
 pub const END_FUNCTION: i64 = -42;
+pub const ARRAY_CALL_FUNCTION: i64 = -43;
+pub const LIST_ARGUMENTS_FUNCTION: i64 = -44;
+/// Not a function of PHP: `name(...$values)`, a call of the function whose
+/// number is the first value, with the elements of the second.
+pub const SPREAD_CALL: i64 = -45;
+/// `call_user_func_array(name, $values)`, as [`SPREAD_CALL`].
+pub const SPREAD_ARRAY_CALL: i64 = -46;
 
 /// What a function does with an array's own pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3283,7 +3317,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 40] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 42] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3324,6 +3358,8 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 40] = [
     ("prev", PREVIOUS_FUNCTION),
     ("reset", RESET_FUNCTION),
     ("end", END_FUNCTION),
+    ("call_user_func_array", ARRAY_CALL_FUNCTION),
+    ("func_get_args", LIST_ARGUMENTS_FUNCTION),
 ];
 
 /// A parameter of one of nphp's own functions, as PHP names it.
@@ -3474,6 +3510,14 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                         "error_levels",
                         OwnDefault::IntegerNumber(30719),
                     ),
+                ]
+            }
+        }
+        ARRAY_CALL_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("callback", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("args", OwnDefault::MustPass),
                 ]
             }
         }
@@ -3905,6 +3949,8 @@ pub enum FindKind {
     HandlerCheck = 4,
     /// `register_shutdown_function(name)`.
     ShutdownCheck = 5,
+    /// `call_user_func_array(name, $values)`.
+    ArrayCall = 6,
 }
 
 impl FindKind {
@@ -3919,6 +3965,7 @@ impl FindKind {
             FindKind::CallableCheck,
             FindKind::HandlerCheck,
             FindKind::ShutdownCheck,
+            FindKind::ArrayCall,
         ]
         .get(usize::from(kind_number))
         .copied()
@@ -4133,6 +4180,10 @@ impl FunctionFailure<'_> {
             FunctionFailure::MissingForm(form_text) => {
                 write!(message_writer, "{form_text} is not supported by nphp yet")
             }
+            FunctionFailure::NoFunctionContext(function_name @ "func_get_args") => write!(
+                message_writer,
+                "{function_name}() cannot be called from the global scope"
+            ),
             FunctionFailure::NoFunctionContext(function_name) => write!(
                 message_writer,
                 "{function_name}() {}",
@@ -4469,7 +4520,13 @@ pub fn find_named_function<'name>(
         (_, FindKind::VariableCall) => {
             return Err(FunctionFailure::NotCallable(find_type_name(name_view)));
         }
-        (_, FindKind::UserCall | FindKind::HandlerCheck | FindKind::ShutdownCheck) => {
+        (
+            _,
+            FindKind::UserCall
+            | FindKind::HandlerCheck
+            | FindKind::ShutdownCheck
+            | FindKind::ArrayCall,
+        ) => {
             return Err(FunctionFailure::NoCallback(find_kind));
         }
         (_, FindKind::CallableCheck) => return Ok(None),
@@ -4504,9 +4561,13 @@ pub fn find_named_function<'name>(
     }
     match (find_function(bare_name), find_kind) {
         (None, FindKind::VariableCall) => Err(FunctionFailure::UndefinedFunction(name_bytes)),
-        (None, FindKind::UserCall | FindKind::HandlerCheck | FindKind::ShutdownCheck) => {
-            Err(FunctionFailure::MissingCallback(name_bytes, find_kind))
-        }
+        (
+            None,
+            FindKind::UserCall
+            | FindKind::HandlerCheck
+            | FindKind::ShutdownCheck
+            | FindKind::ArrayCall,
+        ) => Err(FunctionFailure::MissingCallback(name_bytes, find_kind)),
         (None, _) => Ok(None),
         // It exists in PHP: a script that asks must not declare its own.
         (Some(MISSING_FUNCTION), FindKind::ExistsCheck | FindKind::CallableCheck) => {
@@ -4518,15 +4579,14 @@ pub fn find_named_function<'name>(
             FindKind::VariableCall
             | FindKind::UserCall
             | FindKind::HandlerCheck
-            | FindKind::ShutdownCheck,
-        ) if function_number == COUNT_ARGUMENTS_FUNCTION
-            || function_number == READ_ARGUMENT_FUNCTION =>
+            | FindKind::ShutdownCheck
+            | FindKind::ArrayCall,
+        ) if matches!(
+            function_number,
+            COUNT_ARGUMENTS_FUNCTION | READ_ARGUMENT_FUNCTION | LIST_ARGUMENTS_FUNCTION
+        ) =>
         {
-            let function_name = if function_number == COUNT_ARGUMENTS_FUNCTION {
-                "func_num_args"
-            } else {
-                "func_get_arg"
-            };
+            let function_name = find_own_name(function_number).unwrap_or("?");
             Err(if find_kind == FindKind::VariableCall {
                 FunctionFailure::DynamicCall(function_name)
             } else {
@@ -4571,6 +4631,9 @@ fn write_callback_start(find_kind: FindKind, message_writer: &mut impl Write) ->
         }
         FindKind::ShutdownCheck => {
             "register_shutdown_function(): Argument #1 ($callback) must be a valid callback, "
+        }
+        FindKind::ArrayCall => {
+            "call_user_func_array(): Argument #1 ($callback) must be a valid callback, "
         }
         _ => USER_CALLBACK_START,
     })
@@ -4813,6 +4876,16 @@ pub fn check_own_count(
             "exactly 1 argument",
             argument_count,
         )),
+        ARRAY_CALL_FUNCTION if argument_count != 2 => Err(FunctionFailure::WrongCount(
+            "call_user_func_array",
+            "exactly 2 arguments",
+            argument_count,
+        )),
+        LIST_ARGUMENTS_FUNCTION if argument_count != 0 => Err(FunctionFailure::WrongCount(
+            "func_get_args",
+            "exactly 0 arguments",
+            argument_count,
+        )),
         RAND_FUNCTION if argument_count == 0 => {
             Err(FunctionFailure::MissingForm("rand() with no values"))
         }
@@ -4983,6 +5056,31 @@ pub fn check_own_count(
         _ => Ok(()),
     }
 }
+
+/// Why the values of a call can't be the elements of `values_view`: it is
+/// no array. `is_array_call`: they are the second value of
+/// `call_user_func_array`.
+#[cold]
+pub fn refuse_call_values(values_view: ValueView<'_>, is_array_call: bool) -> OperationFailure {
+    let value_name = find_given_name(values_view);
+    if !is_array_call {
+        return OperationFailure::NotUnpacked(value_name, true);
+    }
+    OperationFailure::UnsupportedArgument(
+        ArgumentSpot {
+            function_name: "call_user_func_array",
+            argument_number: 2,
+            parameter_name: "args",
+        },
+        "array",
+        value_name,
+    )
+}
+
+/// The failure of a call with an element that has a string key: PHP gives
+/// it to the parameter of that name (epic 19, story 1).
+pub const NAMED_ARGUMENT_FAILURE: FunctionFailure<'static> =
+    FunctionFailure::MissingForm("an argument given by its name (a string key)");
 
 /// `func_get_arg(position)`: the position, a whole number below
 /// `argument_count`.

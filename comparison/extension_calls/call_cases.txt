@@ -1078,3 +1078,209 @@ Stack trace:
 #2 {main}
   thrown in [no active file] on line 0
 
+##### lists of values
+<?php
+function show($v) { if (twin_is_scalar($v)) { echo $v; return; } echo "["; foreach ($v as $k => $w) { echo $k, "="; show($w); echo " "; } echo "]"; }
+function gather(...$rest) { return twin_merge(...$rest); }
+function forward($f, ...$rest) { return $f(...$rest); }
+function forward_all() { $all = func_get_args(); return twin_merge(...$all); }
+$l = ["ab", 5]; $n = "twin_pad"; $c = "call_user_func_array"; $u = "call_user_func";
+echo twin_pad(...$l), "|", twin_pad("q", ...[3, "-"]), "|", $n(...$l, ...["*"]), "|", twin_pad(...[7 => "z", 2 => 3]), "|\n";
+echo call_user_func_array("twin_pad", $l), "|", call_user_func_array($n, $l), "|", $c("twin_pad", $l), "|", $c($n, ["ab", "4"]), "|\n";
+echo call_user_func("twin_pad", ...$l), "|", call_user_func(...["twin_pad", "ab", 4]), "|", $u(...["twin_pad", ...$l]), "|\n";
+echo $c("call_user_func", ["twin_pad", "ab", 4]), "|", $u("call_user_func_array", "twin_pad", $l), "|\n";
+echo call_user_func_array(callback: "twin_pad", args: $l), "|", call_user_func_array("twin_pad", args: $l), "|\n";
+echo twin_pad(...["a", 3.7]), "|", $c("twin_pad", [null, 3]), "|\n";
+show(gather([1, 2], ["k" => 3], [4])); show(gather()); show(forward("twin_merge", [1], [2]));
+show(forward_all([1], [2, 3])); show(twin_merge(...[], ...[[1], [2]])); echo "\n";
+show(twin_map("gather", [[1], [2]], [[3], [4]])); show(twin_map("call_user_func_array", ["twin_abs"], [[-4]])); echo "\n";
+eval('$l = ["ab", 4]; $c = "call_user_func_array"; $n = "twin_pad"; echo twin_pad(...$l), "|", $n(...$l), "|", $c($n, $l), "|", call_user_func_array($n, $l), "|", call_user_func($n, ...$l), "|"; show(gather([1], [2]));');
+--- answer 0
+ab   |q--|ab***|z  |
+ab   |ab   |ab   |ab  |
+ab   |ab  |ab   |
+ab  |ab   |
+ab   |ab   |
+
+Deprecated: Implicit conversion from float 3.7 to int loses precision in ROOT/main.php on line 12
+a  |
+Deprecated: str_pad(): Passing null to parameter #1 ($string) of type string is deprecated in ROOT/main.php on line 12
+   |
+[0=1 1=2 k=3 2=4 ][][0=1 1=2 ][0=1 1=2 2=3 ][0=1 1=2 ]
+[0=[0=1 1=3 ] 1=[0=2 1=4 ] ][0=4 ]
+ab  |ab  |ab  |ab  |ab  |[0=1 1=2 ]
+##### lists of values, strict
+<?php
+declare(strict_types=1);
+$l = ["ab", "4"]; $c = "call_user_func_array"; $u = "call_user_func";
+echo $c("twin_pad", $l), "|", $u("twin_pad", ...$l), "|", call_user_func("twin_pad", ...$l), "|", call_user_func(...["twin_pad", ...$l]), "|";
+echo call_user_func_array(callback: "twin_pad", args: $l), "|\n";
+echo call_user_func_array("twin_pad", $l);
+--- answer 255
+ab  |ab  |ab  |ab  |ab  |
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #2 ($length) must be of type int, string given in ROOT/main.php:6
+Stack trace:
+#0 ROOT/main.php(6): str_pad('ab', '4')
+#1 {main}
+  thrown in ROOT/main.php on line 6
+
+##### too few in a list
+<?php
+echo twin_pad(...["ab"]);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at least 2 arguments, 1 given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad('ab')
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### too few from call_user_func_array
+<?php
+echo call_user_func_array("twin_pad", []);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at least 2 arguments, 0 given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad()
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### too few from call_user_func_array by its name
+<?php
+$c = "call_user_func_array"; echo $c("twin_pad", ["ab"]);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at least 2 arguments, 1 given in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: str_pad('ab')
+#1 ROOT/main.php(2): call_user_func_array('str_pad', Array)
+#2 {main}
+  thrown in ROOT/main.php on line 2
+
+##### too many in a list
+<?php
+function f($l) { return twin_pad("ab", 5, ...$l); }
+echo f(["*", 2, 9]);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at most 4 arguments, 5 given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): str_pad('ab', 5, '*', 2, 9)
+#1 ROOT/main.php(3): f(Array)
+#2 {main}
+  thrown in ROOT/main.php on line 2
+
+##### too many from call_user_func_array by its name
+<?php
+$c = "call_user_func_array"; function f($c) { return $c("twin_pad", ["ab", 5, "*", 2, 9]); }
+echo f($c);
+--- answer 255
+
+Fatal error: Uncaught ArgumentCountError: str_pad() expects at most 4 arguments, 5 given in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: str_pad('ab', 5, '*', 2, 9)
+#1 ROOT/main.php(2): call_user_func_array('str_pad', Array)
+#2 ROOT/main.php(3): f('call_user_func_...')
+#3 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a wrong value in a list, call_user_func
+<?php
+$l = ["ab", "x"]; echo call_user_func("twin_pad", ...$l);
+--- answer 255
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #2 ($length) must be of type int, string given in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: str_pad('ab', 'x')
+#1 ROOT/main.php(2): call_user_func('str_pad', 'ab', 'x')
+#2 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a wrong value in a list, call_user_func by its name
+<?php
+$l = ["twin_pad", "ab", "x"]; $u = "call_user_func"; echo $u(...$l);
+--- answer 255
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #2 ($length) must be of type int, string given in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: str_pad('ab', 'x')
+#1 ROOT/main.php(2): call_user_func('str_pad', 'ab', 'x')
+#2 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a wrong value from call_user_func_array in eval
+<?php
+eval('$c = "call_user_func_array"; echo $c("twin_pad", [[], 5]);');
+--- answer 255
+
+Fatal error: Uncaught TypeError: str_pad(): Argument #1 ($string) must be of type string, array given in ROOT/main.php(2) : eval()'d code:1
+Stack trace:
+#0 [internal function]: str_pad(Array, 5)
+#1 ROOT/main.php(2) : eval()'d code(1): call_user_func_array('str_pad', Array)
+#2 ROOT/main.php(2): eval()
+#3 {main}
+  thrown in ROOT/main.php(2) : eval()'d code on line 1
+
+##### a wrong value from a function's own values
+<?php
+function f(...$rest) { return twin_merge(...$rest); }
+echo f([1], 2);
+--- answer 255
+
+Fatal error: Uncaught TypeError: array_merge(): Argument #2 must be of type array, int given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): array_merge(Array, 2)
+#1 ROOT/main.php(3): f(Array, 2)
+#2 {main}
+  thrown in ROOT/main.php on line 2
+
+##### a callback called with a list
+<?php
+$c = "call_user_func_array"; function typed(int $x) { return $x; }
+echo $c("twin_map", ["typed", [1, [2]]]);
+--- answer 255
+
+Fatal error: Uncaught TypeError: typed(): Argument #1 ($x) must be of type int, array given in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: typed(Array)
+#1 [internal function]: array_map('typed', Array)
+#2 ROOT/main.php(3): call_user_func_array('array_map', Array)
+#3 {main}
+  thrown in ROOT/main.php on line 2
+
+##### call_user_func_array as a callback
+<?php
+echo twin_map("call_user_func_array", ["twin_abs"], [["x"]]);
+--- answer 255
+
+Fatal error: Uncaught TypeError: abs(): Argument #1 ($num) must be of type int|float, string given in ROOT/main.php:2
+Stack trace:
+#0 [internal function]: abs('x')
+#1 [internal function]: call_user_func_array('abs', Array)
+#2 ROOT/main.php(2): array_map('call_user_func_...', Array, Array)
+#3 {main}
+  thrown in ROOT/main.php on line 2
+
+##### no list
+<?php
+$c = "call_user_func_array"; echo $c("twin_pad", "x");
+--- answer 255
+
+Fatal error: Uncaught TypeError: call_user_func_array(): Argument #2 ($args) must be of type array, string given in ROOT/main.php:2
+Stack trace:
+#0 ROOT/main.php(2): call_user_func_array('str_pad', 'x')
+#1 {main}
+  thrown in ROOT/main.php on line 2
+
+##### no list after three dots
+<?php
+echo twin_pad(...5);
+--- answer 255
+
+Fatal error: Uncaught TypeError: Only arrays and Traversables can be unpacked, int given in ROOT/main.php:2
+Stack trace:
+#0 {main}
+  thrown in ROOT/main.php on line 2
+

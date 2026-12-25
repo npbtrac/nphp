@@ -1,10 +1,10 @@
-Missing in nphp: 639 functions, 173 classes, 550 constants, 11 settings
+Missing in nphp: 638 functions, 173 classes, 550 constants, 11 settings
 Core:
   function class_alias: 23 files, first vendor/laravel/framework/src/Illuminate/Foundation/AliasLoader.php:74
   function class_exists: 230 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:249
   function debug_backtrace: 25 files, first vendor/guzzlehttp/psr7/src/ErrorScope.php:72
   function enum_exists: 5 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Concerns/HasAttributes.php:1912
-  function func_get_args: 112 files, first vendor/laravel/framework/src/Illuminate/Auth/Access/Gate.php:127
+  function extension_loaded: 74 files, first config/database.php:62
   function gc_collect_cycles: 1 file, first vendor/laravel/framework/src/Illuminate/Support/Benchmark.php:22
   function gc_disable: 1 file, first vendor/symfony/var-dumper/Cloner/AbstractCloner.php:323
   function gc_enable: 1 file, first vendor/symfony/var-dumper/Cloner/AbstractCloner.php:329
@@ -169,7 +169,6 @@ standard:
   function basename: 36 files, first vendor/guzzlehttp/psr7/src/MultipartStream.php:195
   function bin2hex: 45 files, first vendor/brick/math/src/BigInteger.php:235
   function bindec: 2 files, first vendor/nikic/php-parser/lib/PhpParser/Node/Scalar/Float_.php:59
-  function call_user_func_array: 9 files, first vendor/laravel/framework/src/Illuminate/Collections/Traits/EnumeratesValues.php:899
   function ceil: 25 files, first vendor/guzzlehttp/guzzle/src/Handler/DeadlineSourceStream.php:79
   function chdir: 3 files, first vendor/psy/psysh/bin/psysh:50
   function chgrp: 2 files, first vendor/psy/psysh/src/Readline/Hoa/FileGeneric.php:314

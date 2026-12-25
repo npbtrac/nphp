@@ -241,6 +241,13 @@ const _: () = assert!(CALLBACK_DEPTH_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_
 pub const EVAL_SPOT_FIELD: u32 = CALLBACK_DEPTH_FIELD + 8;
 pub const EVAL_SPOT_ADDRESS: u64 = DATA_ADDRESS + EVAL_SPOT_FIELD as u64;
 const _: () = assert!(EVAL_SPOT_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The call that calls a function of an extension with [`USER_CALL_FLAG`]
+/// (`UserCall` in `runtime/value_cells.rs`): right only until something
+/// else is called, so the extension's piece reads it first.
+pub const USER_CALL_FIELD: u32 = EVAL_SPOT_FIELD + 8;
+#[allow(dead_code)]
+pub const USER_CALL_ADDRESS: u64 = DATA_ADDRESS + USER_CALL_FIELD as u64;
+const _: () = assert!(USER_CALL_FIELD + 24 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
@@ -342,8 +349,8 @@ pub const CALL_TRACE_SIZE: u32 = 48;
 pub const EXTENSION_NAME_INDEX: u32 = u32::MAX;
 
 /// With the count of a call's values that an extension's piece gets:
-/// `call_user_func`, found by its name, makes the call. The function's
-/// name is in the cell before the first value's.
+/// `call_user_func` or `call_user_func_array`, found by its name, makes the
+/// call: [`USER_CALL_FIELD`] says which, and with what.
 pub const USER_CALL_FLAG: u64 = 1 << 33;
 /// In a function table (`runtime/function_names.rs`), the line a function
 /// of an extension is declared at: it has no place in the script. Its

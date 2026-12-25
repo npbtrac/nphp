@@ -60,13 +60,14 @@ use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{NameMap, ScriptConstant, ScriptProgram};
 use crate::script_reader::is_php_function;
 use crate::value_rules::{
-    ArithmeticOperator, CONSTANT_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind, ComparisonOperator,
-    DEFINED_FUNCTION, ERROR_REPORTING_FUNCTION, FindKind, FunctionFailure, GET_HANDLER_FUNCTION,
-    GIVEN_VALUE, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION, NumberValue,
-    OffsetReadKind, PARSE_QUANTITY_FUNCTION, PointerUse, RAND_FUNCTION, READ_ARGUMENT_FUNCTION,
-    RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION,
-    TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView,
-    find_own_name, format_value, is_text_operation, read_plain_number, write_missing_argument,
+    ARRAY_CALL_FUNCTION, ArithmeticOperator, CONSTANT_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind,
+    ComparisonOperator, DEFINED_FUNCTION, ERROR_REPORTING_FUNCTION, FindKind, FunctionFailure,
+    GET_HANDLER_FUNCTION, GIVEN_VALUE, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
+    LIST_ARGUMENTS_FUNCTION, NumberValue, OffsetReadKind, PARSE_QUANTITY_FUNCTION, PointerUse,
+    RAND_FUNCTION, READ_ARGUMENT_FUNCTION, RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION,
+    StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
+    USER_ERROR_FUNCTION, ValueBuffer, ValueView, find_own_name, format_value, is_text_operation,
+    read_plain_number, write_missing_argument,
 };
 use crate::value_types::{CallRule, RefusedValue, StrictRule, TypeSet, write_type_refusal};
 use crate::whole_loops::{
@@ -116,25 +117,25 @@ use native_runtime_symbols::{
     NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS,
     NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS,
     NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
-    NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_MARK_USER_CALL_ADDRESS,
-    NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS,
-    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
-    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
-    NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
-    NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS,
-    NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS,
-    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS,
-    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
-    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
-    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS,
-    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
-    NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS,
-    NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME,
-    NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_TURNS_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
-    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
-    NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
-    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_LIST_ARGUMENTS_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
+    NPHP_MARK_USER_CALL_ADDRESS, NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS,
+    NPHP_PLACE_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
+    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS,
+    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
+    NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS,
+    NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS,
+    NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
+    NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS,
+    NPHP_REPLACE_TEXT_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
+    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS,
+    NPHP_SPREAD_ARRAY_ADDRESS, NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
+    NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
+    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS, NPHP_VALUES_END_EVAL_RUNTIME,
+    NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS,
+    NPHP_WALK_TURNS_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_CHANGED_COPY_ADDRESS, NPHP_WRITE_CHANGED_NUMBER_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The most values past a function's parameters its frame keeps.
@@ -381,7 +382,12 @@ fn find_own_callee(instruction_items: &[CodeInstruction], call_index: usize) -> 
     (find_own_name(function_number).is_some()
         && !matches!(
             function_number,
-            RAND_FUNCTION | USER_CALL_FUNCTION | COUNT_ARGUMENTS_FUNCTION | READ_ARGUMENT_FUNCTION
+            RAND_FUNCTION
+                | USER_CALL_FUNCTION
+                | ARRAY_CALL_FUNCTION
+                | COUNT_ARGUMENTS_FUNCTION
+                | READ_ARGUMENT_FUNCTION
+                | LIST_ARGUMENTS_FUNCTION
         ))
     .then_some(function_number)
 }
@@ -770,6 +776,9 @@ const ROOT_BUFFER_FIELD: u32 = PARAMS_BUFFER_FIELD + PARAMS_BUFFER_SIZE;
 const SLOTS_FIELD: u32 = ROOT_BUFFER_FIELD + ROOT_BUFFER_SIZE;
 
 /// Linux's system call numbers and error numbers.
+/// What a program says when Linux refuses to run the code of an extension
+/// it only now uses.
+const OPENING_FAILURE: &[u8] = b"nphp: cannot make the code of an extension ready to run\n";
 const WRITE_SYSCALL: i64 = 1;
 const SIGACTION_SYSCALL: i64 = 13;
 const EXIT_GROUP_SYSCALL: i64 = 231;
@@ -964,6 +973,7 @@ pub fn compile_native_program(
         ),
         extension_table_offset: 0,
         late_ask_items: Vec::new(),
+        opening_failure_offset: None,
         static_text_map: HashMap::new(),
         place_table: create_place_table(&bytecode_program.place_path_items, site_root),
         start_settings: create_start_fields(start_settings),
@@ -1344,6 +1354,8 @@ struct NativeCompiler<'program> {
     /// the routine that opens it and asks it ([`Self::emit_late_asks`]), and
     /// where the table has its address.
     late_ask_items: Vec<(CodeLabel, u32)>,
+    /// Where [`OPENING_FAILURE`] is in the constant data, once it is.
+    opening_failure_offset: Option<u32>,
     /// Whether each call by name keeps whose rules it follows
     /// ([`Self::emit_call_rule`]).
     keeps_call_rule: bool,
@@ -3921,6 +3933,30 @@ impl NativeCompiler<'_> {
                 self.emit_moved_release(source_operand, is_moved);
                 self.end_general_way(general_label);
             }
+            CodeInstruction::SpreadArray {
+                target_slot,
+                source_operand,
+                later_count,
+                is_call,
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    source_operand,
+                    block_index,
+                    0,
+                );
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(
+                    RDI_REGISTER,
+                    find_cell_field(self.slot_base, target_slot),
+                );
+                assembler.emit_load_constant(
+                    RDX_REGISTER,
+                    i64::from(later_count) << 1 | i64::from(is_call),
+                );
+                self.emit_offset_call(NPHP_SPREAD_ARRAY_ADDRESS, block_index, instruction_line);
+            }
             CodeInstruction::SetPlace {
                 target_slot,
                 source_operand,
@@ -4628,6 +4664,32 @@ impl NativeCompiler<'_> {
                 self.code_assembler
                     .emit_load_memory(RAX_REGISTER, find_cell_field(self.slot_base, count_slot));
                 self.emit_store_slot(target_slot, RAX_REGISTER);
+            }
+            CodeInstruction::ListArguments {
+                target_slot,
+                frame_index,
+                first_position,
+            } => {
+                let frame_layout = &bytecode_program.frame_items[frame_index as usize];
+                let (Some(count_slot), Some(function_index)) =
+                    (frame_layout.argument_list_slot, frame_layout.function_index)
+                else {
+                    self.emit_context_failure(block_index, ("func_get_args", ""), instruction_line);
+                    return;
+                };
+                let parameter_count = bytecode_program
+                    .find_parameter_count(self.script_program, function_index as u32);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(
+                    RDI_REGISTER,
+                    find_cell_field(self.slot_base, target_slot),
+                );
+                assembler.emit_load_constant(RSI_REGISTER, i64::from(first_position));
+                assembler.emit_load_effective(RDX_REGISTER, find_cell_field(self.slot_base, 0));
+                assembler.emit_load_constant(RCX_REGISTER, i64::from(parameter_count));
+                assembler.emit_load_extended_constant(0, count_slot);
+                self.emit_names_routine(NPHP_LIST_ARGUMENTS_ADDRESS);
+                self.emit_names_check(block_index, instruction_line);
             }
             CodeInstruction::ReadArgument {
                 target_slot,
@@ -5636,10 +5698,20 @@ impl NativeCompiler<'_> {
 
     /// Makes the code of an extension's piece one that can be run, the first
     /// time something of it is used: every register but r11 stays as it is.
-    /// Linux refuses only when it has no memory left for its own records;
-    /// the program ends then.
+    /// Linux refuses when it has no memory left for its own records, or
+    /// where a rule of the machine forbids it: the program says so and ends
+    /// then.
     fn emit_piece_opening(&mut self, compiled_piece: &CompiledPiece, open_address: u32) {
         let (_, piece_code) = compiled_piece.split_parts();
+        let report_label = self.find_label(self.runtime_labels.report_message);
+        let message_offset = match self.opening_failure_offset {
+            Some(message_offset) => message_offset,
+            None => {
+                let message_offset = self.add_constant(OPENING_FAILURE);
+                self.opening_failure_offset = Some(message_offset);
+                message_offset
+            }
+        };
         let assembler = &mut self.code_assembler;
         let open_label = assembler.create_label();
         let done_label = assembler.create_label();
@@ -5656,9 +5728,11 @@ impl NativeCompiler<'_> {
         assembler.emit_syscall();
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(EQUAL_CONDITION, open_label);
-        assembler.emit_load_constant(RDI_REGISTER, FAILURE_EXIT_CODE);
-        assembler.emit_load_constant(RAX_REGISTER, EXIT_GROUP_SYSCALL);
-        assembler.emit_syscall();
+        // The runtime may have called this, with its own rbx.
+        assembler.emit_load_constant(RBX_REGISTER, DATA_ADDRESS as i64);
+        assembler.emit_load_address(RSI_REGISTER, message_offset);
+        assembler.emit_load_constant(RDX_REGISTER, OPENING_FAILURE.len() as i64);
+        assembler.emit_jump(report_label);
         assembler.place_label(open_label);
         assembler.emit_bytes(&[0xC6, 0x04, 0x25]); // mov byte [address], 1
         assembler.emit_bytes(&open_address.to_le_bytes());
@@ -11276,6 +11350,7 @@ fn list_read_slots(
         | CodeInstruction::SilenceStart { .. }
         | CodeInstruction::LoadPlacePath { .. }
         | CodeInstruction::RefuseReference { .. }
+        | CodeInstruction::ListArguments { .. }
         | CodeInstruction::CountArguments { .. } => (None, None, None),
         // The array a `foreach` goes over, and the place it is at.
         CodeInstruction::WalkNext { list_slot, .. } => {
@@ -11418,6 +11493,11 @@ fn list_read_slots(
             key_operand.and_then(find_slot),
         ),
         CodeInstruction::SetPlace {
+            target_slot,
+            source_operand,
+            ..
+        }
+        | CodeInstruction::SpreadArray {
             target_slot,
             source_operand,
             ..

@@ -29,12 +29,12 @@ use crate::php_messages::{ThrownClass, write_call_frame};
 use crate::program_settings::read_config_entry;
 use crate::text_heap::{TextBlock, find_text_bytes};
 use crate::value_cells::{
-    BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, USER_CALL_MARK, ValueCell, allocate_uncounted, append_frame_text, split_marked_frames,
+    BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, STOP_PLACE_MARK, USER_CALL_MARK, UserCall, ValueCell, allocate_uncounted, append_frame_text, split_marked_frames,
     find_stop_kind, keep_message as keep_program_message, release_uncounted, view_cell, write_failure, write_message, write_stop, MessageWriter,
 };
 use crate::value_types::CallRule;
 use crate::value_rules::{
-    EVAL_FUNCTION_BASE, FindKind, MAX_CALLBACK_DEPTH, STACK_LIMIT_MESSAGE, USER_CALLBACK_START, ValueView,
+    ARRAY_CALL_FUNCTION, EVAL_FUNCTION_BASE, FindKind, MAX_CALLBACK_DEPTH, STACK_LIMIT_MESSAGE, USER_CALLBACK_START, ValueView,
     check_exhausted_message,
 };
 
@@ -513,17 +513,12 @@ fn mark_internal_call(host_call: &HostCall<'_>, message_length: u64, is_internal
         | HAS_FRAMES_FLAG
 }
 
-/// What a call that `call_user_func` made gives: with its frame when it
-/// failed. `first_cell` is the first of the `value_count` values, after
-/// the function's name.
+/// What a call that `call_user_func` or `call_user_func_array` made gives:
+/// with its frame when it failed.
 ///
 /// # Safety
-/// The cells hold the values of the call of `call_user_func`.
-pub unsafe fn add_user_call(
-    given_value: RawValue,
-    first_cell: *const ItemValue,
-    value_count: usize,
-) -> RawValue {
+/// The cells of `user_call` hold the values of that call.
+pub unsafe fn add_user_call(given_value: RawValue, user_call: UserCall) -> RawValue {
     // Safety: a call gives both words.
     let (message_length, value_tag) =
         unsafe { (given_value.0.assume_init(), given_value.1.assume_init()) };
@@ -532,9 +527,14 @@ pub unsafe fn add_user_call(
     }
     create_failed_value(add_outer_frame(message_length, true, &|message_writer| {
         // Safety: the caller's promise.
-        let user_views = (0..=value_count)
-            .map(|cell_index| unsafe { view_cell(first_cell.sub(1).add(cell_index) as *const ValueCell) });
-        write_call_frame(b"call_user_func", user_views, message_writer)
+        let user_views = (0..user_call.value_count as usize)
+            .map(|cell_index| unsafe { view_cell(user_call.first_cell.add(cell_index) as *const ValueCell) });
+        let own_name: &[u8] = if user_call.function_number == ARRAY_CALL_FUNCTION {
+            b"call_user_func_array"
+        } else {
+            b"call_user_func"
+        };
+        write_call_frame(own_name, user_views, message_writer)
     }))
 }
 

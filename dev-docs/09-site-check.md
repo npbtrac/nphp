@@ -11,7 +11,7 @@ nphp check /var/www/site --format json
 ```
 
 ```
-Missing in nphp: 492 functions, 53 classes, 181 constants, 2 settings
+Missing in nphp: 490 functions, 53 classes, 181 constants, 2 settings
 ...
 mbstring:
   function mb_check_encoding: 4 files, first wp-includes/PHPMailer/PHPMailer.php:1624

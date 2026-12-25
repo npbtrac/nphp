@@ -145,11 +145,11 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 18, story 4, with epic 19, stories 1, 2 and 6 (2026-12-24):
+After epic 18, story 5, with epic 19, stories 1, 2 and 6 (2026-12-24):
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 118 | 148 | 5021 | 140 |
+| `Zend/tests` | 5427 | 5287 | 120 | 167 | 5000 | 140 |
 | `tests` | 895 | 757 | 75 | 13 | 669 | 138 |
 | `ext/standard/tests` | 3900 | 3208 | 3 | 7 | 3198 | 692 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
@@ -160,8 +160,8 @@ After epic 18, story 4, with epic 19, stories 1, 2 and 6 (2026-12-24):
 | `ext/hash/tests` | 85 | 82 | 0 | 0 | 82 | 3 |
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
-| `ext/opcache/tests` | 998 | 952 | 18 | 1 | 933 | 46 |
-| **All** | 14029 | 12967 | 214 | 171 | 12582 | 1062 |
+| `ext/opcache/tests` | 998 | 952 | 19 | 1 | 932 | 46 |
+| **All** | 14029 | 12967 | 217 | 190 | 12560 | 1062 |
 
 `ext/ctype/tests` (epic 34, story 1, only to show that an extension's tests
 run; not in the table's sum): 49 tests, PHP passes 48, nphp refuses all
