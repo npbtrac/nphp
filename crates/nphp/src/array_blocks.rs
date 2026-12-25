@@ -20,10 +20,16 @@ use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use crate::array_items::{
     ItemValue, KEPT_BLOCK_COUNT, KeyText, allocate_bytes, find_hash_seed, find_number_hints,
-    find_recent_places, read_kept_block, release_bytes, resize_bytes, swap_kept_block,
+    find_recent_places, forget_last_miss, read_kept_block, read_miss_numbers, release_bytes,
+    resize_bytes, swap_kept_block, write_miss_numbers,
 };
+use crate::key_texts::pack_key_bytes;
+#[cfg(not(nphp_runtime))]
+use crate::key_texts::{MOST_PACKED_KEY, join_key_word};
 use crate::name_hasher::NameHasher;
-use crate::value_rules::{NumberValue, PointerUse, ValueView, is_same_bytes};
+#[cfg(not(nphp_runtime))]
+use crate::script_value::TextValue;
+use crate::value_rules::{NumberValue, PointerUse, ValueView};
 
 /// The use count of an array that is never freed: the empty one, and
 /// those written in the script of a compiled program.
@@ -286,10 +292,9 @@ impl PartialEq for ArrayValue {
 }
 
 /// Whether a key is these bytes, for one that is not that very string.
-#[cold]
-#[inline(never)]
+#[inline(always)]
 fn is_same_key(key_text: &KeyText, key_bytes: &[u8]) -> bool {
-    is_same_bytes(key_text.find_bytes(), key_bytes)
+    key_text.is_same_key(pack_key_bytes(key_bytes), key_bytes)
 }
 
 fn is_same_written(left_item: &ItemValue, right_item: &ItemValue) -> bool {
@@ -349,6 +354,21 @@ fn read_text_word(key_bytes: &[u8]) -> u64 {
     key_word ^ (key_length as u64) << 56
 }
 
+/// The last string key a large table was searched for and does not have:
+/// the script that asks `isset`, `empty` and `??` for one key, or that
+/// takes an element out and writes it again, asks for the key it asked
+/// for before. Four numbers, all of what the search needs to say so again
+/// with nothing of the table read and nothing hashed: the table's
+/// address with the key's length above it, the key ([`SearchedKey::read_exact`]),
+/// and what [`MissedKey`] has. Forgotten ([`forget_last_miss`]) when the
+/// index of any table changes and when any table's memory is given back,
+/// so it is never of a table that has the key since.
+pub type LastMiss = [u64; 4];
+
+/// Where the length is in the first number of a [`LastMiss`]: no address
+/// is that large.
+const MISS_LENGTH_SHIFT: u32 = 56;
+
 /// A string key a table is searched for: its bytes, or a string the
 /// caller holds ([`HeldKey`]), of which less is read.
 pub trait SearchedKey: Copy {
@@ -358,23 +378,65 @@ pub trait SearchedKey: Copy {
     fn hash_key(self, hash_seed: (u64, u64)) -> u32;
     /// Whether the string of a table's key has the same bytes.
     fn is_held_key(self, held_text: &KeyText) -> bool;
+    /// The key as two numbers that no other key of its length has, and
+    /// its length; `None` for one of more than 16 bytes.
+    fn read_exact(self) -> Option<([u64; 2], usize)>;
 }
 
-impl SearchedKey for &[u8] {
+/// The bytes of a string, no whole number, looked for as a key.
+#[derive(Clone, Copy)]
+pub struct ByteKey<'text> {
+    key_bytes: &'text [u8],
+    /// The key as a table keeps it, 0 for one that is not packed
+    /// ([`pack_key_bytes`]).
+    packed_word: u64,
+}
+
+impl<'text> ByteKey<'text> {
+    #[inline(always)]
+    pub fn create_key(key_bytes: &'text [u8]) -> ByteKey<'text> {
+        ByteKey {
+            key_bytes,
+            packed_word: pack_key_bytes(key_bytes),
+        }
+    }
+}
+
+impl SearchedKey for ByteKey<'_> {
     #[inline(always)]
     fn read_word(self) -> u64 {
-        read_text_word(self)
+        read_text_word(self.key_bytes)
     }
 
     #[inline(always)]
     fn hash_key(self, hash_seed: (u64, u64)) -> u32 {
-        hash_array_key(hash_seed, ArrayKey::TextKey(self))
+        hash_array_key(hash_seed, ArrayKey::TextKey(self.key_bytes))
     }
 
     #[inline(always)]
     fn is_held_key(self, held_text: &KeyText) -> bool {
-        let held_bytes = held_text.find_bytes();
-        core::ptr::eq(held_bytes, self) || is_same_bytes(held_bytes, self)
+        held_text.is_same_key(self.packed_word, self.key_bytes)
+    }
+
+    #[inline(always)]
+    fn read_exact(self) -> Option<([u64; 2], usize)> {
+        let key_length = self.key_bytes.len();
+        if self.packed_word != 0 {
+            return Some(([self.packed_word, 0], key_length));
+        }
+        match (
+            self.key_bytes.first_chunk::<8>(),
+            self.key_bytes.last_chunk::<8>(),
+        ) {
+            (Some(first_bytes), Some(last_bytes)) if key_length <= 16 => Some((
+                [
+                    u64::from_le_bytes(*first_bytes),
+                    u64::from_le_bytes(*last_bytes),
+                ],
+                key_length,
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -386,7 +448,7 @@ impl SearchedKey for &[u8] {
 #[cfg(not(nphp_runtime))]
 #[derive(Clone, Copy)]
 pub struct HeldKey<'text> {
-    key_text: &'text KeyText,
+    key_text: &'text TextValue,
     packed_bytes: u128,
     key_length: usize,
 }
@@ -396,7 +458,7 @@ impl<'text> HeldKey<'text> {
     /// `None` for a longer string, and for one that starts as a whole
     /// number does.
     #[inline(always)]
-    pub fn create_key(key_text: &'text KeyText) -> Option<HeldKey<'text>> {
+    pub fn create_key(key_text: &'text TextValue) -> Option<HeldKey<'text>> {
         let (packed_bytes, key_length) = key_text.read_packed()?;
         (packed_bytes as u8 > b'9').then_some(HeldKey {
             key_text,
@@ -433,7 +495,29 @@ impl SearchedKey for HeldKey<'_> {
 
     #[inline(always)]
     fn is_held_key(self, held_text: &KeyText) -> bool {
-        held_text.is_same_text(self.key_text)
+        if self.key_length <= MOST_PACKED_KEY {
+            return held_text.read_word()
+                == join_key_word(self.packed_bytes as u64, self.key_length);
+        }
+        held_text
+            .find_block()
+            .is_some_and(|held_text| held_text.is_same_text(self.key_text))
+    }
+
+    #[inline(always)]
+    fn read_exact(self) -> Option<([u64; 2], usize)> {
+        let key_length = self.key_length;
+        Some((
+            if key_length <= MOST_PACKED_KEY {
+                [join_key_word(self.packed_bytes as u64, key_length), 0]
+            } else {
+                [
+                    self.packed_bytes as u64,
+                    (self.packed_bytes >> ((8 * (key_length - 8)) & 127)) as u64,
+                ]
+            },
+            key_length,
+        ))
     }
 }
 
@@ -909,7 +993,7 @@ impl<'array> ArrayView<'array> {
         if array_header.block_form == LIST_FORM || array_header.element_count == 0 {
             return None;
         }
-        self.find_quick_text(key_bytes)
+        self.find_quick_text(ByteKey::create_key(key_bytes))
             .map(|place_index| self.read_found_place(place_index))
     }
 
@@ -931,7 +1015,8 @@ impl<'array> ArrayView<'array> {
     /// call. `None` says nothing of the table.
     #[allow(dead_code)]
     #[inline(always)]
-    pub fn find_hinted_text(self, key_bytes: &[u8]) -> Option<&'array ItemValue> {
+    pub fn find_hinted_text(self, searched_key: ByteKey<'_>) -> Option<&'array ItemValue> {
+        let key_bytes = searched_key.key_bytes;
         let array_header = self.find_header();
         if array_header.block_form == LIST_FORM
             || array_header.key_marks & NUMBER_KEYS_MARK != 0
@@ -942,7 +1027,7 @@ impl<'array> ArrayView<'array> {
         if array_header.used_count > MOST_TEXT_HINTED_PLACES {
             return None;
         }
-        let hinted_place = self.find_text_hint(key_bytes).load(Ordering::Relaxed) as usize;
+        let hinted_place = self.find_text_hint(searched_key).load(Ordering::Relaxed) as usize;
         if hinted_place >= array_header.used_count as usize {
             return None;
         }
@@ -954,9 +1039,14 @@ impl<'array> ArrayView<'array> {
             if *self.find_hashes().add(hinted_place) & TEXT_KEY_FLAG == 0 || item_value.is_unset() {
                 return None;
             }
-            let held_bytes = (*(self.find_keys().add(hinted_place) as *const KeyText)).find_bytes();
-            (held_bytes.len() == key_bytes.len() && is_short_same(held_bytes, key_bytes))
-                .then_some(item_value)
+            let held_text = &*(self.find_keys().add(hinted_place) as *const KeyText);
+            let is_same_text = if searched_key.packed_word != 0 {
+                held_text.read_word() == searched_key.packed_word
+            } else {
+                let held_bytes = held_text.find_bytes();
+                held_bytes.len() == key_bytes.len() && is_short_same(held_bytes, key_bytes)
+            };
+            is_same_text.then_some(item_value)
         }
     }
 
@@ -1005,7 +1095,7 @@ impl<'array> ArrayView<'array> {
 
     /// [`Self::find_nearby_number`] for the string of a key.
     #[inline(always)]
-    pub fn find_nearby_text(self, key_hash: u32, known_key: &KeyText) -> Option<&'array ItemValue> {
+    pub fn find_nearby_text(self, key_hash: u32, known_key: u64) -> Option<&'array ItemValue> {
         // Safety: as [`Self::find_nearby_number`].
         self.find_text_nearby(key_hash, known_key)
             .map(|item_address| unsafe { &*item_address.as_ptr() })
@@ -1032,14 +1122,14 @@ impl<'array> ArrayView<'array> {
     }
 
     /// The value of a string key whose hash (of this process) is known,
-    /// when the array has it. `known_key`: the very string of the key,
-    /// which the array may keep; `known_text` and `find_bytes` give the
+    /// when the array has it. `known_key`: the very string of the key as
+    /// the array may keep it ([`KeyText::find_word`]); `known_text` and `find_bytes` give the
     /// key's bytes, read only where the array keeps another string.
     #[inline(always)]
     pub fn find_text_item<'key, KnownText>(
         self,
         key_hash: u32,
-        known_key: Option<&KeyText>,
+        known_key: Option<u64>,
         known_text: (&'key KnownText, fn(&'key KnownText) -> &'key [u8]),
     ) -> Option<&'array ItemValue> {
         // Safety: as [`Self::find_number_item`].
@@ -1107,7 +1197,7 @@ impl<'array> ArrayView<'array> {
     /// [`Self::find_number_nearby`] for the string of a key, which the
     /// array may keep.
     #[inline(always)]
-    fn find_text_nearby(self, key_hash: u32, known_key: &KeyText) -> Option<NonNull<ItemValue>> {
+    fn find_text_nearby(self, key_hash: u32, known_key: u64) -> Option<NonNull<ItemValue>> {
         // Safety: as [`Self::find_number_nearby`]; a key is 8 bytes, the
         // same for one string, kept by the array or by the caller.
         unsafe {
@@ -1127,7 +1217,7 @@ impl<'array> ArrayView<'array> {
                 let key_start = item_start.add(room_count) as *const u64;
                 let hash_start = key_start.add(room_count) as *const u32;
                 let item_address = item_start.add(hinted_place);
-                if *key_start.add(hinted_place) == *(known_key as *const KeyText as *const u64)
+                if *key_start.add(hinted_place) == known_key
                     && *hash_start.add(hinted_place) & TEXT_KEY_FLAG != 0
                     && !(*item_address).is_unset()
                 {
@@ -1156,7 +1246,7 @@ impl<'array> ArrayView<'array> {
     fn find_text_address<'key, KnownText>(
         self,
         key_hash: u32,
-        known_key: Option<&KeyText>,
+        known_key: Option<u64>,
         (known_text, find_bytes): (&'key KnownText, fn(&'key KnownText) -> &'key [u8]),
     ) -> Option<NonNull<ItemValue>> {
         // A list has no string as a key, and neither has a table whose
@@ -1180,6 +1270,7 @@ impl<'array> ArrayView<'array> {
     /// at the first empty place of the index, having called nothing.
     #[inline(never)]
     fn find_text_slowly(self, key_hash: u32, key_bytes: &[u8]) -> Option<NonNull<ItemValue>> {
+        let searched_key = ByteKey::create_key(key_bytes);
         let array_header = self.find_header();
         if array_header.element_count == 0 {
             return None;
@@ -1189,7 +1280,7 @@ impl<'array> ArrayView<'array> {
         } else {
             if !self.uses_place_hints() {
                 let recent_place = self.read_recent_place(u64::from(key_hash));
-                if self.has_text_key(recent_place, key_bytes) {
+                if self.has_text_key(recent_place, searched_key) {
                     // Safety: a place with a key is below those used.
                     return Some(unsafe {
                         NonNull::new_unchecked(self.find_items().add(recent_place))
@@ -1198,7 +1289,7 @@ impl<'array> ArrayView<'array> {
             }
             self.find_hash_place(key_hash, |key_place| {
                 // Safety: the place of a string key, by its hash.
-                is_same_key(unsafe { &*(key_place as *const KeyText) }, key_bytes)
+                searched_key.is_held_key(unsafe { &*(key_place as *const KeyText) })
             })
         };
         let place_index = found_place?;
@@ -1449,7 +1540,7 @@ impl<'array> ArrayView<'array> {
     #[cfg_attr(nphp_runtime, inline(never))]
     #[cfg_attr(not(nphp_runtime), inline(always))]
     fn find_text_place(self, key_bytes: &[u8]) -> Option<usize> {
-        self.find_quick_text(key_bytes)
+        self.find_quick_text(ByteKey::create_key(key_bytes))
     }
 
     /// [`Self::find_text_place`] in the caller's own code: nothing is
@@ -1500,6 +1591,9 @@ impl<'array> ArrayView<'array> {
     #[inline(never)]
     fn search_hashed_text(self, key_bytes: impl SearchedKey) -> Result<usize, MissedKey> {
         if !self.uses_text_hints() {
+            if let Some(missed_key) = self.read_last_miss(key_bytes) {
+                return Err(missed_key);
+            }
             let recent_place = self.read_recent_place(key_bytes.read_word());
             if self.has_text_key(recent_place, key_bytes) {
                 return Ok(recent_place);
@@ -1515,10 +1609,48 @@ impl<'array> ArrayView<'array> {
                 self.write_text_hint(key_bytes, place_index);
                 Ok(place_index)
             }
-            None => Err(MissedKey {
-                key_hash,
-                index_position,
-            }),
+            None => {
+                let missed_key = MissedKey {
+                    key_hash,
+                    index_position,
+                };
+                if !self.uses_text_hints() {
+                    self.keep_last_miss(key_bytes, missed_key);
+                }
+                Err(missed_key)
+            }
+        }
+    }
+
+    /// What is known of a key of this table that was the last one a large
+    /// table was found not to have.
+    #[inline(always)]
+    fn read_last_miss(self, key_bytes: impl SearchedKey) -> Option<MissedKey> {
+        let [table_word, first_number, last_number, found_numbers] = read_miss_numbers();
+        // Most often another table's, or none: known by its address.
+        let table_address = self.header_address.as_ptr() as u64;
+        if table_word & ((1 << MISS_LENGTH_SHIFT) - 1) != table_address {
+            return None;
+        }
+        let (key_numbers, key_length) = key_bytes.read_exact()?;
+        (table_word >> MISS_LENGTH_SHIFT == key_length as u64
+            && key_numbers == [first_number, last_number])
+        .then_some(MissedKey {
+            key_hash: found_numbers as u32,
+            index_position: (found_numbers >> 32) as u32,
+        })
+    }
+
+    /// Keeps that this table does not have a key ([`LastMiss`]).
+    #[inline(always)]
+    fn keep_last_miss(self, key_bytes: impl SearchedKey, missed_key: MissedKey) {
+        if let Some(([first_number, last_number], key_length)) = key_bytes.read_exact() {
+            write_miss_numbers([
+                self.header_address.as_ptr() as u64 | (key_length as u64) << MISS_LENGTH_SHIFT,
+                first_number,
+                last_number,
+                u64::from(missed_key.key_hash) | u64::from(missed_key.index_position) << 32,
+            ]);
         }
     }
 
@@ -1921,6 +2053,7 @@ unsafe fn release_emptied_block(array_view: ArrayView<'_>) {
             }
         }
         let block_size = find_block_size(!array_view.is_list(), (*array_header).room_count);
+        forget_last_miss();
         release_bytes(array_header as *mut u8, block_size);
     }
 }
@@ -1977,14 +2110,6 @@ unsafe fn keep_first_block(array_view: ArrayView<'_>) -> bool {
 #[inline(always)]
 fn find_kept_place(key_word: u64) -> usize {
     ((key_word ^ (key_word >> 3) ^ (key_word >> 6)) % KEPT_LIST_PLACE as u64) as usize
-}
-
-/// A key's string as a table holds it: the address of its block.
-#[inline(always)]
-fn read_key_word(key_text: &KeyText) -> u64 {
-    const _: () = assert!(core::mem::size_of::<KeyText>() == 8);
-    // Safety: a key's string is one address.
-    unsafe { core::mem::transmute_copy::<KeyText, u64>(key_text) }
 }
 
 /// The kept table of one element whose key is `key_word` (a string's
@@ -2138,7 +2263,8 @@ unsafe fn find_index_position(array_view: ArrayView<'_>, place_index: usize) -> 
 /// # Safety
 /// The position has a place of a table the caller may change; each place
 /// of the index has its hash.
-unsafe fn clear_index_position(array_view: ArrayView<'_>, index_position: u32) {
+unsafe fn clear_index_position(array_view: ArrayView<'_>, index_position: u32) -> u32 {
+    forget_last_miss();
     let room_count = array_view.find_header().room_count;
     let index_mask = find_index_count(room_count) - 1;
     // Safety: the caller's promise; the mask keeps the positions in the
@@ -2170,6 +2296,7 @@ unsafe fn clear_index_position(array_view: ArrayView<'_>, index_position: u32) {
             next_position = (next_position + 1) & index_mask;
         }
         write_index_place(index_start, room_count, free_position, (0, 0));
+        free_position
     }
 }
 
@@ -2242,17 +2369,14 @@ impl ArrayValue {
     }
 
     /// The array of one element with a string as its key, when a freed
-    /// one made with this very string (the same block) is kept: no hash is
+    /// one made with this very string ([`KeyText::find_word`]) is kept: no hash is
     /// worked out and no memory asked for. `Err`, with the value given
     /// back, when none is kept: [`Self::create_with_text`] makes it.
     #[inline(always)]
-    pub fn create_from_kept(
-        key_text: &KeyText,
-        item_value: ItemValue,
-    ) -> Result<ArrayValue, ItemValue> {
+    pub fn create_from_kept(key_word: u64, item_value: ItemValue) -> Result<ArrayValue, ItemValue> {
         // Safety: what is kept are blocks kept for this.
         unsafe {
-            let kept_header = take_kept_table(read_key_word(key_text), true);
+            let kept_header = take_kept_table(key_word, true);
             if kept_header.is_null() {
                 return Err(item_value);
             }
@@ -2479,7 +2603,7 @@ impl ArrayValue {
             return false;
         }
         match array_view.find_place_text(place_index) {
-            Some(held_text) if is_same_bytes(held_text.find_bytes(), key_text.find_bytes()) => {}
+            Some(held_text) if is_same_key(held_text, key_text.find_bytes()) => {}
             _ => return false,
         }
         // Safety: the place's key is a string, as above, which is let go
@@ -2616,14 +2740,14 @@ impl ArrayValue {
             if used_count >= room_count {
                 return Err((key_text, item_value));
             }
+            forget_last_miss();
             let array_view = self.find_view();
             let place_index = used_count as usize;
             // The read that follows a write finds it at once.
-            array_view.write_text_hint(key_text.find_bytes(), place_index);
+            array_view.write_text_hint(ByteKey::create_key(key_text.find_bytes()), place_index);
             let item_address = array_view.find_items().add(place_index);
             item_address.write(item_value);
-            *array_view.find_keys().add(place_index) =
-                core::mem::transmute::<KeyText, u64>(key_text);
+            *array_view.find_keys().add(place_index) = key_text.into_word();
             *array_view.find_hashes().add(place_index) = missed_key.key_hash;
             write_index_place(
                 array_view.find_index(),
@@ -2690,7 +2814,7 @@ impl ArrayValue {
     pub fn find_nearby_text_mut(
         &mut self,
         key_hash: u32,
-        known_key: &KeyText,
+        known_key: u64,
     ) -> Option<&mut ItemValue> {
         if !self.is_unshared() {
             return None;
@@ -2707,7 +2831,7 @@ impl ArrayValue {
     pub fn find_text_item_mut<'key, KnownText>(
         &mut self,
         key_hash: u32,
-        known_key: Option<&KeyText>,
+        known_key: Option<u64>,
         known_text: (&'key KnownText, fn(&'key KnownText) -> &'key [u8]),
     ) -> Result<&mut ItemValue, &mut ArrayValue> {
         if self.is_unshared()
@@ -3059,17 +3183,14 @@ impl ArrayValue {
                 continue;
             }
             // Safety: a place that is used of a table, which has its hash
-            // and the address of its key's string.
-            let (key_hash, key_address) = unsafe {
+            // and its key's word.
+            let (key_hash, key_word) = unsafe {
                 (
                     *other_view.find_hashes().add(place_index),
                     *other_view.find_keys().add(place_index),
                 )
             };
-            // Safety: a place of keys holds the address of its string.
-            let is_same_text = |held_text: &KeyText| unsafe {
-                *(held_text as *const KeyText as *const u64) == key_address
-            };
+            let is_same_text = |held_text: &KeyText| held_text.read_word() == key_word;
             let found_place = self
                 .find_view()
                 .find_known_place(key_hash, is_same_text, || key_text.find_bytes());
@@ -3145,7 +3266,7 @@ impl ArrayValue {
         // A string in a table nothing else uses: hashed once, and the
         // index walked once, whether the element is there or not.
         if let ArrayKey::TextKey(key_bytes) = array_key
-            && let Some(found_item) = self.search_own_text(key_bytes)
+            && let Some(found_item) = self.search_own_text(ByteKey::create_key(key_bytes))
         {
             let missed_key = match found_item {
                 Ok(item_address) => {
@@ -3226,7 +3347,7 @@ impl ArrayValue {
         key_bytes: &[u8],
         item_value: ItemValue,
     ) -> Result<(), (Option<MissedKey>, ItemValue)> {
-        match self.search_own_text(key_bytes) {
+        match self.search_own_text(ByteKey::create_key(key_bytes)) {
             Some(Ok(item_address)) => {
                 // Safety: the element of an array of the caller's own.
                 unsafe { (*item_address.as_ptr()).write_over(item_value) };
@@ -3396,6 +3517,7 @@ impl ArrayValue {
             item_address.write(ItemValue::NULL_VALUE);
             *array_view.find_keys().add(place_index) = key_number as u64;
             *array_view.find_hashes().add(place_index) = key_hash;
+            forget_last_miss();
             write_index_place(
                 index_start,
                 room_count,
@@ -3522,7 +3644,19 @@ impl ArrayValue {
                 return true;
             };
             (*array_header).element_count -= 1;
-            clear_index_position(array_view, index_position);
+            let free_position = clear_index_position(array_view, index_position);
+            // The very key just taken out is the one the script asks for
+            // next, or writes again: no hash is worked out for it, and
+            // nothing walked. The walk that found it came to no position
+            // with no place, and every one from it to the free one has a
+            // place now.
+            if !array_view.uses_text_hints() {
+                let missed_key = MissedKey {
+                    key_hash,
+                    index_position: free_position,
+                };
+                array_view.keep_last_miss(key_bytes, missed_key);
+            }
             release_key(array_view, place_index);
             let old_item = array_view
                 .find_items()
@@ -3761,7 +3895,7 @@ impl ArrayValue {
                 }
                 (_, Some(key_text)) => {
                     (*array_header).key_marks &= !NUMBER_KEYS_MARK;
-                    core::mem::transmute::<KeyText, u64>(key_text)
+                    key_text.into_word()
                 }
                 (_, None) => {
                     (*array_header).key_marks = 0;
@@ -3772,6 +3906,7 @@ impl ArrayValue {
             *array_view.find_keys().add(place_index) = key_number;
             *array_view.find_hashes().add(place_index) = key_hash;
             let room_count = (*array_header).room_count;
+            forget_last_miss();
             add_index_place(
                 array_view.find_index(),
                 room_count,
@@ -3812,7 +3947,7 @@ impl ArrayValue {
             let kept_header = if is_table {
                 let (key_word, is_text) = match (array_key, &key_text) {
                     (ArrayKey::WholeNumber(key_number), _) => (key_number as u64, false),
-                    (_, Some(key_text)) => (read_key_word(key_text), true),
+                    (_, Some(key_text)) => (key_text.read_word(), true),
                     (_, None) => (0, true),
                 };
                 take_kept_table(key_word, is_text)
@@ -3844,7 +3979,7 @@ impl ArrayValue {
                 };
                 *new_view.find_keys() = match (array_key, key_text) {
                     (ArrayKey::WholeNumber(key_number), _) => key_number as u64,
-                    (_, Some(key_text)) => core::mem::transmute::<KeyText, u64>(key_text),
+                    (_, Some(key_text)) => key_text.into_word(),
                     (_, None) => 0,
                 };
                 *new_view.find_hashes() = key_hash;
@@ -4229,9 +4364,7 @@ impl ArrayValue {
                     *new_view.find_keys().add(new_place) =
                         match (array_key, old_view.find_place_text(place_index)) {
                             (ArrayKey::WholeNumber(key_number), _) => key_number as u64,
-                            (_, Some(key_text)) => {
-                                core::mem::transmute::<KeyText, u64>(key_text.clone())
-                            }
+                            (_, Some(key_text)) => key_text.clone().into_word(),
                             (_, None) => 0,
                         };
                 }
@@ -4321,6 +4454,7 @@ impl ArrayValue {
     /// Fills the index, all zeros, of those of the first `used_count`
     /// places that have an element.
     unsafe fn fill_index(&self, used_count: usize) {
+        forget_last_miss();
         let array_view = self.find_view();
         let room_count = array_view.find_header().room_count;
         let index_mask = find_index_count(room_count) - 1;
@@ -4564,7 +4698,7 @@ mod tests {
     }
 
     fn create_text_item(text_bytes: &[u8]) -> ItemValue {
-        ScriptValue::TextString(create_text_key(text_bytes).unwrap())
+        ScriptValue::TextString(crate::script_value::TextValue::copy_bytes(text_bytes).unwrap())
     }
 
     fn set_element(array_value: &mut ArrayValue, model_key: &ModelKey, value_bytes: &[u8]) {
@@ -4739,7 +4873,7 @@ mod tests {
                                 array_value.remove_number_item(*key_number)
                             }
                             ModelKey::TextBytes(key_bytes) => {
-                                array_value.remove_text_item(&key_bytes[..])
+                                array_value.remove_text_item(super::ByteKey::create_key(key_bytes))
                             }
                         };
                         if !is_removed {
@@ -4795,11 +4929,115 @@ mod tests {
         assert_eq!(count_thread_bytes(), bytes_before);
     }
 
+    /// Tables of thousands of keys, of which a few are asked for again and
+    /// again, there or not, taken out and written again, copied and let go
+    /// of: what a search remembers of the last key a table did not have
+    /// is never wrong. The same steps on a map of Rust's say what is
+    /// right.
+    #[test]
+    fn remembers_missing_keys_of_large_tables() {
+        use super::{ByteKey, HeldKey};
+        use crate::script_value::TextValue;
+        let mut table_items = vec![(ArrayValue::create_empty(), std::collections::HashMap::new())];
+        let mut random_state = 0x2545_F491_4F6C_DD1Du64;
+        let mut pick_below = |number_limit: u64| {
+            random_state ^= random_state << 13;
+            random_state ^= random_state >> 7;
+            random_state ^= random_state << 17;
+            (random_state >> 11) % number_limit
+        };
+        // Keys of 3 to 15 bytes, so packed ones and others; whole numbers
+        // take places of the same index.
+        let create_key = |key_number: u64| {
+            let mut key_bytes = format!("k{key_number}").into_bytes();
+            key_bytes.resize(key_bytes.len() + (key_number % 11) as usize, b'x');
+            key_bytes
+        };
+        let mut asked_number = 0;
+        for turn_index in 0..60_000u64 {
+            let table_index = pick_below(table_items.len() as u64) as usize;
+            let table_count = table_items.len();
+            let (array_value, model_items) = &mut table_items[table_index];
+            // Most often the key asked for just before.
+            if pick_below(3) == 0 {
+                asked_number = pick_below(6_000);
+            }
+            let key_bytes = create_key(asked_number);
+            let key_text = TextValue::copy_bytes(&key_bytes).expect("room");
+            let held_key = HeldKey::create_key(&key_text).expect("a short key");
+            match pick_below(if turn_index < 6_000 { 4 } else { 12 }) {
+                0..=3 => {
+                    let item_value = ScriptValue::IntegerNumber(turn_index as i64);
+                    let array_key = ArrayKey::TextKey(&key_bytes);
+                    let create_text = || create_text_key(&key_bytes);
+                    array_value
+                        .set_item(array_key, create_text, item_value)
+                        .expect("room");
+                    model_items.insert(key_bytes.clone(), turn_index as i64);
+                }
+                4 => {
+                    array_value.make_own().expect("room");
+                    assert!(array_value.remove_text_item(held_key));
+                    model_items.remove(&key_bytes);
+                }
+                5 => {
+                    let array_key = ArrayKey::WholeNumber(asked_number as i64);
+                    let item_value = ScriptValue::IntegerNumber(turn_index as i64);
+                    array_value
+                        .set_item(array_key, || None, item_value)
+                        .expect("room");
+                    let number_name = asked_number.to_string().into_bytes();
+                    model_items.insert(number_name, turn_index as i64);
+                }
+                6 if turn_index % 50 == 0 && table_count < 4 => {
+                    let copied_table = (array_value.clone(), model_items.clone());
+                    table_items.push(copied_table);
+                    continue;
+                }
+                7 if turn_index % 90 == 0 && table_count > 1 => {
+                    table_items.swap_remove(table_index);
+                    continue;
+                }
+                _ => {}
+            }
+            let array_view = array_value.find_view();
+            let right_value = model_items.get(&key_bytes).copied();
+            for found_item in [
+                array_view.find_held_text(held_key),
+                array_view.find_text_quickly(&key_bytes),
+                array_view.find_item(ArrayKey::TextKey(&key_bytes)),
+            ] {
+                assert_eq!(found_item.and_then(ScriptValue::read_whole), right_value);
+            }
+            let byte_key = ByteKey::create_key(&key_bytes);
+            if let Some(found_item) = array_value.search_own_text(byte_key) {
+                assert_eq!(found_item.is_ok(), right_value.is_some());
+            }
+            assert_eq!(array_value.find_view().count_elements(), model_items.len());
+        }
+        assert!(
+            table_items
+                .iter()
+                .any(|(_, model_items)| model_items.len() > 2_000)
+        );
+        for (array_value, model_items) in &table_items {
+            for (key_bytes, right_value) in model_items {
+                let array_key = crate::value_rules::find_text_key(key_bytes);
+                let found_item = array_value.find_view().find_item(array_key);
+                assert_eq!(
+                    found_item.and_then(ScriptValue::read_whole),
+                    Some(*right_value)
+                );
+            }
+        }
+    }
+
     /// A string looked for as the interpreter holds it is hashed, and kept
     /// a place for, as by its bytes, and found in the same tables.
     #[test]
     fn finds_held_strings_like_their_bytes() {
-        use super::{HeldKey, SearchedKey, ValueView, find_hash_seed};
+        use super::{ByteKey, HeldKey, SearchedKey, ValueView, find_hash_seed};
+        use crate::script_value::TextValue;
         let hash_seed = find_hash_seed();
         let mut array_value = ArrayValue::create_empty();
         let mut held_count = 0;
@@ -4809,7 +5047,7 @@ mod tests {
                 if let Some(changed_byte) = key_bytes.last_mut() {
                     *changed_byte = last_byte;
                 }
-                let key_text = create_text_key(&key_bytes).expect("room");
+                let key_text = TextValue::create_joined(&key_bytes, b"").expect("room");
                 let Some(held_key) = HeldKey::create_key(&key_text) else {
                     let starts_low = key_bytes
                         .first()
@@ -4819,8 +5057,9 @@ mod tests {
                 };
                 held_count += 1;
                 let shown_key = &key_bytes[..];
-                assert_eq!(held_key.hash_key(hash_seed), shown_key.hash_key(hash_seed));
-                assert_eq!(held_key.read_word(), shown_key.read_word());
+                let byte_key = ByteKey::create_key(shown_key);
+                assert_eq!(held_key.hash_key(hash_seed), byte_key.hash_key(hash_seed));
+                assert_eq!(held_key.read_word(), byte_key.read_word());
                 assert!(array_value.find_view().find_held_text(held_key).is_none());
                 array_value
                     .set_item(

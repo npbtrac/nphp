@@ -5,13 +5,17 @@ use std::alloc::{Layout, alloc, dealloc, realloc};
 use std::sync::atomic::{AtomicU16, AtomicU64};
 
 use crate::array_blocks::{
-    ARRAY_HEADER_SIZE, ArrayValue, ArrayView, TABLE_PLACE_SIZE, fill_table_index, find_block_size,
+    ARRAY_HEADER_SIZE, ArrayValue, ArrayView, LastMiss, TABLE_PLACE_SIZE, fill_table_index,
+    find_block_size,
 };
 use crate::script_value::{ScriptValue, TextValue, release_block_bytes, reserve_block_bytes};
 use crate::value_rules::NumberValue;
 
 pub type ItemValue = ScriptValue;
-pub type KeyText = TextValue;
+/// A string as the interpreter has it, whose block a longer key uses.
+pub type KeyBlock = TextValue;
+
+pub use crate::key_texts::KeyText;
 
 pub use crate::name_hasher::find_process_seed as find_hash_seed;
 
@@ -31,6 +35,25 @@ thread_local! {
     /// (`script_allocator.rs`).
     static KEPT_FIRST_BLOCKS: [core::cell::Cell<*mut u8>; KEPT_BLOCK_COUNT] =
         const { [const { core::cell::Cell::new(core::ptr::null_mut()) }; KEPT_BLOCK_COUNT] };
+    /// The last key a large table was found not to have.
+    static LAST_MISS: core::cell::Cell<LastMiss> = const { core::cell::Cell::new([0; 4]) };
+}
+
+/// The numbers of the last key a large table was found not to have.
+#[inline(always)]
+pub fn read_miss_numbers() -> LastMiss {
+    LAST_MISS.get()
+}
+
+#[inline(always)]
+pub fn write_miss_numbers(miss_numbers: LastMiss) {
+    LAST_MISS.set(miss_numbers);
+}
+
+/// No table has the address 0.
+#[inline(always)]
+pub fn forget_last_miss() {
+    LAST_MISS.set([0; 4]);
 }
 
 /// The block kept at a place, which stays there.
@@ -205,24 +228,27 @@ pub fn read_item(item_value: &ItemValue) -> Option<ScriptValue> {
 /// The key a string of the interpreter's is.
 #[inline(always)]
 pub fn create_key_text(text_value: &TextValue) -> Option<KeyText> {
-    Some(text_value.clone())
+    Some(KeyText::share_text(text_value))
 }
 
 /// The string a key of an array is, as the interpreter's.
 #[inline(always)]
 pub fn read_key_text(key_text: &KeyText) -> Option<TextValue> {
-    Some(key_text.clone())
+    key_text.read_text()
 }
 
 /// Whether a key of an array is a string of the interpreter's.
 #[inline(always)]
 pub fn is_same_key(key_text: &KeyText, text_value: &TextValue) -> bool {
-    key_text.is_same_text(text_value)
+    key_text.read_word() == KeyText::find_word(text_value)
+        || key_text
+            .find_block()
+            .is_some_and(|held_text| held_text.is_same_text(text_value))
 }
 
 /// The string an array keeps of a key; `None` past a memory limit.
 pub fn create_text_key(key_bytes: &[u8]) -> Option<KeyText> {
-    TextValue::create_joined(key_bytes, b"")
+    KeyText::create_text(key_bytes)
 }
 
 /// The layout of an array's block; `None` for a size no block has.

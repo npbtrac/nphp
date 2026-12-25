@@ -31,6 +31,7 @@ use crate::array_blocks::{
     WRITTEN_SEED, hash_array_key, is_text_hash,
 };
 use crate::array_items::create_table_index;
+use crate::key_texts::{is_packed_word, pack_key_bytes};
 use crate::native_layout::{
     ARRAY_TAG, BUILT_IN_MEMORY_LIMIT, CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, CODE_END_ADDRESS,
     DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD, EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS,
@@ -122,8 +123,8 @@ use native_runtime_symbols::{
     NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_TURNS_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
     NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
     NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
-    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The most values past a function's parameters its frame keeps.
@@ -3912,6 +3913,7 @@ impl NativeCompiler<'_> {
                 key_slot,
                 target_index,
             } => self.emit_walk_step(
+                (block_index, instruction_line),
                 [list_slot, value_slot, key_slot],
                 instruction_labels[target_index as usize],
             ),
@@ -8754,7 +8756,10 @@ impl NativeCompiler<'_> {
                     hash_array_key(WRITTEN_SEED, array_key),
                     match array_key {
                         ArrayKey::WholeNumber(key_number) => key_number as u64,
-                        ArrayKey::TextKey(key_bytes) => u64::from(self.add_static_text(key_bytes)),
+                        ArrayKey::TextKey(key_bytes) => match pack_key_bytes(key_bytes) {
+                            0 => u64::from(self.add_static_text(key_bytes)),
+                            key_word => key_word,
+                        },
                     },
                 ));
             }
@@ -8788,7 +8793,8 @@ impl NativeCompiler<'_> {
             return block_offset;
         }
         for &(key_hash, key_payload) in &key_items {
-            if is_text_hash(key_hash) {
+            // A short key is its own bytes; a longer one its string.
+            if is_text_hash(key_hash) && !is_packed_word(key_payload) {
                 self.add_constant_link(key_payload as u32);
             } else {
                 self.add_constant(&key_payload.to_le_bytes());

@@ -84,6 +84,9 @@ mod array_items;
 mod pointer_uses;
 #[path = "item_crossing.rs"]
 mod item_crossing;
+#[path = "../src/key_texts.rs"]
+#[allow(dead_code)]
+mod key_texts;
 #[path = "../src/name_hasher.rs"]
 #[allow(dead_code)]
 mod name_hasher;

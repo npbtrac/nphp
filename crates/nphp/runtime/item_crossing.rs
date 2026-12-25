@@ -2,7 +2,7 @@
 //! from `eval` in it: an array is the program's own block in both, so it
 //! crosses as its address; a string is made again on the other side.
 
-use crate::array_items::{ItemValue, KeyText};
+use crate::array_items::{ItemValue, KeyBlock, KeyText};
 use crate::native_layout::{FALSE_TAG, FLOAT_TAG, INTEGER_TAG, TRUE_TAG};
 use crate::script_value::{ScriptValue, TextValue};
 use crate::value_cells::ValueCell;
@@ -18,9 +18,9 @@ pub fn create_item(script_value: ScriptValue) -> Option<ItemValue> {
         ScriptValue::IntegerNumber(integer_value) => (INTEGER_TAG, integer_value as u64),
         ScriptValue::FloatNumber(float_value) => (FLOAT_TAG, float_value.to_bits()),
         ScriptValue::TextString(text_value) => {
-            let key_text = create_key_text(&text_value)?;
+            let item_text = KeyBlock::copy_bytes(text_value.find_bytes())?;
             // Safety: the cell holds the new string's only use.
-            return Some(unsafe { ItemValue::take_cell(key_text.into_cell()) });
+            return Some(unsafe { ItemValue::take_cell(item_text.into_cell()) });
         }
         ScriptValue::ArrayItems(array_value) => return Some(ItemValue::create_array(array_value)),
     };

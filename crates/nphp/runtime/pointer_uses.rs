@@ -39,7 +39,11 @@ pub fn read_pointed_item(array_view: ArrayView<'_>, pointer_use: PointerUse) -> 
         array_view.find_place_key(item_place),
     ) {
         // Safety: the cell is the string's own use of its block.
-        (Some(key_text), _) => unsafe { ItemValue::take_cell(key_text.clone().into_cell()) },
+        (Some(key_text), _) => key_text
+            .read_text()
+            .map_or(ItemValue::NULL_VALUE, |key_block| unsafe {
+                ItemValue::take_cell(key_block.into_cell())
+            }),
         (None, ArrayKey::WholeNumber(key_number)) => {
             ItemValue::create_number(NumberValue::IntegerNumber(key_number))
         }

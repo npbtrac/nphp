@@ -16,7 +16,8 @@ use crate::array_blocks::{
 };
 use crate::array_paths::PathAction;
 use crate::native_layout::{
-    NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_SIZE_OFFSET, WALK_ADDS_KEY, WALK_STEPS_DOWN,
+    NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET, TEXT_SIZE_OFFSET,
+    WALK_ADDS_KEY, WALK_STEPS_DOWN,
 };
 use crate::value_rules::{OffsetReadKind, PointerUse, StepDirection, find_text_key};
 
@@ -946,6 +947,7 @@ impl NativeCompiler<'_> {
     /// last element, on to the next instruction.
     pub(super) fn emit_walk_step(
         &mut self,
+        (block_index, instruction_line): (usize, u32),
         [list_slot, value_slot, key_slot]: [u32; 3],
         body_label: CodeLabel,
     ) {
@@ -989,11 +991,22 @@ impl NativeCompiler<'_> {
             assembler.emit_bytes(&[0x48, 0xFF, 0xC8]); // dec rax
             assembler.begin_cold_code();
             assembler.place_label(table_label);
-            self.emit_table_key(place_field);
+            // A short key, which the table keeps itself, becomes a string.
+            let packed_label = assembler.create_label();
+            let stub_label = self.add_runtime_stub(block_index, instruction_line);
+            self.emit_table_key(place_field, packed_label);
             self.emit_pair_release(key_slot, (RAX_REGISTER, RCX_REGISTER));
             let assembler = &mut self.code_assembler;
             assembler.emit_store_memory(find_cell_field(slot_base, key_slot), RAX_REGISTER);
             assembler.emit_store_memory(find_tag_field(slot_base, key_slot), RCX_REGISTER);
+            assembler.emit_jump(body_label);
+            assembler.place_label(packed_label);
+            assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
+            assembler.emit_load_effective(RDI_REGISTER, find_cell_field(slot_base, key_slot));
+            self.emit_value_routine(NPHP_WRITE_KEY_ADDRESS, block_index);
+            let assembler = &mut self.code_assembler;
+            assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, stub_label);
             assembler.emit_jump(body_label);
             assembler.end_cold_code();
             self.emit_store_slot(key_slot, RAX_REGISTER);
@@ -1005,8 +1018,9 @@ impl NativeCompiler<'_> {
 
     /// rax = the key of the element before the place in `place_field`, of
     /// the table rax points at, and rcx = its type: a whole number, or a
-    /// string, of which this is one use more.
-    fn emit_table_key(&mut self, place_field: u32) {
+    /// string, of which this is one use more. On to `packed_label` with
+    /// rax = the word of a key the table keeps itself (`key_texts.rs`).
+    fn emit_table_key(&mut self, place_field: u32, packed_label: CodeLabel) {
         let assembler = &mut self.code_assembler;
         let number_label = assembler.create_label();
         let ready_label = assembler.create_label();
@@ -1028,6 +1042,8 @@ impl NativeCompiler<'_> {
         assembler.emit_jump_if(NOT_SIGN_CONDITION, number_label);
         assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
         assembler.emit_jump_if(EQUAL_CONDITION, number_label);
+        assembler.emit_bytes(&[0xA8, 0x01]); // test al, 1
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, packed_label);
         assembler.emit_load_constant(RCX_REGISTER, i64::from(TEXT_TAG));
         const _: () = assert!(STATIC_COUNT == u64::MAX);
         assembler.emit_base_operation(CONSTANT_WORD, COMPARE_NUMBER, RAX_REGISTER, 0);
@@ -1287,10 +1303,15 @@ impl NativeCompiler<'_> {
         self.used_hint_count += 1;
         let search_label = self.code_assembler.create_label();
         let text_offset = self.find_payload_offset(cell_offset);
+        let packed_word = self.find_packed_key(text_offset);
         let assembler = &mut self.code_assembler;
         assembler.emit_load_address(RSI_REGISTER, text_offset);
         emit_form_compare(assembler);
         assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
+        if packed_word != 0 {
+            // What a table keeps for a short key: its bytes.
+            assembler.emit_load_constant(RSI_REGISTER, packed_word as i64);
+        }
         assembler.emit_half_load(RCX_REGISTER, hint_field);
         assembler.emit_base_operation(
             COMPARE_HALF,
@@ -1321,6 +1342,9 @@ impl NativeCompiler<'_> {
         assembler.emit_jump_if(EQUAL_CONDITION, search_label);
         assembler.begin_cold_code();
         assembler.place_label(search_label);
+        if packed_word != 0 {
+            assembler.emit_load_address(RSI_REGISTER, text_offset);
+        }
         assembler.emit_load_effective(RDX_REGISTER, hint_field);
         if is_opening {
             // The cell, for the runtime to open the element if it isn't there.
@@ -1850,6 +1874,16 @@ impl NativeCompiler<'_> {
 
     /// Where the block a string's constant cell points at is, in the
     /// constant data.
+    fn find_packed_key(&self, text_offset: u32) -> u64 {
+        let (length_start, bytes_start) = (
+            text_offset as usize + TEXT_LENGTH_OFFSET as usize,
+            text_offset as usize + TEXT_HEADER_SIZE as usize,
+        );
+        let length_bytes = &self.constant_bytes[length_start..length_start + 4];
+        let text_length = u32::from_le_bytes(length_bytes.try_into().expect("4 bytes")) as usize;
+        pack_key_bytes(&self.constant_bytes[bytes_start..bytes_start + text_length])
+    }
+
     fn find_payload_offset(&self, cell_offset: u32) -> u32 {
         let payload_start = cell_offset as usize;
         let payload_bytes = &self.constant_bytes[payload_start..payload_start + 4];

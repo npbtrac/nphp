@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use core::ptr::NonNull;
 
 use crate::array_blocks::ArrayValue;
+use crate::key_texts::{MOST_PACKED_KEY, join_key_word};
 use crate::native_layout::MAX_TEXT_TOTAL;
 use crate::small_blocks::LARGEST_SMALL_SIZE;
 use crate::value_rules::{
@@ -1087,6 +1088,41 @@ impl TextValue {
         }
         self.read_first_bytes()
             .map(|first_bytes| (first_bytes, text_length))
+    }
+
+    /// The word an array has for the string as its key when it is one of
+    /// at most 7 bytes ([`crate::key_texts::join_key_word`]); 0 for a
+    /// longer one.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn pack_word(&self) -> u64 {
+        let text_length = usize::from(self.read_form());
+        if text_length > MOST_PACKED_KEY {
+            return 0;
+        }
+        // Safety: the block is live while this uses it.
+        let text_head = unsafe { self.0.as_ref() };
+        let first_bytes = u64::from(text_head.form_word >> 8) | text_head.next_word << 24;
+        // Past its last byte are those of a string it was written over.
+        let length_mask = (1 << (8 * text_length)) - 1;
+        join_key_word(first_bytes & length_mask, text_length)
+    }
+
+    /// The string of an array's key of at most 7 bytes, 0 past the last;
+    /// `None` past a memory limit.
+    #[allow(dead_code)]
+    pub fn create_packed(key_number: u64, key_length: usize) -> Option<TextValue> {
+        PackedText {
+            packed_bytes: u128::from(key_number),
+            text_length: key_length,
+        }
+        .create_text()
+    }
+
+    /// The string of these bytes; `None` past a memory limit.
+    #[allow(dead_code)]
+    pub fn copy_bytes(text_bytes: &[u8]) -> Option<TextValue> {
+        TextValue::create_joined(text_bytes, b"")
     }
 
     /// Makes a string of one byte, which nothing else uses, the string

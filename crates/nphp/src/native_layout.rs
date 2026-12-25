@@ -83,7 +83,8 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 
 /// The fields of the heap and of what the runtime keeps beside it, at
 /// this offset of the program's memory. Its first 152 bytes were the
-/// heap's state until improvement 18.3, and are used for nothing.
+/// heap's state until improvement 18.3: [`LAST_MISS_FIELD`] is there now,
+/// and 120 bytes are used for nothing.
 pub const HEAP_STATE_FIELD: u32 = 1024;
 pub const HEAP_STATE_SIZE: u32 = 5632;
 /// The heap state's address ([`crate::text_heap::HeapState`], at
@@ -228,7 +229,7 @@ const _: () =
 /// The routine of the piece for `eval` that finds a parameter of a
 /// function code from `eval` declared, by its name (epic 19): 0 until
 /// that piece starts.
-pub const EVAL_PARAMETER_FIELD: u32 = KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32;
+pub const EVAL_PARAMETER_FIELD: u32 = HEAP_BLOCKS_FIELD + HEAP_BLOCKS_SIZE;
 pub const EVAL_PARAMETER_ADDRESS: u64 = DATA_ADDRESS + EVAL_PARAMETER_FIELD as u64;
 const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The routine of the piece for `eval` that says where a function code
@@ -236,6 +237,34 @@ const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_
 pub const EVAL_PLACE_FIELD: u32 = EVAL_PARAMETER_FIELD + 8;
 pub const EVAL_PLACE_ADDRESS: u64 = DATA_ADDRESS + EVAL_PLACE_FIELD as u64;
 const _: () = assert!(EVAL_PLACE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The last string key a large table was found not to have
+/// (`array_blocks.rs`, `LastMiss`, since improvement 18.3).
+pub const LAST_MISS_FIELD: u32 = HEAP_STATE_FIELD;
+pub const LAST_MISS_SIZE: u32 = 32;
+pub const LAST_MISS_ADDRESS: u64 = DATA_ADDRESS + LAST_MISS_FIELD as u64;
+/// The fields arrays, the heap and the piece for `eval` have here, each
+/// with its size, in the order they are in: none may be where another is.
+const LAST_FIELD_ITEMS: [(u32, u32); 11] = [
+    (LAST_MISS_FIELD, LAST_MISS_SIZE),
+    (SETTINGS_STATE_FIELD, 8),
+    (NAME_SHAPE_FIELD, 8),
+    (HASH_SEED_FIELD, 16),
+    (NUMBER_HINTS_FIELD, 2 * NUMBER_HINT_COUNT as u32),
+    (CHECKED_BYTES_FIELD, 8),
+    (KEPT_BLOCKS_FIELD, 8 * KEPT_BLOCK_COUNT as u32),
+    (RECENT_PLACES_FIELD, 8 * RECENT_PLACE_COUNT as u32),
+    (HEAP_BLOCKS_FIELD, HEAP_BLOCKS_SIZE),
+    (EVAL_PARAMETER_FIELD, 8),
+    (EVAL_PLACE_FIELD, 8),
+];
+const _: () = {
+    let mut field_index = 1;
+    while field_index < LAST_FIELD_ITEMS.len() {
+        let (last_field, last_size) = LAST_FIELD_ITEMS[field_index - 1];
+        assert!(last_field + last_size <= LAST_FIELD_ITEMS[field_index].0);
+        field_index += 1;
+    }
+};
 const _: () = assert!(HASH_SEED_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);

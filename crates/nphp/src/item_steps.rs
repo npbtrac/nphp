@@ -10,7 +10,7 @@ use super::{
 };
 #[cfg(not(nphp_runtime))]
 use crate::array_blocks::HeldKey;
-use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, hash_array_key};
+use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, ByteKey, hash_array_key};
 use crate::array_items::{ItemValue, KeyText, create_text_key, find_hash_seed};
 #[cfg(not(nphp_runtime))]
 use crate::array_items::{
@@ -159,27 +159,30 @@ impl KnownKey {
             return None;
         };
         // An array of a compiled program keeps strings of its own.
-        #[cfg(nphp_runtime)]
-        let is_same_text = |_: &KeyText| false;
-        #[cfg(not(nphp_runtime))]
-        let is_same_text = |held_text: &KeyText| held_text.is_same_block(key_text);
+        let known_word = find_known_text(key_text);
+        let is_same_text = |held_text: &KeyText| Some(held_text.read_word()) == known_word;
         array_view.find_known_place(self.key_hash, is_same_text, || key_text.find_bytes())
     }
 }
 
 /// The string of a key written in the script as an array may keep it: an
-/// array of interpreter mode keeps that very string.
+/// array of interpreter mode keeps that very string, or a short key
+/// itself.
 #[cfg(not(nphp_runtime))]
 #[inline(always)]
-fn find_known_text(key_text: &TextValue) -> Option<&KeyText> {
-    Some(key_text)
+fn find_known_text(key_text: &TextValue) -> Option<u64> {
+    Some(KeyText::find_word(key_text))
 }
 
-/// An array of a compiled program keeps strings of its own.
+/// An array of a compiled program keeps strings of its own, or a short
+/// key itself.
 #[cfg(nphp_runtime)]
 #[inline(always)]
-fn find_known_text(_: &TextValue) -> Option<&KeyText> {
-    None
+fn find_known_text(key_text: &TextValue) -> Option<u64> {
+    match key_text.pack_word() {
+        0 => None,
+        key_word => Some(key_word),
+    }
 }
 
 /// A key of a path as [`read_path_quickly`] and [`change_path_quickly`]
@@ -390,7 +393,7 @@ impl<'key> ReadKey<'key> {
 #[cfg(not(nphp_runtime))]
 #[inline(always)]
 fn take_kept_array(key_text: &TextValue, item_value: ItemValue) -> Result<ArrayValue, ItemValue> {
-    ArrayValue::create_from_kept(key_text, item_value)
+    ArrayValue::create_from_kept(KeyText::find_word(key_text), item_value)
 }
 
 /// In a compiled program's runtime a key's string is of another kind
@@ -1123,7 +1126,8 @@ fn write_held_text(
     let new_item = take_stored_value(stored_value, is_moved);
     // Safety: what the search just gave, of this array, with nothing of
     // it changed since.
-    unsafe { array_value.add_missed_text(missed_key, key_text.clone(), new_item) }.is_ok()
+    unsafe { array_value.add_missed_text(missed_key, KeyText::share_text(key_text), new_item) }
+        .is_ok()
 }
 
 /// The value a slot gives to an array: a temporary one is given away, and
@@ -1328,7 +1332,11 @@ fn remove_keyed_text(
         return true;
     }
     match find_text_key(key_text.find_bytes()) {
-        ArrayKey::TextKey(key_bytes) if array_value.remove_text_item(key_bytes) => true,
+        ArrayKey::TextKey(key_bytes)
+            if array_value.remove_text_item(ByteKey::create_key(key_bytes)) =>
+        {
+            true
+        }
         array_key => array_value.remove_item(array_key).is_ok(),
     }
 }

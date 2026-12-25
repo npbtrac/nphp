@@ -763,7 +763,7 @@ fn share_constant_keys(mut constant_values: Vec<ScriptValue>) -> Vec<ScriptValue
             if let (Some(shared_text), ScriptValue::ArrayItems(array_value)) =
                 (shared_text, &mut constant_values[array_index])
             {
-                array_value.share_place_key(place_index, shared_text);
+                array_value.share_place_key(place_index, KeyText::share_text(&shared_text));
             }
         }
     }
