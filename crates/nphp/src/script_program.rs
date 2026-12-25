@@ -527,6 +527,8 @@ pub struct ScriptProgram {
     /// functions (`eval`), so a call to a function no file declares is
     /// a call by its name, which finds such a function.
     pub uses_eval: bool,
+    /// Whether a call is given a new element of an array: `add($list[])`.
+    pub gives_new_elements: bool,
     /// For code that arrives while the script runs: the variables of the
     /// scope that runs it which the code can read or change, by slot;
     /// `None` for all of them (it finds variables by name).
@@ -628,6 +630,8 @@ pub struct FunctionBody {
     /// The line of `...$rest`, when the variable after its parameters is
     /// that: the list of the values past them.
     pub rest_line: Option<u32>,
+    /// Whether that is `&...$rest`.
+    pub is_rest_reference: bool,
 }
 
 impl FunctionBody {
@@ -643,9 +647,11 @@ impl FunctionBody {
 
     /// Whether a call gives it a variable, not its value (`&$name`).
     pub fn has_references(&self) -> bool {
-        self.parameter_items
-            .iter()
-            .any(|function_parameter| function_parameter.is_reference)
+        self.is_rest_reference
+            || self
+                .parameter_items
+                .iter()
+                .any(|function_parameter| function_parameter.is_reference)
     }
 
     /// Whether it says the type of a parameter, or of what it returns.
@@ -714,12 +720,15 @@ pub fn describe_shared_argument(
     let parameter_name = script_function
         .function_body
         .as_ref()
-        .and_then(|function_body| function_body.list_parameter_names().nth(parameter_index))
-        .unwrap_or_default();
+        .and_then(|function_body| function_body.list_parameter_names().nth(parameter_index));
     format!(
-        "{}(): Argument #{} (${parameter_name}) could not be passed by reference",
+        "{}(): Argument #{}{} could not be passed by reference",
         script_function.function_name,
-        parameter_index + 1
+        parameter_index + 1,
+        // PHP has no name for one of `&...$rest`.
+        parameter_name
+            .map(|parameter_name| format!(" (${parameter_name})"))
+            .unwrap_or_default()
     )
 }
 
@@ -1127,6 +1136,40 @@ pub enum AssignTarget {
     ElementList {
         pattern_items: Vec<Option<PatternElement>>,
     },
+    /// `&$name` or `&$list[...]`, only as what a `foreach` gives its value
+    /// to and in a [`AssignTarget::ElementList`]: it becomes the element
+    /// itself.
+    SharedTarget(Box<AssignTarget>),
+}
+
+impl ScriptExpression {
+    /// Whether it gives a reference, not a value: `&$name` in an array.
+    pub fn is_shared_element(&self) -> bool {
+        matches!(
+            self,
+            ScriptExpression::ShareVariable { .. } | ScriptExpression::ShareElement { .. }
+        )
+    }
+}
+
+impl AssignTarget {
+    /// Whether it takes an element itself, not its value: `&$name`, or a
+    /// list with one in it.
+    pub fn has_shared_target(&self) -> bool {
+        match self {
+            AssignTarget::SharedTarget(_) => true,
+            AssignTarget::ElementList { pattern_items } => has_shared_pattern(pattern_items),
+            _ => false,
+        }
+    }
+}
+
+/// [`AssignTarget::has_shared_target`] of a list.
+pub fn has_shared_pattern(pattern_items: &[Option<PatternElement>]) -> bool {
+    pattern_items
+        .iter()
+        .flatten()
+        .any(|pattern_element| pattern_element.element_target.has_shared_target())
 }
 
 /// `<key> => <target>` or `<target>` in a list that takes an array apart.
@@ -1322,8 +1365,17 @@ pub enum ScriptExpression {
     SharedName {
         variable_slot: usize,
     },
+    /// `&$list[...]` in an array, as what a list with `&` or a `foreach` by
+    /// reference takes apart, or given to a parameter `&$name`: the
+    /// element's reference.
+    ShareElement {
+        element_target: AssignTarget,
+        /// `$list[]` given to a function, which nothing has said takes it
+        /// by reference yet.
+        is_argument: bool,
+    },
     /// A variable given to a parameter `&$name`: the two have one value from
-    /// then on.
+    /// then on. Also where [`Self::ShareElement`] is.
     ShareVariable {
         variable_slot: usize,
     },
@@ -1484,6 +1536,9 @@ pub enum ScriptExpression {
     },
     /// A call that gives its last values by name: `name(1, size: 2)`.
     NamedCall(Box<NamedCall>),
+    /// A call with the values of an array, which may call a function with
+    /// parameters by reference.
+    SpreadCall(Box<SpreadCall>),
 }
 
 /// Of prepared code, the default values of parameters are left: here only
@@ -1511,6 +1566,18 @@ pub struct NamedCall {
     pub call_expression: ScriptExpression,
     /// The names of its last values, in order.
     pub name_items: Vec<ArgumentName>,
+}
+
+/// `name(...$values)` or `call_user_func_array`, with the functions that
+/// take some of its values by reference.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpreadCall {
+    pub call_expression: ScriptExpression,
+    /// What each of the functions takes so: its index, and the bytes
+    /// [`crate::reference_blocks::SpreadSharing`] reads.
+    pub sharing_items: Vec<(usize, Vec<u8>)>,
+    /// Whether the call may be one of another function.
+    pub is_found: bool,
 }
 
 /// A value for a function a call finds while the script runs.
@@ -1572,6 +1639,7 @@ impl ScriptExpression {
         match self {
             ScriptExpression::CallFunction { .. }
             | ScriptExpression::NamedCall(_)
+            | ScriptExpression::SpreadCall(_)
             | ScriptExpression::CheckFunction { .. }
             | ScriptExpression::ReadArgument { .. }
             | ScriptExpression::RandomNumber { .. }

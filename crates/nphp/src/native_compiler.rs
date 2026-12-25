@@ -143,38 +143,39 @@ use native_runtime_symbols::{
     NPHP_CODE_START_TYPES_RUNTIME, NPHP_COMPACT_SLOT_ADDRESS, NPHP_COMPARE_NUMBER_JOIN_ADDRESS,
     NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
     NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_COUNT_VARIABLES_ADDRESS,
-    NPHP_DECLARE_FUNCTION_ADDRESS, NPHP_EMPTY_LIST_ADDRESS, NPHP_EXTRACT_SLOT_ADDRESS,
-    NPHP_FIND_COMMON_LOG_ADDRESS, NPHP_FIND_EXPONENTIAL_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
-    NPHP_FIND_HYPOTENUSE_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_JOINED_ITEM_ADDRESS,
-    NPHP_FIND_NATURAL_LOG_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_REMAINDER_ADDRESS,
-    NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS,
-    NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS,
-    NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
-    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_LIST_ARGUMENTS_ADDRESS, NPHP_LIST_GLOBALS_ADDRESS,
-    NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_MARK_USER_CALL_ADDRESS,
-    NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PICK_EVAL_SEEDED_ADDRESS,
-    NPHP_PICK_SEEDED_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS,
-    NPHP_PRINT_WARNING_ADDRESS, NPHP_RAISE_FLOAT_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
-    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
-    NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
-    NPHP_READ_PATH_ADDRESS, NPHP_READ_SHARED_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS,
-    NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS,
-    NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
-    NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS,
-    NPHP_REPLACE_TEXT_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_ROUND_DOWN_ADDRESS, NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS,
-    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS,
-    NPHP_SHARE_VALUE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS, NPHP_START_ARRAY_ADDRESS,
+    NPHP_DECLARE_FUNCTION_ADDRESS, NPHP_EMPTY_LIST_ADDRESS, NPHP_END_SHARED_WALK_ADDRESS,
+    NPHP_EXTRACT_SLOT_ADDRESS, NPHP_FIND_COMMON_LOG_ADDRESS, NPHP_FIND_EXPONENTIAL_ADDRESS,
+    NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_HYPOTENUSE_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS,
+    NPHP_FIND_JOINED_ITEM_ADDRESS, NPHP_FIND_NATURAL_LOG_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS,
+    NPHP_FIND_REMAINDER_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_FIND_TEXT_ITEM_ADDRESS,
+    NPHP_FIND_WRITTEN_ITEM_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS,
+    NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS,
+    NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_LIST_ARGUMENTS_ADDRESS,
+    NPHP_LIST_GLOBALS_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
+    NPHP_MARK_USER_CALL_ADDRESS, NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS,
+    NPHP_PICK_EVAL_SEEDED_ADDRESS, NPHP_PICK_SEEDED_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS,
+    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_RAISE_FLOAT_ADDRESS,
+    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS,
+    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
+    NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS, NPHP_READ_SHARED_ADDRESS,
+    NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS,
+    NPHP_REFUSE_FEW_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
+    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
+    NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
+    NPHP_RESOLVE_CALL_ADDRESS, NPHP_ROUND_DOWN_ADDRESS, NPHP_ROUND_FLOAT_ADDRESS,
+    NPHP_ROUND_UP_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
+    NPHP_SET_PLACE_ADDRESS, NPHP_SHARE_SPREAD_ADDRESS, NPHP_SHARE_VALUE_ADDRESS,
+    NPHP_SPREAD_ARRAY_ADDRESS, NPHP_START_ARRAY_ADDRESS, NPHP_START_SHARED_WALK_ADDRESS,
     NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
     NPHP_TAKE_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
     NPHP_USE_POINTER_ADDRESS, NPHP_USE_SCOPE_ADDRESS, NPHP_VALUES_END_EVAL_RUNTIME,
     NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_NATIVE_RUNTIME, NPHP_VALUES_END_NUMBERS_RUNTIME,
-    NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_TURNS_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
-    NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
-    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
-    NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_SHARED_ADDRESS,
+    NPHP_WALK_TURNS_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_CHANGED_COPY_ADDRESS, NPHP_WRITE_CHANGED_NUMBER_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS,
+    NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS,
+    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The bits of an infinite float shifted left by one, which loses its
@@ -5546,7 +5547,72 @@ impl NativeCompiler<'_> {
                 let assembler = &mut self.code_assembler;
                 assembler.emit_load_effective(RSI_REGISTER, source_field);
                 assembler.emit_load_effective(RDI_REGISTER, target_field);
-                self.emit_value_routine(NPHP_SHARE_VALUE_ADDRESS, block_index);
+                self.emit_offset_call(NPHP_SHARE_VALUE_ADDRESS, block_index, instruction_line);
+            }
+            CodeInstruction::ShareSpread {
+                array_slot,
+                source_slot,
+                text_index,
+            } => {
+                let sharing_bytes = &bytecode_program.text_items[text_index as usize];
+                let text_offset = self.add_constant(sharing_bytes);
+                let slot_base = self.slot_base;
+                let assembler = &mut self.code_assembler;
+                for (address_register, value_slot) in
+                    [(RDI_REGISTER, array_slot), (RSI_REGISTER, source_slot)]
+                {
+                    if value_slot == NO_RESULT_SLOT {
+                        assembler.emit_load_constant(address_register, 0);
+                    } else {
+                        assembler.emit_load_effective(
+                            address_register,
+                            find_cell_field(slot_base, value_slot),
+                        );
+                    }
+                }
+                assembler.emit_load_address(RDX_REGISTER, text_offset);
+                assembler.emit_load_constant(RCX_REGISTER, sharing_bytes.len() as i64);
+                self.emit_offset_call(NPHP_SHARE_SPREAD_ADDRESS, block_index, instruction_line);
+            }
+            CodeInstruction::StartSharedWalk { list_slot } => {
+                self.code_assembler
+                    .emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
+                self.emit_offset_call(
+                    NPHP_START_SHARED_WALK_ADDRESS,
+                    block_index,
+                    instruction_line,
+                );
+            }
+            CodeInstruction::WalkShared {
+                list_slot,
+                value_slot,
+                key_slot,
+                target_index,
+            } => {
+                let assembler = &mut self.code_assembler;
+                assembler
+                    .emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
+                assembler
+                    .emit_load_effective(RSI_REGISTER, find_cell_field(self.slot_base, value_slot));
+                if key_slot == NO_RESULT_SLOT {
+                    assembler.emit_load_constant(RDX_REGISTER, 0);
+                } else {
+                    assembler.emit_load_effective(
+                        RDX_REGISTER,
+                        find_cell_field(self.slot_base, key_slot),
+                    );
+                }
+                self.emit_offset_call(NPHP_WALK_SHARED_ADDRESS, block_index, instruction_line);
+                // The record's cell has no value once there is no turn.
+                let assembler = &mut self.code_assembler;
+                assembler
+                    .emit_compare_byte(find_tag_field(self.slot_base, list_slot + 1), INTEGER_TAG);
+                assembler.emit_jump_if(EQUAL_CONDITION, instruction_labels[target_index as usize]);
+            }
+            CodeInstruction::EndSharedWalk { list_slot } => {
+                self.code_assembler
+                    .emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
+                self.emit_value_routine(NPHP_END_SHARED_WALK_ADDRESS, block_index);
             }
             CodeInstruction::ListGlobals { target_slot } => {
                 self.code_assembler.emit_load_effective(
@@ -5959,6 +6025,7 @@ impl NativeCompiler<'_> {
                 target_slot,
                 frame_index,
                 first_position,
+                keeps_references,
             } => {
                 let frame_layout = &bytecode_program.frame_items[frame_index as usize];
                 let (Some(count_slot), Some(function_index)) =
@@ -5976,7 +6043,10 @@ impl NativeCompiler<'_> {
                 );
                 assembler.emit_load_constant(RSI_REGISTER, i64::from(first_position));
                 assembler.emit_load_effective(RDX_REGISTER, find_cell_field(self.slot_base, 0));
-                assembler.emit_load_constant(RCX_REGISTER, i64::from(parameter_count));
+                assembler.emit_load_constant(
+                    RCX_REGISTER,
+                    i64::from(parameter_count) | i64::from(keeps_references) << 32,
+                );
                 assembler.emit_load_extended_constant(0, count_slot);
                 self.emit_names_routine(NPHP_LIST_ARGUMENTS_ADDRESS);
                 self.emit_names_check(block_index, instruction_line);
@@ -13855,8 +13925,22 @@ pub(crate) fn list_read_slots(
         | CodeInstruction::ListArguments { .. }
         | CodeInstruction::CountArguments { .. } => (None, None, None),
         // The array a `foreach` goes over, and the place it is at.
-        CodeInstruction::WalkNext { list_slot, .. } => {
+        CodeInstruction::WalkNext { list_slot, .. }
+        | CodeInstruction::StartSharedWalk { list_slot }
+        | CodeInstruction::EndSharedWalk { list_slot } => {
             (Some(list_slot), list_slot.checked_add(1), None)
+        }
+        CodeInstruction::WalkShared {
+            list_slot,
+            value_slot,
+            key_slot,
+            ..
+        } => {
+            let mut slot_items = vec![list_slot, list_slot + 1, value_slot];
+            if key_slot != NO_RESULT_SLOT {
+                slot_items.push(key_slot);
+            }
+            return slot_items;
         }
         CodeInstruction::EchoValue {
             echo_operand: source_operand,
@@ -14036,6 +14120,15 @@ pub(crate) fn list_read_slots(
             target_slot,
             source_slot,
         } => (Some(target_slot), Some(source_slot), None),
+        CodeInstruction::ShareSpread {
+            array_slot,
+            source_slot,
+            ..
+        } => (
+            Some(array_slot).filter(|&array_slot| array_slot != NO_RESULT_SLOT),
+            Some(source_slot).filter(|&source_slot| source_slot != NO_RESULT_SLOT),
+            None,
+        ),
         CodeInstruction::ReadGlobal { global_slot, .. }
         | CodeInstruction::UnsetGlobal { global_slot } => (Some(global_slot), None, None),
         CodeInstruction::ListGlobals { .. } => (None, None, None),

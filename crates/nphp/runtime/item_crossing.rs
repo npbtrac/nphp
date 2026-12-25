@@ -23,8 +23,7 @@ pub fn create_item(script_value: ScriptValue) -> Option<ItemValue> {
             return Some(unsafe { ItemValue::take_cell(item_text.into_cell()) });
         }
         ScriptValue::ArrayItems(array_value) => return Some(ItemValue::create_array(array_value)),
-        // The value: an element that shares it is made by the steps for `&`.
-        ScriptValue::SharedValue(shared_value) => return Some(shared_value.find_value().clone()),
+        ScriptValue::SharedValue(shared_value) => return Some(ItemValue::create_shared(shared_value)),
     };
     // Safety: a cell with no block.
     Some(unsafe {
@@ -48,6 +47,9 @@ pub fn take_item(item_value: ItemValue) -> Option<ScriptValue> {
 pub fn read_item(item_value: &ItemValue) -> Option<ScriptValue> {
     if item_value.is_unset() {
         return Some(ScriptValue::NoValue);
+    }
+    if let Some(shared_value) = item_value.view_reference() {
+        return Some(ScriptValue::SharedValue(shared_value.clone()));
     }
     Some(match item_value.view_value() {
         ValueView::NullValue => ScriptValue::NullValue,

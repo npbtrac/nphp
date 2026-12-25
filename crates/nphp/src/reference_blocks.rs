@@ -16,10 +16,75 @@ struct ReferenceBlock {
     held_value: ItemValue,
 }
 
+/// Where a reference's value is in its block, for compiled code.
+#[cfg_attr(nphp_runtime, allow(dead_code))]
+pub const HELD_VALUE_OFFSET: usize = core::mem::offset_of!(ReferenceBlock, held_value);
+
+/// What a call with `...$values` gives by reference: 8 bytes that say which
+/// of its values, by their places (the last bit stands for that place and
+/// every later one), one byte for the way ([`SpreadSharing::ELEMENT_WAY`]
+/// and the others), then the function's name and those of its parameters,
+/// with a 0 before each.
+#[derive(Clone, Copy)]
+pub struct SpreadSharing<'text> {
+    sharing_bytes: &'text [u8],
+}
+
+impl<'text> SpreadSharing<'text> {
+    /// `name(...$values)`: references as the array has them.
+    pub const ELEMENT_WAY: u8 = 0;
+    /// `call_user_func_array`: a value that is no reference gives a
+    /// warning.
+    pub const ARRAY_WAY: u8 = 1;
+    /// `call_user_func`: each value gives a warning.
+    pub const VALUE_WAY: u8 = 2;
+    /// How many places it tells apart.
+    pub const PLACE_COUNT: usize = 63;
+
+    pub fn read_bytes(sharing_bytes: &'text [u8]) -> SpreadSharing<'text> {
+        SpreadSharing { sharing_bytes }
+    }
+
+    pub fn is_shared(self, argument_position: usize) -> bool {
+        let place_number = argument_position.min(Self::PLACE_COUNT);
+        self.sharing_bytes[place_number / 8] >> (place_number % 8) & 1 != 0
+    }
+
+    pub fn gives_warnings(self) -> bool {
+        self.sharing_bytes[8] != Self::ELEMENT_WAY
+    }
+
+    pub fn gives_values(self) -> bool {
+        self.sharing_bytes[8] == Self::VALUE_WAY
+    }
+
+    /// PHP's warning for a value where a variable should be.
+    pub fn write_warning(
+        self,
+        argument_position: usize,
+        message_writer: &mut dyn core::fmt::Write,
+    ) -> core::fmt::Result {
+        let mut name_items = self.sharing_bytes[9..]
+            .split(|&name_byte| name_byte == 0)
+            .map(|name_bytes| core::str::from_utf8(name_bytes).unwrap_or_default());
+        let function_name = name_items.next().unwrap_or_default();
+        write!(
+            message_writer,
+            "{function_name}(): Argument #{}",
+            argument_position + 1
+        )?;
+        if let Some(parameter_name) = name_items.nth(argument_position) {
+            write!(message_writer, " (${parameter_name})")?;
+        }
+        message_writer.write_str(" must be passed by reference, value given")
+    }
+}
+
 const REFERENCE_SIZE: usize = size_of::<ReferenceBlock>();
 const _: () = assert!(REFERENCE_SIZE == 24);
 
 /// One use of a reference. The value it holds is never a reference.
+#[repr(transparent)]
 pub struct ReferenceValue(NonNull<ReferenceBlock>);
 
 impl ReferenceValue {
@@ -121,6 +186,82 @@ impl ReferenceValue {
         let block_address = self.0.as_ptr() as u64;
         core::mem::forget(self);
         block_address
+    }
+}
+
+/// An array's element that may be a reference.
+impl ItemValue {
+    /// The element's value: that of its reference, when it is one.
+    #[inline(always)]
+    pub fn see_through(&self) -> &ItemValue {
+        if !self.is_reference() {
+            return self;
+        }
+        // Safety: the reference is live as long as the element is.
+        unsafe { &*self.find_held_address() }
+    }
+
+    /// [`Self::see_through`], to change where it is.
+    #[inline(always)]
+    pub fn see_through_mut(&mut self) -> &mut ItemValue {
+        if !self.is_reference() {
+            return self;
+        }
+        // Safety: the reference is live as long as the element is, and the
+        // element is the caller's to change.
+        unsafe { &mut *self.find_held_address() }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn find_held_address(&self) -> *mut ItemValue {
+        match self.view_reference() {
+            // Safety: only an address is taken.
+            Some(shared_value) => unsafe { shared_value.find_value_mut() },
+            None => unreachable!("it is a reference"),
+        }
+    }
+
+    /// The element as a copy of its array has it: a reference only one
+    /// place uses is a value like any other (PHP's `zend_array_dup`).
+    #[inline(always)]
+    pub fn copy_item(&self) -> ItemValue {
+        if self.is_reference() {
+            self.copy_reference()
+        } else {
+            self.clone()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn copy_reference(&self) -> ItemValue {
+        match self.view_reference() {
+            Some(shared_value) if shared_value.is_used_once() => shared_value.find_value().clone(),
+            _ => self.clone(),
+        }
+    }
+
+    /// The value of a reference only this element used; the element as it
+    /// is otherwise.
+    #[inline(always)]
+    pub fn settle_reference(self) -> ItemValue {
+        if self.is_reference() {
+            self.settle_shared()
+        } else {
+            self
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn settle_shared(self) -> ItemValue {
+        match self.take_reference() {
+            Ok(shared_value) => shared_value
+                .take_value()
+                .unwrap_or_else(ItemValue::create_shared),
+            Err(item_value) => item_value,
+        }
     }
 }
 

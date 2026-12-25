@@ -9,8 +9,10 @@ use crate::array_blocks::{
     find_block_size,
 };
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
+use crate::reference_blocks::ReferenceValue;
 use crate::script_value::{ScriptValue, TextValue, release_block_bytes, reserve_block_bytes};
 use crate::value_rules::NumberValue;
+use crate::walk_records::WalkRecord;
 
 pub type ItemValue = ScriptValue;
 /// A string as the interpreter has it, whose block a longer key uses.
@@ -36,12 +38,25 @@ thread_local! {
     /// (`script_allocator.rs`).
     static KEPT_FIRST_BLOCKS: [core::cell::Cell<*mut u8>; KEPT_BLOCK_COUNT] =
         const { [const { core::cell::Cell::new(core::ptr::null_mut()) }; KEPT_BLOCK_COUNT] };
+    /// The loops by reference that run (`walk_records.rs`): the last one
+    /// started.
+    static WALK_RECORD: core::cell::Cell<*mut WalkRecord> =
+        const { core::cell::Cell::new(core::ptr::null_mut()) };
     /// The last key a large table was found not to have.
     static LAST_MISS: [core::cell::Cell<u64>; 4] = const { [const { core::cell::Cell::new(0) }; 4] };
     /// The strings of the short keys read last, as their blocks' addresses
     /// (`key_texts.rs`): lost with their thread as the blocks above are.
     static KEPT_KEYS: [core::cell::Cell<KeptKey>; KEPT_KEY_COUNT] =
         const { [const { core::cell::Cell::new([0; 2]) }; KEPT_KEY_COUNT] };
+}
+
+/// The last loop by reference started of those that run; null for none.
+pub fn read_walk_record() -> *mut WalkRecord {
+    WALK_RECORD.with(core::cell::Cell::get)
+}
+
+pub fn write_walk_record(walk_record: *mut WalkRecord) {
+    WALK_RECORD.with(|kept_record| kept_record.set(walk_record));
 }
 
 /// What is kept of the short keys read last, at a place.
@@ -136,6 +151,30 @@ impl ScriptValue {
             self,
             ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) | ScriptValue::SharedValue(_)
         )
+    }
+
+    #[inline(always)]
+    pub fn is_reference(&self) -> bool {
+        matches!(self, ScriptValue::SharedValue(_))
+    }
+
+    pub fn view_reference(&self) -> Option<&ReferenceValue> {
+        match self {
+            ScriptValue::SharedValue(shared_value) => Some(shared_value),
+            _ => None,
+        }
+    }
+
+    /// The reference it is; the value itself when it is none.
+    pub fn take_reference(self) -> Result<ReferenceValue, ScriptValue> {
+        match self {
+            ScriptValue::SharedValue(shared_value) => Ok(shared_value),
+            other_value => Err(other_value),
+        }
+    }
+
+    pub fn create_shared(shared_value: ReferenceValue) -> ScriptValue {
+        ScriptValue::SharedValue(shared_value)
     }
 
     /// Its whole number, when it is one.

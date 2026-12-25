@@ -2120,6 +2120,8 @@ pub unsafe extern "C" fn nphp_list_arguments(
     // call wrote; the call kept its values past the parameters in the list,
     // or in the frame's room after the list's cell when it made none.
     unsafe {
+        let keeps_references = parameter_count >> 32 != 0;
+        let parameter_count = parameter_count & u64::from(u32::MAX);
         let count_cell = frame_cells.add(count_slot as usize);
         let argument_count = (*count_cell).cell_payload;
         let value_count = argument_count.saturating_sub(first_position);
@@ -2132,9 +2134,14 @@ pub unsafe extern "C" fn nphp_list_arguments(
         let value_list = ArrayValue::create_list(value_count as usize, |place_index| {
             let argument_position = first_position + place_index as u64;
             let source_cell = if argument_position < parameter_count {
-                find_held_cell(frame_cells.add(argument_position as usize))
+                frame_cells.add(argument_position as usize)
             } else {
                 extra_cells.add((argument_position - parameter_count) as usize)
+            };
+            let source_cell = if keeps_references {
+                source_cell as *const ValueCell
+            } else {
+                find_held_cell(source_cell) as *const ValueCell
             };
             // A parameter the function took the value of away is `null`.
             if read_tag(source_cell) == UNSET_TAG {
@@ -2143,9 +2150,12 @@ pub unsafe extern "C" fn nphp_list_arguments(
                 ItemValue::copy_from(source_cell)
             }
         });
-        let Some(value_list) = value_list else {
+        let Some(mut value_list) = value_list else {
             return write_failure(ArrayFailure::MemoryShortage.into());
         };
+        if keeps_references {
+            value_list.note_references();
+        }
         (*(target_cell as *mut ItemValue)).write_over(ItemValue::create_array(value_list));
     }
     0

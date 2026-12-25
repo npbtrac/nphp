@@ -12,6 +12,7 @@ use crate::program_walk::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{AssignTarget, ScriptExpression, ScriptProgram, ScriptStatement};
+use crate::value_rules::FindKind;
 
 /// Gives the parameters `&$name` the variables of their calls. The code of
 /// `eval` can't have one yet, nor can a script beside it, so the program's
@@ -23,7 +24,7 @@ pub fn share_arguments(script_program: &mut ScriptProgram) -> Result<(), ScriptE
         .filter_map(|script_function| script_function.function_body.as_ref())
         .find(|function_body| function_body.has_references());
     let Some(sharing_function) = sharing_function else {
-        return Ok(());
+        return refuse_new_elements(script_program);
     };
     if script_program.uses_eval || script_program.is_arriving_code {
         return Err(ScriptError::create_error(
@@ -35,7 +36,67 @@ pub fn share_arguments(script_program: &mut ScriptProgram) -> Result<(), ScriptE
     }
     #[cfg(not(nphp_runtime))]
     crate::shared_arguments::share_call_arguments(script_program)?;
-    Ok(())
+    refuse_new_elements(script_program)
+}
+
+/// Refuses `add($list[])` where `add` takes a value, as PHP does.
+fn refuse_new_elements(script_program: &mut ScriptProgram) -> Result<(), ScriptError> {
+    if !script_program.gives_new_elements {
+        return Ok(());
+    }
+    let ScriptProgram {
+        file_items,
+        function_items,
+        ..
+    } = script_program;
+    let mut refused_place = None;
+    for (file_index, script_file) in file_items.iter_mut().enumerate() {
+        visit_statement_parts(&mut script_file.statement_list, &mut |tree_part| {
+            find_new_element(tree_part, file_index, &mut refused_place);
+        });
+    }
+    for function_body in function_items
+        .iter_mut()
+        .filter_map(|script_function| script_function.function_body.as_mut())
+    {
+        let file_index = function_body.file_index;
+        visit_statement_parts(&mut function_body.statement_list, &mut |tree_part| {
+            find_new_element(tree_part, file_index, &mut refused_place);
+        });
+    }
+    match refused_place {
+        Some((file_index, line_number)) => Err(ScriptError::create_error(
+            ErrorKind::DeclarationMistake,
+            "Cannot use [] for reading",
+            &file_items[file_index].file_name,
+            line_number,
+        )),
+        None => Ok(()),
+    }
+}
+
+fn find_new_element(
+    tree_part: TreePart<'_>,
+    file_index: usize,
+    refused_place: &mut Option<(usize, u32)>,
+) {
+    let mut visit_inner =
+        |inner_part: TreePart<'_>| find_new_element(inner_part, file_index, refused_place);
+    match tree_part {
+        TreePart::WrittenTarget(assign_target) => {
+            visit_target_parts(assign_target, &mut visit_inner);
+        }
+        TreePart::ValueExpression(script_expression) => {
+            visit_expression_parts(script_expression, &mut visit_inner);
+            if let ScriptExpression::ShareElement {
+                element_target: AssignTarget::TextOffset { line_number, .. },
+                is_argument: true,
+            } = script_expression
+            {
+                refused_place.get_or_insert((file_index, *line_number));
+            }
+        }
+    }
 }
 
 /// Changes the uses of the variables used with `&`, in every scope. Files
@@ -96,6 +157,11 @@ fn collect_shared_slots(tree_part: TreePart<'_>, shared_slots: &mut BTreeSet<usi
     match tree_part {
         TreePart::WrittenTarget(assign_target) => {
             visit_target_parts(assign_target, &mut visit_inner);
+            if let AssignTarget::SharedTarget(inner_target) = assign_target
+                && let AssignTarget::VariableSlot(variable_slot) = **inner_target
+            {
+                shared_slots.insert(variable_slot);
+            }
         }
         TreePart::ValueExpression(script_expression) => {
             visit_expression_parts(script_expression, &mut visit_inner);
@@ -108,6 +174,29 @@ fn collect_shared_slots(tree_part: TreePart<'_>, shared_slots: &mut BTreeSet<usi
                     found_argument.argument_value
             {
                 shared_slots.insert(variable_slot);
+            }
+            // `name(...$list)` makes its elements references.
+            if let ScriptExpression::SpreadCall(spread_call) = script_expression
+                && let ScriptExpression::CallFunction { argument_items, .. }
+                | ScriptExpression::CallByName {
+                    argument_items,
+                    find_kind: FindKind::VariableCall,
+                    ..
+                } = &spread_call.call_expression
+            {
+                shared_slots.extend(argument_items.iter().filter_map(|argument_value| {
+                    match argument_value {
+                        ScriptExpression::SpreadValue { spread_value, .. } => {
+                            match **spread_value {
+                                ScriptExpression::VariableRead { variable_slot, .. } => {
+                                    Some(variable_slot)
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                }));
             }
             if let ScriptExpression::AssignReference {
                 assign_target,

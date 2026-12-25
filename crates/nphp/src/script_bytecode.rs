@@ -20,6 +20,7 @@ use crate::array_items::ItemValue;
 use crate::array_paths::{PathAction, cast_to_array};
 use crate::extension_registry::FunctionIndex;
 use crate::php_messages::{E_NOTICE, E_WARNING, NoticeList};
+use crate::reference_blocks::SpreadSharing;
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
     ArgumentName, ArrayElement, AssignTarget, CombineOperator, FixedKind, FoundArgument,
@@ -694,6 +695,35 @@ pub enum CodeInstruction {
         variable_slot: u32,
         source_operand: ValueOperand,
     },
+    /// The start of a `foreach` by reference: the array of the variable
+    /// whose reference is in `list_slot`, or a value with no variable
+    /// there. The next slot is the loop's record (`walk_records.rs`).
+    StartSharedWalk {
+        list_slot: u32,
+    },
+    /// The next turn of a `foreach` by reference: as [`Self::WalkNext`],
+    /// but `value_slot` becomes the element itself.
+    WalkShared {
+        list_slot: u32,
+        value_slot: u32,
+        key_slot: u32,
+        target_index: u32,
+    },
+    /// The end of a `foreach` by reference, by any way out of it.
+    EndSharedWalk {
+        list_slot: u32,
+    },
+    /// Before `...$name` is read, with `source_slot` (or
+    /// [`NO_RESULT_SLOT`]): the variable's elements that the call takes by
+    /// reference become references; the call's values before them are in
+    /// `array_slot`, if any. Before the call, with none: the array of its
+    /// values in `array_slot` gets them as the function takes them.
+    /// `text_index`: what [`crate::reference_blocks::SpreadSharing`] reads.
+    ShareSpread {
+        array_slot: u32,
+        source_slot: u32,
+        text_index: u32,
+    },
     /// `$target = &$source`: the source's value becomes that of a
     /// reference (`null` when it has none), which both have from now on.
     ShareSlot {
@@ -881,6 +911,8 @@ pub enum CodeInstruction {
         target_slot: u32,
         frame_index: u32,
         first_position: u32,
+        /// `&...$rest`: references stay so.
+        keeps_references: bool,
     },
     /// `target = func_get_arg(<position>)`, in a frame of the layout
     /// `frame_index`; stops the script outside a function, or for a
@@ -1828,7 +1860,7 @@ struct CheckedType {
 
 /// The variable, or the element of one, a value is read from, as what a
 /// function that takes it by reference changes; `None` for any other value.
-fn find_changed_target(script_expression: &ScriptExpression) -> Option<AssignTarget> {
+pub fn find_changed_target(script_expression: &ScriptExpression) -> Option<AssignTarget> {
     let mut key_items = Vec::new();
     let mut offset_line = 0;
     let mut current_value = script_expression;
@@ -2012,6 +2044,9 @@ struct BlockCompiler {
     /// Whether code that arrives while the script runs can call its
     /// functions.
     uses_eval: bool,
+    /// What a call with `...` that is compiled next takes by reference
+    /// ([`SpreadCall`](crate::script_program::SpreadCall)).
+    spread_sharing: Option<(Vec<(usize, Vec<u8>)>, bool)>,
     /// The function whose body is compiled, by index, and the type of what
     /// it returns; the body for calls to copy when the last is `true`.
     returned_check: Option<(u32, TypeSet, bool)>,
@@ -2186,6 +2221,10 @@ fn list_changed_slots(code_instruction: CodeInstruction) -> Option<[Option<u32>;
         | CodeInstruction::UnsetGlobal { .. }
         | CodeInstruction::WriteShared { .. }
         | CodeInstruction::ShareSlot { .. }
+        | CodeInstruction::ShareSpread { .. }
+        | CodeInstruction::StartSharedWalk { .. }
+        | CodeInstruction::WalkShared { .. }
+        | CodeInstruction::EndSharedWalk { .. }
         | CodeInstruction::ListGlobals { .. }
         | CodeInstruction::UseScope { .. }
         | CodeInstruction::CompactSlot { .. } => None,
@@ -2585,10 +2624,14 @@ struct LevelJumps {
     continue_jumps: Vec<usize>,
     /// The array a `foreach` goes over, which a way out of it lets go of.
     walked_slot: Option<u32>,
+    /// Whether that loop is one by reference
+    /// ([`CodeInstruction::WalkShared`]).
+    is_shared_walk: bool,
 }
 
 /// A `foreach` whose body is being compiled.
 struct ArrayWalk {
+    is_shared_walk: bool,
     list_slot: u32,
     value_slot: u32,
     key_slot: u32,
@@ -2778,7 +2821,14 @@ fn find_inline_bodies(
                 // next turn of a loop around the call.
                 CodeInstruction::ReadShared { .. }
                 | CodeInstruction::WriteShared { .. }
-                | CodeInstruction::ShareSlot { .. } => false,
+                | CodeInstruction::ShareSlot { .. }
+                | CodeInstruction::ShareSpread { .. }
+                | CodeInstruction::StartSharedWalk { .. }
+                | CodeInstruction::WalkShared { .. }
+                | CodeInstruction::EndSharedWalk { .. } => false,
+                CodeInstruction::ChangePath { path_action, .. } if path_action.is_sharing() => {
+                    false
+                }
                 // The script's own variables are the same ones wherever
                 // the copy runs.
                 CodeInstruction::ReadGlobal { .. } | CodeInstruction::WriteGlobal { .. } => true,
@@ -3453,6 +3503,7 @@ pub fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::JumpIfCompare { target_index, .. }
         | CodeInstruction::JumpIfPresent { target_index, .. }
         | CodeInstruction::WalkNext { target_index, .. }
+        | CodeInstruction::WalkShared { target_index, .. }
         | CodeInstruction::JumpUnlessDeclared { target_index, .. }
         | CodeInstruction::JumpUnlessArray { target_index, .. }
         | CodeInstruction::StartDefault { target_index, .. }
@@ -3938,7 +3989,11 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
         },
         CodeInstruction::ReadShared { .. }
         | CodeInstruction::WriteShared { .. }
-        | CodeInstruction::ShareSlot { .. } => {
+        | CodeInstruction::ShareSlot { .. }
+        | CodeInstruction::ShareSpread { .. }
+        | CodeInstruction::StartSharedWalk { .. }
+        | CodeInstruction::WalkShared { .. }
+        | CodeInstruction::EndSharedWalk { .. } => {
             unreachable!("a body with a variable used with `&` is not copied")
         }
         CodeInstruction::ReadByName {
@@ -4262,6 +4317,17 @@ fn has_spread(argument_items: &[ScriptExpression]) -> bool {
         .any(|argument_value| matches!(argument_value, ScriptExpression::SpreadValue { .. }))
 }
 
+/// The slot of a variable used with `&`.
+fn find_shared_slot(shared_target: &AssignTarget) -> Option<u32> {
+    match shared_target {
+        AssignTarget::NamedVariable { name_value, .. } => match **name_value {
+            ScriptExpression::SharedName { variable_slot } => Some(variable_slot as u32),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether what takes an array apart may change the variable in
 /// `source_slot` before it is done.
 fn is_pattern_changing(pattern_items: &[Option<PatternElement>], source_slot: u32) -> bool {
@@ -4278,8 +4344,8 @@ fn is_pattern_changing(pattern_items: &[Option<PatternElement>], source_slot: u3
 fn is_target_changing(element_target: &AssignTarget, source_slot: u32) -> bool {
     match element_target {
         AssignTarget::VariableSlot(variable_slot) => *variable_slot as u32 == source_slot,
-        // It may name any variable.
-        AssignTarget::NamedVariable { .. } => true,
+        // It may name any variable, or be it.
+        AssignTarget::NamedVariable { .. } | AssignTarget::SharedTarget(_) => true,
         AssignTarget::TextOffset {
             base_target,
             key_items,
@@ -4302,9 +4368,11 @@ fn is_passing_elements(
     element_items: &[ArrayElement],
 ) -> bool {
     pattern_items.len() <= element_items.len()
-        && !element_items
-            .iter()
-            .any(|array_element| array_element.is_spread || array_element.key_value.is_some())
+        && !element_items.iter().any(|array_element| {
+            array_element.is_spread
+                || array_element.key_value.is_some()
+                || array_element.element_value.is_shared_element()
+        })
         && !pattern_items
             .iter()
             .flatten()
@@ -5548,6 +5616,27 @@ impl BlockCompiler {
             | CodeInstruction::ReadShared { target_slot, .. } => unknown_slot(target_slot),
             // No step but these reads a variable used with `&`.
             CodeInstruction::WriteShared { .. } | CodeInstruction::ShareSlot { .. } => None,
+            CodeInstruction::ShareSpread {
+                array_slot,
+                source_slot,
+                ..
+            } => (source_slot == NO_RESULT_SLOT)
+                .then(|| unknown_slot(array_slot))
+                .flatten(),
+            CodeInstruction::StartSharedWalk { list_slot }
+            | CodeInstruction::EndSharedWalk { list_slot } => {
+                second_write = unknown_slot(list_slot + 1);
+                unknown_slot(list_slot)
+            }
+            CodeInstruction::WalkShared {
+                value_slot,
+                key_slot,
+                ..
+            } => {
+                second_write =
+                    (key_slot != NO_RESULT_SLOT).then_some((key_slot, TypeSet::MIXED_TYPE));
+                unknown_slot(value_slot)
+            }
             // One of the script's own variables, which only the script's own
             // code has in a slot.
             CodeInstruction::WriteGlobal { .. } | CodeInstruction::UnsetGlobal { .. }
@@ -5726,7 +5815,11 @@ impl BlockCompiler {
             }
         }
         if let Some(rest_line) = function_body.rest_line {
-            self.collect_rest(function_body.parameter_items.len() as u32, rest_line);
+            self.collect_rest(
+                function_body.parameter_items.len() as u32,
+                rest_line,
+                function_body.is_rest_reference,
+            );
         }
         self.compile_statement_list(&function_body.statement_list);
         self.is_compiling_body = false;
@@ -6998,6 +7091,7 @@ impl BlockCompiler {
             written_names: None,
             strict_file_items: Vec::new(),
             uses_eval: false,
+            spread_sharing: None,
             returned_check: None,
             known_types: KnownTypes::default(),
             call_target_items: Vec::new(),
@@ -7912,6 +8006,10 @@ impl BlockCompiler {
                 target_index: jump_target,
                 ..
             }
+            | CodeInstruction::WalkShared {
+                target_index: jump_target,
+                ..
+            }
             | CodeInstruction::StartDefault {
                 target_index: jump_target,
                 ..
@@ -8255,13 +8353,15 @@ impl BlockCompiler {
                 argument_items,
                 argument_lines,
                 line_number,
-            } if has_spread(argument_items) => Some(ScriptExpression::CallFunction {
-                function_index: *function_index,
-                written_name: written_name.clone(),
-                argument_items: self.flatten_call_spreads(argument_items)?,
-                argument_lines: argument_lines.clone(),
-                line_number: *line_number,
-            }),
+            } if has_spread(argument_items) && self.spread_sharing.is_none() => {
+                Some(ScriptExpression::CallFunction {
+                    function_index: *function_index,
+                    written_name: written_name.clone(),
+                    argument_items: self.flatten_call_spreads(argument_items)?,
+                    argument_lines: argument_lines.clone(),
+                    line_number: *line_number,
+                })
+            }
             _ => None,
         }
     }
@@ -8455,13 +8555,22 @@ impl BlockCompiler {
                 body_list,
                 line_number,
             } => {
-                let walked_compiled = self.compile_value(walked_value);
-                let array_walk = self.start_walk(
-                    walked_compiled,
-                    value_target,
-                    key_target.as_ref(),
-                    *line_number,
-                );
+                let array_walk = if value_target.has_shared_target() {
+                    self.start_shared_walk(
+                        walked_value,
+                        value_target,
+                        key_target.as_ref(),
+                        *line_number,
+                    )
+                } else {
+                    let walked_compiled = self.compile_value(walked_value);
+                    self.start_walk(
+                        walked_compiled,
+                        value_target,
+                        key_target.as_ref(),
+                        *line_number,
+                    )
+                };
                 self.compile_statement_list(body_list);
                 self.finish_walk(array_walk);
             }
@@ -8531,6 +8640,7 @@ impl BlockCompiler {
                 if !self.is_compiling_body {
                     self.release_walks(self.level_items.len());
                 } else {
+                    self.end_shared_walks();
                     // It may be copied into the frame that calls it.
                     self.release_named_reads(0, Some(return_operand));
                 }
@@ -8624,6 +8734,7 @@ impl BlockCompiler {
             }
         }
         ArrayWalk {
+            is_shared_walk: false,
             list_slot,
             value_slot,
             key_slot,
@@ -8632,6 +8743,253 @@ impl BlockCompiler {
             branch_start,
             line_number,
         }
+    }
+
+    /// [`Self::start_walk`] by reference.
+    #[cold]
+    #[inline(never)]
+    fn start_shared_walk(
+        &mut self,
+        walked_value: &ScriptExpression,
+        value_target: &AssignTarget,
+        key_target: Option<&AssignTarget>,
+        line_number: u32,
+    ) -> ArrayWalk {
+        let list_slot = self.allocate_temporary();
+        self.allocate_temporary();
+        if let ScriptExpression::ShareVariable { variable_slot } = walked_value {
+            // PHP warns of a variable with no value first.
+            // One with no value stays so.
+            self.emit_instruction(
+                CodeInstruction::ReadShared {
+                    target_slot: list_slot,
+                    variable_slot: *variable_slot as u32,
+                    frame_index: self.current_frame_index,
+                    is_quiet: false,
+                    is_taken: false,
+                },
+                create_place(line_number, [0, 0]),
+            );
+            let null_operand = self.add_constant(ScriptConstant::NullValue);
+            let empty_jump = self.emit_instruction(
+                CodeInstruction::JumpIfCompare {
+                    comparison_operator: ComparisonOperator::IsIdentical,
+                    jump_when: true,
+                    left_operand: ValueOperand::SlotValue(list_slot),
+                    right_operand: null_operand,
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            );
+            self.compile_into(walked_value, list_slot);
+            let start_index = self.find_next_index();
+            self.patch_jump(empty_jump, start_index);
+        } else {
+            self.compile_into(walked_value, list_slot);
+        }
+        self.emit_instruction(
+            CodeInstruction::StartSharedWalk { list_slot },
+            create_place(line_number, [line_number, 0]),
+        );
+        let start_jump = self.emit_jump();
+        let body_index = self.find_next_index();
+        self.known_types.forget_all();
+        self.forget_reached(None);
+        let branch_start = self.enter_branch();
+        self.level_items.push(LevelJumps {
+            walked_slot: Some(list_slot),
+            is_shared_walk: true,
+            ..LevelJumps::default()
+        });
+        let value_slot = match value_target {
+            AssignTarget::SharedTarget(inner_target)
+                if let Some(variable_slot) = find_shared_slot(inner_target) =>
+            {
+                variable_slot
+            }
+            _ => self.allocate_temporary(),
+        };
+        let key_slot = key_target.map_or(NO_RESULT_SLOT, |_| self.allocate_temporary());
+        match value_target {
+            AssignTarget::SharedTarget(inner_target) => {
+                if find_shared_slot(inner_target).is_none() {
+                    self.store_reference(inner_target, value_slot);
+                }
+            }
+            AssignTarget::ElementList { pattern_items } => {
+                self.take_shared_elements(pattern_items, value_slot);
+                self.release_temporary(value_slot);
+            }
+            _ => unreachable!("a loop by reference has one"),
+        }
+        if let Some(key_target) = key_target {
+            self.emit_target_store(key_target, key_slot, line_number);
+        }
+        ArrayWalk {
+            is_shared_walk: true,
+            list_slot,
+            value_slot,
+            key_slot,
+            start_jump,
+            body_index,
+            branch_start,
+            line_number,
+        }
+    }
+
+    /// Makes `assign_target` the reference that is in the temporary value
+    /// `reference_slot`, which goes.
+    fn store_reference(&mut self, assign_target: &AssignTarget, reference_slot: u32) {
+        if let Some(variable_slot) = find_shared_slot(assign_target) {
+            self.emit_instruction(
+                CodeInstruction::MoveValue {
+                    target_slot: variable_slot,
+                    source_slot: reference_slot,
+                },
+                InstructionPlace::default(),
+            );
+            return;
+        }
+        let AssignTarget::TextOffset {
+            base_target,
+            key_items,
+            line_number,
+        } = assign_target
+        else {
+            unreachable!("the reader refuses `&` of anything else")
+        };
+        let (name_operand, compiled_items) = self.compile_key_list(base_target, key_items);
+        self.emit_reference_store(
+            (base_target, name_operand),
+            &compiled_items,
+            (reference_slot, *line_number),
+        );
+    }
+
+    /// [`Self::store_reference`] in an element, once its keys are worked
+    /// out.
+    fn emit_reference_store(
+        &mut self,
+        (base_target, name_operand): (&AssignTarget, Option<ValueOperand>),
+        compiled_items: &[Option<CompiledValue>],
+        (reference_slot, line_number): (u32, u32),
+    ) {
+        let source_compiled = CompiledValue {
+            value_operand: ValueOperand::SlotValue(reference_slot),
+            read_line: 0,
+        };
+        self.emit_path_change(
+            (base_target, name_operand),
+            compiled_items,
+            (
+                PathAction::StoreReference,
+                Some(source_compiled),
+                line_number,
+            ),
+            NO_RESULT_SLOT,
+        );
+    }
+
+    /// `&<target>`: its reference into `target_slot`.
+    fn compile_share(&mut self, shared_target: &AssignTarget, target_slot: u32) {
+        if let Some(source_slot) = find_shared_slot(shared_target) {
+            self.emit_instruction(
+                CodeInstruction::ShareSlot {
+                    target_slot,
+                    source_slot,
+                },
+                InstructionPlace::default(),
+            );
+            return;
+        }
+        let AssignTarget::TextOffset {
+            base_target,
+            key_items,
+            line_number,
+        } = shared_target
+        else {
+            unreachable!("the reader refuses `&` of anything else")
+        };
+        let (name_operand, compiled_items) = self.compile_key_list(base_target, key_items);
+        self.emit_path_change(
+            (base_target, name_operand),
+            &compiled_items,
+            (PathAction::TakeReference, None, *line_number),
+            target_slot,
+        );
+    }
+
+    /// [`Self::take_elements`] of a list with `&` in it, from the variable
+    /// or the element whose reference is in `source_slot`.
+    #[cold]
+    #[inline(never)]
+    fn take_shared_elements(&mut self, pattern_items: &[Option<PatternElement>], source_slot: u32) {
+        for (element_index, pattern_element) in pattern_items.iter().enumerate() {
+            let Some(pattern_element) = pattern_element else {
+                continue;
+            };
+            let line_number = pattern_element.line_number;
+            let index_value = ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(
+                element_index as i64,
+            ));
+            let key_value = pattern_element.key_value.as_ref().unwrap_or(&index_value);
+            if !pattern_element.element_target.has_shared_target() {
+                let held_slot = self.read_reference(source_slot);
+                self.take_elements(
+                    &[Some(PatternElement {
+                        key_value: Some(key_value.clone()),
+                        element_target: pattern_element.element_target.clone(),
+                        line_number,
+                    })],
+                    CompiledValue {
+                        value_operand: ValueOperand::SlotValue(held_slot),
+                        read_line: 0,
+                    },
+                );
+                self.release_temporary(held_slot);
+                continue;
+            }
+            let element_slot = self.allocate_temporary();
+            self.compile_share(
+                &AssignTarget::TextOffset {
+                    base_target: Box::new(AssignTarget::NamedVariable {
+                        name_value: Box::new(ScriptExpression::SharedName {
+                            variable_slot: source_slot as usize,
+                        }),
+                        line_number,
+                    }),
+                    key_items: vec![Some(key_value.clone())],
+                    line_number,
+                },
+                element_slot,
+            );
+            match &pattern_element.element_target {
+                AssignTarget::SharedTarget(inner_target) => {
+                    self.store_reference(inner_target, element_slot);
+                }
+                AssignTarget::ElementList { pattern_items } => {
+                    self.take_shared_elements(pattern_items, element_slot);
+                    self.release_temporary(element_slot);
+                }
+                _ => unreachable!("it was looked for just above"),
+            }
+        }
+    }
+
+    /// The value of the reference in `reference_slot`, in a temporary value.
+    fn read_reference(&mut self, reference_slot: u32) -> u32 {
+        let target_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::ReadShared {
+                target_slot,
+                variable_slot: reference_slot,
+                frame_index: self.current_frame_index,
+                is_quiet: true,
+                is_taken: false,
+            },
+            InstructionPlace::default(),
+        );
+        target_slot
     }
 
     /// Where a `foreach` puts a value or a key: the variable itself, or a
@@ -8696,6 +9054,9 @@ impl BlockCompiler {
                 self.take_elements(pattern_items, source_compiled);
                 self.release_temporary(source_slot);
             }
+            AssignTarget::SharedTarget(_) => {
+                unreachable!("what has one takes references")
+            }
         }
     }
 
@@ -8718,6 +9079,17 @@ impl BlockCompiler {
         source_value: &ScriptExpression,
         target_slot: Option<u32>,
     ) {
+        if source_value.is_shared_element() {
+            let source_slot = self.allocate_temporary();
+            self.compile_into(source_value, source_slot);
+            self.take_shared_elements(pattern_items, source_slot);
+            if let Some(target_slot) = target_slot {
+                let held_slot = self.read_reference(source_slot);
+                self.give_result(target_slot, held_slot);
+            }
+            self.release_temporary(source_slot);
+            return;
+        }
         if target_slot.is_none()
             && let ScriptExpression::ArrayLiteral { element_items, .. } = source_value
             && self.pass_elements(pattern_items, element_items, false)
@@ -9145,12 +9517,13 @@ impl BlockCompiler {
 
     /// `...$rest`: the values of the call past the parameters, at the start
     /// of a function's body.
-    fn collect_rest(&mut self, parameter_count: u32, line_number: u32) {
+    fn collect_rest(&mut self, parameter_count: u32, line_number: u32, is_reference: bool) {
         self.emit_instruction(
             CodeInstruction::ListArguments {
                 target_slot: parameter_count,
                 frame_index: self.current_frame_index,
                 first_position: parameter_count,
+                keeps_references: is_reference,
             },
             create_place(line_number, [0, 0]),
         );
@@ -9206,6 +9579,76 @@ impl BlockCompiler {
         }
     }
 
+    /// [`CodeInstruction::ShareSpread`] for each function the call may be
+    /// one of: before `spread_value` is read, when it is a variable, or
+    /// before the call.
+    #[cold]
+    #[inline(never)]
+    fn share_spread(
+        &mut self,
+        spread_sharing: &Option<(Vec<(usize, Vec<u8>)>, bool)>,
+        callee_slot: u32,
+        (array_slot, line_number): (u32, u32),
+        spread_value: Option<&ScriptExpression>,
+    ) {
+        let Some((sharing_items, is_found)) = spread_sharing else {
+            return;
+        };
+        let source_slot = match spread_value {
+            Some(spread_value) => {
+                let source_slot = find_changed_target(spread_value)
+                    .as_ref()
+                    .and_then(find_shared_slot);
+                let Some(source_slot) = source_slot else {
+                    return;
+                };
+                source_slot
+            }
+            None => NO_RESULT_SLOT,
+        };
+        for (function_index, sharing_bytes) in sharing_items {
+            if spread_value.is_some() && SpreadSharing::read_bytes(sharing_bytes).gives_warnings() {
+                continue;
+            }
+            let next_jump =
+                is_found.then(|| self.emit_function_look(callee_slot, *function_index, false));
+            let text_index = self.text_items.len() as u32;
+            self.text_items.push(sharing_bytes.clone());
+            self.emit_instruction(
+                CodeInstruction::ShareSpread {
+                    array_slot,
+                    source_slot,
+                    text_index,
+                },
+                create_place(line_number, [0, 0]),
+            );
+            if let Some(next_jump) = next_jump {
+                let next_index = self.instruction_items.len() as u32;
+                self.patch_jump(next_jump, next_index);
+            }
+        }
+    }
+
+    /// Goes on elsewhere when the function whose number is in
+    /// `callee_slot` is `function_index` (`jump_when`), or when it isn't.
+    fn emit_function_look(
+        &mut self,
+        callee_slot: u32,
+        function_index: usize,
+        jump_when: bool,
+    ) -> usize {
+        self.emit_instruction(
+            CodeInstruction::JumpIfCompare {
+                comparison_operator: ComparisonOperator::IsIdentical,
+                jump_when,
+                left_operand: ValueOperand::SlotValue(callee_slot),
+                right_operand: ValueOperand::ConstantValue(function_index as i64),
+                target_index: 0,
+            },
+            InstructionPlace::default(),
+        )
+    }
+
     /// A call whose values are the elements of an array: `name(...$values)`
     /// or `call_user_func_array(name, $values)`. The function is found first
     /// (`found_name`: by a name and a kind; its number otherwise), then the
@@ -9217,6 +9660,7 @@ impl BlockCompiler {
         argument_items: &[ScriptExpression],
         (line_number, target_slot): (u32, u32),
     ) {
+        let spread_sharing = self.spread_sharing.take();
         let number_slot = self.allocate_temporary();
         // The function's number, then the array.
         let callee_slot = self.allocate_temporary();
@@ -9247,6 +9691,12 @@ impl BlockCompiler {
         }
         match argument_items {
             [ScriptExpression::SpreadValue { spread_value, .. }] => {
+                self.share_spread(
+                    &spread_sharing,
+                    callee_slot,
+                    (NO_RESULT_SLOT, line_number),
+                    Some(spread_value),
+                );
                 self.compile_into(spread_value, array_slot);
             }
             [values_value] if is_array_call => self.compile_into(values_value, array_slot),
@@ -9263,12 +9713,35 @@ impl BlockCompiler {
                         line_number: spread_line,
                     } = argument_value
                     {
+                        self.share_spread(
+                            &spread_sharing,
+                            callee_slot,
+                            (array_slot, line_number),
+                            Some(spread_value),
+                        );
                         let source_compiled = self.compile_value(spread_value);
                         self.emit_spread(
                             array_slot,
                             source_compiled,
                             (argument_items.len() - 1 - argument_index, true),
                             *spread_line,
+                        );
+                        continue;
+                    }
+                    if spread_sharing.is_some() {
+                        let reference_slot = self.allocate_temporary();
+                        match argument_value {
+                            ScriptExpression::ShareFound(found_argument) => self
+                                .compile_found_argument(
+                                    found_argument,
+                                    (reference_slot, callee_slot),
+                                ),
+                            _ => self.compile_into(argument_value, reference_slot),
+                        }
+                        self.emit_reference_store(
+                            (&AssignTarget::VariableSlot(array_slot as usize), None),
+                            &[None],
+                            (reference_slot, line_number),
                         );
                         continue;
                     }
@@ -9285,6 +9758,12 @@ impl BlockCompiler {
                 }
             }
         }
+        self.share_spread(
+            &spread_sharing,
+            callee_slot,
+            (array_slot, line_number),
+            None,
+        );
         self.emit_instruction(
             CodeInstruction::CopyValue {
                 target_slot: number_slot,
@@ -9310,6 +9789,7 @@ impl BlockCompiler {
     /// The end of a `foreach`, after its body.
     fn finish_walk(&mut self, array_walk: ArrayWalk) {
         let ArrayWalk {
+            is_shared_walk,
             list_slot,
             value_slot,
             key_slot,
@@ -9321,27 +9801,59 @@ impl BlockCompiler {
         self.leave_branch(&mut branch_start);
         self.patch_jump_here(start_jump);
         let leave_jumps = self.end_loop_body();
-        let next_jump = self.emit_instruction(
-            CodeInstruction::WalkNext {
-                list_slot,
-                value_slot,
-                key_slot,
-                target_index: 0,
-            },
-            InstructionPlace::default(),
-        );
+        let (next_instruction, next_place) = if is_shared_walk {
+            (
+                CodeInstruction::WalkShared {
+                    list_slot,
+                    value_slot,
+                    key_slot,
+                    target_index: 0,
+                },
+                create_place(line_number, [0, 0]),
+            )
+        } else {
+            (
+                CodeInstruction::WalkNext {
+                    list_slot,
+                    value_slot,
+                    key_slot,
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            )
+        };
+        let next_jump = self.emit_instruction(next_instruction, next_place);
         self.aim_back_jumps([next_jump], body_index, line_number);
         self.land_jumps(leave_jumps);
-        self.emit_walk_release(list_slot);
+        self.emit_walk_release((list_slot, is_shared_walk));
+    }
+
+    /// Ends the loops by reference around a `return`: their records aren't
+    /// the frame's to let go of.
+    fn end_shared_walks(&mut self) {
+        let walked_slots: Vec<u32> = self
+            .level_items
+            .iter()
+            .rev()
+            .filter(|level_jumps| level_jumps.is_shared_walk)
+            .filter_map(|level_jumps| level_jumps.walked_slot)
+            .collect();
+        for walked_slot in walked_slots {
+            self.emit_walk_release((walked_slot, true));
+        }
     }
 
     /// Lets go of the array a `foreach` went over: one kept would make the
     /// next write to the variable it came from copy it.
-    fn emit_walk_release(&mut self, list_slot: u32) {
+    fn emit_walk_release(&mut self, (list_slot, is_shared_walk): (u32, bool)) {
         self.emit_instruction(
-            CodeInstruction::UnsetSlot {
-                variable_slot: list_slot,
-                keeps_room: false,
+            if is_shared_walk {
+                CodeInstruction::EndSharedWalk { list_slot }
+            } else {
+                CodeInstruction::UnsetSlot {
+                    variable_slot: list_slot,
+                    keeps_room: false,
+                }
             },
             InstructionPlace::default(),
         );
@@ -9350,12 +9862,12 @@ impl BlockCompiler {
     /// Lets go of the arrays of the `level_count` innermost loops, which a
     /// jump leaves.
     fn release_walks(&mut self, level_count: usize) {
-        let walked_slots: Vec<u32> = self
+        let walked_slots: Vec<(u32, bool)> = self
             .level_items
             .iter()
             .rev()
             .take(level_count)
-            .filter_map(|level_jumps| level_jumps.walked_slot)
+            .filter_map(|level_jumps| Some((level_jumps.walked_slot?, level_jumps.is_shared_walk)))
             .collect();
         for walked_slot in walked_slots {
             self.emit_walk_release(walked_slot);
@@ -9670,30 +10182,51 @@ impl BlockCompiler {
                 key_items,
                 line_number,
             } => self.compile_unset_offset(base_target, key_items, *line_number),
-            AssignTarget::ElementList { .. } => {
+            AssignTarget::ElementList { .. } | AssignTarget::SharedTarget(_) => {
                 unreachable!("only `=` and `foreach` take an array apart")
             }
         }
     }
 
-    /// `$name = &$other`, both by their slots.
-    fn compile_reference(&mut self, assign_target: &AssignTarget, source_target: &AssignTarget) {
-        let [target_slot, source_slot] =
-            [assign_target, source_target].map(|shared_target| match shared_target {
-                AssignTarget::NamedVariable { name_value, .. }
-                    if let ScriptExpression::SharedName { variable_slot } = **name_value =>
-                {
-                    variable_slot as u32
-                }
-                _ => unreachable!("the reader refuses `&` of anything else"),
-            });
-        self.emit_instruction(
-            CodeInstruction::ShareSlot {
-                target_slot,
-                source_slot,
-            },
-            InstructionPlace::default(),
+    /// `$name = &$other`, `$list[<key>] = &$other`; the slot of the
+    /// value, when `gives_value`.
+    fn compile_reference(
+        &mut self,
+        assign_target: &AssignTarget,
+        source_target: &AssignTarget,
+        gives_value: bool,
+    ) -> u32 {
+        if let Some(target_slot) = find_shared_slot(assign_target) {
+            self.compile_share(source_target, target_slot);
+            return if gives_value {
+                self.read_reference(target_slot)
+            } else {
+                NO_RESULT_SLOT
+            };
+        }
+        let AssignTarget::TextOffset {
+            base_target,
+            key_items,
+            line_number,
+        } = assign_target
+        else {
+            unreachable!("the reader refuses `&` of anything else")
+        };
+        // The keys come first, as they are written.
+        let (name_operand, compiled_items) = self.compile_key_list(base_target, key_items);
+        let reference_slot = self.allocate_temporary();
+        self.compile_share(source_target, reference_slot);
+        let value_slot = if gives_value {
+            self.read_reference(reference_slot)
+        } else {
+            NO_RESULT_SLOT
+        };
+        self.emit_reference_store(
+            (base_target, name_operand),
+            &compiled_items,
+            (reference_slot, *line_number),
         );
+        value_slot
     }
 
     /// `unset($name[<key>])`: the element goes, if it is there.
@@ -9811,7 +10344,9 @@ impl BlockCompiler {
                 assign_target,
                 source_target,
                 ..
-            } => self.compile_reference(assign_target, source_target),
+            } => {
+                self.compile_reference(assign_target, source_target, false);
+            }
             // `$name;` alone reads nothing in PHP: no warning.
             ScriptExpression::VariableRead { .. } => {}
             ScriptExpression::VariableByName { name_value, .. }
@@ -10157,6 +10692,9 @@ impl BlockCompiler {
                     InstructionPlace::default(),
                 );
             }
+            ScriptExpression::ShareElement { element_target, .. } => {
+                self.compile_share(element_target, target_slot);
+            }
             ScriptExpression::ShareResult {
                 shared_value,
                 function_index,
@@ -10238,6 +10776,7 @@ impl BlockCompiler {
             ScriptExpression::ListArguments { line_number } => {
                 self.emit_instruction(
                     CodeInstruction::ListArguments {
+                        keeps_references: false,
                         target_slot,
                         frame_index: self.current_frame_index,
                         first_position: 0,
@@ -10259,6 +10798,11 @@ impl BlockCompiler {
             ),
             ScriptExpression::NamedCall(named_call) => {
                 self.compile_named_call(named_call, target_slot);
+            }
+            ScriptExpression::SpreadCall(spread_call) => {
+                self.spread_sharing =
+                    Some((spread_call.sharing_items.clone(), spread_call.is_found));
+                self.compile_into(&spread_call.call_expression, target_slot);
             }
             // `count(get_defined_vars())`: the variables are counted
             // where they are, with no array made of them. The step is
@@ -10669,19 +11213,15 @@ impl BlockCompiler {
             ScriptExpression::AssignReference {
                 assign_target,
                 source_target,
-                line_number,
-            } => {
-                self.compile_reference(assign_target, source_target);
-                let AssignTarget::NamedVariable { name_value, .. } = assign_target else {
-                    unreachable!("a variable used with `&` is one found by its name");
-                };
-                let name_operand = self.compile_steady_name(name_value, None);
-                let value_slot = self.emit_read_by_name(name_operand, *line_number);
-                CompiledValue {
-                    value_operand: ValueOperand::SlotValue(value_slot),
-                    read_line: 0,
-                }
-            }
+                ..
+            } => CompiledValue {
+                value_operand: ValueOperand::SlotValue(self.compile_reference(
+                    assign_target,
+                    source_target,
+                    true,
+                )),
+                read_line: 0,
+            },
             ScriptExpression::ListGlobals { .. }
             | ScriptExpression::UseScope { .. }
             | ScriptExpression::CompactNames { .. } => {
@@ -10837,10 +11377,12 @@ impl BlockCompiler {
             | ScriptExpression::IncludeFile { .. }
             | ScriptExpression::IncludePath { .. }
             | ScriptExpression::ShareVariable { .. }
+            | ScriptExpression::ShareElement { .. }
             | ScriptExpression::ShareResult { .. }
             | ScriptExpression::ShareFound(_)
             | ScriptExpression::CallFunction { .. }
-            | ScriptExpression::NamedCall(_) => {
+            | ScriptExpression::NamedCall(_)
+            | ScriptExpression::SpreadCall(_) => {
                 let target_slot = self.allocate_temporary();
                 self.compile_into(script_expression, target_slot);
                 CompiledValue {
@@ -11281,8 +11823,18 @@ impl BlockCompiler {
                 .key_value
                 .as_ref()
                 .map(|key_value| self.compile_value(key_value));
-            let source_compiled = self.compile_value(&array_element.element_value);
             let element_line = array_element.line_number;
+            if array_element.element_value.is_shared_element() {
+                let reference_slot = self.allocate_temporary();
+                self.compile_into(&array_element.element_value, reference_slot);
+                self.emit_reference_store(
+                    (&AssignTarget::VariableSlot(array_slot as usize), None),
+                    &[key_compiled],
+                    (reference_slot, element_line),
+                );
+                continue;
+            }
+            let source_compiled = self.compile_value(&array_element.element_value);
             if array_element.is_spread {
                 self.emit_spread(
                     array_slot,
@@ -11583,6 +12135,7 @@ impl BlockCompiler {
         if element_items.len() > MOST_TEMPLATE_ELEMENTS
             || element_items.iter().any(|array_element| {
                 array_element.is_spread
+                    || array_element.element_value.is_shared_element()
                     || array_element
                         .key_value
                         .as_ref()
@@ -12201,7 +12754,7 @@ impl BlockCompiler {
             return;
         }
         match &find_changed_target(pointed_value) {
-            Some(AssignTarget::ElementList { .. }) => {
+            Some(AssignTarget::ElementList { .. } | AssignTarget::SharedTarget(_)) => {
                 unreachable!("only `=` and `foreach` take an array apart")
             }
             Some(AssignTarget::VariableSlot(variable_slot)) => emit_use(
@@ -12295,33 +12848,17 @@ impl BlockCompiler {
             sharing_items,
             line_number,
         } = found_argument;
-        let emit_look = |block_compiler: &mut Self, function_index: usize, jump_when: bool| {
-            block_compiler.emit_instruction(
-                CodeInstruction::JumpIfCompare {
-                    comparison_operator: ComparisonOperator::IsIdentical,
-                    jump_when,
-                    left_operand: ValueOperand::SlotValue(callee_slot),
-                    right_operand: ValueOperand::ConstantValue(function_index as i64),
-                    target_index: 0,
-                },
-                InstructionPlace::default(),
-            )
+        // Only one of the two ways runs, each with its own keys.
+        let shared_target = match found_argument.is_user_call() {
+            true => None,
+            false => find_changed_target(argument_value),
         };
-        let shared_slot = match argument_value {
-            ScriptExpression::VariableByName { name_value, .. }
-                if !found_argument.is_user_call() =>
-            {
-                match **name_value {
-                    ScriptExpression::SharedName { variable_slot } => Some(variable_slot as u32),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        if let Some(source_slot) = shared_slot {
+        if let Some(shared_target) = shared_target {
             let share_jumps: Vec<usize> = sharing_items
                 .iter()
-                .map(|sharing_function| emit_look(self, sharing_function.function_index, true))
+                .map(|sharing_function| {
+                    self.emit_function_look(callee_slot, sharing_function.function_index, true)
+                })
                 .collect();
             let mut branch_start = self.enter_branch();
             self.compile_into(argument_value, target_slot);
@@ -12334,20 +12871,17 @@ impl BlockCompiler {
             for share_jump in share_jumps {
                 self.patch_jump(share_jump, share_index);
             }
-            self.emit_instruction(
-                CodeInstruction::ShareSlot {
-                    target_slot,
-                    source_slot,
-                },
-                InstructionPlace::default(),
-            );
+            let mut branch_start = self.enter_branch();
+            self.compile_share(&shared_target, target_slot);
+            self.leave_branch(&mut branch_start);
             let end_index = self.instruction_items.len() as u32;
             self.patch_jump(end_jump, end_index);
             return;
         }
         self.compile_into(argument_value, target_slot);
         for sharing_function in sharing_items {
-            let next_jump = emit_look(self, sharing_function.function_index, false);
+            let next_jump =
+                self.emit_function_look(callee_slot, sharing_function.function_index, false);
             if let Some(user_warning) = &sharing_function.user_warning {
                 self.give_notice(E_WARNING, user_warning, *line_number);
             } else if argument_value.is_call_result() {
@@ -12637,7 +13171,11 @@ impl BlockCompiler {
                 line_number,
                 matches!(
                     path_action,
-                    PathAction::StoreValue | PathAction::RemoveItem | PathAction::MovePointer(_)
+                    PathAction::StoreValue
+                        | PathAction::RemoveItem
+                        | PathAction::MovePointer(_)
+                        | PathAction::TakeReference
+                        | PathAction::StoreReference
                 ),
             ),
             is_taken,
@@ -12776,7 +13314,7 @@ impl BlockCompiler {
         line_number: u32,
     ) -> u32 {
         match assign_target {
-            AssignTarget::ElementList { .. } => {
+            AssignTarget::ElementList { .. } | AssignTarget::SharedTarget(_) => {
                 unreachable!("only `=` and `foreach` take an array apart")
             }
             AssignTarget::VariableSlot(variable_slot) => {
@@ -12830,7 +13368,7 @@ impl BlockCompiler {
         line_number: u32,
     ) -> u32 {
         let (value_slot, right_compiled, name_operand) = match assign_target {
-            AssignTarget::ElementList { .. } => {
+            AssignTarget::ElementList { .. } | AssignTarget::SharedTarget(_) => {
                 unreachable!("only `=` and `foreach` take an array apart")
             }
             AssignTarget::VariableSlot(variable_slot) => {
@@ -12961,7 +13499,7 @@ impl BlockCompiler {
     ) {
         let mut branch_start = self.enter_branch();
         match assign_target {
-            AssignTarget::ElementList { .. } => {
+            AssignTarget::ElementList { .. } | AssignTarget::SharedTarget(_) => {
                 unreachable!("only `=` and `foreach` take an array apart")
             }
             AssignTarget::VariableSlot(variable_slot) => {
@@ -13510,6 +14048,9 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         ScriptExpression::NamedCall(named_call) => {
             find_expression_line(&named_call.call_expression)
         }
+        ScriptExpression::SpreadCall(spread_call) => {
+            find_expression_line(&spread_call.call_expression)
+        }
         ScriptExpression::VariableRead { line_number, .. }
         | ScriptExpression::VariableByName { line_number, .. }
         | ScriptExpression::CallByName { line_number, .. }
@@ -13537,7 +14078,9 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         ScriptExpression::AssignOffset { assign_target, .. } => match assign_target {
             AssignTarget::TextOffset { line_number, .. }
             | AssignTarget::NamedVariable { line_number, .. } => *line_number,
-            AssignTarget::VariableSlot(_) | AssignTarget::ElementList { .. } => 0,
+            AssignTarget::VariableSlot(_)
+            | AssignTarget::ElementList { .. }
+            | AssignTarget::SharedTarget(_) => 0,
         },
         ScriptExpression::JoinParts { part_items } => part_items
             .last()
@@ -13550,7 +14093,9 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::SilencedValue(inner_value)
         | ScriptExpression::CheckEmpty(inner_value) => find_expression_line(inner_value),
         ScriptExpression::GlobalName { name_value, .. } => find_expression_line(name_value),
-        ScriptExpression::SharedName { .. } | ScriptExpression::ShareVariable { .. } => 0,
+        ScriptExpression::SharedName { .. }
+        | ScriptExpression::ShareVariable { .. }
+        | ScriptExpression::ShareElement { .. } => 0,
         ScriptExpression::ShareFound(found_argument) => found_argument.line_number,
         ScriptExpression::AssignReference { line_number, .. }
         | ScriptExpression::ShareResult { line_number, .. } => *line_number,

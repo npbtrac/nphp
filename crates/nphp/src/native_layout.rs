@@ -91,7 +91,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory, and what the runtime keeps after it.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 5328;
+pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 5336;
 /// The state itself: the lists of freed blocks, and three numbers. Other
 /// fields of the program follow it.
 pub const HEAP_LISTS_SIZE: u32 = 568;
@@ -310,16 +310,21 @@ pub const CALLBACK_DEPTH_ADDRESS: u64 = DATA_ADDRESS + CALLBACK_DEPTH_FIELD as u
 /// `eval` calls a function of an extension; 0 when no such call runs.
 pub const EVAL_SPOT_FIELD: u32 = CALLBACK_DEPTH_FIELD + 8;
 pub const EVAL_SPOT_ADDRESS: u64 = DATA_ADDRESS + EVAL_SPOT_FIELD as u64;
+/// The address of the record of the last loop by reference started, of
+/// those that run (`src/walk_records.rs`); 0 for none.
+pub const WALK_RECORD_FIELD: u32 = EVAL_SPOT_FIELD + 8;
+#[allow(dead_code)]
+pub const WALK_RECORD_ADDRESS: u64 = DATA_ADDRESS + WALK_RECORD_FIELD as u64;
 /// The call that calls a function of an extension with [`USER_CALL_FLAG`]
 /// (`UserCall` in `runtime/value_cells.rs`): right only until something
 /// else is called, so the extension's piece reads it first.
-pub const USER_CALL_FIELD: u32 = EVAL_SPOT_FIELD + 8;
+pub const USER_CALL_FIELD: u32 = WALK_RECORD_FIELD + 8;
 #[allow(dead_code)]
 pub const USER_CALL_ADDRESS: u64 = DATA_ADDRESS + USER_CALL_FIELD as u64;
 /// The fields of the heap, of arrays, of scopes, of the piece for
 /// `eval` and of extensions, each with its size, in the order they are in: none may be where
 /// another is, and the last ends where the fields here do.
-const LAST_FIELD_ITEMS: [(u32, u32); 26] = [
+const LAST_FIELD_ITEMS: [(u32, u32); 27] = [
     (HEAP_STATE_FIELD, HEAP_LISTS_SIZE),
     (SETTINGS_STATE_FIELD, 8),
     (NAME_SHAPE_FIELD, 8),
@@ -346,6 +351,7 @@ const LAST_FIELD_ITEMS: [(u32, u32); 26] = [
     (EXTENSION_TABLE_FIELD, 8),
     (CALLBACK_DEPTH_FIELD, 8),
     (EVAL_SPOT_FIELD, 8),
+    (WALK_RECORD_FIELD, 8),
 ];
 const _: () = {
     let mut field_index = 1;

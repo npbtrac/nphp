@@ -140,6 +140,11 @@ fn find_slot_effect(
         // It writes only a cell of the place's own.
         | CodeInstruction::KeepDefault { .. } => Vec::new(),
         CodeInstruction::WriteShared { variable_slot, .. } => vec![variable_slot],
+        CodeInstruction::ShareSpread {
+            array_slot,
+            source_slot,
+            ..
+        } => vec![array_slot, source_slot],
         // Both hold the reference after it.
         CodeInstruction::ShareSlot {
             target_slot,

@@ -12,14 +12,15 @@ use super::*;
 use crate::array_blocks::{
     ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, ArrayValue, BLOCK_FORM_OFFSET, ELEMENT_COUNT_OFFSET,
     KEY_MARKS_OFFSET, MOST_HINTED_PLACES, MOST_KEPT_ROOM, NEXT_KEY_BITS, NEXT_KEY_OFFSET,
-    NO_NEXT_KEY, POINTER_PLACE_OFFSET, ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
+    NO_NEXT_KEY, POINTER_PLACE_OFFSET, ROOM_COUNT_OFFSET, SHARED_FORM, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
 use crate::native_layout::{
-    KEPT_KEYS_ADDRESS, NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET,
-    TEXT_SIZE_OFFSET, WALK_ADDS_KEY, WALK_STEPS_DOWN,
+    KEPT_KEYS_ADDRESS, NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, REFERENCE_TAG, TEXT_HEADER_SIZE,
+    TEXT_LENGTH_OFFSET, TEXT_SIZE_OFFSET, WALK_ADDS_KEY, WALK_STEPS_DOWN,
 };
+use crate::reference_blocks::HELD_VALUE_OFFSET;
 use crate::value_rules::{OffsetReadKind, PointerUse, StepDirection, find_text_key};
 
 /// `mov r64, [base + disp8]` and the like, for
@@ -597,6 +598,7 @@ impl NativeCompiler<'_> {
             assembler,
             ready_label,
             read_kind.is_test().then_some(general_label),
+            false,
         );
         if read_kind.is_quiet() {
             assembler.begin_cold_code();
@@ -800,7 +802,10 @@ impl NativeCompiler<'_> {
                 ArithmeticOperator::AddOperator | ArithmeticOperator::SubtractOperator
             ),
             PathAction::RemoveItem => !gives_result,
-            PathAction::JoinText | PathAction::MovePointer(_) => false,
+            PathAction::JoinText
+            | PathAction::MovePointer(_)
+            | PathAction::TakeReference
+            | PathAction::StoreReference => false,
         };
         let (last_key, outer_keys) = key_items.split_last()?;
         if !is_known || (last_key.is_none() && path_action != PathAction::StoreValue) {
@@ -1162,7 +1167,7 @@ impl NativeCompiler<'_> {
         let ready_label = assembler.create_label();
         assembler.emit_base_operation(LOAD_WORD, RCX_REGISTER, RDX_REGISTER, TAG_OFFSET);
         assembler.emit_base_operation(LOAD_WORD, RAX_REGISTER, RDX_REGISTER, 0);
-        emit_block_use(assembler, ready_label, None);
+        emit_block_use(assembler, ready_label, None, true);
         self.emit_pair_release(value_slot, (RAX_REGISTER, RCX_REGISTER));
         let assembler = &mut self.code_assembler;
         assembler.emit_store_memory(find_cell_field(slot_base, value_slot), RAX_REGISTER);
@@ -1172,10 +1177,22 @@ impl NativeCompiler<'_> {
             assembler.emit_load_memory(RAX_REGISTER, list_field);
             emit_form_compare(assembler);
             assembler.emit_jump_if(NOT_EQUAL_CONDITION, table_label);
+            let list_label = assembler.create_label();
+            assembler.place_label(list_label);
             assembler.emit_load_memory(RAX_REGISTER, place_field);
             assembler.emit_bytes(&[0x48, 0xFF, 0xC8]); // dec rax
             assembler.begin_cold_code();
             assembler.place_label(table_label);
+            // A list with references.
+            const _: () = assert!(LIST_FORM | SHARED_FORM == 0x80);
+            assembler.emit_base_operation(
+                CONSTANT_BYTE,
+                COMPARE_NUMBER,
+                RAX_REGISTER,
+                BLOCK_FORM_OFFSET as u8,
+            );
+            assembler.emit_bytes(&[SHARED_FORM]);
+            assembler.emit_jump_if(EQUAL_CONDITION, list_label);
             let key_labels = TableKeyLabels {
                 number_label: assembler.create_label(),
                 block_label: assembler.create_label(),
@@ -1528,6 +1545,9 @@ impl NativeCompiler<'_> {
         assembler.emit_load_address(RSI_REGISTER, text_offset);
         emit_form_compare(assembler);
         assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
+        // The runtime looks through the elements that are references.
+        const _: () = assert!(LIST_FORM == 0 && SHARED_FORM == 0x80);
+        assembler.emit_jump_if(SIGN_CONDITION, search_label);
         if packed_word != 0 {
             // What a table keeps for a short key: its bytes.
             assembler.emit_load_constant(RSI_REGISTER, packed_word as i64);
@@ -1629,7 +1649,7 @@ impl NativeCompiler<'_> {
             return;
         }
         if !is_moved {
-            emit_block_use(assembler, ready_label, None);
+            emit_block_use(assembler, ready_label, None, false);
             return;
         }
         let block_label = assembler.create_label();
@@ -2235,13 +2255,19 @@ fn emit_value_store(assembler: &mut CodeAssembler) {
 
 /// One use more of the string or the array rax, of the type rcx, then
 /// `ready_label`, placed here; on to `array_label` for an array, if any.
+/// `is_element`: it may be a reference, whose value it is then.
 fn emit_block_use(
     assembler: &mut CodeAssembler,
     ready_label: CodeLabel,
     array_label: Option<CodeLabel>,
+    is_element: bool,
 ) {
     let block_label = assembler.create_label();
     let used_label = assembler.create_label();
+    let look_label = assembler.create_label();
+    if is_element {
+        assembler.place_label(look_label);
+    }
     assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, imm8
     assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, block_label);
     assembler.place_label(ready_label);
@@ -2257,6 +2283,21 @@ fn emit_block_use(
     assembler.emit_jump(ready_label);
     if array_label.is_none() {
         assembler.place_label(used_label);
+        if is_element {
+            let array_label = assembler.create_label();
+            assembler.emit_bytes(&[0x80, 0xF9, REFERENCE_TAG]); // cmp cl, imm8
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, array_label);
+            let value_offset = HELD_VALUE_OFFSET as u8;
+            assembler.emit_base_operation(
+                LOAD_WORD,
+                RCX_REGISTER,
+                RAX_REGISTER,
+                value_offset + TAG_OFFSET,
+            );
+            assembler.emit_base_operation(LOAD_WORD, RAX_REGISTER, RAX_REGISTER, value_offset);
+            assembler.emit_jump(look_label);
+            assembler.place_label(array_label);
+        }
         assembler.emit_base_operation(CONSTANT_HALF, COMPARE_NUMBER, RAX_REGISTER, 0);
         assembler.emit_bytes(&[0xFF]);
         assembler.emit_jump_if(EQUAL_CONDITION, ready_label);
@@ -2275,6 +2316,10 @@ fn emit_block_use(
 fn emit_hint_search(assembler: &mut CodeAssembler, known_key: Option<i64>, found_label: CodeLabel) {
     const _: () = assert!(NUMBER_HINT_COUNT == 2048);
     let other_label = assembler.create_label();
+    // An array with references, which may be a list, is looked in by the
+    // runtime.
+    emit_form_compare(assembler);
+    assembler.emit_jump_if(SIGN_CONDITION, other_label);
     // A table that uses more places than the kept places are looked at
     // for (`MOST_HINTED_PLACES`) is searched by the runtime.
     // cmp dword [rax+disp8], imm32

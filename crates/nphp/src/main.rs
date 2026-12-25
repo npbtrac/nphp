@@ -80,6 +80,7 @@ mod source_words;
 mod text_heap;
 mod value_rules;
 mod value_types;
+mod walk_records;
 mod whole_loops;
 mod x86_assembler;
 

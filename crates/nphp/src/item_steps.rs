@@ -691,7 +691,9 @@ fn change_own_path<KeyStep>(
             current_array.is_unshared() && last_key.remove_item(current_array)
         }
         // An array's own pointer is moved the long way.
-        PathAction::MovePointer(_) => false,
+        PathAction::MovePointer(_) | PathAction::TakeReference | PathAction::StoreReference => {
+            false
+        }
         PathAction::ComputeNumber(_) | PathAction::StepValue { .. } => {
             let source_view = match path_action {
                 PathAction::ComputeNumber(_) if stored_operand != StoredOperand::NO_VALUE => {
@@ -2612,7 +2614,7 @@ fn spread_items(
         target_slot,
         source_operand,
         later_count,
-        ..
+        is_call,
     } = code_instruction
     else {
         return false;
@@ -2621,6 +2623,9 @@ fn spread_items(
     else {
         return false;
     };
+    if is_call && source_array.find_view().has_references() {
+        return false;
+    }
     let ScriptValue::ArrayItems(array_value) = &mut slot_cells[target_slot as usize] else {
         return false;
     };
@@ -3156,6 +3161,9 @@ pub(super) fn change_path_at(
             .remove_item(ArrayKey::WholeNumber(key_number))
             .is_ok();
     }
+    if path_action.is_sharing() {
+        return false;
+    }
     // A variable with no value is made an array by what is stored in it.
     let is_missing = match slot_cells[container_slot as usize] {
         ScriptValue::ArrayItems(_) => false,
@@ -3407,7 +3415,11 @@ fn change_item_quickly(
             }
             return Some(ScriptValue::NullValue);
         }
-        PathAction::StoreValue | PathAction::RemoveItem | PathAction::MovePointer(_) => {
+        PathAction::StoreValue
+        | PathAction::RemoveItem
+        | PathAction::MovePointer(_)
+        | PathAction::TakeReference
+        | PathAction::StoreReference => {
             return None;
         }
     };

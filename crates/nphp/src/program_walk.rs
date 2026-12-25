@@ -46,6 +46,9 @@ pub fn visit_target_parts(assign_target: &mut AssignTarget, visit_part: &mut Par
             }
         }
         AssignTarget::ElementList { pattern_items } => visit_pattern(pattern_items, visit_part),
+        AssignTarget::SharedTarget(inner_target) => {
+            visit_part(TreePart::WrittenTarget(inner_target));
+        }
     }
 }
 
@@ -68,6 +71,9 @@ pub fn visit_expression_parts(
         | Expression::SharedName { .. }
         | Expression::ShareVariable { .. }
         | Expression::IncludeFile { .. } => {}
+        Expression::ShareElement { element_target, .. } => {
+            visit_part(TreePart::WrittenTarget(element_target));
+        }
         Expression::ShareResult { shared_value, .. } => {
             visit_part(TreePart::ValueExpression(shared_value));
         }
@@ -137,6 +143,9 @@ pub fn visit_expression_parts(
         }
         Expression::NamedCall(named_call) => {
             visit_part(TreePart::ValueExpression(&mut named_call.call_expression));
+        }
+        Expression::SpreadCall(spread_call) => {
+            visit_part(TreePart::ValueExpression(&mut spread_call.call_expression));
         }
         Expression::TakeApart {
             pattern_items,

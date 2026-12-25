@@ -121,6 +121,7 @@ pub fn read_direct_program(
         finds_variables_by_name: true,
         unset_scope,
         uses_eval: true,
+        gives_new_elements: false,
         global_slot_items: Vec::new(),
         uses_globals: false,
         changes_named_items: false,

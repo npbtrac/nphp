@@ -69,6 +69,9 @@ mod array_blocks;
 #[path = "../src/reference_blocks.rs"]
 #[allow(dead_code)]
 mod reference_blocks;
+#[path = "../src/walk_records.rs"]
+#[allow(dead_code)]
+mod walk_records;
 #[path = "../src/array_paths.rs"]
 #[allow(dead_code)]
 mod array_paths;

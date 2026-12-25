@@ -22,7 +22,9 @@ use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView};
 #[cfg(nphp_runtime)]
 use crate::array_items::ItemValue;
 #[cfg(not(nphp_runtime))]
-use crate::array_items::{ItemValue, create_item, create_key_text, read_item, take_item};
+use crate::array_items::{
+    ItemValue, create_item, create_key_text, read_item, read_key_text, take_item,
+};
 use crate::array_items::{KeyText, create_text_key};
 use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode, StepNumbers};
@@ -35,7 +37,7 @@ use crate::extension_registry::{
 };
 use crate::included_code::{IncludedCode, IncludedPlace};
 #[cfg(nphp_runtime)]
-use crate::item_crossing::{create_item, create_key_text, read_item, take_item};
+use crate::item_crossing::{create_item, create_key_text, read_item, read_key_text, take_item};
 use crate::number_functions::{
     GivenNumber, NumberCall, call_number_function, convert_shown_value, pick_extreme,
     pick_plain_number, write_digits,
@@ -52,7 +54,7 @@ use crate::php_settings::{
     restore_setting, write_failed_limit, write_limit_warning,
 };
 use crate::random_source::{RandomSource, measure_range};
-use crate::reference_blocks::ReferenceValue;
+use crate::reference_blocks::{ReferenceValue, SpreadSharing};
 use crate::scope_names::{ScopeNames, find_name_key, sort_by_order};
 use crate::scope_rules::{
     CompactNotice, FUNCTION_FLAG_MESSAGE, ScopeFailure, ScopeVariables, VariableState,
@@ -369,6 +371,7 @@ pub fn run_script_program(
     let mut included_store = IncludedStore::default();
     included_store.mark_included(&script_program.file_items[0].canonical_path);
     let start_settings = crate::setting_files::find_start_settings();
+    crate::walk_records::forget_walks();
     crate::script_memory::start_script_memory(crate::php_settings::find_limit_bytes(
         start_settings.own_values[OwnSetting::MemoryLimit as usize].as_deref(),
     ));
@@ -6570,7 +6573,7 @@ impl<'run> ScriptInterpreter<'run> {
             .enumerate()
         {
             if let Some(argument_value) =
-                array_view.find_place_value(place_index).and_then(read_item)
+                array_view.find_call_value(place_index).and_then(read_item)
             {
                 *callee_cell = argument_value;
             }
@@ -10818,9 +10821,12 @@ impl<'run> ScriptInterpreter<'run> {
                 else {
                     unreachable!("an array is being made")
                 };
-                array_value
-                    .add_spread(source_array.find_view(), later_count as usize)
-                    .map_err(|array_failure| OperationFailure::from(array_failure).into())
+                let source_view = source_array.find_view();
+                let add_result = match is_call && source_view.has_references() {
+                    true => array_value.add_arguments(source_view),
+                    false => array_value.add_spread(source_view, later_count as usize),
+                };
+                add_result.map_err(|array_failure| OperationFailure::from(array_failure).into())
             }
             CodeInstruction::MoveValue {
                 target_slot,
@@ -11233,6 +11239,33 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 source_slot,
             } => self.share_slot(target_slot, source_slot),
+            CodeInstruction::ShareSpread {
+                array_slot,
+                source_slot,
+                text_index,
+            } => self.share_spread(array_slot, source_slot, text_index),
+            CodeInstruction::StartSharedWalk { list_slot } => self.start_shared_walk(list_slot),
+            CodeInstruction::WalkShared {
+                list_slot,
+                value_slot,
+                key_slot,
+                target_index,
+            } => {
+                if self.walk_shared([list_slot, value_slot, key_slot])? {
+                    *instruction_index = target_index as usize;
+                    Ok(())
+                } else {
+                    self.check_messages()
+                }
+            }
+            CodeInstruction::EndSharedWalk { list_slot } => {
+                if let ScriptValue::IntegerNumber(record_address) = self.take_slot(list_slot + 1) {
+                    // Safety: the slot is the loop's, which ends once.
+                    unsafe { crate::walk_records::end_walk(record_address as u64) };
+                }
+                self.write_slot(list_slot, ScriptValue::NoValue);
+                Ok(())
+            }
             CodeInstruction::ListGlobals { target_slot } => self.list_globals(target_slot),
             CodeInstruction::UseScope {
                 target_slot,
@@ -11451,7 +11484,8 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 frame_index,
                 first_position,
-            } => self.list_arguments(target_slot, frame_index, first_position),
+                keeps_references,
+            } => self.list_arguments(target_slot, frame_index, (first_position, keeps_references)),
             CodeInstruction::ReadArgument {
                 target_slot,
                 position_operand,
@@ -12543,6 +12577,144 @@ impl<'run> ScriptInterpreter<'run> {
         };
         self.slot_cells[target_slot as usize] = ScriptValue::SharedValue(shared_value);
         Ok(())
+    }
+
+    /// The start of a `foreach` by reference
+    /// ([`CodeInstruction::StartSharedWalk`]).
+    #[inline(never)]
+    fn start_shared_walk(&mut self, list_slot: u32) -> Result<(), InstructionFailure> {
+        let walked_value = match self.take_slot(list_slot) {
+            ScriptValue::SharedValue(shared_value) => shared_value,
+            walked_value => create_item(walked_value)
+                .and_then(ReferenceValue::create_reference)
+                .ok_or_else(create_text_failure)?,
+        };
+        let walked_value = if walked_value.find_value().view_array().is_some() {
+            walked_value
+        } else {
+            let mut warning_text = String::new();
+            let _ = write_walk_warning(walked_value.view_value(), &mut warning_text);
+            self.add_message(E_WARNING, warning_text);
+            ReferenceValue::create_reference(ItemValue::create_array(ArrayValue::create_empty()))
+                .ok_or_else(create_text_failure)?
+        };
+        let record_address = crate::walk_records::start_walk().ok_or_else(create_text_failure)?;
+        self.write_slot(list_slot, ScriptValue::SharedValue(walked_value));
+        self.write_slot(
+            list_slot + 1,
+            ScriptValue::IntegerNumber(record_address as i64),
+        );
+        self.check_messages()
+    }
+
+    /// [`CodeInstruction::ShareSpread`].
+    #[cold]
+    #[inline(never)]
+    fn share_spread(
+        &mut self,
+        array_slot: u32,
+        source_slot: u32,
+        text_index: u32,
+    ) -> Result<(), InstructionFailure> {
+        let spread_sharing =
+            SpreadSharing::read_bytes(&self.bytecode_program.text_items[text_index as usize]);
+        if source_slot == NO_RESULT_SLOT {
+            let value_array = match self.take_slot(array_slot) {
+                ScriptValue::ArrayItems(value_array) => value_array,
+                other_value => {
+                    self.write_slot(array_slot, other_value);
+                    return Ok(());
+                }
+            };
+            let mut warning_items = Vec::new();
+            let value_array = value_array
+                .settle_arguments(spread_sharing, |argument_position| {
+                    let mut warning_text = String::new();
+                    let _ = spread_sharing.write_warning(argument_position, &mut warning_text);
+                    warning_items.push(warning_text);
+                })
+                .ok_or_else(create_text_failure)?;
+            self.write_slot(array_slot, ScriptValue::ArrayItems(value_array));
+            for warning_text in warning_items {
+                self.add_message(E_WARNING, warning_text);
+            }
+            return self.check_messages();
+        }
+        let first_position = match self.slot_cells.get(array_slot as usize) {
+            Some(ScriptValue::ArrayItems(value_array)) if array_slot != NO_RESULT_SLOT => {
+                value_array.find_view().count_elements()
+            }
+            _ => 0,
+        };
+        let share_result = match &mut self.slot_cells[source_slot as usize] {
+            ScriptValue::ArrayItems(array_value) => {
+                array_value.share_elements(first_position, spread_sharing)
+            }
+            ScriptValue::SharedValue(shared_value) => {
+                // Safety: nothing else looks at the value while this runs.
+                match unsafe { &mut *shared_value.find_value_mut() }.find_array_mut() {
+                    Some(array_value) => array_value.share_elements(first_position, spread_sharing),
+                    None => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        };
+        share_result.map_err(|array_failure| OperationFailure::from(array_failure).into())
+    }
+
+    /// The next turn of a `foreach` by reference: whether there is one.
+    #[inline(never)]
+    fn walk_shared(
+        &mut self,
+        [list_slot, value_slot, key_slot]: [u32; 3],
+    ) -> Result<bool, InstructionFailure> {
+        let (ScriptValue::SharedValue(walked_value), &ScriptValue::IntegerNumber(record_address)) = (
+            &self.slot_cells[list_slot as usize],
+            &self.slot_cells[list_slot as usize + 1],
+        ) else {
+            return Ok(false);
+        };
+        // The loop's variable may be the array's.
+        let walked_value = walked_value.clone();
+        // Safety: the slot has the record of the loop, which goes on.
+        let found_element =
+            unsafe { crate::walk_records::find_next(record_address as u64, &walked_value) };
+        let (shared_value, item_place) = match found_element {
+            Ok(found_element) => found_element,
+            Err(crate::walk_records::WalkEnd::LastElement) => return Ok(false),
+            Err(crate::walk_records::WalkEnd::OtherValue) => {
+                let mut warning_text = String::new();
+                let _ = write_walk_warning(walked_value.view_value(), &mut warning_text);
+                self.add_message(E_WARNING, warning_text);
+                return Ok(false);
+            }
+            Err(crate::walk_records::WalkEnd::ArrayFailed(array_failure)) => {
+                return Err(OperationFailure::from(array_failure).into());
+            }
+        };
+        let found_key = match walked_value.find_value().view_array() {
+            Some(array_view) if key_slot != NO_RESULT_SLOT => {
+                Some(match array_view.find_place_text(item_place) {
+                    Some(key_text) => ScriptValue::TextString(
+                        read_key_text(item_place, key_text).ok_or_else(create_text_failure)?,
+                    ),
+                    None => match array_view.find_place_key(item_place) {
+                        ArrayKey::WholeNumber(key_number) => ScriptValue::IntegerNumber(key_number),
+                        ArrayKey::TextKey(_) => unreachable!("it has no string"),
+                    },
+                })
+            }
+            _ => None,
+        };
+        self.write_slot(value_slot, ScriptValue::SharedValue(shared_value));
+        // Safety: as above.
+        unsafe {
+            crate::walk_records::settle_last(record_address as u64, &walked_value, item_place);
+        }
+        if let Some(found_key) = found_key {
+            self.write_slot(key_slot, found_key);
+        }
+        Ok(true)
     }
 
     /// `$GLOBALS['name'] = ...`, a variable the script names.
@@ -14704,7 +14876,7 @@ impl<'run> ScriptInterpreter<'run> {
         self.start_call(function_index)?;
         let mut argument_count = 0;
         for place_index in 0..array_view.count_places() {
-            if let Some(item_value) = array_view.find_place_value(place_index) {
+            if let Some(item_value) = array_view.find_call_value(place_index) {
                 let argument_value = read_item(item_value).ok_or_else(create_text_failure)?;
                 self.pass_value(function_index, argument_count, argument_value);
                 argument_count += 1;
@@ -14821,7 +14993,7 @@ impl<'run> ScriptInterpreter<'run> {
         &mut self,
         target_slot: u32,
         frame_index: u32,
-        first_position: u32,
+        (first_position, keeps_references): (u32, bool),
     ) -> Result<(), InstructionFailure> {
         let frame_layout = self.bytecode_program.frame_items[frame_index as usize];
         let (Some(count_slot), Some(function_index)) =
@@ -14856,15 +15028,20 @@ impl<'run> ScriptInterpreter<'run> {
             match &self.slot_cells[value_slot as usize] {
                 // The function took its value away.
                 ScriptValue::NoValue => ItemValue::NULL_VALUE,
-                ScriptValue::SharedValue(shared_value) => shared_value.find_value().clone(),
+                ScriptValue::SharedValue(shared_value) if !keeps_references => {
+                    shared_value.find_value().clone()
+                }
                 slot_value => create_item(slot_value.clone()).unwrap_or_else(|| {
                     is_short = true;
                     ItemValue::NULL_VALUE
                 }),
             }
         })
-        .filter(|_| !is_short)
-        .ok_or_else(create_text_failure)?;
+        .filter(|_| !is_short);
+        let mut value_list = value_list.ok_or_else(create_text_failure)?;
+        if keeps_references {
+            value_list.note_references();
+        }
         self.write_slot(target_slot, ScriptValue::ArrayItems(value_list));
         Ok(())
     }
