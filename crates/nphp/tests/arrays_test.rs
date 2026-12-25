@@ -1038,8 +1038,10 @@ fn take_the_bytes_the_design_says() {
     }
 }
 
-/// The memory a program holds when it writes its first line on the error
-/// output; it is stopped then.
+/// The memory a program has taken for itself when it writes its first line
+/// on the error output; it is stopped then. The pages of the program's own
+/// file are left out: Linux maps more or fewer of them around the code that
+/// runs, up to 1.3 MB apart in a test build, however large the array is.
 fn read_held_bytes(program_path: &Path, argument_items: &[&str], working_folder: &Path) -> i64 {
     let mut running_program = Command::new(program_path)
         .args(argument_items)
@@ -1061,9 +1063,9 @@ fn read_held_bytes(program_path: &Path, argument_items: &[&str], working_folder:
     assert!(error_line.contains("ready"), "{error_line}");
     status_text
         .lines()
-        .find_map(|status_line| status_line.strip_prefix("VmRSS:"))
+        .find_map(|status_line| status_line.strip_prefix("RssAnon:"))
         .and_then(|size_text| size_text.trim().trim_end_matches(" kB").parse::<i64>().ok())
-        .expect("VmRSS")
+        .expect("RssAnon")
         * 1024
 }
 
