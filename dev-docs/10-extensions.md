@@ -317,4 +317,9 @@ Differences from PHP that are left:
   prints the warning first; PHP finds the wrong name first;
 - in a compiled program, a function of the script that an extension calls
   from code in `eval`, and that fails, has no line for the `eval` in its
-  stack trace.
+  stack trace; with no memory left, the call of `call_user_func` in `eval`
+  isn't the one shown;
+- of calls inside each other that `call_user_func` and
+  `call_user_func_array` make, found by their names, the trace shows the
+  outer one and the function, not those between. So it is for the
+  script's own functions.
