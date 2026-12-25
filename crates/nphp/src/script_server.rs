@@ -19,8 +19,10 @@ use std::time::{Duration, Instant};
 
 use crate::random_source::RandomSource;
 use crate::request_protocol::*;
+use crate::script_allocator::with_thread_blocks;
 use crate::script_interpreter::{RunStop, run_script_program};
 use crate::script_reader::{FileReading, read_script_program};
+use crate::small_blocks::is_small_size;
 
 /// The stack of each worker thread: enough for the deepest nesting the
 /// reader lets through and error handlers nested to their limit, as for
@@ -108,7 +110,6 @@ pub fn serve_folder(
 
 /// A worker: runs the scripts of requests, one after another.
 fn run_worker(job_receiver: &Mutex<Receiver<ScriptJob>>, folder_path: &Path) {
-    crate::script_allocator::keep_thread_blocks();
     loop {
         let Ok(script_job) = job_receiver
             .lock()
@@ -117,7 +118,18 @@ fn run_worker(job_receiver: &Mutex<Receiver<ScriptJob>>, folder_path: &Path) {
         else {
             return;
         };
-        let script_answer = run_request_script(folder_path, &script_job.request_path);
+        // Everything the script makes goes back to the worker's own lists
+        // of memory; the request and the answer are the connection's too,
+        // so they are never of those lists.
+        let mut script_answer =
+            with_thread_blocks(|| run_request_script(folder_path, &script_job.request_path));
+        if let ScriptAnswer::Output(output_bytes) = &mut script_answer
+            && is_small_size(output_bytes.capacity(), align_of::<u8>())
+        {
+            let sent_bytes = output_bytes.clone();
+            let own_bytes = std::mem::replace(output_bytes, sent_bytes);
+            with_thread_blocks(|| drop(own_bytes));
+        }
         let _ = script_job.answer_sender.send(script_answer);
     }
 }

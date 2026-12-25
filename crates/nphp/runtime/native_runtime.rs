@@ -209,6 +209,28 @@ pub unsafe extern "C" fn nphp_copy_value(target_cell: *mut ValueCell, source_cel
     unsafe { copy_cell(target_cell, source_cell) }
 }
 
+/// `target = source`, where an array is moved, and the source has `[]`.
+///
+/// # Safety
+/// As [`nphp_copy_value`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_take_value(target_cell: *mut ValueCell, source_cell: *mut ValueCell) {
+    // Safety: the caller's promise; the array's use goes to the target, and
+    // the empty array needs no count.
+    unsafe {
+        if value_cells::read_tag(source_cell) != ARRAY_TAG {
+            copy_cell(target_cell, source_cell);
+            return;
+        }
+        release_value(target_cell);
+        *target_cell = ValueCell {
+            cell_payload: (*source_cell).cell_payload,
+            cell_tag: u64::from(ARRAY_TAG),
+        };
+        (*source_cell).cell_payload = array_blocks::ArrayValue::create_empty().into_address();
+    }
+}
+
 /// The numbers of two cells that each hold a whole number, a float or a
 /// string of digits only ([`value_rules::read_digit_text`]); `None` for
 /// any other value.

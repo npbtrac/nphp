@@ -34,6 +34,25 @@ pub enum ScriptValue {
     ArrayItems(ArrayValue),
 }
 
+/// nphp doesn't build when a value of a script could be handed to another
+/// thread, or be seen by two: the counts of uses are plain numbers, which
+/// two threads would get wrong. For a type that is `Send` or `Sync`, `_`
+/// below could be more than one marker, which is an error.
+trait StaysInThread<Marker> {
+    const IS_CHECKED: () = ();
+}
+struct SentMarker;
+struct SharedMarker;
+impl<AnyValue> StaysInThread<()> for AnyValue {}
+impl<SentValue: Send> StaysInThread<SentMarker> for SentValue {}
+impl<SharedValue: Sync> StaysInThread<SharedMarker> for SharedValue {}
+const _: () = <ScriptValue as StaysInThread<_>>::IS_CHECKED;
+const _: () = <TextValue as StaysInThread<_>>::IS_CHECKED;
+const _: () = <ArrayValue as StaysInThread<_>>::IS_CHECKED;
+// A compiled program has one thread, and its cells are plain numbers.
+#[cfg(not(nphp_runtime))]
+const _: () = <crate::array_items::ItemValue as StaysInThread<_>>::IS_CHECKED;
+
 impl ScriptValue {
     /// The value as the rules see it; no value is `null`.
     #[inline(always)]
@@ -370,6 +389,7 @@ fn give_back_text_bytes(byte_count: u64) {
 /// compiled program's own strings: `false` when all would hold more than
 /// [`MAX_TEXT_TOTAL`] bytes.
 #[cfg(nphp_runtime)]
+#[inline(always)]
 fn reserve_text_bytes(text_length: u64) -> bool {
     let heap_state = crate::value_cells::find_heap_state();
     if text_length > MAX_TEXT_TOTAL - heap_state.live_bytes
@@ -384,6 +404,7 @@ fn reserve_text_bytes(text_length: u64) -> bool {
 
 /// Gives back the bytes of a freed string.
 #[cfg(nphp_runtime)]
+#[inline(always)]
 fn release_text_bytes(text_length: u64) {
     crate::value_cells::find_heap_state().live_bytes -= text_length;
     crate::script_memory::update_stack_limit();
@@ -577,21 +598,25 @@ impl TextValue {
         }
         #[cfg(test)]
         THREAD_TEXT_BYTES.with(|thread_bytes| thread_bytes.set(thread_bytes.get() + text_length));
-        let text_block = if joined_length <= SHORT_TEXT_SIZE {
-            let mut inline_bytes = [0; SHORT_TEXT_SIZE];
-            inline_bytes[..left_bytes.len()].copy_from_slice(left_bytes);
-            inline_bytes[left_bytes.len()..joined_length].copy_from_slice(right_bytes);
-            TextBlock::ShortText {
+        if joined_length <= SHORT_TEXT_SIZE {
+            // The bytes are written in the block itself: bytes just
+            // written and then moved make the processor wait for them.
+            let mut text_block = Rc::new(TextBlock::ShortText {
                 text_length: joined_length as u8,
-                inline_bytes,
+                inline_bytes: [0; SHORT_TEXT_SIZE],
+            });
+            if let Some(TextBlock::ShortText { inline_bytes, .. }) = Rc::get_mut(&mut text_block) {
+                inline_bytes[..left_bytes.len()].copy_from_slice(left_bytes);
+                inline_bytes[left_bytes.len()..joined_length].copy_from_slice(right_bytes);
             }
-        } else {
-            let mut joined_bytes = Vec::with_capacity(joined_length);
-            joined_bytes.extend_from_slice(left_bytes);
-            joined_bytes.extend_from_slice(right_bytes);
-            TextBlock::LongText(joined_bytes.into_boxed_slice())
-        };
-        Some(TextValue(Rc::new(text_block)))
+            return Some(TextValue(text_block));
+        }
+        let mut joined_bytes = Vec::with_capacity(joined_length);
+        joined_bytes.extend_from_slice(left_bytes);
+        joined_bytes.extend_from_slice(right_bytes);
+        Some(TextValue(Rc::new(TextBlock::LongText(
+            joined_bytes.into_boxed_slice(),
+        ))))
     }
 
     /// The string of all `text_items`, `joined_length` bytes: built at once.
@@ -820,6 +845,13 @@ impl TextValue {
             }
             _ => false,
         }
+    }
+
+    /// Whether more than one place uses the string's block: a key of an
+    /// array written in the script is also its program's.
+    #[inline(always)]
+    pub fn is_shared_block(&self) -> bool {
+        Rc::strong_count(&self.0) > 1
     }
 
     /// Whether both are the same string in memory, so that copying one

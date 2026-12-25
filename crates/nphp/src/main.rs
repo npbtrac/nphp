@@ -39,6 +39,7 @@ mod php_settings;
 mod random_source;
 mod request_protocol;
 mod scope_names;
+mod scope_rules;
 mod script_bytecode;
 mod script_clock;
 mod script_error;
@@ -93,6 +94,18 @@ const RUN_STACK_SIZE: usize = if cfg!(debug_assertions) {
 } else {
     256 * 1024 * 1024
 };
+
+/// The most bytes of a program's file given to the system in one write.
+///
+/// Linux keeps what was just written in blocks as large as each write, up
+/// to 2 MiB, and some versions map a whole such block into a program that
+/// reads one page of it. On ext4 with Linux 6.18, `script-epic-15.php`'s
+/// program, run right after it is compiled as a test or a deploy does,
+/// holds 1,672 KiB when it was written in one piece, 1,404 in pieces of
+/// 64 KiB and 1,280 a page at a time: then only the 64 KiB around each
+/// page it reads. (With Linux 7.0 it holds the same however it is
+/// written.)
+const PROGRAM_WRITE_SIZE: usize = 4096;
 
 const USAGE_TEXT: &str = "\
 nphp - a new, simple PHP engine with two modes
@@ -487,11 +500,74 @@ fn report_outside_files(script_program: &script_program::ScriptProgram, site_roo
 
 /// Writes the program, which its owner can run (mode 755).
 fn write_program_file(program_path: &Path, program_bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::write(program_path, program_bytes)?;
+    write_in_pieces(&mut std::fs::File::create(program_path)?, program_bytes)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(program_path, std::fs::Permissions::from_mode(0o755))?;
     }
     Ok(())
+}
+
+/// Writes all the bytes, at most [`PROGRAM_WRITE_SIZE`] of them at a time.
+fn write_in_pieces(byte_writer: &mut impl Write, written_bytes: &[u8]) -> std::io::Result<()> {
+    for byte_piece in written_bytes.chunks(PROGRAM_WRITE_SIZE) {
+        byte_writer.write_all(byte_piece)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod program_file_tests {
+    use super::{PROGRAM_WRITE_SIZE, write_in_pieces};
+
+    /// Keeps the bytes it is given, and how many came in each write.
+    struct PieceRecorder {
+        kept_bytes: Vec<u8>,
+        piece_sizes: Vec<usize>,
+    }
+
+    impl std::io::Write for PieceRecorder {
+        fn write(&mut self, given_bytes: &[u8]) -> std::io::Result<usize> {
+            self.kept_bytes.extend_from_slice(given_bytes);
+            self.piece_sizes.push(given_bytes.len());
+            Ok(given_bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A program's file goes to the system a page at a time, whatever
+    /// its size, and all of it.
+    #[test]
+    fn write_small_pieces() {
+        for byte_count in [
+            0,
+            1,
+            PROGRAM_WRITE_SIZE - 1,
+            PROGRAM_WRITE_SIZE,
+            PROGRAM_WRITE_SIZE + 1,
+            7 * PROGRAM_WRITE_SIZE + 5,
+        ] {
+            let program_bytes: Vec<u8> = (0..byte_count).map(|index| (index % 251) as u8).collect();
+            let mut piece_recorder = PieceRecorder {
+                kept_bytes: Vec::new(),
+                piece_sizes: Vec::new(),
+            };
+            write_in_pieces(&mut piece_recorder, &program_bytes).expect("written");
+            assert_eq!(piece_recorder.kept_bytes, program_bytes);
+            assert_eq!(
+                piece_recorder.piece_sizes.len(),
+                byte_count.div_ceil(PROGRAM_WRITE_SIZE)
+            );
+            assert!(
+                piece_recorder
+                    .piece_sizes
+                    .iter()
+                    .all(|&piece_size| piece_size <= PROGRAM_WRITE_SIZE)
+            );
+        }
+    }
 }

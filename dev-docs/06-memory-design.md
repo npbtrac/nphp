@@ -59,14 +59,16 @@ written once, and works on 16-byte values of either mode.
 24 bytes and the string's own in a compiled program; in interpreter mode
 40 bytes for up to 22, else 40 and the string's own.
 
-**The sizes blocks come in change (story 6, which measures them).** Today a compiled program's
-blocks are powers of two (32, 64, 128, ...). For the strings of the two
-pages below that holds 2.46 MB where PHP holds 2.04, and 3.28 where PHP
-holds 2.41: 21 and 36% more than PHP. In steps of 8 bytes up to 128, then 4
-sizes to each doubling, it is 1.95 and 2.33 MB: 5 and 3% less than PHP.
-Interpreter mode's steps go from 16 to 8 bytes: 2.48 to 2.16 MB, and 2.73
-to 2.51, which leaves it 6 and 4% above PHP on strings alone. Arrays give
-back more than that.
+**The sizes blocks come in** changed with story 6. Before it a compiled
+program's blocks were powers of two (32, 64, 128, ...). For the strings of
+the two pages below that would hold 2.46 MB where PHP holds 2.04, and 3.28
+where PHP holds 2.41: 21 and 36% more than PHP. In steps of 8 bytes up to
+128, then 4 sizes to each doubling, up to 1 MiB, it is 1.95 and 2.33 MB: 5
+and 3% less than PHP. Interpreter mode's steps went from 16 to 8 bytes:
+2.48 to 2.16 MB, and 2.73 to 2.51, which leaves it 6 and 4% above PHP on
+strings alone. Arrays give back more than that. (These are worked out from
+the lengths of the pages' strings, not measured in nphp, which can't run
+the pages yet.)
 
 ## An array
 
@@ -320,17 +322,26 @@ a second kind of processor changes those (epic 33, story 10).
 
 ## The bytes each takes
 
-Measured in PHP 8.5 for a million elements; worked out for the design,
-the room that doubling leaves over included (1,048,576 places). Story 6
-measures nphp's and corrects this table.
+For a million elements. The design's are worked out, the room that
+doubling leaves over included (1,048,576 places); the others were measured
+on Dec 23, 2026 (story 6), all the same way: how much the process holds
+at its peak, less what the same script holds without the array.
 
-| Each element | PHP | The design |
-|---|---|---|
-| a whole number in a list | 16.8 | 16.8 |
-| a string of 10 bytes in a list | 56.8 | 56.8 |
-| an element with a text key of 10 bytes | 81.9 | 77.8 |
-| an object with 3 properties, in a list | 121.2 | 96.8 |
-| an array of 3 numbers, in a list | 232.8 | 96.8 |
+| Each element | PHP 8.5 | The design | Interpreter mode | Compiled |
+|---|---|---|---|---|
+| a whole number in a list | 17.9 | 16.8 | 16.1 | 17.1 |
+| a string of 10 bytes in a list | 56.2 | 56.8 | 56.2 | 57.1 |
+| an element with a text key of 10 bytes | 80.8 | 77.8 | 77.4 | 78.4 |
+| an array of 3 numbers, in a list | 236.5 | 96.8 | 96.2 | 97.2 |
+| an object with 3 properties, in a list | 121.2 | 96.8 | no objects yet | no objects yet |
+
+Compiled, an element takes up to half a byte more than the design: the
+smaller blocks the array grew from, which nothing else has asked for.
+Before the sizes above changed, a compiled program held 80.9, 102.3 and
+145.0 bytes for the strings, the text keys and the arrays, and interpreter
+mode 63.8, 85.2 and 96.0. `arrays_test`
+(`take_the_bytes_the_design_says`) fails when an element of either mode
+takes more than 17.4, 57.4, 78.7 or 97.4 bytes.
 
 ## A real page
 

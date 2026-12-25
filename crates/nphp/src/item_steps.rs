@@ -1207,6 +1207,29 @@ pub(super) fn remove_quick_number(
     array_value.remove_number_item(key_number)
 }
 
+/// Whether `$container[$key]` is an element with a value that is not
+/// `null`, for an array and a whole number as the key; `None` for any
+/// other container or key.
+#[inline(always)]
+pub(super) fn check_number_item(
+    slot_cells: &[ScriptValue],
+    container_slot: u32,
+    key_slot: u32,
+) -> Option<bool> {
+    let (Some(ScriptValue::ArrayItems(array_value)), Some(&ScriptValue::IntegerNumber(key_number))) = (
+        slot_cells.get(container_slot as usize),
+        slot_cells.get(key_slot as usize),
+    ) else {
+        return None;
+    };
+    Some(
+        array_value
+            .find_view()
+            .find_number_item(key_number)
+            .is_some_and(|found_item| !found_item.is_missing()),
+    )
+}
+
 /// `target = $container[$key]`, as [`read_known_item`]. A whole number or a
 /// string of a list, read at a whole number, takes no call: such a read
 /// has nothing to keep aside, and its slots come in registers.

@@ -121,7 +121,8 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $form_check += $form_kind + ($form_kind == 0);
     // Epic 18: an array written out, one that grows, elements read and
     // written by their keys, in a string and in arrays in it, count, a
-    // function that gives back a changed copy, and two values swapped.
+    // function that gives back a changed copy, two values swapped, and a
+    // total by its key in $GLOBALS.
     $item_number = rand(0, 9);
     $item_list = [$item_number, 'name' => $form_text];
     $item_list[] = $form_kind;
@@ -144,6 +145,8 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     [$item_place, $form_place] = $item_pair;
     $item_total += $form_kind * 2 + $item_number + $item_place;
     $item_check += $form_kind + $form_kind + $item_number + $form_place - 1;
+    $GLOBALS['item_total'] += $form_number;
+    $item_check += $form_number;
     // Epic 19: a default value used and not, arguments by name, to a
     // function found by its name too, default values worked out when the
     // call needs them, and a function declared inside an if, with types.

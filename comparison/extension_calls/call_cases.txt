@@ -1284,3 +1284,113 @@ Stack trace:
 #0 {main}
   thrown in ROOT/main.php on line 2
 
+##### callbacks and the script's variables
+<?php
+$total_number = 1;
+$text_value = 'a';
+$gone_value = 'here';
+function change_variables($given_value) {
+    $GLOBALS['total_number'] += $given_value;
+    $GLOBALS['text_value'] .= $given_value;
+    $GLOBALS['new_value'] = [$given_value];
+    unset($GLOBALS['gone_value']);
+    return $GLOBALS['total_number'];
+}
+foreach (twin_map('change_variables', [2, 3]) as $given_number) { echo $given_number, ','; }
+echo $total_number, $text_value, $new_value[0], isset($gone_value) ? 'set' : 'unset', "\n";
+for ($turn_index = 0; $turn_index < 3; $turn_index++) {
+    $total_number = $total_number + 1;
+    twin_map('change_variables', [$turn_index]);
+    echo $total_number, ' ';
+}
+echo "\n";
+$name_value = 'twin_map';
+$name_value('change_variables', [100]);
+echo $total_number, $text_value, "\n";
+
+
+--- answer 0
+3,6,6a233unset
+7 9 12 
+112a23012100
+
+##### callbacks and the script's variables in eval
+<?php
+$total_number = 1;
+function add_total($given_value) { return $GLOBALS['total_number'] += $given_value; }
+eval('$total_number = 5; foreach (twin_map("add_total", [1, 2]) as $given_number) { echo $given_number, " "; } echo $total_number, "\n"; $made_here = 7;');
+echo $total_number, $made_here, "\n";
+eval('function add_later($given_value) { return $GLOBALS["total_number"] += 10 * $given_value; }');
+foreach (twin_map('add_later', [1, 2]) as $given_number) { echo $given_number, ' '; }
+echo $total_number, "\n";
+
+
+--- answer 0
+6 8 8
+87
+18 38 38
+
+##### the list of files from a callback alone
+<?php
+foreach (twin_map('call_user_func', ['get_included_files', 'get_required_files']) as $path_list) { echo $path_list[0], "\n"; }
+
+
+--- answer 0
+ROOT/main.php
+ROOT/main.php
+
+##### a callback that lists the files
+<?php
+function count_files($given_value) { return count(get_included_files()) + $given_value; }
+foreach (twin_map('count_files', [1, 2]) as $given_number) { echo $given_number, ' '; }
+include 'more.php';
+foreach (twin_map('count_files', [1, 2]) as $given_number) { echo $given_number, ' '; }
+foreach (twin_map('is_callable', ['twin_map', 'count_files', 'count_none']) as $is_found) { echo $is_found ? 'yes ' : 'no '; }
+echo "\n";
+--- file more.php
+<?php
+$path_names = 'none';
+
+
+--- answer 0
+2 3 3 4 yes yes no 
+
+##### the names there are, with extensions
+<?php
+function first_one() { return 1; }
+function Second_One() { return 2; }
+$list_name = 'get_defined_' . 'functions';
+$name_lists = $list_name();
+foreach ($name_lists['user'] as $list_place => $function_name) { echo $list_place, $function_name, ' '; }
+echo twin_abs(-3), "\n";
+eval('function third_one() {} $name_lists = get_defined_functions(); foreach ($name_lists["user"] as $function_name) { echo $function_name, " "; }');
+$third_number = 3;
+function read_scope($given_value) {
+    $first_part = twin_abs($given_value);
+    extract(['second_part' => $first_part + 1]);
+    foreach (get_defined_vars() as $variable_name => $variable_value) { echo $variable_name, $variable_value, ' '; }
+    return compact('first_part', 'second_part');
+}
+foreach (twin_map('read_scope', [-1, -2]) as $scope_array) { echo $scope_array['second_part'], "\n"; }
+
+
+--- answer 0
+0first_one 1second_one 2read_scope 3
+first_one second_one read_scope third_one given_value-1 first_part1 second_part2 given_value-2 first_part2 second_part3 2
+3
+
+##### values with names for compact and an extension's function
+<?php
+$shown_name = 'a';
+try_nothing(1);
+function try_nothing($given_value) { echo twin_pad(input: $given_value, length: 3), "|\n"; }
+echo twin_merge(first: [1]);
+
+--- answer 255
+
+Fatal error: Uncaught Error: Unknown named parameter $input in ROOT/main.php:4
+Stack trace:
+#0 ROOT/main.php(3): try_nothing(1)
+#1 {main}
+  thrown in ROOT/main.php on line 4
+

@@ -179,7 +179,8 @@ impl PieceTable {
             let kept_piece = self
                 .piece_items
                 .get((piece_number as usize).wrapping_sub(1))?;
-            if kept_piece.text_key == text_key && kept_piece.view_code() == code_bytes {
+            if kept_piece.text_key == text_key && has_same_bytes(kept_piece.view_code(), code_bytes)
+            {
                 return Some(kept_piece);
             }
             table_place = (table_place + 1) & place_mask;
@@ -258,22 +259,50 @@ impl PieceTable {
     }
 }
 
+/// The last 8 bytes of a text of that many or more, some of which may be
+/// in its last whole word too; a shorter text's bytes, with zeros before
+/// them. So that no loop runs as often as the length says, which the
+/// processor can't guess from one text to the next.
+#[inline(always)]
+fn read_last_bytes(text_bytes: &[u8]) -> u64 {
+    match text_bytes.last_chunk::<8>() {
+        Some(last_word) => u64::from_le_bytes(*last_word),
+        None => text_bytes.iter().fold(0, |last_number, &last_byte| {
+            last_number << 8 | u64::from(last_byte)
+        }),
+    }
+}
+
 /// A key of all the bytes of a text: texts put together at one place
 /// often start and end the same.
+#[inline(always)]
 fn find_whole_key(code_bytes: &[u8]) -> u32 {
     let add_number = |text_key: u64, next_number: u64| {
         (text_key.rotate_left(23) ^ next_number).wrapping_mul(0x9E37_79B9_7F4A_7C15)
     };
-    let (word_items, last_bytes) = code_bytes.as_chunks::<8>();
-    let text_key = word_items
+    let text_key = code_bytes
+        .as_chunks::<8>()
+        .0
         .iter()
         .fold(code_bytes.len() as u64, |text_key, word_bytes| {
             add_number(text_key, u64::from_le_bytes(*word_bytes))
         });
-    let last_number = last_bytes.iter().fold(0, |last_number, &last_byte| {
-        last_number << 8 | u64::from(last_byte)
-    });
-    (add_number(text_key, last_number) >> 32) as u32
+    (add_number(text_key, read_last_bytes(code_bytes)) >> 32) as u32
+}
+
+/// Whether two texts are the same, 8 bytes at a time and with no call:
+/// each `eval` compares its code and its place's names with those kept.
+#[inline(always)]
+fn has_same_bytes(left_bytes: &[u8], right_bytes: &[u8]) -> bool {
+    left_bytes.len() == right_bytes.len()
+        && read_last_bytes(left_bytes) == read_last_bytes(right_bytes)
+        && core::iter::zip(
+            left_bytes.as_chunks::<8>().0,
+            right_bytes.as_chunks::<8>().0,
+        )
+        .all(|(left_word, right_word)| {
+            u64::from_le_bytes(*left_word) == u64::from_le_bytes(*right_word)
+        })
 }
 
 struct KeptShape<CodeKind> {
@@ -432,8 +461,14 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
             kept_place.line_number == eval_spot.line_number
                 && (Rc::ptr_eq(&kept_place.scope_names, eval_spot.scope_names)
                     || kept_place.scope_names == *eval_spot.scope_names)
-                && kept_place.file_path == eval_spot.file_path
-                && kept_place.file_name == eval_spot.file_name
+                && has_same_bytes(
+                    kept_place.file_path.as_bytes(),
+                    eval_spot.file_path.as_bytes(),
+                )
+                && has_same_bytes(
+                    kept_place.file_name.as_bytes(),
+                    eval_spot.file_name.as_bytes(),
+                )
         })
     }
 
@@ -466,7 +501,10 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
 
 #[cfg(test)]
 mod eval_code_store_tests {
-    use super::{EvalCodeStore, EvalSpot, KeptCode, KeptPiece, PieceTable, StepNumbers};
+    use super::{
+        EvalCodeStore, EvalSpot, KeptCode, KeptPiece, PieceTable, StepNumbers, find_whole_key,
+        has_same_bytes,
+    };
     use super::{MAX_KEPT_BYTES, MAX_KEPT_PLACES, MAX_PIECE_BYTES, PIECE_ROOM_BYTES};
     use crate::scope_names::ScopeNames;
     use std::rc::Rc;
@@ -708,6 +746,27 @@ mod eval_code_store_tests {
                 );
             }
             assert_eq!(code_store.place_items.len(), MAX_KEPT_PLACES);
+        }
+    }
+
+    /// Texts of each length around the 8 bytes compared at a time, and
+    /// each with one byte changed, at every place.
+    #[test]
+    fn compare_texts_of_each_length() {
+        for text_length in 0..40_usize {
+            let first_text: Vec<u8> = (0..text_length).map(|index| index as u8 * 5 + 1).collect();
+            let same_text = first_text.clone();
+            assert!(has_same_bytes(&first_text, &same_text));
+            assert_eq!(find_whole_key(&first_text), find_whole_key(&same_text));
+            let mut longer_text = first_text.clone();
+            longer_text.push(0);
+            assert!(!has_same_bytes(&first_text, &longer_text));
+            for changed_index in 0..text_length {
+                let mut other_text = first_text.clone();
+                other_text[changed_index] ^= 0x80;
+                assert!(!has_same_bytes(&first_text, &other_text));
+                assert_ne!(find_whole_key(&first_text), find_whole_key(&other_text));
+            }
         }
     }
 }

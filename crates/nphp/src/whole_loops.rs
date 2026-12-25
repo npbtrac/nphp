@@ -15,7 +15,7 @@
 use crate::script_bytecode::{
     BytecodeProgram, CodeInstruction, NO_RESULT_SLOT, ValueOperand, find_jump_target,
 };
-use crate::value_rules::{ArithmeticOperator, CastKind};
+use crate::value_rules::{ArithmeticOperator, CastKind, ScopeUse};
 
 /// The longest loop that gets a second copy, in instructions.
 const MAX_LOOP_LENGTH: usize = 2048;
@@ -127,6 +127,8 @@ fn find_slot_effect(
         | CodeInstruction::ReturnFromFile { .. }
         | CodeInstruction::StopUnmatched { .. }
         | CodeInstruction::RefuseReference { .. }
+        | CodeInstruction::WriteGlobal { .. }
+        | CodeInstruction::UnsetGlobal { .. }
         | CodeInstruction::SilenceEnd { .. }
         | CodeInstruction::CheckName { .. }
         | CodeInstruction::StopName { .. }
@@ -136,6 +138,11 @@ fn find_slot_effect(
         | CodeInstruction::EnterBody { .. }
         // It writes only a cell of the place's own.
         | CodeInstruction::KeepDefault { .. } => Vec::new(),
+        CodeInstruction::UseScope {
+            target_slot,
+            scope_use: ScopeUse::CollectNames | ScopeUse::ListVariables,
+            ..
+        } => vec![target_slot],
         CodeInstruction::CopyValue { target_slot, .. }
         | CodeInstruction::CheckType { target_slot, .. }
         | CodeInstruction::ArithmeticValue { target_slot, .. }
@@ -157,14 +164,17 @@ fn find_slot_effect(
         | CodeInstruction::ReadConstant { target_slot, .. }
         | CodeInstruction::LoadPlacePath { target_slot, .. }
         | CodeInstruction::ReadByName { target_slot, .. }
+        | CodeInstruction::ReadGlobal { target_slot, .. }
+        | CodeInstruction::ListGlobals { target_slot }
+        | CodeInstruction::CompactSlot { target_slot, .. }
         | CodeInstruction::FindFunction { target_slot, .. }
         | CodeInstruction::CheckFunction { target_slot, .. }
         | CodeInstruction::CountArguments { target_slot, .. }
         | CodeInstruction::ListArguments { target_slot, .. }
         | CodeInstruction::ReadArgument { target_slot, .. } => vec![target_slot],
-        // A function has a frame of its own, and no way to this one yet:
-        // `global`, a parameter by reference and `extract` would be. The
-        // values it is given are let go of.
+        // A function has a frame of its own, and one way to the script's:
+        // `$GLOBALS` ([`add_outside_effect`]). The values it is given are
+        // let go of.
         CodeInstruction::CallFound {
             target_slot,
             argument_slot,
@@ -275,6 +285,40 @@ fn find_slot_effect(
         }
         _ => return SlotEffect::AnySlot,
     })
+}
+
+/// The variables of the script's own frame that may change while
+/// `code_instruction`, of that frame, runs a function: `$GLOBALS` in it
+/// reaches them. An instruction that isn't in its faster form may warn,
+/// which runs the error handler.
+fn add_outside_effect(
+    bytecode_program: &BytecodeProgram,
+    code_instruction: CodeInstruction,
+    slot_effect: SlotEffect,
+) -> SlotEffect {
+    let SlotEffect::WrittenSlots(mut written_slots) = slot_effect else {
+        return slot_effect;
+    };
+    let is_quiet = matches!(
+        code_instruction,
+        CodeInstruction::JumpTo { .. }
+            | CodeInstruction::PathKey { .. }
+            | CodeInstruction::PrintText { .. }
+            | CodeInstruction::RandomInto { .. }
+            | CodeInstruction::JumpIfPresent { .. }
+            | CodeInstruction::CopyValue {
+                source_operand: ValueOperand::ConstantItem(_) | ValueOperand::ConstantValue(_),
+                ..
+            }
+    );
+    match &bytecode_program.outside_slot_items {
+        _ if is_quiet => SlotEffect::WrittenSlots(written_slots),
+        Some(outside_slots) => {
+            written_slots.extend(outside_slots);
+            SlotEffect::WrittenSlots(written_slots)
+        }
+        None => SlotEffect::AnySlot,
+    }
 }
 
 /// The slots `code_instruction` writes in the frame it runs in; `None`
@@ -462,6 +506,7 @@ pub fn find_whole_loops(bytecode_program: &BytecodeProgram, block_index: usize) 
                 bytecode_program,
                 &instruction_items[start_index..=end_index],
                 (start_index, slot_count),
+                code_block.frame_index == 0,
                 &other_slots,
             )
         })
@@ -475,6 +520,7 @@ fn analyze_loop(
     bytecode_program: &BytecodeProgram,
     loop_items: &[CodeInstruction],
     (start_index, slot_count): (usize, usize),
+    is_script_frame: bool,
     other_slots: &SlotSet,
 ) -> Option<WholeLoop> {
     let loop_length = loop_items.len();
@@ -486,6 +532,21 @@ fn analyze_loop(
         .iter()
         .map(|&code_instruction| find_slot_effect(bytecode_program, code_instruction, 0))
         .collect();
+    // Those of an instruction that isn't in its faster form.
+    let slow_effect_items: Option<Vec<SlotEffect>> = (is_script_frame
+        && bytecode_program
+            .outside_slot_items
+            .as_ref()
+            .is_none_or(|outside_slots| !outside_slots.is_empty()))
+    .then(|| {
+        loop_items
+            .iter()
+            .zip(&effect_items)
+            .map(|(&code_instruction, slot_effect)| {
+                add_outside_effect(bytecode_program, code_instruction, slot_effect.clone())
+            })
+            .collect()
+    });
     let mut head_items = vec![false; loop_length];
     for (item_index, &code_instruction) in loop_items.iter().enumerate() {
         if let Some(target_index) = find_jump_target(code_instruction)
@@ -564,11 +625,13 @@ fn analyze_loop(
             let Some(mut whole_slots) = set_items[item_index].clone() else {
                 continue;
             };
-            apply_effect(
-                code_instruction,
-                &effect_items[item_index],
-                &mut whole_slots,
-            );
+            let slot_effect = match &slow_effect_items {
+                Some(slow_effect_items) if !has_whole_form(code_instruction, &whole_slots) => {
+                    &slow_effect_items[item_index]
+                }
+                _ => &effect_items[item_index],
+            };
+            apply_effect(code_instruction, slot_effect, &mut whole_slots);
             let next_item = (!is_path_end(code_instruction)).then_some(item_index + 1);
             let jump_item = find_jump_target(code_instruction)
                 .and_then(|target_index| (target_index as usize).checked_sub(start_index));
@@ -620,14 +683,7 @@ fn apply_effect(
     whole_slots: &mut SlotSet,
 ) {
     let is_whole = has_whole_form(code_instruction, whole_slots)
-        || matches!(
-            code_instruction,
-            CodeInstruction::RandomInto { .. }
-                | CodeInstruction::CastValue {
-                    cast_kind: CastKind::IntegerNumber,
-                    ..
-                }
-        );
+        || matches!(code_instruction, CodeInstruction::RandomInto { .. });
     match slot_effect {
         SlotEffect::AnySlot => whole_slots.word_items.fill(0),
         SlotEffect::WrittenSlots(written_slots) => {
@@ -637,6 +693,15 @@ fn apply_effect(
                 } else {
                     whole_slots.remove_slot(slot_index);
                 }
+            }
+            // The only slot it writes itself, whatever its handler did.
+            if let CodeInstruction::CastValue {
+                cast_kind: CastKind::IntegerNumber,
+                target_slot,
+                ..
+            } = code_instruction
+            {
+                whole_slots.add_slot(target_slot);
             }
         }
     }
