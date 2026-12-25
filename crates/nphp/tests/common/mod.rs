@@ -40,17 +40,32 @@ impl RunLimit for Command {
     }
 }
 
+/// Starts `command`. A program file a test just wrote may be held open for
+/// a moment by a process another thread of the tests is starting, and Linux
+/// doesn't run it until then: it is tried again, for up to a second.
+fn start_when_free(command: &mut Command) -> std::io::Result<std::process::Child> {
+    for _ in 0..100 {
+        match command.spawn() {
+            Err(start_error) if start_error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            start_result => return start_result,
+        }
+    }
+    command.spawn()
+}
+
 /// Runs `command` as `output()` does, within `run_limit`: `None` when it
 /// ran past it (it is stopped then).
 pub fn output_before_limit(
     command: &mut Command,
     run_limit: Duration,
 ) -> std::io::Result<Option<Output>> {
-    let mut child_process = command
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    let mut child_process = start_when_free(command)?;
     // Read on threads, so a full pipe never blocks the program.
     let output_thread = read_pipe_whole(child_process.stdout.take());
     let error_thread = read_pipe_whole(child_process.stderr.take());

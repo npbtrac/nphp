@@ -709,7 +709,7 @@ fn read_constant(word_bytes: &[u8]) -> Option<Option<i64>> {
     if let Some(level_number) = find_level_constant(word_bytes) {
         return Some(Some(level_number));
     }
-    if crate::value_rules::find_sorted_line(crate::name_lists::view_constant_names(), word_bytes) {
+    if crate::value_rules::is_php_constant(word_bytes) {
         return None;
     }
     Some(None)

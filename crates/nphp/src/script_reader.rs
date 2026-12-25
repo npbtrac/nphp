@@ -53,7 +53,7 @@ use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GLOBALS_NAME, NameFilter,
     OwnDefault, ScopeUse, StepDirection, ValueBuffer, ValueView, check_special_name,
-    find_own_parameters, find_sorted_line, find_text_key, find_type_name, format_value,
+    find_own_parameters, find_text_key, find_type_name, format_value, has_php_function,
 };
 use crate::value_types::TypeSet;
 
@@ -182,9 +182,7 @@ fn read_arriving_code(
 /// Whether PHP 8.5.13 has a built-in constant of this name, or an
 /// extension of nphp's.
 pub fn is_php_constant(constant_name: &[u8]) -> bool {
-    static NAME_FILTER: NameFilter = NameFilter::create_filter(name_lists::CONSTANT_NAMES);
-    NAME_FILTER.may_have(constant_name)
-        && find_sorted_line(name_lists::view_constant_names(), constant_name)
+    crate::value_rules::is_php_constant(constant_name)
         || crate::extension_registry::find_constant(constant_name).is_some()
 }
 
@@ -198,25 +196,20 @@ pub fn is_php_function(function_name: &str) -> bool {
 /// case.
 fn is_listed_function(function_name: &str) -> bool {
     PHP_FUNCTION_FILTER.may_have(function_name.as_bytes())
-        && find_sorted_line(
-            name_lists::view_function_names(),
-            function_name.to_ascii_lowercase().as_bytes(),
-        )
+        && has_php_function(function_name.to_ascii_lowercase().as_bytes())
 }
 
 /// [`is_php_function`] of a name already in lower case: no memory taken.
 pub fn is_php_lower_function(lower_name: &[u8]) -> bool {
     crate::extension_registry::find_lower_function(lower_name).is_some()
-        || PHP_FUNCTION_FILTER.may_have(lower_name)
-            && find_sorted_line(name_lists::view_function_names(), lower_name)
+        || PHP_FUNCTION_FILTER.may_have(lower_name) && has_php_function(lower_name)
 }
 
 /// [`is_php_lower_function`], with the bit
 /// [`NameFilter::find_name_bit`] gave for the name: a name looked for in
 /// several filters is hashed once.
 pub fn is_php_bit_function(lower_name: &[u8], name_bit: usize) -> bool {
-    PHP_FUNCTION_FILTER.has_bit(name_bit)
-        && find_sorted_line(name_lists::view_function_names(), lower_name)
+    PHP_FUNCTION_FILTER.has_bit(name_bit) && has_php_function(lower_name)
 }
 
 /// Says at once, for most names, that PHP has no function of that name.
@@ -2545,6 +2538,7 @@ impl<'reader> FileParser<'reader> {
                     name_value: Box::new(create_text_constant("define")),
                     argument_items: vec![create_text_constant(constant_name), constant_value],
                     find_kind: FindKind::VariableCall,
+                    is_named: false,
                     line_number,
                 },
             ));
@@ -4025,14 +4019,15 @@ impl<'reader> FileParser<'reader> {
         })
     }
 
-    /// After `rand`: `(min, max)`.
+    /// After `rand`: `(min, max)`. With no values, or a wrong number of
+    /// them, it is a call as any other's.
     fn parse_rand_call(&mut self, line_number: u32) -> Result<ScriptExpression, ScriptError> {
         let mut argument_list = self.parse_argument_list()?;
         argument_list.drop_own_names("rand");
         // PHP names the line where the call starts.
         argument_list.line_number = line_number;
-        if !argument_list.name_items.is_empty() {
-            return Ok(argument_list.create_found_call(create_text_constant("rand")));
+        if !argument_list.name_items.is_empty() || argument_list.argument_items.len() != 2 {
+            return Ok(argument_list.create_own_call("rand"));
         }
         // With `...$values`, a call by its name.
         if let Some(ScriptExpression::SpreadValue { .. }) = argument_list.argument_items.last() {
@@ -4040,17 +4035,14 @@ impl<'reader> FileParser<'reader> {
                 name_value: Box::new(create_text_constant("rand")),
                 argument_items: argument_list.argument_items,
                 find_kind: FindKind::VariableCall,
+                is_named: true,
                 line_number,
             });
         }
         let Ok([minimum_value, maximum_value]) =
             <[ScriptExpression; 2]>::try_from(argument_list.argument_items)
         else {
-            return Err(self.create_error(
-                ErrorKind::NotSupported,
-                "rand() with other than two values".to_string(),
-                line_number,
-            ));
+            unreachable!("two values");
         };
         Ok(ScriptExpression::RandomNumber {
             minimum_value: Box::new(minimum_value),
@@ -4881,7 +4873,7 @@ impl<'reader> FileParser<'reader> {
             if matches!(lower_name, "compact" | "extract" | "get_defined_vars") {
                 self.program_reader.mark_any_variable();
             }
-            return Ok(argument_list.create_found_call(create_text_constant(lower_name)));
+            return Ok(argument_list.create_own_call(lower_name));
         }
         let ArgumentList {
             mut argument_items,
@@ -4921,6 +4913,7 @@ impl<'reader> FileParser<'reader> {
             ))),
             argument_items,
             find_kind: FindKind::VariableCall,
+            is_named: true,
             line_number,
         };
         match (lower_name, argument_count) {
@@ -4936,6 +4929,7 @@ impl<'reader> FileParser<'reader> {
                     name_value: Box::new(name_value),
                     argument_items,
                     find_kind: FindKind::ArrayCall,
+                    is_named: false,
                     line_number,
                 })
             }
@@ -4965,6 +4959,7 @@ impl<'reader> FileParser<'reader> {
                     name_value: Box::new(name_value),
                     argument_items,
                     find_kind: FindKind::UserCall,
+                    is_named: false,
                     line_number,
                 })
             }
@@ -5058,6 +5053,7 @@ impl<'reader> FileParser<'reader> {
             ("func_num_args" | "func_get_args" | "func_get_arg", _) => {
                 Ok(call_by_name(argument_items))
             }
+            _ if crate::value_rules::is_number_name(lower_name) => Ok(call_by_name(argument_items)),
             (_, argument_count) => Err(self.create_error(
                 ErrorKind::NotSupported,
                 format!("{lower_name}() with {argument_count} values"),
@@ -5190,13 +5186,24 @@ impl ArgumentList {
         self.name_items.drain(..settled_count);
     }
 
+    /// A call of nphp's own function `lower_name`, which the script names,
+    /// with these values.
+    fn create_own_call(self, lower_name: &str) -> ScriptExpression {
+        self.create_call(create_text_constant(lower_name), true)
+    }
+
     /// A call of the function `name_value` names, with these values.
     fn create_found_call(self, name_value: ScriptExpression) -> ScriptExpression {
+        self.create_call(name_value, false)
+    }
+
+    fn create_call(self, name_value: ScriptExpression, is_named: bool) -> ScriptExpression {
         add_argument_names(
             ScriptExpression::CallByName {
                 name_value: Box::new(name_value),
                 argument_items: self.argument_items,
                 find_kind: FindKind::VariableCall,
+                is_named,
                 line_number: self.line_number,
             },
             self.name_items,

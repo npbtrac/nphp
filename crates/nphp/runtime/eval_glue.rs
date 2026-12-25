@@ -39,7 +39,10 @@ use crate::scope_rules::add_listed_text;
 use crate::native_layout::{
     ARRAY_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
+use crate::number_cells::{NumberPair, call_number};
+use crate::number_functions::NumberCall;
 use crate::php_messages::{ReportHead, ThrownClass, write_fatal_report, write_lossy_path};
+use crate::random_source::{measure_range, pick_seeded};
 use crate::scope_names::{ScopeNames, sort_by_order};
 use crate::script_error::ScriptError;
 use crate::script_program::IncludeKind;
@@ -904,6 +907,38 @@ pub unsafe extern "C" fn nphp_run_eval(
         Ok(()) => 0,
         Err(instruction_failure) => handle_failure(instruction_failure),
     }
+}
+
+/// As `nphp_call_number`, in a program with this piece whose script calls
+/// functions on numbers only by names it works out: this piece has them
+/// for the code it runs, so the program doesn't carry the piece for
+/// numbers too.
+///
+/// # Safety
+/// `argument_count` cells with values, of the program's memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_call_eval_number(
+    argument_cells: *const ValueCell,
+    argument_count: u64,
+    function_number: i64,
+) -> NumberPair {
+    let number_call = NumberCall {
+        function_number,
+        argument_count: argument_count as u32,
+        // `call_number` asks.
+        is_strict: false,
+    };
+    // Safety: as this function's contract.
+    unsafe { call_number(number_call, argument_cells) }
+}
+
+/// As `nphp_pick_seeded`, in such a program: `rand(first_number,
+/// second_number)` after code from `eval` gave a seed.
+#[unsafe(no_mangle)]
+pub extern "C" fn nphp_pick_eval_seeded(first_number: i64, second_number: i64) -> i64 {
+    let low_value = first_number.min(second_number);
+    let high_value = first_number.max(second_number);
+    pick_seeded(low_value, measure_range(low_value, high_value))
 }
 
 /// The number of a function code from `eval` declared, by its name (any

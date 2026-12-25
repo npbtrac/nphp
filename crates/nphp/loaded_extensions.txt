@@ -24,12 +24,12 @@ SPL
 mbstring
 Zend OPcache
 session
-standard: set_time_limit count sizeof end prev next reset current pos key extract compact constant get_cfg_var error_log call_user_func call_user_func_array register_shutdown_function ini_get ini_set ini_alter ini_restore ini_parse_quantity php_ini_scanned_files php_ini_loaded_file is_callable memory_get_usage memory_get_peak_usage memory_reset_peak_usage
+standard: set_time_limit count sizeof end prev next reset current pos key min max extract compact constant get_cfg_var error_log call_user_func call_user_func_array register_shutdown_function ini_get ini_set ini_alter ini_restore ini_parse_quantity php_ini_scanned_files php_ini_loaded_file abs ceil floor round pi is_finite is_nan intdiv is_infinite pow exp log log10 sqrt hypot deg2rad rad2deg bindec hexdec octdec decbin decoct dechex base_convert fmod fdiv fpow is_callable memory_get_usage memory_get_peak_usage memory_reset_peak_usage
 PDO
 pdo_sqlite
 Phar
 posix
-random: rand
+random: lcg_value mt_srand srand rand mt_rand mt_getrandmax getrandmax random_bytes random_int
 readline
 Reflection
 libxml

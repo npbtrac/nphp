@@ -1049,7 +1049,9 @@ fn keep_small_program() {
         // its code named above and 416 bytes of the program's own
         // state, for the variables found by a name and the list of
         // the included files, and the copies it no longer has take
-        // more away (376.6 KB in all).
+        // more away (376.6 KB in all). Epic 20, story 6 adds the calls
+        // of its functions on numbers; the functions are in a piece of
+        // their own, which this program doesn't carry.
         // Improvement 18.3 adds its code named above and, in the fixed
         // memory, the 32 recent places of large tables, the strings of
         // short keys and the last missed key (0.5 KB; 373.1 KB in all).

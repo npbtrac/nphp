@@ -36,7 +36,8 @@ const LOG_HEAD_BITS: [u64; 9] = [
 ];
 /// `__pow_log_data.tab`: for each of the 128 intervals, 1/c, log(c) and
 /// its tail, as bits.
-const LOG_TABLE_BITS: [[u64; 3]; 128] = [
+#[cfg_attr(nphp_runtime, unsafe(link_section = ".far_rodata"))]
+static LOG_TABLE_BITS: [[u64; 3]; 128] = [
     [0x3ff6a00000000000, 0xbfd62c82f2b9c800, 0x3cfab42428375680],
     [0x3ff6800000000000, 0xbfd5d1bdbf580800, 0xbd1ca508d8e0f720],
     [0x3ff6600000000000, 0xbfd5767717455800, 0xbd2362a4d5b6506d],
@@ -180,7 +181,8 @@ const EXP_HEAD_BITS: [u64; 8] = [
 ];
 /// `__exp_data.tab`: for each k from 0 to 127, the tail of 2^(k/128)
 /// and its bits less k << 45.
-const EXP_TABLE_BITS: [u64; 256] = [
+#[cfg_attr(nphp_runtime, unsafe(link_section = ".far_rodata"))]
+static EXP_TABLE_BITS: [u64; 256] = [
     0x0000000000000000,
     0x3ff0000000000000,
     0x3c9b3b4f1a88bf6e,
@@ -442,35 +444,114 @@ const EXP_TABLE_BITS: [u64; 256] = [
 /// asks for: 0 not known yet, 1 no, 2 yes.
 const PATH_UNKNOWN: u8 = 0;
 const PATH_PLAIN: u8 = 1;
-const PATH_FUSED: u8 = 2;
+pub const PATH_FUSED: u8 = 2;
 /// [`EXP_HEAD_BITS`]' shift, and the bias of the sign in `ki`.
 const SIGN_BIAS: u64 = 0x800 << 7;
 
 /// `x ** y` as PHP gives it.
 pub fn raise_power(x: f64, y: f64) -> f64 {
-    // One copy of the steps, which asks at each fused step: a compiled
-    // program carries it, and memory matters most.
-    compute_power(x, y, find_power_path() == PATH_FUSED)
+    // The usual build's steps on their own, with nothing to ask at each.
+    if has_fused_path() {
+        compute_power(x, y, true)
+    } else {
+        compute_plain_power(x, y)
+    }
 }
 
-/// The build of glibc's `pow` this processor takes, found once: kept in
-/// the program's memory by a compiled program (whose runtime has no
-/// static variables), in a static variable by nphp.
-fn find_power_path() -> u8 {
+/// glibc's `exp(x)`: `pow` ends with the same steps.
+pub fn raise_exponential(x: f64) -> f64 {
+    if has_fused_path() {
+        compute_exp(x, 0.0, 0, true)
+    } else {
+        compute_plain_exponential(x)
+    }
+}
+
+/// [`raise_power`] where it stands, for the usual numbers and build;
+/// `None` for the others, and until the build is known.
+#[inline(always)]
+pub fn raise_usual_power(x: f64, y: f64) -> Option<f64> {
+    let (ix, iy) = (x.to_bits(), y.to_bits());
+    if !is_path_fused()
+        || (ix >> 52).wrapping_sub(1) >= 0x7ff - 1
+        || ((iy >> 52) & 0x7ff).wrapping_sub(0x3be) >= 0x43e - 0x3be
+    {
+        return None;
+    }
+    let (hi, lo) = compute_log(ix, true);
+    let (ehi, elo) = multiply_log(y, hi, lo, true);
+    is_usual_exponent(ehi).then(|| compute_exp(ehi, elo, 0, true))
+}
+
+/// [`raise_exponential`] in the same way.
+#[inline(always)]
+pub fn raise_usual_exponential(x: f64) -> Option<f64> {
+    if is_path_fused() && is_usual_exponent(x) {
+        Some(compute_exp(x, 0.0, 0, true))
+    } else {
+        None
+    }
+}
+
+/// Whether `exp(x)` is a normal float, and `x` not next to 0.
+#[inline(always)]
+fn is_usual_exponent(x: f64) -> bool {
+    ((x.to_bits() >> 52) & 0x7ff).wrapping_sub(0x3c9) < 0x408 - 0x3c9
+}
+
+/// The steps for a processor without fused ones, out of the usual way.
+#[cold]
+#[inline(never)]
+fn compute_plain_power(x: f64, y: f64) -> f64 {
+    compute_power(x, y, false)
+}
+
+#[cold]
+#[inline(never)]
+fn compute_plain_exponential(x: f64) -> f64 {
+    compute_exp(x, 0.0, 0, false)
+}
+
+/// Whether this processor takes glibc's build with fused steps. (It then
+/// has SSE4.1 too, which came long before.)
+#[inline(always)]
+pub fn has_fused_path() -> bool {
+    is_path_fused() || find_power_path() == PATH_FUSED
+}
+
+/// [`has_fused_path`] with no look for the answer: `false` until
+/// something else has asked.
+#[inline(always)]
+pub fn is_path_fused() -> bool {
+    read_path_cell().load(core::sync::atomic::Ordering::Relaxed) == PATH_FUSED
+}
+
+/// Where the build this processor takes is kept once it is found: in the
+/// program's memory by a compiled program (whose runtime has no static
+/// variables), in a static variable by nphp.
+#[inline(always)]
+fn read_path_cell() -> &'static core::sync::atomic::AtomicU8 {
     #[cfg(nphp_runtime)]
-    let path_cell = {
+    {
         // Safety: the field is in the program's memory, which is always
-        // mapped, and only this function writes it.
+        // mapped, and only `find_power_path` writes it.
         unsafe {
             &*(crate::native_layout::POWER_PATH_ADDRESS as *const core::sync::atomic::AtomicU8)
         }
-    };
+    }
     #[cfg(not(nphp_runtime))]
-    let path_cell = {
+    {
         static POWER_PATH: core::sync::atomic::AtomicU8 =
             core::sync::atomic::AtomicU8::new(PATH_UNKNOWN);
         &POWER_PATH
-    };
+    }
+}
+
+/// The build of glibc's `pow` this processor takes, found once.
+#[cold]
+#[inline(never)]
+fn find_power_path() -> u8 {
+    let path_cell = read_path_cell();
     let mut power_path = path_cell.load(core::sync::atomic::Ordering::Relaxed);
     if power_path == PATH_UNKNOWN {
         power_path = if has_fused_steps() {
@@ -486,6 +567,13 @@ fn find_power_path() -> u8 {
 /// Whether the processor has FMA and AVX2 and the system keeps their
 /// registers, as glibc checks before it takes the fused build.
 fn has_fused_steps() -> bool {
+    // To check the other build on a processor with fused steps, beside
+    // `GLIBC_TUNABLES=glibc.cpu.hwcaps=-FMA,-AVX2`, which makes glibc
+    // take it.
+    #[cfg(test)]
+    if std::env::var_os("NPHP_PLAIN_FLOATS").is_some() {
+        return false;
+    }
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     // Safety: every x86-64 processor has `cpuid`.
     #[allow(unused_unsafe)]
@@ -514,7 +602,7 @@ fn has_fused_steps() -> bool {
 /// `a * b + c`, rounded once when `is_fused` (glibc's fused build),
 /// twice when not.
 #[inline(always)]
-fn fuse_steps(is_fused: bool, a: f64, b: f64, c: f64) -> f64 {
+pub fn fuse_steps(is_fused: bool, a: f64, b: f64, c: f64) -> f64 {
     if !is_fused {
         return a * b + c;
     }
@@ -530,6 +618,69 @@ fn fuse_steps(is_fused: bool, a: f64, b: f64, c: f64) -> f64 {
         );
     }
     fused_value
+}
+
+/// A whole number as a float, as `as f64` gives it.
+///
+/// `cvtsi2sd` keeps the upper half of its register, so it waits for
+/// whatever was worked out there last. The compiler leaves that wait in
+/// where the last use is out of its sight, as at a function's start, and
+/// statements that have nothing to do with each other are then worked out
+/// one after the other. An empty register waits for nothing.
+#[inline(always)]
+pub fn convert_whole(whole_number: i64) -> f64 {
+    let whole_float: f64;
+    // Safety: every x86-64 processor has SSE2.
+    unsafe {
+        core::arch::asm!(
+            "xorps {whole_float}, {whole_float}",
+            "cvtsi2sd {whole_float}, {whole_number}",
+            whole_float = out(xmm_reg) whole_float,
+            whole_number = in(reg) whole_number,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    whole_float
+}
+
+/// One of two numbers' bits, with a conditional move and never a jump:
+/// `select_unpredictable` is a jump again once the profile of a build says
+/// that one side is rare.
+#[inline(always)]
+pub fn choose_bits(takes_first: bool, first_bits: u64, other_bits: u64) -> u64 {
+    let mut chosen_bits = other_bits;
+    // Safety: every x86-64 processor has this move.
+    unsafe {
+        core::arch::asm!(
+            "test {takes_first}, {takes_first}",
+            "cmovne {chosen_bits}, {first_bits}",
+            takes_first = in(reg_byte) u8::from(takes_first),
+            chosen_bits = inout(reg) chosen_bits,
+            first_bits = in(reg) first_bits,
+            options(pure, nomem, nostack),
+        );
+    }
+    chosen_bits
+}
+
+/// `x` as a whole number, with x's sign: the nearest one below, above, or
+/// toward 0 (`roundsd`'s 1, 2 and 3; 8 asks for no exception).
+///
+/// Only when [`has_fused_path`] holds.
+#[inline(always)]
+pub fn round_at_once<const ROUND_KIND: i32>(x: f64) -> f64 {
+    let whole_float: f64;
+    // Safety: a processor with FMA has SSE4.1.
+    unsafe {
+        core::arch::asm!(
+            "roundsd {whole_float}, {x}, {round_kind}",
+            whole_float = out(xmm_reg) whole_float,
+            x = in(xmm_reg) x,
+            round_kind = const ROUND_KIND | 8,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    whole_float
 }
 
 #[inline(always)]
@@ -550,7 +701,7 @@ fn compute_log(ix: u64, is_fused: bool) -> (f64, f64) {
     let k = (tmp as i64) >> 52;
     let iz = ix.wrapping_sub(tmp & (0xfff << 52));
     let z = read_bits(iz);
-    let kd = k as f64;
+    let kd = convert_whole(k);
     let [invc_bits, logc_bits, logctail_bits] = LOG_TABLE_BITS[i];
     let (invc, logc, logctail) = (
         read_bits(invc_bits),
@@ -643,6 +794,9 @@ fn compute_exp(x: f64, xtail: f64, sign_bias: u64, is_fused: bool) -> f64 {
             return if sign_bias != 0 { -one } else { one };
         }
         if abstop >= 0x409 {
+            if x.is_nan() {
+                return x;
+            }
             let sign_value = if sign_bias != 0 { -1.0 } else { 1.0 };
             return if x.to_bits() >> 63 != 0 {
                 sign_value * read_bits(0x0010000000000000) * read_bits(0x0010000000000000)
@@ -721,6 +875,7 @@ fn is_zero_or_special(i: u64) -> bool {
 }
 
 /// glibc's `pow(x, y)`.
+#[inline(always)]
 fn compute_power(x: f64, y: f64, is_fused: bool) -> f64 {
     let mut sign_bias = 0;
     let mut ix = x.to_bits();
@@ -789,20 +944,25 @@ fn compute_power(x: f64, y: f64, is_fused: bool) -> f64 {
         }
     }
     let (hi, lo) = compute_log(ix, is_fused);
-    let (ehi, elo) = if is_fused {
+    let (ehi, elo) = multiply_log(y, hi, lo, is_fused);
+    compute_exp(ehi, elo, sign_bias, is_fused)
+}
+
+/// `y` times the logarithm `hi + lo`, in two parts too.
+#[inline(always)]
+fn multiply_log(y: f64, hi: f64, lo: f64, is_fused: bool) -> (f64, f64) {
+    if is_fused {
         let ehi = y * hi;
-        (
+        return (
             ehi,
             fuse_steps(is_fused, y, lo, fuse_steps(is_fused, hi, y, -ehi)),
-        )
-    } else {
-        let yhi = read_bits(iy & (u64::MAX << 27));
-        let ylo = y - yhi;
-        let lhi = read_bits(hi.to_bits() & (u64::MAX << 27));
-        let llo = hi - lhi + lo;
-        (yhi * lhi, ylo * lhi + y * llo)
-    };
-    compute_exp(ehi, elo, sign_bias, is_fused)
+        );
+    }
+    let yhi = read_bits(y.to_bits() & (u64::MAX << 27));
+    let ylo = y - yhi;
+    let lhi = read_bits(hi.to_bits() & (u64::MAX << 27));
+    let llo = hi - lhi + lo;
+    (yhi * lhi, ylo * lhi + y * llo)
 }
 
 #[cfg(all(test, not(nphp_runtime)))]

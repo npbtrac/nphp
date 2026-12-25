@@ -23,6 +23,8 @@ $item_check = 0;
 $item_pair = [1, 2];
 $default_total = 0;
 $default_check = 0;
+$math_total = 0;
+$math_check = 0;
 $shifted_total = 0;
 $shifted_check = 0;
 if (!function_exists('shift_number')) {
@@ -170,6 +172,17 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     if ($first_piece + $last_piece > 0 && $first_piece < 3 && $last_piece < 3) { $kind_check++; }
     if (ctype_alpha($piece_items[$last_piece])) { $kind_total++; }
     if ($last_piece > 4) { $kind_check++; }
+
+    // Epic 20: functions on numbers, each result worked out again with
+    // operators.
+    $math_number = rand(-1000, 1000);
+    $math_part = rand(1, 9);
+    $math_total += intdiv($math_number, $math_part) * $math_part + $math_number % $math_part;
+    $math_check += $math_number;
+    $math_total += abs($math_number) + max($math_number, $math_part) + min($math_number, $math_part);
+    $math_check += ($math_number < 0 ? -$math_number : $math_number) + $math_number + $math_part;
+    $math_total += round($math_part / 2) + sqrt($math_part * $math_part) + hexdec(dechex($math_part));
+    $math_check += ($math_part + $math_part % 2) / 2 + $math_part * 2;
 }
 
 function change_item($given_list, $new_number) {
@@ -218,6 +231,7 @@ echo $form_total, ' ', $form_check, "\n";
 echo $item_total, ' ', $item_check, "\n";
 echo count($kept_items), " 10\n";
 echo $default_total, ' ', $default_check, "\n";
+echo $math_total, ' ', $math_check, "\n";
 echo $shifted_total, ' ', $shifted_check, "\n";
 echo $kind_total, ' ', $kind_check, "\n";
 echo $turn_count;

@@ -77,6 +77,12 @@ mod script_value;
 #[path = "../src/random_source.rs"]
 #[allow(dead_code)]
 mod random_source;
+#[path = "../src/seeded_source.rs"]
+mod seeded_source;
+#[path = "../src/float_functions.rs"]
+mod float_functions;
+#[path = "../src/number_functions.rs"]
+mod number_functions;
 #[path = "../src/script_interpreter.rs"]
 #[allow(dead_code)]
 mod script_interpreter;
@@ -140,6 +146,9 @@ mod constant_names;
 mod site_places;
 #[path = "eval_glue.rs"]
 mod eval_glue;
+#[path = "number_cells.rs"]
+#[allow(dead_code)]
+mod number_cells;
 #[path = "runtime_support.rs"]
 mod runtime_support;
 
