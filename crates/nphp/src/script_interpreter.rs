@@ -12314,6 +12314,9 @@ impl<'run> ScriptInterpreter<'run> {
             }
             positional_values.remove(0);
         }
+        if function_number == ARRAY_CALL_FUNCTION {
+            return Err(describe_function_failure(NAMED_ARGUMENT_FAILURE));
+        }
         let mut argument_values = positional_values;
         let mut rest_values = Vec::new();
         for (name_index, named_value) in named_values {

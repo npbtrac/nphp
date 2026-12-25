@@ -3508,6 +3508,14 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 ]
             }
         }
+        ARRAY_CALL_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("callback", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("args", OwnDefault::MustPass),
+                ]
+            }
+        }
         REGISTER_SHUTDOWN_FUNCTION => {
             const {
                 &[

@@ -1574,3 +1574,21 @@ fn survive_hostile_types() {
         );
     }
 }
+
+/// `call_user_func_array` with its values in another order than PHP's, by
+/// their names, is refused.
+#[test]
+fn refuse_turned_names() {
+    check_answer(
+        "turned-names",
+        &[(
+            "main.php",
+            "<?php\nfunction f($a) {}\ncall_user_func_array(args: [1], callback: 'f');",
+        )],
+        (
+            FAILURE_EXIT_CODE,
+            "",
+            "nphp: not supported: call_user_func_array() with other names than \"callback\", then \"args\" in main.php on line 3\n",
+        ),
+    );
+}

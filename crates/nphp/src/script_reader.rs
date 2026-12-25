@@ -4606,12 +4606,22 @@ impl<'reader> FileParser<'reader> {
     /// (in lower case).
     fn parse_own_call(&mut self, lower_name: &str) -> Result<ScriptExpression, ScriptError> {
         let mut argument_list = self.parse_argument_list()?;
+        let has_names = !argument_list.name_items.is_empty();
         argument_list.drop_own_names(lower_name);
         // Moving an array's own pointer changes the array.
         if matches!(lower_name, "next" | "prev" | "reset" | "end") {
             self.program_reader.find_unset_scope().changes_in_place = true;
         }
         if !argument_list.name_items.is_empty() {
+            // Its values in PHP's order need no names.
+            if lower_name == "call_user_func_array" {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "call_user_func_array() with other names than \"callback\", then \"args\""
+                        .to_string(),
+                    argument_list.line_number,
+                ));
+            }
             // `func_num_args` and `func_get_arg` can't be called by name.
             if matches!(lower_name, "func_num_args" | "func_get_arg") {
                 return Err(self.create_error(
@@ -4668,11 +4678,12 @@ impl<'reader> FileParser<'reader> {
         };
         match (lower_name, argument_count) {
             ("call_user_func", 0) => Ok(call_by_name(argument_items)),
-            // With its name among the elements of an array.
-            ("call_user_func", usize::MAX) if argument_items.len() == 1 => {
-                Ok(call_by_name(argument_items))
-            }
-            ("call_user_func_array", 2) => {
+            // With `...$values`, PHP calls it as any function: it makes
+            // the call itself.
+            ("call_user_func", usize::MAX) => Ok(call_by_name(argument_items)),
+            // With names, PHP calls it as any function: it makes the call
+            // itself.
+            ("call_user_func_array", 2) if !has_names => {
                 let name_value = argument_items.remove(0);
                 Ok(ScriptExpression::CallByName {
                     name_value: Box::new(name_value),
