@@ -1736,9 +1736,10 @@ has just written, `known_arrays.php`, `built_arrays.php` and
 `listed_run_functions.php`, `named_array_values.php`,
 `known_global_arrays.php`, `compact_known_names.php`,
 `defined_variable_lists.php`, `counted_variable_lists.php`,
-`extract_named_slots.php`, `kept_file_lists.php`,
-`global_named_keys.php` and, for the frames a compiled program clears
-in a loop, `large_function_frames.php`), default values
+`extract_named_slots.php`, `extract_prefix_lengths.php`,
+`kept_file_lists.php`, `global_named_keys.php`, `isset_as_values.php`
+and, for the frames a compiled program clears in a loop,
+`large_function_frames.php`), default values
 and arguments given by name (epic 19, story 1: `default_values.php`; of
 functions declared only in some runs: `conditional_defaults.php` and
 `chosen_functions.php`; of calls whose body is copied:

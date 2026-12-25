@@ -64,3 +64,24 @@ for ($turn_index = 0; $turn_index < 4; $turn_index++) {
     echo count($file_list), isset($file_list[$turn_index]) ? 'y' : 'n', count(get_included_files()), ' ';
 }
 echo "\n";
+// A loop whose turns are sums of whole numbers, with the answer among
+// them: the same answers as in a loop that has only the test.
+$turn_total = 0;
+$turn_check = 0;
+for ($turn_index = 0; $turn_index < 40; $turn_index++) {
+    $turn_number = $turn_index * 3 % 11;
+    $number_list[$turn_number] = $turn_number;
+    $turn_total += isset($number_list[$turn_number]);
+    $turn_total += isset($number_list['none' . $turn_number]) ? 1 : 0;
+    $turn_total += isset($named_list['first']) ? 2 : 3;
+    $turn_total += empty($number_list[$turn_number]) ? 0 : 1;
+    unset($number_list[$turn_number]);
+    $turn_total += isset($number_list[$turn_number]) ? 1 : 0;
+    $turn_check += 1 + ($turn_number > 0) + $turn_number + count($number_list);
+}
+echo $turn_total, ' ', $turn_check, ' ', count($number_list), "\n";
+$turn_total = 0;
+for ($turn_index = 0; $turn_index < 12; $turn_index++) {
+    $turn_total += isset($named_list['inner']['set'][$turn_index]) ? 5 : 7;
+}
+echo $turn_total, "\n";

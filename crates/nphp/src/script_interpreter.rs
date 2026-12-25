@@ -8865,8 +8865,18 @@ impl<'run> ScriptInterpreter<'run> {
                         }
                     }
                 }
-                RunInstruction::CallOwnSlots { .. } | RunInstruction::CallOwnNumber { .. } => {
+                RunInstruction::CallOwnSlots { .. } => {
                     go_to_found!(self.run_own_step(run_instruction, find_next_index!()))
+                }
+                RunInstruction::CallOwnNumber { .. } => {
+                    let call_index = find_next_index!();
+                    let found_index = self.run_own_step(run_instruction, call_index);
+                    if found_index.is_err() {
+                        // What fails is the call, the step that stays:
+                        // its line is the one PHP names.
+                        left_items = run_instruction_items[call_index + 1..].iter();
+                    }
+                    go_to_found!(found_index)
                 }
                 RunInstruction::FillSlot { .. } | RunInstruction::FillKeptSlot { .. } => {
                     let next_index = find_next_index!();

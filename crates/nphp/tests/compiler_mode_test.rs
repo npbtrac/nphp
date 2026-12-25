@@ -844,14 +844,16 @@ fn refuse_like_interpreter_mode() {
 }
 
 /// A compiled program with `eval` carries the piece of the runtime that
-/// reads and runs code, and stays as small as it is: where the comparison
-/// with PHP runs in CI, everything a program maps of its file counts as
-/// memory it holds, so each KiB added to that piece is a KiB of every such
-/// program's memory. `script-epic-15.php`'s program had 21 KiB of room
-/// below its limit there (10% of PHP's memory) after epic 18, story 4,
-/// which took 30.9 KiB of sorting out of the piece (maps filled by
-/// `collect`). A change that needs more room here has to find it in the
-/// piece first.
+/// reads and runs code: its file is checked here, so that a change can't
+/// make it larger unseen. Where the comparison with PHP runs in CI (Linux
+/// 7.0), a program held its whole file in memory for as long as `nphp
+/// compile` wrote the file in one piece: Linux kept it in blocks of up to
+/// 2 MiB, and that Linux maps a whole block into a program that reads one
+/// page of it. So each KiB added to the piece was a KiB of every such
+/// program's memory, and `script-epic-15.php`'s program had 21 KiB of
+/// room below its limit there (10% of PHP's memory) after epic 18, story
+/// 4. The file is written a page at a time now (`main.rs`), and a program
+/// holds the 64 KiB around each page it reads.
 #[test]
 fn keep_eval_program() {
     let test_folder = create_test_folder("eval-size");
@@ -888,13 +890,11 @@ fn keep_eval_program() {
         // of names 317 KiB (258 before). `$GLOBALS` by key, `compact`,
         // `extract`, `get_defined_vars` and the functions that list
         // what is declared add 229 KiB, and their quick ways 28 KiB.
-        // The file is no longer what the program holds: the story lays
-        // what is seldom read (the names of all of PHP's functions,
-        // constants and settings) apart from what is read, and
-        // `script-epic-15.php`'s program holds 1,400 KiB with it where
-        // story 5's held 1,760 KiB (PHP: 24,400 KiB), measured on one
-        // machine the same day. The comparison with PHP checks that
-        // memory; this limit keeps the file from growing unseen.
+        // `script-epic-15.php`'s program holds 1,464 KiB in all, counted
+        // with the 64 KiB around each page (PHP: 24,400 KiB): the story
+        // lays what is seldom read (the names of all of PHP's functions,
+        // constants and settings) apart from what is read. The
+        // comparison with PHP checks that memory.
         program_size < 2_224 * 1024,
         "the file is {program_size} bytes"
     );

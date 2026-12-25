@@ -4567,6 +4567,87 @@ pub(super) fn mark_number_loops(
     step_items: &mut [RunInstruction],
     joined_range: &core::ops::Range<usize>,
 ) {
+    // The loop of numbers knows the steps a joined one took the place of,
+    // not the joined one: each is its first step again until the loops
+    // are marked, and for good where a turn may run there.
+    let joined_steps = split_joined_steps(step_items, joined_range);
+    mark_loop_ends(step_items, joined_range);
+    mark_found_calls(step_items, joined_range);
+    let number_range = find_number_range(step_items).unwrap_or_default();
+    for (step_index, step_count, joined_step) in joined_steps {
+        if number_range.end <= step_index || step_index + step_count <= number_range.start {
+            step_items[step_index] = joined_step;
+        }
+    }
+}
+
+/// Puts back the first step of each joined step [`run_number_steps`] has
+/// no step of its own for; the steps after it stayed. Gives the joined
+/// steps, each with its index and how many steps it stands for.
+fn split_joined_steps(
+    step_items: &mut [RunInstruction],
+    joined_range: &core::ops::Range<usize>,
+) -> super::Vec<(usize, usize, RunInstruction)> {
+    let mut joined_steps = super::Vec::new();
+    for step_index in joined_range.clone() {
+        let joined_step = step_items[step_index];
+        let (first_step, step_count) = match joined_step {
+            RunInstruction::ChoosePresent {
+                checked_slot,
+                jump_when,
+                ..
+            } => (
+                RunInstruction::JumpIfPresent {
+                    checked_slot,
+                    jump_when,
+                    target_index: step_index as u32 + 3,
+                },
+                4,
+            ),
+            RunInstruction::ChoosePresentItem {
+                checked_slot,
+                container_slot,
+                offset_slot,
+                is_key_moved,
+                ..
+            } => (
+                RunInstruction::ReadCharacterSlot {
+                    target_slot: checked_slot,
+                    container_slot,
+                    offset_slot,
+                    read_kind: OffsetReadKind::PresentTest,
+                    is_key_moved,
+                },
+                5,
+            ),
+            RunInstruction::CallOwnNumber {
+                callee_slot,
+                function_number,
+                ..
+            }
+            | RunInstruction::ListFilesInto {
+                callee_slot,
+                function_number,
+                ..
+            } => (
+                RunInstruction::CopyNumber {
+                    target_slot: callee_slot,
+                    copied_number: function_number,
+                    next_index: step_index as u32 + 1,
+                },
+                2,
+            ),
+            _ => continue,
+        };
+        step_items[step_index] = first_step;
+        joined_steps.push((step_index, step_count, joined_step));
+    }
+    joined_steps
+}
+
+/// Marks the ends of the loops whose turns start with many steps of
+/// [`run_number_steps`]'s kinds.
+fn mark_loop_ends(step_items: &mut [RunInstruction], joined_range: &core::ops::Range<usize>) {
     for end_index in joined_range.clone() {
         let (RunInstruction::IncrementJumpIfBelow { target_index, .. }
         | RunInstruction::IncrementJumpSlots { target_index, .. }
@@ -4586,7 +4667,6 @@ pub(super) fn mark_number_loops(
             *turns_numbers = is_long;
         }
     }
-    mark_found_calls(step_items, joined_range);
 }
 
 /// Marks the calls by a worked-out name in a loop that have many such
