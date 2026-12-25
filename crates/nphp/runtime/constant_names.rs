@@ -16,19 +16,15 @@ use crate::extension_links::read_extension_constant;
 use crate::array_blocks::{ArrayFailure, ArrayValue};
 use crate::array_items::ItemValue;
 use crate::function_names::write_function_failure;
-use crate::name_lists;
 use crate::native_layout::{FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG};
 use crate::php_messages::{E_WARNING, NoticeList};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{ValueCell, copy_cell, keep_message, read_tag, view_cell, write_failure};
 use crate::value_rules::{
     ConstantKind, FunctionFailure, MAX_CONSTANTS, NamedConstant, OperationFailure, ValueBuffer,
-    NameFilter, PhpName, ValueView, find_named_constant, find_sorted_line,
+    PhpName, ValueView, find_named_constant, is_php_constant,
 };
 use crate::variable_names::{StoreFailure, find_stored_cell, make_stored_cell, visit_ordered_cells};
-
-/// Says at once that most names are none of PHP's constants.
-static PHP_NAME_FILTER: NameFilter = NameFilter::create_filter(name_lists::CONSTANT_NAMES);
 
 /// `target = <NAME>` the first time a place reads it: the constant named
 /// by the string in `name_cell` (which nphp checked is no keyword and
@@ -388,8 +384,7 @@ unsafe fn find_constant<'name>(
             if let Some(constant_value) = read_extension_constant(name_bytes) {
                 return PhpName::KnownValue(constant_value);
             }
-            if PHP_NAME_FILTER.may_have(name_bytes)
-                && find_sorted_line(name_lists::view_constant_names(), name_bytes)
+            if is_php_constant(name_bytes)
                 // Safety: `store_cell` is the program's cell for its constants.
                 && unsafe { find_stored_cell(store_cell, name_bytes) }.is_none()
             {

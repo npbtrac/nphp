@@ -10,9 +10,10 @@
 use core::fmt::Write;
 
 #[path = "float_power.rs"]
-mod float_power;
+pub mod float_power;
 
 use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayView, WalkStack, WalkedPair};
+use crate::name_lists;
 use crate::php_messages::{
     E_USER_DEPRECATED, E_USER_ERROR, E_USER_NOTICE, E_USER_WARNING, NoticeList, ThrownClass,
     ValueNotice, find_level_constant,
@@ -35,6 +36,12 @@ pub enum ValueView<'value> {
 pub enum NumberValue {
     IntegerNumber(i64),
     FloatNumber(f64),
+}
+
+impl NumberValue {
+    pub fn convert_to_float(self) -> f64 {
+        convert_to_float(self)
+    }
 }
 
 /// The arithmetic operators, by the number both modes use for them.
@@ -1437,8 +1444,30 @@ pub fn combine_text_bytes(
     }
 }
 
-/// One of PHP's own constants of numbers that nphp has (epic 17, story
-/// 2), by its name, which is written as PHP writes it.
+/// PHP's constants of mathematics (`M_PI`), as the bits of their floats.
+const MATH_CONSTANT_ITEMS: [(&[u8], u64); 17] = [
+    (b"M_E", 0x4005_bf0a_8b14_5769),
+    (b"M_LOG2E", 0x3ff7_1547_652b_82fe),
+    (b"M_LOG10E", 0x3fdb_cb7b_1526_e50e),
+    (b"M_LN2", 0x3fe6_2e42_fefa_39ef),
+    (b"M_LN10", 0x4002_6bb1_bbb5_5516),
+    (b"M_PI", 0x4009_21fb_5444_2d18),
+    (b"M_PI_2", 0x3ff9_21fb_5444_2d18),
+    (b"M_PI_4", 0x3fe9_21fb_5444_2d18),
+    (b"M_1_PI", 0x3fd4_5f30_6dc9_c883),
+    (b"M_2_PI", 0x3fe4_5f30_6dc9_c883),
+    (b"M_SQRTPI", 0x3ffc_5bf8_91b4_ef6b),
+    (b"M_2_SQRTPI", 0x3ff2_0dd7_5042_9b6d),
+    (b"M_LNPI", 0x3ff2_50d0_48e7_a1bd),
+    (b"M_EULER", 0x3fe2_788c_fc6f_b619),
+    (b"M_SQRT2", 0x3ff6_a09e_667f_3bcd),
+    (b"M_SQRT1_2", 0x3fe6_a09e_667f_3bcd),
+    (b"M_SQRT3", 0x3ffb_b67a_e858_4caa),
+];
+
+/// One of PHP's own constants of numbers that nphp has (epic 17, story 2;
+/// `M_...` and those of `round` and `mt_srand` with epic 20, story 6), by
+/// its name, which is written as PHP writes it.
 pub fn find_number_constant(constant_name: &[u8]) -> Option<ValueView<'static>> {
     Some(match constant_name {
         b"PHP_INT_MAX" => ValueView::IntegerNumber(i64::MAX),
@@ -1450,6 +1479,17 @@ pub fn find_number_constant(constant_name: &[u8]) -> Option<ValueView<'static>> 
         b"NAN" => ValueView::FloatNumber(f64::NAN),
         b"INF" => ValueView::FloatNumber(f64::INFINITY),
         b"PHP_EOL" => ValueView::TextBytes(b"\n"),
+        b"PHP_ROUND_HALF_UP" => ValueView::IntegerNumber(1),
+        b"PHP_ROUND_HALF_DOWN" => ValueView::IntegerNumber(2),
+        b"PHP_ROUND_HALF_EVEN" => ValueView::IntegerNumber(3),
+        b"PHP_ROUND_HALF_ODD" => ValueView::IntegerNumber(4),
+        b"MT_RAND_MT19937" => ValueView::IntegerNumber(0),
+        [b'M', b'_', ..] => {
+            let (_, float_bits) = MATH_CONSTANT_ITEMS
+                .iter()
+                .find(|(math_name, _)| *math_name == constant_name)?;
+            ValueView::FloatNumber(f64::from_bits(*float_bits))
+        }
         b"COUNT_NORMAL" => ValueView::IntegerNumber(0),
         b"COUNT_RECURSIVE" => ValueView::IntegerNumber(1),
         b"EXTR_OVERWRITE" => ValueView::IntegerNumber(0),
@@ -1539,6 +1579,36 @@ fn shift_integer(
         }
         (false, false) => left_integer >> shift_count,
     })
+}
+
+/// `left ** right` when it is a whole number of 64 bits; `None` for a
+/// power below 0, and for a product past them, which is a float.
+#[inline(never)]
+pub fn raise_whole_number(left_number: i64, right_number: i64) -> Option<i64> {
+    let mut left_power = u32::try_from(right_number).ok()?;
+    // The powers scripts write most: of 2, squares and cubes.
+    if left_number == 2 {
+        return (left_power < 63).then(|| 1 << left_power);
+    }
+    if left_power == 2 || left_power == 3 {
+        let square_number = left_number.checked_mul(left_number)?;
+        return if left_power == 2 {
+            Some(square_number)
+        } else {
+            square_number.checked_mul(left_number)
+        };
+    }
+    let (mut base_number, mut power_product) = (left_number, 1i64);
+    while left_power > 0 {
+        if left_power & 1 == 1 {
+            power_product = power_product.checked_mul(base_number)?;
+        }
+        left_power >>= 1;
+        if left_power > 0 {
+            base_number = base_number.checked_mul(base_number)?;
+        }
+    }
+    Some(power_product)
 }
 
 /// `left <operator> right` on two numbers.
@@ -2251,7 +2321,7 @@ pub fn format_value<'value>(
 
 fn convert_to_float(number_value: NumberValue) -> f64 {
     match number_value {
-        NumberValue::IntegerNumber(integer_value) => integer_value as f64,
+        NumberValue::IntegerNumber(integer_value) => float_power::convert_whole(integer_value),
         NumberValue::FloatNumber(float_value) => float_value,
     }
 }
@@ -3226,6 +3296,56 @@ pub const DIE_FUNCTION: i64 = -33;
 pub const COUNT_FUNCTION: i64 = -34;
 /// `sizeof`, the same as `count`.
 pub const SIZE_FUNCTION: i64 = -35;
+
+/// The first of the number functions (`number_functions.rs`, epic 20,
+/// story 6): their numbers go down from it, in the order of its table.
+pub const FIRST_NUMBER_FUNCTION: i64 = -64;
+pub const ABSOLUTE_FUNCTION: i64 = -64;
+pub const ROUND_UP_FUNCTION: i64 = -65;
+pub const ROUND_DOWN_FUNCTION: i64 = -66;
+pub const ROUND_FUNCTION: i64 = -67;
+pub const SQUARE_ROOT_FUNCTION: i64 = -68;
+pub const RAISE_FUNCTION: i64 = -69;
+pub const RAISE_FLOAT_FUNCTION: i64 = -70;
+pub const DIVIDE_WHOLE_FUNCTION: i64 = -71;
+pub const REMAINDER_FUNCTION: i64 = -72;
+pub const DIVIDE_FLOAT_FUNCTION: i64 = -73;
+pub const EXPONENTIAL_FUNCTION: i64 = -74;
+pub const NATURAL_LOG_FUNCTION: i64 = -75;
+pub const COMMON_LOG_FUNCTION: i64 = -76;
+pub const PI_VALUE_FUNCTION: i64 = -77;
+pub const HYPOTENUSE_FUNCTION: i64 = -78;
+pub const TO_RADIANS_FUNCTION: i64 = -79;
+pub const TO_DEGREES_FUNCTION: i64 = -80;
+pub const LEAST_FUNCTION: i64 = -81;
+pub const GREATEST_FUNCTION: i64 = -82;
+pub const IS_FINITE_FUNCTION: i64 = -83;
+pub const IS_INFINITE_FUNCTION: i64 = -84;
+pub const IS_NAN_FUNCTION: i64 = -85;
+pub const READ_BINARY_FUNCTION: i64 = -86;
+pub const WRITE_BINARY_FUNCTION: i64 = -87;
+pub const READ_HEX_FUNCTION: i64 = -88;
+pub const WRITE_HEX_FUNCTION: i64 = -89;
+pub const READ_OCTAL_FUNCTION: i64 = -90;
+pub const WRITE_OCTAL_FUNCTION: i64 = -91;
+pub const CONVERT_BASE_FUNCTION: i64 = -92;
+pub const MERSENNE_RAND_FUNCTION: i64 = -93;
+pub const MERSENNE_SEED_FUNCTION: i64 = -94;
+pub const SEED_FUNCTION: i64 = -95;
+pub const SECURE_INTEGER_FUNCTION: i64 = -96;
+pub const SECURE_BYTES_FUNCTION: i64 = -97;
+pub const LARGEST_RAND_FUNCTION: i64 = -98;
+pub const LARGEST_MERSENNE_FUNCTION: i64 = -99;
+pub const COMBINED_FRACTION_FUNCTION: i64 = -100;
+/// PHP's warning for each call of `lcg_value`.
+pub const COMBINED_FRACTION_NOTICE: &str =
+    "Function lcg_value() is deprecated since 8.4, use \\Random\\Randomizer::getFloat() instead";
+/// `min(a, b)` and `max(a, b)` with exactly two values, where the script
+/// names the function itself: PHP has another way for them, which differs
+/// when one is NAN, and when both compare the same. No name finds them.
+pub const LEAST_PAIR_FUNCTION: i64 = -101;
+pub const GREATEST_PAIR_FUNCTION: i64 = -102;
+const LAST_NUMBER_FUNCTION: i64 = GREATEST_PAIR_FUNCTION;
 pub const CURRENT_FUNCTION: i64 = -36;
 /// `pos`, the same as `current`.
 pub const POSITION_FUNCTION: i64 = -37;
@@ -3387,7 +3507,7 @@ pub const EVAL_FUNCTION_BASE: i64 = 1 << 40;
 
 /// The names of nphp's own functions, in lower case, with what a call by
 /// name finds.
-pub const OWN_FUNCTION_ITEMS: [(&str, i64); 49] = [
+pub const OWN_FUNCTION_ITEMS: [(&str, i64); 86] = [
     ("rand", RAND_FUNCTION),
     ("function_exists", EXISTS_FUNCTION),
     ("is_callable", CALLABLE_FUNCTION),
@@ -3437,6 +3557,43 @@ pub const OWN_FUNCTION_ITEMS: [(&str, i64); 49] = [
     ("get_required_files", REQUIRED_FILES_FUNCTION),
     ("get_defined_functions", DEFINED_FUNCTIONS_FUNCTION),
     ("get_defined_constants", DEFINED_CONSTANTS_FUNCTION),
+    ("abs", ABSOLUTE_FUNCTION),
+    ("ceil", ROUND_UP_FUNCTION),
+    ("floor", ROUND_DOWN_FUNCTION),
+    ("round", ROUND_FUNCTION),
+    ("sqrt", SQUARE_ROOT_FUNCTION),
+    ("pow", RAISE_FUNCTION),
+    ("fpow", RAISE_FLOAT_FUNCTION),
+    ("intdiv", DIVIDE_WHOLE_FUNCTION),
+    ("fmod", REMAINDER_FUNCTION),
+    ("fdiv", DIVIDE_FLOAT_FUNCTION),
+    ("exp", EXPONENTIAL_FUNCTION),
+    ("log", NATURAL_LOG_FUNCTION),
+    ("log10", COMMON_LOG_FUNCTION),
+    ("pi", PI_VALUE_FUNCTION),
+    ("hypot", HYPOTENUSE_FUNCTION),
+    ("deg2rad", TO_RADIANS_FUNCTION),
+    ("rad2deg", TO_DEGREES_FUNCTION),
+    ("min", LEAST_FUNCTION),
+    ("max", GREATEST_FUNCTION),
+    ("is_finite", IS_FINITE_FUNCTION),
+    ("is_infinite", IS_INFINITE_FUNCTION),
+    ("is_nan", IS_NAN_FUNCTION),
+    ("bindec", READ_BINARY_FUNCTION),
+    ("decbin", WRITE_BINARY_FUNCTION),
+    ("hexdec", READ_HEX_FUNCTION),
+    ("dechex", WRITE_HEX_FUNCTION),
+    ("octdec", READ_OCTAL_FUNCTION),
+    ("decoct", WRITE_OCTAL_FUNCTION),
+    ("base_convert", CONVERT_BASE_FUNCTION),
+    ("mt_rand", MERSENNE_RAND_FUNCTION),
+    ("mt_srand", MERSENNE_SEED_FUNCTION),
+    ("srand", SEED_FUNCTION),
+    ("random_int", SECURE_INTEGER_FUNCTION),
+    ("random_bytes", SECURE_BYTES_FUNCTION),
+    ("getrandmax", LARGEST_RAND_FUNCTION),
+    ("mt_getrandmax", LARGEST_MERSENNE_FUNCTION),
+    ("lcg_value", COMBINED_FRACTION_FUNCTION),
 ];
 
 /// A parameter of one of nphp's own functions, as PHP names it.
@@ -3497,7 +3654,7 @@ impl OwnDefault {
 /// them (none for a function that takes no values).
 pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
     match function_number {
-        RAND_FUNCTION => {
+        RAND_FUNCTION | MERSENNE_RAND_FUNCTION => {
             const {
                 &[
                     OwnParameter::create_parameter("min", OwnDefault::UnknownValue),
@@ -3710,6 +3867,128 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 )]
             }
         }
+        ABSOLUTE_FUNCTION
+        | ROUND_UP_FUNCTION
+        | ROUND_DOWN_FUNCTION
+        | SQUARE_ROOT_FUNCTION
+        | EXPONENTIAL_FUNCTION
+        | COMMON_LOG_FUNCTION
+        | TO_RADIANS_FUNCTION
+        | TO_DEGREES_FUNCTION
+        | IS_FINITE_FUNCTION
+        | IS_INFINITE_FUNCTION
+        | IS_NAN_FUNCTION
+        | WRITE_BINARY_FUNCTION
+        | WRITE_HEX_FUNCTION
+        | WRITE_OCTAL_FUNCTION => {
+            const { &[OwnParameter::create_parameter("num", OwnDefault::MustPass)] }
+        }
+        ROUND_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("num", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("precision", OwnDefault::IntegerNumber(0)),
+                    OwnParameter::create_parameter("mode", OwnDefault::UnknownValue),
+                ]
+            }
+        }
+        RAISE_FUNCTION | RAISE_FLOAT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("num", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("exponent", OwnDefault::MustPass),
+                ]
+            }
+        }
+        DIVIDE_WHOLE_FUNCTION | REMAINDER_FUNCTION | DIVIDE_FLOAT_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("num1", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("num2", OwnDefault::MustPass),
+                ]
+            }
+        }
+        NATURAL_LOG_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("num", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("base", OwnDefault::UnknownValue),
+                ]
+            }
+        }
+        HYPOTENUSE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("x", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("y", OwnDefault::MustPass),
+                ]
+            }
+        }
+        LEAST_FUNCTION | GREATEST_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("value", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("values", OwnDefault::RestValues),
+                ]
+            }
+        }
+        READ_BINARY_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "binary_string",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        READ_HEX_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "hex_string",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        READ_OCTAL_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "octal_string",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
+        CONVERT_BASE_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("num", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("from_base", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("to_base", OwnDefault::MustPass),
+                ]
+            }
+        }
+        MERSENNE_SEED_FUNCTION | SEED_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("seed", OwnDefault::NullValue),
+                    OwnParameter::create_parameter("mode", OwnDefault::IntegerNumber(0)),
+                ]
+            }
+        }
+        SECURE_INTEGER_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("min", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("max", OwnDefault::MustPass),
+                ]
+            }
+        }
+        SECURE_BYTES_FUNCTION => {
+            const {
+                &[OwnParameter::create_parameter(
+                    "length",
+                    OwnDefault::MustPass,
+                )]
+            }
+        }
         _ => &[],
     }
 }
@@ -3775,24 +4054,137 @@ pub fn find_own_default(
 /// functions has it: a name a script asks about is most often its own.
 pub static OWN_NAME_FILTER: NameFilter = NameFilter::create_from_items(&OWN_FUNCTION_ITEMS);
 
-/// The names of nphp's own functions, by the opposite of their number
-/// (their numbers are below 0), worked out when nphp is compiled.
-const OWN_NAME_ITEMS: [Option<&str>; 64] = {
-    let mut own_name_items = [None; 64];
-    let mut item_index = 0;
-    while item_index < OWN_FUNCTION_ITEMS.len() {
-        let (own_name, own_number) = OWN_FUNCTION_ITEMS[item_index];
-        own_name_items[(-own_number) as usize] = Some(own_name);
-        item_index += 1;
+/// The names of [`OWN_FUNCTION_ITEMS`] one after the other, by their
+/// functions' numbers, and where each starts: a table of strings would
+/// take 2 KB of every compiled program, this one takes 260 bytes.
+static OWN_NAME_TEXT: [u8; join_own_names().0] = {
+    let (text_length, joined_bytes, _) = join_own_names();
+    let mut name_text = [0; join_own_names().0];
+    let mut byte_index = 0;
+    while byte_index < text_length {
+        name_text[byte_index] = joined_bytes[byte_index];
+        byte_index += 1;
     }
-    own_name_items
+    name_text
 };
+static OWN_NAME_STARTS: [u16; 129] = join_own_names().2;
+
+/// Whether a function is one of `number_functions.rs`, which checks how
+/// many values it gets itself: they are all after the first one, and
+/// `rand` with any number of values but two.
+#[inline]
+pub fn is_number_function(function_number: i64, argument_count: u32) -> bool {
+    (LAST_NUMBER_FUNCTION..=FIRST_NUMBER_FUNCTION).contains(&function_number)
+        || (function_number == RAND_FUNCTION && argument_count != 2)
+}
+
+/// The number of a function the script names itself where it calls it
+/// with `argument_count` values.
+#[inline]
+pub fn find_named_number(function_number: i64, argument_count: u32) -> i64 {
+    match (function_number, argument_count) {
+        (LEAST_FUNCTION, 2) => LEAST_PAIR_FUNCTION,
+        (GREATEST_FUNCTION, 2) => GREATEST_PAIR_FUNCTION,
+        _ => function_number,
+    }
+}
+
+/// Whether a function reads a variable given to it only once its other
+/// value is worked out: `min($a, $a = 5)` is 5. PHP calls `min` and `max`
+/// of two values with an instruction of their own, as an operator.
+#[inline]
+pub fn reads_values_late(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        LEAST_PAIR_FUNCTION | GREATEST_PAIR_FUNCTION
+    )
+}
+
+/// Whether a name in lower case is a number function's.
+pub fn is_number_name(lower_name: &str) -> bool {
+    lower_name == "rand"
+        || OWN_FUNCTION_ITEMS.iter().any(|&(own_name, own_number)| {
+            own_name == lower_name && is_number_function(own_number, 0)
+        })
+}
+
+/// What [`OWN_NAME_TEXT`] and [`OWN_NAME_STARTS`] are made from: the text's
+/// length, the text and the starts. A number with no function has an empty
+/// name.
+const fn join_own_names() -> (usize, [u8; 2048], [u16; 129]) {
+    let mut joined_bytes = [0; 2048];
+    let mut name_starts = [0; 129];
+    let mut text_length = 0;
+    let mut name_index = 0;
+    while name_index < 128 {
+        name_starts[name_index] = text_length as u16;
+        let own_name = find_listed_name(-(name_index as i64));
+        let mut byte_index = 0;
+        while byte_index < own_name.len() {
+            joined_bytes[text_length] = own_name.as_bytes()[byte_index];
+            text_length += 1;
+            byte_index += 1;
+        }
+        name_index += 1;
+    }
+    name_starts[128] = text_length as u16;
+    (text_length, joined_bytes, name_starts)
+}
+
+/// The name [`OWN_FUNCTION_ITEMS`] has for a number, or an empty one.
+const fn find_listed_name(function_number: i64) -> &'static str {
+    match function_number {
+        LEAST_PAIR_FUNCTION => return "min",
+        GREATEST_PAIR_FUNCTION => return "max",
+        _ => {}
+    }
+    // From the last one on: the last name listed for a number is its own.
+    let mut item_index = OWN_FUNCTION_ITEMS.len();
+    while item_index > 0 {
+        item_index -= 1;
+        let (own_name, own_number) = OWN_FUNCTION_ITEMS[item_index];
+        assert!(own_number < 0 && own_number > -128);
+        if own_number == function_number {
+            return own_name;
+        }
+    }
+    ""
+}
 
 /// The name of one of nphp's own functions, by its number: every call of
 /// one asks, so it is one look in a table.
 pub fn find_own_name(function_number: i64) -> Option<&'static str> {
     let name_index = usize::try_from(function_number.checked_neg()?).ok()?;
-    *OWN_NAME_ITEMS.get(name_index)?
+    let [name_start, name_end] = *OWN_NAME_STARTS.get(name_index..)?.first_chunk()?;
+    if name_start == name_end {
+        return None;
+    }
+    // Safety: the starts are places in the text, between whole names.
+    Some(unsafe {
+        core::str::from_utf8_unchecked(
+            OWN_NAME_TEXT.get_unchecked(usize::from(name_start)..usize::from(name_end)),
+        )
+    })
+}
+
+/// Whether PHP 8.5.13 has a constant of its own of this name. They exist,
+/// so `define` can't make them, and nphp doesn't have all their values yet.
+#[allow(dead_code)]
+pub fn is_php_constant(constant_name: &[u8]) -> bool {
+    static NAME_FILTER: NameFilter = NameFilter::create_filter(name_lists::CONSTANT_NAMES);
+    NAME_FILTER.may_have(constant_name)
+        && find_sorted_line(name_lists::view_constant_names(), constant_name)
+}
+
+/// Whether PHP 8.5.13 has a built-in function of this name, in lower case:
+/// a search of the whole list, for a name a [`NameFilter`] let through. A
+/// call to one of them that nphp doesn't have is refused before the script
+/// runs, where a call to a function no file declares stops the script when
+/// it is reached, as in PHP; a script can't declare a function of the same
+/// name.
+#[allow(dead_code)]
+pub fn has_php_function(lower_name: &[u8]) -> bool {
+    find_sorted_line(name_lists::view_function_names(), lower_name)
 }
 
 /// Whether `text_bytes`, lines sorted by their bytes (each ending with a
@@ -4182,6 +4574,16 @@ pub enum FunctionFailure<'name> {
     /// `ini_set` of a setting nphp doesn't have yet, with another value
     /// than PHP's built-in one (epic 16, story 4): the setting's name.
     FixedSetting(&'name [u8]),
+    /// A value of a type a number function's parameter doesn't take: the
+    /// parameter's type, and the value's.
+    WrongType(ArgumentSpot, &'static str, &'static str),
+    /// A value of the right type that a number function refuses: what it
+    /// must be.
+    RefusedValue(ArgumentSpot, &'static str),
+    /// `intdiv(PHP_INT_MIN, -1)`.
+    WholeOverflow,
+    /// `base_convert` of a number too large for a float: the new base.
+    InfiniteBase(i64),
     /// A value given by a name no parameter has.
     UnknownParameter(&'name [u8]),
     /// A value given by the name of a parameter that has one already.
@@ -4215,6 +4617,11 @@ impl FunctionFailure<'_> {
             | FunctionFailure::ArrayCallback(..)
             | FunctionFailure::MissingCallback(..)
             | FunctionFailure::MissingClass(..) => Some(ThrownClass::TypeError),
+            FunctionFailure::WrongType(..) => Some(ThrownClass::TypeError),
+            FunctionFailure::RefusedValue(..) | FunctionFailure::InfiniteBase(_) => {
+                Some(ThrownClass::ValueError)
+            }
+            FunctionFailure::WholeOverflow => Some(ThrownClass::ArithmeticError),
             FunctionFailure::WrongCount(..)
             | FunctionFailure::ArgumentMissing(_)
             | FunctionFailure::UnknownDefault(_)
@@ -4419,6 +4826,24 @@ impl FunctionFailure<'_> {
                 message_writer
                     .write_str("\" is not supported by nphp yet: nphp has PHP's built-in value of it")
             }
+            FunctionFailure::WrongType(argument_spot, type_name, value_type) => {
+                argument_spot.write_start(message_writer)?;
+                write!(
+                    message_writer,
+                    " must be of type {type_name}, {value_type} given"
+                )
+            }
+            FunctionFailure::RefusedValue(argument_spot, rule_text) => {
+                argument_spot.write_start(message_writer)?;
+                write!(message_writer, " must {rule_text}")
+            }
+            FunctionFailure::WholeOverflow => {
+                message_writer.write_str("Division of PHP_INT_MIN by -1 is not an integer")
+            }
+            FunctionFailure::InfiniteBase(base_number) => write!(
+                message_writer,
+                "An infinite value cannot be converted to base {base_number}"
+            ),
             FunctionFailure::OperationFailed(operation_failure) => {
                 operation_failure.write_message(message_writer)
             }
@@ -5018,19 +5443,25 @@ pub fn write_missing_argument(
     message_writer.write_str(") not passed")
 }
 
-/// Whether one of nphp's own functions, called by its name, got as many
 /// Why one of nphp's own functions refuses values whose names none of
 /// its parameters has, with `argument_count` values that have places.
-/// PHP counts `compact`'s values before it looks at the names; for the
-/// others the names come first.
+/// PHP counts the values of `compact`, `min` and `max` before it looks at
+/// the names; for the others the names come first.
 pub fn find_rest_failure(function_number: i64, argument_count: u32) -> FunctionFailure<'static> {
     let own_name = find_own_name(function_number).unwrap_or("?");
     match check_own_count(function_number, argument_count) {
         Err(count_failure) if function_number == COMPACT_FUNCTION => count_failure,
+        // Their values are counted where they are called.
+        _ if argument_count == 0
+            && matches!(function_number, LEAST_FUNCTION | GREATEST_FUNCTION) =>
+        {
+            FunctionFailure::WrongCount(own_name, "at least 1 argument", 0)
+        }
         _ => FunctionFailure::ExtraNames(own_name),
     }
 }
 
+/// Whether one of nphp's own functions, called by its name, got as many
 /// values as it takes (`call_user_func` takes the name off first).
 pub fn check_own_count(
     function_number: i64,
@@ -5084,14 +5515,6 @@ pub fn check_own_count(
                 argument_count,
             ))
         }
-        RAND_FUNCTION if argument_count == 0 => {
-            Err(FunctionFailure::MissingForm("rand() with no values"))
-        }
-        RAND_FUNCTION if argument_count != 2 => Err(FunctionFailure::WrongCount(
-            "rand",
-            "exactly 2 arguments",
-            argument_count,
-        )),
         EXISTS_FUNCTION if argument_count != 1 => Err(FunctionFailure::WrongCount(
             "function_exists",
             "exactly 1 argument",
@@ -5693,6 +6116,27 @@ mod value_rules_tests {
 
     /// A filter has every name of its list, in any case, read eight
     /// bytes at a time as when it was made one byte at a time.
+    #[test]
+    fn find_every_own_name() {
+        for function_number in -200..=1 {
+            let listed_name = OWN_FUNCTION_ITEMS
+                .iter()
+                .rfind(|&&(_, own_number)| own_number == function_number)
+                .map(|&(own_name, _)| own_name);
+            let own_name = match function_number {
+                LEAST_PAIR_FUNCTION => Some("min"),
+                GREATEST_PAIR_FUNCTION => Some("max"),
+                _ => listed_name,
+            };
+            assert_eq!(
+                find_own_name(function_number),
+                own_name,
+                "{function_number}"
+            );
+        }
+        assert_eq!(find_own_name(i64::MIN), None);
+    }
+
     #[test]
     fn keeps_every_listed_name() {
         let listed_text = "a\nab\nabcdefg\nabcdefgh\nabcdefghi\nfunction_exists\nphp_int_max\nzz_a_very_long_name_of_thirty\n";

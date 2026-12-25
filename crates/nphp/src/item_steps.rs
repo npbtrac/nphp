@@ -2026,7 +2026,13 @@ pub(super) fn walk_added_run(
         slot_cells.get(total_index),
     )
     else {
-        return None;
+        // A total that is no whole number: one turn, which its steps end.
+        return walk_to_compared(
+            slot_cells,
+            [list_slot, value_slot, key_slot],
+            compared_value,
+            ends_walk,
+        );
     };
     if value_index.max(key_index) >= slot_cells.len()
         || total_slot == value_slot
@@ -2099,20 +2105,21 @@ pub(super) fn walk_added_run(
     Some(compared_walk)
 }
 
-/// A whole `foreach ($source as $key => $value)` whose turn is
-/// `if ($key === <compared>) { break; } $total += $value;` and nothing
-/// else, where every value before that key is a whole number and the
-/// total stays one: all its turns, with no array kept for the walk. The
-/// slots are left as the loop's own steps leave them: the total, the
-/// place after the last element walked to (after `list_slot`, which holds
-/// no value once the loop has ended), and the value and the key of that
-/// element. `None`, with nothing done, for anything else, which those
-/// steps do.
+/// A `foreach ($source as $key => $value)` whose turns are `$total +=
+/// $value` and nothing else but for one key, where every value before that
+/// key is a whole number and the total stays one: all its turns up to that
+/// key. The slots are left as the loop's own steps leave them: the total,
+/// the place after the last element walked to (after `list_slot`), and the
+/// value and the key of that element. `list_slot` holds no value once the
+/// loop has ended, as it has with no element left and, with `is_break`, at
+/// the key; it holds the array where the loop may go on after the key.
+/// `None`, with nothing done, for anything else, which those steps do.
 #[inline(never)]
 pub(super) fn walk_whole_run(
     slot_cells: &mut [ScriptValue],
     [source_slot, list_slot, value_slot, key_slot, total_slot]: [u16; 5],
     compared_value: &ScriptValue,
+    is_break: bool,
 ) -> Option<ComparedWalk> {
     let (list_index, value_index, key_index, total_index) = (
         usize::from(list_slot),
@@ -2176,8 +2183,12 @@ pub(super) fn walk_whole_run(
             ComparedWalk::SameKey,
         ),
     };
+    let kept_array =
+        (!is_break && matches!(compared_walk, ComparedWalk::SameKey)).then(|| array_value.clone());
     write_walked_number(&mut slot_cells[total_index], total_number);
-    if !matches!(slot_cells[list_index], ScriptValue::NoValue) {
+    if let Some(kept_array) = kept_array {
+        slot_cells[list_index] = ScriptValue::ArrayItems(kept_array);
+    } else if !matches!(slot_cells[list_index], ScriptValue::NoValue) {
         slot_cells[list_index] = ScriptValue::NoValue;
     }
     write_walked_number(&mut slot_cells[list_index + 1], walk_place as i64);

@@ -865,6 +865,24 @@ impl TextValue {
         )
     }
 
+    /// A string of `text_length` bytes that `fill_bytes` writes: counted
+    /// before its memory is taken, so any length is safe to ask for.
+    pub fn create_written(
+        text_length: u64,
+        fill_bytes: impl FnOnce(&mut [u8]) -> bool,
+    ) -> Option<TextValue> {
+        if !reserve_text_bytes(text_length) {
+            return None;
+        }
+        let mut text_bytes = Vec::new();
+        let is_filled = text_bytes.try_reserve_exact(text_length as usize).is_ok() && {
+            text_bytes.resize(text_length as usize, 0);
+            fill_bytes(&mut text_bytes)
+        };
+        release_text_bytes(text_length);
+        is_filled.then(|| TextValue::create_text(text_bytes))?
+    }
+
     /// The string of all `text_items`, `joined_length` bytes: built at once.
     pub fn create_from_parts(text_items: &[&[u8]], joined_length: usize) -> Option<TextValue> {
         assert!(joined_length == text_items.iter().map(|part_bytes| part_bytes.len()).sum());

@@ -34,7 +34,7 @@ Its `src/lib.rs` starts with
 Tables the extension needs (mbstring's of letters) are constant data in
 its own files. A compiled program maps them only to be read, apart from the
 code: in CI all that is mapped to run counts as memory it holds
-(`08-benchmarks.md`). nphp can have 30 extensions: a program's headers, two
+(`08-benchmarks.md`). nphp can have 29 extensions: a program's headers, two
 for each, are in one page.
 
 The compiler makes the functions of nphp's own runtime that no measured
