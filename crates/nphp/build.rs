@@ -31,45 +31,6 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_borrows_lists)");
     println!("cargo::rerun-if-changed=used_runtime_functions.txt");
     order_hot_functions();
-    for watched_path in [
-        "runtime",
-        "src/native_layout.rs",
-        "src/array_blocks.rs",
-        "src/array_paths.rs",
-        "src/item_steps.rs",
-        "src/slot_paths.rs",
-        "src/name_hasher.rs",
-        "src/name_lists.rs",
-        "src/value_rules.rs",
-        "src/value_types.rs",
-        "src/float_power.rs",
-        "src/php_messages.rs",
-        "src/php_settings.rs",
-        "src/script_clock.rs",
-        "src/script_memory.rs",
-        "src/php_setting_items.txt",
-        "src/source_lexer.rs",
-        "src/source_words.rs",
-        "src/script_error.rs",
-        "src/script_program.rs",
-        "src/scope_names.rs",
-        "src/path_store.rs",
-        "src/eval_code_store.rs",
-        "src/included_code.rs",
-        "src/small_blocks.rs",
-        "src/direct_lexer.rs",
-        "src/direct_reader.rs",
-        "src/script_reader.rs",
-        "src/script_bytecode.rs",
-        "src/script_value.rs",
-        "src/random_source.rs",
-        "src/script_interpreter.rs",
-        "src/number_steps.rs",
-        "src/php_function_names.txt",
-        "src/php_constant_names.txt",
-    ] {
-        println!("cargo::rerun-if-changed={watched_path}");
-    }
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let extension_items = build_extensions::read_extension_list();
     build_extensions::write_extension_lists(&extension_items, &output_folder);
@@ -136,6 +97,7 @@ fn build_runtime_piece(
 ) {
     let rust_compiler = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let library_path = output_folder.join(format!("lib{piece_name}.a"));
+    let source_list_path = output_folder.join(format!("{piece_name}.d"));
     // Those of the extensions have one source.
     let source_name = if piece_name.starts_with(build_extensions::PIECE_PREFIX) {
         build_extensions::PIECE_SOURCE
@@ -157,8 +119,8 @@ fn build_runtime_piece(
             &[]
         })
         .arg(format!("runtime/{source_name}.rs"))
-        .arg("-o")
-        .arg(&library_path);
+        .arg(format!("--emit=link={}", library_path.display()))
+        .arg(format!("--emit=dep-info={}", source_list_path.display()));
     // The compiler makes the functions no measured script runs small, not
     // fast: a third of the code of the piece for `eval` is theirs. Not in
     // the pieces of extensions: the list is of the runtime's functions, and
@@ -176,6 +138,7 @@ fn build_runtime_piece(
     }
     library_builds::add_linked_libraries(&mut library_command, linked_items);
     run_tool(&mut library_command);
+    watch_source_files(&source_list_path, output_folder);
     let exported_names: Vec<String> = std::iter::once(source_name)
         .chain(module_names.iter().copied())
         .flat_map(|source_name| list_exported_names(&format!("runtime/{source_name}.rs")))
@@ -236,6 +199,20 @@ fn build_runtime_piece(
         &piece_name.to_uppercase(),
         symbol_text,
     );
+}
+
+/// Has cargo build the pieces again when a file one is made from changes:
+/// those the compiler wrote to `source_list_path`, a line `<path>:` each.
+/// The files this build writes itself are not among them.
+fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
+    let list_text = std::fs::read_to_string(source_list_path).expect("the compiler's list");
+    for source_path in list_text
+        .lines()
+        .filter_map(|list_line| list_line.strip_suffix(':'))
+        .filter(|source_path| !Path::new(source_path).starts_with(output_folder))
+    {
+        println!("cargo::rerun-if-changed={source_path}");
+    }
 }
 
 /// The lists of PHP's names the piece for names has (`src/name_lists.rs`).
