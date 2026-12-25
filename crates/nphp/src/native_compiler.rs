@@ -21,7 +21,7 @@
 
 #[path = "native_arrays.rs"]
 mod native_arrays;
-use native_arrays::{JoinedKeyRead, ListTurns, WalkTurns};
+use native_arrays::{JoinedItems, JoinedKeyRead, ListTurns, WalkTurns};
 #[path = "native_server.rs"]
 mod native_server;
 
@@ -38,12 +38,13 @@ use crate::native_layout::{
     CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD,
     EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, EXTENSION_NAME_INDEX,
     EXTENSION_RECORD_LINE, EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG,
-    GIVEN_COUNT_SLOT, HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD,
-    INTEGER_TAG, INTERNAL_PLACE_FLAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS,
-    NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE,
-    RUNTIME_ADDRESS, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT,
-    STORE_TAG, STRICT_PLACE_FLAG, TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD,
-    TRACE_TABLE_FIELD, TRUE_TAG, TYPES_RUNTIME_ADDRESS, UNSET_TAG,
+    FUNCTION_ENTRIES_START, FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, GIVEN_COUNT_SLOT,
+    HANDLER_CALL_FIELD, HEAP_STATE_FIELD, HEAP_STATE_SIZE, INCLUDE_TOP_FIELD, INTEGER_TAG,
+    INTERNAL_PLACE_FLAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG,
+    OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS,
+    SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT, STORE_TAG,
+    STRICT_PLACE_FLAG, TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG,
+    TYPES_RUNTIME_ADDRESS, UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
@@ -63,11 +64,11 @@ use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArithmeticOperator, CONSTANT_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind,
     ComparisonOperator, DEFINED_FUNCTION, ERROR_REPORTING_FUNCTION, FindKind, FunctionFailure,
     GET_HANDLER_FUNCTION, GIVEN_VALUE, INI_GET_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
-    LIST_ARGUMENTS_FUNCTION, NumberValue, OffsetReadKind, PARSE_QUANTITY_FUNCTION, PointerUse,
-    RAND_FUNCTION, READ_ARGUMENT_FUNCTION, RESTORE_HANDLER_FUNCTION, SET_HANDLER_FUNCTION,
-    StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION,
-    USER_ERROR_FUNCTION, ValueBuffer, ValueView, find_own_name, format_value, is_text_operation,
-    read_plain_number, write_missing_argument,
+    LIST_ARGUMENTS_FUNCTION, NameFilter, NumberValue, OffsetReadKind, PARSE_QUANTITY_FUNCTION,
+    PointerUse, RAND_FUNCTION, READ_ARGUMENT_FUNCTION, RESTORE_HANDLER_FUNCTION,
+    SET_HANDLER_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
+    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, find_own_name, format_value,
+    is_text_operation, read_plain_number, write_missing_argument,
 };
 use crate::value_types::{CallRule, RefusedValue, StrictRule, TypeSet, write_type_refusal};
 use crate::whole_loops::{
@@ -2570,6 +2571,18 @@ impl NativeCompiler<'_> {
             {
                 self.emit_joined_key_read(&key_read, instruction_labels[instruction_index + 2]);
             }
+            if self.unjumped_items[instruction_index + 1]
+                && self.unjumped_items.get(instruction_index + 2) == Some(&true)
+                && let Some(joined_items) =
+                    JoinedItems::find_items(instruction_items, &once_read_items, instruction_index)
+            {
+                self.emit_joined_items(
+                    block_index,
+                    joined_items,
+                    place_items[instruction_index + 2].instruction_line,
+                    instruction_labels[instruction_index + 3],
+                );
+            }
             if once_read_items[instruction_index]
                 && self.unjumped_items[instruction_index + 1]
                 && let Some(joined_find) =
@@ -2837,6 +2850,21 @@ impl NativeCompiler<'_> {
                     )
                 {
                     self.emit_joined_key_read(&key_read, copy_labels[instruction_index + 2]);
+                }
+                if self.unjumped_items[instruction_index + 1]
+                    && self.unjumped_items.get(instruction_index + 2) == Some(&true)
+                    && let Some(joined_items) = JoinedItems::find_items(
+                        instruction_items,
+                        &once_read_items,
+                        instruction_index,
+                    )
+                {
+                    self.emit_joined_items(
+                        block_index,
+                        joined_items,
+                        code_block.place_items[instruction_index + 2].instruction_line,
+                        copy_labels[instruction_index + 3],
+                    );
                 }
                 if let Some(place_compare) = find_place_compare(
                     instruction_items,
@@ -10846,8 +10874,9 @@ fn create_eval_site(file_name: &str, file_path: &str, line_number: u32) -> Vec<u
 }
 
 /// The table of the script's functions that have a body, for a
-/// function found by name (`runtime/function_names.rs`): how many,
-/// then for each where its name (in lower case) is
+/// function found by name (`runtime/function_names.rs`): how many, how
+/// many of them are the script's, the filter of the others' names
+/// ([`crate::native_layout::FUNCTION_FILTER_SIZE`]), then for each where its name (in lower case) is
 /// from the table's start, the name's length, the function's number (the
 /// places are in its order), 1 when it is on from the start, and where its
 /// record is; then the names' bytes; then a record for each: the line it is
@@ -10872,8 +10901,16 @@ fn create_function_table(
     let mut table_bytes = Vec::new();
     let entry_count = function_index_items.len() + carried_extensions.count_functions();
     table_bytes.extend_from_slice(&(entry_count as u32).to_le_bytes());
+    table_bytes.extend_from_slice(&(function_index_items.len() as u32).to_le_bytes());
+    let mut name_filter = [0u8; FUNCTION_FILTER_SIZE];
+    for (_, function_facts) in carried_extensions.list_functions() {
+        let name_bit = NameFilter::find_name_bit(function_facts.function_name.as_bytes())
+            % (8 * FUNCTION_FILTER_SIZE);
+        name_filter[name_bit / 8] |= 1 << (name_bit % 8);
+    }
+    table_bytes.extend_from_slice(&name_filter);
     let mut name_bytes = Vec::new();
-    let names_start = 4 + 20 * entry_count;
+    let names_start = FUNCTION_ENTRIES_START + FUNCTION_ENTRY_SIZE * entry_count;
     for &function_index in &function_index_items {
         let lower_name = script_program.function_items[function_index as usize]
             .function_name
@@ -10903,7 +10940,8 @@ fn create_function_table(
     table_bytes.extend_from_slice(&name_bytes);
     for (entry_index, &function_index) in function_index_items.iter().enumerate() {
         let record_start = table_bytes.len() as u32;
-        table_bytes[4 + 20 * entry_index + 16..][..4].copy_from_slice(&record_start.to_le_bytes());
+        table_bytes[FUNCTION_ENTRIES_START + FUNCTION_ENTRY_SIZE * entry_index + 16..][..4]
+            .copy_from_slice(&record_start.to_le_bytes());
         let (file_index, declared_line) = script_program
             .find_declared_spot(function_index as usize)
             .unwrap_or((0, 0));
@@ -10944,7 +10982,8 @@ fn create_function_table(
     for (extension_order, (_, function_facts)) in carried_extensions.list_functions().enumerate() {
         let entry_index = function_index_items.len() + extension_order;
         let record_start = table_bytes.len() as u32;
-        table_bytes[4 + 20 * entry_index + 16..][..4].copy_from_slice(&record_start.to_le_bytes());
+        table_bytes[FUNCTION_ENTRIES_START + FUNCTION_ENTRY_SIZE * entry_index + 16..][..4]
+            .copy_from_slice(&record_start.to_le_bytes());
         let single_items = &function_facts.parameter_items[..function_facts.count_single()];
         for record_field in [
             EXTENSION_RECORD_LINE,

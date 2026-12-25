@@ -76,6 +76,7 @@ mod call_places;
 #[path = "stop_reports.rs"]
 mod stop_reports;
 
+use core::arch::x86_64::{__m128i, _mm_cvtsi128_si64};
 use native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG, TRUE_TAG,
     UNSET_TAG, WALK_ADDS_KEY, WALK_STEPS_DOWN,
@@ -2451,11 +2452,87 @@ pub unsafe extern "C" fn nphp_join_values(
     right_cell: *const ValueCell,
 ) -> u64 {
     // Safety: the code checked that both cells have values.
-    if unsafe { join_short_number(target_cell, left_cell, right_cell) } {
+    if unsafe {
+        join_short_texts(target_cell, left_cell, right_cell)
+            || join_short_number(target_cell, left_cell, right_cell)
+    } {
         return 0;
     }
     // Safety: as above.
     unsafe { join_any_values(target_cell, left_cell, right_cell) }
+}
+
+/// `target = <string> . <string>` for two of at most 16 bytes, written over
+/// the string the target holds when nothing else uses it: `false`, with
+/// nothing done, for any other join. The same steps for every length: a
+/// processor can't guess the lengths of the strings a loop goes through,
+/// and a wrong guess takes longer than the copy.
+///
+/// # Safety
+/// All three are cells; left and right have values.
+#[inline(always)]
+unsafe fn join_short_texts(
+    target_cell: *mut ValueCell,
+    left_cell: *const ValueCell,
+    right_cell: *const ValueCell,
+) -> bool {
+    if value_cells::read_tag(left_cell) != TEXT_TAG
+        || value_cells::read_tag(right_cell) != TEXT_TAG
+        || value_cells::read_tag(target_cell) != TEXT_TAG
+        || core::ptr::eq(target_cell, left_cell)
+        || core::ptr::eq(target_cell, right_cell)
+    {
+        return false;
+    }
+    // Safety: the tags say what the payloads are. The target's block is
+    // used once, so the two strings' are others.
+    unsafe {
+        let target_block = (*target_cell).cell_payload as *mut TextBlock;
+        let left_block = (*left_cell).cell_payload as *mut TextBlock;
+        let right_block = (*right_cell).cell_payload as *mut TextBlock;
+        let (left_length, right_length) = ((*left_block).text_length, (*right_block).text_length);
+        let joined_length = left_length + right_length;
+        if left_length > 16 || right_length > 16 || (*target_block).reference_count != 1 {
+            return false;
+        }
+        let (left_bytes, right_bytes) = (
+            text_heap::find_text_bytes(left_block),
+            text_heap::find_text_bytes(right_block),
+        );
+        if !runtime_support::has_text_room(left_bytes)
+            || !runtime_support::has_text_room(right_bytes)
+        {
+            return false;
+        }
+        let block_size = (*target_block).block_size;
+        // Room for 16 bytes after 16, whatever the lengths are.
+        let has_large_room = block_size >= text_heap::TEXT_HEADER_SIZE + 32;
+        if !has_large_room && joined_length > 8
+            || !text_heap::resize_kept_text(find_heap_state(), target_block, joined_length)
+        {
+            return false;
+        }
+        let target_bytes = text_heap::find_text_bytes(target_block);
+        let left_piece = runtime_support::read_text_piece(left_bytes);
+        let right_piece = runtime_support::read_text_piece(right_bytes);
+        // What is past the last byte, inside the block, is nobody's.
+        if has_large_room {
+            target_bytes.cast::<__m128i>().write_unaligned(left_piece);
+            target_bytes
+                .add(left_length as usize)
+                .cast::<__m128i>()
+                .write_unaligned(right_piece);
+        } else {
+            // The smallest block: eight bytes, all in one number.
+            let left_number = _mm_cvtsi128_si64(left_piece) as u64 as u128;
+            let right_number = _mm_cvtsi128_si64(right_piece) as u64 as u128;
+            let left_bits = 8 * left_length as u32;
+            let joined_number =
+                left_number & ((1 << left_bits) - 1) | right_number << left_bits;
+            target_bytes.cast::<u64>().write_unaligned(joined_number as u64);
+        }
+    }
+    true
 }
 
 /// `target = <string> . <number below 10,000>` or the other way round,

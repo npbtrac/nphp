@@ -2,5 +2,5 @@
 # beside the core's (dev-docs/07-php-tests.md): the name of the extension's
 # folder, and the checksum of its tests as fetch_php_tests.sh counts it (a
 # wrong one here makes it say the right one). An extension's line is added
-# with the extension; ctype's is here before it, as the next to come.
+# with the extension.
 ctype fc325cd908343dbcb508d34945d6194f4705f9117ede60923f444aeabca794f2

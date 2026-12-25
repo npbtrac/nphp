@@ -31,6 +31,9 @@ if (!function_exists('shift_number')) {
     }
 }
 set_error_handler('take_notice');
+$piece_items = ['', '42', '7', 'a1', '-', 'hello', 'World', 'xyz'];
+$kind_total = 0;
+$kind_check = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // Epic 12: rand, +, ++, for, <, echo, text outside the tags.
     $first_number = rand(-1000000, -1) + rand(0, 1000000);
@@ -156,6 +159,14 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $default_check += $item_number + $step_number;
     $default_total += grow_sum($item_number);
     $default_check += 2 * BASE_NUMBER + $item_number + 4;
+
+    // ctype on strings of two pieces: digits, letters, both, or nothing.
+    $first_piece = rand(0, 7);
+    $last_piece = rand(0, 7);
+    if (ctype_digit($piece_items[$first_piece] . $piece_items[$last_piece])) { $kind_total++; }
+    if ($first_piece + $last_piece > 0 && $first_piece < 3 && $last_piece < 3) { $kind_check++; }
+    if (ctype_alpha($piece_items[$last_piece])) { $kind_total++; }
+    if ($last_piece > 4) { $kind_check++; }
 }
 
 function change_item($given_list, $new_number) {
@@ -205,6 +216,7 @@ echo $item_total, ' ', $item_check, "\n";
 echo count($kept_items), " 10\n";
 echo $default_total, ' ', $default_check, "\n";
 echo $shifted_total, ' ', $shifted_check, "\n";
+echo $kind_total, ' ', $kind_check, "\n";
 echo $turn_count;
 ?> <?php
 echo $turn_index;

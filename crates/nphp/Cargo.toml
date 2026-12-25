@@ -17,6 +17,7 @@ test-extensions = ["dep:nphp-test-probe", "dep:nphp-test-twins"]
 
 [dependencies]
 nphp-extension = { path = "../nphp-extension" }
+nphp-ctype = { path = "../extensions/ctype" }
 nphp-loaded-extensions = { path = "../extensions/loaded-extensions" }
 nphp-test-probe = { path = "../extensions/test-probe", optional = true }
 nphp-test-twins = { path = "../extensions/test-twins", optional = true }

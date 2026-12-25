@@ -1207,11 +1207,70 @@ pub(super) fn remove_quick_number(
     array_value.remove_number_item(key_number)
 }
 
-/// `target = $container[$key]`, as [`read_known_item`].
+/// `target = $container[$key]`, as [`read_known_item`]. A whole number or a
+/// string of a list, read at a whole number, takes no call: such a read
+/// has nothing to keep aside, and its slots come in registers.
 #[inline(never)]
 pub(super) fn read_slot_item(
     slot_cells: &mut [ScriptValue],
-    [target_slot, container_slot, key_slot]: [u32; 3],
+    target_slot: u32,
+    container_slot: u32,
+    key_slot: u32,
+    read_kind: OffsetReadKind,
+) -> bool {
+    if let Some(ScriptValue::ArrayItems(array_value)) = slot_cells.get(container_slot as usize)
+        && let Some(&ScriptValue::IntegerNumber(key_number)) = slot_cells.get(key_slot as usize)
+        && let Some(list_items) = array_value.find_view().read_list_items()
+        // A key below 0 is past every place.
+        && let Some(list_item) = list_items.get(key_number as usize)
+    {
+        let found_number = list_item.read_whole();
+        // The elements of `eval` in a compiled program are no script values.
+        #[cfg(not(nphp_runtime))]
+        let found_text = match list_item {
+            ScriptValue::TextString(text_value) => Some(core::ptr::from_ref(text_value)),
+            _ => None,
+        };
+        let target_cell = slot_cells.get_mut(target_slot as usize);
+        if let Some(found_number) = found_number {
+            if let Some(target_cell) = target_cell
+                && !matches!(
+                    target_cell,
+                    ScriptValue::TextString(_) | ScriptValue::ArrayItems(_)
+                )
+            {
+                *target_cell = ScriptValue::IntegerNumber(found_number);
+                return true;
+            }
+        } else {
+            #[cfg(not(nphp_runtime))]
+            if let Some(found_text) = found_text
+                && let Some(target_cell) = target_cell
+                && match target_cell {
+                    ScriptValue::TextString(held_text) => !held_text.is_only_user(),
+                    ScriptValue::ArrayItems(_) => false,
+                    _ => true,
+                }
+            {
+                *target_cell = ScriptValue::NullValue;
+                // Safety: the list still holds the string: what the target
+                // let go of was no array, and a string with other users.
+                let found_text = unsafe { &*found_text };
+                *target_cell = ScriptValue::TextString(found_text.clone());
+                return true;
+            }
+        }
+    }
+    read_other_item(slot_cells, target_slot, container_slot, key_slot, read_kind)
+}
+
+/// [`read_slot_item`] for every other read.
+#[inline(never)]
+fn read_other_item(
+    slot_cells: &mut [ScriptValue],
+    target_slot: u32,
+    container_slot: u32,
+    key_slot: u32,
     read_kind: OffsetReadKind,
 ) -> bool {
     // A whole number as the key: looked for where it was last found.
@@ -1229,20 +1288,6 @@ pub(super) fn read_slot_item(
         write_found_item(slot_cells, target_slot, found_value);
         return true;
     }
-    read_slot_slowly(
-        slot_cells,
-        [target_slot, container_slot, key_slot],
-        read_kind,
-    )
-}
-
-/// [`read_slot_item`] for a key that is no whole number.
-#[inline(never)]
-fn read_slot_slowly(
-    slot_cells: &mut [ScriptValue],
-    [target_slot, container_slot, key_slot]: [u32; 3],
-    read_kind: OffsetReadKind,
-) -> bool {
     read_item_at(
         slot_cells,
         &[],

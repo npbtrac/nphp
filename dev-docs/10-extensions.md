@@ -1,7 +1,8 @@
 # Extensions: how one is added to nphp
 
 An extension brings functions, constants and settings of PHP that nphp
-doesn't have in itself: `ctype`, `mbstring`, and later all of PHP's. From
+doesn't have in itself: `ctype` (story 3 of epic 34, the first), then
+`mbstring`, and later all of PHP's. From
 epic 34 (#155, story 1) on, every one is added in the same way:
 
 - it is a crate of its own in `crates/extensions`, with no unsafe code
@@ -267,9 +268,16 @@ be read, so it holds no memory, and is made ready to run the first time
 the script finds something of it. When Linux refuses that, the program
 says so on the error output, after its own output, and ends with 255.
 The program's file is larger, by about 110 KB for `Core`'s three
-functions and as much and more for each extension to come: most of it is
+functions, 100 KB for `ctype`, and as much and more for each extension to
+come: most of it is
 the same in each (arrays, printing of floats, errors). When there are
 several, one piece for what they share is the next thing to build.
+
+The functions a program carries are in its table of those found by name,
+after the script's own, with a filter of their names: a name of the
+script's own that isn't there is looked for among them only when the
+filter may have it. So a lookup takes no longer with every extension
+(without it, `ctype`'s 11 made `function_exists` 7% slower).
 
 ## Names PHP knows and nphp doesn't
 

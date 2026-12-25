@@ -4,9 +4,11 @@ release build of nphp.
 The first lists the functions of nphp that running scripts takes: those
 of the script nearest to its memory limit (NEAREST_SCRIPT) first, then
 those most scripts take; the second, those of the runtime's pieces that
-compiled programs take, in two parts: after the line RARE_LINE, those that
-only the scripts of same_output/ take, and then those no script takes,
-which build.rs has the compiler make small and not fast. build.rs gives them to the linker (the first
+compiled programs take, in two parts: after the line RARE_LINE, those
+that of the measured scripts only NEAREST_SCRIPT takes (it has no loop: each
+runs a few times, and its limit is the memory), those that only the scripts
+of same_output/ take, and then those no script takes, which build.rs has
+the compiler make small and not fast. build.rs gives them to the linker (the first
 after hot_functions.txt), so they stand together in the code: Linux maps a
 program's file 64 KiB at a time around each page that is used, so
 functions spread over the whole code (among the compiler and the web
@@ -35,7 +37,7 @@ RUNTIME_LIST_PATH = pathlib.Path(__file__).with_name("used_runtime_functions.txt
 PIECE_NAMES = ("native_runtime", "names_runtime", "types_runtime", "eval_runtime")
 COMPARISON_FOLDER = pathlib.Path(__file__).resolve().parents[2] / "comparison"
 TURN_COUNT = 60
-RARE_LINE = "# rare: no measured script takes those from here on."
+RARE_LINE = "# rare: no measured loop takes those from here on."
 # The script with the least room under its memory limit: what it takes
 # stands together, before what only others take.
 NEAREST_SCRIPT = "script-epic-12-include.php"
@@ -169,17 +171,24 @@ def find_piece_functions(binary_path):
 def write_list(list_path, function_items, use_counts, is_in_parts=False):
     """Writes the names of the functions used: what NEAREST_SCRIPT takes
     first, then what most measured scripts take, what only another takes
-    last, after RARE_LINE when the list `is_in_parts`, which then has those
-    nothing takes too."""
+    last. When the list `is_in_parts`, those no loop takes come after
+    RARE_LINE, and those nothing takes too."""
     header_lines = [
         list_line
         for list_line in list_path.read_text().splitlines()
-        if list_line.startswith("#") and list_line != RARE_LINE
+        if list_line.startswith("#") and not list_line.startswith("# rare")
     ]
     nearest_counts, measured_counts, other_counts = use_counts
+    # Those a loop takes: any measured script but NEAREST_SCRIPT.
+    looped_items = {
+        file_address
+        for file_address, script_count in measured_counts.items()
+        if script_count > nearest_counts[file_address]
+    }
     used_items = sorted(
         set(measured_counts) | set(other_counts),
         key=lambda file_address: (
+            is_in_parts and file_address not in looped_items,
             -nearest_counts[file_address],
             -measured_counts[file_address],
             -other_counts[file_address],
@@ -196,7 +205,7 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False):
             }
             - set(list_lines)
         )
-        list_lines.insert(len(header_lines) + len(measured_counts), RARE_LINE)
+        list_lines.insert(len(header_lines) + len(looped_items), RARE_LINE)
     list_path.write_text("\n".join(list_lines) + "\n")
     print(f"{list_path.name}: {len(used_items)} functions of {len(function_items)}")
 

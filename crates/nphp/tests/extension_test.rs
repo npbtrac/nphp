@@ -463,7 +463,7 @@ fn stops_endless_callbacks() {
 #[test]
 fn carries_needed_extensions() {
     let nphp_path = find_tested_nphp();
-    const EVERY_NAME: &[&str] = &["Core", "probe", "Test twins"];
+    const EVERY_NAME: &[&str] = &["Core", "ctype", "probe", "Test twins"];
     for (script_text, carried_names) in [
         ("echo 1;", &[][..]),
         // A name that is known, wherever it is.
@@ -482,6 +482,8 @@ fn carries_needed_extensions() {
         ),
         ("function f() { return twin_abs(1); }", &["Test twins"]),
         ("echo extension_loaded('probe') ? 1 : 0;", &["Core"]),
+        ("echo ctype_digit('1') ? 1 : 0;", &["ctype"]),
+        ("echo is_callable('CTYPE_alpha') ? 1 : 0;", &["ctype"]),
         // Names nphp has none of, and other settings.
         (
             "echo ini_get('memory_limit'), function_exists('nope') ? 1 : 0;",

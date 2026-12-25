@@ -121,8 +121,8 @@ fn build_runtime_piece(
         .arg(format!("runtime/{source_name}.rs"))
         .arg(format!("--emit=link={}", library_path.display()))
         .arg(format!("--emit=dep-info={}", source_list_path.display()));
-    // The compiler makes the functions no measured script runs small, not
-    // fast: a third of the code of the piece for `eval` is theirs. Not in
+    // The compiler makes the functions no measured loop runs small, not
+    // fast: more than a third of the code of the piece for `eval` is theirs. Not in
     // the pieces of extensions: the list is of the runtime's functions, and
     // one of Rust's library that is rare there may be an extension's hottest.
     if source_name != build_extensions::PIECE_SOURCE {
@@ -243,7 +243,7 @@ const CODE_START_NAME: &str = "nphp_code_start";
 /// `string-joins` took 1% more).
 ///
 /// The functions the list has after its line `# rare`, which no measured
-/// script runs, come after those, one right after the other: they are made
+/// loop runs, come after those, one right after the other: they are made
 /// small, and a start on 16 bytes took 7 KiB of the piece for `eval`.
 fn create_linker_script(entry_name: &str, piece_address: u64, used_text: &str) -> String {
     let (measured_text, rare_text) = split_used_text(used_text);
@@ -276,7 +276,7 @@ SECTIONS {{
 }
 
 /// `used_runtime_functions.txt` in its two parts: the functions measured
-/// scripts run, and after its line `# rare` the others.
+/// loops run, and after its line `# rare` the others.
 fn split_used_text(used_text: &str) -> (&str, &str) {
     let (measured_text, rare_text) = used_text.split_once("\n# rare").unwrap_or((used_text, ""));
     // The end of the mark's own line isn't a name.

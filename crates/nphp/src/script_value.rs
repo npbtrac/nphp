@@ -555,6 +555,12 @@ fn write_part_bytes(target_bytes: &mut [u8], text_items: &[&[u8]]) {
 }
 
 impl TextValue {
+    /// Whether nothing else uses the string.
+    #[inline(always)]
+    pub fn is_only_user(&self) -> bool {
+        Rc::strong_count(&self.0) == 1
+    }
+
     /// A string of `text_bytes`; `None` when the strings would hold more
     /// than [`MAX_TEXT_TOTAL`] bytes.
     pub fn create_text(text_bytes: Vec<u8>) -> Option<TextValue> {

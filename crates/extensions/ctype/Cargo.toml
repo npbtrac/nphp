@@ -1,0 +1,17 @@
+[package]
+name = "nphp-ctype"
+description = "PHP's ctype: which kind of characters a string has"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "nphp_ctype"
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[dependencies]
+nphp-extension = { path = "../../nphp-extension" }

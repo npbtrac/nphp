@@ -1415,7 +1415,7 @@ cli:
   function cli_get_process_title: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ConsoleProcessus.php:850
   function cli_set_process_title: 3 files, first vendor/psy/psysh/src/ExecutionLoop/ProcessForker.php:217
 
-Missing in nphp, and the files have another way: 72 functions, 8 classes, 26 constants, 1 setting
+Missing in nphp, and the files have another way: 65 functions, 8 classes, 26 constants, 1 setting
 Core:
   class Attribute: 124 files, first vendor/laravel/framework/src/Illuminate/Console/Attributes/Aliases.php:7 (the files declare it)
   constant E_STRICT: 4 files, first vendor/psy/psysh/src/Command/Config/AbstractConfigCommand.php:507 (only behind a check)
@@ -1428,14 +1428,6 @@ standard:
   constant PASSWORD_ARGON2_PROVIDER: 1 file, first vendor/laravel/framework/src/Illuminate/Hashing/ArgonHasher.php:237 (only behind a check)
 bcmath:
   setting bcmath.scale: 1 file, first vendor/symfony/polyfill-php84/Php84.php:304 (only behind a check)
-ctype:
-  function ctype_alnum: 4 files, first vendor/laravel/framework/src/Illuminate/Session/Store.php:711 (the files declare it)
-  function ctype_alpha: 2 files, first vendor/nesbot/carbon/src/Carbon/Traits/Eras.php:347 (the files declare it)
-  function ctype_digit: 14 files, first vendor/guzzlehttp/guzzle/src/HostIdentity.php:143 (the files declare it)
-  function ctype_lower: 1 file, first vendor/laravel/framework/src/Illuminate/Support/Str.php:1706 (the files declare it)
-  function ctype_space: 6 files, first vendor/psy/psysh/src/Readline/Interactive/Actions/HistoryExpansionAction.php:350 (the files declare it)
-  function ctype_upper: 2 files, first vendor/psy/psysh/src/Readline/Interactive/Actions/TabAction.php:219 (the files declare it)
-  function ctype_xdigit: 3 files, first vendor/guzzlehttp/guzzle/src/HostIdentity.php:149 (the files declare it)
 curl:
   function curl_close: 3 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:397 (only behind a check)
   function curl_share_close: 1 file, first vendor/guzzlehttp/guzzle/src/Handler/CurlShareHandleState.php:273 (only behind a check)

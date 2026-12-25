@@ -85,6 +85,14 @@ fn has_piece_room(text_bytes: *const u8) -> bool {
     text_bytes as usize & 0xFFF <= 0x1000 - 16
 }
 
+/// [`has_piece_room`] for the bytes of a string's block, which may have
+/// none and nothing after them: the 16 are in the page of the last byte of
+/// its header.
+#[inline(always)]
+pub fn has_text_room(text_bytes: *const u8) -> bool {
+    (text_bytes as usize).wrapping_sub(1) & 0xFFF < 0x1000 - 16
+}
+
 /// 16 bytes, which may go past the end of the text at `text_bytes`: read
 /// by the processor's own instruction, as nothing says what they are.
 ///
@@ -92,7 +100,7 @@ fn has_piece_room(text_bytes: *const u8) -> bool {
 /// The 16 bytes can be read ([`has_piece_room`], and one of them is a
 /// text's).
 #[inline(always)]
-unsafe fn read_text_piece(text_bytes: *const u8) -> __m128i {
+pub unsafe fn read_text_piece(text_bytes: *const u8) -> __m128i {
     let text_piece;
     // Safety: as this function's contract.
     unsafe {

@@ -3,5 +3,6 @@
 # only when tests build it (dev-docs/10-extensions.md). Last, the name PHP
 # has for it, which may have spaces.
 nphp_loaded_extensions loaded-extensions released Core
+nphp_ctype ctype released ctype
 nphp_test_probe test-probe tests probe
 nphp_test_twins test-twins tests Test twins
