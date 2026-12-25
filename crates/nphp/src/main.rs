@@ -21,6 +21,7 @@ mod extension_calls;
 mod extension_needs;
 mod extension_pieces;
 mod extension_place;
+mod program_walk;
 #[allow(dead_code)]
 mod reference_blocks;
 // Shared with the runtime, which uses other parts of it.
