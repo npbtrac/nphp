@@ -79,7 +79,11 @@ unsafe extern "C" {
     fn ptrace(trace_request: i32, ...) -> i64;
     fn waitpid(process_id: i32, wait_status: *mut i32, wait_options: i32) -> i32;
     fn kill(process_id: i32, signal_number: i32) -> i32;
+    fn posix_fadvise(file_number: i32, first_byte: i64, byte_count: i64, given_advice: i32) -> i32;
 }
+
+/// `POSIX_FADV_DONTNEED`: the file's pages may leave the memory.
+const DROP_PAGES_ADVICE: i32 = 4;
 
 const KILL_SIGNAL: i32 = 9;
 /// How long one measured run may take: past it, the program is stopped
@@ -219,9 +223,11 @@ fn trace_one_run(
     // waitpid reaped it; this only lets std know (it gives an error).
     let _ = child_process.wait();
     let run_output = output_thread.join().expect("its output");
-    assert_eq!(
-        exit_status,
-        0,
+    // A run that only says where the memory is may be of a copy of the
+    // program in another folder, which a script that reads its place
+    // can tell.
+    assert!(
+        exit_status == 0 || reads_places,
         "{} {argument_items:?} did not exit with 0",
         program_path.display()
     );
@@ -296,6 +302,101 @@ fn read_memory_places(process_id: i32) -> String {
     }
     add_mapping(&mapping_name, &field_items, is_resident);
     place_text
+}
+
+/// How much a copy of `program_path` holds, for each way a file can come
+/// to be in memory: in the folder of the measured programs and in the
+/// folder of this test's own program (in CI one is the container's own
+/// file system and the other the repository's), written in one piece and
+/// a page at a time, and read again from the disk. For a memory limit
+/// that is not met only where the kernel maps more of a file than a
+/// program reads.
+fn describe_program_copies(
+    program_path: &Path,
+    argument_items: &[&str],
+    working_folder: &Path,
+) -> String {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let program_bytes = std::fs::read(program_path).expect("the program");
+    let test_program = std::env::current_exe().expect("this test's own program");
+    let own_folder = test_program.parent().expect("its folder");
+    let mut copy_text = String::new();
+    for copy_folder in [working_folder, own_folder] {
+        for (write_name, piece_size, is_dropped) in [
+            ("written in one piece", usize::MAX, false),
+            ("written a page at a time", 4096, false),
+            (
+                "written in one piece, read again from the disk",
+                usize::MAX,
+                true,
+            ),
+            (
+                "written a page at a time, read again from the disk",
+                4096,
+                true,
+            ),
+        ] {
+            let copy_path = copy_folder.join(format!("memory-copy-{}", std::process::id()));
+            let _ = std::fs::remove_file(&copy_path);
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut copy_file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o755)
+                    .open(&copy_path)
+                    .expect("the copy");
+                for byte_piece in program_bytes.chunks(piece_size.min(program_bytes.len().max(1))) {
+                    copy_file.write_all(byte_piece).expect("writes the copy");
+                }
+                if is_dropped {
+                    copy_file.sync_all().expect("the copy reaches the disk");
+                    unsafe { posix_fadvise(copy_file.as_raw_fd(), 0, 0, DROP_PAGES_ADVICE) };
+                }
+            }
+            let place_measure = trace_one_run(&copy_path, argument_items, working_folder, true);
+            let _ = std::fs::remove_file(&copy_path);
+            let total_items: Vec<&str> = place_measure
+                .memory_places
+                .lines()
+                .filter(|place_line| {
+                    ["VmHWM:", "RssAnon:", "RssFile:"]
+                        .iter()
+                        .any(|field_name| place_line.trim_start().starts_with(field_name))
+                })
+                .map(str::trim)
+                .collect();
+            copy_text.push_str(&format!(
+                "    in {}, {write_name}: {}\n",
+                copy_folder.display(),
+                total_items.join(", ")
+            ));
+        }
+    }
+    let read_ahead_items: Vec<String> = std::fs::read_dir("/sys/block")
+        .map(|folder_entries| {
+            folder_entries
+                .filter_map(|folder_entry| folder_entry.ok())
+                .filter_map(|folder_entry| {
+                    let ahead_text =
+                        std::fs::read_to_string(folder_entry.path().join("queue/read_ahead_kb"))
+                            .ok()?;
+                    Some(format!(
+                        "{} {} kB",
+                        folder_entry.file_name().to_string_lossy(),
+                        ahead_text.trim()
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    copy_text.push_str(&format!(
+        "    read ahead: {}\n",
+        read_ahead_items.join("; ")
+    ));
+    copy_text.push_str(&describe_memory_settings(own_folder));
+    copy_text
 }
 
 /// What of the machine decides how much of a file or of its own memory
@@ -571,10 +672,15 @@ fn compare_script(
                 let program_size = std::fs::metadata(compared_mode.run_program)
                     .map_or(0, |program_metadata| program_metadata.len());
                 println!(
-                    "  where it is ({}, {program_size} bytes):\n{}{}",
+                    "  where it is ({}, {program_size} bytes):\n{}{}{}",
                     compared_mode.run_program.display(),
                     place_measure.memory_places,
-                    describe_memory_settings(script_folder)
+                    describe_memory_settings(script_folder),
+                    describe_program_copies(
+                        compared_mode.run_program,
+                        compared_mode.run_arguments,
+                        script_folder
+                    )
                 );
             }
         }
@@ -791,4 +897,7 @@ fn read_places_of_a_run() {
         );
     }
     println!("{}{setting_text}", place_measure.memory_places);
+    let copy_text = describe_program_copies(&test_program, &["--list"], program_folder);
+    assert_eq!(copy_text.matches("VmHWM:").count(), 8, "{copy_text}");
+    println!("{copy_text}");
 }
