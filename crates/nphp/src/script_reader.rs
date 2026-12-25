@@ -45,6 +45,7 @@ use crate::script_program::{
     PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
     ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
 };
+use crate::shared_variables::share_arguments;
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::source_lexer::{
     SourceNotice, SourceToken, SourceTokens, TemplateKey, TokenKind, read_source_tokens,
@@ -421,7 +422,7 @@ impl ProgramReader {
                 .insert(global_slot_items[global_index] as usize);
         }
         script_scope.unset_scope.reaches_outside = self.unsets_any_global;
-        Ok(ScriptProgram {
+        let mut script_program = ScriptProgram {
             file_items: self
                 .file_items
                 .into_iter()
@@ -441,7 +442,9 @@ impl ProgramReader {
                     .filter(|&slot_index| self.named_shared_items[slot_index as usize])
                     .collect()
             }),
-        })
+        };
+        share_arguments(&mut script_program)?;
+        Ok(script_program)
     }
 
     /// The index of the function `function_name` (any case), named for
@@ -739,7 +742,7 @@ impl WrittenParameter {
     /// The parameter, or PHP's words for what is wrong with its type or
     /// with its default value.
     fn create_parameter(
-        parameter_name: &str,
+        (parameter_name, is_reference): (&str, bool),
         written_type: Option<WrittenType>,
         written_default: Option<WrittenDefault>,
         line_number: u32,
@@ -755,6 +758,7 @@ impl WrittenParameter {
         let mut function_parameter = FunctionParameter {
             default_value,
             declared_type: None,
+            is_reference,
             line_number,
         };
         let Some(written_type) = written_type else {
@@ -4323,6 +4327,15 @@ impl<'reader> FileParser<'reader> {
         for parameter_name in &parameter_names {
             function_scope.variable_names.add_name(parameter_name);
         }
+        if parameter_items
+            .iter()
+            .any(|function_parameter| function_parameter.is_reference)
+        {
+            function_scope.reference_place = Some(CallPlace {
+                file_name: self.file_name.to_string(),
+                line_number,
+            });
+        }
         self.program_reader.scope_items.push(function_scope);
         let outer_scope = core::mem::take(&mut self.control_scope);
         let outer_type = core::mem::replace(&mut self.returned_type, returned_type);
@@ -4446,12 +4459,24 @@ impl<'reader> FileParser<'reader> {
             }
             let line_number = self.find_type_line();
             let written_type = self.parse_written_type("a parameter")?;
+            let is_reference = self.is_mark_next(mark!("&"));
+            if is_reference {
+                self.skip_token();
+            }
             let is_rest = self.peek_token().token_kind == TokenKind::UnknownOperator("...");
             if is_rest {
                 self.skip_token();
             }
+            // The rest of story 3 of epic 19.
+            if is_reference && (is_rest || written_type.is_some()) {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "a parameter by reference (\"&\") with a type or \"...\"".to_string(),
+                    line_number,
+                ));
+            }
             let parameter_token = self.take_token();
-            let refusal_text = match &parameter_token.token_kind {
+            match &parameter_token.token_kind {
                 TokenKind::VariableName(parameter_name) if is_globals_name(parameter_name) => {
                     return Err(self.create_error(
                         ErrorKind::DeclarationMistake,
@@ -4475,9 +4500,7 @@ impl<'reader> FileParser<'reader> {
                     parameter_list
                         .parameter_names
                         .push(parameter_name.to_string());
-                    None
                 }
-                TokenKind::PunctuationMark(mark!("&")) => Some("a parameter by reference (\"&\")"),
                 other_kind => {
                     return Err(self.create_error(
                         ErrorKind::SyntaxMistake,
@@ -4488,13 +4511,6 @@ impl<'reader> FileParser<'reader> {
                         parameter_token.line_number,
                     ));
                 }
-            };
-            if let Some(refusal_text) = refusal_text {
-                return Err(self.create_error(
-                    ErrorKind::NotSupported,
-                    refusal_text.to_string(),
-                    parameter_token.line_number,
-                ));
             }
             if parameter_list.rest_line.is_some() {
                 let name_mistake = Some("Only the last parameter can be variadic".to_string());
@@ -4532,7 +4548,7 @@ impl<'reader> FileParser<'reader> {
                 .last()
                 .map_or("", String::as_str);
             match WrittenParameter::create_parameter(
-                parameter_name,
+                (parameter_name, is_reference),
                 written_type,
                 default_value,
                 line_number,

@@ -2695,6 +2695,10 @@ fn find_inline_bodies(
         .enumerate()
         .map(|(function_index, script_function)| {
             let function_body = script_function.function_body.as_ref()?;
+            // Its variables may be its caller's.
+            if function_body.has_references() {
+                return None;
+            }
             let is_called = if script_function.is_on_from_start() {
                 script_function.is_called
             } else {
@@ -10080,6 +10084,15 @@ impl BlockCompiler {
                     InstructionPlace::default(),
                 );
             }
+            &ScriptExpression::ShareVariable { variable_slot } => {
+                self.emit_instruction(
+                    CodeInstruction::ShareSlot {
+                        target_slot,
+                        source_slot: variable_slot as u32,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
             ScriptExpression::GlobalName { .. } | ScriptExpression::SharedName { .. } => {
                 unreachable!("only a variable found by its name has it as its name")
             }
@@ -10730,6 +10743,7 @@ impl BlockCompiler {
             | ScriptExpression::EvalCode { .. }
             | ScriptExpression::IncludeFile { .. }
             | ScriptExpression::IncludePath { .. }
+            | ScriptExpression::ShareVariable { .. }
             | ScriptExpression::CallFunction { .. }
             | ScriptExpression::NamedCall(_) => {
                 let target_slot = self.allocate_temporary();
@@ -13329,7 +13343,7 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::SilencedValue(inner_value)
         | ScriptExpression::CheckEmpty(inner_value) => find_expression_line(inner_value),
         ScriptExpression::GlobalName { name_value, .. } => find_expression_line(name_value),
-        ScriptExpression::SharedName { .. } => 0,
+        ScriptExpression::SharedName { .. } | ScriptExpression::ShareVariable { .. } => 0,
         ScriptExpression::AssignReference { line_number, .. } => *line_number,
         ScriptExpression::CastValue { line_number, .. } => *line_number,
         ScriptExpression::CheckPresent { checked_items } => checked_items

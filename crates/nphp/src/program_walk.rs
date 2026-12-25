@@ -66,6 +66,7 @@ pub fn visit_expression_parts(
         | Expression::ListArguments { .. }
         | Expression::ReadConstant { .. }
         | Expression::SharedName { .. }
+        | Expression::ShareVariable { .. }
         | Expression::IncludeFile { .. } => {}
         Expression::ArrayLiteral { element_items, .. } => {
             for array_element in element_items {

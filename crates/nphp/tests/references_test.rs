@@ -176,3 +176,37 @@ echo g(7);
         );
     }
 }
+
+/// What isn't built yet of parameters by reference is refused before the
+/// script runs, not run in another way than PHP does.
+#[test]
+fn refuse_unbuilt_parameters() {
+    for (test_name, script_line) in [
+        ("found-call", "$n = 'f'; $n($a);"),
+        ("user-call", "call_user_func('f', $a);"),
+        ("handler", "set_error_handler('f');"),
+        ("named-argument", "f(p: $a);"),
+        ("spread", "f(...[$a]);"),
+        ("element", "f($a[0]);"),
+        ("literal", "f(5);"),
+        ("call-value", "f(f($a));"),
+        ("eval", "eval('f($a);');"),
+        ("path", "$p = 'none.php'; include $p;"),
+        ("scope-name", "$n = 'a'; $$n = 2; f($a);"),
+        ("compact", "$l = compact('a'); f($a);"),
+        ("globals", "f($a); echo $GLOBALS['a'];"),
+        ("type", "function g(array &$x) {}"),
+        ("rest", "function g(&...$x) {}"),
+    ] {
+        let script_text =
+            format!("<?php echo 'ran'; function f(&$p) {{ return $p; }}\n$a = 1; {script_line}\n");
+        let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
+        assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
+        assert_eq!(run_answer.output_text, "", "{test_name}: {run_answer:?}");
+        assert!(
+            run_answer.error_text.starts_with("nphp: not supported: ")
+                && run_answer.error_text.contains("reference"),
+            "{test_name}: {run_answer:?}"
+        );
+    }
+}

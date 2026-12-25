@@ -2723,10 +2723,19 @@ fn create_call_frame(function_name: &str, argument_values: &[ScriptValue]) -> St
     let mut call_frame = String::new();
     let _ = write_call_frame(
         function_name.as_bytes(),
-        argument_values.iter().filter_map(view_value),
+        argument_values.iter().filter_map(view_shown),
         &mut call_frame,
     );
     call_frame
+}
+
+/// The value a stack trace shows of an argument, which a variable given by
+/// reference is one of; `None` when it has none.
+fn view_shown(argument_value: &ScriptValue) -> Option<ValueView<'_>> {
+    match argument_value {
+        ScriptValue::SharedValue(shared_value) => Some(shared_value.view_value()),
+        _ => view_value(argument_value),
+    }
 }
 
 /// The same, of a call whose last values have these names:
@@ -2741,7 +2750,7 @@ fn create_named_frame(
         function_name.as_bytes(),
         argument_values
             .iter()
-            .map(|argument_value| view_value(argument_value).unwrap_or(ValueView::NullValue)),
+            .map(|argument_value| view_shown(argument_value).unwrap_or(ValueView::NullValue)),
         argument_values.len() - argument_names.len(),
         |name_index| argument_names[name_index].as_bytes(),
         &mut call_frame,

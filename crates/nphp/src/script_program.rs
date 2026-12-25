@@ -640,6 +640,13 @@ impl FunctionBody {
             .count()
     }
 
+    /// Whether a call gives it a variable, not its value (`&$name`).
+    pub fn has_references(&self) -> bool {
+        self.parameter_items
+            .iter()
+            .any(|function_parameter| function_parameter.is_reference)
+    }
+
     /// Whether it says the type of a parameter, or of what it returns.
     pub fn has_types(&self) -> bool {
         self.returned_type.is_some()
@@ -688,6 +695,8 @@ pub struct FunctionParameter {
     pub default_value: Option<ScriptExpression>,
     /// The types its value may have; `None` when it says none.
     pub declared_type: Option<TypeSet>,
+    /// Whether it is `&$name`: the variable a call gives it, not its value.
+    pub is_reference: bool,
     /// Its line in the declaration (its type's, when it has one), where PHP
     /// names what goes wrong with it.
     pub line_number: u32,
@@ -1266,6 +1275,11 @@ pub enum ScriptExpression {
     /// an [`AssignTarget::NamedVariable`], which every use of such a
     /// variable becomes (`shared_variables.rs`).
     SharedName {
+        variable_slot: usize,
+    },
+    /// A variable given to a parameter `&$name`: the two have one value from
+    /// then on.
+    ShareVariable {
         variable_slot: usize,
     },
     /// `<checked> ?? <other>`: the first value, or, when it is `null` or a
