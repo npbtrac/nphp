@@ -128,6 +128,8 @@ fn find_slot_effect(
         | CodeInstruction::StopUnmatched { .. }
         | CodeInstruction::RefuseReference { .. }
         | CodeInstruction::WriteGlobal { .. }
+        | CodeInstruction::WriteShared { .. }
+        | CodeInstruction::ShareSlot { .. }
         | CodeInstruction::UnsetGlobal { .. }
         | CodeInstruction::SilenceEnd { .. }
         | CodeInstruction::CheckName { .. }
@@ -165,6 +167,7 @@ fn find_slot_effect(
         | CodeInstruction::LoadPlacePath { target_slot, .. }
         | CodeInstruction::ReadByName { target_slot, .. }
         | CodeInstruction::ReadGlobal { target_slot, .. }
+        | CodeInstruction::ReadShared { target_slot, .. }
         | CodeInstruction::ListGlobals { target_slot }
         | CodeInstruction::CompactSlot { target_slot, .. }
         | CodeInstruction::FindFunction { target_slot, .. }

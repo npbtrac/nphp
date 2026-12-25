@@ -84,7 +84,7 @@ mod stop_reports;
 
 use core::arch::x86_64::{__m128i, _mm_cvtsi128_si64};
 use native_layout::{
-    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, SCRATCH_ADDRESS, TEXT_TAG, TRUE_TAG,
+    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, INTEGER_TAG, NULL_TAG, REFERENCE_TAG, SCRATCH_ADDRESS, TEXT_TAG, TRUE_TAG,
     UNSET_TAG, WALK_ADDS_KEY, WALK_STEPS_DOWN,
 };
 use array_blocks::{ArrayKey, ArrayValue, ArrayView, ByteKey};
@@ -235,6 +235,74 @@ pub unsafe extern "C" fn nphp_take_value(target_cell: *mut ValueCell, source_cel
         };
         (*source_cell).cell_payload = array_blocks::ArrayValue::create_empty().into_address();
     }
+}
+
+/// `target = $name`, a variable used with `&`: the value its reference
+/// holds, when it has one. An array is moved when `is_taken` isn't 0.
+///
+/// # Safety
+/// As [`nphp_take_value`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_read_shared(
+    target_cell: *mut ValueCell,
+    variable_cell: *mut ValueCell,
+    is_taken: u64,
+) {
+    // Safety: the caller's promise; a reference's value is a cell.
+    unsafe {
+        let held_cell = value_cells::find_held_cell(variable_cell);
+        if is_taken == 0 {
+            copy_cell(target_cell, held_cell);
+        } else {
+            nphp_take_value(target_cell, held_cell);
+        }
+    }
+}
+
+/// `$name = source`, a variable used with `&`.
+///
+/// # Safety
+/// As [`nphp_copy_value`]'s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_write_shared(
+    variable_cell: *mut ValueCell,
+    source_cell: *const ValueCell,
+) {
+    // Safety: the caller's promise; a reference's value is a cell, which
+    // no array this frees can hold, as the variable holds it.
+    unsafe { copy_cell(value_cells::find_held_cell(variable_cell), source_cell) }
+}
+
+/// `$target = &$source`: 0, or the length of the message of why it fails.
+///
+/// # Safety
+/// Both are cells of variables used with `&`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_share_value(
+    target_cell: *mut ValueCell,
+    source_cell: *mut ValueCell,
+) -> u64 {
+    // Safety: the caller's promise; the source's value goes to its
+    // reference, and each use is one cell's.
+    unsafe {
+        if value_cells::read_tag(source_cell) != REFERENCE_TAG {
+            if value_cells::read_tag(source_cell) == UNSET_TAG {
+                (*source_cell).cell_tag = u64::from(NULL_TAG);
+            }
+            let held_value = ItemValue::take_cell(value_cells::read_cell_words(source_cell));
+            (*source_cell).cell_tag = u64::from(UNSET_TAG);
+            let Some(shared_value) = reference_blocks::ReferenceValue::create_reference(held_value)
+            else {
+                return write_failure(script_memory::find_text_failure());
+            };
+            *source_cell = ValueCell {
+                cell_payload: shared_value.into_address(),
+                cell_tag: u64::from(REFERENCE_TAG),
+            };
+        }
+        copy_cell(target_cell, source_cell);
+    }
+    0
 }
 
 /// The numbers of two cells that each hold a whole number, a float or a

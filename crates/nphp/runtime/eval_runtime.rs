@@ -95,6 +95,10 @@ mod array_blocks;
 #[path = "../src/reference_blocks.rs"]
 #[allow(dead_code)]
 mod reference_blocks;
+#[path = "../src/program_walk.rs"]
+mod program_walk;
+#[path = "../src/shared_variables.rs"]
+mod shared_variables;
 #[path = "../src/scope_rules.rs"]
 #[allow(dead_code)]
 mod scope_rules;

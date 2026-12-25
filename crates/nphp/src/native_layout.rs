@@ -403,10 +403,13 @@ pub const FLOAT_TAG: u8 = 5;
 pub const TEXT_TAG: u8 = 6;
 /// An array (epic 18): its payload is its block ([`crate::array_blocks`]).
 /// The types whose payload is a counted block are those from [`TEXT_TAG`]
-/// to this one, so one comparison finds them.
+/// to [`REFERENCE_TAG`], so one comparison finds them.
 pub const ARRAY_TAG: u8 = 7;
+/// A reference (`&`, epic 19): its payload is its block
+/// ([`crate::reference_blocks`]). Only a variable used with `&` has it.
+pub const REFERENCE_TAG: u8 = ARRAY_TAG + 1;
 /// The first tag past those of values.
-pub const FIRST_OTHER_TAG: u8 = ARRAY_TAG + 1;
+pub const FIRST_OTHER_TAG: u8 = REFERENCE_TAG + 1;
 /// Not a value: the hidden cell of a scope that has made variables by
 /// name (`$$name = ...`), whose payload is where they are kept.
 pub const STORE_TAG: u8 = 0x40;

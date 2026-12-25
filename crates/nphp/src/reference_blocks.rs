@@ -42,15 +42,19 @@ impl ReferenceValue {
         unsafe { &self.0.as_ref().held_value }
     }
 
+    /// Gives the value a new one, and the old one back.
+    #[inline(always)]
+    pub fn swap_value(&self, new_value: ItemValue) -> ItemValue {
+        // Safety: the block is live, and no one looks at its value while
+        // it changes: a script has one thread.
+        unsafe { core::ptr::replace(&raw mut (*self.0.as_ptr()).held_value, new_value) }
+    }
+
     /// Gives the value a new one. The old one is let go of last: what it
     /// frees may hold this same reference.
     #[inline(always)]
     pub fn replace_value(&self, new_value: ItemValue) {
-        // Safety: the block is live, and no one looks at its value while
-        // it changes: a script has one thread.
-        let old_value =
-            unsafe { core::ptr::replace(&raw mut (*self.0.as_ptr()).held_value, new_value) };
-        drop(old_value);
+        drop(self.swap_value(new_value));
     }
 
     /// The value, to change where it is.
@@ -90,6 +94,24 @@ impl ReferenceValue {
             release_bytes(block_address as *mut u8, REFERENCE_SIZE);
             Ok(held_value)
         }
+    }
+}
+
+impl ReferenceValue {
+    /// The use of a reference a compiled program's cell has.
+    ///
+    /// # Safety
+    /// The address is a live reference's, of [`Self::into_address`]; the
+    /// use is the caller's to give.
+    pub unsafe fn from_address(block_address: u64) -> ReferenceValue {
+        // Safety: the caller's promise.
+        ReferenceValue(unsafe { NonNull::new_unchecked(block_address as *mut ReferenceBlock) })
+    }
+
+    pub fn into_address(self) -> u64 {
+        let block_address = self.0.as_ptr() as u64;
+        core::mem::forget(self);
+        block_address
     }
 }
 

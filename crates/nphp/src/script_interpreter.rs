@@ -22,7 +22,7 @@ use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView};
 #[cfg(nphp_runtime)]
 use crate::array_items::ItemValue;
 #[cfg(not(nphp_runtime))]
-use crate::array_items::{ItemValue, create_item, create_key_text, read_item};
+use crate::array_items::{ItemValue, create_item, create_key_text, read_item, take_item};
 use crate::array_items::{KeyText, create_text_key};
 use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode, StepNumbers};
@@ -35,7 +35,7 @@ use crate::extension_registry::{
 };
 use crate::included_code::{IncludedCode, IncludedPlace};
 #[cfg(nphp_runtime)]
-use crate::item_crossing::{create_item, create_key_text, read_item};
+use crate::item_crossing::{create_item, create_key_text, read_item, take_item};
 use crate::number_functions::{
     GivenNumber, NumberCall, call_number_function, convert_shown_value, pick_extreme,
     pick_plain_number, write_digits,
@@ -52,6 +52,7 @@ use crate::php_settings::{
     restore_setting, write_failed_limit, write_limit_warning,
 };
 use crate::random_source::{RandomSource, measure_range};
+use crate::reference_blocks::ReferenceValue;
 use crate::scope_names::{ScopeNames, find_name_key, sort_by_order};
 use crate::scope_rules::{
     CompactNotice, FUNCTION_FLAG_MESSAGE, ScopeFailure, ScopeVariables, VariableState,
@@ -11190,6 +11191,25 @@ impl<'run> ScriptInterpreter<'run> {
                 self.find_script_cells()[global_slot as usize] = ScriptValue::NoValue;
                 Ok(())
             }
+            CodeInstruction::ReadShared {
+                target_slot,
+                variable_slot,
+                frame_index,
+                is_quiet,
+                is_taken,
+            } => self.read_shared(
+                target_slot,
+                (variable_slot, frame_index),
+                (is_quiet, is_taken),
+            ),
+            CodeInstruction::WriteShared {
+                variable_slot,
+                source_operand,
+            } => self.write_shared(variable_slot, source_operand),
+            CodeInstruction::ShareSlot {
+                target_slot,
+                source_slot,
+            } => self.share_slot(target_slot, source_slot),
             CodeInstruction::ListGlobals { target_slot } => self.list_globals(target_slot),
             CodeInstruction::UseScope {
                 target_slot,
@@ -12420,6 +12440,90 @@ impl<'run> ScriptInterpreter<'run> {
         };
         self.write_slot(target_slot, found_value);
         self.check_messages()
+    }
+
+    /// `$name` of a variable used with `&`: the value of its reference,
+    /// when it has one.
+    #[inline(never)]
+    fn read_shared(
+        &mut self,
+        target_slot: u32,
+        (variable_slot, frame_index): (u32, u32),
+        (is_quiet, is_taken): (bool, bool),
+    ) -> Result<(), InstructionFailure> {
+        let variable_cell = &mut self.slot_cells[variable_slot as usize];
+        let found_value = match variable_cell {
+            ScriptValue::SharedValue(shared_value) => {
+                let held_value = shared_value.find_value();
+                if is_taken && held_value.view_array().is_some() {
+                    let empty_array = ItemValue::create_array(ArrayValue::create_empty());
+                    take_item(shared_value.swap_value(empty_array))
+                } else {
+                    read_item(held_value)
+                }
+                .ok_or_else(create_text_failure)?
+            }
+            _ => match copy_or_take(variable_cell, is_taken) {
+                Some(found_value) => found_value,
+                None => {
+                    if !is_quiet {
+                        let variable_name = self
+                            .bytecode_program
+                            .find_variable_names(self.script_program, frame_index as usize)
+                            .find_name(variable_slot as usize)
+                            .unwrap_or_default();
+                        let mut error_message = String::new();
+                        let _ = NameFailure::UnsetName(variable_name.as_bytes())
+                            .write_message(&mut error_message);
+                        self.add_message(E_WARNING, error_message);
+                    }
+                    ScriptValue::NullValue
+                }
+            },
+        };
+        self.write_slot(target_slot, found_value);
+        self.check_messages()
+    }
+
+    /// `$name = ...` of a variable used with `&`.
+    #[inline(never)]
+    fn write_shared(
+        &mut self,
+        variable_slot: u32,
+        source_operand: ValueOperand,
+    ) -> Result<(), InstructionFailure> {
+        let source_value = self.read_operand_value(source_operand)?;
+        match &self.slot_cells[variable_slot as usize] {
+            ScriptValue::SharedValue(shared_value) => {
+                let shared_value = shared_value.clone();
+                let new_value = create_item(source_value).ok_or_else(create_text_failure)?;
+                shared_value.replace_value(new_value);
+            }
+            _ => self.slot_cells[variable_slot as usize] = source_value,
+        }
+        Ok(())
+    }
+
+    /// `$target = &$source`.
+    #[inline(never)]
+    fn share_slot(&mut self, target_slot: u32, source_slot: u32) -> Result<(), InstructionFailure> {
+        let source_cell = &mut self.slot_cells[source_slot as usize];
+        let shared_value = match source_cell {
+            ScriptValue::SharedValue(shared_value) => shared_value.clone(),
+            _ => {
+                let held_value = match core::mem::take(source_cell) {
+                    ScriptValue::NoValue => ScriptValue::NullValue,
+                    held_value => held_value,
+                };
+                let shared_value = create_item(held_value)
+                    .and_then(ReferenceValue::create_reference)
+                    .ok_or_else(create_text_failure)?;
+                *source_cell = ScriptValue::SharedValue(shared_value.clone());
+                shared_value
+            }
+        };
+        self.slot_cells[target_slot as usize] = ScriptValue::SharedValue(shared_value);
+        Ok(())
     }
 
     /// `$GLOBALS['name'] = ...`, a variable the script names.

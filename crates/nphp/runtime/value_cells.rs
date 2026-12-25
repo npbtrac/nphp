@@ -6,10 +6,11 @@
 use crate::array_blocks::{ArrayValue, ArrayView};
 use crate::array_items::ItemValue;
 use crate::native_layout::{
-    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HEAP_STATE_ADDRESS, INTEGER_TAG, MESSAGE_ADDRESS, MESSAGE_SIZE,
+    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HEAP_STATE_ADDRESS, INTEGER_TAG, MESSAGE_ADDRESS, MESSAGE_SIZE, REFERENCE_TAG,
     PENDING_ADDRESS, PENDING_SIZE, TEXT_TAG, TRUE_TAG,
 };
 use crate::php_messages::{NoticeList, ThrownClass, write_call_frame};
+use crate::reference_blocks::ReferenceValue;
 use crate::text_heap::{self, HeapState, TextBlock};
 use crate::value_rules::{OperationFailure, ValueView, is_same_bytes};
 
@@ -106,6 +107,9 @@ pub unsafe fn view_cell<'cell>(value_cell: *const ValueCell) -> ValueView<'cell>
         // Safety: only a cell tagged as an array holds one's block, live as
         // long as the cell keeps it.
         ARRAY_TAG => unsafe { ValueView::ArrayItems(ArrayView::from_address(cell_payload)) },
+        // Safety: what a reference holds is a cell with a value, and none
+        // holds another.
+        REFERENCE_TAG => unsafe { view_cell(find_held_cell(value_cell.cast_mut())) },
         _ => ValueView::NullValue,
     }
 }
@@ -179,6 +183,9 @@ pub unsafe fn release_value(value_cell: *mut ValueCell) {
     } else if read_tag(value_cell) == ARRAY_TAG {
         // Safety: the tag says the payload is an array's live block.
         unsafe { release_array(value_cell) };
+    } else if read_tag(value_cell) == REFERENCE_TAG {
+        // Safety: the tag says the payload is a reference's live block.
+        unsafe { release_reference(value_cell) };
     }
 }
 
@@ -191,6 +198,35 @@ pub unsafe fn release_value(value_cell: *mut ValueCell) {
 unsafe fn release_array(value_cell: *mut ValueCell) {
     // Safety: the cell's use of the block is let go of.
     unsafe { drop(ArrayValue::from_address((*value_cell).cell_payload)) };
+}
+
+/// [`release_array`] of a reference.
+///
+/// # Safety
+/// As [`release_value`]; the cell holds a reference.
+#[inline(never)]
+unsafe fn release_reference(value_cell: *mut ValueCell) {
+    // Safety: the cell's use of the block is let go of.
+    unsafe { drop(ReferenceValue::from_address((*value_cell).cell_payload)) };
+}
+
+/// The cell of a variable's value: its own, or its reference's.
+///
+/// # Safety
+/// It is a cell; the one given is live as long as it holds the reference.
+#[inline(always)]
+pub unsafe fn find_held_cell(value_cell: *mut ValueCell) -> *mut ValueCell {
+    if read_tag(value_cell) != REFERENCE_TAG {
+        return value_cell;
+    }
+    // Safety: the tag says the payload is a reference's live block, whose
+    // use stays the cell's.
+    unsafe {
+        let shared_value = core::mem::ManuallyDrop::new(ReferenceValue::from_address(
+            (*value_cell).cell_payload,
+        ));
+        (*shared_value.find_value_mut()).find_cell_mut()
+    }
 }
 
 /// The two words of a cell, each loaded alone. The program's own code
@@ -225,6 +261,11 @@ pub unsafe fn copy_cell(target_cell: *mut ValueCell, source_cell: *const ValueCe
         } else if read_tag(source_cell) == ARRAY_TAG {
             let array_view = ArrayView::from_address((*source_cell).cell_payload);
             core::mem::forget(array_view.share_array());
+        } else if read_tag(source_cell) == REFERENCE_TAG {
+            let shared_value = core::mem::ManuallyDrop::new(ReferenceValue::from_address(
+                (*source_cell).cell_payload,
+            ));
+            core::mem::forget((*shared_value).clone());
         }
         let source_words = read_cell_words(source_cell);
         release_value(target_cell);

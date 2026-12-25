@@ -24,6 +24,7 @@ mod extension_place;
 mod program_walk;
 #[allow(dead_code)]
 mod reference_blocks;
+mod shared_variables;
 // Shared with the runtime, which uses other parts of it.
 #[allow(dead_code)]
 mod extension_registry;

@@ -3493,6 +3493,9 @@ impl<'reader> FileParser<'reader> {
                 variable_line,
             ));
         }
+        if matches!(assign_kind, AssignKind::SetAlways) && self.is_mark_next(mark!("&")) {
+            return self.parse_reference(assign_target, variable_line);
+        }
         self.enter_nesting(operator_line)?;
         let assigned_value = Box::new(self.parse_choice()?);
         self.leave_nesting();
@@ -3547,6 +3550,37 @@ impl<'reader> FileParser<'reader> {
                 filling_value: assigned_value,
                 line_number: variable_line,
             },
+        })
+    }
+
+    /// After `$name =`: `&$other`.
+    fn parse_reference(
+        &mut self,
+        assign_target: AssignTarget,
+        line_number: u32,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let mark_line = self.take_line();
+        let primary_value = self.parse_primary()?;
+        self.refuse_whole_globals(&primary_value, mark_line)?;
+        let key_items = self.parse_key_list()?;
+        let source_target = match self.create_changed_target(primary_value, key_items) {
+            Ok((source_target @ AssignTarget::VariableSlot(_), _))
+                if matches!(assign_target, AssignTarget::VariableSlot(_)) =>
+            {
+                source_target
+            }
+            _ => {
+                return Err(self.create_error(
+                    ErrorKind::NotSupported,
+                    "a reference (\"&\") to or in anything but a variable by its name".to_string(),
+                    mark_line,
+                ));
+            }
+        };
+        Ok(ScriptExpression::AssignReference {
+            assign_target,
+            source_target,
+            line_number,
         })
     }
 

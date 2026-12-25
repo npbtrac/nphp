@@ -65,6 +65,7 @@ pub fn visit_expression_parts(
         | Expression::CountArguments { .. }
         | Expression::ListArguments { .. }
         | Expression::ReadConstant { .. }
+        | Expression::SharedName { .. }
         | Expression::IncludeFile { .. } => {}
         Expression::ArrayLiteral { element_items, .. } => {
             for array_element in element_items {
@@ -169,6 +170,14 @@ pub fn visit_expression_parts(
         } => {
             visit_part(TreePart::WrittenTarget(assign_target));
             visit_part(TreePart::ValueExpression(given_value));
+        }
+        Expression::AssignReference {
+            assign_target,
+            source_target,
+            ..
+        } => {
+            visit_part(TreePart::WrittenTarget(assign_target));
+            visit_part(TreePart::WrittenTarget(source_target));
         }
         Expression::StepVariable { assign_target, .. } => {
             visit_part(TreePart::WrittenTarget(assign_target));

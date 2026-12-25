@@ -157,22 +157,23 @@ use native_runtime_symbols::{
     NPHP_PRINT_WARNING_ADDRESS, NPHP_RAISE_FLOAT_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
     NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
     NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
-    NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS,
-    NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS,
-    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS,
-    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
-    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_ROUND_DOWN_ADDRESS,
-    NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
-    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS,
-    NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS,
-    NPHP_STEP_VALUE_ADDRESS, NPHP_TAKE_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
-    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS, NPHP_USE_SCOPE_ADDRESS,
-    NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_NATIVE_RUNTIME,
-    NPHP_VALUES_END_NUMBERS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WALK_TURNS_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
-    NPHP_WRITE_CHANGED_COPY_ADDRESS, NPHP_WRITE_CHANGED_NUMBER_ADDRESS,
-    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS,
-    NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
+    NPHP_READ_PATH_ADDRESS, NPHP_READ_SHARED_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS,
+    NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS,
+    NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
+    NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS,
+    NPHP_REPLACE_TEXT_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
+    NPHP_ROUND_DOWN_ADDRESS, NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS,
+    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS,
+    NPHP_SHARE_VALUE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS, NPHP_START_ARRAY_ADDRESS,
+    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
+    NPHP_TAKE_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
+    NPHP_USE_POINTER_ADDRESS, NPHP_USE_SCOPE_ADDRESS, NPHP_VALUES_END_EVAL_RUNTIME,
+    NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_NATIVE_RUNTIME, NPHP_VALUES_END_NUMBERS_RUNTIME,
+    NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_TURNS_ADDRESS,
+    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
+    NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
     NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
@@ -5492,6 +5493,44 @@ impl NativeCompiler<'_> {
                     .emit_load_effective(RDI_REGISTER, find_cell_field(SLOTS_FIELD, global_slot));
                 assembler.emit_call_address(NPHP_RELEASE_CELL_ADDRESS);
             }
+            CodeInstruction::ReadShared {
+                target_slot,
+                variable_slot,
+                is_quiet,
+                is_taken,
+                ..
+            } => self.emit_read_shared(
+                block_index,
+                (target_slot, variable_slot),
+                (is_quiet, is_taken),
+            ),
+            CodeInstruction::WriteShared {
+                variable_slot,
+                source_operand,
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    source_operand,
+                    block_index,
+                    operand_lines[0],
+                );
+                let variable_field = find_cell_field(self.slot_base, variable_slot);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(RDI_REGISTER, variable_field);
+                assembler.emit_call_address(NPHP_WRITE_SHARED_ADDRESS);
+            }
+            CodeInstruction::ShareSlot {
+                target_slot,
+                source_slot,
+            } => {
+                let target_field = find_cell_field(self.slot_base, target_slot);
+                let source_field = find_cell_field(self.slot_base, source_slot);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(RSI_REGISTER, source_field);
+                assembler.emit_load_effective(RDI_REGISTER, target_field);
+                self.emit_value_routine(NPHP_SHARE_VALUE_ADDRESS, block_index);
+            }
             CodeInstruction::ListGlobals { target_slot } => {
                 self.code_assembler.emit_load_effective(
                     RDI_REGISTER,
@@ -6130,6 +6169,46 @@ impl NativeCompiler<'_> {
                 .unwrap_or_default();
             let mut error_message = String::new();
             let _ = NameFailure::UnsetGlobal(variable_name.as_bytes())
+                .write_message(&mut error_message);
+            let text_offset = self.add_constant(error_message.as_bytes());
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_constant(RDI_REGISTER, E_WARNING);
+            assembler.emit_load_address(RSI_REGISTER, text_offset);
+            assembler.emit_load_constant(RDX_REGISTER, error_message.len() as i64);
+            self.emit_value_routine(NPHP_GIVE_NOTICE_ADDRESS, block_index);
+        }
+        self.code_assembler.place_label(done_label);
+    }
+
+    /// `$name` of a variable used with `&`: what its reference holds, when
+    /// it has one.
+    fn emit_read_shared(
+        &mut self,
+        block_index: usize,
+        (target_slot, variable_slot): (u32, u32),
+        (is_quiet, is_taken): (bool, bool),
+    ) {
+        let variable_field = find_cell_field(self.slot_base, variable_slot);
+        let tag_field = find_tag_field(self.slot_base, variable_slot);
+        let target_field = find_cell_field(self.slot_base, target_slot);
+        let assembler = &mut self.code_assembler;
+        let unset_label = assembler.create_label();
+        let done_label = assembler.create_label();
+        assembler.emit_compare_byte(tag_field, UNSET_TAG);
+        assembler.emit_jump_if(EQUAL_CONDITION, unset_label);
+        assembler.emit_load_effective(RSI_REGISTER, variable_field);
+        assembler.emit_load_effective(RDI_REGISTER, target_field);
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(is_taken));
+        assembler.emit_call_address(NPHP_READ_SHARED_ADDRESS);
+        assembler.emit_jump(done_label);
+        assembler.place_label(unset_label);
+        assembler.emit_load_constant(RAX_REGISTER, 0);
+        self.emit_release_check(target_slot, RAX_REGISTER);
+        self.code_assembler
+            .emit_store_tag(find_tag_field(self.slot_base, target_slot), NULL_TAG);
+        if !is_quiet {
+            let mut error_message = String::new();
+            let _ = NameFailure::UnsetName(self.find_variable_name(variable_slot).as_bytes())
                 .write_message(&mut error_message);
             let text_offset = self.add_constant(error_message.as_bytes());
             let assembler = &mut self.code_assembler;
@@ -9618,7 +9697,7 @@ impl NativeCompiler<'_> {
             let assembler = &mut self.code_assembler;
             let call_label = assembler.create_label();
             const _: () =
-                assert!(UNSET_TAG == 0 && crate::native_layout::FIRST_OTHER_TAG == ARRAY_TAG + 1);
+                assert!(UNSET_TAG == 0 && crate::native_layout::REFERENCE_TAG == ARRAY_TAG + 1);
             assembler.emit_compare_byte_zero(tag_field);
             assembler.emit_jump_if(EQUAL_CONDITION, call_label);
             assembler.emit_compare_byte(tag_field, ARRAY_TAG);
@@ -13930,6 +14009,15 @@ pub(crate) fn list_read_slots(
             global_slot,
             source_operand,
         } => (find_slot(source_operand), Some(global_slot), None),
+        CodeInstruction::WriteShared {
+            variable_slot,
+            source_operand,
+        } => (find_slot(source_operand), Some(variable_slot), None),
+        CodeInstruction::ReadShared { variable_slot, .. } => (Some(variable_slot), None, None),
+        CodeInstruction::ShareSlot {
+            target_slot,
+            source_slot,
+        } => (Some(target_slot), Some(source_slot), None),
         CodeInstruction::ReadGlobal { global_slot, .. }
         | CodeInstruction::UnsetGlobal { global_slot } => (Some(global_slot), None, None),
         CodeInstruction::ListGlobals { .. } => (None, None, None),

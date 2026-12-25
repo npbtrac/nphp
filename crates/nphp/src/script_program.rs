@@ -1254,6 +1254,20 @@ pub enum ScriptExpression {
         assign_target: AssignTarget,
         assigned_value: Box<ScriptExpression>,
     },
+    /// `$name = &$other`: both have one value from now on, which is the
+    /// expression's.
+    AssignReference {
+        assign_target: AssignTarget,
+        source_target: AssignTarget,
+        line_number: u32,
+    },
+    /// The name of a variable of the scope that is used with `&`, by its
+    /// slot: only as the name of a [`ScriptExpression::VariableByName`] or
+    /// an [`AssignTarget::NamedVariable`], which every use of such a
+    /// variable becomes (`shared_variables.rs`).
+    SharedName {
+        variable_slot: usize,
+    },
     /// `<checked> ?? <other>`: the first value, or, when it is `null` or a
     /// variable with no value (no warning), the other one, worked out only
     /// then.
