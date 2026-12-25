@@ -1762,11 +1762,11 @@ A script added to the folder is checked from then on.
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
 the core's folders, PHP 8.5.13 passes **12,967** here, and nphp passes
-**214** of them in both modes (60 after epic 17, story 1; 131 at its end;
+**217** of them in both modes (60 after epic 17, story 1; 131 at its end;
 146 after epic 18, stories 2 and 3; 150 after epic 19, stories 1 and 6;
-214 after its story 2 and epic 18's story 4). Most of the others it refuses (`not
-supported`): they use classes or functions nphp doesn't have yet. Every
-later epic makes the 214 more.
+214 after its story 2 and epic 18's story 4; 217 after epic 18's story
+5). Most of the others it refuses (`not supported`): they use classes or
+functions nphp doesn't have yet. Every later epic makes the 217 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.
