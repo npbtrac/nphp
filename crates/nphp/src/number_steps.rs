@@ -24,12 +24,14 @@ use super::{
     write_known_item, write_nearby_keyed, write_nearby_known,
 };
 use crate::php_messages::NoticeList;
+use crate::scope_names::ScopeNames;
 use crate::script_bytecode::WholeCast;
 use crate::value_rules::{
     CastKind, NumberValue, ValueView, cast_value, is_integer_range, read_first_digits,
 };
 use crate::value_types::TypeSet;
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use core::cell::OnceCell;
 
 /// A step of [`run_number_steps`], at the index of the [`RunInstruction`]
@@ -1113,28 +1115,24 @@ impl NumberProgramList {
     }
 
     #[inline(always)]
-    fn find_program(
-        &self,
-        block_index: usize,
-        step_items: &[RunInstruction],
-        (switch_items, constant_values): (&[bool], &[ScriptValue]),
-    ) -> &NumberProgram {
+    fn find_program(&self, block_index: usize, aside_source: &AsideSource<'_>) -> &NumberProgram {
         if let Some(program_items) = self.program_items.get()
             && let Some(number_program) = program_items.get(block_index).and_then(OnceCell::get)
         {
             return number_program;
         }
-        self.add_program(block_index, step_items, (switch_items, constant_values))
+        self.add_program(block_index, aside_source)
     }
 
     #[cold]
     #[inline(never)]
-    fn add_program(
-        &self,
-        block_index: usize,
-        step_items: &[RunInstruction],
-        (switch_items, constant_values): (&[bool], &[ScriptValue]),
-    ) -> &NumberProgram {
+    fn add_program(&self, block_index: usize, aside_source: &AsideSource<'_>) -> &NumberProgram {
+        let &AsideSource {
+            step_items,
+            constant_values,
+            switch_items,
+            ..
+        } = aside_source;
         let program_items = self
             .program_items
             .get_or_init(|| (0..self.block_count).map(|_| OnceCell::new()).collect());
@@ -1644,6 +1642,7 @@ fn is_aside_step(run_instruction: &RunInstruction) -> bool {
             | RunInstruction::ArithmeticConstant { .. }
             | RunInstruction::JumpJoinedText { .. }
             | RunInstruction::JumpTwice { .. }
+            | RunInstruction::AddGlobalJoined { .. }
             | RunInstruction::GeneralStep(CodeInstruction::KeepDefault { .. })
             | RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared { .. })
             | RunInstruction::GeneralStep(CodeInstruction::CheckDeclared { .. })
@@ -4731,6 +4730,87 @@ pub(super) fn mark_number_loops(
     step_items: &mut [RunInstruction],
     joined_range: &core::ops::Range<usize>,
 ) {
+    // The loop of numbers knows the steps a joined one took the place of,
+    // not the joined one: each is its first step again until the loops
+    // are marked, and for good where a turn may run there.
+    let joined_steps = split_joined_steps(step_items, joined_range);
+    mark_loop_ends(step_items, joined_range);
+    mark_found_calls(step_items, joined_range);
+    let number_range = find_number_range(step_items).unwrap_or_default();
+    for (step_index, step_count, joined_step) in joined_steps {
+        if number_range.end <= step_index || step_index + step_count <= number_range.start {
+            step_items[step_index] = joined_step;
+        }
+    }
+}
+
+/// Puts back the first step of each joined step [`run_number_steps`] has
+/// no step of its own for; the steps after it stayed. Gives the joined
+/// steps, each with its index and how many steps it stands for.
+fn split_joined_steps(
+    step_items: &mut [RunInstruction],
+    joined_range: &core::ops::Range<usize>,
+) -> super::Vec<(usize, usize, RunInstruction)> {
+    let mut joined_steps = super::Vec::new();
+    for step_index in joined_range.clone() {
+        let joined_step = step_items[step_index];
+        let (first_step, step_count) = match joined_step {
+            RunInstruction::ChoosePresent {
+                checked_slot,
+                jump_when,
+                ..
+            } => (
+                RunInstruction::JumpIfPresent {
+                    checked_slot,
+                    jump_when,
+                    target_index: step_index as u32 + 3,
+                },
+                4,
+            ),
+            RunInstruction::ChoosePresentItem {
+                checked_slot,
+                container_slot,
+                offset_slot,
+                is_key_moved,
+                ..
+            } => (
+                RunInstruction::ReadCharacterSlot {
+                    target_slot: checked_slot,
+                    container_slot,
+                    offset_slot,
+                    read_kind: OffsetReadKind::PresentTest,
+                    is_key_moved,
+                },
+                5,
+            ),
+            RunInstruction::CallOwnNumber {
+                callee_slot,
+                function_number,
+                ..
+            }
+            | RunInstruction::ListFilesInto {
+                callee_slot,
+                function_number,
+                ..
+            } => (
+                RunInstruction::CopyNumber {
+                    target_slot: callee_slot,
+                    copied_number: function_number,
+                    next_index: step_index as u32 + 1,
+                },
+                2,
+            ),
+            _ => continue,
+        };
+        step_items[step_index] = first_step;
+        joined_steps.push((step_index, step_count, joined_step));
+    }
+    joined_steps
+}
+
+/// Marks the ends of the loops whose turns start with many steps of
+/// [`run_number_steps`]'s kinds.
+fn mark_loop_ends(step_items: &mut [RunInstruction], joined_range: &core::ops::Range<usize>) {
     for end_index in joined_range.clone() {
         let (RunInstruction::IncrementJumpIfBelow { target_index, .. }
         | RunInstruction::IncrementJumpSlots { target_index, .. }
@@ -4750,7 +4830,6 @@ pub(super) fn mark_number_loops(
             *turns_numbers = is_long;
         }
     }
-    mark_found_calls(step_items, joined_range);
 }
 
 /// Marks the calls by a worked-out name in a loop that have many such
@@ -4816,6 +4895,13 @@ fn starts_with_numbers(step_items: &[RunInstruction], start_index: usize) -> boo
             aside_count += usize::from(!is_look);
         } else {
             number_count += 1;
+        }
+        // On past the steps it is before, which it leaves aside.
+        if let Some(&RunInstruction::AddGlobalJoined { after_index, .. }) =
+            step_items.get(step_index)
+        {
+            step_index = after_index as usize;
+            continue;
         }
         step_index = match number_step {
             NumberStep::TurnBelowNumber { .. }
@@ -5023,6 +5109,8 @@ struct AsideSource<'run> {
     cached_items: &'run [Option<ScriptValue>],
     /// Whether each function is switched on.
     switch_items: &'run [bool],
+    /// The names of the script's own variables, when the slots are its.
+    global_names: Option<&'run Rc<ScopeNames>>,
     /// [`NumberProgram::first_index`].
     first_index: usize,
 }
@@ -5055,6 +5143,31 @@ fn run_aside_step(
         } => {
             copy_constant_into(slot_cells, constant_values, target_slot, constant_index);
             return (next_index as usize).checked_sub(aside_source.first_index);
+        }
+        RunInstruction::AddGlobalJoined {
+            constant_index,
+            right_slot,
+            added_slot,
+            after_index,
+            ..
+        } => {
+            let (
+                ScriptValue::IntegerNumber(right_number),
+                ScriptValue::IntegerNumber(added_number),
+            ) = (
+                slot_cells.get(right_slot as usize)?,
+                slot_cells.get(added_slot as usize)?,
+            )
+            else {
+                return None;
+            };
+            super::add_joined_number(
+                slot_cells,
+                aside_source.global_names?,
+                constant_values.get(constant_index as usize)?,
+                (*right_number, *added_number),
+            )?;
+            return (after_index as usize).checked_sub(aside_source.first_index);
         }
         // Off when the loop's steps were made ([`find_switch_step`]).
         RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared {
@@ -5899,11 +6012,21 @@ pub(super) fn run_number_steps<'run>(
         &[ScriptValue],
         &[Option<ScriptValue>],
     ),
-    switch_items: &[bool],
+    (switch_items, global_names): (&[bool], Option<&Rc<ScopeNames>>),
     start_index: u32,
 ) -> &'run [RunInstruction] {
-    let number_program =
-        program_list.find_program(block_index, step_items, (switch_items, constant_values));
+    // Written once, for the program's making too: this runs at each call
+    // that leaves the loop of numbers and comes back.
+    let mut aside_source = AsideSource {
+        step_items,
+        constant_values,
+        cached_items,
+        switch_items,
+        global_names,
+        first_index: 0,
+    };
+    let number_program = program_list.find_program(block_index, &aside_source);
+    aside_source.first_index = number_program.first_index as usize;
     let turn_steps = if number_program.is_wide {
         turn_number_steps::<true>
     } else {
@@ -5914,13 +6037,7 @@ pub(super) fn run_number_steps<'run>(
         &number_program.number_steps,
         start_index.wrapping_sub(number_program.first_index) as usize,
         random_source,
-        &AsideSource {
-            step_items,
-            constant_values,
-            cached_items,
-            switch_items,
-            first_index: number_program.first_index as usize,
-        },
+        &aside_source,
     );
     // An index before the first step wrapped: it wraps back.
     let left_index = (left_index as u32).wrapping_add(number_program.first_index);
@@ -8700,5 +8817,52 @@ fn read_stored_number(slot_cells: &[ScriptValue], stored_operand: StoredOperand)
     match slot_cells.get(stored_slot as usize) {
         Some(&ScriptValue::IntegerNumber(stored_number)) => Some(stored_number),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NumberStep, create_number_step};
+    use crate::script_bytecode::compile_bytecode;
+    use crate::script_interpreter::create_run_block;
+    use crate::script_reader::read_script_source;
+    use crate::value_rules::CastKind;
+
+    /// The loop of numbers casts by itself, never through the steps of
+    /// arrays: those take no number with a fraction, and `(int) $eighths`
+    /// left this loop in every turn while `(int)` was among them
+    /// (`value-casts.php` took twice as long).
+    #[test]
+    fn casts_without_steps_of_arrays() {
+        let mut script_program = read_script_source(
+            b"<?php $a = 1.5; for ($i = 0; $i < 9; $i++) { $b = (int) $a; $c = (float) $b; $d = (string) $b; }",
+            "t.php",
+        )
+        .expect("valid");
+        let bytecode_program = compile_bytecode(&mut script_program);
+        let code_block = &bytecode_program.block_items[0];
+        let run_steps = create_run_block(
+            code_block,
+            &bytecode_program.inline_site_items,
+            (bytecode_program.frame_items[0].variable_count, None),
+            &[],
+            0..code_block.instruction_items.len(),
+        );
+        let cast_kinds: Vec<CastKind> = (0..run_steps.len())
+            .filter_map(
+                |step_index| match create_number_step(&run_steps, step_index, 0) {
+                    NumberStep::CastSlot { cast_kind, .. } => Some(cast_kind),
+                    _ => None,
+                },
+            )
+            .collect();
+        assert_eq!(
+            cast_kinds,
+            [
+                CastKind::IntegerNumber,
+                CastKind::FloatNumber,
+                CastKind::TextBytes
+            ]
+        );
     }
 }

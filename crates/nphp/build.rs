@@ -80,6 +80,7 @@ fn main() {
             native_layout::NAMES_RUNTIME_ADDRESS,
             &[
                 "variable_names",
+                "scope_uses",
                 "function_names",
                 "named_arguments",
                 "constant_names",
@@ -122,11 +123,21 @@ fn build_runtime_piece(
     let used_text =
         std::fs::read_to_string("used_runtime_functions.txt").expect("used_runtime_functions.txt");
     // The compiler makes the functions no measured script runs small, not
-    // fast: a third of the code of the piece for `eval` is theirs.
+    // fast: a third of the code of the piece for `eval` is theirs. Those
+    // that read and compile code run once for each form of code, and come
+    // between the two.
     let size_path = output_folder.join(format!("{piece_name}_small.csv"));
-    let size_lines: String = list_used_functions(split_used_text(&used_text).1)
-        .map(|symbol_name| format!("{symbol_name},minsize\n"))
-        .collect();
+    let (measured_text, rare_text) = split_used_text(&used_text);
+    let rare_lines =
+        list_used_functions(rare_text).map(|symbol_name| format!("{symbol_name},minsize\n"));
+    let reading_lines = list_used_functions(measured_text)
+        .filter(|symbol_name| {
+            READING_MODULES
+                .iter()
+                .any(|module_name| symbol_name.contains(module_name))
+        })
+        .map(|symbol_name| format!("{symbol_name},optsize\n"));
+    let size_lines: String = rare_lines.chain(reading_lines).collect();
     std::fs::write(&size_path, size_lines).expect("OUT_DIR is writable");
     run_tool(
         Command::new(&rust_compiler)
@@ -154,6 +165,14 @@ fn build_runtime_piece(
                 "llvm-args=-forceattrs-csv-path={}",
                 size_path.display()
             ))
+            .args(match piece_name {
+                "names_runtime" => &["-Cllvm-args=-inline-threshold=50"][..],
+                _ => &[],
+            })
+            .args(match piece_name {
+                "eval_runtime" | "names_runtime" => &SMALL_PIECE_FLAGS[..],
+                _ => &[],
+            })
             .arg(format!("runtime/{piece_name}.rs"))
             .arg("-o")
             .arg(&library_path),
@@ -219,6 +238,28 @@ fn build_runtime_piece(
         symbol_text,
     );
 }
+
+/// The modules of the piece for `eval` that read and compile code, as the
+/// names of their functions have them.
+const READING_MODULES: [&str; 5] = [
+    "eval_runtime12source_lexer",
+    "eval_runtime12direct_lexer",
+    "eval_runtime13script_reader",
+    "eval_runtime14script_program",
+    "eval_runtime15script_bytecode",
+];
+
+/// More for the pieces for `eval` and for names, which are most of a
+/// compiled program with `eval`, and in CI all their code is in its
+/// memory: a function isn't copied to where the code seldom runs, and
+/// loops start where they fall. In the piece for names only small
+/// functions are copied into their callers, and those marked `#[inline]`:
+/// PHP's messages and settings take about 4% longer with it
+/// (`script-epic-16.php`), and a program with `eval` is 60 KiB smaller.
+const SMALL_PIECE_FLAGS: [&str; 2] = [
+    "-Cllvm-args=-inline-cold-callsite-threshold=0",
+    "-Cllvm-args=-align-loops=1",
+];
 
 /// The lists of PHP's names the piece for names has (`src/name_lists.rs`).
 const LIST_NAMES: [&str; 3] = [

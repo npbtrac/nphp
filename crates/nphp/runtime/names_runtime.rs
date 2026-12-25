@@ -52,6 +52,12 @@ mod error_handlers;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/scope_rules.rs"]
+#[allow(dead_code)]
+mod scope_rules;
+#[path = "included_files.rs"]
+#[allow(dead_code)]
+mod included_files;
 #[path = "../src/array_paths.rs"]
 #[allow(dead_code)]
 mod array_paths;
@@ -73,6 +79,8 @@ mod value_cells;
 mod runtime_support;
 #[path = "variable_names.rs"]
 mod variable_names;
+#[path = "scope_uses.rs"]
+mod scope_uses;
 #[path = "function_names.rs"]
 mod function_names;
 #[path = "named_arguments.rs"]
