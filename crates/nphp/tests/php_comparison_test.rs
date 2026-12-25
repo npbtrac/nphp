@@ -378,11 +378,15 @@ fn describe_file_pages(process_id: i32) -> String {
 
 /// The bytes of the program at `program_bytes` with each part of it that
 /// is only read and run, of more than 64 KiB, loaded as mappings of
-/// 64 KiB each: the list of its parts is written anew at its end. `None`
-/// for a file that is no program of 64 bits.
+/// 64 KiB each: the bytes of each are written once more after the
+/// program's, the last first, so that no two that are neighbours in
+/// memory are neighbours in the file (the kernel makes one mapping of
+/// two that are), and the list of the parts is written anew at the end.
+/// `None` for a file that is no program of 64 bits.
 fn split_program_parts(program_bytes: &[u8]) -> Option<Vec<u8>> {
     const HEADER_SIZE: usize = 56;
     const WINDOW_SIZE: u64 = 65536;
+    const PAGE_SIZE: usize = 4096;
     let read_number = |byte_offset: usize, byte_count: usize| -> Option<u64> {
         let number_bytes = program_bytes.get(byte_offset..byte_offset + byte_count)?;
         let mut whole_bytes = [0u8; 8];
@@ -393,7 +397,9 @@ fn split_program_parts(program_bytes: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let (list_offset, part_count) = (read_number(32, 8)? as usize, read_number(56, 2)? as usize);
-    let mut new_list = Vec::new();
+    // Each part of the new list, and for a window where its bytes are in
+    // the program and how many they are.
+    let mut new_parts: Vec<(Vec<u8>, Option<(u64, u64)>)> = Vec::new();
     for part_index in 0..part_count {
         let part_offset = list_offset + part_index * HEADER_SIZE;
         let part_bytes = program_bytes.get(part_offset..part_offset + HEADER_SIZE)?;
@@ -409,7 +415,7 @@ fn split_program_parts(program_bytes: &[u8]) -> Option<Vec<u8>> {
             && file_size == memory_size
             && file_size > WINDOW_SIZE;
         if !is_split {
-            new_list.extend_from_slice(part_bytes);
+            new_parts.push((part_bytes.to_vec(), None));
             continue;
         }
         let mut done_size = 0;
@@ -417,7 +423,6 @@ fn split_program_parts(program_bytes: &[u8]) -> Option<Vec<u8>> {
             let window_size = WINDOW_SIZE.min(file_size - done_size);
             let mut window_bytes = part_bytes.to_vec();
             for (field_offset, field_value) in [
-                (8, file_offset + done_size),
                 (16, part_address + done_size),
                 (24, part_address + done_size),
                 (32, window_size),
@@ -426,14 +431,26 @@ fn split_program_parts(program_bytes: &[u8]) -> Option<Vec<u8>> {
                 window_bytes[field_offset..field_offset + 8]
                     .copy_from_slice(&field_value.to_le_bytes());
             }
-            new_list.extend_from_slice(&window_bytes);
+            new_parts.push((window_bytes, Some((file_offset + done_size, window_size))));
             done_size += window_size;
         }
     }
     let mut split_bytes = program_bytes.to_vec();
+    for (window_bytes, window_place) in new_parts.iter_mut().rev() {
+        let Some((source_offset, window_size)) = *window_place else {
+            continue;
+        };
+        split_bytes.resize(split_bytes.len().next_multiple_of(PAGE_SIZE), 0);
+        let copy_offset = split_bytes.len() as u64;
+        let source_end = usize::try_from(source_offset + window_size).ok()?;
+        split_bytes.extend_from_slice(program_bytes.get(source_offset as usize..source_end)?);
+        window_bytes[8..16].copy_from_slice(&copy_offset.to_le_bytes());
+    }
     let new_offset = split_bytes.len() as u64;
-    let new_count = u16::try_from(new_list.len() / HEADER_SIZE).ok()?;
-    split_bytes.extend_from_slice(&new_list);
+    let new_count = u16::try_from(new_parts.len()).ok()?;
+    for (window_bytes, _) in &new_parts {
+        split_bytes.extend_from_slice(window_bytes);
+    }
     split_bytes[32..40].copy_from_slice(&new_offset.to_le_bytes());
     split_bytes[56..58].copy_from_slice(&new_count.to_le_bytes());
     Some(split_bytes)
@@ -469,6 +486,7 @@ fn describe_split_copy(
     let mut total_items = Vec::new();
     let mut window_count = 0;
     let mut used_count = 0;
+    let mut picture_text = String::new();
     // The pages before its first instruction come after those at its end.
     let end_text = place_measure
         .memory_places
@@ -484,13 +502,14 @@ fn describe_split_copy(
         }
         if let Some((_, window_text)) = place_line.split_once(", 64 KiB a character: ") {
             window_count += window_text.len();
+            picture_text.push_str(window_text);
             used_count += window_text
                 .matches(|window_mark| window_mark != '.')
                 .count();
         }
     }
     format!(
-        "    loaded as mappings of 64 KiB: {}; {used_count} of its {window_count} mappings have pages in memory\n",
+        "    loaded as mappings of 64 KiB: {}; {used_count} of its {window_count} mappings have pages in memory: {picture_text}\n",
         total_items.join(", ")
     )
 }

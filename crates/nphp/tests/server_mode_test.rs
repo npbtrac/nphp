@@ -421,14 +421,17 @@ fn give_back_shared_arrays() {
         };
         let server_id = running_server.server_process.id();
         send_requests(1_008);
-        let first_memory = read_held_memory(server_id);
+        let [first_memory, first_private] = read_held_memory(server_id);
         send_requests(4_000);
-        let middle_memory = read_held_memory(server_id);
+        let [middle_memory, middle_private] = read_held_memory(server_id);
         send_requests(4_992);
-        let last_memory = read_held_memory(server_id);
+        let [last_memory, last_private] = read_held_memory(server_id);
         assert!(first_memory > 0, "{serve_mode:?}: the server runs");
-        let memory_text =
-            format!("{serve_mode:?}: {first_memory}, {middle_memory}, then {last_memory} KiB");
+        let memory_text = format!(
+            "{serve_mode:?}: {first_memory}, {middle_memory}, then {last_memory} KiB of its own; \
+             with the pages of its file that it alone has, {first_private}, {middle_private}, \
+             then {last_private} KiB"
+        );
         assert!(
             last_memory * 100 <= first_memory * 105 + 100 * THREAD_MEMORY,
             "{memory_text}"
@@ -438,24 +441,37 @@ fn give_back_shared_arrays() {
 }
 
 /// The memory a process holds now and that of the processes it started,
-/// in KiB, as Linux counts what each has alone (`Private_*`).
-fn read_held_memory(process_id: u32) -> u64 {
+/// in KiB: first what it asked for and wrote to (`Anonymous`), which is
+/// what a server that gives nothing back would grow by; then all that
+/// Linux counts as its alone (`Private_*`), for the message. The second
+/// has the pages of the server's own file too, and a newer Linux puts up
+/// to 2 MiB of a file in a program's memory when it reads one new page
+/// of it: one piece of code that runs for the first time after the first
+/// 1,000 requests then adds 2,000 KiB, of which the server asked for
+/// none.
+fn read_held_memory(process_id: u32) -> [u64; 2] {
     let started_items =
         std::fs::read_to_string(format!("/proc/{process_id}/task/{process_id}/children"))
             .unwrap_or_default();
-    let own_memory: u64 = std::fs::read_to_string(format!("/proc/{process_id}/smaps_rollup"))
-        // One that answered its request and ended meanwhile holds nothing.
-        .unwrap_or_default()
-        .lines()
-        .filter(|memory_line| memory_line.starts_with("Private_"))
-        .filter_map(|memory_line| memory_line.split_whitespace().nth(1)?.parse::<u64>().ok())
-        .sum();
-    own_memory
-        + started_items
-            .split_whitespace()
-            .filter_map(|started_id| started_id.parse().ok())
-            .map(read_held_memory)
-            .sum::<u64>()
+    // One that answered its request and ended meanwhile holds nothing.
+    let rollup_text =
+        std::fs::read_to_string(format!("/proc/{process_id}/smaps_rollup")).unwrap_or_default();
+    let sum_lines = |line_start: &str| -> u64 {
+        rollup_text
+            .lines()
+            .filter(|memory_line| memory_line.starts_with(line_start))
+            .filter_map(|memory_line| memory_line.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .sum()
+    };
+    let mut held_memory = [sum_lines("Anonymous:"), sum_lines("Private_")];
+    for started_id in started_items.split_whitespace() {
+        if let Ok(started_id) = started_id.parse() {
+            let [started_memory, started_private] = read_held_memory(started_id);
+            held_memory[0] += started_memory;
+            held_memory[1] += started_private;
+        }
+    }
+    held_memory
 }
 
 /// Silent clients, more than there are workers, hold no worker: a
