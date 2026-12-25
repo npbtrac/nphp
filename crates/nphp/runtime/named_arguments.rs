@@ -14,6 +14,8 @@
 
 use core::fmt::Write;
 
+use crate::native_layout::CALL_RULE_ADDRESS;
+use crate::value_types::CallRule;
 use crate::function_names::{find_function_number, find_function_record};
 use crate::native_layout::{
     EVAL_PARAMETER_ADDRESS, FALSE_TAG, INTEGER_TAG, MESSAGE_ADDRESS, NULL_TAG, UNSET_TAG,
@@ -27,7 +29,8 @@ use crate::value_cells::{
     release_uncounted, view_cell, write_failure, write_message, write_stop,
 };
 use crate::value_rules::{
-    CallFailure, EVAL_FUNCTION_BASE, FindKind, FunctionFailure, ParameterPlace, USER_CALL_FUNCTION,
+    ARRAY_CALL_FUNCTION, CallFailure, EVAL_FUNCTION_BASE, FindKind, FunctionFailure,
+    NAMED_ARGUMENT_FAILURE, ParameterPlace, USER_CALL_FUNCTION,
     ValueView, find_own_default, find_own_name, find_own_place, write_missing_argument,
 };
 
@@ -224,7 +227,13 @@ pub unsafe extern "C" fn nphp_place_arguments(
         if named_state.user_cells == 0 {
             named_state.user_cells = first_cell as u64;
             named_state.user_names = list_start as u64;
+            // PHP makes the call that `call_user_func` asks for itself.
+            // Safety: the field is in the program's memory.
+            unsafe { *(CALL_RULE_ADDRESS as *mut u64) = CallRule::InternalCall as u64 };
         }
+    }
+    if function_number == ARRAY_CALL_FUNCTION {
+        return write_name_failure(NAMED_ARGUMENT_FAILURE);
     }
     let found_places = match user_places {
         Some(found_places) => found_places,
@@ -438,7 +447,8 @@ unsafe fn fill_own_defaults(
 
 /// PHP's error when a parameter of the script's function
 /// `function_number` with no default value has no value in the
-/// `argument_count` cells at `argument_cells`: the length of its message;
+/// `argument_count` cells at `argument_cells`, and one after it has: the
+/// length of its message;
 /// 0 when each has one.
 ///
 /// # Safety
@@ -455,9 +465,11 @@ pub(crate) unsafe fn check_required_arguments(
     else {
         return 0;
     };
-    let has_values = argument_count >= u64::from(function_record.required_count)
-        && (0..function_record.required_count as usize)
-            // Safety: the call has more cells than that.
+    // A call that only has too few is made: the function stops it, after
+    // the types of the values it has.
+    let checked_count = u64::from(function_record.required_count).min(argument_count);
+    let has_values = (0..checked_count as usize)
+            // Safety: the call has as many cells.
             .all(|argument_index| read_tag(unsafe { argument_cells.add(argument_index) }) != UNSET_TAG);
     if has_values {
         return 0;

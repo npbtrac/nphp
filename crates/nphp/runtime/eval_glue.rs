@@ -46,6 +46,8 @@ use crate::script_interpreter::{
     FewArguments, SharedWorld, TraceFrame, call_eval_function, find_eval_parameter,
     describe_function_failure, run_eval_in,
 };
+use crate::native_layout::CALL_RULE_ADDRESS;
+use crate::value_types::CallRule;
 use crate::script_value::{ScriptValue, TextValue};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
@@ -383,6 +385,7 @@ impl EvalHost for CompiledHost {
         &mut self,
         lower_name: &[u8],
         argument_values: Vec<ScriptValue>,
+        call_rule: CallRule,
     ) -> Result<ScriptValue, InstructionFailure> {
         // The interpreter calls only a function `find_host_function`
         // found, and a function of the script, once on, stays on.
@@ -405,6 +408,12 @@ impl EvalHost for CompiledHost {
             argument_cells.push(argument_cell);
         }
         drop(argument_values);
+        // Whose rules the function's types follow; the calls inside keep
+        // theirs there.
+        let rule_field = CALL_RULE_ADDRESS as *mut u64;
+        // Safety: the field is in the program's memory, which this one
+        // thread reads and writes.
+        let saved_rule = unsafe { rule_field.replace(call_rule as u64) };
         // Safety: the compiled code gave its entrance for calls by name
         // in the links; the number is one of the script's functions, and
         // the cells live until after the call (no borrow of this piece's
@@ -424,6 +433,8 @@ impl EvalHost for CompiledHost {
                 message_length => message_length,
             }
         };
+        // Safety: as above.
+        unsafe { *rule_field = saved_rule };
         release_cells(&mut argument_cells);
         if message_length != 0 {
             // The function could not start: its message waits at
@@ -654,8 +665,10 @@ pub unsafe extern "C" fn nphp_call_eval_function(
         &mut CompiledHost::create_bare(),
         &eval_state.shared_world,
         eval_state.pick_seed(),
-        &lower_name,
-        argument_values,
+        (&lower_name, argument_values),
+        // The compiled code kept it just before its call.
+        // Safety: the field is in the program's memory.
+        CallRule::find_rule(unsafe { *(CALL_RULE_ADDRESS as *const u64) }),
     );
     // Safety: `given_cell` is the caller's unset cell.
     match call_result.and_then(|given_value| unsafe { write_cell_value(given_cell, &given_value) }) {
@@ -1186,8 +1199,18 @@ fn write_begun_report(fatal_report: &FatalReport) -> u64 {
         &mut head_text,
     );
     // The head ends with "Stack trace:\n#0 {main}\n"; the tail follows.
-    let (head_part, tail_part) = match head_text.find("#0 {main}\n") {
-        Some(main_offset) => (&head_text[..main_offset], &head_text[main_offset + 10..]),
+    // Looked for byte by byte: Rust's own search for a string would come to
+    // this piece for it.
+    let main_line = b"#0 {main}\n";
+    let main_offset = head_text
+        .as_bytes()
+        .windows(main_line.len())
+        .position(|head_bytes| head_bytes == main_line);
+    let (head_part, tail_part) = match main_offset {
+        Some(main_offset) => (
+            &head_text[..main_offset],
+            &head_text[main_offset + main_line.len()..],
+        ),
         None => (head_text.as_str(), ""),
     };
     let mut report_bytes = Vec::new();

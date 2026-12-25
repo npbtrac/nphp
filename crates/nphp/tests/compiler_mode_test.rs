@@ -843,15 +843,42 @@ fn refuse_like_interpreter_mode() {
     let _ = std::fs::remove_dir_all(&test_folder);
 }
 
+/// How many bytes of its file a program maps to run, and how many only to
+/// read, by the program headers of its ELF file.
+fn read_map_sizes(program_bytes: &[u8]) -> (u64, u64) {
+    let read_number = |number_offset: usize, number_size: usize| {
+        let mut number_bytes = [0; 8];
+        number_bytes[..number_size]
+            .copy_from_slice(&program_bytes[number_offset..number_offset + number_size]);
+        u64::from_le_bytes(number_bytes)
+    };
+    let (mut run_size, mut read_size) = (0, 0);
+    // e_phnum headers of 56 bytes, from e_phoff.
+    for header_index in 0..read_number(56, 2) as usize {
+        let header_offset = read_number(32, 8) as usize + 56 * header_index;
+        let (segment_type, segment_flags) = (
+            read_number(header_offset, 4),
+            read_number(header_offset + 4, 4),
+        );
+        let file_length = read_number(header_offset + 32, 8);
+        // PT_LOAD; the flags are 1 to run, 2 to write and 4 to read.
+        match (segment_type, segment_flags) {
+            (1, 5) => run_size += file_length,
+            (1, 4) => read_size += file_length,
+            _ => {}
+        }
+    }
+    (run_size, read_size)
+}
+
 /// A compiled program with `eval` carries the piece of the runtime that
-/// reads and runs code, and stays as small as it is: where the comparison
-/// with PHP runs in CI, everything a program maps of its file counts as
-/// memory it holds, so each KiB added to that piece is a KiB of every such
-/// program's memory. `script-epic-15.php`'s program had 21 KiB of room
-/// below its limit there (10% of PHP's memory) after epic 18, story 4,
-/// which took 30.9 KiB of sorting out of the piece (maps filled by
-/// `collect`). A change that needs more room here has to find it in the
-/// piece first.
+/// reads and runs code. It maps to run only the code, not the piece's
+/// constant data. In CI that is memory too: GitHub's machines read all of
+/// what a new program maps to run, just after it starts, and what they
+/// read counts as held by the program (dev-docs/08-benchmarks.md, epic 19,
+/// story 2). There the program of `script-epic-12-include.php`, which has
+/// the code of 100 files too, is the nearest to its limit, 10% of PHP's
+/// memory.
 #[test]
 fn keep_eval_program() {
     let test_folder = create_test_folder("eval-size");
@@ -875,25 +902,18 @@ fn keep_eval_program() {
         .current_dir(&test_folder)
         .output()
         .expect("the program runs");
-    let program_size = std::fs::metadata(&program_path).expect("the program").len();
-    let _ = std::fs::remove_dir_all(&test_folder);
     assert_eq!(String::from_utf8_lossy(&run_output.stdout), "ok");
+    let program_bytes = std::fs::read(&program_path).expect("the program");
+    let _ = std::fs::remove_dir_all(&test_folder);
+    let (run_size, read_size) = read_map_sizes(&program_bytes);
+    println!("{run_size} bytes mapped to run, {read_size} only to read");
     assert!(
-        // 1,976 KiB after epic 18, story 4: the piece for `eval` was
-        // 1,492 KiB of it. 1,959 KiB after story 5, whose piece is
-        // 1,463 KiB: the story's code adds 57 KiB to it, the maps by
-        // name that are no tree maps any more take 59 KiB away, and
-        // failures that are no longer printed with `{:?}` 17 KiB.
-        // Improvement 18.3 adds 43 KiB (2,002 KiB in all): the
-        // searches of a large table, the removal of a string key, a
-        // string's block counted with no second count, which the build
-        // copies into more of the front end's code, and the small
-        // pieces cut from freed blocks (`take_new_block`). The writing
-        // of a string key is a function of its own here
-        // (`ArrayValue::write_own_text`): in each step that writes an
-        // element it was 19 KiB more.
-        program_size < 2_010 * 1024,
-        "the file is {program_size} bytes"
+        run_size < 1_650 * 1024,
+        "the program maps {run_size} bytes to run"
+    );
+    assert!(
+        read_size > 200 * 1024,
+        "the constant data of the pieces isn't apart: {read_size} bytes"
     );
 }
 

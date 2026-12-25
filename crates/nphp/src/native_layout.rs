@@ -16,8 +16,11 @@ pub const RUNTIME_ADDRESS: u64 = CODE_ADDRESS + 0x1000;
 pub const DATA_ADDRESS: u64 = 0x4000_0000;
 /// Where the runtime's piece for variables found by name
 /// (`runtime/names_runtime.rs`) is loaded, in a program that has one:
-/// the last 1 MiB below the program's memory.
+/// 1 MiB below the program's memory.
 pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000;
+/// Where the runtime's piece for types (`runtime/types_runtime.rs`) is
+/// loaded, in a program that has one: the last 256 KiB there.
+pub const TYPES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x4_0000;
 /// Where the runtime's piece for `eval` (`runtime/eval_runtime.rs`: nphp's
 /// reader and interpreter) is loaded, in a program that uses `eval`.
 pub const EVAL_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x1000_0000;
@@ -237,6 +240,13 @@ const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_
 pub const EVAL_PLACE_FIELD: u32 = EVAL_PARAMETER_FIELD + 8;
 pub const EVAL_PLACE_ADDRESS: u64 = DATA_ADDRESS + EVAL_PLACE_FIELD as u64;
 const _: () = assert!(EVAL_PLACE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// Who made the last call by name ([`crate::value_types::CallRule`]'s
+/// number), for the functions of code from `eval` and nphp's own (epic
+/// 19): a program none of whose code can have `declare(strict_types=1)`
+/// leaves it 0.
+pub const CALL_RULE_FIELD: u32 = EVAL_PLACE_FIELD + 8;
+pub const CALL_RULE_ADDRESS: u64 = DATA_ADDRESS + CALL_RULE_FIELD as u64;
+const _: () = assert!(CALL_RULE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The last string key a large table was found not to have
 /// (`array_blocks.rs`, `LastMiss`, since improvement 18.3).
 pub const LAST_MISS_FIELD: u32 = HEAP_STATE_FIELD;
@@ -244,13 +254,13 @@ pub const LAST_MISS_SIZE: u32 = 32;
 pub const LAST_MISS_ADDRESS: u64 = DATA_ADDRESS + LAST_MISS_FIELD as u64;
 /// The strings of the short keys read last (`key_texts.rs`, `KeptKey`,
 /// since improvement 18.3), 16 bytes for each.
-pub const KEPT_KEYS_FIELD: u32 = EVAL_PLACE_FIELD + 8;
+pub const KEPT_KEYS_FIELD: u32 = CALL_RULE_FIELD + 8;
 pub const KEPT_KEYS_SIZE: u32 = 256;
 pub const KEPT_KEYS_ADDRESS: u64 = DATA_ADDRESS + KEPT_KEYS_FIELD as u64;
 const _: () = assert!(KEPT_KEYS_FIELD + KEPT_KEYS_SIZE <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The fields arrays, the heap and the piece for `eval` have here, each
 /// with its size, in the order they are in: none may be where another is.
-const LAST_FIELD_ITEMS: [(u32, u32); 12] = [
+const LAST_FIELD_ITEMS: [(u32, u32); 13] = [
     (LAST_MISS_FIELD, LAST_MISS_SIZE),
     (SETTINGS_STATE_FIELD, 8),
     (NAME_SHAPE_FIELD, 8),
@@ -262,6 +272,7 @@ const LAST_FIELD_ITEMS: [(u32, u32); 12] = [
     (HEAP_BLOCKS_FIELD, HEAP_BLOCKS_SIZE),
     (EVAL_PARAMETER_FIELD, 8),
     (EVAL_PLACE_FIELD, 8),
+    (CALL_RULE_FIELD, 8),
     (KEPT_KEYS_FIELD, KEPT_KEYS_SIZE),
 ];
 const _: () = {
@@ -329,6 +340,19 @@ pub const STORE_TAG: u8 = 0x40;
 /// gives with the length of the message of why it fails.
 #[allow(dead_code)]
 pub const FAILED_CALL_TAG: u8 = 0x7F;
+
+/// In the record of a call (`runtime/stop_reports.rs`), for the slot that
+/// counts the values it gave: none does, and the parameters from the first
+/// with no value on got none.
+pub const GIVEN_COUNT_SLOT: u32 = u32::MAX - 1;
+
+/// In the length of the path of a place's record
+/// (`runtime/stop_reports.rs`): whether its file has
+/// `declare(strict_types=1)`, and whether what runs there is one of PHP's
+/// functions, which calls an error handler itself.
+pub const STRICT_PLACE_FLAG: u32 = 1 << 31;
+pub const INTERNAL_PLACE_FLAG: u32 = 1 << 30;
+pub const PLACE_LENGTH_MASK: u32 = INTERNAL_PLACE_FLAG - 1;
 
 /// The use count of a string that is never freed: one written in the
 /// script, kept in the program's constant data.

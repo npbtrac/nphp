@@ -303,7 +303,13 @@ an array inside, which nphp doesn't copy: a pointer past the end, or on
 an element that was taken out, of an array with numbers for keys that
 has gaps (`[1 => 5, 7 => 6]`), or that a copy of closes up. PHP may then
 find another element, or none, than nphp, which finds the next one there
-is. (The key `$list[] = ...` takes after the last elements of a list
+is. And a temporary value that is a variable's own array, outside of a
+call (`(array) $list === $other`, `($is_first ? $list : $other)[0]`),
+holds it until the same place runs again: the next write to `$list`
+copies it all, where PHP copies nothing, and `next($list)` with the
+pointer past the end starts again. What a call is given goes when the
+call ends, also where its body is copied, in every scope that changes an
+array or a string in place (`UnsetScope::changes_in_place`). (The key `$list[] = ...` takes after the last elements of a list
 were taken out and a smaller key was written was a second one: it is
 PHP's since story 3.)
 

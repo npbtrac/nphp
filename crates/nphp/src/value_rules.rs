@@ -3526,6 +3526,14 @@ pub fn list_own_parameters(function_number: i64) -> &'static [OwnParameter] {
                 ]
             }
         }
+        ARRAY_CALL_FUNCTION => {
+            const {
+                &[
+                    OwnParameter::create_parameter("callback", OwnDefault::MustPass),
+                    OwnParameter::create_parameter("args", OwnDefault::MustPass),
+                ]
+            }
+        }
         REGISTER_SHUTDOWN_FUNCTION => {
             const {
                 &[
@@ -3675,11 +3683,10 @@ pub fn find_own_name(function_number: i64) -> Option<&'static str> {
     *OWN_NAME_ITEMS.get(name_index)?
 }
 
-/// Whether `sorted_text`, lines sorted by their bytes (each ending with a
+/// Whether `text_bytes`, lines sorted by their bytes (each ending with a
 /// newline), has the line `wanted_line`: a search that halves the text,
 /// with no memory taken.
-pub fn find_sorted_line(sorted_text: &str, wanted_line: &[u8]) -> bool {
-    let text_bytes = sorted_text.as_bytes();
+pub fn find_sorted_line(text_bytes: &[u8], wanted_line: &[u8]) -> bool {
     let (mut low_offset, mut high_offset) = (0, text_bytes.len());
     while low_offset < high_offset {
         // The line the middle byte is in.
@@ -4672,7 +4679,7 @@ pub fn convert_exit_argument<'text>(
         }
         Some(ValueView::IntegerNumber(integer_value)) => integer_value,
         Some(ValueView::BooleanValue(boolean_value)) => i64::from(boolean_value),
-        // Refused before ([`refuse_array_argument`]).
+        // Refused before ([`refuse_own_argument`]).
         Some(ValueView::ArrayItems(_)) => 0,
     };
     ExitRequest::GiveStatus(status_number as u8)
@@ -4716,25 +4723,34 @@ fn find_own_parameter(
         (TIME_LIMIT_FUNCTION, 0) => ("seconds", "int"),
         (EXIT_FUNCTION | DIE_FUNCTION, 0) => ("status", "string|int"),
         (COUNT_FUNCTION | SIZE_FUNCTION, 1) => ("mode", "int"),
+        (READ_ARGUMENT_FUNCTION, 0) => ("position", "int"),
         _ => return None,
     })
 }
 
-/// PHP's TypeError for an array given to one of nphp's own functions that
-/// takes none there; `find_argument` gives the value at an index. A `null`
-/// given before it warns first, as PHP looks at the values in order.
-/// Callers ask only once one of the values is an array, as few calls have one.
+/// PHP's TypeError for a value of a type one of nphp's own functions
+/// doesn't take there: an array for a parameter that takes none, and in
+/// a call under `strict_types` (`is_strict`) any type but the
+/// parameter's. `find_argument` gives the value at an index. A `null`
+/// given before an array warns first, as PHP looks at the values in order.
+/// Callers ask only for a strict call, or once one of the values is an
+/// array, as few calls have one.
 #[cold]
 #[inline(never)]
-pub fn refuse_array_argument<'value>(
+pub fn refuse_own_argument<'value>(
     function_number: i64,
     argument_count: usize,
     find_argument: impl Fn(usize) -> ValueView<'value>,
+    is_strict: bool,
     notice_list: &NoticeList,
 ) -> Result<(), OperationFailure> {
     let refused_index = (0..argument_count).find(|&argument_index| {
-        matches!(find_argument(argument_index), ValueView::ArrayItems(_))
-            && find_own_parameter(function_number, argument_index).is_some()
+        find_own_parameter(function_number, argument_index).is_some_and(|(_, type_name)| {
+            match find_argument(argument_index) {
+                ValueView::ArrayItems(_) => true,
+                argument_view => is_strict && !is_type_named(type_name, argument_view),
+            }
+        })
     });
     let Some(refused_index) = refused_index else {
         return Ok(());
@@ -4753,16 +4769,38 @@ pub fn refuse_array_argument<'value>(
             return Err(OperationFailure::UnsupportedArgument(
                 argument_spot,
                 type_name,
-                "array",
+                find_given_name(find_argument(argument_index)),
             ));
         }
         if find_argument(argument_index) == ValueView::NullValue
-            && !(type_name.starts_with('?') || type_name.ends_with("null"))
+            && !is_type_named(type_name, ValueView::NullValue)
         {
             notice_list.add_notice(ValueNotice::NullArgument(argument_spot, type_name));
         }
     }
     Ok(())
+}
+
+/// Whether the type of a parameter in [`find_own_parameter`], as PHP
+/// writes it (`?int`, `string|int`), names the type of this value. Their
+/// types start with different letters, so the first one is enough, which
+/// keeps this small in every compiled program.
+fn is_type_named(type_name: &str, value_view: ValueView<'_>) -> bool {
+    let first_letter = match value_view {
+        ValueView::NullValue if type_name.starts_with('?') => return true,
+        ValueView::NullValue => b'n',
+        ValueView::BooleanValue(_) => b'b',
+        ValueView::IntegerNumber(_) => b'i',
+        ValueView::FloatNumber(_) => b'f',
+        ValueView::TextBytes(_) => b's',
+        ValueView::ArrayItems(_) => b'a',
+    };
+    let mut starts_name = true;
+    type_name.bytes().any(|name_byte| {
+        let is_named = starts_name && name_byte == first_letter;
+        starts_name = matches!(name_byte, b'?' | b'|');
+        is_named
+    })
 }
 
 /// `count(value, mode)` and `sizeof(value, mode)` (`function_number` says
@@ -5041,8 +5079,19 @@ pub const NAMED_ARGUMENT_FAILURE: FunctionFailure<'static> =
 pub fn check_argument_position(
     position_view: ValueView<'_>,
     argument_count: u64,
+    is_strict: bool,
     notice_list: &NoticeList,
 ) -> Result<u64, FunctionFailure<'static>> {
+    if is_strict {
+        refuse_own_argument(
+            READ_ARGUMENT_FUNCTION,
+            1,
+            |_| position_view,
+            is_strict,
+            notice_list,
+        )
+        .map_err(FunctionFailure::OperationFailed)?;
+    }
     let position_number = convert_to_integer_argument(
         ArgumentSpot {
             function_name: "func_get_arg",
@@ -5318,7 +5367,7 @@ pub fn check_special_name(name_bytes: &[u8], is_written: bool) -> Result<(), Nam
 }
 
 /// Bytes as text: what is not UTF-8 as U+FFFD.
-fn write_lossy_text(text_bytes: &[u8], message_writer: &mut impl Write) -> core::fmt::Result {
+pub fn write_lossy_text(text_bytes: &[u8], message_writer: &mut impl Write) -> core::fmt::Result {
     for text_chunk in text_bytes.utf8_chunks() {
         message_writer.write_str(text_chunk.valid())?;
         if !text_chunk.invalid().is_empty() {
@@ -5549,7 +5598,7 @@ mod value_rules_tests {
     /// Every line of a sorted list is found, and nothing between them.
     #[test]
     fn finds_sorted_lines() {
-        let sorted_text = "b\nbd\nf\nzz\n";
+        let sorted_text = b"b\nbd\nf\nzz\n";
         for wanted_line in ["b", "bd", "f", "zz"] {
             assert!(
                 find_sorted_line(sorted_text, wanted_line.as_bytes()),
@@ -5562,7 +5611,7 @@ mod value_rules_tests {
                 "{missing_line}"
             );
         }
-        assert!(!find_sorted_line("", b"a"));
+        assert!(!find_sorted_line(b"", b"a"));
     }
 
     fn format_text(float_value: f64) -> String {

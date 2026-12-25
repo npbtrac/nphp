@@ -4,7 +4,9 @@ release build of nphp.
 The first lists the functions of nphp that running scripts takes: those
 of the script nearest to its memory limit (NEAREST_SCRIPT) first, then
 those most scripts take; the second, those of the runtime's pieces that
-compiled programs take. build.rs gives them to the linker (the first
+compiled programs take, in two parts: after the line RARE_LINE, those that
+only the scripts of same_output/ take, and then those no script takes,
+which build.rs has the compiler make small and not fast. build.rs gives them to the linker (the first
 after hot_functions.txt), so they stand together in the code: Linux maps a
 program's file 64 KiB at a time around each page that is used, so
 functions spread over the whole code (among the compiler and the web
@@ -30,9 +32,10 @@ import tempfile
 
 LIST_PATH = pathlib.Path(__file__).with_name("used_functions.txt")
 RUNTIME_LIST_PATH = pathlib.Path(__file__).with_name("used_runtime_functions.txt")
-PIECE_NAMES = ("native_runtime", "names_runtime", "eval_runtime")
+PIECE_NAMES = ("native_runtime", "names_runtime", "types_runtime", "eval_runtime")
 COMPARISON_FOLDER = pathlib.Path(__file__).resolve().parents[2] / "comparison"
 TURN_COUNT = 60
+RARE_LINE = "# rare: no measured script takes those from here on."
 # The script with the least room under its memory limit: what it takes
 # stands together, before what only others take.
 NEAREST_SCRIPT = "script-epic-12-include.php"
@@ -163,12 +166,15 @@ def find_piece_functions(binary_path):
     return piece_functions
 
 
-def write_list(list_path, function_items, use_counts):
+def write_list(list_path, function_items, use_counts, is_in_parts=False):
     """Writes the names of the functions used: what NEAREST_SCRIPT takes
     first, then what most measured scripts take, what only another takes
-    last."""
+    last, after RARE_LINE when the list `is_in_parts`, which then has those
+    nothing takes too."""
     header_lines = [
-        list_line for list_line in list_path.read_text().splitlines() if list_line.startswith("#")
+        list_line
+        for list_line in list_path.read_text().splitlines()
+        if list_line.startswith("#") and list_line != RARE_LINE
     ]
     nearest_counts, measured_counts, other_counts = use_counts
     used_items = sorted(
@@ -181,6 +187,16 @@ def write_list(list_path, function_items, use_counts):
         ),
     )
     list_lines = header_lines + [function_items[file_address] for file_address in used_items]
+    if is_in_parts:
+        list_lines += sorted(
+            {
+                function_name
+                for file_address, function_name in function_items.items()
+                if file_address not in measured_counts and file_address not in other_counts
+            }
+            - set(list_lines)
+        )
+        list_lines.insert(len(header_lines) + len(measured_counts), RARE_LINE)
     list_path.write_text("\n".join(list_lines) + "\n")
     print(f"{list_path.name}: {len(used_items)} functions of {len(function_items)}")
 
@@ -218,7 +234,7 @@ def write_used_functions(binary_path):
                 for group_number in group_numbers:
                     piece_counts[group_number].update(reached_items)
     write_list(LIST_PATH, function_items, use_counts)
-    write_list(RUNTIME_LIST_PATH, piece_functions, piece_counts)
+    write_list(RUNTIME_LIST_PATH, piece_functions, piece_counts, is_in_parts=True)
 
 
 if __name__ == "__main__":

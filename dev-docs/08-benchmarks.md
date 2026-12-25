@@ -2024,20 +2024,83 @@ and reading a character saved registers that only an element needs
 
 ### Epic 19: functions (`comparison/parts-epic-19/`)
 
-Measured on Dec 24, 2026, after stories 1 and 6 of epic 19 (#129), in a
-cloud container of 4 processors against PHP 8.5.13 of the pinned image
-(`php -n`), 10 rounds each: PHP holds more memory there than on the
+Measured on Dec 24, 2026, after stories 1, 2 and 6 of epic 19 (#129),
+story 4 of epic 18 and story 2 of epic 34, in a cloud container of 4
+processors against PHP 8.5.13 of the pinned image (`php -n`), 10 rounds each: PHP holds more memory there than on the
 machine of the other tables, so compare the shares, not the times. Every
-part meets every goal; the nearest is `worked-defaults.php` interpreted.
+part meets every goal; the nearest is `strict-types.php` interpreted,
+which took 47.9% to 49.0% from one run to the next. nphp's memory
+depends on how Linux keeps the file of the program: another copy of the
+same bytes held 700 to 1,000 KiB more in interpreter mode, in every
+part (12% to 14% of PHP's). The table is of the copy that held less.
 
 | Part | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| default values written in the script (`default-values.php`) | 90.5 ms, 23,320 KiB | 19.4 ms (21.5%), 2,016 KiB (8.6%) | 4.5 ms (5.0%), 124 KiB (0.5%) |
-| values given by name (`named-arguments.php`) | 207.8 ms, 23,380 KiB | 54.7 ms (26.3%), 2,160 KiB (9.2%) | 29.7 ms (14.3%), 132 KiB (0.6%) |
-| values given by name in calls by name (`found-names.php`) | 266.2 ms, 23,358 KiB | 103.4 ms (38.8%), 2,212 KiB (9.5%) | 44.4 ms (16.7%), 344 KiB (1.5%) |
-| default values that are worked out (`worked-defaults.php`) | 138.1 ms, 23,440 KiB | 57.3 ms (41.5%), 2,160 KiB (9.2%) | 23.3 ms (16.9%), 348 KiB (1.5%) |
-| functions declared in some runs (`conditional-functions.php`) | 91.5 ms, 23,368 KiB | 22.9 ms (25.0%), 2,096 KiB (9.0%) | 5.2 ms (5.7%), 280 KiB (1.2%) |
-| functions with a body in each branch (`chosen-functions.php`) | 125.1 ms, 23,364 KiB | 42.0 ms (33.6%), 2,100 KiB (9.0%) | 22.2 ms (17.7%), 268 KiB (1.1%) |
+| default values written in the script (`default-values.php`) | 91.5 ms, 23,398 KiB | 22.0 ms (24.0%), 2,052 KiB (8.8%) | 4.6 ms (5.0%), 136 KiB (0.6%) |
+| values given by name (`named-arguments.php`) | 187.2 ms, 23,452 KiB | 56.2 ms (30.0%), 2,196 KiB (9.4%) | 28.7 ms (15.3%), 144 KiB (0.6%) |
+| values given by name in calls by name (`found-names.php`) | 267.5 ms, 23,350 KiB | 97.4 ms (36.4%), 2,188 KiB (9.4%) | 46.6 ms (17.4%), 348 KiB (1.5%) |
+| default values that are worked out (`worked-defaults.php`) | 141.7 ms, 23,404 KiB | 61.7 ms (43.5%), 2,320 KiB (9.9%) | 23.6 ms (16.6%), 348 KiB (1.5%) |
+| functions declared in some runs (`conditional-functions.php`) | 90.8 ms, 23,426 KiB | 25.4 ms (28.0%), 2,004 KiB (8.6%) | 5.2 ms (5.7%), 280 KiB (1.2%) |
+| functions with a body in each branch (`chosen-functions.php`) | 124.2 ms, 23,362 KiB | 44.2 ms (35.6%), 2,072 KiB (8.9%) | 22.4 ms (18.0%), 276 KiB (1.2%) |
+| parameters with types (`typed-parameters.php`) | 242.8 ms, 23,374 KiB | 95.6 ms (39.4%), 2,124 KiB (9.1%) | 38.3 ms (15.8%), 148 KiB (0.6%) |
+| values that are converted (`converted-values.php`) | 200.1 ms, 23,320 KiB | 82.6 ms (41.3%), 2,388 KiB (10.2%) | 40.5 ms (20.2%), 288 KiB (1.2%) |
+| returned values with types (`typed-returns.php`) | 138.3 ms, 23,422 KiB | 65.4 ms (47.3%), 2,066 KiB (8.8%) | 26.4 ms (19.1%), 142 KiB (0.6%) |
+| `strict_types` (`strict-types.php`) | 125.4 ms, 23,332 KiB | 60.9 ms (48.5%), 2,256 KiB (9.7%) | 29.0 ms (23.2%), 340 KiB (1.5%) |
+| the epic's script (`script-epic-19.php`) | 936.2 ms, 23,482 KiB | 349.5 ms (37.3%), 2,408 KiB (10.3%) | 149.2 ms (15.9%), 452 KiB (1.9%) |
+| epic 18's script (`script-epic-18.php`) | 1,698.5 ms, 23,454 KiB | 743.3 ms (43.8%), 2,516 KiB (10.7%) | 392.7 ms (23.1%), 560 KiB (2.4%) |
+
+Before its own speed work, story 2 took: `converted-values.php` 60.9%
+interpreted and 33.4% compiled, `typed-returns.php` 71.6% and 28.2%,
+`strict-types.php` 52.1% and 23.0%, `typed-parameters.php` 45.7% and
+22.5%. What did it, on top of what stories 1 and 6 did for every call:
+
+- a value that surely is of its type is not checked, and one that is
+  checked and kept in the same place is checked there, in the loop of
+  numbers, with no copy;
+- an operation with a number, the check that what it gives is a whole
+  number, and the addition of that are one step;
+- a whole float given for an `int`, a number given for a `string` and
+  the like are converted where they are checked, with no call;
+- the body `call_user_func` runs is copied where the call is when its
+  values surely are of the types it takes.
+
+Against main with epic 18's story 4, after the merge (9 rounds of each
+part of epics 12 to 18, 41 of those that differed): `whole-calls` takes 6
+to 8% longer interpreted (27% of PHP's time), epic 14's `typed-returns`
+21% less interpreted and 30% less compiled, and the others are level,
+within what runs vary by. Five parts of epic 15 miss a time goal on this
+machine, with the times they have on main: `calls-by-name` (28.1%
+compiled), `defined-constants` (53.5% and 29.3%), `function-checks`
+(51.0% and 27.6%), `variables-by-name` (32.1% compiled) and `eval-code`
+(25.9% compiled).
+
+A parameter with a type had one cost no part shows: where a call's body
+is copied, the slot of its checked value held the array until the call
+ran again, so `size($list); $list[] = 1;` copied the list at each turn
+(60,000 turns: 2,725 ms interpreted and 5,331 ms compiled, PHP 20 ms).
+It took 4 ms each once those slots were let go of; three forms with no
+types had it too, on main as well. Letting go of them in every scope made
+`call-names` take 60% longer and `whole-calls` 38%, so it is done only in
+scopes that change an array or a string in place, and takes nothing
+there that these parts show.
+
+Before the merge:
+
+What it cost and brought elsewhere, against the build of stories 1 and 6
+in turn, 9 rounds of each part of epics 12 to 18, then 21 of those that
+took longer. Interpreted, `function-checks` takes 5% longer (4% more
+instructions) and `float-numbers` 8% (4% more than main, with 0.3% more
+instructions); no other part takes over 5% longer. Against PHP on this
+machine, 41 rounds, both are just over the 50% goal interpreted:
+`function-checks` takes 53.5% (52.2% on main, so it was over before) and
+`float-numbers` 50.6% (49.7% on main). `typed-returns` of
+epic 14 takes 12% less interpreted and 32% less compiled, and
+`value-comparisons` 22% less compiled. How many steps the joined
+operation above was had first been a field of the steps that check
+nothing: `call-names`, `whole-calls` and `assign-forms` took 6 to 8%
+longer until it got a step of its own. And the loop of whole numbers
+must start on a 64-byte line: 32 bytes after one, `random-numbers` took
+14% longer with the same instructions.
 
 Before their own speed work, `found-names.php` took 95.6% interpreted
 and 64.7% compiled, `worked-defaults.php` 138.9% and 56.8%, and
@@ -2052,19 +2115,20 @@ and 64.7% compiled, `worked-defaults.php` 138.9% and 56.8%, and
   and took the long way, after a branch no processor can guess (compiled,
   from 23.3% to 17.5%).
 
-What it cost, against the build before epic 19, in turn, 21 to 41 rounds
-each: interpreted, `numeric-strings`, epic 16's `echo-values` and
-`script-messages` take 3 to 12% longer from one run to the next, with 1
-to 3% more instructions: the compiler keeps the place of the next step of
-the interpreter's own loop on the stack, where it was in a register. All
-still meet their goals. Three things were tried and dropped, as they
-didn't take less time: the build profile from before story 6, moving the
-code that shows messages to other cache lines (28 times fewer misses in
-`script-messages`, the same time), and a loop that keeps only the place
-of the step that runs (`numeric-strings` 14% slower). The other parts are level, within what runs vary
-by. The code between two steps of that loop, and of the loop of numbers,
-had also moved across the end of a 64-byte line, which cost `whole-calls`
-5%: `hot_functions.txt` starts both where it doesn't.
+What stories 1 and 6 cost, against the build before epic 19, in turn, 21
+to 41 rounds each: interpreted, `numeric-strings`, epic 16's
+`echo-values` and `script-messages` take 3 to 12% longer from one run to
+the next, with 1 to 3% more instructions: the compiler keeps the place
+of the next step of the interpreter's own loop on the stack, where it
+was in a register. All still meet their goals. Three things were tried
+and dropped, as they didn't take less time: the build profile from
+before story 6, moving the code that shows messages to other cache lines
+(28 times fewer misses in `script-messages`, the same time), and a loop
+that keeps only the place of the step that runs (`numeric-strings` 14%
+slower). The other parts are level, within what runs vary by. The code
+between two steps of that loop, and of the loop of numbers, had also
+moved across the end of a 64-byte line, which cost `whole-calls` 5%:
+`hot_functions.txt` starts both where it doesn't.
 
 The cost of nphp before a script does anything:
 
@@ -2449,12 +2513,12 @@ interpreted, `item-counts.php` 2,016 and 1,944 KiB).
 
 CI's comparison check found what this machine does not show:
 `script-epic-15.php` compiled held 2,487 KiB there, 10.1% of PHP's
-(main: 2,445 KiB, 9.9%). CI's machines count everything a compiled
-program maps of its file as held: its three pieces and the 408 KiB of
-its own memory are 2,444 KiB for main's program and 2,488 KiB for story
-4's, and CI measured 2,445 and 2,487. This machine counts only the
-pages near those the program ran (1,284 to 1,732 KiB for the same
-programs, by where the code it runs lies). So in CI a program with
+(main: 2,445 KiB, 9.9%). In CI everything a compiled program maps to run
+counts as held (why is below, with story 2 of epic 19): its three pieces
+and the 408 KiB of its own memory are 2,444 KiB for main's program and
+2,488 KiB for story 4's, and CI measured 2,445 and 2,487. This machine
+counts only the pages near those the program ran (1,284 to 1,732 KiB for
+the same programs, by where the code it runs lies). So in CI a program with
 `eval` holds the whole piece with the interpreter, and each KiB a story
 adds to that piece is a KiB of memory; story 4 added 37.7 KiB. The
 piece carried 30.9 KiB of sorting that nothing needed: three maps were
@@ -2472,6 +2536,63 @@ less, but code from `eval` 9% slower: `script-epic-15.php` compiled
 24.5% of PHP's time for 22.3%, `eval-code.php` 29.1% for 26.6%), at
 `opt-level=s` (430 KiB less; 28.5% and 39.2%), and with no loops
 vectorized or fewer unrolled (5 to 20 KiB less).
+
+Story 2 of epic 19 did need it: its piece was 1,580 KiB, and
+`script-epic-15.php` compiled held 2,530 KiB in CI, 10.2%.
+
+**Why CI counts more.** It isn't Linux: with the kernel of CI's machines
+(7.0.0-1020-azure) in a virtual machine, that program holds 1,200 KiB, as
+here. On GitHub's machines another program reads the memory of each
+program that was just built, within 20 ms of its start: all that it maps
+to run, and only that. The maps fill from the first to the last, also
+those of pieces the program runs nothing of, while its own page faults
+stay at 24; `sleep` isn't read, nphp is. What was read counts as held by
+the program (`VmHWM`). A program in the virtual machine that reads the
+same way gives 2,524 KiB, where CI measured 2,536. So CI's memory for a
+compiled program is its code, whole, with what it holds of the rest.
+
+What the story did about it:
+
+- The constant data of the pieces for names, for types and for `eval` is
+  mapped apart from their code, only to be read, not to be run
+  (`create_linker_script` in `build.rs`): 262 KiB of a program with
+  `eval`. `keep_eval_program` checks it, and holds the code to less than
+  1,900 KiB. `script-epic-15.php` uses nearly all of that data, so it
+  gains little; a program that uses less of it holds less.
+- A text `eval` keeps takes 24 bytes and one block for its characters and
+  numbers, where it took 40 bytes and two blocks: 130 KiB less for the
+  2,002 texts of `script-epic-15.php`, on every machine.
+- The lists of PHP's names (39 KiB) are once in a program, not in the
+  piece for names and in the one for `eval` (`src/name_lists.rs`).
+
+`script-epic-15.php` compiled holds 1,240 KiB here (1,312 before these),
+and 2,400 KiB when it is read as in CI (2,556 before): 69 KiB of room
+below the limit there.
+
+After epic 18's story 5 was merged, `script-epic-12-include.php` compiled
+held 2,752 KiB in CI, 11.1%. It ends after 1 to 3 ms, so it depends on the
+machine how much the other program reads of it: it held 2,028 KiB there
+one build before. Read whole, it held 2,592 KiB here, and main's 2,544.
+Two more changes:
+
+- `used_runtime_functions.txt` names every function of the pieces now, and
+  `build.rs` has the compiler make those no measured script runs small and
+  not fast (`minsize`, by `-forceattrs-csv-path`): a third of the code of
+  the piece for `eval` was theirs. They start on 16 bytes, not on 64.
+- The constant data of the runtime every program carries, and the
+  program's own, are mapped apart from the code too.
+
+| Compiled, KiB | alone before | after | read whole before | after |
+|---|---:|---:|---:|---:|
+| `script-epic-12-include.php` | 2,060 | 1,700 | 2,592 | 2,352 |
+| `script-epic-15.php` | | | 2,372 | 2,136 |
+| `script-epic-18.php` | 572 | 556 | 680 | 652 |
+| `script-web.php` | 196 | 128 | 256 | 224 |
+
+No measured script takes longer. `keep_eval_program` holds the code of a
+small program with `eval` to less than 1,650 KiB now. Tried and left: the whole piece with
+shorter functions only put into others (`-inline-threshold=75`): 210 KiB
+less, but `eval-code.php` compiled took 21% longer, and 10% at 160.
 
 What changed, by instructions a turn (PHP: 2,157 for
 `foreach-tables.php`, 2,944 for `array-pointers.php`, 20,654 for

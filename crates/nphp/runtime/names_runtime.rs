@@ -13,6 +13,9 @@
 
 #![no_std]
 
+#[path = "../src/name_lists.rs"]
+#[allow(dead_code)]
+mod name_lists;
 #[path = "../src/native_layout.rs"]
 #[allow(dead_code)]
 mod native_layout;
@@ -22,6 +25,9 @@ mod text_heap;
 #[path = "../src/value_rules.rs"]
 #[allow(dead_code)]
 mod value_rules;
+#[path = "../src/value_types.rs"]
+#[allow(dead_code)]
+mod value_types;
 #[path = "../src/script_clock.rs"]
 #[allow(dead_code)]
 mod script_clock;

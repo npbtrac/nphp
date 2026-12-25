@@ -24,8 +24,6 @@ use crate::array_items::{
     resize_bytes, swap_kept_block, write_miss_numbers,
 };
 use crate::key_texts::pack_key_bytes;
-#[cfg(not(nphp_runtime))]
-use crate::key_texts::{MOST_PACKED_KEY, join_key_word};
 use crate::name_hasher::NameHasher;
 #[cfg(not(nphp_runtime))]
 use crate::script_value::TextValue;

@@ -48,8 +48,8 @@ the file, the line and what is not supported.
 | Loops and jumps | `while (...) { ... }`; `do { ... } while (...);`; `for (start; condition; step) { ... }`, each part with several expressions or none; `while (...): ... endwhile;` and `for (...): ... endfor;`; `break` and `continue`, with how many loops and `switch`es they leave (`break 2`); `goto name` and `name:` in the same function or file, not into a loop or a `switch` | epics 12 and 13; all but `while` and `for` from epic 17 (#127), story 7 |
 | The end of a script | `exit`, `exit(3)`, `exit('text')` and `die`, from any depth, also from a function, an included file and `eval`: the functions for the end run, and the process ends with the number's low byte | epic 17 (#127), story 7 |
 | Function | `rand(min, max)`; `call_user_func(name, ...)`, `function_exists(name)`, `is_callable(name)` (true for each function of PHP's, also one nphp can't call yet), and inside a function `func_num_args()`, `func_get_arg(position)` and `func_get_args()`; `call_user_func_array(name, array)`; `define(name, value)`, `defined(name)`, `constant(name)` | epic 12; the others from epic 15, stories 3 and 4; `func_get_args` and `call_user_func_array` from epic 18 (#128), story 5 |
-| Constants | a constant `define` made, read by its name (`TAX_PERCENT`, case-sensitive), anywhere, once `define` has run; `true`, `false` and `null`; `PHP_INT_MAX`, `PHP_INT_MIN`, `PHP_FLOAT_EPSILON`, `PHP_FLOAT_MAX`, `PHP_FLOAT_MIN`, `PHP_FLOAT_DIG`, `NAN`, `INF` and `PHP_EOL`; `const NAME = value;` at the top level of a file, with a value PHP can work out from numbers, strings, constants and operators; `declare(strict_types=1);` is accepted (what it changes comes in epic 19) | `const` and `declare` from epic 17 (#127), story 7; `define` from epic 15, story 4; PHP's constants of numbers from epic 17 (#127), story 2 |
-| Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), and inside `if`, a loop, `switch` or another function (it exists once that line has run, and several can have one name: [functions declared only in some runs](03-functions.md#functions-that-are-declared-only-in-some-runs)), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)); a function found by its name, `$name(...)`, in any case and with a leading `\`; default values of parameters (`$size = LIMIT * 2`), any value PHP can work out from numbers, strings, arrays, constants and operators, and values given by the names of the parameters (`name(size: 3)`), to the script's functions and to nphp's own, also through `$name(...)` and `call_user_func` ([below](03-functions.md#default-values-and-arguments-given-by-name)); the values past the parameters in a list, `function name($first, ...$rest)`, and a call with the values of an array, `name($first, ...$list)` (not yet with strings for keys, which name parameters; not yet with a value given by its name after it, and a name no parameter has is not yet added to `$rest`: nphp stops with PHP's `Unknown named parameter`) | epic 14 (epic 14, story 5); `$name(...)` from epic 15, story 3; inside `if` and functions from epic 19 (#129), story 6; default values and names from epic 19 (#129), story 1; `...` from epic 18, story 5 |
+| Constants | a constant `define` made, read by its name (`TAX_PERCENT`, case-sensitive), anywhere, once `define` has run; `true`, `false` and `null`; `PHP_INT_MAX`, `PHP_INT_MIN`, `PHP_FLOAT_EPSILON`, `PHP_FLOAT_MAX`, `PHP_FLOAT_MIN`, `PHP_FLOAT_DIG`, `NAN`, `INF` and `PHP_EOL`; `const NAME = value;` at the top level of a file, with a value PHP can work out from numbers, strings, constants and operators; `declare(strict_types=1);` ([types](03-functions.md#types-of-parameters-and-of-returned-values)) | `const` and `declare` from epic 17 (#127), story 7; `define` from epic 15, story 4; PHP's constants of numbers from epic 17 (#127), story 2 |
+| Functions | `function name($a, $b) { ... }` at the top level of a file (an included file's exist once its `include` has run), and inside `if`, a loop, `switch` or another function (it exists once that line has run, and several can have one name: [functions declared only in some runs](03-functions.md#functions-that-are-declared-only-in-some-runs)), calls to it, `return`, and calls of a function by itself or in a circle, at least 100,000 deep ([functions written in PHP](03-functions.md)); a function found by its name, `$name(...)`, in any case and with a leading `\`; default values of parameters (`$size = LIMIT * 2`), any value PHP can work out from numbers, strings, arrays, constants and operators, and values given by the names of the parameters (`name(size: 3)`), to the script's functions and to nphp's own, also through `$name(...)` and `call_user_func` ([below](03-functions.md#default-values-and-arguments-given-by-name)); types of parameters and of the returned value but classes, with PHP's conversions or `strict_types` ([types](03-functions.md#types-of-parameters-and-of-returned-values)); the values past the parameters in a list, `function name($first, ...$rest)`, and a call with the values of an array, `name($first, ...$list)` (not yet with strings for keys, which name parameters; not yet with a value given by its name after it, and a name no parameter has is not yet added to `$rest`: nphp stops with PHP's `Unknown named parameter`) | epic 14 (epic 14, story 5); `$name(...)` from epic 15, story 3; inside `if` and functions from epic 19 (#129), story 6; default values and names from epic 19 (#129), story 1; types from its story 2; `...` from epic 18, story 5 |
 | Code made while the script runs | `eval(code)`: the code (without `<?php` at its start; `?>` and text after it are printed) is read and checked when the `eval` runs, and runs in the scope of the `eval` (it reads, changes and makes that function's variables, or the script's); it can call the script's functions and declare functions, which exist from then on for the whole script; `return value;` ends it and `eval` gives the value, otherwise `null` (`false` for no code); `eval` inside `eval`, 64 deep. In a compiled program, the program carries nphp's reader and interpreter for it | epic 15, story 5 |
 | Output | `echo` with one value or several, separated by commas; `print`, which gives `1` | all; `print` from epic 17 (#127), story 7 |
 | Warnings and errors | PHP's warnings, notices, deprecations and errors, printed as `php -n` prints them ([below](#when-nphp-refuses-a-script-or-stops)); `error_reporting(level)`, `trigger_error(message, level)` and `user_error`, `error_log(message, type, destination)` (types 0, 3 and 4), `@` before an expression; `E_ALL`, `E_WARNING`, `E_NOTICE`, `E_DEPRECATED`, `E_USER_ERROR`, `E_USER_WARNING`, `E_USER_NOTICE`, `E_USER_DEPRECATED` and PHP's other levels | epic 14; epic 16 (#126), story 2 |
@@ -639,7 +639,7 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-16.php` | everything epic 16 built, in many cases: PHP's own warning (a variable with no value) read with `@` and without, `trigger_error` and `user_error` at a level from `rand()`, `display_errors` set and read, deprecations printed, `error_reporting` read and changed, `set_error_handler` with and without a mask, `get_error_handler`, `restore_error_handler`, `register_shutdown_function`, `ini_get`, `ini_set`, `ini_alter`, `ini_restore`, `ini_parse_quantity`, `set_time_limit`, `memory_limit`, `memory_get_usage` and `memory_get_peak_usage`. What it prints after its totals is the function for the end's line |
 | `script-epic-17.php` | everything epic 17 built, in many cases: numbers in hex, binary, octal and with `_`, the operators on bits, `**`, every way to give a value, `? :`, `?:`, `??`, `<=>`, `xor`, strings with variables in them, heredoc, one character of a string read and changed, casts, `isset`, `empty`, `unset`, `switch`, `match`, `do ... while`, `break 2`, `continue 2`, `goto`, the forms with a colon, `print`, `<?=`, `const` and `__FUNCTION__` |
 | `script-epic-18.php` | what epic 18 has built, in many cases: arrays written with `[...]` and `array(...)`, a small array of labels written and read by its key, a list that grows, arrays in arrays made on the way, `isset`, `empty`, `??` and `unset` of a key, elements in a string, `count`, `sizeof`, an array as a condition, `(array)`, an array in a constant, an array given to a function that gives back a changed copy, `foreach` over the keys and values of a small array, `next`, `end` and `key`, and two values a function returns, taken apart, swapped and given to a function with `...$rest`. Its 1,000,000 turns are 10,000 passes of a `foreach` over a list of 100 values from `rand()`, made anew for each pass. Its time and its memory meet the limits ([08-benchmarks.md](08-benchmarks.md)) |
-| `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, names given to a function found by its name, to `call_user_func` and to `count`, default values worked out at the call (a constant, and an array the function changes), a function declared inside `if (!function_exists(...))`, and functions with a body in each branch |
+| `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, names given to a function found by its name, to `call_user_func` and to `count`, default values worked out at the call (a constant, and an array the function changes), a function declared inside `if (!function_exists(...))`, and functions with a body in each branch, most with types of parameters and of the returned value |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
 | `parts-epic-N/*.php` | each part of `script-epic-N.php` alone (epics 12 to 19), in its loop, with the values the other parts give it; measured by hand with `compare_parts.py` (not by the test); the numbers are in [08-benchmarks.md](08-benchmarks.md) |
 
@@ -971,8 +971,9 @@ What makes calls cheaper since improvement 14.2:
   warning and for a stack trace, which shows every value passed;
 - `call_user_func('name', size: 1)`, whose function the script names, is
   copied too (since epic 19) when the body changes none of the values it
-  gets: its `InlineSite` keeps what a stack trace shows of the call of
-  `call_user_func` (`UserCall`);
+  gets, and they surely are of the types it takes
+  (`are_surely_fitting`): its `InlineSite` keeps what a stack trace
+  shows of the call of `call_user_func` (`UserCall`);
 - since story 5 of epic 18, the instructions both modes share know what
   an array holds right after the script writes it (`KnownArray`). After
   `$pair = [$left, 2];`, a statement of its own whose elements are
@@ -1013,6 +1014,11 @@ What makes calls cheaper since improvement 14.2:
   has it, `count` is a number, and no list is made. A body that does
   more with the list (a loop over it, a key worked out, a write,
   `isset`, giving it back) stays a call;
+- what an operation of a copied body gives is put at once where its type
+  is checked and it is kept (`retarget_checked_value`, since epic 19,
+  story 2), unless a stack trace could show the place's old value; in
+  interpreter mode, an operation with a number, that check and an
+  addition are one step of the loop of numbers (`CheckedThenAdd`);
 - in compiled programs, a list of up to 4 plain values written in the
   script goes into the room of the list a slot holds, and a copied body's
   list is emptied at its end, with no call of the runtime
@@ -1680,7 +1686,9 @@ Epic 19 (#129) brings the rest of functions.
 1. **Default values, and arguments given by name.** *(done, but for
    `...`, which comes with epic 18, story 5: [functions written in
    PHP](03-functions.md#default-values-and-arguments-given-by-name))*
-2. **Types of parameters and of returned values.**
+2. **Types of parameters and of returned values.** *(done, but for
+   classes, which come with epic 22: [functions written in
+   PHP](03-functions.md#types-of-parameters-and-of-returned-values))*
 3. **References.**
 4. **`global` and `static` variables.**
 5. **Closures, arrow functions and functions as values.**
@@ -1718,9 +1726,23 @@ and arguments given by name (epic 19, story 1: `default_values.php`; of
 functions declared only in some runs: `conditional_defaults.php` and
 `chosen_functions.php`; of calls whose body is copied:
 `copied_calls.php`; of functions found by their names: `found_calls.php`
-and `named_found_calls.php`; arrays written in the script and changed in
-loops and in copied bodies: `kept_lists.php`; of any values compared in
-loops: `loop_comparisons.php`),
+and `named_found_calls.php`; of parameters left out before the last
+value: `skipped_defaults.php`), the sides of `*`, `&`, `|` and `^` in
+functions (`turned_sides.php`), an error handler that fails inside a
+copied body (`stopped_copies.php`), types (epic 19, story 2:
+`typed_parameters.php`, `typed_returns.php` and `strict_types.php`; in
+loops: `loop_conversions.php`, `typed_loop_values.php` and
+`typed_loop_not_a_number.php`; of parameters the body changes, and of
+those a stack trace shows: `typed_changed_parameter.php` and
+`typed_shown_argument.php`; of calls of `call_user_func`:
+`typed_user_calls.php` and `typed_user_calls_refused.php`; of default
+values that read a constant: `typed_constant_defaults.php`; arrays written in the script and changed
+in loops and in copied bodies: `kept_lists.php`; of any values compared
+in loops: `loop_comparisons.php`; of arrays two places hold, given to
+all of these: `shared_call_arrays.php`; with `foreach` and the array's
+pointer: `typed_walks.php`, `typed_walks_strict.php` and
+`typed_walks_refused.php`; in code given to `eval`: `typed_eval.php`), what
+a call was given and no longer holds (`call_held_values.php`),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
@@ -1742,12 +1764,12 @@ A script added to the folder is checked from then on.
 
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
-the core's folders, PHP 8.5.13 passes **12,975** here, and nphp passes
-**187** of them in both modes (60 after epic 17, story 1; 131 at its end;
+the core's folders, PHP 8.5.13 passes **12,967** here, and nphp passes
+**217** of them in both modes (60 after epic 17, story 1; 131 at its end;
 146 after epic 18, stories 2 and 3; 150 after epic 19, stories 1 and 6;
-184 after epic 18, story 4; 187 after its story 5). Most of the others
-it refuses (`not supported`): they use classes or functions nphp doesn't
-have yet. Every later epic makes the 187 more.
+214 after its story 2 and epic 18's story 4; 217 after epic 18's story
+5). Most of the others it refuses (`not supported`): they use classes or
+functions nphp doesn't have yet. Every later epic makes the 217 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.
@@ -1800,6 +1822,8 @@ crates/nphp/               the nphp program
   src/script_program.rs    the ScriptProgram both modes take
   src/scope_names.rs       both modes: the names of a scope's variables
   src/name_hasher.rs       the hash of nphp's maps by name
+  src/name_lists.rs        both modes: the names of PHP's functions,
+                           constants and settings
   src/path_store.rs        both modes: the real paths of included files
   src/included_code.rs     both modes: the code of files included again
   src/small_blocks.rs      small pieces of memory, kept in lists; in nphp
@@ -1822,6 +1846,8 @@ crates/nphp/               the nphp program
   src/script_value.rs      interpreter mode: a value of any type
   src/value_rules.rs       both modes: PHP's rules for values
                            (arithmetic, comparing, printing floats)
+  src/value_types.rs       both modes: types of parameters and returned
+                           values, and PHP's rules for them
   src/whole_loops.rs       compiler mode: finds the loops that work with
                            whole numbers, which get a second copy
   src/native_compiler.rs   compiler mode: turns the instructions into a
@@ -1840,14 +1866,22 @@ crates/nphp/               the nphp program
                            carries (names_runtime.rs, with
                            variable_names.rs, function_names.rs,
                            named_arguments.rs, named_calls.rs and
-                           constant_names.rs), and its piece for `eval`
+                           constant_names.rs), its piece for values that
+                           don't have the type a function asks for
+                           (types_runtime.rs, with type_checks.rs and
+                           call_places.rs), which only a program that
+                           checks a type while it runs carries, and its
+                           piece for `eval`
                            (eval_runtime.rs, with eval_glue.rs: nphp's
                            reader and interpreter, built from src/ with
                            no standard library, `--cfg nphp_runtime`),
                            which only a program that uses `eval` carries;
                            site_places.rs finds the site's root when a
                            program starts and puts together the texts of
-                           `__FILE__` and `__DIR__`
+                           `__FILE__` and `__DIR__`. Each piece but the
+                           one every program carries is in two parts,
+                           mapped apart: its constant data, only to be
+                           read, and its code
   build.rs                 builds the runtime's pieces into bytes nphp
                            copies
   src/random_source.rs     rand(min, max)
