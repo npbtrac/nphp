@@ -413,15 +413,6 @@ fn refuse_before_running() {
             ),
         ),
         (
-            "reference",
-            "<?php function add_two(&$a) {}",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a parameter by reference (\"&\") in main.php on line 1\n",
-            ),
-        ),
-        (
             "reference-result",
             "<?php function &add_two($a) {}",
             (
@@ -436,7 +427,7 @@ fn refuse_before_running() {
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: not supported: a parameter by reference (\"&\") in main.php on line 1\n",
+                "nphp: not supported: a parameter by reference (\"&\") with a type or \"...\" in main.php on line 1\n",
             ),
         ),
         (

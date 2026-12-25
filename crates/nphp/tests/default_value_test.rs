@@ -2014,11 +2014,6 @@ fn survive_hostile_calls() {
 fn refuse_what_is_not_there() {
     for (test_name, script_text, refused_text) in [
         (
-            "reference",
-            "<?php\nfunction f(&$x) {}",
-            "a parameter by reference (\"&\")",
-        ),
-        (
             "type",
             "<?php\nfunction f(Store $x = null) {}",
             "the type \"Store\" (a class) of a parameter",
