@@ -114,6 +114,10 @@ fn measure_run(program_path: &Path, argument_items: &[&str], working_folder: &Pa
     trace_one_run(program_path, argument_items, working_folder, false)
 }
 
+/// How long a program whose memory is described is held before its first
+/// instruction, to see whether pages come to be in its memory all the same.
+const STOPPED_TIME: Duration = Duration::from_secs(1);
+
 /// [`measure_run`], which also reads where the memory is when
 /// `reads_places` is set ([`read_memory_places`]): that takes time, so
 /// such a run's time is not one to compare.
@@ -203,6 +207,13 @@ fn trace_one_run(
                     "    before its first instruction:\n{}",
                     describe_file_pages(process_id)
                 );
+                // It is stopped, and runs nothing: a page that comes to be
+                // in its memory now is put there by something else.
+                std::thread::sleep(STOPPED_TIME);
+                start_pages.push_str(&format!(
+                    "    stopped there for {STOPPED_TIME:?} more:\n{}",
+                    describe_file_pages(process_id)
+                ));
             }
             check_trace(
                 unsafe { ptrace(PTRACE_SETOPTIONS, process_id, 0usize, PTRACE_O_TRACEEXIT) },
@@ -499,7 +510,7 @@ fn describe_split_copy(
         .next()
         .unwrap_or_default();
     for place_line in end_text.lines().map(str::trim) {
-        if ["VmHWM:", "RssAnon:", "RssFile:"]
+        if ["VmHWM:", "RssAnon:", "RssFile:", "pages asked for:"]
             .iter()
             .any(|field_name| place_line.starts_with(field_name))
         {
