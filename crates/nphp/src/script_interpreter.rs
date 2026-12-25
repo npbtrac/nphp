@@ -11810,6 +11810,27 @@ impl<'run> ScriptInterpreter<'run> {
             self.write_slot(target_slot, ScriptValue::IntegerNumber(variable_count));
             return true;
         }
+        self.extract_and_keep(
+            &extract_array,
+            (target_slot, array_slot),
+            (extract_flags, prefix_index),
+            (frame_index, place_index),
+        )
+    }
+
+    /// [`Self::extract_slot`] for an array whose keys the step has not
+    /// kept: the rules' quick way, which looks for each variable; the
+    /// step keeps what that finds.
+    #[cold]
+    #[inline(never)]
+    fn extract_and_keep(
+        &mut self,
+        extract_array: &ArrayValue,
+        (target_slot, array_slot): (u32, u32),
+        (extract_flags, prefix_index): (u8, u32),
+        (frame_index, place_index): (u32, u32),
+    ) -> bool {
+        let array_view = extract_array.find_view();
         let constant_values = self.constant_values;
         let prefix_bytes = match constant_values.get(prefix_index as usize) {
             Some(ScriptValue::TextString(prefix_text)) => Some(prefix_text.find_bytes()),
