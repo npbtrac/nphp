@@ -55,6 +55,11 @@ const KEPT_LIST_PLACE: usize = KEPT_BLOCK_COUNT - 1;
 /// The longest string key a kept table holds, in bytes: a kept block
 /// keeps its key's string from being freed.
 const MOST_KEPT_KEY: usize = 32;
+/// A key's place among those tables is the highest bits of its word times
+/// this number, moved down this far. Of the numbers tried it spreads
+/// keys that differ in one letter best, wherever that letter is.
+const KEPT_PLACE_FACTOR: u64 = 0x94D0_49BB_1331_11EB;
+const KEPT_PLACE_SHIFT: u32 = 61;
 
 /// The bit of a hash that says its key is a string.
 const TEXT_KEY_FLAG: u32 = 1 << 31;
@@ -2096,10 +2101,12 @@ unsafe fn keep_first_block(array_view: ArrayView<'_>) -> bool {
 /// Where a freed table of one element is kept, by its key as a table
 /// holds it: the number, or the address of the string's block. So a table
 /// is taken again for the very string it was made with (a key written in
-/// the script is one), with no hash worked out.
+/// the script is one), with no hash worked out. The highest bits of the
+/// product depend on all of the word's: on each letter of a short key.
 #[inline(always)]
-fn find_kept_place(key_word: u64) -> usize {
-    ((key_word ^ (key_word >> 3) ^ (key_word >> 6)) % KEPT_LIST_PLACE as u64) as usize
+const fn find_kept_place(key_word: u64) -> usize {
+    const _: () = assert!(KEPT_LIST_PLACE == 1 << (64 - KEPT_PLACE_SHIFT));
+    (key_word.wrapping_mul(KEPT_PLACE_FACTOR) >> KEPT_PLACE_SHIFT) as usize
 }
 
 /// The kept table of one element whose key is `key_word` (a string's
@@ -4652,11 +4659,32 @@ pub fn count_all_elements(array_view: ArrayView<'_>) -> usize {
 #[cfg(all(test, not(nphp_runtime)))]
 mod tests {
     use super::{
-        ArrayFailure, ArrayKey, ArrayValue, TABLE_PLACE_SIZE, count_all_elements, find_block_size,
-        find_index_count, release_kept_blocks,
+        ArrayFailure, ArrayKey, ArrayValue, KEPT_LIST_PLACE, TABLE_PLACE_SIZE, count_all_elements,
+        find_block_size, find_index_count, find_kept_place, release_kept_blocks,
     };
     use crate::array_items::{ItemValue, create_text_key};
+    use crate::key_texts::{MOST_PACKED_KEY, pack_key_bytes};
     use crate::script_value::{ScriptValue, count_thread_bytes};
+
+    /// Short keys of the same length, which differ in a letter alone, have
+    /// different places among the tables kept: by the length and a bit of
+    /// the first letter, half of the letters shared one.
+    #[test]
+    fn spreads_short_keys_over_kept_places() {
+        for key_head in ["", "i", "ro", "row", "rows", "item_"] {
+            for key_tail in ["", "s", "_id"] {
+                let mut place_counts = [0; KEPT_LIST_PLACE];
+                for changed_letter in 'a'..='z' {
+                    let key_text = format!("{key_head}{changed_letter}{key_tail}");
+                    place_counts[find_kept_place(pack_key_bytes(key_text.as_bytes()))] += 1;
+                }
+                if key_head.len() + key_tail.len() < MOST_PACKED_KEY {
+                    let most_keys = place_counts.into_iter().max().expect("places");
+                    assert!(most_keys <= 7, "{key_head}?{key_tail}: {place_counts:?}");
+                }
+            }
+        }
+    }
 
     /// A key as the model keeps it.
     #[derive(Clone, PartialEq, Debug)]
