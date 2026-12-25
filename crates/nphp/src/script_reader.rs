@@ -228,9 +228,34 @@ struct VariableScope {
     /// Whether the scope asks for the values of its call
     /// (`func_num_args`, `func_get_arg`).
     keeps_argument_list: bool,
+    /// Whether it uses a variable by its name in another way (`compact`,
+    /// `extract`, `get_defined_vars`).
+    uses_names: bool,
+    /// Where it first uses `&`: the file's name and the line.
+    reference_place: Option<CallPlace>,
 }
 
 impl VariableScope {
+    /// Refuses `&` in a scope whose variables something else reaches by
+    /// their names, which doesn't look for references yet (epic 19, story
+    /// 3): it would change the wrong value.
+    fn refuse_named_references(&self, is_reached_outside: bool) -> Result<(), ScriptError> {
+        match &self.reference_place {
+            Some(reference_place)
+                if self.finds_variables_by_name || self.uses_names || is_reached_outside =>
+            {
+                Err(ScriptError::create_error(
+                    ErrorKind::NotSupported,
+                    "a reference (\"&\") beside what finds variables by name (\"$$name\", \
+                     $GLOBALS, eval, compact and the like)",
+                    &reference_place.file_name,
+                    reference_place.line_number,
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The names of its variables, once its code is read.
     fn take_names(&mut self) -> Rc<ScopeNames> {
         let mut variable_names = core::mem::take(&mut self.variable_names);
@@ -375,6 +400,7 @@ impl ProgramReader {
             self.function_items[start_index].is_called |= self.function_items[name_index].is_called;
         }
         let mut script_scope = self.scope_items.swap_remove(0);
+        script_scope.refuse_named_references(self.uses_globals || uses_eval)?;
         // Variables only `$GLOBALS` names come after the script's own.
         let global_slot_items: Vec<u32> = self
             .global_name_items
@@ -543,6 +569,12 @@ impl ProgramReader {
             .last()
             .expect("the script's scope is always there")
             .scope_function
+    }
+
+    fn find_scope(&mut self) -> &mut VariableScope {
+        self.scope_items
+            .last_mut()
+            .expect("the script's scope is always there")
     }
 
     /// The scope being read finds variables by name (`$$name`, or code
@@ -3560,6 +3592,14 @@ impl<'reader> FileParser<'reader> {
         line_number: u32,
     ) -> Result<ScriptExpression, ScriptError> {
         let mark_line = self.take_line();
+        let reference_place = CallPlace {
+            file_name: self.file_name.to_string(),
+            line_number: mark_line,
+        };
+        self.program_reader
+            .find_scope()
+            .reference_place
+            .get_or_insert(reference_place);
         let primary_value = self.parse_primary()?;
         self.refuse_whole_globals(&primary_value, mark_line)?;
         let key_items = self.parse_key_list()?;
@@ -4300,6 +4340,7 @@ impl<'reader> FileParser<'reader> {
             .pop()
             .expect("the function's scope was pushed");
         let statement_list = body_result?;
+        function_scope.refuse_named_references(false)?;
         self.leave_nesting();
         let declare_statement = (!is_top_level).then_some(ScriptStatement::DeclareFunction {
             function_index,
@@ -5115,6 +5156,7 @@ impl<'reader> FileParser<'reader> {
         if scope_use == ScopeUse::CollectNames
             && let Some(written_names) = find_written_names(&argument_items)
         {
+            self.program_reader.find_scope().uses_names = true;
             return Ok(ScriptExpression::CompactNames {
                 name_items: written_names
                     .into_iter()

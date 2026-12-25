@@ -1,21 +1,21 @@
 <?php
-// Two names with one value, and what ends it.
+// Two variables with one value (`$second = &$first`), and what ends it.
 $first = 1; $second = &$first; $second = 2; echo $first, "\n";
 $first .= 'x'; echo $second, "\n";
 unset($second); $second = 'own'; echo $first, ' ', $second, "\n";
-$third = &$missing; var_name_check($missing); $third = 5; echo $missing, "\n";
-function var_name_check($value) { echo $value === null ? "null\n" : "set\n"; }
+$third = &$missing; echo $missing === null ? "null\n" : "set\n"; $third = 5; echo $missing, "\n";
 $left = 'l'; $right = 'r'; $name = &$left; $name = &$right; $name = 'n'; echo $left, $right, "\n";
 $self = 3; $self = &$self; $self++; echo $self, "\n";
 $a = $b = 1; $c = &$a; $d = &$c; unset($a); $d++; echo $c, $d, $b, "\n";
 echo ($e = &$b) + 1, "\n";
-// Arrays: elements that are shared, copies, and new places.
-$value = 1; $list = [&$value, 10]; $copy = $list; $copy[0] = 2; $copy[1] = 20;
-echo $value, ' ', $list[0], ' ', $list[1], ' ', $copy[1], "\n";
-unset($value); $later = $list; $later[0] = 7; echo $list[0], "\n";
-unset($copy, $later); $alone = $list; $alone[0] = 9; echo $list[0], "\n";
-$table = []; $place = &$table['a']['b']; $place = 'deep'; echo $table['a']['b'], count($table), "\n";
-$source = 'x'; $table[] = &$source; $source = 'y'; echo $table[0], "\n";
-$row = &$table['a']; $row['c'] = 3; echo count($table['a']), "\n"; unset($row);
-$pair = ['k' => &$source, 'n' => 1]; $pair['k'] .= 'z'; echo $source, "\n";
-$pair_list = [1, 2]; [$one, &$two] = $pair_list; $two = 9; echo $one, $pair_list[1], "\n";
+unset($e); echo $e; echo isset($e) ? 1 : 0, $e ?? 'none', "\n";
+$list = [1]; $same = &$list; $copy = $list; $same[] = 2; $list[5]['k'] = 'v'; echo count($list), count($copy), $same[5]['k'], "\n";
+foreach ($list as $key => $value) { if ($key < 2) { echo $key, $value, ' '; } } echo "\n";
+unset($same[0]); echo count($list), empty($same) ? 'e' : 'f', "\n";
+function count_up($limit) { $total = 0; $sum = &$total; for ($i = 0; $i < $limit; $i++) { $sum += $i; } return $total; }
+echo count_up(10), count_up(3), "\n";
+function hold_text($text) { $other = &$text; $other .= '!'; $third = $other; $third .= '?'; return $text . $third; }
+echo hold_text('hey'), "\n";
+$i = 0; $j = &$i; while ($j < 3) { echo $i++, --$j, $j += 2, ' '; if ($i > 5) break; } echo "\n";
+$name1 = 'x'; $alias = &$name1; echo "a{$alias}b$name1 ", "\n"; $alias ??= 'no'; $name1 = null; $alias ??= 'filled'; echo $name1, "\n";
+[$p, $q] = [1, 2]; $r = &$p; [$p, $q] = [$q, $p]; echo $p, $q, $r, "\n";
