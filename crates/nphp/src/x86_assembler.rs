@@ -80,9 +80,10 @@ pub struct CodeAssembler {
     cold_bytes: Vec<u8>,
     /// Whether `code_bytes` is the cold code for now.
     is_cold: bool,
-    /// How many [`CodeAssembler::begin_cold_code`] inside cold code wait
-    /// for their end: code that is cold already stays where it is.
-    nested_cold_count: u32,
+    /// Where the code goes on after each [`CodeAssembler::begin_cold_code`]
+    /// inside cold code that waits for its end: code that is cold already
+    /// stays where it is.
+    nested_cold_labels: Vec<CodeLabel>,
     /// Where the last instruction that works on a register starts and
     /// ends, in `code_bytes`: the processor runs it and the conditional
     /// jump after it as one.
@@ -155,7 +156,10 @@ impl CodeAssembler {
     /// must end with a jump: nothing follows it.
     pub fn begin_cold_code(&mut self) {
         if self.is_cold {
-            self.nested_cold_count += 1;
+            // Written where it is: the code before it goes past it.
+            let after_label = self.create_label();
+            self.emit_jump(after_label);
+            self.nested_cold_labels.push(after_label);
             return;
         }
         std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);
@@ -165,8 +169,8 @@ impl CodeAssembler {
 
     pub fn end_cold_code(&mut self) {
         assert!(self.is_cold, "cold code was begun");
-        if self.nested_cold_count > 0 {
-            self.nested_cold_count -= 1;
+        if let Some(after_label) = self.nested_cold_labels.pop() {
+            self.place_label(after_label);
             return;
         }
         std::mem::swap(&mut self.code_bytes, &mut self.cold_bytes);

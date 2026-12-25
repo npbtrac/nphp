@@ -965,7 +965,7 @@ unsafe fn write_frames(
         // values by name.
         let mut user_state: *const NamedState = core::ptr::null();
         // The same, when a call by name found it: its values.
-        let mut user_values: Option<(*const ValueCell, usize)> = None;
+        let mut user_values: Option<crate::call_places::UserValues> = None;
         let call_place = match call_kind {
             // Safety: a record of a call has its place's address first.
             CALL_KIND => (unsafe { *(call_record as *const u64) }) as *const u8,
@@ -1080,14 +1080,14 @@ unsafe fn write_frames(
                 let _ = write_user_call(&*user_state, output_writer);
                 output_writer.write_bytes(b"\n");
             }
-            if let Some((first_cell, value_count)) = user_values
+            if let Some((own_name, first_cell, value_count)) = user_values
                 && frame_count + 1 < frame_limit
             {
                 frame_count += 1;
                 write_frame_head(output_writer, frame_count, place_item);
                 let mut value_views =
                     (0..value_count).map(|value_index| view_cell(first_cell.add(value_index)));
-                write_call_text(output_writer, b"call_user_func", &mut value_views);
+                write_call_text(output_writer, own_name.as_bytes(), &mut value_views);
             }
         }
         frame_count += 1;

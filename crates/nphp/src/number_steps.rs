@@ -1753,6 +1753,22 @@ fn find_number_step(
                     source_slot,
                 });
             }
+            // `(int)` is a step for arrays in the interpreter's own loop
+            // (it runs there with no general step); here it is the cast
+            // of the loop of numbers, which knows a float too.
+            if let Some(RunInstruction::ItemStep(CodeInstruction::CastValue {
+                cast_kind: CastKind::IntegerNumber,
+                target_slot,
+                source_operand: ValueOperand::SlotValue(source_slot),
+            })) = step_items.get(step_index)
+                && let Some([target_slot, source_slot]) = find_slots([*target_slot, *source_slot])
+            {
+                return Some(NumberStep::CastSlot {
+                    cast_kind: CastKind::IntegerNumber,
+                    target_slot,
+                    source_slot,
+                });
+            }
             match step_items.get(step_index) {
                 Some(&RunInstruction::ItemStep(CodeInstruction::ReadPath {
                     target_slot,

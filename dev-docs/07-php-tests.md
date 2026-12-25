@@ -131,7 +131,7 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 18, story 4, with epic 19, stories 1, 2 and 6 (2026-12-24):
+After epic 18, story 5, with epic 19, stories 1, 2 and 6 (2026-12-24):
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|

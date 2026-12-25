@@ -54,7 +54,7 @@ Refused before the script runs, with the file and the line:
 | `return` outside a function | `not supported: "return" outside a function` |
 | a function named `assert` or `__autoload`, anywhere, also where it never runs | PHP's fatal error |
 | `if (...) function f() {}`, with no braces | `syntax error: unexpected "f", expecting "("`, as PHP refuses it |
-| a function without a name (`function () {}`, `fn () =>`), a type that is a class (`Store $store`), `&`, `...` in a declaration and in a call | `not supported: ...` |
+| a function without a name (`function () {}`, `fn () =>`), a type that is a class (`Store $store`), a type before `...$rest` other than `mixed` (`int ...$rest`), `&`, a function as a value (`name(...)`), a value given by its name after `...$values` in a call | `not supported: ...` |
 | a type PHP refuses: one written twice (`int\|INT`), `?mixed`, a `void` or `never` parameter, a default value of another type, a `return` with a value in a `void` function or with none in a typed one | PHP's fatal error, at its line |
 
 Stopped while it runs, as PHP stops, in both modes:
@@ -114,7 +114,8 @@ echo show_list(items: [1, 2], title: 'two'), "\n"; // two: 20, 2
   parameters: `function_parameter_test` calls each one by the names PHP's
   Reflection gives.
 - `func_num_args()` and `func_get_arg()` with a wrong name are refused
-  before the script runs; `...` is refused until epic 18, story 5.
+  before the script runs, and so are they, and `func_get_args()`, with
+  `...$values`.
 
 How it works: each parameter with a default value has steps at the start
 of the function's block, which give it one when the call didn't.
@@ -354,6 +355,19 @@ if the `if` held that test; `add_scaled()` puts its sum straight into
 Since epic 19 a body may also change arrays (`$list[] = $value`): those its
 variables hold go at the copy's end, as they do when a call ends. And
 `func_num_args()` in a copy is a number.
+
+Since story 5 of epic 18 a body may make an array and give it back
+(`return [$tens, $ones];`): the copy moves it to where the call's value
+goes, or, when a list takes it apart at once
+(`[$tens, $ones] = split_number($number)`), writes each value into its
+variable and makes no array. A body with `...$rest` or
+`func_get_args()` is copied when it only reads the list's elements by
+numbers written in the script and counts them: each read takes the
+value from where the call has it. And `name(...$list)` is a call with
+each value written out when the script has just given `$list` an array
+it wrote (`$list = [$left, $right];`), or writes one there
+(`name($left, ...[$right])`), so its body can be copied too. The rules
+for all three are in the overview, under "What makes calls cheaper".
 
 A parameter the body never changes reads the value passed where it is,
 when nothing can change that value before the body runs (a constant, a

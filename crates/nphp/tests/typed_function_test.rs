@@ -1385,6 +1385,11 @@ fn refuse_other_types() {
             "?\\Shop\\Store",
             "not supported: the type \"\\Shop\\Store\" (a class) of a parameter",
         ),
+        (
+            "typed-rest",
+            "int ...",
+            "not supported: a type of a parameter with \"...\"",
+        ),
     ] {
         check_answer(
             test_name,
