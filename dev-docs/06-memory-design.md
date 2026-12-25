@@ -36,8 +36,8 @@ part names the story that builds it.
 | 6 | `key_marks` | a table's: 1 when every key it ever had is a whole number, 2 when every one is a string, else 0 (see "Large tables"). A list's: the room PHP's own array has for it, as a power of two in the six bits above those two, 0 for a list that never had more than 8 places (see "A list becomes a table") |
 | 7 | `collector_marks` | the collector's colour, and whether the block is on its list (epic 22) |
 
-A string's header stays what it is today: 8 bytes of count, 8 of length, 8
-of the block's size. Read with the new fields, its kind is 0 and its marks
+A compiled program's string has 8 bytes of count, 4 of length, 4 of the
+block's size (see "A string"). Read with the new fields, its kind is 0 and its marks
 are 0, so its count is the same number whether 4 or 8 bytes are read. **No
 instruction for strings changes, so the header costs a string nothing**, in
 time or memory.
@@ -57,17 +57,32 @@ written once, and works on 16-byte values of either mode.
 
 ## A string
 
-24 bytes and the string's own in a compiled program; in interpreter mode
-32 bytes for up to 22 (a count of 8 bytes and the string), else 32 and the
-string's own. (Interpreter mode's were 48 until improvement 18.3: the
-count was the library's shared pointer, which keeps a second count that a
-string never uses.)
+16 bytes and the string's own in a compiled program: 8 of count, 4 of
+length and 4 of the block's size (24 until improvement 18.3, as PHP's: all
+the strings of a program are at most 1 GiB, so a length fits in 4). In
+interpreter mode (`script_value.rs`: `TextValue`), since improvement 18.3, a string is one
+block: 4 bytes of count, 1 byte that says its length, and the string's
+bytes from there on, so
+
+| The string | Block in interpreter mode | PHP's block |
+|---|---|---|
+| up to 7 bytes | 16 bytes | 32 |
+| 8 to 11 bytes | 16 | 40 |
+| 12 to 27 bytes | 32 | 40 to 56 |
+| longer | 16 and the string's own | 24 and the string's own, and 1 |
+
+A longer string has 255 in that byte, and its length in 8 bytes after it.
+The bytes a short string does not use are 0, so two of them are compared
+as two or four numbers, with no loop. (Until improvement 18.3 a string
+took 48 bytes at least: the count was the library's shared pointer, which
+keeps a second count that a string never uses, and a string of more than
+22 bytes had a second block.)
 
 **The sizes blocks come in.** A compiled program's blocks, for strings
 and arrays alike, are every multiple of 8 bytes up to 128, then 4 sizes to
 each doubling (160, 192, 224, 256, 320, ...), since improvement 18.3:
-each size PHP's own memory has is one of them, and a string's header is as
-large as PHP's, so no block is larger than PHP's would be. Until then they
+each size PHP's own memory has is one of them, and a string's header is no
+larger than PHP's, so no block is larger than PHP's would be. Until then they
 were powers of two (32, 64, 128, ...): for the strings of the two pages
 below that held 2.46 MB where PHP holds 2.04, and 3.28 where PHP holds
 2.41, 21 and 36% more than PHP; in the new sizes it is 1.95 and 2.33 MB, 5
@@ -102,7 +117,7 @@ One block:
 | 20 to 23 | `pointer_place` | the array's own pointer (`current`, `next`; story 4) |
 | 24 to 31 | `next_key` | the key `$list[] = ...` takes |
 | 32 on | values | 16 bytes for each place |
-| after them, a table only | keys | 8 bytes each: a whole number, or a string's block |
+| after them, a table only | keys | 8 bytes each: a whole number, a string of up to 7 bytes itself, or the address of a longer string's block |
 | | hashes | 4 bytes each; one bit says the key is a string |
 | | index | at least 1.5 places for each element, a power of two: 1 byte each up to 128 elements, 4 past that. A place of 4 bytes has the element's place in its low bits and the top bits of the key's hash above them |
 
@@ -169,6 +184,22 @@ a copy and freeing have one way for both, in the interpreter and in the
 code the compiler writes. An element of a table takes 28 bytes and 2 or 8
 for its index, where PHP takes 32 and 4.
 
+### Short keys are in the table itself
+
+Since improvement 18.3 (`key_texts.rs`), in both modes: a string key of up
+to 7 bytes (`name`, `id`, `k9999`) is kept in the 8 bytes a table has for
+each key, its lowest byte twice the length and one more. A block's address
+is even, so that byte says which of the two it is. Such a key takes no
+memory of its own, and a search reads nothing outside the table to
+compare it. A short key is never kept as an address, so two keys are the
+same exactly when their 8 bytes are, or when both are addresses of
+strings with the same bytes.
+
+`foreach ($rows as $key => $value)` has to give `$key` a string, so one is
+made when a short key is read. For a key read twice, the string is kept
+and given again (16 at most, see "What nphp keeps" in the overview): the
+usual loop over rows with the same few keys makes no string for each row.
+
 ### Why the index starts at one element
 
 Nine out of ten tables of a WordPress page have 8 elements or fewer, so a
@@ -214,6 +245,11 @@ does not read counts:
 - **A string key is hashed once** where a script takes an element out
   (`unset($labels[$key])`) or writes one that is not there: the search
   that finds nothing gives the place of the index to write.
+- **The last key a table did not have is kept**, one for a thread or a
+  program (`LastMiss`): `isset($labels[$key])`, then `empty` and `??` of
+  the same key, or writing it, asks for it again, and the answer reads
+  nothing of the table. It is forgotten when the index of any table
+  changes and when any table's memory is given back.
 
 The time goals of small arrays hold up to about 1,000 whole-number keys
 and 10,000 string keys. From 3,000 to 30,000 keys nphp waits for memory

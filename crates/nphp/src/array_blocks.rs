@@ -332,29 +332,15 @@ pub struct MissedKey {
     index_position: u32,
 }
 
-/// A few bytes of a string and its length as one number: what the place
-/// a string key was last found at is kept by.
+/// The last bytes of a string key that is not packed and its length as one
+/// number: what the place it was last found at is kept by. A packed one
+/// is a number as it is.
 #[inline(always)]
-fn read_text_word(key_bytes: &[u8]) -> u64 {
-    let key_length = key_bytes.len();
-    let key_word = if let Some(last_bytes) = key_bytes.last_chunk::<8>() {
-        u64::from_le_bytes(*last_bytes)
-    } else if let (Some(first_bytes), Some(last_bytes)) =
-        (key_bytes.first_chunk::<4>(), key_bytes.last_chunk::<4>())
-    {
-        u64::from(u32::from_le_bytes(*first_bytes)) << 32
-            | u64::from(u32::from_le_bytes(*last_bytes))
-    } else if let (Some(&first_byte), Some(&last_byte)) = (key_bytes.first(), key_bytes.last()) {
-        u64::from(first_byte) << 16
-            | u64::from(key_bytes[key_length / 2]) << 8
-            | u64::from(last_byte)
-    } else {
-        0
-    };
-    key_word ^ (key_length as u64) << 56
+fn join_end_word(end_word: u64, key_length: usize) -> u64 {
+    end_word ^ (key_length as u64) << 56
 }
 
-/// The last string key a large table was searched for and does not have:
+/// The last string key a table was searched for and does not have:
 /// the script that asks `isset`, `empty` and `??` for one key, or that
 /// takes an element out and writes it again, asks for the key it asked
 /// for before. Four numbers, all of what the search needs to say so again
@@ -372,7 +358,8 @@ const MISS_LENGTH_SHIFT: u32 = 56;
 /// A string key a table is searched for: its bytes, or a string the
 /// caller holds ([`HeldKey`]), of which less is read.
 pub trait SearchedKey: Copy {
-    /// [`read_text_word`] of the key.
+    /// The key as one number, which others may have: the word a table
+    /// keeps for a packed one, else [`join_end_word`].
     fn read_word(self) -> u64;
     /// [`hash_array_key`] of the key.
     fn hash_key(self, hash_seed: (u64, u64)) -> u32;
@@ -405,7 +392,14 @@ impl<'text> ByteKey<'text> {
 impl SearchedKey for ByteKey<'_> {
     #[inline(always)]
     fn read_word(self) -> u64 {
-        read_text_word(self.key_bytes)
+        if self.packed_word != 0 {
+            return self.packed_word;
+        }
+        let end_word = match self.key_bytes.last_chunk::<8>() {
+            Some(last_bytes) => u64::from_le_bytes(*last_bytes),
+            None => 0,
+        };
+        join_end_word(end_word, self.key_bytes.len())
     }
 
     #[inline(always)]
@@ -441,15 +435,16 @@ impl SearchedKey for ByteKey<'_> {
 }
 
 /// A string of interpreter mode, no whole number and of 16 bytes at
-/// most, looked for as a key: its hash and [`read_text_word`] are worked
-/// out of the two words its block has it in, and it is compared with a
-/// table's keys as they are, so nothing waits for a string just made to
-/// be in memory whole.
+/// most, looked for as a key: what a search needs is worked out of the two
+/// words its block has it in, and it is compared with a table's keys as
+/// they are, so nothing waits for a string just made to be in memory
+/// whole.
 #[cfg(not(nphp_runtime))]
 #[derive(Clone, Copy)]
 pub struct HeldKey<'text> {
     key_text: &'text TextValue,
-    packed_bytes: u128,
+    /// The key as a table keeps it, 0 for one that is not packed.
+    packed_word: u64,
     key_length: usize,
 }
 
@@ -459,12 +454,24 @@ impl<'text> HeldKey<'text> {
     /// number does.
     #[inline(always)]
     pub fn create_key(key_text: &'text TextValue) -> Option<HeldKey<'text>> {
-        let (packed_bytes, key_length) = key_text.read_packed()?;
-        (packed_bytes as u8 > b'9').then_some(HeldKey {
+        let (first_byte, key_length) = key_text.read_key_start()?;
+        (first_byte > b'9').then_some(HeldKey {
             key_text,
-            packed_bytes,
+            packed_word: key_text.pack_word(),
             key_length,
         })
+    }
+
+    /// The bytes as one number, the first the lowest.
+    #[inline(always)]
+    fn read_bytes(self) -> u128 {
+        self.key_text.read_packed().unwrap_or_default().0
+    }
+
+    /// The last 8 bytes of a key that is not packed.
+    #[inline(always)]
+    fn read_end(self) -> u64 {
+        (self.read_bytes() >> ((8 * (self.key_length - 8)) & 127)) as u64
     }
 }
 
@@ -472,32 +479,22 @@ impl<'text> HeldKey<'text> {
 impl SearchedKey for HeldKey<'_> {
     #[inline(always)]
     fn read_word(self) -> u64 {
-        let read_from =
-            |byte_offset: usize| (self.packed_bytes >> ((8 * byte_offset) & 127)) as u64;
-        let key_word = if self.key_length >= 8 {
-            read_from(self.key_length - 8)
-        } else if self.key_length >= 4 {
-            u64::from(self.packed_bytes as u32) << 32 | read_from(self.key_length - 4)
-        } else {
-            // One byte at least ([`HeldKey::create_key`]).
-            (self.packed_bytes as u64 & 0xFF) << 16
-                | (read_from(self.key_length / 2) & 0xFF) << 8
-                | read_from(self.key_length - 1)
-        };
-        key_word ^ (self.key_length as u64) << 56
+        if self.packed_word != 0 {
+            return self.packed_word;
+        }
+        join_end_word(self.read_end(), self.key_length)
     }
 
     #[inline(always)]
     fn hash_key(self, hash_seed: (u64, u64)) -> u32 {
-        let packed_hash = NameHasher::hash_packed(hash_seed, self.packed_bytes, self.key_length);
+        let packed_hash = NameHasher::hash_packed(hash_seed, self.read_bytes(), self.key_length);
         (packed_hash >> 32) as u32 | TEXT_KEY_FLAG
     }
 
     #[inline(always)]
     fn is_held_key(self, held_text: &KeyText) -> bool {
-        if self.key_length <= MOST_PACKED_KEY {
-            return held_text.read_word()
-                == join_key_word(self.packed_bytes as u64, self.key_length);
+        if self.packed_word != 0 {
+            return held_text.read_word() == self.packed_word;
         }
         held_text
             .find_block()
@@ -508,13 +505,10 @@ impl SearchedKey for HeldKey<'_> {
     fn read_exact(self) -> Option<([u64; 2], usize)> {
         let key_length = self.key_length;
         Some((
-            if key_length <= MOST_PACKED_KEY {
-                [join_key_word(self.packed_bytes as u64, key_length), 0]
+            if self.packed_word != 0 {
+                [self.packed_word, 0]
             } else {
-                [
-                    self.packed_bytes as u64,
-                    (self.packed_bytes >> ((8 * (key_length - 8)) & 127)) as u64,
-                ]
+                [self.read_bytes() as u64, self.read_end()]
             },
             key_length,
         ))
@@ -1590,10 +1584,10 @@ impl<'array> ArrayView<'array> {
     /// for a large table, then by its hash.
     #[inline(never)]
     fn search_hashed_text(self, key_bytes: impl SearchedKey) -> Result<usize, MissedKey> {
+        if let Some(missed_key) = self.read_last_miss(key_bytes) {
+            return Err(missed_key);
+        }
         if !self.uses_text_hints() {
-            if let Some(missed_key) = self.read_last_miss(key_bytes) {
-                return Err(missed_key);
-            }
             let recent_place = self.read_recent_place(key_bytes.read_word());
             if self.has_text_key(recent_place, key_bytes) {
                 return Ok(recent_place);
@@ -1614,16 +1608,14 @@ impl<'array> ArrayView<'array> {
                     key_hash,
                     index_position,
                 };
-                if !self.uses_text_hints() {
-                    self.keep_last_miss(key_bytes, missed_key);
-                }
+                self.keep_last_miss(key_bytes, missed_key);
                 Err(missed_key)
             }
         }
     }
 
-    /// What is known of a key of this table that was the last one a large
-    /// table was found not to have.
+    /// What is known of a key of this table that was the last one a table
+    /// was found not to have.
     #[inline(always)]
     fn read_last_miss(self, key_bytes: impl SearchedKey) -> Option<MissedKey> {
         let [table_word, first_number, last_number, found_numbers] = read_miss_numbers();
@@ -1702,7 +1694,7 @@ impl<'array> ArrayView<'array> {
     /// at is kept, and the number that says the place is of this table
     /// and this key: both worked out of the table's address and
     /// `key_word` (a whole number, a string's hash or
-    /// [`read_text_word`]). There are few such places, for the keys a
+    /// [`SearchedKey::read_word`]). There are few such places, for the keys a
     /// script has just used (`$counts[$key] ??= 0; $counts[$key] += 1;`).
     #[inline(always)]
     fn find_recent_place(self, key_word: u64) -> (&'static AtomicU64, u32) {
@@ -2179,6 +2171,7 @@ unsafe fn fill_kept_block(
         kept_view.find_items().write(item_value);
         if is_table {
             // The index as a new table of this key has it.
+            forget_last_miss();
             let index_start = kept_view.find_index();
             index_start.cast::<u64>().write_unaligned(0);
             let index_mask = find_index_count(FIRST_ROOM) - 1;
@@ -3621,7 +3614,7 @@ impl ArrayValue {
     /// a table nothing else uses: the key is hashed once and the index
     /// walked once, which [`Self::remove_item`] after its search does
     /// twice. `false`, with nothing done, for any other array.
-    #[inline(never)]
+    #[inline(always)]
     pub fn remove_text_item(&mut self, key_bytes: impl SearchedKey) -> bool {
         // Safety: as [`Self::store_number_item`]; a place the index has
         // has its key, a string's by its hash.
@@ -3636,12 +3629,30 @@ impl ArrayValue {
                 return true;
             }
             let array_view = self.find_view();
-            let key_hash = key_bytes.hash_key(find_hash_seed());
-            let (index_position, found_place) = array_view.walk_index(key_hash, |key_place| {
-                key_bytes.is_held_key(&*(key_place as *const KeyText))
-            });
-            let Some(place_index) = found_place else {
-                return true;
+            // Where the key was last found, in a small table: its hash is
+            // near, and none is worked out.
+            let hinted_place = if array_view.uses_text_hints() {
+                array_view.find_text_hint(key_bytes).load(Ordering::Relaxed) as usize
+            } else {
+                usize::MAX
+            };
+            let (key_hash, index_position, place_index) = if array_view
+                .has_text_key(hinted_place, key_bytes)
+            {
+                (
+                    *array_view.find_hashes().add(hinted_place),
+                    find_index_position(array_view, hinted_place),
+                    hinted_place,
+                )
+            } else {
+                let key_hash = key_bytes.hash_key(find_hash_seed());
+                let (index_position, found_place) = array_view.walk_index(key_hash, |key_place| {
+                    key_bytes.is_held_key(&*(key_place as *const KeyText))
+                });
+                let Some(place_index) = found_place else {
+                    return true;
+                };
+                (key_hash, index_position, place_index)
             };
             (*array_header).element_count -= 1;
             let free_position = clear_index_position(array_view, index_position);
@@ -3650,13 +3661,11 @@ impl ArrayValue {
             // nothing walked. The walk that found it came to no position
             // with no place, and every one from it to the free one has a
             // place now.
-            if !array_view.uses_text_hints() {
-                let missed_key = MissedKey {
-                    key_hash,
-                    index_position: free_position,
-                };
-                array_view.keep_last_miss(key_bytes, missed_key);
-            }
+            let missed_key = MissedKey {
+                key_hash,
+                index_position: free_position,
+            };
+            array_view.keep_last_miss(key_bytes, missed_key);
             release_key(array_view, place_index);
             let old_item = array_view
                 .find_items()

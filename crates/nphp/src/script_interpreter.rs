@@ -90,13 +90,14 @@ use crate::value_rules::{
 #[path = "item_steps.rs"]
 mod item_steps;
 use item_steps::{
-    ComparedWalk, KnownKey, QuickKey, add_known_keys, add_list_turns, add_path_number,
-    append_number, append_number_turns, cast_to_list, change_path_at, change_path_quickly,
-    count_slot_items, create_number_item, find_plain_key, find_slot_append, give_written_item,
-    read_joined_item, read_known_item, read_nearby_keyed, read_nearby_known, read_path_at,
-    read_path_quickly, read_pointed_value, read_slot_item, remove_quick_number, run_item_quickly,
-    store_keyed_number, use_slot_pointer, walk_added_run, walk_to_compared, walk_to_next,
-    walk_whole_run, write_keyed_item, write_known_item, write_nearby_keyed, write_nearby_known,
+    ComparedWalk, KnownKey, NearbyValue, QuickKey, add_known_keys, add_list_turns, add_path_number,
+    append_number, append_number_turns, cast_to_list, change_keyed_number, change_path_at,
+    change_path_quickly, count_slot_items, create_number_item, find_plain_key, find_slot_append,
+    give_written_item, read_joined_item, read_known_item, read_nearby_keyed, read_nearby_known,
+    read_nearby_value, read_path_at, read_path_quickly, read_pointed_value, read_slot_item,
+    read_slot_slowly, remove_held_text, remove_quick_number, run_item_quickly, store_keyed_number,
+    use_slot_pointer, walk_added_run, walk_to_compared, walk_to_next, walk_whole_run,
+    write_held_text, write_keyed_item, write_known_item, write_nearby_keyed, write_nearby_known,
 };
 #[path = "number_steps.rs"]
 mod number_steps;
@@ -15109,6 +15110,18 @@ fn join_known_parts(
             .get_mut(target_slot as usize)
             .is_some_and(|target_value| write_packed_text(target_value, packed_text));
     }
+    join_gathered_parts(slot_cells, constant_values, target_slot, part_items)
+}
+
+/// [`join_known_parts`] for a string longer than one packed, in a
+/// function of its own: the buffer it needs is none of the short one's.
+#[inline(never)]
+fn join_gathered_parts(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    target_slot: u32,
+    part_items: &[PartOperand],
+) -> bool {
     let mut gathered_text = GatheredText::default();
     for part_operand in part_items {
         let part_value = match part_operand.find_slot() {

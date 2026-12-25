@@ -653,18 +653,26 @@ impl PackedText {
     /// which numbers of both signs in turn would have guessed wrong.
     #[inline(always)]
     pub fn push_number(&mut self, whole_number: i64) -> bool {
-        let (digit_bytes, digit_count) = match u32::try_from(whole_number.unsigned_abs()) {
+        let sign_count = usize::from(whole_number < 0);
+        // All bits of the sign's byte, or none.
+        let sign_byte = u64::from(b'-') & (whole_number >> 63) as u64;
+        let (shown_bytes, digit_count) = match u32::try_from(whole_number.unsigned_abs()) {
+            // Four digits and a sign: in one register.
             Ok(number_size @ 0..=9999) => {
                 let (digit_bytes, digit_count) = pack_short_number(number_size);
-                (u64::from(u32::from_le_bytes(digit_bytes)), digit_count)
+                let digit_bytes = u64::from(u32::from_le_bytes(digit_bytes));
+                (u128::from(digit_bytes << (8 * sign_count)), digit_count)
             }
-            Ok(number_size @ 10_000..=99_999_999) => pack_long_number(number_size),
+            Ok(number_size @ 10_000..=99_999_999) => {
+                let (digit_bytes, digit_count) = pack_long_number(number_size);
+                (u128::from(digit_bytes) << (8 * sign_count), digit_count)
+            }
             _ => return false,
         };
-        let sign_count = usize::from(whole_number < 0);
-        let sign_byte = u128::from(b'-') * sign_count as u128;
-        let shown_bytes = u128::from(digit_bytes) << (8 * sign_count);
-        self.push_packed(shown_bytes | sign_byte, digit_count + sign_count)
+        self.push_packed(
+            shown_bytes | u128::from(sign_byte),
+            digit_count + sign_count,
+        )
     }
 
     #[inline(always)]
@@ -1090,6 +1098,17 @@ impl TextValue {
             .map(|first_bytes| (first_bytes, text_length))
     }
 
+    /// The first byte of a string of at most 16 bytes, 0 for one with
+    /// none, and its length.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn read_key_start(&self) -> Option<(u8, usize)> {
+        // Safety: the block is live while this uses it.
+        let form_word = unsafe { self.0.as_ref() }.form_word;
+        let text_length = usize::from(form_word as u8);
+        (text_length <= PackedText::MOST_BYTES).then_some(((form_word >> 8) as u8, text_length))
+    }
+
     /// The word an array has for the string as its key when it is one of
     /// at most 7 bytes ([`crate::key_texts::join_key_word`]); 0 for a
     /// longer one.
@@ -1103,9 +1122,9 @@ impl TextValue {
         // Safety: the block is live while this uses it.
         let text_head = unsafe { self.0.as_ref() };
         let first_bytes = u64::from(text_head.form_word >> 8) | text_head.next_word << 24;
-        // Past its last byte are those of a string it was written over.
-        let length_mask = (1 << (8 * text_length)) - 1;
-        join_key_word(first_bytes & length_mask, text_length)
+        // Those past its last one are 0, as in every short string.
+        debug_assert!(first_bytes >> (8 * text_length) == 0);
+        join_key_word(first_bytes, text_length)
     }
 
     /// The string of an array's key of at most 7 bytes, 0 past the last;

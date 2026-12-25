@@ -865,3 +865,85 @@ fn keep_variables_of_numbers() {
         ),
     );
 }
+
+/// `+=`, `-=`, `++` and `--` of one element, which are done in its place
+/// where it holds a whole number: not in an array something else uses, nor
+/// past the largest number, for another type, or with no such element.
+#[test]
+fn change_elements_in_place() {
+    check_answer(
+        "changed-elements",
+        &[(
+            "main.php",
+            r#"<?php
+function change_items($given_items, $turn_count) {
+    $number_key = 70; $text_key = 'text'; $added = 3;
+    for ($i = 0; $i < $turn_count; $i++) {
+        $given_items[$number_key] += $added; $given_items[70] -= 1; $given_items['name'] += $i;
+        $given_items[$text_key] -= $added; $given_items[$number_key]++; --$given_items['name'];
+        $given_items[1] += $given_items[1]; $given_items[$i % 2]--;
+    }
+    return $given_items;
+}
+$first_items = [5, 6, 70 => 7, 'name' => 8, 'text' => 9];
+$second_items = change_items($first_items, 4);
+foreach ($first_items as $first_key => $first_value) { echo $first_key, ':', $first_value, ' ', $second_items[$first_key], ' '; }
+echo "\n";
+$edge_items = ['most' => PHP_INT_MAX, 'least' => PHP_INT_MIN, 3 => 1.5, 4 => '12', 5 => null, 6 => true];
+for ($i = 0; $i < 2; $i++) {
+    $shared_items = $edge_items;
+    $edge_items['most'] += 1; $edge_items['least']--; $edge_items[3] += 2; $edge_items[4] += 2; $edge_items[5]++;
+    foreach ($edge_items as $edge_key => $edge_value) { echo $edge_key, '=', $edge_value, ' '; }
+    echo $shared_items['most'] === $edge_items['most'] ? 'same' : 'other', "\n";
+}
+for ($i = 0; $i < 3; $i++) { @$new_items[$i] += 2; @$new_items['k']++; $new_items[] = $i; }
+foreach ($new_items as $new_key => $new_value) { echo $new_key, ':', $new_value, ' '; }
+echo "\n";
+"#,
+        )],
+        (
+            0,
+            r#"0:5 3 1:6 91 70:7 19 name:8 10 text:9 -3 
+most=9.2233720368548E+18 least=-9.2233720368548E+18 3=3.5 4=14 5=1 6=1 other
+most=9.2233720368548E+18 least=-9.2233720368548E+18 3=5.5 4=16 5=2 6=1 same
+0:2 k:3 1:2 2:3 3:2 
+"#,
+            "",
+        ),
+    );
+}
+
+/// Strings read from an array into a variable that holds another string,
+/// the key itself or the very array, and short strings made from numbers
+/// of every length and both signs.
+#[test]
+fn read_strings_of_elements() {
+    check_answer(
+        "read-strings",
+        &[(
+            "main.php",
+            r#"<?php
+$name_items = ['short' => 'ab', 'long' => 'a string longer than most of them', 'next' => 'short', 'list' => [1, 2]];
+for ($i = 0; $i < 3; $i++) {
+    $found = $name_items['short']; $name_items['short'] .= 'c'; echo $found, ' ';
+    $found = $name_items['long']; echo $found, ' ';
+    $key = 'next'; $key = $name_items[$key]; $key = $name_items[$key]; echo $key, ' ';
+    $inner = $name_items; $inner = $inner['list']; $inner = $inner[1]; echo $inner, ' ';
+    $inner = $name_items; $inner = $inner['next']; echo $inner, isset($name_items['long']) ? ' set ' : ' unset ';
+    echo empty($name_items['short']) ? 'empty' : 'full', ' ', $name_items['none'] ?? 'none', "\n";
+}
+for ($i = -10001; $i < 100000; $i += 9973) { $key = 'n' . $i; $made[$key] = $i . '|' . -$i; echo $key, $made[$key], ' '; }
+echo "\n";
+"#,
+        )],
+        (
+            0,
+            r#"ab a string longer than most of them abc 2 short set full none
+abc a string longer than most of them abcc 2 short set full none
+abcc a string longer than most of them abccc 2 short set full none
+n-10001-10001|10001 n-28-28|28 n99459945|-9945 n1991819918|-19918 n2989129891|-29891 n3986439864|-39864 n4983749837|-49837 n5981059810|-59810 n6978369783|-69783 n7975679756|-79756 n8972989729|-89729 n9970299702|-99702 
+"#,
+            "",
+        ),
+    );
+}

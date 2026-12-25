@@ -37,7 +37,7 @@ thread_local! {
     static KEPT_FIRST_BLOCKS: [core::cell::Cell<*mut u8>; KEPT_BLOCK_COUNT] =
         const { [const { core::cell::Cell::new(core::ptr::null_mut()) }; KEPT_BLOCK_COUNT] };
     /// The last key a large table was found not to have.
-    static LAST_MISS: core::cell::Cell<LastMiss> = const { core::cell::Cell::new([0; 4]) };
+    static LAST_MISS: [core::cell::Cell<u64>; 4] = const { [const { core::cell::Cell::new(0) }; 4] };
     /// The strings of the short keys read last, as their blocks' addresses
     /// (`key_texts.rs`): lost with their thread as the blocks above are.
     static KEPT_KEYS: [core::cell::Cell<KeptKey>; KEPT_KEY_COUNT] =
@@ -58,18 +58,29 @@ pub fn write_kept_key(key_place: usize, kept_key: KeptKey) {
 /// The numbers of the last key a large table was found not to have.
 #[inline(always)]
 pub fn read_miss_numbers() -> LastMiss {
-    LAST_MISS.get()
+    LAST_MISS.with(|miss_numbers| {
+        [
+            miss_numbers[0].get(),
+            miss_numbers[1].get(),
+            miss_numbers[2].get(),
+            miss_numbers[3].get(),
+        ]
+    })
 }
 
 #[inline(always)]
 pub fn write_miss_numbers(miss_numbers: LastMiss) {
-    LAST_MISS.set(miss_numbers);
+    LAST_MISS.with(|kept_numbers| {
+        for (kept_number, miss_number) in kept_numbers.iter().zip(miss_numbers) {
+            kept_number.set(miss_number);
+        }
+    });
 }
 
 /// No table has the address 0.
 #[inline(always)]
 pub fn forget_last_miss() {
-    LAST_MISS.set([0; 4]);
+    LAST_MISS.with(|kept_numbers| kept_numbers[0].set(0));
 }
 
 /// The block kept at a place, which stays there.
