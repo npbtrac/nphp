@@ -16,8 +16,8 @@
 use super::JOINED_PART_COUNT;
 use super::{
     BlockCompiler, BytecodeProgram, CodeInstruction, CompiledValue, FrameLayout, InstructionPlace,
-    LevelJumps, PairOperation, ValueOperand, cast_constant, create_pair_place, create_place,
-    test_constant,
+    LevelJumps, PairOperation, SideRank, ValueOperand, cast_constant, create_pair_place,
+    create_place, test_constant, turn_sides,
 };
 use crate::direct_lexer::{DirectKind, DirectToken, DirectTokens, read_direct_tokens};
 use crate::scope_names::ScopeNames;
@@ -63,7 +63,7 @@ pub fn read_direct_program(
     )?;
     let variable_count = scope_names.count_names() as u32;
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
-    let unset_scope = find_unset_scope(&direct_tokens)?;
+    let mut unset_scope = find_unset_scope(&direct_tokens)?;
     block_compiler.unset_scope = unset_scope.clone();
     // Most tokens are a mark or a value of an instruction.
     let token_count = direct_tokens.token_items.len();
@@ -93,6 +93,8 @@ pub fn read_direct_program(
         function_items,
         ..
     } = direct_reader;
+    // The one way this reader knows is `.=`, noted when it is read.
+    unset_scope.changes_in_place = block_compiler.unset_scope.changes_in_place;
     let code_block = block_compiler.take_block(0, 0);
     let name_store_slot = Some(block_compiler.allocate_temporary());
     let function_count = function_items.len();
@@ -102,6 +104,7 @@ pub fn read_direct_program(
             file_name: code_name.to_string(),
             file_path: code_path.to_string(),
             canonical_path: real_path.to_string(),
+            is_strict: false,
             statement_list: Vec::new(),
             frame_function: None,
             declared_function_items: Vec::new(),
@@ -131,6 +134,8 @@ pub fn read_direct_program(
             argument_list_slot: None,
         }],
         function_block_items: vec![None; function_count],
+        few_block_items: vec![None; function_count],
+        skipped_block_items: vec![None; function_count],
         function_start_items: vec![false; function_count],
         text_items: block_compiler.text_items,
         constant_items: block_compiler.constant_items,
@@ -255,6 +260,9 @@ struct PendingValue {
     pending_kind: PendingKind,
     /// How many `!` are before it.
     negation_count: u32,
+    /// Whether it is what a call gives
+    /// ([`ScriptExpression::is_call_result`]), before any `!`.
+    is_call_result: bool,
     /// Where `@` before all that keeps what it changed.
     silence_slot: Option<u32>,
     /// The last line it reads or works on (0 for a value written in the
@@ -267,6 +275,7 @@ impl PendingValue {
         PendingValue {
             pending_kind,
             negation_count: 0,
+            is_call_result: false,
             silence_slot: None,
             expression_line,
         }
@@ -282,6 +291,13 @@ impl PendingValue {
         )
     }
 
+    fn create_called(pending_kind: PendingKind, line_number: u32) -> PendingValue {
+        PendingValue {
+            is_call_result: true,
+            ..PendingValue::create_pending(pending_kind, line_number)
+        }
+    }
+
     fn create_written(value_operand: ValueOperand) -> PendingValue {
         PendingValue::create_pending(PendingKind::WrittenValue(value_operand), 0)
     }
@@ -294,6 +310,19 @@ impl PendingValue {
                 &mut self.pending_kind
         {
             *read_kind = OffsetReadKind::ConditionTest;
+        }
+    }
+
+    /// What PHP takes it for, as a side of an operation.
+    fn find_side_rank(&self) -> SideRank {
+        if self.find_written().is_some() {
+            SideRank::WrittenValue
+        } else if self.find_variable().is_some() {
+            SideRank::PlainVariable
+        } else if self.is_call_result && self.negation_count == 0 {
+            SideRank::CallResult
+        } else {
+            SideRank::WorkedOut
         }
     }
 
@@ -996,6 +1025,9 @@ impl DirectReader<'_> {
                                 (Some(plain_value), _) => plain_value,
                                 (None, right_value) => self.finish_value(right_value?)?,
                             };
+                            if combine_operator == CombineOperator::JoinText {
+                                self.block_compiler.unset_scope.changes_in_place = true;
+                            }
                             self.block_compiler.emit_variable_combine(
                                 variable_slot,
                                 combine_operator,
@@ -1641,16 +1673,19 @@ impl DirectReader<'_> {
                             return None;
                         }
                     }
-                    let is_left_written = left_value.find_written().is_some();
+                    let left_rank = left_value.find_side_rank();
                     let left_compiled = self.finish_value(left_value)?;
                     if let Some(right_compiled) = self.take_plain_value() {
                         let line_number = self.find_last_line().max(operator_line);
-                        let is_right_written =
-                            !matches!(right_compiled.value_operand, ValueOperand::SlotValue(_));
+                        let right_rank = if right_compiled.read_line > 0 {
+                            SideRank::PlainVariable
+                        } else {
+                            SideRank::WrittenValue
+                        };
                         left_value = self.create_compiled_pair(
                             pair_operation,
-                            (left_compiled, is_left_written),
-                            (right_compiled, is_right_written),
+                            (left_compiled, left_rank),
+                            (right_compiled, right_rank),
                             (line_number, line_number.max(left_line)),
                         )?;
                         break;
@@ -1668,7 +1703,7 @@ impl DirectReader<'_> {
                     }
                     left_value = self.create_pair(
                         pair_operation,
-                        (left_compiled, is_left_written, left_line),
+                        (left_compiled, left_rank, left_line),
                         right_value,
                         line_number,
                     )?;
@@ -1684,17 +1719,17 @@ impl DirectReader<'_> {
     fn create_pair(
         &mut self,
         pair_operation: PairOperation,
-        (left_compiled, is_left_written, left_line): (CompiledValue, bool, u32),
+        (left_compiled, left_rank, left_line): (CompiledValue, SideRank, u32),
         right_value: PendingValue,
         line_number: u32,
     ) -> Option<PendingValue> {
-        let is_right_written = right_value.find_written().is_some();
+        let right_rank = right_value.find_side_rank();
         let expression_line = line_number.max(left_line).max(right_value.expression_line);
         let right_compiled = self.finish_value(right_value)?;
         self.create_compiled_pair(
             pair_operation,
-            (left_compiled, is_left_written),
-            (right_compiled, is_right_written),
+            (left_compiled, left_rank),
+            (right_compiled, right_rank),
             (line_number, expression_line),
         )
     }
@@ -1704,15 +1739,15 @@ impl DirectReader<'_> {
     fn create_compiled_pair(
         &mut self,
         pair_operation: PairOperation,
-        (left_compiled, is_left_written): (CompiledValue, bool),
-        (right_compiled, is_right_written): (CompiledValue, bool),
+        (left_compiled, left_rank): (CompiledValue, SideRank),
+        (right_compiled, right_rank): (CompiledValue, SideRank),
         (line_number, expression_line): (u32, u32),
     ) -> Option<PendingValue> {
         if !matches!(left_compiled.value_operand, ValueOperand::SlotValue(_))
             && !matches!(right_compiled.value_operand, ValueOperand::SlotValue(_))
         {
             // One of them may be what `($name = 5)` gives.
-            if !is_left_written || !is_right_written {
+            if left_rank != SideRank::WrittenValue || right_rank != SideRank::WrittenValue {
                 return None;
             }
             let folded_operand = self.block_compiler.fold_pair(
@@ -1724,6 +1759,11 @@ impl DirectReader<'_> {
             folded_value.expression_line = expression_line;
             return Some(folded_value);
         }
+        let (left_compiled, right_compiled) = turn_sides(
+            pair_operation,
+            (left_rank, right_rank),
+            (left_compiled, right_compiled),
+        );
         Some(PendingValue::create_pending(
             PendingKind::PairValue {
                 pair_operation,
@@ -1966,12 +2006,12 @@ impl DirectReader<'_> {
         let signed_value = self.read_unary(None)?;
         self.nesting_depth -= 1;
         let line_number = self.find_value_end_line().max(sign_line);
-        let is_written = signed_value.find_written().is_some();
+        let signed_rank = signed_value.find_side_rank();
         let signed_line = signed_value.expression_line;
         let signed_compiled = self.finish_value(signed_value)?;
         self.create_pair(
             PairOperation::ComputeArithmetic(arithmetic_operator),
-            (signed_compiled, is_written, signed_line),
+            (signed_compiled, signed_rank, signed_line),
             PendingValue::create_written(ValueOperand::ConstantValue(right_number)),
             line_number,
         )
@@ -2029,7 +2069,7 @@ impl DirectReader<'_> {
         let power_line = self.peek_token().line_number;
         self.skip_token();
         self.enter_nesting()?;
-        let is_written = base_value.find_written().is_some();
+        let base_rank = base_value.find_side_rank();
         let base_line = base_value.expression_line;
         let base_compiled = self.finish_value(base_value)?;
         let exponent_value = self.read_unary(None)?;
@@ -2037,7 +2077,7 @@ impl DirectReader<'_> {
         let line_number = self.find_value_end_line().max(power_line);
         self.create_pair(
             PairOperation::ComputeArithmetic(ArithmeticOperator::PowerOperator),
-            (base_compiled, is_written, base_line),
+            (base_compiled, base_rank, base_line),
             exponent_value,
             line_number,
         )
@@ -2298,7 +2338,7 @@ impl DirectReader<'_> {
             let path_value = self.read_expression(None)?;
             self.nesting_depth -= 1;
             let path_compiled = self.finish_value(path_value)?;
-            return Some(PendingValue::create_pending(
+            return Some(PendingValue::create_called(
                 PendingKind::LastInstruction(
                     CodeInstruction::IncludePath {
                         target_slot: 0,
@@ -2490,7 +2530,7 @@ impl DirectReader<'_> {
             }
         }
         self.expect_mark(mark!(")"))?;
-        Some(PendingValue::create_pending(
+        Some(PendingValue::create_called(
             PendingKind::LastInstruction(
                 CodeInstruction::CallFound {
                     target_slot: 0,
@@ -2517,7 +2557,7 @@ impl DirectReader<'_> {
             let checked_value = self.read_expression(None)?;
             let checked_compiled = self.finish_value(checked_value)?;
             self.expect_mark(mark!(")"))?;
-            return Some(PendingValue::create_pending(
+            return Some(PendingValue::create_called(
                 PendingKind::LastInstruction(
                     CodeInstruction::CheckFunction {
                         target_slot: 0,
@@ -2593,7 +2633,17 @@ impl DirectReader<'_> {
         }
         let own_number = find_word_number(word_kind)?;
         self.emit_copy((ValueOperand::ConstantValue(own_number), 0), callee_slot);
-        self.read_call_values(callee_slot, argument_count, line_number)
+        // PHP looks a name written there up with no call.
+        let is_written_check = word_kind == word!("defined")
+            && argument_count == 1
+            && matches!(
+                self.peek_token().token_kind,
+                DirectKind::SourceText | DirectKind::OwnedText | DirectKind::IntegerLiteral
+            )
+            && self.peek_next_token().is_mark(mark!(")"));
+        let mut called_value = self.read_call_values(callee_slot, argument_count, line_number)?;
+        called_value.is_call_result = !is_written_check;
+        Some(called_value)
     }
 
     /// At the `(` of `rand(<minimum>, <maximum>)`.
@@ -2622,7 +2672,7 @@ impl DirectReader<'_> {
         let maximum_value = self.read_expression(None)?;
         let maximum_compiled = self.finish_value(maximum_value)?;
         self.expect_mark(mark!(")"))?;
-        Some(PendingValue::create_pending(
+        Some(PendingValue::create_called(
             PendingKind::LastInstruction(
                 CodeInstruction::RandomInto {
                     target_slot: 0,

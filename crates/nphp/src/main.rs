@@ -21,6 +21,7 @@ mod native_compiler;
 mod eval_code_store;
 mod included_code;
 mod name_hasher;
+mod name_lists;
 #[allow(dead_code)]
 mod native_layout;
 mod path_store;
@@ -58,6 +59,7 @@ mod source_words;
 #[path = "../runtime/text_heap.rs"]
 mod text_heap;
 mod value_rules;
+mod value_types;
 mod whole_loops;
 mod x86_assembler;
 

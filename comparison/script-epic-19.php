@@ -3,7 +3,7 @@
 // default value, called with and without it, arguments given by name, to a
 // function found by its name too, default values worked out when the call
 // needs them, a function declared inside an if, and functions with a body
-// in each branch.
+// in each branch, most with types of parameters and of the returned value.
 // Every value comes from rand(), so no turn can use what another worked
 // out. Totals that must be the same are counted in two ways and printed in
 // pairs.
@@ -15,7 +15,7 @@ $named_check = 0;
 $scaled_total = 0;
 $scaled_check = 0;
 if (!function_exists('scale_number')) {
-    function scale_number($given_number, $scale_factor) {
+    function scale_number(int $given_number, int $scale_factor): int {
         return $given_number * $scale_factor;
     }
 }
@@ -23,11 +23,11 @@ $chosen_total = 0;
 $chosen_check = 0;
 $chosen_step = rand(1, 2);
 if ($chosen_step == 1) {
-    function step_number($given_number) { return $given_number + 1; }
-    function join_step($given_number) { return 'one ' . $given_number; }
+    function step_number(int $given_number): int { return $given_number + 1; }
+    function join_step(int $given_number): string { return 'one ' . $given_number; }
 } else {
-    function step_number($given_number) { return $given_number + 2; }
-    function join_step($given_number) { return 'two ' . $given_number; }
+    function step_number(int $given_number): int { return $given_number + 2; }
+    function join_step(int $given_number): string { return 'two ' . $given_number; }
 }
 $chosen_word = $chosen_step == 1 ? 'one ' : 'two ';
 $found_total = 0;
@@ -78,10 +78,10 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $worked_check += 2 * $worked_number + 5 + 2 * BASE_NUMBER + 8;
 }
 
-function add_step($some_number, $step_number = 3) {
+function add_step(int $some_number, int $step_number = 3): int {
     return $some_number + $step_number;
 }
-function join_label($label_number, $label_start = 'n', $label_end = '!') {
+function join_label(int $label_number, string $label_start = 'n', string $label_end = '!'): string {
     return $label_start . $label_number . $label_end;
 }
 function count_values($first_value = 1, $second_value = 2, $third_value = 3) {

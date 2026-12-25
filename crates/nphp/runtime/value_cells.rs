@@ -192,6 +192,33 @@ pub unsafe fn copy_cell(target_cell: *mut ValueCell, source_cell: *const ValueCe
     }
 }
 
+/// Puts a new string in a cell. 0, or the length of the message of why it
+/// fails.
+///
+/// # Safety
+/// `target_cell` is a cell of the program's memory, and `text_bytes` are
+/// not those of the string it holds.
+pub unsafe fn write_text(target_cell: *mut ValueCell, text_bytes: &[u8]) -> u64 {
+    // Safety: the block holds `text_bytes.len()` bytes.
+    unsafe {
+        let text_block = text_heap::allocate_text(find_heap_state(), text_bytes.len() as u64);
+        if text_block.is_null() {
+            return write_failure(crate::script_memory::find_text_failure());
+        }
+        core::ptr::copy_nonoverlapping(
+            text_bytes.as_ptr(),
+            text_heap::find_text_bytes(text_block),
+            text_bytes.len(),
+        );
+        release_value(target_cell);
+        (*target_cell) = ValueCell {
+            cell_payload: text_block as u64,
+            cell_tag: u64::from(TEXT_TAG),
+        };
+    }
+    0
+}
+
 /// A message the runtime writes: in a fixed buffer, then, when it is
 /// longer, in a block of the heap that grows (a name of a million bytes
 /// is printed whole, as PHP prints it).

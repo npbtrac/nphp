@@ -224,7 +224,7 @@ running", and the program does what the mark says.
 
 | Entry | Why it blocks | The way for it | State |
 |---|---|---|---|
-| `declare(strict_types=1)` | changes how built-in functions take their values | fixed when compiling: it is part of the file | waits for built-in functions |
+| `declare(strict_types=1)` | changes how functions, the script's and built-in ones, take their values and return them | fixed when compiling: it is part of the file; a call the compiler doesn't see hands its file's rule on (epic 19, #129, story 2: `strict_types.php`, `typed_function_test.rs`) | resolved |
 | `PHP_VERSION`, `PHP_OS`, `PHP_OS_FAMILY`, `PHP_INT_SIZE`, `PHP_SAPI`, `PHP_BINARY` | facts about the machine and the program | fixed when compiling: the version nphp copies and the machine it compiles for; `PHP_BINARY` read while running (the program's own path) | waits for settings |
 | `$_SERVER['argv']`, `$_SERVER['SCRIPT_FILENAME']` | the command line and the script's path | read while running | waits for request data |
 | the setting `precision`, which changes how every float is printed; `zend.assertions`, which decides whether `assert` runs at all | a setting that changes what code does | read while running; `zend.assertions` fixed when compiling, as PHP fixes it at start | waits for settings |
@@ -242,6 +242,6 @@ running", and the program does what the mark says.
 | 1 | `eval`; `include`, `include_once`, `require`, `require_once` with a worked-out path; both inside functions too, and both able to declare functions | stream wrappers, `include_path`, the OPcache functions |
 | 2 | the way is decided and described; nothing is built | every entry: they need built-in file functions and arrays |
 | 3 | `$$name`, `${...}`; `$name()`, `call_user_func`, `function_exists`, `is_callable`, `func_num_args`, `func_get_arg`; `define`, `defined`, `constant`, and a constant read by its name | the entries that need arrays, `global`, and everything about classes (arguments given by name: resolved by epic 19, story 1) |
-| 4, 6, 8 | nothing | every entry |
+| 4, 6, 8 | nothing | every entry (`declare(strict_types=1)`: resolved by epic 19, story 2) |
 | 7 | `eval`, `include`, `$$name`: only the function that uses one falls back | every other entry |
 | 5 | `__FILE__`, `__DIR__`, `__LINE__` | every other entry |
