@@ -10058,10 +10058,7 @@ impl<'run> ScriptInterpreter<'run> {
                     // As the long way: a parameter's value now, or one
                     // past them, kept at the frame's end.
                     let argument_value = if argument_position < parameter_count {
-                        match &self.slot_cells[argument_position as usize] {
-                            ScriptValue::NoValue => ScriptValue::NullValue,
-                            parameter_value => parameter_value.clone(),
-                        }
+                        self.copy_parameter(argument_position)?
                     } else {
                         self.slot_cells[(frame_layout.slot_count + argument_position
                             - parameter_count) as usize]
@@ -11471,11 +11468,7 @@ impl<'run> ScriptInterpreter<'run> {
                 // A parameter gives its value now; a value past them is
                 // kept at the frame's end.
                 let argument_value = if argument_position < parameter_count {
-                    match &self.slot_cells[argument_position as usize] {
-                        // The function took its value away.
-                        ScriptValue::NoValue => ScriptValue::NullValue,
-                        parameter_value => parameter_value.clone(),
-                    }
+                    self.copy_parameter(argument_position as u32)?
                 } else {
                     self.slot_cells[(u64::from(frame_layout.slot_count) + argument_position
                         - parameter_count) as usize]
@@ -14783,6 +14776,19 @@ impl<'run> ScriptInterpreter<'run> {
         Ok((function_number, argument_values))
     }
 
+    /// The value a parameter has now: `null` when the function took it
+    /// away, and its reference's when the function uses it with `&`.
+    #[inline(always)]
+    fn copy_parameter(&self, parameter_slot: u32) -> Result<ScriptValue, InstructionFailure> {
+        Ok(match &self.slot_cells[parameter_slot as usize] {
+            ScriptValue::NoValue => ScriptValue::NullValue,
+            ScriptValue::SharedValue(shared_value) => {
+                read_item(shared_value.find_value()).ok_or_else(create_text_failure)?
+            }
+            parameter_value => parameter_value.clone(),
+        })
+    }
+
     /// `func_get_args()`, or `...$rest` of a function's parameters: a list
     /// of the values of the call that runs, from `first_position` on.
     fn list_arguments(
@@ -14824,6 +14830,7 @@ impl<'run> ScriptInterpreter<'run> {
             match &self.slot_cells[value_slot as usize] {
                 // The function took its value away.
                 ScriptValue::NoValue => ItemValue::NULL_VALUE,
+                ScriptValue::SharedValue(shared_value) => shared_value.find_value().clone(),
                 slot_value => create_item(slot_value.clone()).unwrap_or_else(|| {
                     is_short = true;
                     ItemValue::NULL_VALUE
@@ -17566,11 +17573,17 @@ impl<'run> ScriptInterpreter<'run> {
                     .position(|argument_value| matches!(argument_value, ScriptValue::NoValue));
                 argument_values.truncate(given_count.unwrap_or(argument_values.len()));
             }
-            // A parameter the function took the value of away.
             for argument_value in &mut argument_values {
-                if matches!(argument_value, ScriptValue::NoValue) {
-                    *argument_value = ScriptValue::NullValue;
-                }
+                let shown_value = match argument_value {
+                    // A parameter the function took the value of away.
+                    ScriptValue::NoValue => ScriptValue::NullValue,
+                    // One it uses with `&`.
+                    ScriptValue::SharedValue(shared_value) => {
+                        read_item(shared_value.find_value()).unwrap_or(ScriptValue::NullValue)
+                    }
+                    _ => continue,
+                };
+                *argument_value = shown_value;
             }
             // A function that keeps its call's values shows them all.
             if let Some(count_slot) = frame_layout.argument_list_slot
@@ -19925,7 +19938,13 @@ fn view_value(script_value: &ScriptValue) -> Option<ValueView<'_>> {
         ScriptValue::FloatNumber(float_value) => ValueView::FloatNumber(*float_value),
         ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
         ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
-        ScriptValue::SharedValue(shared_value) => shared_value.find_value().view_value(),
+        // Variables used with `&` have steps of their own
+        // (`shared_variables.rs`), so the many steps that look at a value
+        // here carry nothing for a reference.
+        ScriptValue::SharedValue(_) => {
+            debug_assert!(false, "a step met a reference");
+            return None;
+        }
     })
 }
 
@@ -22662,7 +22681,7 @@ fn find_kind_bit(script_value: &ScriptValue) -> u8 {
         ScriptValue::FloatNumber(_) => 1 << 3,
         ScriptValue::TextString(_) => 1 << 4,
         ScriptValue::ArrayItems(_) => 1 << 5,
-        ScriptValue::SharedValue(shared_value) => match shared_value.find_value().view_value() {
+        ScriptValue::SharedValue(shared_value) => match shared_value.view_value() {
             ValueView::NullValue => NULL_KIND_BIT,
             ValueView::BooleanValue(_) => 1 << 1,
             ValueView::IntegerNumber(_) => 1 << 2,

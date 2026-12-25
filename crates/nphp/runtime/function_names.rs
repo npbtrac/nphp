@@ -52,7 +52,7 @@ use crate::program_settings::{
 };
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
-    FATAL_KIND, UserCall, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_stop_kind,
+    FATAL_KIND, UserCall, ValueCell, allocate_uncounted, append_call_frame, copy_cell, find_heap_state, find_held_cell, find_stop_kind,
     keep_message, keep_message_bytes, keep_notices, read_tag, release_uncounted, release_value, view_cell, write_exit_call,
     write_failure, write_stop,
 };
@@ -2072,7 +2072,7 @@ pub unsafe extern "C" fn nphp_read_argument_at(
     // A parameter gives its value now; a value past them is in the list.
     let source_cell = if argument_position < parameter_count {
         // Safety: check_argument_position gives a position below the call's count, and here below the parameters, so a cell of the frame.
-        unsafe { frame_cells.add(argument_position as usize) }
+        unsafe { find_held_cell(frame_cells.add(argument_position as usize)) }
     } else {
         // Safety: a position past the parameters and below the count means
         // the call kept its extra values in the list, `count - parameters`
@@ -2132,7 +2132,7 @@ pub unsafe extern "C" fn nphp_list_arguments(
         let value_list = ArrayValue::create_list(value_count as usize, |place_index| {
             let argument_position = first_position + place_index as u64;
             let source_cell = if argument_position < parameter_count {
-                frame_cells.add(argument_position as usize)
+                find_held_cell(frame_cells.add(argument_position as usize))
             } else {
                 extra_cells.add((argument_position - parameter_count) as usize)
             };

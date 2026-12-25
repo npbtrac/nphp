@@ -5,6 +5,7 @@
 use core::ptr::NonNull;
 
 use crate::array_items::{ItemValue, allocate_bytes, release_bytes};
+use crate::value_rules::ValueView;
 
 /// A reference's block: 24 bytes.
 #[repr(C)]
@@ -40,6 +41,14 @@ impl ReferenceValue {
     pub fn find_value(&self) -> &ItemValue {
         // Safety: the block is live while this uses it.
         unsafe { &self.0.as_ref().held_value }
+    }
+
+    /// Its value, to look at. Apart: every place that looks at a value of
+    /// any kind would carry a second look otherwise.
+    #[cold]
+    #[inline(never)]
+    pub fn view_value(&self) -> ValueView<'_> {
+        self.find_value().view_value()
     }
 
     /// Gives the value a new one, and the old one back.
@@ -115,8 +124,11 @@ impl ReferenceValue {
     }
 }
 
+// Apart, both: a value of any kind is copied and let go of in many
+// places, and few are references.
 impl Clone for ReferenceValue {
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn clone(&self) -> ReferenceValue {
         // Safety: the block is live. The count can't pass its limit: that
         // takes more places than a script's memory has room for.
@@ -126,7 +138,8 @@ impl Clone for ReferenceValue {
 }
 
 impl Drop for ReferenceValue {
-    #[inline(always)]
+    #[cold]
+    #[inline(never)]
     fn drop(&mut self) {
         // Safety: the block is live until its last use ends.
         unsafe {

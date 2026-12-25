@@ -73,7 +73,7 @@ impl ScriptValue {
             ScriptValue::FloatNumber(float_value) => ValueView::FloatNumber(*float_value),
             ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
             ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
-            ScriptValue::SharedValue(shared_value) => shared_value.find_value().view_value(),
+            ScriptValue::SharedValue(shared_value) => shared_value.view_value(),
         }
     }
 

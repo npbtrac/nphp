@@ -144,3 +144,35 @@ fn work_beside_other_scopes() {
         assert_eq!(run_answer.exit_code, Some(0), "{test_name}");
     }
 }
+
+/// An error's stack trace shows the values the parameters have now, those
+/// used with `&` too.
+#[test]
+fn show_values_in_traces() {
+    let run_answer = run_both_modes(
+        "traces",
+        &[(
+            "main.php",
+            "<?php
+function f($p, $q) { $r = &$p; $r = [1, 2]; $s = &$q; unset($q); return $p + 1; }
+function g($n) { $m = &$n; $m = 1.5; return f($n, 'x'); }
+echo g(7);
+",
+        )],
+    );
+    assert_eq!(
+        run_answer.exit_code,
+        Some(FAILURE_EXIT_CODE),
+        "{run_answer:?}"
+    );
+    for shown_text in [
+        "Uncaught TypeError: Unsupported operand types: array + int",
+        "main.php(3): f(Array, NULL)\n",
+        "main.php(4): g(1.5)\n",
+    ] {
+        assert!(
+            run_answer.output_text.contains(shown_text),
+            "{run_answer:?}"
+        );
+    }
+}
