@@ -572,7 +572,7 @@ fn carry_the_piece_only_when_needed() {
     }
     let _ = std::fs::remove_dir_all(&test_folder);
     // The constant data of the piece and its code have a header each.
-    assert_eq!(header_counts, [3, 5]);
+    assert_eq!(header_counts, [5, 7]);
 }
 
 /// Compiled programs keep the functions the last 8 calls by name found:

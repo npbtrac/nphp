@@ -69,12 +69,11 @@ fn main() {
     }
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
     let mut symbol_text = String::from("// Written by build.rs.\n");
-    for (piece_name, piece_address, module_names, is_in_parts) in [
+    for (piece_name, piece_address, module_names) in [
         (
             "native_runtime",
             native_layout::RUNTIME_ADDRESS,
             &["site_places", "stop_reports"][..],
-            false,
         ),
         (
             "names_runtime",
@@ -85,23 +84,20 @@ fn main() {
                 "named_arguments",
                 "constant_names",
             ][..],
-            true,
         ),
         (
             "types_runtime",
             native_layout::TYPES_RUNTIME_ADDRESS,
             &["type_checks"][..],
-            true,
         ),
         (
             "eval_runtime",
             native_layout::EVAL_RUNTIME_ADDRESS,
             &["eval_glue"][..],
-            true,
         ),
     ] {
         build_runtime_piece(
-            (piece_name, piece_address, module_names, is_in_parts),
+            (piece_name, piece_address, module_names),
             &output_folder,
             &mut symbol_text,
         );
@@ -113,16 +109,25 @@ fn main() {
 /// Builds one piece of the runtime, `runtime/<piece_name>.rs` (whose
 /// routines are in it and in `runtime/<module_name>.rs` for each of
 /// `module_names`), linked at `piece_address`, into `<piece_name>.bin`;
-/// adds its routines' addresses to `symbol_text`, and for one in parts
-/// (`is_in_parts`) where its constant data ends and its code starts.
+/// adds its routines' addresses to `symbol_text`, and where its constant data
+/// ends and its code starts.
 fn build_runtime_piece(
-    (piece_name, piece_address, module_names, is_in_parts): (&str, u64, &[&str], bool),
+    (piece_name, piece_address, module_names): (&str, u64, &[&str]),
     output_folder: &Path,
     symbol_text: &mut String,
 ) {
     let rust_compiler = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let library_path = output_folder.join(format!("lib{piece_name}.a"));
     let borrows_lists = piece_name == "eval_runtime";
+    let used_text =
+        std::fs::read_to_string("used_runtime_functions.txt").expect("used_runtime_functions.txt");
+    // The compiler makes the functions no measured script runs small, not
+    // fast: a third of the code of the piece for `eval` is theirs.
+    let size_path = output_folder.join(format!("{piece_name}_small.csv"));
+    let size_lines: String = list_used_functions(split_used_text(&used_text).1)
+        .map(|symbol_name| format!("{symbol_name},minsize\n"))
+        .collect();
+    std::fs::write(&size_path, size_lines).expect("OUT_DIR is writable");
     run_tool(
         Command::new(&rust_compiler)
             .args(["--edition", "2024", "--crate-type", "staticlib"])
@@ -144,6 +149,11 @@ fn build_runtime_piece(
                 "-C",
                 "debuginfo=0",
             ])
+            .arg("-C")
+            .arg(format!(
+                "llvm-args=-forceattrs-csv-path={}",
+                size_path.display()
+            ))
             .arg(format!("runtime/{piece_name}.rs"))
             .arg("-o")
             .arg(&library_path),
@@ -152,12 +162,10 @@ fn build_runtime_piece(
         .chain(module_names.iter().copied())
         .flat_map(|source_name| list_exported_names(&format!("runtime/{source_name}.rs")))
         .collect();
-    let used_text =
-        std::fs::read_to_string("used_runtime_functions.txt").expect("used_runtime_functions.txt");
     let script_path = output_folder.join(format!("{piece_name}.ld"));
     std::fs::write(
         &script_path,
-        create_linker_script(&exported_names[0], piece_address, &used_text, is_in_parts),
+        create_linker_script(&exported_names[0], piece_address, &used_text),
     )
     .expect("OUT_DIR is writable");
     let linked_path = output_folder.join(format!("{piece_name}.elf"));
@@ -203,15 +211,13 @@ fn build_runtime_piece(
             .arg(&image_path),
     );
     add_symbol_lines(&linked_path, &exported_names, "ADDRESS", symbol_text);
-    if is_in_parts {
-        let part_names = [VALUES_END_NAME, CODE_START_NAME].map(String::from);
-        add_symbol_lines(
-            &linked_path,
-            &part_names,
-            &piece_name.to_uppercase(),
-            symbol_text,
-        );
-    }
+    let part_names = [VALUES_END_NAME, CODE_START_NAME].map(String::from);
+    add_symbol_lines(
+        &linked_path,
+        &part_names,
+        &piece_name.to_uppercase(),
+        symbol_text,
+    );
 }
 
 /// The lists of PHP's names the piece for names has (`src/name_lists.rs`).
@@ -227,10 +233,9 @@ const VALUES_END_NAME: &str = "nphp_values_end";
 const CODE_START_NAME: &str = "nphp_code_start";
 
 /// Everything at `piece_address`, in one piece: the constant data, then
-/// the code. In a piece `is_in_parts` a program maps them apart, and can't
-/// run the constant data. The runtime has no data it writes (its
-/// state is in the program's memory): a section that would need some
-/// stops the link.
+/// the code. A program maps them apart, and can't run the constant data.
+/// The runtime has no data it writes (its state is in the program's
+/// memory): a section that would need some stops the link.
 ///
 /// The functions of `used_text` (`used_runtime_functions.txt`) come first
 /// in the code, right after the constant data, so that a program touches
@@ -243,15 +248,9 @@ const CODE_START_NAME: &str = "nphp_code_start";
 /// `string-joins` took 1% more).
 ///
 /// The functions the list has after its line `# rare`, which no measured
-/// script runs, come after those, with those no script of comparison/
-/// runs: 0.8 of the 1.6 MiB of the piece for `eval`.
-fn create_linker_script(
-    entry_name: &str,
-    piece_address: u64,
-    used_text: &str,
-    is_in_parts: bool,
-) -> String {
-    let (measured_text, rare_text) = used_text.split_once("\n# rare").unwrap_or((used_text, ""));
+/// script runs, come after those, close together.
+fn create_linker_script(entry_name: &str, piece_address: u64, used_text: &str) -> String {
+    let (measured_text, rare_text) = split_used_text(used_text);
     let list_sections = |list_text: &str| -> String {
         list_used_functions(list_text)
             // One marked cold is in a section of another name.
@@ -259,11 +258,7 @@ fn create_linker_script(
             .collect()
     };
     let used_sections = list_sections(measured_text);
-    // The end of the mark's own line isn't a name.
-    let rare_sections = list_sections(rare_text.split_once('\n').map_or("", |(_, rest)| rest));
-    // In the piece every program carries, the rare functions take less room:
-    // two of them may share a 64-byte line.
-    let rare_alignment = if is_in_parts { 64 } else { 32 };
+    let rare_sections = list_sections(rare_text);
     let used_values: String = list_used_functions(used_text)
         .map(|symbol_name| format!("*(.rodata.{symbol_name}) "))
         .collect();
@@ -276,11 +271,22 @@ SECTIONS {{
   . = ALIGN(4096);
   {CODE_START_NAME} = .;
   .used_text : SUBALIGN(64) {{ {used_sections}}}
-  .rare_text ALIGN(64) : SUBALIGN({rare_alignment}) {{ {rare_sections}}}
+  .rare_text ALIGN(64) : SUBALIGN(16) {{ {rare_sections}}}
   .text : {{ *(.text .text.*) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
 "
+    )
+}
+
+/// `used_runtime_functions.txt` in its two parts: the functions measured
+/// scripts run, and after its line `# rare` the others.
+fn split_used_text(used_text: &str) -> (&str, &str) {
+    let (measured_text, rare_text) = used_text.split_once("\n# rare").unwrap_or((used_text, ""));
+    // The end of the mark's own line isn't a name.
+    (
+        measured_text,
+        rare_text.split_once('\n').map_or("", |(_, rest)| rest),
     )
 }
 

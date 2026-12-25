@@ -106,29 +106,30 @@ use native_runtime_symbols::{
     NPHP_CALL_SET_SETTING_ADDRESS, NPHP_CALL_TRIGGER_ERROR_ADDRESS, NPHP_CAST_VALUE_ADDRESS,
     NPHP_CHANGE_PATH_ADDRESS, NPHP_CHECK_JOINED_NAME_ADDRESS, NPHP_CHECK_NAME_ADDRESS,
     NPHP_CHECK_OFFSET_ADDRESS, NPHP_CHECK_TYPE_ADDRESS, NPHP_CODE_START_EVAL_RUNTIME,
-    NPHP_CODE_START_NAMES_RUNTIME, NPHP_CODE_START_TYPES_RUNTIME, NPHP_COMPARE_NUMBER_JOIN_ADDRESS,
-    NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS, NPHP_COMPARE_WITH_ADDRESS,
-    NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS, NPHP_DECLARE_FUNCTION_ADDRESS,
-    NPHP_EMPTY_LIST_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS,
-    NPHP_FIND_JOINED_ITEM_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
-    NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS,
-    NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS,
-    NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
-    NPHP_LIST_ARGUMENTS_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
-    NPHP_MARK_USER_CALL_ADDRESS, NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS,
-    NPHP_PLACE_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
-    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS,
-    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
-    NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS,
-    NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS,
-    NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
-    NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS,
-    NPHP_REPLACE_TEXT_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS,
-    NPHP_SPREAD_ARRAY_ADDRESS, NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
-    NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
-    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS, NPHP_VALUES_END_EVAL_RUNTIME,
-    NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS,
+    NPHP_CODE_START_NAMES_RUNTIME, NPHP_CODE_START_NATIVE_RUNTIME, NPHP_CODE_START_TYPES_RUNTIME,
+    NPHP_COMPARE_NUMBER_JOIN_ADDRESS, NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS,
+    NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS,
+    NPHP_DECLARE_FUNCTION_ADDRESS, NPHP_EMPTY_LIST_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
+    NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_JOINED_ITEM_ADDRESS,
+    NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_FIND_TEXT_ITEM_ADDRESS,
+    NPHP_FIND_WRITTEN_ITEM_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS,
+    NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS,
+    NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_LIST_ARGUMENTS_ADDRESS,
+    NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_MARK_USER_CALL_ADDRESS,
+    NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS,
+    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
+    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
+    NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
+    NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS,
+    NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS,
+    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS,
+    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
+    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
+    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS,
+    NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
+    NPHP_USE_POINTER_ADDRESS, NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME,
+    NPHP_VALUES_END_NATIVE_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS,
     NPHP_WALK_TURNS_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
     NPHP_WRITE_CHANGED_COPY_ADDRESS, NPHP_WRITE_CHANGED_NUMBER_ADDRESS,
     NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
@@ -724,10 +725,12 @@ const MAX_CODE_SIZE: u64 = CODE_END_ADDRESS - CODE_ADDRESS;
 
 const ELF_HEADER_SIZE: u32 = 64;
 const PROGRAM_HEADER_SIZE: u32 = 56;
-/// The program headers: the runtime, code and constant data; the
-/// memory; the stack; then the two parts of each piece of the runtime the
-/// program uses.
-const MAX_PROGRAM_HEADERS: u32 = 3 + 2 * RUNTIME_PIECE_COUNT as u32;
+/// The program headers: the runtime's constant data; its code and the
+/// program's; the program's constant data; the memory; the stack; then the
+/// two parts of each piece of the runtime the program uses.
+const MAX_PROGRAM_HEADERS: u32 = 5 + 2 * RUNTIME_PIECE_COUNT as u32;
+/// The unit in which a program's parts are mapped.
+const PAGE_SIZE: u64 = 0x1000;
 /// The pieces of the runtime that only some programs carry: for names,
 /// for types and for `eval`.
 const RUNTIME_PIECE_COUNT: usize = 3;
@@ -1015,8 +1018,6 @@ pub fn compile_native_program(
         trace_link_offset,
         ..
     } = native_compiler;
-    // The constant data starts on 16 bytes, for its records.
-    let code_size = (code_assembler.find_code_size() as u64).next_multiple_of(16);
     // The table of call places, sorted by return address once they are
     // known.
     while constant_bytes.len() % 8 != 0 {
@@ -1026,6 +1027,11 @@ pub fn compile_native_program(
     constant_bytes.extend_from_slice(&(trace_entry_items.len() as u64).to_le_bytes());
     constant_bytes.resize(trace_table_offset + 8 + 24 * trace_entry_items.len(), 0);
     let code_file_offset = find_code_file_offset();
+    // The constant data starts on a page, so that it is mapped apart from
+    // the code.
+    let code_size = (code_file_offset + code_assembler.find_code_size() as u64)
+        .next_multiple_of(PAGE_SIZE)
+        - code_file_offset;
     let file_size = code_file_offset + code_size + constant_bytes.len() as u64;
     if file_size > MAX_CODE_SIZE {
         return Err(create_size_error(script_program));
@@ -10964,10 +10970,12 @@ fn find_tag_field(slot_base: u32, slot_index: u32) -> u32 {
     find_cell_field(slot_base, slot_index) + CELL_TAG_OFFSET
 }
 
-/// The ELF file: its header, three program headers (the runtime, code
-/// and constant data, read and run; the memory, read and write, all
-/// zeros; a stack that can't run code) and two for each piece of the
-/// runtime it uses, the runtime, the code, the constant data, the pieces.
+/// The ELF file: its header, five program headers (this header with the
+/// runtime's constant data, only read; the runtime's code and the
+/// program's, read and run; the program's constant data, only read; the
+/// memory, read and write, all zeros; a stack that can't run code) and two
+/// for each piece of the runtime it uses, the runtime, the code, the
+/// constant data, the pieces.
 fn write_elf_file(
     code_bytes: &[u8],
     constant_bytes: &[u8],
@@ -11021,7 +11029,7 @@ fn write_elf_file(
         },
     )
     .map(|(piece_bytes, piece_address, segment_flags)| {
-        let start_offset = piece_file_offset.next_multiple_of(0x1000);
+        let start_offset = piece_file_offset.next_multiple_of(PAGE_SIZE);
         piece_file_offset = start_offset + piece_bytes.len() as u64;
         (start_offset, piece_bytes, piece_address, segment_flags)
     })
@@ -11056,17 +11064,25 @@ fn write_elf_file(
         file_bytes.extend_from_slice(&segment_address.to_le_bytes()); // p_paddr
         file_bytes.extend_from_slice(&file_length.to_le_bytes());
         file_bytes.extend_from_slice(&memory_length.to_le_bytes());
-        file_bytes.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align
+        file_bytes.extend_from_slice(&PAGE_SIZE.to_le_bytes()); // p_align
     };
     const LOAD_SEGMENT: u32 = 1;
     const STACK_SEGMENT: u32 = 0x6474_E551;
-    write_program_header(
-        LOAD_SEGMENT,
-        READ_FLAG | RUN_FLAG,
-        (0, CODE_ADDRESS),
-        file_size,
-        file_size,
-    );
+    let runtime_code_offset = NPHP_CODE_START_NATIVE_RUNTIME - CODE_ADDRESS;
+    let constant_offset = code_file_offset + code_bytes.len() as u64;
+    for (segment_flags, start_offset, end_offset) in [
+        (READ_FLAG, 0, NPHP_VALUES_END_NATIVE_RUNTIME - CODE_ADDRESS),
+        (READ_FLAG | RUN_FLAG, runtime_code_offset, constant_offset),
+        (READ_FLAG, constant_offset, file_size),
+    ] {
+        write_program_header(
+            LOAD_SEGMENT,
+            segment_flags,
+            (start_offset, CODE_ADDRESS + start_offset),
+            end_offset - start_offset,
+            end_offset - start_offset,
+        );
+    }
     write_program_header(
         LOAD_SEGMENT,
         READ_FLAG | WRITE_FLAG,
