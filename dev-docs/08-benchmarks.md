@@ -1906,6 +1906,91 @@ The small parts, the same way (the peak, not the array's own):
   low bits and, for a list, the room PHP has for it (story 3's) in
   the six bits above them, where story 3 had it from the second bit.
 
+**After the second merge with `main`** (story 5 of epic 18, which
+came while the first run of CI was looked into): `main` as it is now
+(`d2e9ae11`) against the merged build with the change to the heap
+above, the build's profile written again, 10 rounds in turn, the
+middle run. Time (% of PHP's), then the array's own memory (% of PHP's
+own); bold misses a goal.
+
+| Part | PHP | Interpreter, `main` | Interpreter, merged | Compiled, `main` | Compiled, merged |
+|---|---|---|---|---|---|
+| `key-checks-10000.php` | 353 ms, 1,474 KiB | 576 ms (163.2%), 3,472 KiB (236%) | 361 ms (**102.1%**), 1,308 KiB (89%) | 393 ms (111.1%), 3,348 KiB (227%) | 236 ms (**66.7%**), 1,148 KiB (78%) |
+| `key-checks-100000.php` | 644 ms, 9,048 KiB | 1,061 ms (164.7%), 23,824 KiB (263%) | 623 ms (**96.6%**), 8,220 KiB (91%) | 827 ms (128.4%), 21,288 KiB (235%) | 486 ms (**75.4%**), 8,700 KiB (96%) |
+| `list-items.php` | 155 ms, 17,236 KiB | 97.9 ms (63.3%), 16,092 KiB (93%) | 95.6 ms (**61.8%**), 16,028 KiB (93%) | 43.0 ms (27.8%), 16,828 KiB (98%) | 42.0 ms (**27.2%**), 15,860 KiB (92%) |
+| `nested-arrays-10000.php` | 481 ms, 14,334 KiB | 310 ms (64.3%), 10,972 KiB (77%) | 309 ms (**64.1%**), 11,036 KiB (77%) | 216 ms (44.8%), 10,820 KiB (75%) | 217 ms (**45.0%**), 11,106 KiB (77%) |
+| `nested-arrays-100000.php` | 653 ms, 88,504 KiB | 491 ms (75.2%), 58,204 KiB (66%) | 466 ms (**71.3%**), 58,396 KiB (66%) | 448 ms (68.6%), 94,006 KiB (106%) | 432 ms (**66.2%**), 61,866 KiB (70%) |
+| `number-keys-10000.php` | 163 ms, 1,206 KiB | 117 ms (71.7%), 1,116 KiB (93%) | 114 ms (**70.1%**), 1,052 KiB (87%) | 65.8 ms (40.3%), 1,192 KiB (99%) | 63.1 ms (**38.7%**), 692 KiB (57%) |
+| `number-keys-100000.php` | 252 ms, 7,004 KiB | 232 ms (91.8%), 4,828 KiB (69%) | 214 ms (**85.0%**), 4,764 KiB (68%) | 144 ms (57.0%), 5,516 KiB (79%) | 132 ms (**52.5%**), 4,428 KiB (63%) |
+| `text-keys-10000.php` | 324 ms, 1,512 KiB | 166 ms (51.4%), 2,140 KiB (142%) | 152 ms (46.9%), 1,692 KiB (**112%**) | 106 ms (32.6%), 2,128 KiB (141%) | 83.6 ms (**25.8%**), 1,384 KiB (92%) |
+| `text-keys-100000.php` | 461 ms, 11,288 KiB | 407 ms (88.2%), 14,300 KiB (127%) | 356 ms (**77.2%**), 11,036 KiB (98%) | 241 ms (52.2%), 14,888 KiB (132%) | 224 ms (**48.6%**), 11,456 KiB (**101%**) |
+
+- As after the first merge: every table of strings holds less than
+  on `main` (78% to 112% of PHP's own where `main` has 127% to 263%),
+  the parts of `isset`, `empty`, `??` and `unset` take 37% to 41%
+  less time, those of string keys 7% to 21% less, and only the
+  interpreted `text-keys-10000.php` is below its time goal (the
+  compiled one is at 25.8% against 25%).
+- Two cells are over PHP's own memory. The compiled
+  `text-keys-100000.php` holds 168 KiB more than PHP (101%). The
+  interpreted `text-keys-10000.php` shows 112% (1,692 against 1,512
+  KiB), where its whole peak is 3,368 KiB against 4,164 KiB on `main`:
+  an empty script holds 348 KiB less than on `main` here (1,676
+  against 2,024 KiB), and what a loop's code holds above the empty
+  script is counted as the array's, as said above. The array alone,
+  by 100 keys against 10,000, was not measured again for this build.
+
+The small parts, with story 5's three (the peak, not the array's own):
+
+| Part | PHP | Interpreter, `main` | Interpreter, merged | Compiled, `main` | Compiled, merged |
+|---|---|---|---|---|---|
+| `array-copies.php` | 250 ms, 17,048 KiB | 88.5 ms (35.4%), 2,576 KiB | 87.3 ms (34.9%), 2,228 KiB | 49.2 ms (19.7%), 292 KiB | 48.7 ms (19.5%), 296 KiB |
+| `array-literals.php` | 402 ms, 16,996 KiB | 157 ms (39.0%), 2,628 KiB | 150 ms (37.3%), 2,216 KiB | 53.3 ms (13.3%), 232 KiB | 50.9 ms (12.7%), 236 KiB |
+| `array-pointers.php` | 293 ms, 17,020 KiB | 105 ms (35.9%), 2,628 KiB | 102 ms (34.8%), 2,344 KiB | 37.6 ms (12.8%), 292 KiB | 37.9 ms (12.9%), 232 KiB |
+| `arrays-apart.php` | 501 ms, 17,062 KiB | 164 ms (32.8%), 2,712 KiB | 160 ms (32.0%), 2,300 KiB | 67.1 ms (13.4%), 236 KiB | 61.6 ms (12.3%), 240 KiB |
+| `array-spreads.php` | 418 ms, 16,938 KiB | 134 ms (32.1%), 2,444 KiB | 133 ms (31.9%), 2,096 KiB | 47.1 ms (11.3%), 228 KiB | 45.9 ms (11.0%), 232 KiB |
+| `foreach-lists.php` | 47 ms, 16,946 KiB | 21.9 ms (46.7%), 2,566 KiB | 21.4 ms (45.5%), 2,216 KiB | 10.3 ms (22.0%), 224 KiB | 11.6 ms (24.7%), 228 KiB |
+| `foreach-tables.php` | 229 ms, 16,988 KiB | 100 ms (43.7%), 2,560 KiB | 95.1 ms (41.6%), 2,276 KiB | 47.7 ms (20.9%), 216 KiB | 47.7 ms (20.8%), 220 KiB |
+| `item-counts.php` | 145 ms, 17,008 KiB | 59.8 ms (41.3%), 2,436 KiB | 60.1 ms (41.6%), 2,152 KiB | 25.0 ms (17.3%), 408 KiB | 25.1 ms (17.3%), 412 KiB |
+| `key-checks.php` | 203 ms, 16,982 KiB | 101 ms (49.5%), 2,560 KiB | 95.9 ms (47.1%), 2,148 KiB | 40.1 ms (19.7%), 216 KiB | 39.4 ms (19.4%), 220 KiB |
+| `list-items.php` | 293 ms, 17,014 KiB | 70.8 ms (24.1%), 2,428 KiB | 64.3 ms (21.9%), 2,080 KiB | 38.1 ms (13.0%), 280 KiB | 35.4 ms (12.1%), 284 KiB |
+| `nested-arrays.php` | 326 ms, 17,004 KiB | 136 ms (41.6%), 2,508 KiB | 137 ms (42.0%), 2,224 KiB | 63.2 ms (19.4%), 228 KiB | 65.3 ms (20.0%), 232 KiB |
+| `rest-arguments.php` | 418 ms, 17,080 KiB | 137 ms (32.8%), 2,652 KiB | 133 ms (31.7%), 2,364 KiB | 50.6 ms (12.1%), 428 KiB | 49.4 ms (11.8%), 432 KiB |
+| `table-labels.php` | 273 ms, 16,984 KiB | 118 ms (43.1%), 2,624 KiB | 111 ms (40.7%), 2,276 KiB | 48.5 ms (17.7%), 220 KiB | 47.3 ms (17.3%), 220 KiB |
+| `text-offsets.php` | 372 ms, 17,028 KiB | 152 ms (40.8%), 2,624 KiB | 166 ms (44.7%), 2,276 KiB | 68.0 ms (18.3%), 212 KiB | 69.0 ms (18.5%), 216 KiB |
+| `script-epic-18.php` | 2,763 ms, 17,060 KiB | 1,204 ms (43.6%), 2,916 KiB | 1,177 ms (42.6%), 2,500 KiB | 574 ms (20.8%), 608 KiB | 566 ms (20.5%), 608 KiB |
+
+- Every part is below its goals in both modes. Interpreter mode holds
+  284 to 416 KiB less. Its times are between 9% less
+  (`list-items.php`) and 10% more (`text-offsets.php`); that part,
+  timed again in 25 rounds, takes 7.3% more by its least run (154.5
+  against 144.0 ms): slower than on `main`, and below its goal (43.3%).
+  A compiled part holds 0 to 4 KiB more (`array-pointers.php` 60 KiB
+  less)
+  and takes between 8% less and 12% more; the 12% is
+  `foreach-lists.php`, a part of 10 ms, which in 25 rounds takes 9.0
+  against 8.5 ms by its least run (21.5% of PHP's time against
+  20.3%). The whole script takes 2.3% less interpreted and 1.4% less
+  compiled.
+- **Sizes and memory after this merge.** A compiled loop of numbers is
+  235.7 KiB (0.5 KiB over `main`) and asks for 383.6 KiB; a program
+  with `eval` is 2,002 KiB, 43 KiB over `main`'s 1,959 KiB (its piece
+  for `eval` is 47 KiB larger, its piece for names 5 KiB smaller).
+  The compiled `script-epic-15.php` holds 1,224 KiB (`main`: 1,280
+  KiB) and, as CI counts, 2,408 KiB (`main`: 2,424 KiB); the compiled
+  `script-epic-12-include.php` 1,880 KiB (`main`: 1,916 KiB).
+- **CI.** The second run, of this merged build, met every limit
+  (Intel Xeon 6975P-C): the compiled `script-epic-15.php` held 2,417
+  KiB there (9.8% of PHP's 24,673 KiB), and `script-epic-18.php` took
+  706 ms interpreted (43.7% of PHP's 1,615 ms) and 352 ms compiled
+  (21.8%). The first run had also missed that script's two limits of
+  time, with 653 ms (51.5% of PHP's 1,269 ms) and 324 ms (25.5%), on
+  an AMD EPYC 9V45. No other of the last forty runs in CI was on
+  that processor with finished code, so whether it was the processor
+  or the code as it then was is not known. On the five other
+  processors CI gave in those runs, the script took 41% to 46% and
+  19% to 25% for the branches then open.
+
 Next, for the time goals this improvement leaves missed:
 
 1. **The key, the hash and the value of an element in one piece**, as
