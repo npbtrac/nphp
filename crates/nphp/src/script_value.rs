@@ -336,8 +336,11 @@ const GATHERED_TEXT_SIZE: usize = 128;
 /// The parts of a string put one after the other before it is written:
 /// each is copied whole, with no test of how long it is, and the bytes
 /// past the last one are 0.
+///
+/// How long it is, each call is told and says: a number in memory beside
+/// the bytes would be written and read again for every part, as the rare
+/// parts are added by functions that are given the bytes.
 pub struct GatheredText {
-    text_length: usize,
     text_bytes: [u8; GATHERED_TEXT_SIZE],
 }
 
@@ -345,19 +348,16 @@ impl Default for GatheredText {
     #[inline(always)]
     fn default() -> GatheredText {
         GatheredText {
-            text_length: 0,
             text_bytes: [0; GATHERED_TEXT_SIZE],
         }
     }
 }
 
 impl GatheredText {
-    /// Adds a string: `false`, with nothing done, when it has no room.
+    /// Adds a string after the first `text_length` bytes and gives how many
+    /// there are then: `None`, with nothing done, when it has no room.
     #[inline(always)]
-    pub fn push_text(&mut self, text_value: &TextValue) -> bool {
-        let Some(free_bytes) = self.text_bytes.get_mut(self.text_length..) else {
-            return false;
-        };
+    pub fn push_text(&mut self, text_length: usize, text_value: &TextValue) -> Option<usize> {
         /// All the bytes a block of this size has for its string: those
         /// it doesn't use are 0.
         #[inline(always)]
@@ -371,74 +371,65 @@ impl GatheredText {
         }
         let text_form = text_value.read_form();
         if text_form == LONG_FORM {
-            let part_bytes = text_value.find_bytes();
-            let Some(part_target) = free_bytes.get_mut(..part_bytes.len()) else {
-                return false;
-            };
-            part_target.copy_from_slice(part_bytes);
-            self.text_length += part_bytes.len();
-            return true;
+            return self.push_bytes(text_length, text_value.find_bytes());
         }
+        let free_bytes = self.text_bytes.get_mut(text_length..)?;
         let is_copied = if usize::from(text_form) <= TINY_TEXT_SIZE {
             copy_inline::<TINY_TEXT_SIZE>(free_bytes, text_value)
         } else {
             copy_inline::<SHORT_TEXT_SIZE>(free_bytes, text_value)
         };
-        if !is_copied {
-            return false;
-        }
-        self.text_length += usize::from(text_form);
-        true
+        is_copied.then_some(text_length + usize::from(text_form))
+    }
+
+    /// [`GatheredText::push_text`] of any bytes.
+    #[inline(never)]
+    fn push_bytes(&mut self, text_length: usize, part_bytes: &[u8]) -> Option<usize> {
+        let new_length = text_length + part_bytes.len();
+        self.text_bytes
+            .get_mut(text_length..new_length)?
+            .copy_from_slice(part_bytes);
+        Some(new_length)
     }
 
     /// Adds a whole number in decimal, as [`GatheredText::push_text`].
     #[inline(always)]
-    pub fn push_number(&mut self, whole_number: i64) -> bool {
-        let Some(part_target) = self
-            .text_bytes
-            .get_mut(self.text_length..)
-            .and_then(|free_bytes| free_bytes.first_chunk_mut::<20>())
-        else {
-            return false;
-        };
+    pub fn push_number(&mut self, text_length: usize, whole_number: i64) -> Option<usize> {
         if let Ok(group_number @ 0..=9999) = u32::try_from(whole_number) {
+            let digit_target = self
+                .text_bytes
+                .get_mut(text_length..)
+                .and_then(|free_bytes| free_bytes.first_chunk_mut::<4>())?;
             let (digit_bytes, digit_count) = pack_short_number(group_number);
-            if let Some(digit_target) = part_target.first_chunk_mut::<4>() {
-                *digit_target = digit_bytes;
-            }
-            self.text_length += digit_count;
-        } else {
-            let mut integer_buffer = [0; 20];
-            let digit_bytes = format_integer(whole_number, &mut integer_buffer);
-            part_target[..digit_bytes.len()].copy_from_slice(digit_bytes);
-            self.text_length += digit_bytes.len();
+            *digit_target = digit_bytes;
+            return Some(text_length + digit_count);
         }
-        true
+        self.push_long_number(text_length, whole_number)
+    }
+
+    /// [`GatheredText::push_number`] of any number.
+    #[inline(never)]
+    fn push_long_number(&mut self, text_length: usize, whole_number: i64) -> Option<usize> {
+        let mut integer_buffer = [0; 20];
+        self.push_bytes(
+            text_length,
+            format_integer(whole_number, &mut integer_buffer),
+        )
     }
 
     /// Adds a float as PHP writes it, as [`GatheredText::push_text`]; NAN,
     /// which warns, is not added.
-    #[inline(always)]
-    pub fn push_float(&mut self, float_number: f64) -> bool {
-        let Some(part_target) = self
-            .text_bytes
-            .get_mut(self.text_length..)
-            .and_then(|free_bytes| free_bytes.first_chunk_mut::<32>())
-        else {
-            return false;
-        };
+    #[inline(never)]
+    pub fn push_float(&mut self, text_length: usize, float_number: f64) -> Option<usize> {
         let mut float_buffer = [0; 32];
-        let Ok(float_bytes) = format_float(float_number, &mut float_buffer) else {
-            return false;
-        };
-        part_target[..float_bytes.len()].copy_from_slice(float_bytes);
-        self.text_length += float_bytes.len();
-        true
+        let float_bytes = format_float(float_number, &mut float_buffer).ok()?;
+        self.push_bytes(text_length, float_bytes)
     }
 
+    /// The first `text_length` bytes.
     #[inline(always)]
-    pub fn find_bytes(&self) -> &[u8] {
-        &self.text_bytes[..self.text_length.min(GATHERED_TEXT_SIZE)]
+    pub fn find_bytes(&self, text_length: usize) -> &[u8] {
+        &self.text_bytes[..text_length.min(GATHERED_TEXT_SIZE)]
     }
 }
 
@@ -685,6 +676,16 @@ impl PackedText {
         self.packed_bytes |= added_bytes << ((8 * self.text_length) & 127);
         self.text_length = new_length;
         true
+    }
+
+    /// Whether another string is this one: as numbers, with neither put in
+    /// memory for the comparison.
+    #[inline(always)]
+    pub fn is_text(self, other_text: &TextValue) -> bool {
+        other_text
+            .read_first_bytes()
+            .is_some_and(|other_bytes| other_bytes == self.packed_bytes)
+            && usize::from(other_text.read_form()) == self.text_length
     }
 
     /// The bytes, with 0 after the last one, and how many there are.
@@ -964,10 +965,9 @@ impl TextValue {
     /// have blocks of one size or both are long: `false`, with nothing
     /// done, for any other and past a memory limit.
     #[inline(always)]
-    pub fn replace_gathered(&mut self, gathered_text: &GatheredText) -> bool {
-        let new_length = gathered_text.text_length;
+    pub fn replace_gathered(&mut self, gathered_text: &GatheredText, new_length: usize) -> bool {
         if new_length > SHORT_TEXT_SIZE {
-            return self.replace_long(&[gathered_text.find_bytes()], new_length);
+            return self.replace_long(&[gathered_text.find_bytes(new_length)], new_length);
         }
         let Some(old_length) = self.find_own_short() else {
             return false;
@@ -1402,23 +1402,34 @@ mod script_value_tests {
         let create_text =
             |text: &str| TextValue::create_text(text.as_bytes().to_vec()).expect("room");
         let mut gathered_text = super::GatheredText::default();
-        assert!(gathered_text.push_text(&create_text("n")));
-        assert!(gathered_text.push_number(7));
-        assert!(gathered_text.push_text(&create_text("")));
-        assert!(gathered_text.push_number(-12345));
-        assert!(gathered_text.push_text(&create_text(&"y".repeat(40))));
-        assert!(gathered_text.push_float(1.5));
-        assert!(!gathered_text.push_float(f64::NAN));
+        let text_length = gathered_text
+            .push_text(0, &create_text("n"))
+            .and_then(|length| gathered_text.push_number(length, 7))
+            .and_then(|length| gathered_text.push_text(length, &create_text("")))
+            .and_then(|length| gathered_text.push_number(length, -12345))
+            .and_then(|length| gathered_text.push_text(length, &create_text(&"y".repeat(40))))
+            .and_then(|length| gathered_text.push_float(length, 1.5))
+            .expect("room");
+        assert_eq!(gathered_text.push_float(text_length, f64::NAN), None);
         let expected_text = format!("n7-12345{}1.5", "y".repeat(40));
-        assert_eq!(gathered_text.find_bytes(), expected_text.as_bytes());
-        assert!(!gathered_text.push_text(&create_text(&"z".repeat(90))));
-        assert_eq!(gathered_text.find_bytes(), expected_text.as_bytes());
-        let mut turn_count = 0;
-        while gathered_text.push_number(i64::MIN) {
-            turn_count += 1;
-            assert!(turn_count < 10, "it never fills");
+        assert_eq!(
+            gathered_text.find_bytes(text_length),
+            expected_text.as_bytes()
+        );
+        let long_text = create_text(&"z".repeat(90));
+        assert_eq!(gathered_text.push_text(text_length, &long_text), None);
+        assert_eq!(
+            gathered_text.find_bytes(text_length),
+            expected_text.as_bytes()
+        );
+        for whole_number in [i64::MIN, 7] {
+            let mut last_length = text_length;
+            while let Some(new_length) = gathered_text.push_number(last_length, whole_number) {
+                assert!(new_length > last_length, "it never fills");
+                last_length = new_length;
+            }
+            assert!(last_length <= super::GATHERED_TEXT_SIZE);
         }
-        assert!(gathered_text.find_bytes().len() <= super::GATHERED_TEXT_SIZE);
     }
 
     /// A number packed into a string is written as PHP writes it, up to
@@ -1528,12 +1539,12 @@ mod script_value_tests {
                 check_text(&held_text, is_replaced);
                 let new_text = TextValue::create_joined(new_bytes, b"").expect("room");
                 let mut gathered_text = super::GatheredText::default();
-                if gathered_text.push_text(&new_text) {
+                if let Some(new_length) = gathered_text.push_text(0, &new_text) {
                     let mut held_text = create_old();
-                    let is_replaced = held_text.replace_gathered(&gathered_text);
+                    let is_replaced = held_text.replace_gathered(&gathered_text, new_length);
                     check_text(&held_text, is_replaced);
                     let other_text = held_text.clone();
-                    assert!(!held_text.replace_gathered(&gathered_text));
+                    assert!(!held_text.replace_gathered(&gathered_text, new_length));
                     assert!(held_text.is_same_text(&other_text));
                 }
                 let mut packed_text = super::PackedText::default();
@@ -1544,6 +1555,12 @@ mod script_value_tests {
                     check_text(&held_text, is_replaced);
                     let packed_value = packed_text.create_text().expect("room");
                     assert!(packed_value.is_same_text(&new_text));
+                    assert!(packed_text.is_text(&new_text));
+                    let old_text = create_old();
+                    assert_eq!(
+                        packed_text.is_text(&old_text),
+                        old_text.find_bytes() == new_bytes
+                    );
                 }
             }
         }

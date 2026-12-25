@@ -914,6 +914,7 @@ pub fn compile_native_program(
         held_value: None,
         allows_held: false,
         read_count_items: Vec::new(),
+        jump_labels: Vec::new(),
         unstored_slot: None,
         current_block: 0,
         whole_range_items: Vec::new(),
@@ -1357,6 +1358,9 @@ struct NativeCompiler<'program> {
     /// How many instructions of the frame's blocks read each slot
     /// ([`count_slot_reads`]); empty when one may read any of them.
     read_count_items: Vec<u8>,
+    /// The label of each instruction of the block being written, or of
+    /// the copy of its loop being written.
+    jump_labels: Vec<CodeLabel>,
     /// The slot whose store [`Self::emit_store_tagged`] leaves out: the
     /// next instruction takes the value from rax alone
     /// ([`HeldValue::is_stored`]).
@@ -2354,6 +2358,7 @@ impl NativeCompiler<'_> {
             &bytecode_program.inline_site_items,
             self.frame_variable_count,
         );
+        self.jump_labels = instruction_labels.clone();
         self.allows_held = true;
         self.held_value = None;
         self.current_block = block_index;
@@ -2515,7 +2520,11 @@ impl NativeCompiler<'_> {
                 && let Some(key_read) =
                     JoinedKeyRead::find_read(bytecode_program, instruction_items, instruction_index)
             {
-                self.emit_joined_key_read(&key_read, instruction_labels[instruction_index + 2]);
+                self.emit_joined_key_read(
+                    bytecode_program,
+                    &key_read,
+                    instruction_labels[instruction_index + 2],
+                );
             }
             if once_read_items[instruction_index]
                 && self.unjumped_items[instruction_index + 1]
@@ -2664,6 +2673,7 @@ impl NativeCompiler<'_> {
             &bytecode_program.inline_site_items,
             self.frame_variable_count,
         );
+        self.jump_labels = copy_labels.clone();
         for instruction_index in loop_range.clone() {
             let copy_label = copy_labels[instruction_index];
             self.code_assembler.place_label(copy_label);
@@ -2784,7 +2794,11 @@ impl NativeCompiler<'_> {
                         instruction_index,
                     )
                 {
-                    self.emit_joined_key_read(&key_read, copy_labels[instruction_index + 2]);
+                    self.emit_joined_key_read(
+                        bytecode_program,
+                        &key_read,
+                        copy_labels[instruction_index + 2],
+                    );
                 }
                 if let Some(place_compare) = find_place_compare(
                     instruction_items,
@@ -6302,7 +6316,7 @@ impl NativeCompiler<'_> {
         self.emit_number_compare(
             bytecode_program,
             joined_compare,
-            other_field,
+            Some(other_field),
             (target_label, after_label),
         );
         self.code_assembler
@@ -6314,12 +6328,14 @@ impl NativeCompiler<'_> {
     /// a short string written in the script that no number begins with,
     /// joined with a whole number of a slot (`$label === 'label ' . $n`):
     /// the bytes and the digits are compared by `nphp_compare_number_join`.
-    /// The code goes on here for any other parts and values.
+    /// The string is in the cell at `other_field`, or in the element at
+    /// rdx, which stays there. The code goes on here for any other parts
+    /// and values.
     fn emit_number_compare(
         &mut self,
         bytecode_program: &BytecodeProgram,
         joined_compare: JoinedCompare,
-        other_field: u32,
+        other_field: Option<u32>,
         (target_label, after_label): (CodeLabel, CodeLabel),
     ) {
         let [left_part, right_part, PartOperand::NO_PART, ..] = joined_compare.part_items else {
@@ -6358,11 +6374,24 @@ impl NativeCompiler<'_> {
         let slot_base = self.slot_base;
         let assembler = &mut self.code_assembler;
         let other_label = assembler.create_label();
-        assembler.emit_compare_byte(other_field + CELL_TAG_OFFSET, TEXT_TAG);
+        match other_field {
+            Some(other_field) => {
+                assembler.emit_compare_byte(other_field + CELL_TAG_OFFSET, TEXT_TAG);
+            }
+            None => native_arrays::emit_tag_compare(assembler, RDX_REGISTER, TEXT_TAG),
+        }
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
         self.emit_integer_check(ValueOperand::SlotValue(right_slot), other_label);
         let assembler = &mut self.code_assembler;
-        assembler.emit_load_memory(RDI_REGISTER, other_field);
+        match other_field {
+            Some(other_field) => assembler.emit_load_memory(RDI_REGISTER, other_field),
+            None => assembler.emit_base_operation(
+                native_arrays::LOAD_WORD,
+                RDI_REGISTER,
+                RDX_REGISTER,
+                0,
+            ),
+        }
         assembler.emit_load_address(RSI_REGISTER, left_offset);
         assembler.emit_load_memory(RDX_REGISTER, find_cell_field(slot_base, right_slot));
         assembler.emit_call_address(NPHP_COMPARE_NUMBER_JOIN_ADDRESS);
@@ -6371,6 +6400,64 @@ impl NativeCompiler<'_> {
         }
         self.emit_compare_end(joined_compare, (target_label, after_label));
         self.code_assembler.place_label(other_label);
+    }
+
+    /// The element at rdx, read into a temporary value that only the
+    /// comparison after the next instruction reads, compared where it is
+    /// with what that instruction joins (`$items['name'] === 'n' . $n`):
+    /// no use of the string is counted, and the code goes on past all
+    /// three. It goes on here, with rdx as it was, for anything
+    /// [`Self::emit_number_compare`] doesn't compare.
+    pub(super) fn emit_element_compare(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        target_slot: u32,
+    ) {
+        let instruction_items = &bytecode_program.block_items[self.current_block].instruction_items;
+        let Some(mut join_index) = self.instruction_index.map(|read_index| read_index + 1) else {
+            return;
+        };
+        while matches!(
+            instruction_items.get(join_index),
+            Some(CodeInstruction::PathKey { .. })
+        ) {
+            join_index += 1;
+        }
+        let Some(joined_compare) = find_joined_compare(
+            instruction_items,
+            &bytecode_program.constant_items,
+            join_index,
+        ) else {
+            return;
+        };
+        let Some(join_slot) = find_written_slot(instruction_items[join_index]) else {
+            return;
+        };
+        let is_read_once = |slot_index: u32| {
+            slot_index >= self.frame_variable_count
+                && self.read_count_items.get(slot_index as usize) == Some(&1)
+        };
+        let read_index = self.instruction_index.unwrap_or_default();
+        if joined_compare.other_operand != ValueOperand::SlotValue(target_slot)
+            || !is_read_once(target_slot)
+            || !is_read_once(join_slot)
+            || !(read_index + 1..join_index + 2)
+                .all(|passed_index| self.unjumped_items.get(passed_index) == Some(&true))
+        {
+            return;
+        }
+        let end_labels = (
+            self.jump_labels.get(joined_compare.target_index as usize),
+            self.jump_labels.get(join_index + 2),
+        );
+        if let (Some(&target_label), Some(&after_label)) = end_labels {
+            self.emit_number_compare(
+                bytecode_program,
+                joined_compare,
+                None,
+                (target_label, after_label),
+            );
+        }
     }
 
     /// The call of `nphp_compare_parts`, with the other value's cell in rdi,
@@ -10086,7 +10173,7 @@ impl NativeCompiler<'_> {
     /// places.
     fn add_trace_entry(&mut self, call_kind: u64, record_offset: u32) {
         let return_label = self.code_assembler.create_label();
-        self.code_assembler.place_label(return_label);
+        self.code_assembler.place_return_label(return_label);
         self.trace_entry_items
             .push((return_label, call_kind, record_offset));
     }
@@ -10209,24 +10296,26 @@ impl NativeCompiler<'_> {
                     // to lower: the slot is emptied here, with no call.
                     let counted_label = assembler.create_label();
                     let emptied_label = assembler.create_label();
-                    let shared_label = assembler.create_label();
-                    assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, ARRAY_TAG);
-                    assembler.emit_jump_if(ABOVE_CONDITION, counted_label);
+                    let other_label = assembler.create_label();
                     assembler.emit_load_memory(RDI_REGISTER, cell_field);
-                    assembler.emit_bytes(&[0x83, 0x3F, 0xFF]); // cmp dword [rdi], -1
-                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, shared_label);
+                    assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, TEXT_TAG);
+                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+                    // A string something else holds too is counted once
+                    // less here: only the last holder calls, to free it.
+                    assembler.emit_bytes(&[0x48, 0x83, 0x3F, 0x01]); // cmp qword [rdi], 1
+                    assembler.emit_jump_if(EQUAL_CONDITION, counted_label);
+                    const _: () = assert!(STATIC_COUNT == u64::MAX);
+                    assembler.emit_bytes(&[0x48, 0x83, 0x3F, 0xFF]); // cmp qword [rdi], -1
+                    assembler.emit_jump_if(EQUAL_CONDITION, emptied_label);
+                    assembler.emit_bytes(&[0x48, 0xFF, 0x0F]); // dec qword [rdi]
                     assembler.place_label(emptied_label);
                     assembler.emit_store_tag(cell_field + CELL_TAG_OFFSET, UNSET_TAG);
                     assembler.emit_jump(return_label);
-                    // A string something else holds too is counted once
-                    // less here: only the last holder calls, to free it.
-                    assembler.place_label(shared_label);
-                    assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, TEXT_TAG);
-                    assembler.emit_jump_if(NOT_EQUAL_CONDITION, counted_label);
-                    assembler.emit_bytes(&[0x48, 0x83, 0x3F, 0x01]); // cmp qword [rdi], 1
-                    assembler.emit_jump_if(EQUAL_CONDITION, counted_label);
-                    assembler.emit_bytes(&[0x48, 0xFF, 0x0F]); // dec qword [rdi]
-                    assembler.emit_jump(emptied_label);
+                    assembler.place_label(other_label);
+                    assembler.emit_compare_byte(cell_field + CELL_TAG_OFFSET, ARRAY_TAG);
+                    assembler.emit_jump_if(ABOVE_CONDITION, counted_label);
+                    assembler.emit_bytes(&[0x83, 0x3F, 0xFF]); // cmp dword [rdi], -1
+                    assembler.emit_jump_if(EQUAL_CONDITION, emptied_label);
                     assembler.place_label(counted_label);
                     // Two (one may be twice), to keep the stack aligned
                     // for the call.

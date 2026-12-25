@@ -501,6 +501,7 @@ impl NativeCompiler<'_> {
             })
             .flatten();
         self.emit_found_read(
+            bytecode_program,
             (target_slot, held_value),
             read_kind,
             (missing_label, general_label),
@@ -514,10 +515,14 @@ impl NativeCompiler<'_> {
     /// ([`NativeCompiler::plan_held_value`]).
     fn emit_found_read(
         &mut self,
+        bytecode_program: &BytecodeProgram,
         (target_slot, held_value): (u32, Option<HeldValue>),
         read_kind: OffsetReadKind,
         (missing_label, general_label): (CodeLabel, CodeLabel),
     ) {
+        if read_kind == OffsetReadKind::PlainRead {
+            self.emit_element_compare(bytecode_program, target_slot);
+        }
         let assembler = &mut self.code_assembler;
         let ready_label = assembler.create_label();
         assembler.emit_base_operation(LOAD_WORD, RCX_REGISTER, RDX_REGISTER, TAG_OFFSET);
@@ -574,6 +579,7 @@ impl NativeCompiler<'_> {
             })
             .flatten();
         self.emit_found_read(
+            bytecode_program,
             (target_slot, held_value),
             read_kind,
             (missing_label, ordinary_label),
@@ -587,6 +593,7 @@ impl NativeCompiler<'_> {
     /// join and the read, as written, for anything else.
     pub(super) fn emit_joined_key_read(
         &mut self,
+        bytecode_program: &BytecodeProgram,
         key_read: &JoinedKeyRead,
         after_label: CodeLabel,
     ) {
@@ -626,6 +633,7 @@ impl NativeCompiler<'_> {
         assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
         assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RAX_REGISTER);
         self.emit_found_read(
+            bytecode_program,
             (key_read.target_slot, None),
             read_kind,
             (missing_label, general_label),
@@ -1293,7 +1301,7 @@ impl NativeCompiler<'_> {
                 assembler.begin_cold_code();
                 assembler.place_label(table_label);
                 assembler.emit_load_constant(RSI_REGISTER, key_number);
-                emit_hint_search(assembler, found_label);
+                emit_hint_search(assembler, Some(key_number), found_label);
                 if is_opening {
                     assembler.emit_jump(missing_label);
                 }
@@ -1327,7 +1335,7 @@ impl NativeCompiler<'_> {
                 assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x30, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rsi+32]
                 assembler.begin_cold_code();
                 assembler.place_label(table_label);
-                emit_hint_search(assembler, found_label);
+                emit_hint_search(assembler, None, found_label);
                 if is_opening {
                     assembler.emit_jump(missing_label);
                 }
@@ -2017,7 +2025,11 @@ fn emit_form_compare(assembler: &mut CodeAssembler) {
 }
 
 /// Compares the type of the cell a register points at.
-fn emit_tag_compare(assembler: &mut CodeAssembler, cell_register: RegisterCode, value_tag: u8) {
+pub(super) fn emit_tag_compare(
+    assembler: &mut CodeAssembler,
+    cell_register: RegisterCode,
+    value_tag: u8,
+) {
     assembler.emit_base_operation(CONSTANT_BYTE, COMPARE_NUMBER, cell_register, TAG_OFFSET);
     assembler.emit_bytes(&[value_tag]);
 }
@@ -2116,8 +2128,9 @@ fn emit_block_use(
 /// and on to `found_label`, when it is at the place kept for such a key
 /// of this table (`ArrayView::find_place_hint`, which the runtime's
 /// searches write); the code goes on here otherwise, with rax and rsi as
-/// they were. rcx and rdi are used.
-fn emit_hint_search(assembler: &mut CodeAssembler, found_label: CodeLabel) {
+/// they were. rcx and rdi are used. A key written in the script is
+/// `known_key` too.
+fn emit_hint_search(assembler: &mut CodeAssembler, known_key: Option<i64>, found_label: CodeLabel) {
     const _: () = assert!(NUMBER_HINT_COUNT == 2048);
     let other_label = assembler.create_label();
     // A table that uses more places than the kept places are looked at
@@ -2130,10 +2143,21 @@ fn emit_hint_search(assembler: &mut CodeAssembler, found_label: CodeLabel) {
     // The place of the block and the key, mixed as `find_place_hint`
     // mixes them.
     assembler.emit_bytes(&[0x48, 0xC1, 0xE9, 0x04]); // shr rcx, 4
-    assembler.emit_bytes(&[0x48, 0x89, 0xF7]); // mov rdi, rsi
-    assembler.emit_bytes(&[0x48, 0xC1, 0xE7, 0x05]); // shl rdi, 5
-    assembler.emit_bytes(&[0x48, 0x31, 0xF7]); // xor rdi, rsi
-    assembler.emit_bytes(&[0x48, 0x31, 0xF9]); // xor rcx, rdi
+    match known_key {
+        // All that is left of the key once mixed, worked out here.
+        Some(key_number) => {
+            let mixed_number =
+                (key_number << 5 ^ key_number) as u32 & (NUMBER_HINT_COUNT as u32 - 1);
+            assembler.emit_bytes(&[0x81, 0xF1]); // xor ecx, imm32
+            assembler.emit_bytes(&mixed_number.to_le_bytes());
+        }
+        None => {
+            assembler.emit_bytes(&[0x48, 0x89, 0xF7]); // mov rdi, rsi
+            assembler.emit_bytes(&[0x48, 0xC1, 0xE7, 0x05]); // shl rdi, 5
+            assembler.emit_bytes(&[0x48, 0x31, 0xF7]); // xor rdi, rsi
+            assembler.emit_bytes(&[0x48, 0x31, 0xF9]); // xor rcx, rdi
+        }
+    }
     assembler.emit_bytes(&[0x81, 0xE1, 0xFF, 0x07, 0x00, 0x00]); // and ecx, 2047
     assembler.emit_bytes(&[0x0F, 0xB7, 0x8C, 0x4B]); // movzx ecx, word [rbx+rcx*2+disp32]
     assembler.emit_bytes(&NUMBER_HINTS_FIELD.to_le_bytes());

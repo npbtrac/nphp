@@ -3607,7 +3607,7 @@ fn run_walk_turns(slot_cells: &mut [ScriptValue], walk_step: &NumberStep) -> boo
     let mut write_number = |slot_index: usize, new_number: i64| match slot_cells.get_mut(slot_index)
     {
         Some(ScriptValue::IntegerNumber(slot_number)) => *slot_number = new_number,
-        Some(slot_cell) => replace_value(slot_cell, ScriptValue::IntegerNumber(new_number)),
+        Some(slot_cell) => replace_with_whole(slot_cell, new_number),
         None => {}
     };
     write_number(place_slot, place_index as i64);
@@ -4997,6 +4997,13 @@ fn replace_value(slot_cell: &mut ScriptValue, new_value: ScriptValue) {
     *slot_cell = new_value;
 }
 
+/// [`replace_value`] by a whole number, given as it is: a value put in
+/// memory in two parts is waited for where it is read as one.
+#[inline(never)]
+fn replace_with_whole(slot_cell: &mut ScriptValue, new_number: i64) {
+    *slot_cell = ScriptValue::IntegerNumber(new_number);
+}
+
 /// A whole number, or `true` and `false` as 1 and 0.
 #[inline(always)]
 fn read_counted(slot_cells: &[ScriptValue], slot_index: u16) -> Option<i64> {
@@ -5772,7 +5779,7 @@ fn compare_any_cells(
 ) -> Option<bool> {
     match (left_cell, right_cell) {
         (ScriptValue::TextString(left_text), ScriptValue::TextString(right_text)) => Some(
-            compare_text_values::<true>(comparison_operator, left_text, right_text),
+            compare_text_values(comparison_operator, left_text, right_text),
         ),
         (ScriptValue::BooleanValue(is_left), ScriptValue::BooleanValue(is_right)) => {
             let jump_mask = create_jump_mask(comparison_operator, true);
@@ -6012,7 +6019,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 match slot_cells.get_mut(usize::from($slot_index)) {
                     Some(ScriptValue::IntegerNumber(slot_number)) => *slot_number = new_number,
                     Some(slot_cell) => {
-                        replace_value(slot_cell, ScriptValue::IntegerNumber(new_number));
+                        replace_with_whole(slot_cell, new_number);
                     }
                     None => break 'step_loop,
                 }

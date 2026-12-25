@@ -1091,3 +1091,171 @@ none vv41! 16
         ),
     );
 }
+
+/// The last key a table did not have is kept for the next search: what a
+/// script writes, takes out, copies or frees in between is seen, in small
+/// tables and large ones.
+#[test]
+fn find_missed_keys() {
+    check_answer(
+        "missed-keys",
+        &[(
+            "main.php",
+            r#"<?php
+// A search that found nothing is kept: each change below must be seen by the next one.
+$name_items = ['first' => 1, 'second' => 2, 'a much longer name' => 3];
+$short_key = 'k' . rand(5, 5);
+$long_key = 'a much longer key ' . rand(5, 5);
+foreach ([$short_key, $long_key] as $asked_key) {
+    echo isset($name_items[$asked_key]) ? 'set' : 'none', ' ', $name_items[$asked_key] ?? 'none';
+    $name_items[$asked_key] = 'written';
+    echo ' ', isset($name_items[$asked_key]) ? 'set' : 'none', ' ', $name_items[$asked_key] ?? 'none';
+    unset($name_items[$asked_key]);
+    echo ' ', isset($name_items[$asked_key]) ? 'set' : 'none', ' ', $name_items[$asked_key] ?? 'none';
+    $name_items[$asked_key] ??= 'again';
+    echo ' ', $name_items[$asked_key], ' ', count($name_items), "\n";
+    unset($name_items[$asked_key]);
+}
+// The same key missing in one table and there in another, and in a copy.
+$other_items = [$short_key => 'other', 'x' => 1];
+echo isset($name_items[$short_key]) ? 'set' : 'none', ' ', $other_items[$short_key] ?? 'none', ' ';
+$copied_items = $name_items;
+echo $copied_items[$short_key] ?? 'none', ' ';
+$copied_items[$short_key] = 'copy';
+echo $name_items[$short_key] ?? 'none', ' ', $copied_items[$short_key] ?? 'none', "\n";
+// The other keys written between the search and the write.
+echo isset($name_items[$long_key]) ? 'set' : 'none';
+for ($item_index = 0; $item_index < 40; $item_index++) {
+    $name_items['more ' . $item_index] = $item_index;
+}
+$name_items[$long_key] = 'late';
+echo ' ', $name_items[$long_key] ?? 'none', ' ', $name_items['more 39'], ' ', $name_items['more 0'], ' ', count($name_items), "\n";
+// Tables freed and made again where the last one was, by turns with the key and without.
+$found_total = 0;
+for ($turn_index = 0; $turn_index < 2000; $turn_index++) {
+    $made_items = ['one' => 1, 'two' => 2];
+    if ($turn_index % 2) { $made_items[$short_key] = 1; }
+    $found_total += isset($made_items[$short_key]) ? 1 : 0;
+    $made_items = null;
+}
+echo $found_total, "\n";
+// Strings that PHP hashes to the same number, and a number written as a string.
+$same_items = ['Ez' => 'first', 'y' => 0];
+$same_key = 'F' . (rand(1, 1) ? 'Y' : 'z');
+echo $same_items[$same_key] ?? 'none', ' ', $same_items['E' . 'z'] ?? 'none', ' ';
+$same_items[$same_key] = 'second';
+echo $same_items[$same_key], ' ', $same_items['Ez'], ' ';
+$digit_key = '1' . rand(2, 2);
+echo $same_items[$digit_key] ?? 'none', ' ';
+$same_items[12] = 'twelve';
+echo $same_items[$digit_key] ?? 'none', ' ', isset($same_items['0' . $digit_key]) ? 'set' : 'none', "\n";
+// A large table, random, against a list kept beside it.
+$large_items = []; $known_items = []; $wrong_count = 0;
+for ($item_index = 0; $item_index < 3000; $item_index++) { $large_items['n' . $item_index] = $item_index; $known_items[] = 1; }
+for ($turn_index = 0; $turn_index < 20000; $turn_index++) {
+    $item_number = rand(0, 2999);
+    $item_key = 'n' . $item_number;
+    $wrong_count += isset($large_items[$item_key]) !== ($known_items[$item_number] === 1);
+    if (rand(0, 1)) { unset($large_items[$item_key]); $known_items[$item_number] = 0; }
+    $wrong_count += ($large_items[$item_key] ?? -1) !== ($known_items[$item_number] ? $item_number : -1);
+    if (rand(0, 1)) { $large_items[$item_key] = $item_number; $known_items[$item_number] = 1; }
+    $wrong_count += empty($large_items[$item_key]) !== ($known_items[$item_number] === 0 || $item_number === 0);
+}
+echo $wrong_count, "\n";
+"#,
+        )],
+        (
+            0,
+            r#"none none set written none none again 4
+none none set written none none again 4
+none other none none copy
+none late 39 0 44
+1000
+none first second first none twelve none
+0
+"#,
+            "",
+        ),
+    );
+}
+
+/// An element compared with a text joined for the comparison alone, which
+/// a compiled program compares where it is.
+#[test]
+fn compare_joined_elements() {
+    check_answer(
+        "joined-elements",
+        &[(
+            "main.php",
+            r#"<?php
+// An element compared with a text joined for the comparison alone.
+$number = rand(12, 12);
+$large_number = rand(1234567, 1234567);
+$name_items = ['name' => 'n' . $number, 'large' => 'n' . $large_number, 3 => 'n12', 'count' => 12, 'none' => null, 'list' => ['n12'], 'in' => ['name' => 'n' . $number]];
+$kept_name = $name_items['name'];
+$name_list = ['n12', 'n13', 12, true, null, 'n', '12'];
+for ($turn_index = 0; $turn_index < 3; $turn_index++) {
+    $answer_text = '';
+    $answer_text .= ($name_items['name'] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['name'] !== 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['name'] == 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['name'] != 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ('n' . $number === $name_items['name']) ? 'y' : 'n';
+    $answer_text .= ($name_items['name'] === 'm' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['name'] === 'n1' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['large'] === 'n' . $large_number) ? 'y' : 'n';
+    $answer_text .= ($name_items['large'] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items[3] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['count'] == 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['none'] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['list'] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['list'][0] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['in']['name'] === 'n' . $number) ? 'y' : 'n';
+    echo $answer_text, ' ';
+    $same_total = 0;
+    foreach ($name_list as $list_place => $list_value) {
+        $same_total += $name_list[$list_place] === 'n' . $number;
+        $same_total += 10 * ($name_list[$list_place] == 'n' . $number);
+        if ($name_list[$list_place] !== 'n' . $number) { $same_total += 100; }
+    }
+    echo $same_total, "\n";
+}
+// Right after the element is written, and with a number that is none.
+$written_items = [];
+$found_total = 0;
+for ($turn_index = 0; $turn_index < 200; $turn_index++) {
+    $label_key = 'k' . $turn_index % 7;
+    $written_items[$label_key] = 'label ' . $turn_index;
+    $found_total += $written_items[$label_key] === 'label ' . $turn_index;
+    $found_total += $written_items[$label_key] === 'label ' . ($turn_index + 1);
+}
+echo $found_total, ' ', count($written_items), ' ', $written_items['k3'], "\n";
+$text_number = '1' . rand(2, 2);
+$float_number = $number / 8;
+echo $name_items['name'] === 'n' . $text_number ? 'same' : 'other', ' ', $name_items['name'] === 'n' . $float_number ? 'same' : 'other', "\n";
+// The string is still held by both, and only by them.
+$kept_name .= '!';
+echo $kept_name, ' ', $name_items['name'], ' ', $name_items['in']['name'], "\n";
+echo $name_items['gone'] === 'n' . $number ? 'same' : 'other', "\n";
+echo $name_items['name'] === 'n' . $unknown_number ? 'same' : 'other', "\n";
+"#,
+        )],
+        (
+            0,
+            r#"ynynynnynynnnyy 621
+ynynynnynynnnyy 621
+ynynynnynynnnyy 621
+200 7 label 199
+same other
+n12! n12 n12
+
+Warning: Undefined array key "gone" in ROOT/main.php on line 50
+other
+
+Warning: Undefined variable $unknown_number in ROOT/main.php on line 51
+other
+"#,
+            "",
+        ),
+    );
+}

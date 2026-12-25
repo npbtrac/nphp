@@ -62,6 +62,9 @@ pub struct CodeLabel(usize);
 pub struct CodeAssembler {
     pub code_bytes: Vec<u8>,
     label_offsets: Vec<Option<usize>>,
+    /// The labels of the addresses calls return to
+    /// ([`CodeAssembler::place_return_label`]).
+    return_labels: Vec<CodeLabel>,
     /// (where a rel32 is, the label it points to).
     jump_fixups: Vec<(usize, CodeLabel)>,
     /// (where an imm32 address is, the offset in the constant data).
@@ -236,6 +239,14 @@ impl CodeAssembler {
         self.label_offsets[code_label.0] = Some(self.find_position());
         // A jump to here skips the instruction before: it can't move.
         self.joined_range = (0, 0);
+    }
+
+    /// Places a label right after a call, where the call returns to:
+    /// [`Self::shorten_jumps`] keeps it there, while any other label goes
+    /// after the bytes it puts before a jump.
+    pub fn place_return_label(&mut self, code_label: CodeLabel) {
+        self.place_label(code_label);
+        self.return_labels.push(code_label);
     }
 
     /// From here, code goes after all the rest, out of the way of the
@@ -999,8 +1010,18 @@ impl CodeAssembler {
             copied_end = jump_item.end_position;
         }
         self.code_bytes.extend_from_slice(&long_bytes[copied_end..]);
+        let return_places: Vec<(CodeLabel, usize)> = std::mem::take(&mut self.return_labels)
+            .into_iter()
+            .map(|return_label| {
+                let last_position = self.find_label_offset(return_label) - 1;
+                (return_label, moved_places.find_position(last_position) + 1)
+            })
+            .collect();
         for label_offset in self.label_offsets.iter_mut().flatten() {
             *label_offset = moved_places.find_position(*label_offset);
+        }
+        for (return_label, return_position) in return_places {
+            self.label_offsets[return_label.0] = Some(return_position);
         }
         self.jump_fixups = jump_items
             .iter()
@@ -1140,6 +1161,33 @@ fn split_plain_offset(memory_offset: u32) -> (RegisterCode, u32) {
 #[cfg(test)]
 mod x86_assembler_tests {
     use super::*;
+
+    /// The label after a call stays where the call returns to, whatever
+    /// is put before the jump that follows: stack traces look for it.
+    #[test]
+    fn keeps_return_labels_after_calls() {
+        let mut filled_count = 0;
+        for head_size in 0..CODE_LINE_SIZE {
+            let mut code_assembler = CodeAssembler::default();
+            let called_label = code_assembler.create_label();
+            let return_label = code_assembler.create_label();
+            let jump_label = code_assembler.create_label();
+            code_assembler.emit_bytes(&vec![0x90; head_size]);
+            code_assembler.emit_call(called_label);
+            code_assembler.place_return_label(return_label);
+            code_assembler.place_label(jump_label);
+            code_assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+            code_assembler.emit_jump_if(EQUAL_CONDITION, called_label);
+            code_assembler.place_label(called_label);
+            code_assembler.emit_return();
+            code_assembler.shorten_jumps();
+            let (_, label_addresses) =
+                code_assembler.finish_with_labels(0, 0, &[return_label, jump_label]);
+            assert_eq!(label_addresses[0], head_size as u64 + 5);
+            filled_count += usize::from(label_addresses[1] > label_addresses[0]);
+        }
+        assert!(filled_count > 0, "some jump had bytes put before it");
+    }
 
     /// Encodings checked by decoding them with objdump (GNU as picks a
     /// shorter 8-bit offset for small addresses; both are valid).

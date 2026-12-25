@@ -516,17 +516,16 @@ pub(super) fn change_path_quickly<KeyStep>(
         Some(ScriptValue::NoValue | ScriptValue::NullValue)
             if path_action == PathAction::StoreValue =>
         {
-            let Some(root_value) = create_path_item(
+            let Some(root_array) = create_path_array(
                 slot_cells,
                 constant_values,
                 (key_steps, read_key),
                 stored_operand,
-            )
-            .and_then(take_item) else {
+            ) else {
                 return false;
             };
             match slot_cells.get_mut(container_index) {
-                Some(container_cell) => *container_cell = root_value,
+                Some(container_cell) => *container_cell = ScriptValue::ArrayItems(root_array),
                 None => return false,
             }
             true
@@ -648,12 +647,19 @@ fn change_own_path<KeyStep>(
                 if path_action != PathAction::StoreValue || !outer_array.is_unshared() {
                     return false;
                 }
-                let Some(inner_item) = create_path_item(
-                    slot_cells,
-                    constant_values,
-                    (&key_steps[key_index + 1..], read_key),
-                    stored_operand,
-                ) else {
+                let later_steps = &key_steps[key_index + 1..];
+                let inner_item = if later_steps.is_empty() {
+                    copy_stored_item(slot_cells, constant_values, stored_operand)
+                } else {
+                    create_path_array(
+                        slot_cells,
+                        constant_values,
+                        (later_steps, read_key),
+                        stored_operand,
+                    )
+                    .map(ItemValue::create_array)
+                };
+                let Some(inner_item) = inner_item else {
                     return false;
                 };
                 return quick_key.insert_item(outer_array, inner_item);
@@ -768,22 +774,26 @@ pub(super) fn give_written_item(
 /// its path is there yet: each array made with its one element, the
 /// innermost first, around what is stored. `None`, with nothing kept, for
 /// a key or a value that is to go the general way, and past a memory
-/// limit.
+/// limit. Its array alone, not the value that holds it: one pointer is
+/// given back in a register.
 #[inline(never)]
-fn create_path_item<KeyStep>(
+fn create_path_array<KeyStep>(
     slot_cells: &[ScriptValue],
     constant_values: ConstantValues<'_>,
     (key_steps, read_key): (&[KeyStep], impl Fn(&KeyStep) -> Option<QuickKey>),
     stored_operand: StoredOperand,
-) -> Option<ItemValue> {
-    let mut inner_item = copy_stored_item(slot_cells, constant_values, stored_operand)?;
-    for key_step in key_steps.iter().rev() {
-        let new_array = read_key(key_step)?
+) -> Option<ArrayValue> {
+    let (last_step, outer_steps) = key_steps.split_last()?;
+    let stored_item = copy_stored_item(slot_cells, constant_values, stored_operand)?;
+    let mut inner_array = read_key(last_step)?
+        .read_key(slot_cells, constant_values)?
+        .create_array(stored_item)?;
+    for key_step in outer_steps.iter().rev() {
+        inner_array = read_key(key_step)?
             .read_key(slot_cells, constant_values)?
-            .create_array(inner_item)?;
-        inner_item = ItemValue::create_array(new_array);
+            .create_array(ItemValue::create_array(inner_array))?;
     }
-    Some(inner_item)
+    Some(inner_array)
 }
 
 /// The number an operand is; `None` for any other value.

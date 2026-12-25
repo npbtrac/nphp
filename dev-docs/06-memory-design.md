@@ -189,7 +189,9 @@ for its index, where PHP takes 32 and 4.
 Since improvement 18.3 (`key_texts.rs`), in both modes: a string key of up
 to 7 bytes (`name`, `id`, `k9999`) is kept in the 8 bytes a table has for
 each key, its lowest byte twice the length and one more. A block's address
-is even, so that byte says which of the two it is. Such a key takes no
+is even, so that byte says which of the two it is (a compiled program
+puts the strings written in the script at even addresses of its constant
+data for the same reason). Such a key takes no
 memory of its own, and a search reads nothing outside the table to
 compare it. A short key is never kept as an address, so two keys are the
 same exactly when their 8 bytes are, or when both are addresses of
@@ -245,11 +247,12 @@ does not read counts:
 - **A string key is hashed once** where a script takes an element out
   (`unset($labels[$key])`) or writes one that is not there: the search
   that finds nothing gives the place of the index to write.
-- **The last key a table did not have is kept**, one for a thread or a
-  program (`LastMiss`): `isset($labels[$key])`, then `empty` and `??` of
-  the same key, or writing it, asks for it again, and the answer reads
-  nothing of the table. It is forgotten when the index of any table
-  changes and when any table's memory is given back.
+- **The last string key a table did not have is kept**, one for a thread
+  or a program (`LastMiss`, 32 bytes), for tables of every size:
+  `isset($labels[$key])`, then `empty` and `??` of the same key, or
+  writing it, asks for it again, and the answer reads nothing of the
+  table and hashes nothing. It is forgotten when the index of any table
+  changes and when any table's memory is given back or used again.
 
 The time goals of small arrays hold up to about 1,000 whole-number keys
 and 10,000 string keys. From 3,000 to 30,000 keys nphp waits for memory
