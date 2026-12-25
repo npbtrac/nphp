@@ -552,7 +552,9 @@ fn run_moved_program() {
     let compile_output = run_nphp_in(&test_folder, &["compile", "main.php", "-o", "main"]);
     assert!(compile_output.status.success(), "{compile_output:?}");
     let moved_path = moved_folder.join("main");
-    std::fs::copy(test_folder.join("main"), &moved_path).expect("moved program");
+    // Not copied: Linux runs no file that is open for writing, and a program
+    // another test starts meanwhile has the copy open for a moment.
+    std::fs::rename(test_folder.join("main"), &moved_path).expect("moved program");
     let _ = std::fs::remove_dir_all(&test_folder);
     let program_answer = hide_test_folder(
         describe_output(

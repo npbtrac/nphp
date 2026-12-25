@@ -10,3 +10,13 @@ repository.workspace = true
 [[bin]]
 name = "nphp"
 path = "src/main.rs"
+
+[features]
+# The extensions only tests have (extensions.txt); never in a released nphp.
+test-extensions = ["dep:nphp-test-probe", "dep:nphp-test-twins"]
+
+[dependencies]
+nphp-extension = { path = "../nphp-extension" }
+nphp-loaded-extensions = { path = "../extensions/loaded-extensions" }
+nphp-test-probe = { path = "../extensions/test-probe", optional = true }
+nphp-test-twins = { path = "../extensions/test-twins", optional = true }

@@ -17,6 +17,7 @@
 //! that one writes ([`BytecodeProgram::outside_slot_items`]), and in a
 //! frame where variables are found by name nothing is known of any.
 
+use crate::extension_registry::find_entry;
 use crate::native_compiler::list_read_slots;
 use crate::script_bytecode::{BytecodeProgram, CodeInstruction, ValueOperand, find_jump_target};
 use crate::script_program::ScriptConstant;
@@ -27,6 +28,7 @@ use crate::value_rules::{
     READ_BINARY_FUNCTION, READ_HEX_FUNCTION, READ_OCTAL_FUNCTION, WRITE_BINARY_FUNCTION,
     WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION,
 };
+use crate::value_types::TypeSet;
 use crate::whole_loops::list_written_slots;
 
 /// The most facts the ways through a block keep, and the most words of
@@ -42,6 +44,7 @@ const MAX_READER_DISTANCE: usize = 12;
 pub struct SlotKinds(u8);
 
 impl SlotKinds {
+    pub const NO_KIND: SlotKinds = SlotKinds(0);
     /// What a temporary slot holds before its first write; nothing reads
     /// it.
     pub const UNWRITTEN_SLOT: SlotKinds = SlotKinds(1);
@@ -969,6 +972,11 @@ fn find_given_fact(
         } => SlotFact::create_fact(SlotKinds::UNSET_SLOT.join_set(SlotKinds::COUNTED_VALUE)),
         CodeInstruction::UnsetSlot { .. } => SlotFact::create_fact(SlotKinds::UNSET_SLOT),
         CodeInstruction::SilenceStart { .. } => SlotFact::create_fact(SlotKinds::WHOLE_NUMBER),
+        CodeInstruction::CallExtension { function_index, .. }
+        | CodeInstruction::CallExtensionSlots { function_index, .. } => {
+            let returned_types = find_entry(function_index).find_returned_types();
+            SlotFact::create_fact(convert_types(returned_types))
+        }
         CodeInstruction::CallFound {
             argument_slot,
             argument_count,
@@ -1038,6 +1046,23 @@ fn find_given_fact(
             }
         }
         _ => return None,
+    })
+}
+
+/// The kinds a value of these types may be of.
+fn convert_types(value_types: TypeSet) -> SlotKinds {
+    [
+        (TypeSet::NULL_TYPE, SlotKinds::UNSET_SLOT),
+        (TypeSet::BOOLEAN_TYPE, SlotKinds::BOOLEAN_VALUE),
+        (TypeSet::INTEGER_TYPE, SlotKinds::WHOLE_NUMBER),
+        (TypeSet::FLOAT_TYPE, SlotKinds::FLOAT_NUMBER),
+        (TypeSet::TEXT_TYPE, SlotKinds::COUNTED_VALUE),
+        (TypeSet::ARRAY_TYPE, SlotKinds::COUNTED_VALUE),
+    ]
+    .into_iter()
+    .filter(|&(type_set, _)| !value_types.find_shared_types(type_set).is_empty_set())
+    .fold(SlotKinds::NO_KIND, |joined_set, (_, slot_set)| {
+        joined_set.join_set(slot_set)
     })
 }
 
@@ -1207,6 +1232,8 @@ fn find_target_slot(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::IncludePath { target_slot, .. }
         | CodeInstruction::EvalCode { target_slot, .. }
         | CodeInstruction::CallFound { target_slot, .. }
+        | CodeInstruction::CallExtension { target_slot, .. }
+        | CodeInstruction::CallExtensionSlots { target_slot, .. }
         | CodeInstruction::SilenceStart {
             saved_slot: target_slot,
         } => Some(target_slot),

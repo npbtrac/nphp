@@ -25,8 +25,15 @@ path):
 sh comparison/php_tests/fetch_php_tests.sh [php-src clone]
 ```
 
+The tests of nphp's extensions come beside them:
+[`comparison/php_tests/extension_tests.txt`](../comparison/php_tests/extension_tests.txt)
+names each extension whose `ext/<name>/tests` is fetched and run, with the
+checksum of its tests (a line for `ctype`, the first to come, is there
+already). An epic that adds an extension adds its line; the core's tests
+and their checksum stay as they are.
+
 CI fetches them once on its runner and keeps them in its cache until the
-script changes; the comparison image, where they run, reads them from
+script or that list changes; the comparison image, where they run, reads them from
 the repository's folder.
 
 ## The four outcomes
@@ -90,7 +97,8 @@ What is not as in `run-tests.php`:
 - `SKIP_ONLINE_TESTS` and `SKIP_SLOW_TESTS` are set, so PHP skips the
   tests that use the network or take long;
 - an extension that `php -n` doesn't have built in is not loaded: its
-  tests are left out;
+  tests are left out ([what an epic with one
+  does](10-extensions.md#7-test-it));
 - the tests run on as many threads as the machine has, those with
   `--CONFLICTS--` (or a `CONFLICTS` file in their folder) one by one at
   the end.
@@ -110,6 +118,12 @@ than the `php` in PATH), in about a minute on 12 threads:
 
 ```bash
 cargo test --release --test php_tests_test -- --ignored --nocapture run_all_tests
+```
+
+Only those of a folder, as an extension's while it is written:
+
+```bash
+PHP_TEST_FOLDER=ext/ctype/tests cargo test --release --test php_tests_test -- --ignored --nocapture run_all_tests
 ```
 
 It writes into `target/php-tests/`:
@@ -149,6 +163,10 @@ numbers:
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
 | `ext/opcache/tests` | 998 | 952 | 19 | 1 | 932 | 46 |
 | **All** | 14029 | 12975 | 229 | 202 | 12544 | 1054 |
+
+`ext/ctype/tests` (epic 34, story 1, only to show that an extension's tests
+run; not in the table's sum): 49 tests, PHP passes 48, nphp refuses all
+48 and passes none, as it has no `ctype` yet; 1 left out.
 
 "PHP passes" is the tests PHP 8.5.13 passes here: passes, differs and
 refused; how many depends on the machine too (its PHP's extensions, its

@@ -4727,6 +4727,15 @@ pub fn count_all_elements(array_view: ArrayView<'_>) -> usize {
     element_count
 }
 
+impl ArrayView<'_> {
+    /// The address [`ArrayView::from_address`] makes this view from.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn find_address(self) -> u64 {
+        self.header_address.as_ptr() as u64
+    }
+}
+
 #[cfg(all(test, not(nphp_runtime)))]
 mod tests {
     use super::{

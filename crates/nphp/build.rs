@@ -15,12 +15,15 @@
 //! some programs carry are in two parts, mapped apart: the constant data,
 //! only read, and the code (`create_linker_script`).
 //!
-//! It needs `ld`, `objcopy` and `nm` (binutils, which a Linux machine
+//! It needs `ld`, `objcopy`, `nm`, `ar` and `objdump` (binutils, which a Linux machine
 //! that builds Rust has).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod build_extensions;
+mod extension_checks;
+mod library_builds;
 #[path = "src/native_layout.rs"]
 #[allow(dead_code)]
 mod native_layout;
@@ -30,49 +33,11 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_borrows_lists)");
     println!("cargo::rerun-if-changed=used_runtime_functions.txt");
     order_hot_functions();
-    for watched_path in [
-        "runtime",
-        "src/native_layout.rs",
-        "src/array_blocks.rs",
-        "src/array_paths.rs",
-        "src/item_steps.rs",
-        "src/slot_paths.rs",
-        "src/name_hasher.rs",
-        "src/name_lists.rs",
-        "src/value_rules.rs",
-        "src/value_types.rs",
-        "src/float_power.rs",
-        "src/php_messages.rs",
-        "src/php_settings.rs",
-        "src/script_clock.rs",
-        "src/script_memory.rs",
-        "src/php_setting_items.txt",
-        "src/source_lexer.rs",
-        "src/source_words.rs",
-        "src/script_error.rs",
-        "src/script_program.rs",
-        "src/scope_names.rs",
-        "src/path_store.rs",
-        "src/eval_code_store.rs",
-        "src/included_code.rs",
-        "src/small_blocks.rs",
-        "src/direct_lexer.rs",
-        "src/direct_reader.rs",
-        "src/script_reader.rs",
-        "src/script_bytecode.rs",
-        "src/script_value.rs",
-        "src/random_source.rs",
-        "src/seeded_source.rs",
-        "src/float_functions.rs",
-        "src/number_functions.rs",
-        "src/script_interpreter.rs",
-        "src/number_steps.rs",
-        "src/php_function_names.txt",
-        "src/php_constant_names.txt",
-    ] {
-        println!("cargo::rerun-if-changed={watched_path}");
-    }
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let extension_items = build_extensions::read_extension_list();
+    build_extensions::write_extension_lists(&extension_items, &output_folder);
+    let library_items =
+        build_extensions::build_extension_libraries(&extension_items, &output_folder);
     let mut symbol_text = String::from("// Written by build.rs.\n");
     for (piece_name, piece_address, module_names) in [
         (
@@ -109,10 +74,20 @@ fn main() {
     ] {
         build_runtime_piece(
             (piece_name, piece_address, module_names),
+            // Code from `eval` needs the names the extensions have.
+            if piece_name == "eval_runtime" {
+                &library_items
+            } else {
+                &[]
+            },
             &output_folder,
             &mut symbol_text,
         );
     }
+    let extension_text =
+        build_extensions::build_extension_pieces(&extension_items, &library_items, &output_folder);
+    std::fs::write(output_folder.join("extension_pieces.rs"), extension_text)
+        .expect("OUT_DIR is writable");
     std::fs::write(output_folder.join("native_runtime_symbols.rs"), symbol_text)
         .expect("OUT_DIR is writable");
 }
@@ -124,73 +99,73 @@ fn main() {
 /// ends and its code starts.
 fn build_runtime_piece(
     (piece_name, piece_address, module_names): (&str, u64, &[&str]),
+    linked_items: &[(String, PathBuf)],
     output_folder: &Path,
     symbol_text: &mut String,
 ) {
     let rust_compiler = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
     let library_path = output_folder.join(format!("lib{piece_name}.a"));
+    let source_list_path = output_folder.join(format!("{piece_name}.d"));
+    // Those of the extensions have one source.
+    let source_name = if piece_name.starts_with(build_extensions::PIECE_PREFIX) {
+        build_extensions::PIECE_SOURCE
+    } else {
+        piece_name
+    };
     let borrows_lists = piece_name == "eval_runtime";
     let used_text =
         std::fs::read_to_string("used_runtime_functions.txt").expect("used_runtime_functions.txt");
+    let mut library_command = Command::new(&rust_compiler);
+    library_command
+        .args(["--edition", "2024", "--crate-type", "staticlib"])
+        .args(["--crate-name", piece_name])
+        .args(library_builds::RUNTIME_OPTIONS)
+        .args(["-C", "lto=fat"])
+        .args(if borrows_lists {
+            &["--cfg", "nphp_borrows_lists"][..]
+        } else {
+            &[]
+        })
+        .arg(format!("runtime/{source_name}.rs"))
+        .arg(format!("--emit=link={}", library_path.display()))
+        .arg(format!("--emit=dep-info={}", source_list_path.display()));
     // The compiler makes the functions no measured script runs small, not
     // fast: a third of the code of the piece for `eval` is theirs. Those
     // that read and compile code run once for each form of code, and come
-    // between the two.
-    let size_path = output_folder.join(format!("{piece_name}_small.csv"));
-    let (measured_text, rare_text) = split_used_text(&used_text);
-    let rare_lines =
-        list_used_functions(rare_text).map(|symbol_name| format!("{symbol_name},minsize\n"));
-    let reading_lines = list_used_functions(measured_text)
-        .filter(|symbol_name| {
-            READING_MODULES
-                .iter()
-                .any(|module_name| symbol_name.contains(module_name))
-        })
-        .map(|symbol_name| format!("{symbol_name},optsize\n"));
-    let size_lines: String = rare_lines.chain(reading_lines).collect();
-    std::fs::write(&size_path, size_lines).expect("OUT_DIR is writable");
-    run_tool(
-        Command::new(&rust_compiler)
-            .args(["--edition", "2024", "--crate-type", "staticlib"])
-            .args(["--crate-name", piece_name])
-            .args(["--target", "x86_64-unknown-linux-gnu"])
-            .args(["--cfg", "nphp_runtime"])
-            .args(if borrows_lists {
-                &["--cfg", "nphp_borrows_lists"][..]
-            } else {
-                &[]
+    // between the two. Not in the pieces of extensions: the list is of the runtime's functions, and
+    // one of Rust's library that is rare there may be an extension's hottest.
+    if source_name != build_extensions::PIECE_SOURCE {
+        let size_path = output_folder.join(format!("{piece_name}_small.csv"));
+        let (measured_text, rare_text) = split_used_text(&used_text);
+        let rare_lines =
+            list_used_functions(rare_text).map(|symbol_name| format!("{symbol_name},minsize\n"));
+        let reading_lines = list_used_functions(measured_text)
+            .filter(|symbol_name| {
+                READING_MODULES
+                    .iter()
+                    .any(|module_name| symbol_name.contains(module_name))
             })
-            .args(["-C", "panic=abort", "-C", "opt-level=3"])
-            .args(["-C", "relocation-model=static", "-C", "code-model=small"])
-            .args([
-                "-C",
-                "codegen-units=1",
-                "-C",
-                "lto=fat",
-                "-C",
-                "debuginfo=0",
-            ])
-            .arg("-C")
-            .arg(format!(
-                "llvm-args=-forceattrs-csv-path={}",
-                size_path.display()
-            ))
-            // Blocks in the order with the fewest jumps taken: programs
-            // are smaller and a little faster with it.
-            .args(["-C", "llvm-args=-enable-ext-tsp-block-placement"])
-            .args(match piece_name {
-                "names_runtime" => &["-Cllvm-args=-inline-threshold=50"][..],
-                _ => &[],
-            })
-            .args(match piece_name {
-                "eval_runtime" | "names_runtime" => &SMALL_PIECE_FLAGS[..],
-                _ => &[],
-            })
-            .arg(format!("runtime/{piece_name}.rs"))
-            .arg("-o")
-            .arg(&library_path),
-    );
-    let exported_names: Vec<String> = std::iter::once(piece_name)
+            .map(|symbol_name| format!("{symbol_name},optsize\n"));
+        let size_lines: String = rare_lines.chain(reading_lines).collect();
+        std::fs::write(&size_path, size_lines).expect("OUT_DIR is writable");
+        library_command.arg("-C").arg(format!(
+            "llvm-args=-forceattrs-csv-path={}",
+            size_path.display()
+        ));
+    }
+    // Blocks in the order with the fewest jumps taken: programs are smaller
+    // and a little faster with it.
+    library_command.args(["-C", "llvm-args=-enable-ext-tsp-block-placement"]);
+    if piece_name == "names_runtime" {
+        library_command.arg("-Cllvm-args=-inline-threshold=50");
+    }
+    if matches!(piece_name, "eval_runtime" | "names_runtime") {
+        library_command.args(SMALL_PIECE_FLAGS);
+    }
+    library_builds::add_linked_libraries(&mut library_command, linked_items);
+    run_tool(&mut library_command);
+    watch_source_files(&source_list_path, output_folder);
+    let exported_names: Vec<String> = std::iter::once(source_name)
         .chain(module_names.iter().copied())
         .flat_map(|source_name| list_exported_names(&format!("runtime/{source_name}.rs")))
         .collect();
@@ -258,6 +233,20 @@ fn build_runtime_piece(
     );
 }
 
+/// Has cargo build the pieces again when a file one is made from changes:
+/// those the compiler wrote to `source_list_path`, a line `<path>:` each.
+/// The files this build writes itself are not among them.
+fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
+    let list_text = std::fs::read_to_string(source_list_path).expect("the compiler's list");
+    for source_path in list_text
+        .lines()
+        .filter_map(|list_line| list_line.strip_suffix(':'))
+        .filter(|source_path| !Path::new(source_path).starts_with(output_folder))
+    {
+        println!("cargo::rerun-if-changed={source_path}");
+    }
+}
+
 /// The modules of the piece for `eval` that read and compile code, as the
 /// names of their functions have them.
 const READING_MODULES: [&str; 5] = [
@@ -316,7 +305,8 @@ const CODE_START_NAME: &str = "nphp_code_start";
 /// includes files, and no more time.
 ///
 /// The functions the list has after its line `# rare`, which no measured
-/// script runs, come after those, close together.
+/// script runs, come after those, one right after the other: they are made
+/// small, and a start on 16 bytes took 7 KiB of the piece for `eval`.
 fn create_linker_script(
     piece_name: &str,
     entry_name: &str,
@@ -364,7 +354,7 @@ SECTIONS {{
   . = ALIGN(4096);
   {CODE_START_NAME} = .;
   .used_text : SUBALIGN({function_unit}) {{ {used_sections}}}
-  .rare_text ALIGN(64) : SUBALIGN(16) {{ {rare_sections}}}
+  .rare_text ALIGN(64) : SUBALIGN(1) {{ {rare_sections}}}
   .text : {{ *(.text .text.*) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}
 }}
@@ -434,7 +424,7 @@ fn split_used_text(used_text: &str) -> (&str, &str) {
     )
 }
 
-/// The names of the routines a piece of the runtime exports.
+/// The names of the routines and tables a piece of the runtime exports.
 fn list_exported_names(source_path: &str) -> Vec<String> {
     let source_text = std::fs::read_to_string(source_path).expect("the runtime's source");
     source_text
@@ -442,6 +432,12 @@ fn list_exported_names(source_path: &str) -> Vec<String> {
         .skip(1)
         .filter_map(|after_text| after_text.split('(').next())
         .filter(|routine_name| routine_name.starts_with("nphp_"))
+        .chain(
+            source_text
+                .split("#[unsafe(no_mangle)]\npub static ")
+                .skip(1)
+                .filter_map(|after_text| after_text.split(':').next()),
+        )
         .map(str::to_string)
         .collect()
 }

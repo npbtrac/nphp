@@ -11,12 +11,13 @@
 //! in [`SHOW_RULE_ADDRESS`], and `error_reporting`'s level in
 //! [`ERROR_LEVEL_ADDRESS`].
 
+use crate::extension_links::{ITEM_DONE, ItemAction, ItemRequest, NO_ITEM, NO_MEMORY, ask_extensions};
 use crate::native_layout::{
     ERROR_LEVEL_ADDRESS, SETTINGS_BLOCK_ADDRESS, SETTINGS_STATE_ADDRESS, SHOW_RULE_ADDRESS,
 };
 use crate::php_messages::{E_ALL, ShowRule};
 use crate::php_settings::{
-    CLI_CONFIG_ITEMS, OWN_SETTING_COUNT, OwnSetting, SettingPlace, SettingsBlock,
+    CLI_CONFIG_ITEMS, OWN_SETTING_COUNT, OwnSetting, SettingChange, SettingPlace, SettingsBlock,
     check_setting_on, find_display_mode, find_error_level,
 };
 use crate::text_heap::{self, TextBlock, find_text_bytes};
@@ -57,6 +58,8 @@ const KEPT_FIXED_NAMES: usize = 4;
 pub enum FixedValue {
     /// Its built-in value: a string, one use the caller's.
     GivenText(*mut TextBlock),
+    /// One of an extension, whose value may change.
+    OtherSetting,
     /// No such setting.
     NoSetting,
     /// No memory for the string.
@@ -78,6 +81,41 @@ impl SettingPlace for ProgramPlace {
     fn restore_own_value(&mut self, own_setting: OwnSetting) {
         restore_own_value(own_setting);
     }
+
+    fn read_extension_value(&self, setting_name: &[u8]) -> Option<Option<&[u8]>> {
+        read_extension_value(setting_name)
+    }
+
+    fn write_extension_value(
+        &mut self,
+        setting_name: &[u8],
+        value_bytes: &[u8],
+    ) -> Option<SettingChange<'static>> {
+        let mut item_request = ItemRequest::create_request(value_bytes);
+        match ask_extensions(ItemAction::ChangeSetting, setting_name, &mut item_request) {
+            NO_ITEM => None,
+            ITEM_DONE => Some(SettingChange::Changed(None)),
+            NO_MEMORY => Some(SettingChange::NoMemory),
+            _ => Some(SettingChange::Refused),
+        }
+    }
+
+    fn restore_extension_value(&mut self, setting_name: &[u8]) {
+        ask_extensions(
+            ItemAction::RestoreSetting,
+            setting_name,
+            &mut ItemRequest::create_request(&[]),
+        );
+    }
+}
+
+/// The value of a setting of an extension now; `None` when none the
+/// program carries has this name.
+pub fn read_extension_value(setting_name: &[u8]) -> Option<Option<&'static [u8]>> {
+    let mut item_request = ItemRequest::create_request(&[]);
+    (ask_extensions(ItemAction::ReadSetting, setting_name, &mut item_request) != NO_ITEM)
+        // Safety: a piece just answered.
+        .then(|| unsafe { item_request.view_value() })
 }
 
 /// The settings the program was compiled with; none for PHP's built-in
@@ -177,6 +215,9 @@ pub fn find_fixed_value(name_block: *mut TextBlock) -> FixedValue {
     let kept_index = match kept_index {
         Some(kept_index) => kept_index,
         None => {
+            if read_extension_value(name_bytes).is_some() {
+                return FixedValue::OtherSetting;
+            }
             let value_block = match crate::php_settings::find_php_setting(name_bytes) {
                 Some(php_setting) => {
                     let value_block = create_block(php_setting.built_in_value.unwrap_or_default());

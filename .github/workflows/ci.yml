@@ -77,7 +77,7 @@ jobs:
       - uses: actions/checkout@v4
       # PHP's own tests (epic 17, story 1), fetched on the runner at the
       # tag of 8.5.13 and checked against their pinned checksum, then kept
-      # in the cache until the fetching script changes. Saved right after
+      # in the cache until the fetching script or its list of extensions changes. Saved right after
       # fetching, before any test runs beside them, and fetched before the
       # steps in the image (which runs as root) make target/ root's.
       - name: Restore PHP's own tests
@@ -85,7 +85,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: target/php-tests/php-8.5.13
-          key: php-tests-${{ hashFiles('comparison/php_tests/fetch_php_tests.sh') }}
+          key: php-tests-${{ hashFiles('comparison/php_tests/fetch_php_tests.sh', 'comparison/php_tests/extension_tests.txt') }}
       - name: Fetch PHP's own tests
         if: steps.php-tests.outputs.cache-hit != 'true'
         run: sh comparison/php_tests/fetch_php_tests.sh
@@ -94,7 +94,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: target/php-tests/php-8.5.13
-          key: php-tests-${{ hashFiles('comparison/php_tests/fetch_php_tests.sh') }}
+          key: php-tests-${{ hashFiles('comparison/php_tests/fetch_php_tests.sh', 'comparison/php_tests/extension_tests.txt') }}
       # WordPress and a Laravel application (epic 34, story 2), in the same
       # way: pinned, checked, only read. The runner has composer.
       - name: Restore the reference sites
@@ -126,6 +126,13 @@ jobs:
         run: >
           docker run --rm -v "$PWD:/work" nphp-comparison
           cargo test --test same_output_test -- --ignored --nocapture
+      # PHP gives the kept answers to the calls of extensions' functions, and
+      # the checks of every extension find what an extension made to break
+      # them does (epic 34, story 1).
+      - name: Extensions (extension_test)
+        run: >
+          docker run --rm -v "$PWD:/work" nphp-comparison
+          cargo test --test extension_test -- --ignored --nocapture --skip write_
       # The parameters of epic 16's functions, as PHP's Reflection gives
       # them (epic 16, story 2).
       - name: Parameters as PHP has them (function_parameter_test)

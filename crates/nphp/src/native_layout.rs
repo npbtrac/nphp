@@ -91,7 +91,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory, and what the runtime keeps after it.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 5280;
+pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 5328;
 /// The state itself: the lists of freed blocks, and three numbers. Other
 /// fields of the program follow it.
 pub const HEAP_LISTS_SIZE: u32 = 568;
@@ -297,10 +297,29 @@ pub const SEEDED_STATE_ADDRESS: u64 = DATA_ADDRESS + SEEDED_STATE_FIELD as u64;
 /// name (`runtime/numbers_runtime.rs`), in a program that carries it.
 pub const NUMBER_CALL_FIELD: u32 = SEEDED_STATE_FIELD + 8;
 pub const NUMBER_CALL_ADDRESS: u64 = DATA_ADDRESS + NUMBER_CALL_FIELD as u64;
-/// The fields of the heap, of arrays, of scopes and of the piece for
-/// `eval`, each with its size, in the order they are in: none may be where
+/// The address of the table of the extensions the program carries (epic
+/// 34, story 1; `runtime/extension_links.rs`), in its constant data; 0 for
+/// none.
+pub const EXTENSION_TABLE_FIELD: u32 = NUMBER_CALL_FIELD + 8;
+pub const EXTENSION_TABLE_ADDRESS: u64 = DATA_ADDRESS + EXTENSION_TABLE_FIELD as u64;
+/// How many calls the extensions' functions make of the script's run
+/// inside each other (`MAX_CALLBACK_DEPTH`).
+pub const CALLBACK_DEPTH_FIELD: u32 = EXTENSION_TABLE_FIELD + 8;
+pub const CALLBACK_DEPTH_ADDRESS: u64 = DATA_ADDRESS + CALLBACK_DEPTH_FIELD as u64;
+/// The record of the place (`runtime/stop_reports.rs`) where code from
+/// `eval` calls a function of an extension; 0 when no such call runs.
+pub const EVAL_SPOT_FIELD: u32 = CALLBACK_DEPTH_FIELD + 8;
+pub const EVAL_SPOT_ADDRESS: u64 = DATA_ADDRESS + EVAL_SPOT_FIELD as u64;
+/// The call that calls a function of an extension with [`USER_CALL_FLAG`]
+/// (`UserCall` in `runtime/value_cells.rs`): right only until something
+/// else is called, so the extension's piece reads it first.
+pub const USER_CALL_FIELD: u32 = EVAL_SPOT_FIELD + 8;
+#[allow(dead_code)]
+pub const USER_CALL_ADDRESS: u64 = DATA_ADDRESS + USER_CALL_FIELD as u64;
+/// The fields of the heap, of arrays, of scopes, of the piece for
+/// `eval` and of extensions, each with its size, in the order they are in: none may be where
 /// another is, and the last ends where the fields here do.
-const LAST_FIELD_ITEMS: [(u32, u32); 20] = [
+const LAST_FIELD_ITEMS: [(u32, u32); 26] = [
     (HEAP_STATE_FIELD, HEAP_LISTS_SIZE),
     (SETTINGS_STATE_FIELD, 8),
     (NAME_SHAPE_FIELD, 8),
@@ -321,6 +340,12 @@ const LAST_FIELD_ITEMS: [(u32, u32); 20] = [
     (EVAL_LIST_FIELD, 8),
     (FILE_LIST_FIELD, 16),
     (KEPT_KEYS_FIELD, KEPT_KEYS_SIZE),
+    (LAST_MISS_FIELD, LAST_MISS_SIZE),
+    (SEEDED_STATE_FIELD, 8),
+    (NUMBER_CALL_FIELD, 8),
+    (EXTENSION_TABLE_FIELD, 8),
+    (CALLBACK_DEPTH_FIELD, 8),
+    (EVAL_SPOT_FIELD, 8),
 ];
 const _: () = {
     let mut field_index = 1;
@@ -330,9 +355,8 @@ const _: () = {
         field_index += 1;
     }
     let (last_field, last_size) = LAST_FIELD_ITEMS[LAST_FIELD_ITEMS.len() - 1];
-    assert!(last_field + last_size <= LAST_MISS_FIELD);
-    assert!(LAST_MISS_FIELD + LAST_MISS_SIZE <= SEEDED_STATE_FIELD);
-    assert!(NUMBER_CALL_FIELD + 8 == HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+    assert!(last_field + last_size <= USER_CALL_FIELD);
+    assert!(USER_CALL_FIELD + 24 == HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 };
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
@@ -419,3 +443,36 @@ pub const TEXT_SIZE_OFFSET: u64 = 12;
 /// The most bytes the strings of one run may hold together: past it, the
 /// script stops with an error instead of running out of memory.
 pub const MAX_TEXT_TOTAL: u64 = 1 << 30;
+
+/// Where the runtime's pieces for extensions (`runtime/extension_runtime.rs`,
+/// epic 34, story 1) are loaded, one after the other, in a program that
+/// carries some: between the piece for `eval` and the one for names.
+pub const EXTENSION_PIECES_ADDRESS: u64 = EVAL_RUNTIME_ADDRESS + 0x0800_0000;
+/// The room each has.
+pub const EXTENSION_PIECE_SIZE: u64 = 0x0040_0000;
+/// What each has in the program's memory (`runtime/extension_place.rs`).
+pub const EXTENSION_PLACE_SIZE: u32 = 16;
+/// What the program's code leaves on the stack around a call of a function
+/// of an extension that calls the script (`CallTrace` there).
+#[allow(dead_code)]
+pub const CALL_TRACE_SIZE: u32 = 48;
+
+/// The number of a declared function whose name an extension of nphp has:
+/// its declaration fails.
+pub const EXTENSION_NAME_INDEX: u32 = u32::MAX;
+
+/// With the count of a call's values that an extension's piece gets:
+/// `call_user_func` or `call_user_func_array`, found by its name, makes the
+/// call: [`USER_CALL_FIELD`] says which, and with what.
+pub const USER_CALL_FLAG: u64 = 1 << 33;
+/// In a function table (`runtime/function_names.rs`), the line a function
+/// of an extension is declared at: it has no place in the script. Its
+/// record's count of parameters with no default value is 1 when it takes
+/// `...$values`, else 0 (the extension's piece counts them itself).
+pub const EXTENSION_RECORD_LINE: u32 = u32::MAX;
+/// How many there can be: a program's headers, two for each, are in the
+/// page before the runtime every program carries.
+pub const MOST_EXTENSIONS: u64 = 29;
+const _: () = assert!(
+    EXTENSION_PIECES_ADDRESS + MOST_EXTENSIONS * EXTENSION_PIECE_SIZE <= NAMES_RUNTIME_ADDRESS
+);

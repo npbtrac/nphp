@@ -4,6 +4,7 @@
 //! functions by name carries. Each piece builds this file into itself.
 
 use crate::array_blocks::{ArrayValue, ArrayView};
+use crate::array_items::ItemValue;
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HEAP_STATE_ADDRESS, INTEGER_TAG, MESSAGE_ADDRESS, MESSAGE_SIZE,
     PENDING_ADDRESS, PENDING_SIZE, TEXT_TAG, TRUE_TAG,
@@ -29,6 +30,29 @@ pub const FEW_ARGUMENTS_KIND: u8 = 10;
 /// Around the frame of a call `call_user_func` made with values given by
 /// name, in a message: its own frame follows (PHP shows both).
 pub const USER_CALL_MARK: u8 = 1;
+
+/// A call of `call_user_func` or `call_user_func_array` (its number) that
+/// calls a function of an extension: the cells of its own values
+/// ([`crate::native_layout::USER_CALL_FIELD`]).
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct UserCall {
+    pub function_number: i64,
+    pub first_cell: *const ItemValue,
+    pub value_count: u64,
+}
+
+/// The frames of a failed call: those that have [`USER_CALL_MARK`] already,
+/// and the last, which has no mark yet.
+#[cold]
+pub fn split_marked_frames(frame_bytes: &[u8]) -> (&[u8], &[u8]) {
+    match frame_bytes.iter().rposition(|&frame_byte| frame_byte == USER_CALL_MARK) {
+        Some(mark_offset) => frame_bytes.split_at(mark_offset + 1),
+        None => (&[], frame_bytes),
+    }
+}
+
 /// Not a failure: `exit` ends the script. Whether it gives an exit
 /// status (1 byte), the status, then the address and the length of the
 /// text to print follow (8 bytes each).
@@ -518,6 +542,37 @@ pub fn keep_message_bytes(error_level: i64, message_bytes: &[u8]) {
             message_length,
         );
         *(pending_bytes as *mut u64) = (used_length - 16 + entry_length) as u64;
+    }
+}
+
+/// Takes the messages that wait, for code that keeps its own.
+#[allow(dead_code)]
+#[cold]
+pub fn take_pending_messages(mut take_message: impl FnMut(i64, &[u8])) {
+    // Safety: the field is null or holds a block `keep_message_bytes`
+    // made, with its used length, its size, then the entries, each on 8
+    // bytes; it is taken off the field, so let go of once.
+    unsafe {
+        let pending_block = core::ptr::replace(
+            PENDING_ADDRESS as *mut *mut TextBlock,
+            core::ptr::null_mut(),
+        );
+        if pending_block.is_null() {
+            return;
+        }
+        let block_bytes = text_heap::find_text_bytes(pending_block);
+        let entries_end = 16 + *(block_bytes as *const u64) as usize;
+        let mut entry_offset = 16;
+        while entry_offset + 16 <= entries_end {
+            let error_level = *(block_bytes.add(entry_offset) as *const i64);
+            let message_length = *(block_bytes.add(entry_offset + 8) as *const u64) as usize;
+            take_message(
+                error_level,
+                core::slice::from_raw_parts(block_bytes.add(entry_offset + 16), message_length),
+            );
+            entry_offset += (16 + message_length).next_multiple_of(8);
+        }
+        release_uncounted(pending_block);
     }
 }
 

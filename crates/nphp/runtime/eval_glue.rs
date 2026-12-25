@@ -37,9 +37,7 @@ use crate::included_files::{
 use crate::named_arguments::check_required_arguments;
 use crate::scope_rules::add_listed_text;
 use crate::native_layout::{
-    DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS,
-    EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_STATE_ADDRESS,
-    FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, ARRAY_TAG, TEXT_TAG, UNSET_TAG,
+    ARRAY_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use crate::number_cells::{NumberPair, call_number};
 use crate::number_functions::NumberCall;
@@ -52,15 +50,17 @@ use crate::script_interpreter::{
     CodeSource, ErrorHandler, EvalHost, EvalPlace, FatalReport, InstructionFailure,
     NamedPairs, NamedValues, copy_path_text,
     RunStop, ShutdownCall,
-    FewArguments, SharedWorld, TraceFrame, call_eval_function, find_eval_parameter,
+    FewArguments, SharedWorld, ThrownError, TraceFrame, call_eval_function, find_eval_parameter,
     describe_function_failure, run_eval_in,
 };
-use crate::native_layout::CALL_RULE_ADDRESS;
+use crate::call_places::read_place;
+use crate::native_layout::{CALL_RULE_ADDRESS, MESSAGE_ADDRESS};
 use crate::value_types::CallRule;
 use crate::script_value::{ScriptValue, TextValue};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
-    BEGUN_REPORT_KIND, FATAL_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell, find_heap_state, keep_message,
+    BEGUN_REPORT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, ValueCell, find_heap_state,
+    keep_message, take_pending_messages,
     read_tag, release_value, view_cell, write_exit_call, write_failure, write_message,
 };
 use crate::value_rules::{
@@ -136,6 +136,10 @@ struct EvalState {
     /// failure travels out of the interpreters, and [`handle_failure`]
     /// gives this length to the compiled code, which reports it.
     waiting_message_length: Cell<u64>,
+    /// The error of the report begun last ([`write_begun_report`]), for
+    /// code from `eval` that called an extension's function that called
+    /// the function that failed.
+    begun_report: RefCell<Option<Box<FatalReport>>>,
 }
 
 /// The compiled program, as the code from `eval` sees it.
@@ -618,6 +622,17 @@ impl EvalHost for CompiledHost {
             .position(|(_, declared_name)| declared_name == parameter_name)
     }
 
+    fn find_rest_function(&mut self, lower_name: &[u8]) -> Option<&'static str> {
+        let function_number = find_script_function(lower_name)?;
+        // Safety: the table is the program's, the number was found in it,
+        // and nphp wrote the name of a function of its own.
+        unsafe {
+            find_function_record(find_links().function_table, function_number)
+                .filter(|function_record| function_record.takes_rest())
+                .map(|function_record| core::str::from_utf8_unchecked(function_record.function_name))
+        }
+    }
+
     fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)> {
         let function_number = find_script_function(lower_name)?;
         // Safety: the table is the program's, and the number was found in
@@ -660,6 +675,13 @@ impl EvalHost for CompiledHost {
         // Safety: the field is in the program's memory, which this one
         // thread reads and writes.
         let saved_rule = unsafe { rule_field.replace(call_rule as u64) };
+        let noted_place = find_eval_state().shared_world.borrow_mut().noted_call_place.take();
+        let spot_record = noted_place.map(|(call_path, call_line)| create_spot_record(&call_path, call_line));
+        let spot_field = EVAL_SPOT_ADDRESS as *mut u64;
+        // Safety: as above; the record stays until the call is over.
+        let saved_spot = unsafe {
+            spot_field.replace(spot_record.as_ref().map_or(0, |record_words| record_words.as_ptr() as u64))
+        };
         // Safety: the compiled code gave its entrance for calls by name
         // in the links; the number is one of the script's functions, and
         // the cells live until after the call (no borrow of this piece's
@@ -680,8 +702,22 @@ impl EvalHost for CompiledHost {
             }
         };
         // Safety: as above.
-        unsafe { *rule_field = saved_rule };
+        unsafe {
+            *rule_field = saved_rule;
+            *spot_field = saved_spot;
+        }
+        drop(spot_record);
         release_cells(&mut argument_cells);
+        // Safety: the table is the program's, and the number was found in
+        // it.
+        let is_extension = unsafe { find_function_record(find_links().function_table, function_number) }
+            .is_some_and(|function_record| function_record.is_extension());
+        if is_extension && message_length != 0 {
+            return Err(InstructionFailure::WarnedFirst(Box::new((
+                self.take_host_messages(),
+                read_extension_failure(message_length),
+            ))));
+        }
         if message_length != 0 {
             // The function could not start: its message waits at
             // MESSAGE_ADDRESS for the compiled code that ran the `eval`,
@@ -700,6 +736,110 @@ impl EvalHost for CompiledHost {
         }
         given_value
     }
+
+    fn take_host_messages(&mut self) -> Vec<(i64, String)> {
+        let mut message_items = Vec::new();
+        take_pending_messages(|error_level, message_bytes| {
+            message_items.push((error_level, read_text(message_bytes)));
+        });
+        message_items
+    }
+}
+
+/// Whether the program's function of this name (in lower case) is one of
+/// an extension.
+pub fn is_extension_function(lower_name: &[u8]) -> bool {
+    // Safety: the table is the program's, and the number was found in it.
+    find_script_function(lower_name)
+        .and_then(|function_number| unsafe {
+            find_function_record(find_links().function_table, function_number)
+        })
+        .is_some_and(|function_record| function_record.is_extension())
+}
+
+/// The record of a place in code from `eval`, as nphp writes one for the
+/// program's own (`runtime/stop_reports.rs`): the line, the length of the
+/// path, 8 bytes for no copied call, the path.
+fn create_spot_record(call_path: &str, call_line: u32) -> Vec<u64> {
+    let mut record_words = Vec::with_capacity(2 + call_path.len().div_ceil(8));
+    record_words.push(u64::from(call_line) | (call_path.len() as u64) << 32);
+    record_words.push(0);
+    for path_part in call_path.as_bytes().chunks(8) {
+        let mut word_bytes = [0; 8];
+        word_bytes[..path_part.len()].copy_from_slice(path_part);
+        record_words.push(u64::from_le_bytes(word_bytes));
+    }
+    record_words
+}
+
+#[cold]
+#[inline(never)]
+fn read_text(text_bytes: &[u8]) -> String {
+    String::from_utf8_lossy(text_bytes).into_owned()
+}
+
+/// The error a function of an extension left at [`MESSAGE_ADDRESS`]
+/// (`runtime/stop_reports.rs` reads one the same way), for the code from
+/// `eval` that called it.
+#[cold]
+fn read_extension_failure(message_length: u64) -> InstructionFailure {
+    // Safety: the address of the message just written, that many bytes.
+    let message_bytes = unsafe {
+        core::slice::from_raw_parts(
+            *(MESSAGE_ADDRESS as *const u64) as *const u8,
+            message_length as usize,
+        )
+    };
+    let (&stop_kind, mut message_rest) =
+        message_bytes.split_first().unwrap_or((&OWN_LIMIT_KIND, &[]));
+    if stop_kind == OWN_LIMIT_KIND {
+        return InstructionFailure::DescribedFailure(read_text(message_rest));
+    }
+    if stop_kind == BEGUN_REPORT_KIND
+        && let Some(mut fatal_report) = find_eval_state().begun_report.take()
+        && let Some((&address_bytes, length_bytes)) = message_rest.split_first_chunk::<8>()
+        && let Some(&length_bytes) = length_bytes.first_chunk::<8>()
+    {
+        // Safety: the bytes of a report stay.
+        let report_bytes = unsafe {
+            core::slice::from_raw_parts(
+                u64::from_le_bytes(address_bytes) as *const u8,
+                u64::from_le_bytes(length_bytes) as usize,
+            )
+        };
+        // The extension's function added its frame, after a mark.
+        let last_frame = report_bytes.rsplit(|&report_byte| report_byte == 0).next().unwrap_or_default();
+        fatal_report.add_extension_call(read_text(last_frame.get(1..).unwrap_or_default()));
+        return InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report));
+    }
+    let mut error_place = None;
+    if stop_kind == FEW_ARGUMENTS_KIND
+        && let Some((head_bytes, &address_bytes)) = message_rest.split_last_chunk::<8>()
+        && let Some(head_bytes) = head_bytes.strip_suffix(&[0])
+    {
+        message_rest = head_bytes;
+        let place_record = u64::from_le_bytes(address_bytes) as *const u8;
+        // Safety: the record of the function's declaration, or null.
+        let (declared_line, site_part, _) = unsafe { read_place(place_record) };
+        if !place_record.is_null() {
+            error_place = Some((create_site_path(site_part), declared_line));
+        }
+    }
+    let thrown_class = match stop_kind {
+        FEW_ARGUMENTS_KIND => Some(ThrownClass::ArgumentCountError),
+        FATAL_KIND => None,
+        _ => Some(ThrownClass::find_class_of(stop_kind)),
+    };
+    let (text_bytes, frame_bytes) = match message_rest.iter().rposition(|&text_byte| text_byte == 0) {
+        Some(frame_offset) => (&message_rest[..frame_offset], Some(&message_rest[frame_offset + 1..])),
+        None => (message_rest, None),
+    };
+    InstructionFailure::ThrownError(Box::new(ThrownError::create_placed(
+        thrown_class,
+        read_text(text_bytes),
+        frame_bytes.map(read_text),
+        error_place,
+    )))
 }
 
 /// `target = eval(code)` (`include_kind` 0), or `target = include path`
@@ -1140,6 +1280,7 @@ fn find_eval_state() -> &'static EvalState {
                 table_name_items: RefCell::new(Vec::new()),
                 site_text_items: RefCell::new(Vec::new()),
                 waiting_message_length: Cell::new(0),
+                begun_report: RefCell::new(None),
             });
             *state_field = Box::into_raw(eval_state);
             *(EVAL_FIND_ADDRESS as *mut u64) = nphp_find_eval_function as crate::function_names::EvalFindRoutine as usize as u64;
@@ -1364,7 +1505,7 @@ fn handle_failure(instruction_failure: InstructionFailure) -> u64 {
             unreachable!("the program's output routine stops it when writing fails")
         }
         InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report)) => {
-            write_begun_report(&fatal_report)
+            write_begun_report(fatal_report)
         }
         // What it prints is printed already, or is a text no one lets go
         // of any more.
@@ -1405,16 +1546,16 @@ fn handle_failure(instruction_failure: InstructionFailure) -> u64 {
                 call_frame,
                 ..
             } = *few_arguments;
-            let mut fatal_report = FatalReport::create_static(
+            let mut fatal_report = Box::new(FatalReport::create_static(
                 error_message,
                 declared_place.unwrap_or_default(),
-            );
+            ));
             fatal_report.thrown_class = Some(ThrownClass::ArgumentCountError);
             fatal_report.frame_items.push(TraceFrame {
                 call_place: None,
                 call_text: call_frame,
             });
-            write_begun_report(&fatal_report)
+            write_begun_report(fatal_report)
         }
         InstructionFailure::WarnedFirst(warned_failure) => {
             let (message_items, inner_failure) = *warned_failure;
@@ -1448,7 +1589,7 @@ fn keep_message_items(message_items: Vec<(i64, String)>) {
 /// its bytes, which stay (the program ends): the report's head, a 0
 /// byte, its tail, then each frame after a 0 byte, a frame whose place
 /// the compiled code knows starting with byte 3.
-fn write_begun_report(fatal_report: &FatalReport) -> u64 {
+fn write_begun_report(fatal_report: Box<FatalReport>) -> u64 {
     let mut head_text = String::new();
     let _ = write_fatal_report(
         fatal_report.thrown_class,
@@ -1505,6 +1646,7 @@ fn write_begun_report(fatal_report: &FatalReport) -> u64 {
         report_bytes.extend_from_slice(trace_frame.call_text.as_bytes());
     }
     let report_bytes = report_bytes.leak();
+    find_eval_state().begun_report.replace(Some(fatal_report));
     write_message(|message_writer| {
         message_writer.write_char(char::from(BEGUN_REPORT_KIND))?;
         message_writer.write_bytes(&(report_bytes.as_ptr() as u64).to_le_bytes())?;

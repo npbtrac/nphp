@@ -35,6 +35,9 @@ mod php_messages;
 #[path = "../src/php_settings.rs"]
 #[allow(dead_code)]
 mod php_settings;
+#[path = "extension_links.rs"]
+#[allow(dead_code)]
+mod extension_links;
 #[path = "program_settings.rs"]
 #[allow(dead_code)]
 mod program_settings;
@@ -59,6 +62,9 @@ mod path_store;
 mod eval_code_store;
 #[path = "../src/included_code.rs"]
 mod included_code;
+#[path = "../src/extension_registry.rs"]
+#[allow(dead_code)]
+mod extension_registry;
 #[path = "../src/script_reader.rs"]
 #[allow(dead_code)]
 mod script_reader;
@@ -113,6 +119,9 @@ mod slot_paths;
 #[path = "named_calls.rs"]
 #[allow(dead_code)]
 mod named_calls;
+#[path = "call_places.rs"]
+#[allow(dead_code)]
+mod call_places;
 #[path = "value_cells.rs"]
 #[allow(dead_code)]
 mod value_cells;

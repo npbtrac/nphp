@@ -16,7 +16,15 @@ mod array_blocks;
 mod array_items;
 mod array_paths;
 mod direct_lexer;
+mod extension_calls;
+mod extension_needs;
+mod extension_pieces;
+mod extension_place;
+// Shared with the runtime, which uses other parts of it.
+#[allow(dead_code)]
+mod extension_registry;
 mod float_functions;
+mod loaded_extensions;
 mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
 mod eval_code_store;
@@ -243,6 +251,7 @@ fn run_on_large_stack(mode_function: impl FnOnce() -> ExitCode + Send + 'static)
         .stack_size(RUN_STACK_SIZE)
         .spawn(|| {
             script_allocator::keep_thread_blocks();
+            extension_place::note_script_stack(RUN_STACK_SIZE);
             mode_function()
         });
     match run_thread.map(|join_handle| join_handle.join()) {
@@ -447,7 +456,7 @@ fn compile_script_file(compile_options: &CompileOptions) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let program_bytes =
+    let compiled_program =
         match read_script_program(Path::new(script_path), script_path, FileReading::ReadOnce)
             .and_then(|mut script_program| {
                 report_outside_files(&script_program, &site_root);
@@ -457,11 +466,20 @@ fn compile_script_file(compile_options: &CompileOptions) -> ExitCode {
                     find_start_settings(),
                 )
             }) {
-            Ok(program_bytes) => program_bytes,
+            Ok(compiled_program) => compiled_program,
             Err(script_error) => return report_reading_error(script_error),
         };
-    match write_program_file(Path::new(program_path), &program_bytes) {
-        Ok(()) => ExitCode::SUCCESS,
+    match write_program_file(Path::new(program_path), &compiled_program.program_bytes) {
+        Ok(()) => {
+            for (extension_name, piece_size) in &compiled_program.extension_sizes {
+                // Whoever reads it may have gone.
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "nphp: {program_path} has the extension {extension_name}: {piece_size} bytes"
+                );
+            }
+            ExitCode::SUCCESS
+        }
         Err(io_error) => {
             eprintln!("nphp: cannot write the program {program_path}: {io_error}");
             ExitCode::from(FAILURE_EXIT_CODE)

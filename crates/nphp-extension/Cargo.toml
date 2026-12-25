@@ -1,0 +1,14 @@
+[package]
+name = "nphp-extension"
+description = "The one interface between nphp and its extensions (dev-docs/10-extensions.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "nphp_extension"
+path = "src/lib.rs"
+test = false
+doctest = false

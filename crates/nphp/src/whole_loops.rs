@@ -185,6 +185,33 @@ fn find_slot_effect(
             written_slots.extend(argument_slot..argument_slot + argument_count);
             written_slots
         }
+        // Neither has a function of an extension, nor one it calls.
+        CodeInstruction::CallExtension {
+            target_slot,
+            call_bits,
+            argument_items,
+            ..
+        } => {
+            let mut written_slots = vec![target_slot];
+            written_slots.extend(
+                argument_items
+                    .iter()
+                    .enumerate()
+                    .filter(|&(argument_index, _)| call_bits >> argument_index & 1 != 0)
+                    .filter_map(|(_, argument_operand)| argument_operand.find_slot()),
+            );
+            written_slots
+        }
+        CodeInstruction::CallExtensionSlots {
+            target_slot,
+            argument_slot,
+            argument_count,
+            ..
+        } => {
+            let mut written_slots = vec![target_slot];
+            written_slots.extend(argument_slot..argument_slot + argument_count);
+            written_slots
+        }
         // The runtime puts the values where the call's names say, and lets
         // go of none of them.
         CodeInstruction::CallNamed { target_slot, .. } => vec![target_slot],
@@ -393,7 +420,9 @@ fn gives_other_type(code_instruction: CodeInstruction) -> bool {
         | CodeInstruction::ReadOffset { .. }
         | CodeInstruction::CompareValues { .. }
         | CodeInstruction::NotValue { .. }
-        | CodeInstruction::LoadPlacePath { .. } => true,
+        | CodeInstruction::LoadPlacePath { .. }
+        | CodeInstruction::CallExtension { .. }
+        | CodeInstruction::CallExtensionSlots { .. } => true,
         _ => false,
     }
 }

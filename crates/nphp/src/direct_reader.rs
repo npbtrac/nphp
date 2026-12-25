@@ -20,14 +20,16 @@ use super::{
     create_place, test_constant, turn_sides,
 };
 use crate::direct_lexer::{DirectKind, DirectToken, DirectTokens, read_direct_tokens};
+use crate::extension_registry::{find_constant, find_function_name};
 use crate::scope_names::ScopeNames;
 use crate::script_program::{
     AssignTarget, CombineOperator, IncludeKind, LogicOperator, ScriptConstant, ScriptFile,
     ScriptFunction, ScriptProgram, UnsetScope,
 };
-use crate::script_reader::{find_folder_path, is_php_function};
+use crate::script_reader::{
+    create_extension_constant, find_folder_path, is_php_constant, is_php_function,
+};
 use crate::source_words::{MarkKind, WordKind, mark, word};
-use crate::value_rules::is_php_constant;
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, OWN_FUNCTION_ITEMS, OffsetReadKind,
     StepDirection, ValueView, find_named_number, find_number_constant, is_number_function,
@@ -152,6 +154,9 @@ pub fn read_direct_program(
         reaches_globals: script_program.uses_globals,
         outside_slot_items: None,
         may_limit_time: true,
+        // Only a compiled program's own script has any.
+        #[cfg(not(nphp_runtime))]
+        extension_needs: crate::extension_needs::ExtensionNeeds::default(),
     };
     Some((script_program, bytecode_program))
 }
@@ -2412,6 +2417,12 @@ impl DirectReader<'_> {
             let value_operand = self.block_compiler.add_constant(known_constant);
             return self.create_constant_value(value_operand);
         }
+        if let Some(constant_item) = find_constant(constant_name) {
+            let value_operand = self
+                .block_compiler
+                .add_constant(create_extension_constant(constant_item.constant_value));
+            return self.create_constant_value(value_operand);
+        }
         if is_php_constant(constant_name) {
             return None;
         }
@@ -2452,7 +2463,9 @@ impl DirectReader<'_> {
                 .function_name
                 .eq_ignore_ascii_case(function_name)
         });
-        if !is_known {
+        // An extension's is found by its name too, and is no function a
+        // declaration could make.
+        if !is_known && find_function_name(function_name).is_none() {
             if is_php_function(function_name) {
                 return None;
             }

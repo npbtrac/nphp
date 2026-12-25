@@ -115,6 +115,10 @@ script can reach by name:
 The runtime's piece for names (`runtime/names_runtime.rs`) finds names
 in these tables, and is copied only into programs that use them.
 
+An extension's functions, constants and settings are found the same way;
+[a program carries](10-extensions.md#which-extensions-a-compiled-program-carries)
+the extensions it names, and all that could have a name it works out.
+
 **What it costs.** About 109 KB for the piece: a program with `$$name`,
 a call by name or `define` is 176,296 bytes. A variable found by name
 costs a search of its frame's sorted table; a call by name, a search of
@@ -258,6 +262,9 @@ request) is read while running, always, by
 a program is compiled in one place and runs in another. A value read
 while running is asked for at the moment the script needs it; a setting the script can change is kept
 in the program's memory and read where it applies.
+
+The settings of an extension follow the same rule, each with its mark in
+the extension's description ([extensions](10-extensions.md#4-constants-and-settings)).
 
 **What it costs.** A setting read while running is a load from the
 program's memory where it applies, or a system call the first time;

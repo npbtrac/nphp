@@ -1,0 +1,194 @@
+# Everything the interface of extensions offers (dev-docs/10-extensions.md):
+# each item another crate can name in crates/nphp-extension, and the
+# routines nphp gives it. A test compares this list with the sources;
+# after a change that is meant, write it again:
+#
+#   cargo test -p nphp --test extension_interface_test write_interface_list -- --ignored
+argument_values.rs: pub enum ArgumentValue<'value>
+argument_values.rs: pub enum ArgumentValue<'value>: NullValue
+argument_values.rs: pub enum ArgumentValue<'value>: BooleanValue(bool)
+argument_values.rs: pub enum ArgumentValue<'value>: IntegerNumber(i64)
+argument_values.rs: pub enum ArgumentValue<'value>: FloatNumber(f64)
+argument_values.rs: pub enum ArgumentValue<'value>: TextBytes(&'value [u8])
+argument_values.rs: pub enum ArgumentValue<'value>: ArrayItems(ArrayReader<'value>)
+argument_values.rs: pub enum ArrayKey<'key>
+argument_values.rs: pub enum ArrayKey<'key>: WholeNumber(i64)
+argument_values.rs: pub enum ArrayKey<'key>: TextBytes(&'key [u8])
+argument_values.rs: pub struct ArrayReader<'array>
+nphp's side, argument_values.rs: impl<'array> ArrayReader<'array>: pub const unsafe fn from_address(block_address: u64) -> ArrayReader<'array>
+argument_values.rs: impl<'array> ArrayReader<'array>: pub fn count_items(self) -> usize
+argument_values.rs: impl<'array> ArrayReader<'array>: pub fn is_list(self) -> bool
+argument_values.rs: impl<'array> ArrayReader<'array>: pub fn find_item(self, array_key: ArrayKey<'_>) -> Option<ArgumentValue<'array>>
+argument_values.rs: impl<'array> ArrayReader<'array>: pub fn walk_items(self) -> ArrayWalk<'array>
+argument_values.rs: pub struct ArrayWalk<'array>
+argument_values.rs: impl<'array> Iterator for ArrayWalk<'array>
+nphp's side, engine_side.rs: pub struct RawValue(pub MaybeUninit<u64>, pub MaybeUninit<u64>)
+nphp's side, engine_side.rs: pub type CallHost = NonNull<()>
+nphp's side, engine_side.rs: pub type FillBytes<'fill> = &'fill mut dyn FnMut(&mut [u8]) -> usize
+nphp's side, engine_side.rs: pub type DropState = unsafe fn(NonNull<u8>)
+nphp's side, engine_side.rs: pub type FoundPlace<'array> = (usize, ArrayKey<'array>, ArgumentValue<'array>)
+nphp's side, engine_side.rs: pub type ScriptResult = Result<RawValue, u64>
+nphp's side, engine_side.rs: declare_routines!: nphp_host_view_value: fn(raw_value: &RawValue) -> ArgumentValue<'_>
+nphp's side, engine_side.rs: declare_routines!: nphp_host_share_value: fn(raw_value: &RawValue) -> RawValue
+nphp's side, engine_side.rs: declare_routines!: nphp_host_release_value: fn(raw_value: &mut RawValue)
+nphp's side, engine_side.rs: declare_routines!: nphp_host_count_items: fn(block_address: u64) -> usize
+nphp's side, engine_side.rs: declare_routines!: nphp_host_check_list: fn(block_address: u64) -> bool
+nphp's side, engine_side.rs: declare_routines!: nphp_host_find_item: fn(block_address: u64, array_key: ArrayKey<'_>) -> Option<ArgumentValue<'static>>
+nphp's side, engine_side.rs: declare_routines!: nphp_host_read_place: fn(block_address: u64, first_place: usize) -> Option<FoundPlace<'static>>
+nphp's side, engine_side.rs: declare_routines!: nphp_host_create_plain: fn(plain_value: ArgumentValue<'_>) -> RawValue
+nphp's side, engine_side.rs: declare_routines!: nphp_host_create_text: fn(most_length: usize, fill_bytes: FillBytes<'_>) -> Option<RawValue>
+nphp's side, engine_side.rs: declare_routines!: nphp_host_append_text: fn(raw_text: &mut RawValue, added_bytes: &[u8]) -> bool
+nphp's side, engine_side.rs: declare_routines!: nphp_host_create_array: fn(room_count: usize) -> Option<RawValue>
+nphp's side, engine_side.rs: declare_routines!: nphp_host_set_item: fn(raw_array: &mut RawValue, array_key: Option<ArrayKey<'_>>, raw_item: RawValue) -> bool
+nphp's side, engine_side.rs: declare_routines!: nphp_host_count_given: fn(call_host: CallHost) -> usize
+nphp's side, engine_side.rs: declare_routines!: nphp_host_read_rest: fn(call_host: CallHost) -> &'static [&'static RawValue]
+nphp's side, engine_side.rs: declare_routines!: nphp_host_share_argument: fn(call_host: CallHost, argument_index: usize) -> RawValue
+nphp's side, engine_side.rs: declare_routines!: nphp_host_keep_message: fn(call_host: CallHost, message_level: MessageLevel, has_name: bool, message_text: Arguments<'_>)
+nphp's side, engine_side.rs: declare_routines!: nphp_host_stop_call: fn(call_host: CallHost, stop_kind: StopKind, argument_index: Option<usize>, message_text: Arguments<'_>) -> u64
+nphp's side, engine_side.rs: declare_routines!: nphp_host_stop_memory: fn(call_host: CallHost) -> u64
+nphp's side, engine_side.rs: declare_routines!: nphp_host_open_state: fn(call_host: CallHost, state_size: usize, drop_state: DropState) -> Option<(NonNull<u8>, bool)>
+nphp's side, engine_side.rs: declare_routines!: nphp_host_read_setting: fn(call_host: CallHost, setting_index: usize) -> Option<&'static [u8]>
+nphp's side, engine_side.rs: declare_routines!: nphp_host_call_function: fn(call_host: CallHost, argument_index: usize, argument_values: &mut [RawValue]) -> ScriptResult
+nphp's side, engine_side.rs: declare_routines!: nphp_host_list_extensions: fn(call_host: CallHost) -> &'static [LoadedExtension]
+function_call.rs: pub enum MessageLevel
+function_call.rs: pub enum MessageLevel: WarningMessage
+function_call.rs: pub enum MessageLevel: NoticeMessage
+function_call.rs: pub enum MessageLevel: DeprecatedMessage
+function_call.rs: pub enum StopKind
+function_call.rs: pub enum StopKind: PlainError
+function_call.rs: pub enum StopKind: TypeError
+function_call.rs: pub enum StopKind: ValueError
+function_call.rs: pub enum StopKind: ArgumentCountError
+function_call.rs: pub struct LoadedExtension
+function_call.rs: pub struct LoadedExtension: pub extension_name: &'static str
+function_call.rs: pub struct LoadedExtension: pub function_names: &'static [&'static str]
+function_call.rs: pub struct FunctionCall<'call, RequestState: 'static>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub const MOST_PARAMETERS: usize = 12
+nphp's side, function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub unsafe fn create_call(argument_items: &'call [ArgumentValue<'call>], call_host: CallHost, ) -> FunctionCall<'call, RequestState>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn count_given(&self) -> usize
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn read_argument(&self, argument_index: usize) -> ArgumentValue<'call>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn read_text(&self, argument_index: usize) -> &'call [u8]
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn read_optional_text(&self, argument_index: usize) -> Option<&'call [u8]>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn read_integer(&self, argument_index: usize) -> i64
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn read_optional_integer(&self, argument_index: usize) -> Option<i64>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn read_float(&self, argument_index: usize) -> f64
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn read_boolean(&self, argument_index: usize) -> bool
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn read_array(&self, argument_index: usize) -> ArrayReader<'call>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn count_rest(&self) -> usize
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn read_rest(&self, rest_index: usize) -> ArgumentValue<'call>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn share_argument(&mut self, argument_index: usize) -> GivenValue
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn share_rest(&mut self, rest_index: usize) -> GivenValue
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn create_text(&mut self, text_bytes: &[u8]) -> Result<OwnedText, CallStop>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn create_filled_text(&mut self, most_length: usize, mut fill_bytes: impl FnMut(&mut [u8]) -> usize, ) -> Result<OwnedText, CallStop>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn append_text(&mut self, owned_text: &mut OwnedText, added_bytes: &[u8], ) -> Result<(), CallStop>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn create_array(&mut self, room_count: usize) -> Result<OwnedArray, CallStop>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn append_item(&mut self, owned_array: &mut OwnedArray, item_value: impl Into<GivenValue>, ) -> Result<(), CallStop>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn set_item(&mut self, owned_array: &mut OwnedArray, array_key: ArrayKey<'_>, item_value: impl Into<GivenValue>, ) -> Result<(), CallStop>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn give_message(&mut self, message_level: MessageLevel, message_text: Arguments<'_>)
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn give_bare_message(&mut self, message_level: MessageLevel, message_text: Arguments<'_>)
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn refuse_argument(&mut self, stop_kind: StopKind, argument_index: usize, message_text: Arguments<'_>, ) -> CallStop
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn throw_error(&mut self, stop_kind: StopKind, message_text: Arguments<'_>) -> CallStop
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn open_state(&mut self) -> Result<&mut RequestState, CallStop>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn read_setting(&self, setting_index: usize) -> Option<&[u8]>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn call_function<const VALUE_COUNT: usize>(&mut self, argument_index: usize, argument_values: [GivenValue; VALUE_COUNT], ) -> Result<OwnedValue, CallStop>
+function_call.rs: impl<'call, RequestState: Default + 'static> FunctionCall<'call, RequestState>: pub fn list_extensions(&self) -> &'static [LoadedExtension]
+nphp's side, function_call.rs: pub fn create_raw(given_value: GivenValue) -> RawValue
+given_values.rs: pub type FunctionResult = Result<GivenValue, CallStop>
+given_values.rs: pub struct CallStop
+nphp's side, given_values.rs: impl CallStop: pub unsafe fn from_number(stop_number: u64) -> CallStop
+nphp's side, given_values.rs: impl CallStop: pub fn find_number(&self) -> u64
+given_values.rs: pub enum GivenValue
+given_values.rs: pub enum GivenValue: NullValue
+given_values.rs: pub enum GivenValue: BooleanValue(bool)
+given_values.rs: pub enum GivenValue: IntegerNumber(i64)
+given_values.rs: pub enum GivenValue: FloatNumber(f64)
+given_values.rs: pub enum GivenValue: HeldValue(OwnedValue)
+given_values.rs: impl From<bool> for GivenValue
+given_values.rs: impl From<i64> for GivenValue
+given_values.rs: impl From<f64> for GivenValue
+given_values.rs: impl From<OwnedText> for GivenValue
+given_values.rs: impl From<OwnedArray> for GivenValue
+given_values.rs: impl From<OwnedValue> for GivenValue
+given_values.rs: pub struct OwnedValue(RawValue)
+nphp's side, given_values.rs: impl OwnedValue: pub unsafe fn from_raw(raw_value: RawValue) -> OwnedValue
+nphp's side, given_values.rs: impl OwnedValue: pub fn into_raw(self) -> RawValue
+given_values.rs: impl OwnedValue: pub fn view_value(&self) -> ArgumentValue<'_>
+given_values.rs: impl Clone for OwnedValue
+given_values.rs: impl Drop for OwnedValue
+given_values.rs: pub struct OwnedText(pub(crate) OwnedValue)
+given_values.rs: impl OwnedText: pub fn find_bytes(&self) -> &[u8]
+given_values.rs: pub struct OwnedArray(pub(crate) OwnedValue)
+given_values.rs: impl OwnedArray: pub fn read_items(&self) -> crate::ArrayReader<'_>
+item_descriptions.rs: pub trait Extension: 'static
+item_descriptions.rs: pub trait Extension: 'static: type RequestState: Default + 'static
+item_descriptions.rs: pub trait Extension: 'static: const EXTENSION_NAME: &'static str
+item_descriptions.rs: pub trait Extension: 'static: const FUNCTION_ITEMS: &'static [FunctionDescription<Self::RequestState>]
+item_descriptions.rs: pub trait Extension: 'static: const CONSTANT_ITEMS: &'static [ConstantDescription] = &[]
+item_descriptions.rs: pub trait Extension: 'static: const SETTING_ITEMS: &'static [SettingDescription] = &[]
+item_descriptions.rs: pub type FunctionBody<RequestState> = fn(FunctionCall<'_, RequestState>) -> FunctionResult
+item_descriptions.rs: pub struct FunctionDescription<RequestState: 'static>
+item_descriptions.rs: pub struct FunctionDescription<RequestState: 'static>: pub function_name: &'static str
+item_descriptions.rs: pub struct FunctionDescription<RequestState: 'static>: pub parameter_items: &'static [ParameterDescription]
+item_descriptions.rs: pub struct FunctionDescription<RequestState: 'static>: pub returned_type: ValueType
+item_descriptions.rs: pub struct FunctionDescription<RequestState: 'static>: pub calls_script: bool
+item_descriptions.rs: pub struct FunctionDescription<RequestState: 'static>: pub function_body: FunctionBody<RequestState>
+item_descriptions.rs: pub struct ParameterDescription
+item_descriptions.rs: pub struct ParameterDescription: pub parameter_name: &'static str
+item_descriptions.rs: pub struct ParameterDescription: pub parameter_type: ValueType
+item_descriptions.rs: pub struct ParameterDescription: pub default_value: DefaultValue
+item_descriptions.rs: pub enum DefaultValue
+item_descriptions.rs: pub enum DefaultValue: RequiredArgument
+item_descriptions.rs: pub enum DefaultValue: NullValue
+item_descriptions.rs: pub enum DefaultValue: BooleanValue(bool)
+item_descriptions.rs: pub enum DefaultValue: IntegerNumber(i64)
+item_descriptions.rs: pub enum DefaultValue: FloatNumber(f64)
+item_descriptions.rs: pub enum DefaultValue: TextBytes(&'static [u8])
+item_descriptions.rs: pub enum DefaultValue: EmptyArray
+item_descriptions.rs: pub enum DefaultValue: UnknownDefault
+item_descriptions.rs: pub enum DefaultValue: RestValues
+item_descriptions.rs: pub struct ValueType(u16)
+item_descriptions.rs: impl ValueType: pub const NULL_TYPE: ValueType = ValueType(1)
+item_descriptions.rs: impl ValueType: pub const FALSE_TYPE: ValueType = ValueType(1 << 1)
+item_descriptions.rs: impl ValueType: pub const TRUE_TYPE: ValueType = ValueType(1 << 2)
+item_descriptions.rs: impl ValueType: pub const BOOLEAN_TYPE: ValueType = ValueType(1 << 1 | 1 << 2)
+item_descriptions.rs: impl ValueType: pub const INTEGER_TYPE: ValueType = ValueType(1 << 3)
+item_descriptions.rs: impl ValueType: pub const FLOAT_TYPE: ValueType = ValueType(1 << 4)
+item_descriptions.rs: impl ValueType: pub const TEXT_TYPE: ValueType = ValueType(1 << 5)
+item_descriptions.rs: impl ValueType: pub const ARRAY_TYPE: ValueType = ValueType(1 << 6)
+item_descriptions.rs: impl ValueType: pub const CALLABLE_TYPE: ValueType = ValueType(1 << 7)
+item_descriptions.rs: impl ValueType: pub const VOID_TYPE: ValueType = ValueType(1 << 9)
+item_descriptions.rs: impl ValueType: pub const MIXED_TYPE: ValueType = ValueType(((1 << 7) - 1) | (1 << 11))
+item_descriptions.rs: impl ValueType: pub const fn join_type(self, other_type: ValueType) -> ValueType
+item_descriptions.rs: impl ValueType: pub const fn allow_null(self) -> ValueType
+item_descriptions.rs: impl ValueType: pub const fn has_type(self, other_type: ValueType) -> bool
+item_descriptions.rs: impl ValueType: pub const fn find_number(self) -> u16
+item_descriptions.rs: pub struct ConstantDescription
+item_descriptions.rs: pub struct ConstantDescription: pub constant_name: &'static str
+item_descriptions.rs: pub struct ConstantDescription: pub constant_value: ConstantValue
+item_descriptions.rs: pub enum ConstantValue
+item_descriptions.rs: pub enum ConstantValue: NullValue
+item_descriptions.rs: pub enum ConstantValue: BooleanValue(bool)
+item_descriptions.rs: pub enum ConstantValue: IntegerNumber(i64)
+item_descriptions.rs: pub enum ConstantValue: FloatNumber(f64)
+item_descriptions.rs: pub enum ConstantValue: TextBytes(&'static [u8])
+item_descriptions.rs: pub struct SettingDescription
+item_descriptions.rs: pub struct SettingDescription: pub setting_name: &'static str
+item_descriptions.rs: pub struct SettingDescription: pub default_value: Option<&'static [u8]>
+item_descriptions.rs: pub struct SettingDescription: pub setting_access: SettingAccess
+item_descriptions.rs: pub struct SettingDescription: pub setting_rule: SettingRule
+item_descriptions.rs: pub struct SettingDescription: pub check_value: Option<fn(&[u8]) -> bool>
+nphp's side, item_descriptions.rs: impl SettingDescription: pub fn takes_value(&self, value_bytes: &[u8]) -> bool
+nphp's side, item_descriptions.rs: impl SettingDescription: pub fn takes_script_value(&self, value_bytes: &[u8]) -> bool
+item_descriptions.rs: pub enum SettingAccess
+item_descriptions.rs: pub enum SettingAccess: SystemOnly = 4
+item_descriptions.rs: pub enum SettingAccess: FolderToo = 6
+item_descriptions.rs: pub enum SettingAccess: ScriptToo = 7
+item_descriptions.rs: pub enum SettingRule
+item_descriptions.rs: pub enum SettingRule: FixedWhenCompiling
+item_descriptions.rs: pub enum SettingRule: ReadWhileRunning
+nphp's side, lib.rs: pub mod engine_side
+lib.rs: pub use argument_values::{ArgumentValue, ArrayKey, ArrayReader, ArrayWalk}
+nphp's side, lib.rs: pub use function_call::create_raw
+lib.rs: pub use function_call::{FunctionCall, LoadedExtension, MessageLevel, StopKind}
+lib.rs: pub use given_values::{CallStop, FunctionResult, GivenValue, OwnedArray, OwnedText, OwnedValue}
+lib.rs: pub use item_descriptions::{ ConstantDescription, ConstantValue, DefaultValue, Extension, FunctionBody, FunctionDescription, ParameterDescription, SettingAccess, SettingDescription, SettingRule, ValueType, }

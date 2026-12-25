@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::php_messages::find_level_constant;
+use nphp_extension::SettingDescription;
+
 use crate::php_settings::{
     CLI_CONFIG_ITEMS, CLI_FIRST_COUNT, OWN_SETTING_COUNT, OwnSetting, check_same_value,
     find_php_setting, read_int_number, write_settings_record,
@@ -173,6 +175,21 @@ impl StartSettings {
             .rev()
             .find(|(item_name, _)| item_name == entry_name)
             .map(|(_, entry_value)| entry_value.as_slice())
+    }
+
+    /// The value a setting of an extension starts with: the last one the
+    /// configuration gives that the setting takes, or its own.
+    pub fn find_extension_value(
+        &'static self,
+        setting_description: &SettingDescription,
+    ) -> Option<&'static [u8]> {
+        self.entry_items
+            .iter()
+            .rev()
+            .find(|(entry_name, _)| entry_name == setting_description.setting_name.as_bytes())
+            .map(|(_, entry_value)| entry_value.as_slice())
+            .filter(|entry_value| setting_description.takes_value(entry_value))
+            .or(setting_description.default_value)
     }
 
     /// The block a compiled program carries

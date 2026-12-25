@@ -26,7 +26,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 
+use nphp_extension::ConstantValue;
+
 use crate::array_blocks::ArrayKey;
+use crate::extension_registry::find_function_name;
 use crate::name_lists;
 use crate::path_store::FolderStore;
 use crate::php_messages::NoticeList;
@@ -51,7 +54,6 @@ use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GLOBALS_NAME, NameFilter,
     OwnDefault, ScopeUse, StepDirection, ValueBuffer, ValueView, check_special_name,
     find_own_parameters, find_text_key, find_type_name, format_value, has_php_function,
-    is_php_constant,
 };
 use crate::value_types::TypeSet;
 
@@ -177,15 +179,30 @@ fn read_arriving_code(
     program_reader.finish_program()
 }
 
-/// Whether PHP 8.5.13 has a built-in function of this name, in any case.
+/// Whether PHP 8.5.13 has a built-in constant of this name, or an
+/// extension of nphp's.
+pub fn is_php_constant(constant_name: &[u8]) -> bool {
+    crate::value_rules::is_php_constant(constant_name)
+        || crate::extension_registry::find_constant(constant_name).is_some()
+}
+
+/// Whether PHP has a function of this name, in any case: its own, which
+/// nphp may not have, or one of an extension nphp has.
 pub fn is_php_function(function_name: &str) -> bool {
+    find_function_name(function_name).is_some() || is_listed_function(function_name)
+}
+
+/// Whether PHP 8.5.13 with no ini file has a function of this name, in any
+/// case.
+fn is_listed_function(function_name: &str) -> bool {
     PHP_FUNCTION_FILTER.may_have(function_name.as_bytes())
         && has_php_function(function_name.to_ascii_lowercase().as_bytes())
 }
 
 /// [`is_php_function`] of a name already in lower case: no memory taken.
 pub fn is_php_lower_function(lower_name: &[u8]) -> bool {
-    PHP_FUNCTION_FILTER.may_have(lower_name) && has_php_function(lower_name)
+    crate::extension_registry::find_lower_function(lower_name).is_some()
+        || PHP_FUNCTION_FILTER.may_have(lower_name) && has_php_function(lower_name)
 }
 
 /// [`is_php_lower_function`], with the bit
@@ -3702,7 +3719,12 @@ impl<'reader> FileParser<'reader> {
             TokenKind::NameWord(name_word)
                 if self.peek_token().is_mark(mark!("(")) && !word_kind.is_reserved() =>
             {
-                self.parse_function_call(name_word)
+                match find_function_name(name_word) {
+                    Some(lower_name) => Ok(self
+                        .parse_argument_list()?
+                        .create_found_call(create_text_constant(lower_name))),
+                    None => self.parse_function_call(name_word),
+                }
             }
             TokenKind::NameWord(_)
                 if word_kind == word!("__file__")
@@ -3768,6 +3790,13 @@ impl<'reader> FileParser<'reader> {
                             unreachable!("no constant of numbers is one")
                         }
                     }));
+                }
+                if let Some(constant_item) =
+                    crate::extension_registry::find_constant(name_word.as_bytes())
+                {
+                    return Ok(ScriptExpression::ConstantValue(create_extension_constant(
+                        constant_item.constant_value,
+                    )));
                 }
                 if is_php_constant(name_word.as_bytes()) {
                     return Err(self.create_error(
@@ -5194,6 +5223,17 @@ fn add_argument_names(
         call_expression,
         name_items,
     }))
+}
+
+/// The value of a constant of an extension, as if the script wrote it.
+pub fn create_extension_constant(constant_value: ConstantValue) -> ScriptConstant {
+    match constant_value {
+        ConstantValue::NullValue => ScriptConstant::NullValue,
+        ConstantValue::BooleanValue(boolean_value) => ScriptConstant::BooleanValue(boolean_value),
+        ConstantValue::IntegerNumber(integer_value) => ScriptConstant::IntegerNumber(integer_value),
+        ConstantValue::FloatNumber(float_value) => ScriptConstant::FloatNumber(float_value),
+        ConstantValue::TextBytes(text_bytes) => ScriptConstant::TextBytes(text_bytes.to_vec()),
+    }
 }
 
 /// A string written in the script.

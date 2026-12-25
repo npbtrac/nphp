@@ -3112,6 +3112,11 @@ pub const MAX_CALL_DEPTH: u32 = 4_000_000;
 /// stops at this depth with PHP's error, before its own stack runs out.
 pub const MAX_HANDLER_DEPTH: u32 = 10_000;
 
+/// How many calls of the script's functions by those of extensions may
+/// run inside each other, in both modes: PHP runs them on its C stack too,
+/// and stops with [`STACK_LIMIT_MESSAGE`].
+pub const MAX_CALLBACK_DEPTH: u32 = 10_000;
+
 /// The message of the `Error` PHP 8.5.13 throws when its C stack runs out
 /// (`php -n`, with Linux's 8 MiB stack): what nphp throws past
 /// [`MAX_HANDLER_DEPTH`].
@@ -4359,16 +4364,26 @@ pub enum NamedConstant<'name> {
     MissingConstant,
 }
 
+/// What nphp knows of a name PHP or an extension may have a constant of.
+pub enum PhpName {
+    /// None of theirs.
+    OtherName,
+    /// One nphp doesn't have the value of yet.
+    MissingValue,
+    /// One of an extension.
+    KnownValue(ValueView<'static>),
+}
+
 /// What the value of a constant's name names, by PHP's rules: the name
 /// is the value's text (`null` is deprecated, and is the empty name);
 /// `constant` and `defined` take one leading `\` off (`define` keeps
 /// it); `true`, `false` and `null` in any case, and PHP's own constants
-/// (`is_php_constant`), exist already.
+/// (`find_php_constant`), exist already.
 pub fn find_named_constant<'name>(
     name_view: ValueView<'name>,
     constant_kind: ConstantKind,
     value_buffer: &'name mut ValueBuffer,
-    is_php_constant: impl FnOnce(&[u8]) -> bool,
+    find_php_constant: impl FnOnce(&[u8]) -> PhpName,
     notice_list: &NoticeList,
 ) -> Result<NamedConstant<'name>, FunctionFailure<'name>> {
     if name_view == ValueView::NullValue {
@@ -4417,9 +4432,16 @@ pub fn find_named_constant<'name>(
     } else {
         find_number_constant(bare_name)
     };
-    let is_known = known_value.is_some() || is_php_constant(bare_name);
+    let php_name = match known_value {
+        Some(known_value) => PhpName::KnownValue(known_value),
+        None => find_php_constant(bare_name),
+    };
+    let known_value = match php_name {
+        PhpName::OtherName => return Ok(NamedConstant::ScriptConstant(bare_name)),
+        PhpName::MissingValue => None,
+        PhpName::KnownValue(known_value) => Some(known_value),
+    };
     match (constant_kind, known_value) {
-        (_, _) if !is_known => Ok(NamedConstant::ScriptConstant(bare_name)),
         (ConstantKind::MakeConstant, _) => Err(FunctionFailure::ConstantDefined(bare_name)),
         (ConstantKind::CheckExists, _) => Ok(NamedConstant::PhpConstant),
         (ConstantKind::ReadValue, Some(known_value)) => Ok(NamedConstant::KnownValue(known_value)),
@@ -5173,6 +5195,10 @@ fn fail_array_callback(callback_view: ArrayView<'_>, find_kind: FindKind) -> Fun
     FunctionFailure::ArrayCallback(find_kind, callback_fault)
 }
 
+/// How PHP's errors for a value `call_user_func` can't call start.
+pub const USER_CALLBACK_START: &str =
+    "call_user_func(): Argument #1 ($callback) must be a valid callback, ";
+
 /// `call_user_func(): Argument #1 ($callback) must be a valid callback, `,
 /// for the function that takes the callback, by the kind of its search.
 fn write_callback_start(find_kind: FindKind, message_writer: &mut impl Write) -> core::fmt::Result {
@@ -5186,7 +5212,7 @@ fn write_callback_start(find_kind: FindKind, message_writer: &mut impl Write) ->
         FindKind::ArrayCall => {
             "call_user_func_array(): Argument #1 ($callback) must be a valid callback, "
         }
-        _ => "call_user_func(): Argument #1 ($callback) must be a valid callback, ",
+        _ => USER_CALLBACK_START,
     })
 }
 

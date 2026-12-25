@@ -243,6 +243,18 @@ pub trait SettingPlace {
     fn write_own_value(&mut self, own_setting: OwnSetting, value_bytes: &[u8]) -> bool;
     /// Gives it back the value it started with.
     fn restore_own_value(&mut self, own_setting: OwnSetting);
+    /// The value of a setting of an extension now; `None` when none has
+    /// this name.
+    fn read_extension_value(&self, setting_name: &[u8]) -> Option<Option<&[u8]>>;
+    /// Gives a setting of an extension a new value; `None` when none has
+    /// this name.
+    fn write_extension_value(
+        &mut self,
+        setting_name: &[u8],
+        value_bytes: &[u8],
+    ) -> Option<SettingChange<'static>>;
+    /// Gives it back the value it started with.
+    fn restore_extension_value(&mut self, setting_name: &[u8]);
 }
 
 /// The value of the setting `setting_name` (`ini_get`): `None` for no
@@ -254,6 +266,9 @@ pub fn find_setting_value<'place>(
 ) -> Option<Option<&'place [u8]>> {
     if let Some(own_setting) = OwnSetting::find_own_setting(setting_name) {
         return Some(setting_place.read_own_value(own_setting));
+    }
+    if let Some(extension_value) = setting_place.read_extension_value(setting_name) {
+        return Some(extension_value);
     }
     find_php_setting(setting_name).map(|php_setting| php_setting.built_in_value)
 }
@@ -300,6 +315,9 @@ pub fn change_setting<'value>(
         }
         return SettingChange::Changed(quantity_warning);
     }
+    if let Some(setting_change) = setting_place.write_extension_value(setting_name, value_bytes) {
+        return setting_change;
+    }
     match find_php_setting(setting_name) {
         Some(php_setting) if php_setting.access_bits & USER_ACCESS != 0 => {
             if check_same_value(php_setting.built_in_value, value_bytes) {
@@ -316,7 +334,9 @@ pub fn change_setting<'value>(
 pub fn restore_setting(setting_place: &mut impl SettingPlace, setting_name: &[u8]) {
     if let Some(own_setting) = OwnSetting::find_own_setting(setting_name) {
         setting_place.restore_own_value(own_setting);
+        return;
     }
+    setting_place.restore_extension_value(setting_name);
 }
 
 /// Whether a value given to a setting nphp doesn't have is PHP's

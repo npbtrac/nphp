@@ -12,6 +12,7 @@
 //! The messages are those of interpreter mode: both write them with
 //! `value_rules.rs`.
 
+use crate::extension_links::read_extension_constant;
 use crate::array_blocks::{ArrayFailure, ArrayValue};
 use crate::array_items::ItemValue;
 use crate::function_names::write_function_failure;
@@ -21,7 +22,7 @@ use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{ValueCell, copy_cell, keep_message, read_tag, view_cell, write_failure};
 use crate::value_rules::{
     ConstantKind, FunctionFailure, MAX_CONSTANTS, NamedConstant, OperationFailure, ValueBuffer,
-    ValueView, find_named_constant, is_php_constant,
+    PhpName, ValueView, find_named_constant, is_php_constant,
 };
 use crate::variable_names::{StoreFailure, find_stored_cell, make_stored_cell, visit_ordered_cells};
 
@@ -380,9 +381,17 @@ unsafe fn find_constant<'name>(
         // One the script made is never PHP's (`define` refuses PHP's); the
         // filter says at once that most names are none of PHP's.
         |name_bytes| {
-            is_php_constant(name_bytes)
+            if let Some(constant_value) = read_extension_constant(name_bytes) {
+                return PhpName::KnownValue(constant_value);
+            }
+            if is_php_constant(name_bytes)
                 // Safety: `store_cell` is the program's cell for its constants.
                 && unsafe { find_stored_cell(store_cell, name_bytes) }.is_none()
+            {
+                PhpName::MissingValue
+            } else {
+                PhpName::OtherName
+            }
         },
         notice_list,
     )

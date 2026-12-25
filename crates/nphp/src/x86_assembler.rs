@@ -826,6 +826,14 @@ impl CodeAssembler {
         self.emit_bytes(&[0xC9]); // leave: mov rsp, rbp; pop rbp
     }
 
+    /// `jmp` to an absolute address (a routine of the runtime).
+    pub fn emit_jump_address(&mut self, target_address: u64) {
+        self.emit_bytes(&[0xE9]);
+        self.runtime_fixups
+            .push((self.find_position(), target_address));
+        self.emit_bytes(&[0; 4]);
+    }
+
     pub fn emit_return(&mut self) {
         self.emit_bytes(&[0xC3]);
     }

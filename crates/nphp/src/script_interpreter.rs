@@ -26,6 +26,13 @@ use crate::array_items::{ItemValue, create_item, create_key_text, read_item};
 use crate::array_items::{KeyText, create_text_key};
 use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode, StepNumbers};
+#[cfg(not(nphp_runtime))]
+use crate::extension_place::PlaceData;
+use crate::extension_registry::FunctionIndex;
+#[cfg(not(nphp_runtime))]
+use crate::extension_registry::{
+    SETTING_ITEMS, find_numbered_function, find_parameter, find_setting,
+};
 use crate::included_code::{IncludedCode, IncludedPlace};
 #[cfg(nphp_runtime)]
 use crate::item_crossing::{create_item, create_key_text, read_item};
@@ -54,15 +61,15 @@ use crate::scope_rules::{
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeBlock, CodeInstruction, FRAME_MEMORY_SIZE, GLOBAL_FRAME,
     InlineSite, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, RETURNED_VALUE,
-    StoredOperand, ValueOperand, compile_bytecode, find_character_jump, find_jump_target,
-    find_once_read_texts, find_whole_cast, find_written_slot, list_operands, list_shown_slots,
-    read_direct_program, replace_operand, view_constant,
+    SHORT_ARGUMENT_COUNT, StoredOperand, ValueOperand, compile_bytecode, find_character_jump,
+    find_jump_target, find_once_read_texts, find_whole_cast, find_written_slot, list_operands,
+    list_shown_slots, read_direct_program, replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{FunctionBody, IncludeKind, NameMap, ScriptConstant, ScriptProgram};
 use crate::script_reader::{
-    is_php_bit_function, is_php_function, is_php_lower_function, name_include_file, read_eval_code,
-    read_file_bytes, read_included_code, resolve_include_path,
+    is_php_bit_function, is_php_constant, is_php_function, is_php_lower_function,
+    name_include_file, read_eval_code, read_file_bytes, read_included_code, resolve_include_path,
 };
 use crate::script_value::{GatheredText, PackedText, ScriptValue, TextValue};
 use crate::slot_paths::{
@@ -72,7 +79,6 @@ use crate::slot_paths::{
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::value_rules::MERSENNE_RAND_FUNCTION;
 use crate::value_rules::float_power::{choose_bits, convert_whole};
-use crate::value_rules::is_php_constant;
 use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArgumentSpot, ArithmeticOperator, CALLABLE_FUNCTION,
     COMBINED_FRACTION_FUNCTION, COMBINED_FRACTION_NOTICE, CONFIG_VALUE_FUNCTION, CONSTANT_FUNCTION,
@@ -84,18 +90,19 @@ use crate::value_rules::{
     MAX_HANDLER_DEPTH, MAX_NAMED_VARIABLES, MEMORY_USAGE_FUNCTION, MISSING_FUNCTION,
     NAMED_ARGUMENT_FAILURE, NameFailure, NamedConstant, NumberValue, OWN_FUNCTION_ITEMS,
     OWN_NAME_FILTER, OffsetReadKind, OperationFailure, PARSE_QUANTITY_FUNCTION,
-    PEAK_USAGE_FUNCTION, ParameterPlace, PointerUse, RAND_FUNCTION, REGISTER_SHUTDOWN_FUNCTION,
-    REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION, RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION,
-    SET_HANDLER_FUNCTION, SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, STACK_LIMIT_MESSAGE,
-    ScopeUse, StepDirection, StepOutcome, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
-    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, cast_value,
-    check_argument_position, check_own_count, check_special_name, combine_text_bytes,
-    compare_float_pair, compare_loosely, compare_number_text, compare_values, compute_arithmetic,
-    compute_number_pair, compute_plain_numbers, convert_error_level, convert_exit_argument,
-    convert_time_limit, convert_to_integer_argument, convert_to_text_argument, count_items,
-    find_array_key, find_given_name, find_log_target, find_named_constant, find_named_function,
-    find_own_default, find_own_name, find_own_place, find_rest_failure, find_text_offset,
-    find_usage_value, find_user_level, format_float, format_integer, format_value, increment_text,
+    PEAK_USAGE_FUNCTION, ParameterPlace, PhpName, PointerUse, RAND_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, REQUIRED_FILES_FUNCTION, RESET_PEAK_FUNCTION,
+    RESTORE_HANDLER_FUNCTION, SCANNED_FILES_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION,
+    SPREAD_ARRAY_CALL, SPREAD_CALL, STACK_LIMIT_MESSAGE, ScopeUse, StepDirection, StepOutcome,
+    TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
+    ValueBuffer, ValueView, cast_value, check_argument_position, check_own_count,
+    check_special_name, combine_text_bytes, compare_float_pair, compare_loosely,
+    compare_number_text, compare_values, compute_arithmetic, compute_number_pair,
+    compute_plain_numbers, convert_error_level, convert_exit_argument, convert_time_limit,
+    convert_to_integer_argument, convert_to_text_argument, count_items, find_array_key,
+    find_given_name, find_log_target, find_named_constant, find_named_function, find_own_default,
+    find_own_name, find_own_place, find_rest_failure, find_text_offset, find_usage_value,
+    find_user_level, format_float, format_integer, format_value, increment_text,
     is_number_function, is_text_operation, measure_text_operation, raise_whole_number,
     read_digit_text, read_plain_number, refuse_call_values, refuse_own_argument, step_value,
     test_condition, warn_other_container, warn_other_source, write_missing_argument,
@@ -182,6 +189,29 @@ pub struct FatalReport {
 /// in a compiled program (`STOP_PLACE_MARK` of `runtime/value_cells.rs`).
 const CALL_PLACE_MARK: u8 = 4;
 
+/// The report of a function for the end of the script that failed: its call
+/// has no place, nor has what fails in a function of PHP it calls with no
+/// function of the script between them (`is_own_call`: in itself).
+#[cfg(not(nphp_runtime))]
+fn remove_shutdown_places(run_stop: RunStop, is_own_call: bool) -> RunStop {
+    let RunStop::PhpFatal(mut fatal_report) = run_stop else {
+        return run_stop;
+    };
+    for trace_frame in &mut fatal_report.frame_items {
+        if trace_frame
+            .call_place
+            .as_ref()
+            .is_some_and(|place| place.1 == 0)
+        {
+            trace_frame.call_place = None;
+        }
+    }
+    if is_own_call || fatal_report.error_place.1 == 0 {
+        fatal_report.error_place = ("[no active file]".to_string(), 0);
+    }
+    RunStop::PhpFatal(fatal_report)
+}
+
 /// A frame of a stack trace: the call's place (`None` until the
 /// interpreter that made the call fills it), and the call. One that PHP
 /// makes itself (`[internal function]`) has an empty path.
@@ -202,6 +232,28 @@ impl TraceFrame {
 }
 
 impl FatalReport {
+    /// The error of a function of the script that an extension's function
+    /// called, which code from `eval` in a compiled program called: the
+    /// frame of that call, whose place the interpreter that runs the code
+    /// knows.
+    #[cfg(nphp_runtime)]
+    pub(crate) fn add_extension_call(&mut self, call_text: String) {
+        for trace_frame in &mut self.frame_items {
+            trace_frame
+                .call_place
+                .get_or_insert_with(|| (String::new(), 0));
+        }
+        self.frame_items.push(TraceFrame {
+            call_place: None,
+            call_text,
+        });
+        // A call PHP makes has no place in its message.
+        let place_words = format!(" in {}", char::from(CALL_PLACE_MARK));
+        self.error_message = self.error_message.replacen(&place_words, "", 1);
+        self.has_place_mark = false;
+        self.added_level = NO_FRAME_LEVEL;
+    }
+
     /// A fatal error PHP finds before the script runs (a function
     /// declared twice): no frame but `{main}`.
     pub fn create_static(error_message: String, error_place: (String, u32)) -> FatalReport {
@@ -253,6 +305,23 @@ pub(crate) struct ThrownError {
 }
 
 impl ThrownError {
+    /// The error of a function of an extension that the compiled program
+    /// called.
+    #[allow(dead_code)]
+    pub(crate) fn create_placed(
+        thrown_class: Option<ThrownClass>,
+        error_message: String,
+        call_frame: Option<String>,
+        error_place: Option<(String, u32)>,
+    ) -> ThrownError {
+        ThrownError {
+            thrown_class,
+            error_message,
+            call_frame,
+            error_place,
+        }
+    }
+
     /// The class, the message and the frame of PHP's function that
     /// failed, for the compiled code's report.
     #[allow(dead_code)]
@@ -896,6 +965,12 @@ fn prepare_bytecode(
                     instruction_items,
                     &bytecode_program.constant_items,
                 );
+                #[cfg(not(nphp_runtime))]
+                add_extension_jumps(
+                    &mut run_instruction_items,
+                    (code_block, &bytecode_program.inline_site_items),
+                    variable_count,
+                );
                 add_known_compares(&mut run_instruction_items, &bytecode_program.constant_items);
                 list_whole_casts(
                     &mut whole_cast_places,
@@ -1136,6 +1211,7 @@ fn create_interpreter<'run>(
         interpreter_key: INTERPRETER_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
         #[cfg(nphp_runtime)]
         interpreter_key: 1,
+        extension_call_place: (0, 0),
         constant_cache_items: vec![None; bytecode_program.constant_site_count as usize],
         eval_host,
         shared_world,
@@ -1227,6 +1303,51 @@ pub(crate) struct SharedWorld {
     /// program keeps them in its memory.
     #[cfg(not(nphp_runtime))]
     setting_store: SettingStore,
+    /// What the extensions keep for the request.
+    #[cfg(not(nphp_runtime))]
+    extension_store: ExtensionStore,
+    /// Where code from `eval` calls the function of an extension that is
+    /// about to start.
+    #[cfg(nphp_runtime)]
+    pub(crate) noted_call_place: Option<(String, u32)>,
+}
+
+/// What the extensions keep for the request, made when a function first
+/// asks for it, and the settings of theirs the script changed.
+#[cfg(not(nphp_runtime))]
+#[derive(Default)]
+struct ExtensionStore {
+    /// By the extension's index.
+    state_items: Vec<Option<ExtensionState>>,
+    /// By the setting's index among all.
+    setting_values: Vec<Option<Box<[u8]>>>,
+    /// How many calls their functions make of the script's run inside
+    /// each other ([`crate::value_rules::MAX_CALLBACK_DEPTH`]).
+    callback_depth: u32,
+}
+
+/// What an extension keeps: its memory, which the script's limit counts.
+#[cfg(not(nphp_runtime))]
+struct ExtensionState {
+    state_words: Box<[u64]>,
+    drop_state: nphp_extension::engine_side::DropState,
+}
+
+#[cfg(not(nphp_runtime))]
+impl ExtensionState {
+    fn find_address(&mut self) -> core::ptr::NonNull<u8> {
+        core::ptr::NonNull::from(&mut *self.state_words).cast()
+    }
+}
+
+#[cfg(not(nphp_runtime))]
+impl Drop for ExtensionState {
+    fn drop(&mut self) {
+        let state_address = self.find_address();
+        // Safety: the state was written where it is, and is used no more.
+        unsafe { (self.drop_state)(state_address) };
+        crate::script_value::release_block_bytes(size_of_val(&*self.state_words) as u64);
+    }
 }
 
 /// The values of nphp's own settings now, and how PHP's messages are
@@ -1261,11 +1382,13 @@ const KEPT_SETTING_NAMES: usize = 8;
 #[derive(Debug, Clone)]
 enum FoundSetting {
     /// One of nphp's own settings, whose value changes.
-    OwnValue(OwnSetting),
+    OwnSetting(OwnSetting),
     /// What `ini_get` gives for a setting of PHP's nphp doesn't have
     /// (its built-in value, which a script can't change), or for no
     /// setting (`false`).
     FixedValue(ScriptValue),
+    /// One of an extension's, read the long way.
+    ExtensionSetting,
 }
 
 #[cfg(not(nphp_runtime))]
@@ -1368,6 +1491,10 @@ impl SharedWorld {
             handler_store: HandlerStore::default(),
             #[cfg(not(nphp_runtime))]
             setting_store: SettingStore::create_store(),
+            #[cfg(not(nphp_runtime))]
+            extension_store: ExtensionStore::default(),
+            #[cfg(nphp_runtime)]
+            noted_call_place: None,
         }
     }
 
@@ -1734,6 +1861,48 @@ impl SettingPlace for SharedWorld {
         );
         self.apply_setting(own_setting);
     }
+
+    fn read_extension_value(&self, setting_name: &[u8]) -> Option<Option<&[u8]>> {
+        find_setting(setting_name).map(|setting_index| self.read_extension_setting(setting_index))
+    }
+
+    fn write_extension_value(
+        &mut self,
+        setting_name: &[u8],
+        value_bytes: &[u8],
+    ) -> Option<SettingChange<'static>> {
+        let setting_index = find_setting(setting_name)?;
+        if !SETTING_ITEMS[setting_index].takes_script_value(value_bytes) {
+            return Some(SettingChange::Refused);
+        }
+        let setting_values = &mut self.extension_store.setting_values;
+        if setting_values.len() <= setting_index {
+            setting_values.resize(setting_index + 1, None);
+        }
+        setting_values[setting_index] = Some(value_bytes.into());
+        Some(SettingChange::Changed(None))
+    }
+
+    fn restore_extension_value(&mut self, setting_name: &[u8]) {
+        if let Some(setting_index) = find_setting(setting_name)
+            && let Some(changed_value) = self.extension_store.setting_values.get_mut(setting_index)
+        {
+            *changed_value = None;
+        }
+    }
+}
+
+#[cfg(not(nphp_runtime))]
+impl SharedWorld {
+    /// The value of a setting of an extension now, by its index among
+    /// all: what the script gave it, or what it started with.
+    fn read_extension_setting(&self, setting_index: usize) -> Option<&[u8]> {
+        match self.extension_store.setting_values.get(setting_index) {
+            Some(Some(changed_value)) => Some(changed_value),
+            _ => crate::setting_files::find_start_settings()
+                .find_extension_value(SETTING_ITEMS[setting_index]),
+        }
+    }
 }
 
 /// Gives a setting a value, in the memory it has when there is enough
@@ -1764,7 +1933,8 @@ impl SharedWorld {
             return Some(found_setting.clone());
         }
         let found_setting = match OwnSetting::find_own_setting(name_bytes) {
-            Some(own_setting) => FoundSetting::OwnValue(own_setting),
+            Some(own_setting) => FoundSetting::OwnSetting(own_setting),
+            None if find_setting(name_bytes).is_some() => FoundSetting::ExtensionSetting,
             None => {
                 FoundSetting::FixedValue(match crate::php_settings::find_php_setting(name_bytes) {
                     Some(php_setting) => ScriptValue::TextString(TextValue::create_joined(
@@ -1848,6 +2018,29 @@ impl SharedWorld {
 /// In a compiled program, the settings are in the program's memory.
 #[cfg(nphp_runtime)]
 impl SettingPlace for SharedWorld {
+    fn read_extension_value(&self, setting_name: &[u8]) -> Option<Option<&[u8]>> {
+        crate::program_settings::ProgramPlace
+            .read_extension_value(setting_name)
+            // Safety: the program keeps the value until it changes.
+            .map(|found_value| {
+                found_value.map(|value_bytes| unsafe {
+                    core::slice::from_raw_parts(value_bytes.as_ptr(), value_bytes.len())
+                })
+            })
+    }
+
+    fn write_extension_value(
+        &mut self,
+        setting_name: &[u8],
+        value_bytes: &[u8],
+    ) -> Option<SettingChange<'static>> {
+        crate::program_settings::ProgramPlace.write_extension_value(setting_name, value_bytes)
+    }
+
+    fn restore_extension_value(&mut self, setting_name: &[u8]) {
+        crate::program_settings::ProgramPlace.restore_extension_value(setting_name);
+    }
+
     fn read_own_value(&self, own_setting: OwnSetting) -> Option<&[u8]> {
         crate::program_settings::read_own_value(own_setting)
     }
@@ -1992,6 +2185,10 @@ pub(crate) trait EvalHost {
     /// The parameter of that function named `parameter_name`, by its place
     /// in the list.
     fn find_host_parameter(&mut self, lower_name: &[u8], parameter_name: &[u8]) -> Option<usize>;
+    /// The name of a function of an extension that takes `...$values`, by
+    /// its name in lower case.
+    #[cfg(nphp_runtime)]
+    fn find_rest_function(&mut self, lower_name: &[u8]) -> Option<&'static str>;
     /// Where a function of the script is declared: a real path and a
     /// line; `None` for one of PHP's own.
     fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)>;
@@ -2003,6 +2200,11 @@ pub(crate) trait EvalHost {
         argument_values: Vec<ScriptValue>,
         call_rule: CallRule,
     ) -> Result<ScriptValue, InstructionFailure>;
+    /// The messages that call gave, when the host doesn't show them
+    /// itself: for the place of the call.
+    fn take_host_messages(&mut self) -> Vec<(i64, String)> {
+        Vec::new()
+    }
     /// Puts the variables of the scope that runs the code into
     /// `slot_cells`, by slot ([`ScriptValue::NoValue`] for none yet): those
     /// in `shared_slots`, or all of them. They come back when the code
@@ -2392,6 +2594,24 @@ fn describe_failure(
     }
 }
 
+#[cfg(not(nphp_runtime))]
+impl InstructionFailure {
+    /// An error PHP throws, or a fatal error (`None`), with no frame yet.
+    pub(crate) fn create_thrown(
+        thrown_class: Option<ThrownClass>,
+        error_message: String,
+    ) -> InstructionFailure {
+        describe_failure(Some(thrown_class), error_message, None)
+    }
+
+    /// Gives a failure of a function of an extension the frame of its
+    /// call, when it has none yet.
+    pub(crate) fn add_call_frame(&mut self, create_frame: impl FnOnce() -> String) {
+        let instruction_failure = core::mem::replace(self, InstructionFailure::UnsetStep);
+        *self = add_frame_text(instruction_failure, create_frame);
+    }
+}
+
 /// The failure of a call of PHP's function `function_name` with these
 /// values: the frame of the call goes with it.
 fn fail_function_call(
@@ -2464,9 +2684,19 @@ fn add_call_frame(
     function_name: &str,
     argument_values: &[ScriptValue],
 ) -> InstructionFailure {
+    add_frame_text(instruction_failure, || {
+        create_call_frame(function_name, argument_values)
+    })
+}
+
+/// [`add_call_frame`], with the frame's text.
+fn add_frame_text(
+    instruction_failure: InstructionFailure,
+    create_frame: impl FnOnce() -> String,
+) -> InstructionFailure {
     match instruction_failure {
         InstructionFailure::ThrownError(mut thrown_error) if thrown_error.call_frame.is_none() => {
-            thrown_error.call_frame = Some(create_call_frame(function_name, argument_values));
+            thrown_error.call_frame = Some(create_frame());
             InstructionFailure::ThrownError(thrown_error)
         }
         // A fatal error (the memory limit) inside the function: PHP shows
@@ -2479,7 +2709,7 @@ fn add_call_frame(
             InstructionFailure::ThrownError(Box::new(ThrownError {
                 thrown_class: None,
                 error_message,
-                call_frame: Some(create_call_frame(function_name, argument_values)),
+                call_frame: Some(create_frame()),
                 error_place: None,
             }))
         }
@@ -3041,12 +3271,13 @@ fn find_lower_function(
         return function_switch_items[function_number as usize].then_some(function_number);
     }
     if !OWN_NAME_FILTER.may_have(lower_name) {
-        return None;
+        return find_extension_number(lower_name);
     }
     OWN_FUNCTION_ITEMS
         .iter()
         .find(|(function_name, _)| function_name.as_bytes() == lower_name)
         .map(|(_, function_number)| *function_number)
+        .or_else(|| find_extension_number(lower_name))
 }
 
 /// Copies `part_bytes` into `name_buffer` from `part_start`, where they
@@ -3207,6 +3438,13 @@ fn find_listed_rule(function_number: i64, call_rule: CallRule) -> CallRule {
     }
 }
 
+/// Whether a function's number is that of one the script declares: nphp's
+/// own have one below 0, those of extensions and of code outside the
+/// program one above.
+fn is_script_number(function_number: i64) -> bool {
+    u32::try_from(function_number).is_ok()
+}
+
 /// Two 32-bit numbers in one word, the first in the high half.
 #[inline(always)]
 fn join_halves(high_half: u32, low_half: u32) -> u64 {
@@ -3276,6 +3514,37 @@ impl CharacterKey {
 
 /// The most slots a [`RunInstruction::CheckSlots`] checks.
 const MAX_CHECKED_SLOTS: usize = 8;
+
+/// A call of a function of an extension with a short entry, whose one value
+/// stays where it is, and the jump after it on what the function gives.
+#[cfg(not(nphp_runtime))]
+#[derive(Debug, Clone, Copy)]
+struct ExtensionStep {
+    short_routine: crate::extension_calls::ShortRoutine,
+    /// As [`create_call_facts`] gives them.
+    call_facts: u64,
+    argument_operand: PartOperand,
+    extension_index: u32,
+    target_slot: u32,
+    target_index: u32,
+    next_jump: NextJump,
+}
+
+#[cfg(not(nphp_runtime))]
+impl PartialEq for ExtensionStep {
+    /// Whether both are the same call: of the same function's entry.
+    fn eq(&self, other_step: &ExtensionStep) -> bool {
+        self.short_routine as usize == other_step.short_routine as usize
+            && self.call_facts == other_step.call_facts
+            && self.argument_operand == other_step.argument_operand
+            && self.target_slot == other_step.target_slot
+            && self.next_jump == other_step.next_jump
+            && self.target_index == other_step.target_index
+    }
+}
+
+#[cfg(not(nphp_runtime))]
+impl Eq for ExtensionStep {}
 
 /// An instruction as the loop runs it: a [`CodeInstruction`] whose
 /// operands' kinds are known, so it reads them without asking. A run
@@ -3607,6 +3876,19 @@ enum RunInstruction {
         stored_operand: StoredOperand,
         is_moved: bool,
     },
+    /// [`CodeInstruction::CallExtension`]
+    CallExtension {
+        target_slot: u32,
+        function_index: FunctionIndex,
+        argument_count: u8,
+        call_bits: u8,
+        argument_items: [PartOperand; SHORT_ARGUMENT_COUNT],
+    },
+    /// [`CodeInstruction::CallExtension`] of a function with a short entry,
+    /// whose one value stays where it is, and the jump after it on what the
+    /// function gives ([`add_extension_jumps`]).
+    #[cfg(not(nphp_runtime))]
+    CallExtensionJump(ExtensionStep),
     /// [`CodeInstruction::JoinParts`] with `part_count` parts, at once when
     /// each is a string or a whole number. `is_target_read`: the target is
     /// one of them.
@@ -4300,6 +4582,15 @@ enum RunInstruction {
         jump_when: bool,
         target_index: u32,
     },
+}
+
+/// The jump a step makes too, when the instruction after it jumps on its
+/// value and nothing else reads that: it is then stored nowhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextJump {
+    JumpOnFalse = 0,
+    JumpOnTrue = 1,
+    NoJump = 2,
 }
 
 /// The right side of a comparison in a step that joins it with others.
@@ -5431,6 +5722,9 @@ struct ScriptInterpreter<'run> {
     /// A `null` value written in the program, for an operand that has
     /// none.
     null_operand: ValueOperand,
+    /// The instruction that calls a function of an extension that may call
+    /// the script back: a block, and an index there.
+    extension_call_place: (usize, usize),
     /// The interpreter that runs this one's code, for code from `eval`.
     eval_host: Option<&'run mut dyn EvalHost>,
     shared_world: Rc<RefCell<SharedWorld>>,
@@ -5540,6 +5834,40 @@ struct ScriptInterpreter<'run> {
     /// For code that arrives: which of its own variables got the value of
     /// one the scope had made by name.
     given_slot_items: Vec<usize>,
+}
+
+/// What a function of an extension asks of the interpreter that calls it
+/// (`extension_place.rs`).
+#[cfg(not(nphp_runtime))]
+pub trait ExtensionCaller {
+    /// Keeps a message for the call's place.
+    fn keep_extension_message(&mut self, error_level: i64, message_text: String);
+    /// The memory of what the extension keeps for the request, and whether
+    /// it is new; `None` past the memory limit.
+    fn open_extension_state(
+        &mut self,
+        extension_index: usize,
+        state_size: usize,
+        drop_state: nphp_extension::engine_side::DropState,
+    ) -> Option<(core::ptr::NonNull<u8>, bool)>;
+    /// The value of a setting now, by its index among all: it stays where
+    /// it is until the script changes it.
+    fn read_extension_setting(&mut self, setting_index: usize) -> Option<&'static [u8]>;
+    /// The number of the function a value names; the error's text starts
+    /// as `write_start` writes it.
+    fn find_extension_callable(
+        &mut self,
+        callable_view: ValueView<'_>,
+        write_start: crate::extension_place::WriteText<'_>,
+    ) -> Result<i64, InstructionFailure>;
+    /// Calls that function; `write_frame` writes the frame of the
+    /// extension's function that calls it.
+    fn call_extension_callback(
+        &mut self,
+        function_number: i64,
+        argument_values: Vec<ScriptValue>,
+        write_frame: crate::extension_place::WriteText<'_>,
+    ) -> Result<ScriptValue, InstructionFailure>;
 }
 
 impl Drop for ScriptInterpreter<'_> {
@@ -9467,6 +9795,35 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                     go_to_found!(found_index)
                 }
+                #[cfg(nphp_runtime)]
+                RunInstruction::CallExtension { .. } => {
+                    unreachable!("code from eval finds these functions by their names")
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::CallExtensionJump(ref extension_step) => {
+                    match self.call_extension_shortly(extension_step) {
+                        Ok(Some(is_true)) => go_to_if!(
+                            is_true as u8 == extension_step.next_jump as u8,
+                            extension_step.target_index,
+                            1
+                        ),
+                        Ok(None) => Ok(()),
+                        Err(instruction_failure) => Err(*instruction_failure),
+                    }
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::CallExtension {
+                    target_slot,
+                    function_index,
+                    argument_count,
+                    call_bits,
+                    ref argument_items,
+                } => self.call_extension(
+                    target_slot,
+                    function_index,
+                    (argument_count, call_bits),
+                    argument_items,
+                ),
                 RunInstruction::FillSlot { .. } | RunInstruction::FillKeptSlot { .. } => {
                     let next_index = find_next_index!();
                     go_to!(self.run_default_step(run_instruction, next_index))
@@ -9494,6 +9851,7 @@ impl<'run> ScriptInterpreter<'run> {
                         }
                         LightExit::NotStarted => {}
                     }
+                    self.extension_call_place = (block_index, find_next_index!() - 1);
                     self.call_named(target_slot, callee_slot, argument_slot, named_index)
                 }
                 // `$GLOBALS['name']` of a variable with a value, a value
@@ -10009,6 +10367,14 @@ impl<'run> ScriptInterpreter<'run> {
         mut next_index: usize,
     ) -> Result<usize, InstructionFailure> {
         let code_index = next_index - 1;
+        if matches!(
+            code_instruction,
+            CodeInstruction::CallExtensionSlots { .. }
+                | CodeInstruction::CallFound { .. }
+                | CodeInstruction::CallNamed { .. }
+        ) {
+            self.extension_call_place = (self.running_block, code_index);
+        }
         let instruction_index = &mut next_index;
         let step_result = match code_instruction {
             CodeInstruction::SilenceStart { saved_slot } => {
@@ -10564,6 +10930,35 @@ impl<'run> ScriptInterpreter<'run> {
                 target_slot,
                 part_items,
             } => self.join_parts(target_slot, part_items),
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::CallExtension {
+                target_slot,
+                function_index,
+                argument_count,
+                call_bits,
+                argument_items,
+            } => self.call_extension(
+                target_slot,
+                function_index,
+                (argument_count, call_bits),
+                &argument_items,
+            ),
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::CallExtensionSlots {
+                target_slot,
+                function_index,
+                is_strict,
+                argument_slot,
+                argument_count,
+            } => self.call_extension_slots(
+                target_slot,
+                (function_index, is_strict),
+                (argument_slot, argument_count),
+            ),
+            #[cfg(nphp_runtime)]
+            CodeInstruction::CallExtension { .. } | CodeInstruction::CallExtensionSlots { .. } => {
+                unreachable!("code from eval finds these functions by their names")
+            }
             CodeInstruction::RandomInto {
                 target_slot,
                 minimum_operand,
@@ -13020,6 +13415,17 @@ impl<'run> ScriptInterpreter<'run> {
         }
         self.flush_to_host()
             .map_err(InstructionFailure::RunStopped)?;
+        // A function of an extension may give a message, then call a
+        // function of the script, which prints: the message comes first,
+        // with the place of the innermost `eval` that calls.
+        #[cfg(nphp_runtime)]
+        if crate::eval_glue::is_extension_function(lower_name)
+            && self.shared_world.borrow().noted_call_place.is_none()
+        {
+            let (block_index, instruction_index) = self.extension_call_place;
+            let call_place = self.find_instruction_place(block_index, instruction_index);
+            self.shared_world.borrow_mut().noted_call_place = Some(call_place);
+        }
         let is_script_scope = self.is_script_scope && self.shared_world.borrow().reaches_globals;
         if is_script_scope {
             self.lend_script_scope()?;
@@ -13029,11 +13435,19 @@ impl<'run> ScriptInterpreter<'run> {
             .as_mut()
             .expect("a function outside the program was found");
         let call_result = eval_host.call_host_function(lower_name, argument_values, call_rule);
+        let host_messages = match call_result {
+            Ok(_) => eval_host.take_host_messages(),
+            Err(_) => Vec::new(),
+        };
         // After a failure too: a stack trace may show them.
         if is_script_scope {
             self.take_script_scope()?;
         }
-        call_result
+        let given_value = call_result?;
+        for (error_level, error_message) in host_messages {
+            self.add_message(error_level, error_message);
+        }
+        Ok(given_value)
     }
 
     /// Calls the program's function `function_index` now, with these
@@ -13264,7 +13678,10 @@ impl<'run> ScriptInterpreter<'run> {
         {
             return Some(true);
         }
-        Some(is_php_bit_function(name_bytes, name_bit))
+        Some(
+            is_php_bit_function(name_bytes, name_bit)
+                || find_extension_number(name_bytes).is_some(),
+        )
     }
 
     /// `defined(name)` or `constant(name)` of a constant the script made,
@@ -13739,6 +14156,37 @@ impl<'run> ScriptInterpreter<'run> {
             };
             return self.give_call_result(target_slot, own_value);
         }
+        #[cfg(not(nphp_runtime))]
+        if let Some(function_index) = find_numbered_function(function_number) {
+            // `call_user_func` found by its name makes the call itself.
+            let is_strict = !is_user_call && self.is_running_strict();
+            if is_user_call {
+                // The values stay where they are: a stack trace shows them
+                // in the call of `call_user_func` too.
+                let argument_values = self.slot_cells
+                    [argument_slot as usize..(argument_slot + argument_count) as usize]
+                    .to_vec();
+                let given_value = self
+                    .call_extension_values(function_index, argument_values, is_strict)
+                    .map_err(|mut instruction_failure| {
+                        let first_slot = argument_slot as usize - 1;
+                        let user_values =
+                            &self.slot_cells[first_slot..=first_slot + argument_count as usize];
+                        hide_exhausted_frame(
+                            &mut instruction_failure,
+                            Some(create_call_frame("call_user_func", user_values)),
+                        );
+                        instruction_failure
+                    })?;
+                self.write_slot(target_slot, given_value);
+                return self.check_messages();
+            }
+            return self.call_extension_slots(
+                target_slot,
+                (function_index, is_strict),
+                (argument_slot, argument_count),
+            );
+        }
         if function_number >= OUTSIDE_FUNCTION_BASE {
             let lower_name =
                 self.outside_name_items[(function_number - OUTSIDE_FUNCTION_BASE) as usize].clone();
@@ -13753,7 +14201,7 @@ impl<'run> ScriptInterpreter<'run> {
             let found_value =
                 self.call_outside_function(&lower_name, argument_values, call_rule)?;
             self.write_slot(target_slot, found_value);
-            return Ok(());
+            return self.check_messages();
         }
         let function_index = function_number as u32;
         self.start_call(function_index)?;
@@ -13762,6 +14210,312 @@ impl<'run> ScriptInterpreter<'run> {
             self.pass_value(function_index, argument_index, argument_value);
         }
         self.finish_call(function_index, argument_count, target_slot)
+    }
+
+    /// [`RunInstruction::CallExtensionJump`] without its jump: what the
+    /// function gives, when that is `true` or `false` and the step jumps on
+    /// it; `None` when the value is in its slot. Written in the loop
+    /// of the steps: what is around a call costs as much as the function
+    /// does.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    fn call_extension_shortly(
+        &mut self,
+        extension_step: &ExtensionStep,
+    ) -> Result<Option<bool>, Box<InstructionFailure>> {
+        let argument_operand = extension_step.argument_operand;
+        let argument_cell = match argument_operand.find_slot() {
+            Some(slot_index) => {
+                let slot_cell = &self.slot_cells[slot_index as usize];
+                if matches!(slot_cell, ScriptValue::NoValue) {
+                    return Err(Box::new(InstructionFailure::UnsetOperand(0)));
+                }
+                &raw const *slot_cell
+            }
+            None => &self.constant_values[argument_operand.find_constant_index()],
+        };
+        let mut call_place = self.create_call_place(extension_step.extension_index);
+        // Safety: the value is the frame's or the program's, which stays
+        // while the function runs: it can't call the script. The value it
+        // gives is the caller's.
+        let given_value = unsafe {
+            crate::extension_calls::take_raw_value((extension_step.short_routine)(
+                argument_cell,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                extension_step.call_facts,
+                &mut call_place,
+            ))
+        };
+        // Most give `true` or `false`, and warn of nothing.
+        if let ScriptValue::BooleanValue(is_true) = given_value
+            && self.pending_message_items.is_empty()
+            && !self.notice_list.has_notices()
+        {
+            core::mem::forget(call_place);
+            if extension_step.next_jump != NextJump::NoJump {
+                return Ok(Some(is_true));
+            }
+            self.write_slot(
+                extension_step.target_slot,
+                ScriptValue::BooleanValue(is_true),
+            );
+            return Ok(None);
+        }
+        core::hint::cold_path();
+        // A call that stops the script gives no value.
+        if matches!(given_value, ScriptValue::NoValue) {
+            let instruction_failure = call_place.kept_failure.take();
+            return Err(Box::new(
+                instruction_failure.expect("the function says why"),
+            ));
+        }
+        self.write_slot(extension_step.target_slot, given_value);
+        match self.check_messages() {
+            Ok(()) => Ok(None),
+            Err(instruction_failure) => Err(Box::new(instruction_failure)),
+        }
+    }
+
+    /// Calls a function of an extension with values looked at where they
+    /// are ([`CodeInstruction::CallExtension`]).
+    #[cfg(not(nphp_runtime))]
+    #[inline(never)]
+    fn call_extension(
+        &mut self,
+        target_slot: u32,
+        function_index: FunctionIndex,
+        (argument_count, call_bits): (u8, u8),
+        argument_items: &[PartOperand; SHORT_ARGUMENT_COUNT],
+    ) -> Result<(), InstructionFailure> {
+        let function_entry = crate::extension_registry::find_entry(function_index);
+        // Written out, not a loop: this is what a call of a short function
+        // costs most.
+        macro_rules! find_cell {
+            ($argument_index:literal) => {
+                if $argument_index >= argument_count {
+                    core::ptr::null::<ScriptValue>()
+                } else {
+                    let argument_operand = &argument_items[$argument_index];
+                    match argument_operand.find_slot() {
+                        Some(slot_index) => {
+                            let slot_cell = &self.slot_cells[slot_index as usize];
+                            if matches!(slot_cell, ScriptValue::NoValue) {
+                                return Err(InstructionFailure::UnsetOperand($argument_index));
+                            }
+                            &raw const *slot_cell
+                        }
+                        None => &self.constant_values[argument_operand.find_constant_index()],
+                    }
+                }
+            };
+        }
+        const _: () = assert!(SHORT_ARGUMENT_COUNT == 4);
+        let cell_list = [find_cell!(0), find_cell!(1), find_cell!(2), find_cell!(3)];
+        let mut call_place = self.create_call_place(function_entry.extension_index);
+        let call_facts = create_call_facts(
+            u32::from(argument_count),
+            call_bits & crate::script_bytecode::STRICT_CALL_BIT != 0,
+        );
+        let [first_cell, second_cell, third_cell, fourth_cell] = cell_list;
+        // Safety: the values are the frame's and the program's, which stay
+        // while the function runs: it can't call the script. The value it
+        // gives is the caller's.
+        let given_value = unsafe {
+            crate::extension_calls::take_raw_value(match function_entry.short_routine {
+                Some(short_routine) => short_routine(
+                    first_cell,
+                    second_cell,
+                    third_cell,
+                    fourth_cell,
+                    call_facts,
+                    &mut call_place,
+                ),
+                None => (function_entry.listed_routine)(
+                    u64::from(function_entry.function_index),
+                    cell_list.as_ptr(),
+                    call_facts,
+                    &mut call_place,
+                    core::ptr::null_mut(),
+                ),
+            })
+        };
+        // A call that stops the script gives no value.
+        if matches!(given_value, ScriptValue::NoValue)
+            && let Some(instruction_failure) = call_place.kept_failure
+        {
+            return Err(instruction_failure);
+        }
+        // The temporary values it was given.
+        if call_bits & ((1 << SHORT_ARGUMENT_COUNT) - 1) != 0 {
+            for (argument_index, argument_operand) in argument_items.iter().enumerate() {
+                if call_bits >> argument_index & 1 != 0
+                    && let Some(slot_index) = argument_operand.find_slot()
+                {
+                    self.slot_cells[slot_index as usize] = ScriptValue::NoValue;
+                }
+            }
+        }
+        self.write_slot(target_slot, given_value);
+        self.check_messages()
+    }
+
+    /// Calls a function of an extension with the values of these slots,
+    /// which nothing reads again.
+    #[cfg(not(nphp_runtime))]
+    #[inline(never)]
+    fn call_extension_slots(
+        &mut self,
+        target_slot: u32,
+        (function_index, is_strict): (FunctionIndex, bool),
+        (argument_slot, argument_count): (u32, u32),
+    ) -> Result<(), InstructionFailure> {
+        let argument_values = self.slot_cells
+            [argument_slot as usize..(argument_slot + argument_count) as usize]
+            .iter_mut()
+            .map(|argument_cell| core::mem::replace(argument_cell, ScriptValue::NoValue))
+            .collect();
+        let given_value = self.call_extension_values(function_index, argument_values, is_strict)?;
+        self.write_slot(target_slot, given_value);
+        self.check_messages()
+    }
+
+    /// Calls a function of an extension with these values; one with none
+    /// was left out before one given by name.
+    #[cfg(not(nphp_runtime))]
+    fn call_extension_values(
+        &mut self,
+        function_index: FunctionIndex,
+        argument_values: Vec<ScriptValue>,
+        is_strict: bool,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        let function_entry = crate::extension_registry::find_entry(function_index);
+        let cell_list: Vec<*const ScriptValue> = argument_values
+            .iter()
+            .map(|argument_value| &raw const *argument_value)
+            .collect();
+        let mut call_place = self.create_call_place(function_entry.extension_index);
+        // Safety: the values stay in their list while the function runs.
+        let raw_value = unsafe {
+            (function_entry.listed_routine)(
+                u64::from(function_entry.function_index),
+                cell_list.as_ptr(),
+                create_call_facts(argument_values.len() as u32, is_strict),
+                &mut call_place,
+                core::ptr::null_mut(),
+            )
+        };
+        if let Some(instruction_failure) = call_place.kept_failure {
+            return Err(instruction_failure);
+        }
+        // Safety: the value a function gives, which is the caller's.
+        Ok(unsafe { crate::extension_calls::take_raw_value(raw_value) })
+    }
+
+    #[cfg(not(nphp_runtime))]
+    fn create_call_place(&mut self, extension_index: u32) -> PlaceData {
+        let extension_caller: *mut (dyn ExtensionCaller + '_) = self;
+        PlaceData {
+            // Safety: the same pointer; the call is over before the
+            // interpreter is.
+            extension_caller: unsafe {
+                core::mem::transmute::<
+                    *mut (dyn ExtensionCaller + '_),
+                    *mut (dyn ExtensionCaller + 'static),
+                >(extension_caller)
+            },
+            extension_index: extension_index as usize,
+            kept_failure: None,
+        }
+    }
+
+    /// The stop of a call a function of an extension made, `extension_frame`
+    /// that function's own frame: PHP shows the function it called as
+    /// called by `[internal function]`.
+    #[cfg(not(nphp_runtime))]
+    #[cold]
+    fn describe_callback_failure(
+        &mut self,
+        instruction_failure: InstructionFailure,
+        (user_frame, extension_frame): (Option<String>, String),
+        (block_index, instruction_index): (usize, usize),
+    ) -> InstructionFailure {
+        let call_place = Some(self.find_instruction_place(block_index, instruction_index));
+        let code_instruction =
+            self.bytecode_program.block_items[block_index].instruction_items[instruction_index];
+        // `call_user_func`, found by its name, made the call: PHP shows both.
+        let extension_frames = match self.describe_user_call(code_instruction, &self.slot_cells) {
+            Some(call_text) => vec![
+                TraceFrame::create_internal(extension_frame),
+                TraceFrame {
+                    call_place,
+                    call_text,
+                },
+            ],
+            None => vec![TraceFrame {
+                call_place,
+                call_text: extension_frame,
+            }],
+        };
+        let instruction_failure = match instruction_failure {
+            InstructionFailure::RunStopped(RunStop::PhpFatal(mut fatal_report)) => {
+                for trace_frame in &mut fatal_report.frame_items {
+                    trace_frame
+                        .call_place
+                        .get_or_insert_with(|| (String::new(), 0));
+                }
+                fatal_report
+                    .frame_items
+                    .extend(user_frame.map(TraceFrame::create_internal));
+                fatal_report.frame_items.extend(extension_frames);
+                self.add_own_frames(&mut fatal_report, block_index, instruction_index);
+                return InstructionFailure::RunStopped(RunStop::PhpFatal(fatal_report));
+            }
+            InstructionFailure::RunStopped(_) => return instruction_failure,
+            InstructionFailure::TooFewArguments(few_arguments) => {
+                let error_message = few_arguments.create_message(None);
+                InstructionFailure::ThrownError(Box::new(ThrownError {
+                    thrown_class: Some(ThrownClass::ArgumentCountError),
+                    error_message,
+                    call_frame: Some(few_arguments.call_frame),
+                    error_place: few_arguments.declared_place,
+                }))
+            }
+            instruction_failure => instruction_failure,
+        };
+        let has_frame = matches!(
+            &instruction_failure,
+            InstructionFailure::ThrownError(thrown_error) if thrown_error.call_frame.is_some()
+        );
+        InstructionFailure::RunStopped(
+            match self.create_failure(block_index, instruction_index, instruction_failure) {
+                RunStop::PhpFatal(mut fatal_report) => {
+                    if has_frame {
+                        fatal_report.frame_items[0].call_place = Some((String::new(), 0));
+                    }
+                    // The frame of `call_user_func` may be there already.
+                    let first_index = usize::from(has_frame);
+                    let has_user_frame =
+                        fatal_report
+                            .frame_items
+                            .get(first_index)
+                            .is_some_and(|trace_frame| {
+                                extension_frames.len() == 2
+                                    && trace_frame.call_text == extension_frames[1].call_text
+                            });
+                    fatal_report.frame_items.splice(
+                        first_index..first_index + usize::from(has_user_frame),
+                        user_frame
+                            .map(TraceFrame::create_internal)
+                            .into_iter()
+                            .chain(extension_frames),
+                    );
+                    RunStop::PhpFatal(fatal_report)
+                }
+                run_stop => run_stop,
+            },
+        )
     }
 
     /// `name(...$values)`, or `call_user_func_array(name, $values)`: the
@@ -13777,7 +14531,7 @@ impl<'run> ScriptInterpreter<'run> {
         else {
             unreachable!("a call by name has found its function")
         };
-        let values_value = if (0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
+        let values_value = if is_script_number(function_number) {
             self.take_slot(number_slot + 1)
         } else {
             // A stack trace may show the call of `call_user_func`.
@@ -13790,7 +14544,7 @@ impl<'run> ScriptInterpreter<'run> {
         if array_view.has_text_keys() {
             return Err(describe_function_failure(NAMED_ARGUMENT_FAILURE));
         }
-        if !(0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
+        if !is_script_number(function_number) {
             return self.call_value_list(target_slot, function_number, list_values(array_view));
         }
         let function_index = function_number as u32;
@@ -13816,9 +14570,12 @@ impl<'run> ScriptInterpreter<'run> {
     ) -> Result<(), InstructionFailure> {
         let call_rule = CallRule::create_code(self.is_running_strict());
         let call_rule = find_listed_rule(function_number, call_rule);
+        #[cfg(not(nphp_runtime))]
+        let user_call = matches!(function_number, USER_CALL_FUNCTION | ARRAY_CALL_FUNCTION)
+            .then(|| (function_number, argument_values.clone()));
         let (function_number, argument_values) =
             self.find_listed_call(function_number, argument_values)?;
-        if (0..OUTSIDE_FUNCTION_BASE).contains(&function_number) {
+        if is_script_number(function_number) {
             let function_index = function_number as u32;
             self.start_call(function_index)?;
             let argument_count = argument_values.len() as u32;
@@ -13827,8 +14584,21 @@ impl<'run> ScriptInterpreter<'run> {
             }
             return self.finish_call(function_index, argument_count, target_slot);
         }
-        let given_value = self.call_found_function(function_number, argument_values, call_rule)?;
-        self.give_call_result(target_slot, given_value)
+        let call_result = self.call_found_function(function_number, argument_values, call_rule);
+        #[cfg(not(nphp_runtime))]
+        let call_result = call_result.map_err(|mut instruction_failure| {
+            if let Some((user_number, user_values)) = &user_call
+                && find_numbered_function(function_number).is_some()
+            {
+                let own_name = find_own_name(*user_number).unwrap_or("?");
+                hide_exhausted_frame(
+                    &mut instruction_failure,
+                    Some(create_call_frame(own_name, user_values)),
+                );
+            }
+            instruction_failure
+        });
+        self.give_call_result(target_slot, call_result?)
     }
 
     /// The function that really runs, and its values, of a call by number:
@@ -13969,6 +14739,17 @@ impl<'run> ScriptInterpreter<'run> {
         }
         let known_place =
             |parameter_index: usize| ParameterPlace::KnownParameter(parameter_index as u32);
+        #[cfg(not(nphp_runtime))]
+        if let Some(function_index) = find_numbered_function(function_number) {
+            return find_parameter(function_index, argument_name)
+                .map(known_place)
+                .or_else(|| {
+                    crate::extension_registry::find_entry(function_index)
+                        .function_facts
+                        .has_rest()
+                        .then_some(ParameterPlace::RestValue)
+                });
+        }
         if function_number < OUTSIDE_FUNCTION_BASE {
             return self.script_program.function_items[function_number as usize]
                 .function_body
@@ -13978,8 +14759,14 @@ impl<'run> ScriptInterpreter<'run> {
         }
         let lower_name =
             self.outside_name_items[(function_number - OUTSIDE_FUNCTION_BASE) as usize].clone();
-        self.find_outside_parameter(&lower_name, argument_name)
-            .map(known_place)
+        let outside_place = self
+            .find_outside_parameter(&lower_name, argument_name)
+            .map(known_place);
+        #[cfg(nphp_runtime)]
+        if outside_place.is_none() && self.find_rest_function(&lower_name).is_some() {
+            return Some(ParameterPlace::RestValue);
+        }
+        outside_place
     }
 
     /// The parameter of a function outside the program, by its name in
@@ -14107,11 +14894,45 @@ impl<'run> ScriptInterpreter<'run> {
                 _ => rest_values.push((name_index, named_value)),
             }
         }
+        #[cfg(not(nphp_runtime))]
+        if let Some(function_index) = find_numbered_function(function_number) {
+            if !rest_values.is_empty() {
+                return Err(fail_last(refuse_extra_names(
+                    crate::extension_registry::find_entry(function_index)
+                        .function_facts
+                        .function_name,
+                    &argument_values,
+                    &rest_values,
+                    argument_names,
+                )));
+            }
+            let is_strict = !is_user_call && self.is_running_strict();
+            let call_result =
+                self.call_extension_values(function_index, argument_values, is_strict);
+            return match call_result {
+                Ok(given_value) => {
+                    self.write_slot(target_slot, given_value);
+                    self.check_messages()
+                }
+                Err(instruction_failure) => Err(instruction_failure),
+            };
+        }
         if function_number >= 0 {
             if function_number >= OUTSIDE_FUNCTION_BASE {
                 let lower_name = self.outside_name_items
                     [(function_number - OUTSIDE_FUNCTION_BASE) as usize]
                     .clone();
+                #[cfg(nphp_runtime)]
+                if !rest_values.is_empty()
+                    && let Some(function_name) = self.find_rest_function(&lower_name)
+                {
+                    return Err(fail_last(refuse_extra_names(
+                        function_name,
+                        &argument_values,
+                        &rest_values,
+                        argument_names,
+                    )));
+                }
                 // `call_user_func` with names makes the call itself.
                 let call_rule = if is_user_call {
                     CallRule::InternalCall
@@ -14121,7 +14942,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let found_value =
                     self.call_outside_function(&lower_name, argument_values, call_rule)?;
                 self.write_slot(target_slot, found_value);
-                return Ok(());
+                return self.check_messages();
             }
             let function_index = function_number as u32;
             let argument_count = argument_values.len() as u32;
@@ -14642,13 +15463,13 @@ impl<'run> ScriptInterpreter<'run> {
                 let mut shared_world = self.shared_world.borrow_mut();
                 match shared_world.find_named_setting(&name_text) {
                     Some(FoundSetting::FixedValue(fixed_value)) => fixed_value,
-                    Some(FoundSetting::OwnValue(own_setting)) => {
+                    Some(FoundSetting::OwnSetting(own_setting)) => {
                         match shared_world.read_own_text(own_setting) {
                             Some(own_text) => ScriptValue::TextString(own_text),
                             None => return false,
                         }
                     }
-                    None => return false,
+                    Some(FoundSetting::ExtensionSetting) | None => return false,
                 }
             }
             (
@@ -14665,7 +15486,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let mut shared_world = self.shared_world.borrow_mut();
                 // `memory_limit` may be refused, with warnings; PHP's
                 // settings stop nphp when they change.
-                let Some(FoundSetting::OwnValue(own_setting)) =
+                let Some(FoundSetting::OwnSetting(own_setting)) =
                     shared_world.find_named_setting(&name_text)
                 else {
                     return false;
@@ -14683,11 +15504,11 @@ impl<'run> ScriptInterpreter<'run> {
                 let name_text = name_text.clone();
                 let mut shared_world = self.shared_world.borrow_mut();
                 match shared_world.find_named_setting(&name_text) {
-                    Some(FoundSetting::OwnValue(own_setting)) => {
+                    Some(FoundSetting::OwnSetting(own_setting)) => {
                         shared_world.restore_own_value(own_setting);
                     }
                     Some(FoundSetting::FixedValue(_)) => {}
-                    None => return false,
+                    Some(FoundSetting::ExtensionSetting) | None => return false,
                 }
                 ScriptValue::NullValue
             }
@@ -14874,7 +15695,7 @@ impl<'run> ScriptInterpreter<'run> {
             view_argument(&argument_values[0]),
             ConstantKind::MakeConstant,
             &mut value_buffer,
-            |name_bytes: &[u8]| self.is_own_constant(name_bytes),
+            |name_bytes: &[u8]| self.find_php_name(name_bytes),
             &self.notice_list,
         );
         let name_bytes = match named_constant {
@@ -14918,14 +15739,23 @@ impl<'run> ScriptInterpreter<'run> {
     /// script made (`define` refuses PHP's). PHP's names are looked at
     /// first, as most names are none of them, which their filter says at
     /// once; so a name the script made is looked for only once.
-    fn is_own_constant(&self, name_bytes: &[u8]) -> bool {
-        is_php_constant(name_bytes)
-            && self
+    fn find_php_name(&self, name_bytes: &[u8]) -> PhpName {
+        if !is_php_constant(name_bytes)
+            || self
                 .shared_world
                 .borrow()
                 .constant_store
                 .find_value(name_bytes)
-                .is_none()
+                .is_some()
+        {
+            return PhpName::OtherName;
+        }
+        match crate::extension_registry::find_constant(name_bytes) {
+            Some(constant_item) => {
+                PhpName::KnownValue(crate::extension_registry::view_constant(constant_item))
+            }
+            None => PhpName::MissingValue,
+        }
     }
 
     fn check_constant(&self, argument_values: &[ScriptValue]) -> Result<bool, InstructionFailure> {
@@ -14934,7 +15764,7 @@ impl<'run> ScriptInterpreter<'run> {
             view_argument(&argument_values[0]),
             ConstantKind::CheckExists,
             &mut value_buffer,
-            |name_bytes: &[u8]| self.is_own_constant(name_bytes),
+            |name_bytes: &[u8]| self.find_php_name(name_bytes),
             &self.notice_list,
         )
         .map_err(|function_failure| {
@@ -14973,7 +15803,7 @@ impl<'run> ScriptInterpreter<'run> {
             view_argument(&argument_values[0]),
             ConstantKind::ReadValue,
             &mut value_buffer,
-            |name_bytes: &[u8]| self.is_own_constant(name_bytes),
+            |name_bytes: &[u8]| self.find_php_name(name_bytes),
             &self.notice_list,
         )
         .map_err(fail_constant)?;
@@ -15785,6 +16615,8 @@ impl<'run> ScriptInterpreter<'run> {
             code_instruction,
             CodeInstruction::CallFound { .. }
                 | CodeInstruction::CallNamed { .. }
+                | CodeInstruction::CallExtension { .. }
+                | CodeInstruction::CallExtensionSlots { .. }
                 | CodeInstruction::RandomInto { .. }
         ) {
             return None;
@@ -16067,6 +16899,14 @@ impl<'run> ScriptInterpreter<'run> {
             }
             return self.call_own_function(function_number, &argument_values, is_strict);
         }
+        #[cfg(not(nphp_runtime))]
+        if let Some(function_index) = find_numbered_function(function_number) {
+            return self.call_extension_values(
+                function_index,
+                argument_values,
+                call_rule == CallRule::StrictCode,
+            );
+        }
         if function_number >= OUTSIDE_FUNCTION_BASE {
             let lower_name =
                 self.outside_name_items[(function_number - OUTSIDE_FUNCTION_BASE) as usize].clone();
@@ -16103,7 +16943,9 @@ impl<'run> ScriptInterpreter<'run> {
             });
         match call_result {
             Ok(_) => self.print_messages_unplaced(),
-            Err(InstructionFailure::RunStopped(run_stop)) => Err(run_stop),
+            Err(InstructionFailure::RunStopped(run_stop)) => {
+                Err(remove_shutdown_places(run_stop, false))
+            }
             // Too few values: the call has no place to name.
             Err(InstructionFailure::TooFewArguments(few_arguments)) => {
                 let error_message = few_arguments.create_message(None);
@@ -16128,21 +16970,16 @@ impl<'run> ScriptInterpreter<'run> {
                 self.print_messages_unplaced()?;
                 Err(self.create_failure(0, 0, exit_failure))
             }
-            Err(instruction_failure) => match self.create_failure(0, 0, instruction_failure) {
-                RunStop::PhpFatal(mut fatal_report) => {
-                    // The call has no place: `[internal function]`.
-                    if let Some(first_frame) = fatal_report.frame_items.first_mut() {
-                        first_frame.call_place = None;
-                    }
-                    // Thrown by nphp's own function itself: no file runs.
-                    if is_own_call || fatal_report.error_place.1 == 0 {
-                        fatal_report.error_place.0 = "[no active file]".to_string();
-                        fatal_report.error_place.1 = 0;
-                    }
-                    Err(RunStop::PhpFatal(fatal_report))
+            Err(instruction_failure) => {
+                let mut run_stop = self.create_failure(0, 0, instruction_failure);
+                if let RunStop::PhpFatal(fatal_report) = &mut run_stop
+                    && let Some(first_frame) = fatal_report.frame_items.first_mut()
+                {
+                    // The call itself: `[internal function]`.
+                    first_frame.call_place = None;
                 }
-                run_stop => Err(run_stop),
-            },
+                Err(remove_shutdown_places(run_stop, is_own_call))
+            }
         }
     }
 
@@ -16465,8 +17302,20 @@ impl<'run> ScriptInterpreter<'run> {
             }
             return RunStop::PhpFatal(fatal_report);
         }
-        if let Some(call_text) = call_frame {
+        #[cfg_attr(not(nphp_runtime), allow(unused_mut))]
+        if let Some(mut call_text) = call_frame {
             let call_place = Some((file_path, line_number));
+            // A function that an extension's function called: the compiled
+            // program marks its frame (`runtime/extension_place.rs`).
+            #[cfg(nphp_runtime)]
+            while let Some(marked_text) = call_text.strip_prefix('\u{1}')
+                && let Some((inner_text, outer_text)) = marked_text.split_once('\u{1}')
+            {
+                fatal_report
+                    .frame_items
+                    .push(TraceFrame::create_internal(String::from(inner_text)));
+                call_text = String::from(outer_text);
+            }
             // `call_user_func` with names called it: PHP shows both calls,
             // when this one isn't its own.
             let user_frame = self
@@ -17496,6 +18345,173 @@ fn find_taken_name(
         .then(|| eval_host.find_host_place(lower_name.as_bytes()))
 }
 
+#[cfg(not(nphp_runtime))]
+impl ExtensionCaller for ScriptInterpreter<'_> {
+    fn keep_extension_message(&mut self, error_level: i64, message_text: String) {
+        self.add_message(error_level, message_text);
+    }
+
+    fn open_extension_state(
+        &mut self,
+        extension_index: usize,
+        state_size: usize,
+        drop_state: nphp_extension::engine_side::DropState,
+    ) -> Option<(core::ptr::NonNull<u8>, bool)> {
+        let state_items = &mut self.shared_world.borrow_mut().extension_store.state_items;
+        if state_items.len() <= extension_index {
+            state_items.resize_with(extension_index + 1, || None);
+        }
+        if let Some(extension_state) = &mut state_items[extension_index] {
+            return Some((extension_state.find_address(), false));
+        }
+        let word_count = state_size.div_ceil(8);
+        if !crate::script_value::reserve_block_bytes(8 * word_count as u64) {
+            return None;
+        }
+        let extension_state = state_items[extension_index].insert(ExtensionState {
+            state_words: vec![0; word_count].into(),
+            drop_state,
+        });
+        Some((extension_state.find_address(), true))
+    }
+
+    fn read_extension_setting(&mut self, setting_index: usize) -> Option<&'static [u8]> {
+        self.shared_world
+            .borrow()
+            .read_extension_setting(setting_index)
+            // Safety: the bytes stay where they are until the script
+            // changes the setting, which the caller promises to mind.
+            .map(|value_bytes| unsafe {
+                core::slice::from_raw_parts(value_bytes.as_ptr(), value_bytes.len())
+            })
+    }
+
+    fn find_extension_callable(
+        &mut self,
+        callable_view: ValueView<'_>,
+        write_start: crate::extension_place::WriteText<'_>,
+    ) -> Result<i64, InstructionFailure> {
+        let find_result = self.find_any_function(callable_view, FindKind::UserCall);
+        match find_result {
+            Ok(Some(function_number)) => Ok(function_number),
+            Ok(None) => unreachable!("a call finds a function, or fails"),
+            Err(InstructionFailure::ThrownError(mut thrown_error)) => {
+                // The words after those of `call_user_func`.
+                if let Some(reason_text) = thrown_error
+                    .error_message
+                    .strip_prefix(crate::value_rules::USER_CALLBACK_START)
+                {
+                    let mut error_message = crate::extension_place::collect_text(write_start);
+                    error_message.push_str(reason_text);
+                    thrown_error.error_message = error_message;
+                }
+                thrown_error.call_frame = None;
+                Err(InstructionFailure::ThrownError(thrown_error))
+            }
+            Err(instruction_failure) => Err(instruction_failure),
+        }
+    }
+
+    fn call_extension_callback(
+        &mut self,
+        function_number: i64,
+        argument_values: Vec<ScriptValue>,
+        write_frame: crate::extension_place::WriteText<'_>,
+    ) -> Result<ScriptValue, InstructionFailure> {
+        let call_place = self.extension_call_place;
+        if self.shared_world.borrow().extension_store.callback_depth
+            >= crate::value_rules::MAX_CALLBACK_DEPTH
+            || !crate::extension_place::has_stack_room()
+        {
+            return Err(describe_failure(
+                Some(Some(ThrownClass::Error)),
+                String::from(STACK_LIMIT_MESSAGE),
+                None,
+            ));
+        }
+        // The messages given so far come before what the function prints.
+        self.report_notices(call_place.0, call_place.1)
+            .map_err(InstructionFailure::RunStopped)?;
+        // `call_user_func` itself, called by the extension: its frame too.
+        let user_frame =
+            matches!(function_number, USER_CALL_FUNCTION | ARRAY_CALL_FUNCTION).then(|| {
+                let own_name = find_own_name(function_number).unwrap_or("?");
+                create_call_frame(own_name, &argument_values)
+            });
+        self.shared_world
+            .borrow_mut()
+            .extension_store
+            .callback_depth += 1;
+        let call_result =
+            self.call_found_function(function_number, argument_values, CallRule::InternalCall);
+        self.shared_world
+            .borrow_mut()
+            .extension_store
+            .callback_depth -= 1;
+        self.extension_call_place = call_place;
+        call_result.map_err(|mut instruction_failure| {
+            if function_number < 0 || find_numbered_function(function_number).is_some() {
+                hide_exhausted_frame(&mut instruction_failure, None);
+            }
+            let extension_frame = crate::extension_place::collect_text(write_frame);
+            self.describe_callback_failure(
+                instruction_failure,
+                (user_frame, extension_frame),
+                call_place,
+            )
+        })
+    }
+}
+
+/// How many values a call gives, and its file's rule of types, as
+/// `extension_calls.rs` takes them.
+#[cfg(not(nphp_runtime))]
+fn create_call_facts(argument_count: u32, is_strict: bool) -> u64 {
+    let strict_flag = if is_strict {
+        crate::extension_calls::STRICT_CALL_FLAG
+    } else {
+        0
+    };
+    u64::from(argument_count) | strict_flag
+}
+
+/// The number of a function of an extension, by its name in lower case.
+fn find_extension_number(lower_name: &[u8]) -> Option<i64> {
+    crate::extension_registry::find_function_number(lower_name)
+}
+
+/// With no memory left, PHP's stack trace has no call that PHP itself
+/// made of one of its functions: the frame of such a call is `outer_frame`
+/// then.
+#[cfg(not(nphp_runtime))]
+fn hide_exhausted_frame(instruction_failure: &mut InstructionFailure, outer_frame: Option<String>) {
+    if let InstructionFailure::ThrownError(thrown_error) = instruction_failure
+        && crate::value_rules::check_exhausted_message(thrown_error.error_message.as_bytes())
+    {
+        thrown_error.call_frame = outer_frame;
+    }
+}
+
+/// PHP's error for a value given by a name the function has no parameter
+/// for, though it takes any number of values.
+fn refuse_extra_names(
+    function_name: &'static str,
+    argument_values: &[ScriptValue],
+    rest_values: &[(usize, ScriptValue)],
+    argument_names: &[String],
+) -> InstructionFailure {
+    let mut shown_values = argument_values.to_vec();
+    let mut shown_names = Vec::with_capacity(rest_values.len());
+    for (name_index, rest_value) in rest_values {
+        shown_values.push(rest_value.clone());
+        shown_names.push(argument_names[*name_index].clone());
+    }
+    add_frame_text(
+        describe_function_failure(FunctionFailure::ExtraNames(function_name)),
+        || create_named_frame(function_name, &shown_values, &shown_names),
+    )
+}
+
 /// PHP's words for a declaration of `function_name`, whose name is
 /// taken, with the place of the first one, when it has one.
 fn describe_taken_name(function_name: &str, earlier_place: Option<(String, u32)>) -> String {
@@ -17760,6 +18776,11 @@ impl EvalHost for ScriptInterpreter<'_> {
                 .find_parameter(parameter_name),
             _ => self.find_outside_parameter(lower_name, parameter_name),
         }
+    }
+
+    #[cfg(nphp_runtime)]
+    fn find_rest_function(&mut self, lower_name: &[u8]) -> Option<&'static str> {
+        self.eval_host.as_mut()?.find_rest_function(lower_name)
     }
 
     fn find_host_place(&mut self, lower_name: &[u8]) -> Option<(String, u32)> {
@@ -19624,6 +20645,67 @@ fn add_known_compares(
                 },
             };
         }
+    }
+}
+
+/// A call of a short function of an extension with one value, and the jump
+/// after it on what it gives: both in one step. The jump stays where it
+/// is, for a value that isn't `true` or `false`, and after a warning.
+#[cfg(not(nphp_runtime))]
+fn add_extension_jumps(
+    run_instruction_items: &mut [RunInstruction],
+    (code_block, inline_site_items): (&CodeBlock, &[InlineSite]),
+    variable_count: u32,
+) {
+    let instruction_items = &code_block.instruction_items;
+    let mut read_counts = None;
+    for (call_index, &code_instruction) in instruction_items.iter().enumerate() {
+        let CodeInstruction::CallExtension {
+            target_slot,
+            function_index,
+            argument_count: 1,
+            call_bits,
+            argument_items,
+        } = code_instruction
+        else {
+            continue;
+        };
+        let function_entry = crate::extension_registry::find_entry(function_index);
+        let Some(short_routine) = function_entry.short_routine else {
+            continue;
+        };
+        if call_bits & 1 != 0 {
+            continue;
+        }
+        let read_counts = read_counts
+            .get_or_insert_with(|| count_slot_reads(code_block, inline_site_items, variable_count));
+        let is_read_once = target_slot >= variable_count
+            && read_counts.get((target_slot - variable_count) as usize) == Some(&1);
+        let (next_jump, target_index) = match instruction_items.get(call_index + 1) {
+            Some(&CodeInstruction::JumpIfValue {
+                condition_operand: ValueOperand::SlotValue(condition_slot),
+                jump_when,
+                target_index,
+            }) if condition_slot == target_slot && is_read_once => (
+                if jump_when {
+                    NextJump::JumpOnTrue
+                } else {
+                    NextJump::JumpOnFalse
+                },
+                target_index,
+            ),
+            _ => (NextJump::NoJump, 0),
+        };
+        let is_strict = call_bits & crate::script_bytecode::STRICT_CALL_BIT != 0;
+        run_instruction_items[call_index] = RunInstruction::CallExtensionJump(ExtensionStep {
+            short_routine,
+            call_facts: create_call_facts(1, is_strict),
+            argument_operand: argument_items[0],
+            extension_index: function_entry.extension_index,
+            target_slot,
+            target_index,
+            next_jump,
+        });
     }
 }
 
@@ -23376,6 +24458,19 @@ fn find_direct_call(
 
 fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
     match code_instruction {
+        CodeInstruction::CallExtension {
+            target_slot,
+            function_index,
+            argument_count,
+            call_bits,
+            argument_items,
+        } => RunInstruction::CallExtension {
+            target_slot,
+            function_index,
+            argument_count,
+            call_bits,
+            argument_items,
+        },
         CodeInstruction::CheckType {
             target_slot,
             source_operand: ValueOperand::SlotValue(source_slot),
