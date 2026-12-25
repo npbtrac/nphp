@@ -4468,10 +4468,10 @@ impl<'reader> FileParser<'reader> {
                 self.skip_token();
             }
             // The rest of story 3 of epic 19.
-            if is_reference && (is_rest || written_type.is_some()) {
+            if is_reference && is_rest {
                 return Err(self.create_error(
                     ErrorKind::NotSupported,
-                    "a parameter by reference (\"&\") with a type or \"...\"".to_string(),
+                    "a parameter by reference (\"&\") with \"...\"".to_string(),
                     line_number,
                 ));
             }

@@ -1653,8 +1653,20 @@ fn add_few_blocks(
         }) else {
             continue;
         };
+        let temporary_end = frame_layout
+            .name_store_slot
+            .or(frame_layout.argument_list_slot)
+            .unwrap_or(frame_layout.slot_count);
         frame_layout.name_store_slot = None;
-        block_compiler.slot_count = frame_layout.slot_count;
+        // Its checks of parameters by reference use the last temporary
+        // values of the function's own block, before what its frame keeps of
+        // the call. There are as many at least: that block has those checks.
+        let checked_count = function_body
+            .parameter_items
+            .iter()
+            .filter(|function_parameter| function_parameter.is_checked_apart())
+            .count() as u32;
+        block_compiler.slot_count = temporary_end - checked_count;
         block_compiler.variable_count = frame_layout.variable_count;
         block_compiler.current_file_index = function_body.file_index;
         block_compiler.current_frame_index = frame_items.len() as u32;
@@ -5143,16 +5155,63 @@ impl BlockCompiler {
         for (parameter_index, function_parameter) in parameter_items.iter().enumerate() {
             let parameter_slot = parameter_index as u32;
             self.fill_parameter(function_index, (parameter_index, function_parameter));
-            if let Some(type_set) = function_parameter.declared_type {
-                self.check_type(CheckedType {
-                    source_operand: ValueOperand::SlotValue(parameter_slot),
-                    target_slot: parameter_slot,
-                    type_set,
-                    strict_rule: self.find_caller_rule(),
-                    checked_place: (function_index, parameter_slot),
-                    instruction_place: create_place(function_parameter.line_number, [0, 0]),
-                });
-            }
+            self.check_parameter((function_index, parameter_slot), function_parameter);
+        }
+    }
+
+    /// The check of a parameter's type, when it has one. The value of one by
+    /// reference is checked apart, then is the variable's too when the
+    /// check made it another.
+    fn check_parameter(
+        &mut self,
+        (function_index, parameter_slot): (u32, u32),
+        function_parameter: &FunctionParameter,
+    ) {
+        let Some(type_set) = function_parameter.declared_type else {
+            return;
+        };
+        let is_apart = function_parameter.is_checked_apart();
+        let checked_slot = match is_apart {
+            true => self.allocate_temporary(),
+            false if function_parameter.is_reference => return,
+            false => parameter_slot,
+        };
+        if is_apart {
+            self.emit_instruction(
+                CodeInstruction::ReadShared {
+                    target_slot: checked_slot,
+                    variable_slot: parameter_slot,
+                    frame_index: 0,
+                    is_quiet: true,
+                    is_taken: false,
+                },
+                InstructionPlace::default(),
+            );
+        }
+        self.check_type(CheckedType {
+            source_operand: ValueOperand::SlotValue(checked_slot),
+            target_slot: checked_slot,
+            type_set,
+            strict_rule: self.find_caller_rule(),
+            checked_place: (function_index, parameter_slot),
+            instruction_place: create_place(function_parameter.line_number, [0, 0]),
+        });
+        if is_apart {
+            self.emit_instruction(
+                CodeInstruction::WriteShared {
+                    variable_slot: parameter_slot,
+                    source_operand: ValueOperand::SlotValue(checked_slot),
+                },
+                InstructionPlace::default(),
+            );
+            // An array it kept would be copied when it is changed.
+            self.emit_instruction(
+                CodeInstruction::UnsetSlot {
+                    variable_slot: checked_slot,
+                    keeps_room: false,
+                },
+                InstructionPlace::default(),
+            );
         }
     }
 
@@ -5252,24 +5311,14 @@ impl BlockCompiler {
         let parameter_items = &function_body.parameter_items[..function_body.count_required()];
         for (parameter_index, function_parameter) in parameter_items.iter().enumerate() {
             let parameter_slot = parameter_index as u32;
-            let instruction_place = create_place(function_parameter.line_number, [0, 0]);
             self.emit_instruction(
                 CodeInstruction::CheckGiven {
                     function_index,
                     parameter_index: parameter_slot,
                 },
-                instruction_place,
+                create_place(function_parameter.line_number, [0, 0]),
             );
-            if let Some(type_set) = function_parameter.declared_type {
-                self.check_type(CheckedType {
-                    source_operand: ValueOperand::SlotValue(parameter_slot),
-                    target_slot: parameter_slot,
-                    type_set,
-                    strict_rule: self.find_caller_rule(),
-                    checked_place: (function_index, parameter_slot),
-                    instruction_place,
-                });
-            }
+            self.check_parameter((function_index, parameter_slot), function_parameter);
         }
         // One had none: this never runs.
         let null_index = self.find_constant_index(ScriptConstant::NullValue);

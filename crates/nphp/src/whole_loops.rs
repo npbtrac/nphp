@@ -128,8 +128,6 @@ fn find_slot_effect(
         | CodeInstruction::StopUnmatched { .. }
         | CodeInstruction::RefuseReference { .. }
         | CodeInstruction::WriteGlobal { .. }
-        | CodeInstruction::WriteShared { .. }
-        | CodeInstruction::ShareSlot { .. }
         | CodeInstruction::UnsetGlobal { .. }
         | CodeInstruction::SilenceEnd { .. }
         | CodeInstruction::CheckName { .. }
@@ -140,6 +138,12 @@ fn find_slot_effect(
         | CodeInstruction::EnterBody { .. }
         // It writes only a cell of the place's own.
         | CodeInstruction::KeepDefault { .. } => Vec::new(),
+        CodeInstruction::WriteShared { variable_slot, .. } => vec![variable_slot],
+        // Both hold the reference after it.
+        CodeInstruction::ShareSlot {
+            target_slot,
+            source_slot,
+        } => vec![target_slot, source_slot],
         CodeInstruction::UseScope {
             target_slot,
             scope_use: ScopeUse::CollectNames | ScopeUse::ListVariables,

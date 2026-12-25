@@ -702,6 +702,17 @@ pub struct FunctionParameter {
     pub line_number: u32,
 }
 
+impl FunctionParameter {
+    /// Whether its type is checked on a copy of its value: it is by
+    /// reference, and some value is not of the type.
+    pub fn is_checked_apart(&self) -> bool {
+        self.is_reference
+            && self
+                .declared_type
+                .is_some_and(|type_set| !type_set.has_types(TypeSet::MIXED_TYPE))
+    }
+}
+
 /// One file of the program, as one scope includes it: a file included
 /// by the script and inside a function is read once for each, since its
 /// variables are the script's in one and the function's in the other.

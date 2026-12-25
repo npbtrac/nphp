@@ -195,7 +195,6 @@ fn refuse_unbuilt_parameters() {
         ("scope-name", "$n = 'a'; $$n = 2; f($a);"),
         ("compact", "$l = compact('a'); f($a);"),
         ("globals", "f($a); echo $GLOBALS['a'];"),
-        ("type", "function g(array &$x) {}"),
         ("rest", "function g(&...$x) {}"),
     ] {
         let script_text =

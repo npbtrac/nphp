@@ -427,7 +427,7 @@ fn refuse_before_running() {
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: not supported: a parameter by reference (\"&\") with a type or \"...\" in main.php on line 1\n",
+                "nphp: not supported: a parameter by reference (\"&\") with \"...\" in main.php on line 1\n",
             ),
         ),
         (
