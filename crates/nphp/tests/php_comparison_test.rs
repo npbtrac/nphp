@@ -316,7 +316,76 @@ fn read_memory_places(process_id: i32) -> String {
         }
     }
     add_mapping(&mapping_name, &field_items, is_resident);
+    place_text.push_str(&describe_file_pages(process_id));
     place_text
+}
+
+/// The pages of each file a living process has mapped that are in its
+/// memory, 64 KiB (what Linux maps around a page that is read) a
+/// character: `.` for none, `#` for all 16, else how many, in base 16.
+/// Before them, how many times the process asked for a page.
+fn describe_file_pages(process_id: i32) -> String {
+    use std::os::unix::fs::FileExt;
+    let mut page_text = String::new();
+    let stat_text = std::fs::read_to_string(format!("/proc/{process_id}/stat")).unwrap_or_default();
+    let stat_items: Vec<&str> = stat_text
+        .rsplit_once(") ")
+        .map_or("", |(_, later_text)| later_text)
+        .split_whitespace()
+        .collect();
+    if stat_items.len() > 9 {
+        page_text.push_str(&format!(
+            "    pages asked for: {} in memory, {} read from the disk\n",
+            stat_items[7], stat_items[9]
+        ));
+    }
+    let Ok(page_file) = std::fs::File::open(format!("/proc/{process_id}/pagemap")) else {
+        page_text.push_str("    its pages cannot be read\n");
+        return page_text;
+    };
+    let map_text = std::fs::read_to_string(format!("/proc/{process_id}/maps")).unwrap_or_default();
+    for map_line in map_text.lines().filter(|map_line| map_line.contains('/')) {
+        let Some((start_text, end_text)) = map_line
+            .split_whitespace()
+            .next()
+            .and_then(|range_text| range_text.split_once('-'))
+        else {
+            continue;
+        };
+        let (Ok(start_address), Ok(end_address)) = (
+            u64::from_str_radix(start_text, 16),
+            u64::from_str_radix(end_text, 16),
+        ) else {
+            continue;
+        };
+        let page_count = ((end_address - start_address) / 4096) as usize;
+        let mut entry_bytes = vec![0u8; page_count * 8];
+        if page_file
+            .read_exact_at(&mut entry_bytes, start_address / 4096 * 8)
+            .is_err()
+        {
+            page_text.push_str(&format!("    {start_text}: its pages cannot be read\n"));
+            continue;
+        }
+        let window_text: String = entry_bytes
+            .chunks(16 * 8)
+            .map(|window_bytes| {
+                let present_count = window_bytes
+                    .chunks(8)
+                    .filter(|entry| entry[7] & 0x80 != 0)
+                    .count();
+                match present_count {
+                    0 => '.',
+                    16 => '#',
+                    _ => char::from_digit(present_count as u32, 16).unwrap_or('?'),
+                }
+            })
+            .collect();
+        page_text.push_str(&format!(
+            "    {start_text}, 64 KiB a character: {window_text}\n"
+        ));
+    }
+    page_text
 }
 
 /// How much a copy of `program_path` holds, for each way a file can come
@@ -768,7 +837,9 @@ fn compare_script(
                     "{script_label} in {mode_name}: {measured_name} {used_percent:.1}%"
                 ));
             }
-            if !is_met && measured_name == "memory" {
+            if (!is_met || std::env::var_os("NPHP_REPORT_MEMORY").is_some())
+                && measured_name == "memory"
+            {
                 // One more run, not measured, to say where the memory is.
                 let place_measure = trace_one_run(
                     compared_mode.run_program,
@@ -986,7 +1057,14 @@ fn read_places_of_a_run() {
     let program_folder = test_program.parent().expect("its folder");
     let place_measure = trace_one_run(&test_program, &["--list"], program_folder, true);
     assert!(place_measure.peak_memory > 0);
-    for expected_part in ["VmHWM:", "RssAnon:", "RssFile:", "Rss "] {
+    for expected_part in [
+        "VmHWM:",
+        "RssAnon:",
+        "RssFile:",
+        "Rss ",
+        "pages asked for: ",
+        ", 64 KiB a character: #",
+    ] {
         assert!(
             place_measure.memory_places.contains(expected_part),
             "{expected_part} in:\n{}",
