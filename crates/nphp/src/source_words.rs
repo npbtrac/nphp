@@ -412,6 +412,8 @@ const WORD_ITEMS: &[(&str, u8)] = &[
     ("is_callable", IS_OWN_CALL),
     ("func_num_args", IS_OWN_CALL),
     ("func_get_arg", IS_OWN_CALL),
+    ("func_get_args", IS_OWN_CALL),
+    ("call_user_func_array", IS_OWN_CALL),
     ("define", IS_OWN_CALL),
     ("defined", IS_OWN_CALL),
     ("constant", IS_OWN_CALL),
@@ -645,6 +647,13 @@ mod source_words_tests {
             assert_eq!(WordKind::find_kind(word_text), word_kind);
             assert_eq!(WordKind::find_kind(&word_text.to_uppercase()), word_kind);
             for other_name in [format!("{word_text}s"), format!("_{word_text}")] {
+                // `func_get_arg` and an `s` is one of them too.
+                if WORD_ITEMS
+                    .iter()
+                    .any(|&(known_text, _)| known_text == other_name)
+                {
+                    continue;
+                }
                 assert_eq!(WordKind::find_kind(&other_name), WordKind::OTHER_NAME);
             }
         }

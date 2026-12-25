@@ -25,6 +25,8 @@ $copy_check = 0;
 $kept_list = [1, 2, 3, 4, 5, 6, 7, 8];
 $walk_total = 0;
 $walk_check = 0;
+$apart_total = 0;
+$apart_check = 0;
 $turn_count = 0;
 $turn_index = 0;
 for ($pass_index = 0; $pass_index < 10000; $pass_index++) {
@@ -118,6 +120,13 @@ for ($pass_index = 0; $pass_index < 10000; $pass_index++) {
         }
         $walk_total += next($number_map) + end($number_list) + key($number_list);
         $walk_check += 2 * $first_number + 2 * $second_number + 8;
+
+        // Two values a function returns, taken apart, swapped, and given on
+        // from an array to a function that takes any number of them.
+        [$low_number, $high_number] = order_pair($first_number, $second_number);
+        [$low_number, $high_number] = [$high_number, $low_number];
+        $apart_total += add_rest($low_number, ...[$high_number, 3]);
+        $apart_check += $first_number + $second_number + 5;
         $turn_index = $pass_index * 100 + $turn_place + 1;
     }
 }
@@ -125,6 +134,15 @@ for ($pass_index = 0; $pass_index < 10000; $pass_index++) {
 function change_copy($given_list, $place_number, $new_number) {
     $given_list[$place_number] = $new_number;
     return $given_list;
+}
+
+function order_pair($left_number, $right_number) {
+    if ($left_number > $right_number) { return [$right_number, $left_number]; }
+    return [$left_number, $right_number];
+}
+
+function add_rest($start_number, ...$rest_items) {
+    return $start_number + $rest_items[0] + $rest_items[1] + count($rest_items);
 }
 echo "\ntotals\n";
 echo $literal_total, ' ', $literal_check, "\n";
@@ -139,4 +157,5 @@ echo $text_total, ' ', $text_check, "\n";
 echo $size_total, ' ', $size_check, "\n";
 echo $copy_total, ' ', $copy_check, "\n";
 echo $walk_total, ' ', $walk_check, "\n";
+echo $apart_total, ' ', $apart_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";
