@@ -28,6 +28,7 @@ use crate::script_program::{
     NamedCall, PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction,
     ScriptProgram, ScriptStatement, SharedCall, SharedUse, SwitchCase, TemplatePart, UnsetScope,
 };
+use crate::shared_variables::SharedSlotMap;
 use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
     ComparisonOperator, FindKind, INI_ALTER_FUNCTION, INI_RESTORE_FUNCTION, INI_SET_FUNCTION,
@@ -607,6 +608,8 @@ pub enum CodeInstruction {
         function_index: u32,
         parameter_index: u32,
     },
+    /// The same of a variable nphp can't give so yet.
+    RefuseUnbuilt,
     /// The start of a `foreach` over `source`: the array, or `[]` with
     /// PHP's warning for any other value, goes into `list_slot`, and the
     /// first place to look at into the slot after it.
@@ -1337,7 +1340,7 @@ impl BytecodeProgram {
 /// Turns `script_program` into instructions. The statements of its files
 /// go as they are read, so that both are never there whole.
 pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
-    crate::shared_variables::mark_shared_variables(script_program);
+    let shared_slot_map = crate::shared_variables::mark_shared_variables(script_program);
     let variable_count = script_program.variable_names.count_names() as u32;
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
     block_compiler.unset_scope = script_program.unset_scope.clone();
@@ -1413,6 +1416,7 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
                 .then(|| String::from(script_function.find_first_name()))
         })
         .collect();
+    block_compiler.shared_slot_map = shared_slot_map;
     block_compiler.global_slot_items = script_program.global_slot_items.clone();
     block_compiler.named_read_slots = script_program.changes_named_items.then(Vec::new);
     // The bodies are not the script's frame, though they have its index.
@@ -2032,6 +2036,8 @@ struct BlockCompiler {
     /// each with its slot; `None` for code that arrived, whose scope has
     /// more than its own.
     written_names: Option<Rc<ScopeNames>>,
+    /// The variables used with `&`, in every scope.
+    shared_slot_map: SharedSlotMap,
     /// The names of the script's own variables that `$GLOBALS[<name>]`
     /// gives, by the index their operand has ([`GLOBAL_NAME_BASE`]), and
     /// the slot of one written in the script.
@@ -5558,6 +5564,7 @@ impl BlockCompiler {
             | CodeInstruction::EnterBody { .. }
             | CodeInstruction::RefuseReference { .. }
             | CodeInstruction::RefuseArgument { .. }
+            | CodeInstruction::RefuseUnbuilt
             // What was worked out stays in the parameter.
             | CodeInstruction::KeepDefault { .. } => None,
             CodeInstruction::CopyValue {
@@ -7103,6 +7110,7 @@ impl BlockCompiler {
             surely_set_slots: Vec::new(),
             unset_scope: UnsetScope::default(),
             written_names: None,
+            shared_slot_map: SharedSlotMap::new(),
             strict_file_items: Vec::new(),
             uses_eval: false,
             spread_sharing: None,
@@ -12222,6 +12230,13 @@ impl BlockCompiler {
         Some(())
     }
 
+    /// Whether the variable of the scope being compiled is used with `&`.
+    fn is_shared_slot(&self, variable_slot: usize) -> bool {
+        self.shared_slot_map
+            .get(&self.current_function)
+            .is_some_and(|shared_slots| shared_slots.contains(&variable_slot))
+    }
+
     /// `compact('first', 'second')`, its names written in the script: an
     /// array made as a literal is, with nothing looked for by its name.
     fn compile_compact(
@@ -12237,6 +12252,7 @@ impl BlockCompiler {
                 .enumerate()
                 .all(|(name_index, (variable_name, variable_slot))| {
                     self.surely_set_slots.contains(&(*variable_slot as u32))
+                        && !self.is_shared_slot(*variable_slot)
                         && name_items[..name_index]
                             .iter()
                             .all(|(earlier_name, _)| earlier_name != variable_name)
@@ -12292,15 +12308,35 @@ impl BlockCompiler {
                 end_jump = Some(self.emit_jump());
                 self.patch_jump_here(present_jump);
             }
+            // The element is the value, never the reference.
+            let value_slot = if self.is_shared_slot(variable_slot as usize) {
+                let value_slot = self.allocate_temporary();
+                self.emit_instruction(
+                    CodeInstruction::ReadShared {
+                        target_slot: value_slot,
+                        variable_slot,
+                        frame_index: self.current_frame_index,
+                        is_quiet: true,
+                        is_taken: false,
+                    },
+                    create_place(line_number, [0, 0]),
+                );
+                value_slot
+            } else {
+                variable_slot
+            };
             self.emit_instruction(
                 CodeInstruction::AddElement {
                     target_slot: array_slot,
-                    source_operand: ValueOperand::SlotValue(variable_slot),
+                    source_operand: ValueOperand::SlotValue(value_slot),
                     key_operand: Some(name_operand),
                     is_moved: false,
                 },
                 create_place(line_number, [line_number, line_number]),
             );
+            if value_slot != variable_slot {
+                self.release_temporary(value_slot);
+            }
             if let Some(end_jump) = end_jump {
                 self.patch_jump_here(end_jump);
             }
@@ -13046,10 +13082,11 @@ impl BlockCompiler {
         let FoundArgument {
             argument_value,
             sharing_items,
+            is_unbuilt,
             line_number,
         } = found_argument;
         // Only one of the two ways runs, each with its own keys.
-        let shared_target = match found_argument.is_user_call() {
+        let shared_target = match found_argument.is_user_call() || *is_unbuilt {
             true => None,
             false => find_changed_target(argument_value),
         };
@@ -13109,7 +13146,12 @@ impl BlockCompiler {
         for sharing_function in sharing_items {
             let next_jump =
                 self.emit_function_look(callee_slot, sharing_function.function_index, false);
-            if let Some(user_warning) = &sharing_function.user_warning {
+            if *is_unbuilt {
+                self.emit_instruction(
+                    CodeInstruction::RefuseUnbuilt,
+                    create_place(*line_number, [0, 0]),
+                );
+            } else if let Some(user_warning) = &sharing_function.user_warning {
                 self.give_notice(E_WARNING, user_warning, *line_number);
             } else if argument_value.is_call_result() {
                 self.bind_result(

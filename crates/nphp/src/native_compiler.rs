@@ -63,7 +63,9 @@ use crate::script_bytecode::{
     view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
-use crate::script_program::{NameMap, ScriptConstant, ScriptProgram, describe_shared_argument};
+use crate::script_program::{
+    NameMap, ScriptConstant, ScriptProgram, UNBUILT_ARGUMENT, describe_shared_argument,
+};
 use crate::script_reader::is_php_function;
 use crate::seeded_source::{NEXT_INDEX_OFFSET, READY_WORD_COUNT, READY_WORDS_OFFSET};
 use crate::slot_types::{SlotFact, SlotKinds, SlotTypes};
@@ -5166,6 +5168,15 @@ impl NativeCompiler<'_> {
                     .emit_load_constant(RDI_REGISTER, pointer_use as i64);
                 self.emit_offset_call(NPHP_REFUSE_REFERENCE_ADDRESS, block_index, instruction_line);
             }
+            CodeInstruction::RefuseUnbuilt => {
+                let stub_label = self.add_static_stub(
+                    (block_index, instruction_line),
+                    (OWN_LIMIT_KIND, 0),
+                    UNBUILT_ARGUMENT,
+                    "",
+                );
+                self.code_assembler.emit_jump(stub_label);
+            }
             CodeInstruction::RefuseArgument {
                 function_index,
                 parameter_index,
@@ -5503,7 +5514,8 @@ impl NativeCompiler<'_> {
                 );
                 let assembler = &mut self.code_assembler;
                 assembler.emit_load_effective(RDI_REGISTER, global_field);
-                assembler.emit_call_address(NPHP_COPY_VALUE_ADDRESS);
+                // It may be a variable used with `&`.
+                assembler.emit_call_address(NPHP_WRITE_SHARED_ADDRESS);
                 assembler.place_label(done_label);
             }
             CodeInstruction::UnsetGlobal { global_slot } => {
@@ -6264,11 +6276,9 @@ impl NativeCompiler<'_> {
         assembler.emit_jump_if(EQUAL_CONDITION, unset_label);
         assembler.emit_load_effective(RSI_REGISTER, global_field);
         assembler.emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, target_slot));
-        assembler.emit_call_address(if is_taken {
-            NPHP_TAKE_VALUE_ADDRESS
-        } else {
-            NPHP_COPY_VALUE_ADDRESS
-        });
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(is_taken));
+        // It may be a variable used with `&`.
+        assembler.emit_call_address(NPHP_READ_SHARED_ADDRESS);
         assembler.emit_jump(done_label);
         assembler.place_label(unset_label);
         assembler.emit_load_constant(RAX_REGISTER, 0);
@@ -13949,6 +13959,7 @@ pub(crate) fn list_read_slots(
         | CodeInstruction::LoadPlacePath { .. }
         | CodeInstruction::RefuseReference { .. }
         | CodeInstruction::RefuseArgument { .. }
+        | CodeInstruction::RefuseUnbuilt
         | CodeInstruction::ListArguments { .. }
         | CodeInstruction::CountArguments { .. } => (None, None, None),
         // The array a `foreach` goes over, and the place it is at.

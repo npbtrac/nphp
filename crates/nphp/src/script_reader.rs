@@ -230,22 +230,18 @@ struct VariableScope {
     /// Whether the scope asks for the values of its call
     /// (`func_num_args`, `func_get_arg`).
     keeps_argument_list: bool,
-    /// Whether it uses a variable by its name in another way (`compact`,
-    /// `extract`, `get_defined_vars`).
-    uses_names: bool,
+    /// Whether it runs code that is read while the script runs.
+    runs_arriving_code: bool,
     /// Where it first uses `&`: the file's name and the line.
     reference_place: Option<CallPlace>,
 }
 
 impl VariableScope {
-    /// Refuses `&` in a scope whose variables something else reaches by
-    /// their names, which doesn't look for references yet (epic 19, story
-    /// 3): it would change the wrong value.
+    /// Refuses `&` in a scope whose variables code that arrives while the
+    /// script runs reaches, which may use `&` on others (epic 19, story 3).
     fn refuse_named_references(&self, is_reached_outside: bool) -> Result<(), ScriptError> {
         match &self.reference_place {
-            Some(reference_place)
-                if self.finds_variables_by_name || self.uses_names || is_reached_outside =>
-            {
+            Some(reference_place) if self.runs_arriving_code || is_reached_outside => {
                 Err(refuse_named_reference(reference_place))
             }
             _ => Ok(()),
@@ -265,8 +261,7 @@ impl VariableScope {
 fn refuse_named_reference(reference_place: &CallPlace) -> ScriptError {
     ScriptError::create_error(
         ErrorKind::NotSupported,
-        "a reference (\"&\") beside what finds variables by name (\"$$name\", \
-         $GLOBALS, eval, compact and the like)",
+        "a reference (\"&\") beside eval, or a file whose name is worked out",
         &reference_place.file_name,
         reference_place.line_number,
     )
@@ -409,7 +404,6 @@ impl ProgramReader {
         }
         let mut script_scope = self.scope_items.swap_remove(0);
         script_scope.refuse_named_references(uses_eval)?;
-        let reference_place = script_scope.reference_place.take();
         // Variables only `$GLOBALS` names come after the script's own.
         let global_slot_items: Vec<u32> = self
             .global_name_items
@@ -453,10 +447,8 @@ impl ProgramReader {
             }),
         };
         share_arguments(&mut script_program)?;
-        if let Some(reference_place) = reference_place.filter(|_| script_program.uses_globals)
-            && !settle_global_names(&mut script_program)
-        {
-            return Err(refuse_named_reference(&reference_place));
+        if script_program.uses_globals {
+            settle_global_names(&mut script_program);
         }
         Ok(script_program)
     }
@@ -4344,6 +4336,7 @@ impl<'reader> FileParser<'reader> {
     fn mark_arriving_code(&mut self) {
         self.program_reader.uses_eval = true;
         self.program_reader.mark_any_variable();
+        self.program_reader.find_scope().runs_arriving_code = true;
         self.program_reader.mark_any_unset();
     }
 
@@ -5414,7 +5407,6 @@ impl<'reader> FileParser<'reader> {
         if scope_use == ScopeUse::CollectNames
             && let Some(written_names) = find_written_names(&argument_items)
         {
-            self.program_reader.find_scope().uses_names = true;
             return Ok(ScriptExpression::CompactNames {
                 name_items: written_names
                     .into_iter()

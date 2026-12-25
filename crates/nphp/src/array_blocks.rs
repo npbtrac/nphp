@@ -3194,7 +3194,7 @@ impl ArrayValue {
     }
 
     /// Before the array of the caller gets one more reference.
-    fn mark_references(&mut self) {
+    pub fn mark_references(&mut self) {
         // Safety: the header of an array of the caller's own.
         unsafe {
             let array_header = self.header_address.as_ptr();

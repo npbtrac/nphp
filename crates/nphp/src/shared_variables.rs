@@ -5,7 +5,7 @@
 //! others stay as they are, and no step on them looks for one.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 
 use crate::program_walk::{
     TreePart, visit_expression_parts, visit_statement_parts, visit_target_parts,
@@ -103,9 +103,8 @@ fn find_new_element(
 }
 
 /// Makes `$GLOBALS['name']` in the script's own code the variable itself,
-/// where that is one used with `&`. `false` when a function names one so:
-/// its steps don't look for a reference yet.
-pub fn settle_global_names(script_program: &mut ScriptProgram) -> bool {
+/// where that is one used with `&`.
+pub fn settle_global_names(script_program: &mut ScriptProgram) {
     let mut shared_slots = BTreeSet::new();
     for script_file in &mut script_program.file_items {
         if script_file.frame_function.is_none() {
@@ -115,36 +114,23 @@ pub fn settle_global_names(script_program: &mut ScriptProgram) -> bool {
         }
     }
     let global_slots = &script_program.global_slot_items;
-    let mut is_settled = true;
-    let function_lists = script_program
-        .function_items
-        .iter_mut()
-        .filter_map(|script_function| script_function.function_body.as_mut())
-        .map(|function_body| (true, &mut function_body.statement_list));
-    let file_lists = script_program.file_items.iter_mut().map(|script_file| {
-        (
-            script_file.frame_function.is_some(),
-            &mut script_file.statement_list,
-        )
-    });
-    for (is_inside, statement_list) in file_lists.chain(function_lists) {
+    for script_file in &mut script_program.file_items {
+        if script_file.frame_function.is_some() {
+            continue;
+        }
+        let statement_list = &mut script_file.statement_list;
         visit_statement_parts(statement_list, &mut |tree_part| {
             settle_global_name(
                 tree_part,
                 (global_slots, &shared_slots),
                 &mut |name_value, slot| {
-                    if is_inside {
-                        is_settled = false;
-                    } else {
-                        *name_value = ScriptExpression::SharedName {
-                            variable_slot: slot,
-                        };
-                    }
+                    *name_value = ScriptExpression::SharedName {
+                        variable_slot: slot,
+                    };
                 },
             );
         });
     }
-    is_settled
 }
 
 /// Gives `settle_name` each `$GLOBALS['name']` of one of the slots.
@@ -175,9 +161,15 @@ fn settle_global_name(
     }
 }
 
-/// Changes the uses of the variables used with `&`, in every scope. Files
-/// share the variables of the scope that includes them.
-pub fn mark_shared_variables(script_program: &mut ScriptProgram) {
+/// The slots of the variables used with `&`, by the function whose scope
+/// they are in (`None` for the script's own).
+pub type SharedSlotMap = BTreeMap<Option<u32>, BTreeSet<usize>>;
+
+/// Changes the uses of the variables used with `&`, in every scope, and
+/// gives which they are. Files share the variables of the scope that
+/// includes them.
+pub fn mark_shared_variables(script_program: &mut ScriptProgram) -> SharedSlotMap {
+    let mut shared_slot_map = SharedSlotMap::new();
     let ScriptProgram {
         file_items,
         function_items,
@@ -225,7 +217,12 @@ pub fn mark_shared_variables(script_program: &mut ScriptProgram) {
                 change_shared_uses(tree_part, &shared_slots);
             });
         }
+        shared_slot_map.insert(
+            scope_function.map(|function_index| function_index as u32),
+            shared_slots,
+        );
     }
+    shared_slot_map
 }
 
 fn collect_shared_slots(tree_part: TreePart<'_>, shared_slots: &mut BTreeSet<usize>) {

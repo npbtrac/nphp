@@ -27,7 +27,7 @@ $shared_total = 0;
 $shared_check = 0;
 $changed_total = 0;
 $changed_check = 0;
-$changed_list = [];
+$shared_list = [];
 $math_total = 0;
 $math_check = 0;
 $shifted_total = 0;
@@ -173,15 +173,15 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // list of 100 values, in every hundredth turn.
     add_into($shared_total, $given_number);
     $shared_check += $given_number;
-    $changed_list[] = $given_number;
+    $shared_list[] = $given_number;
     if ($turn_index % 100 == 99) {
-        foreach ($changed_list as &$changed_value) {
-            $changed_value += $step_number;
+        foreach ($shared_list as &$shared_value) {
+            $shared_value += $step_number;
         }
-        unset($changed_value);
-        $changed_total += $changed_list[0] + $changed_list[99];
-        $changed_check += $changed_list[0] + $given_number + $step_number;
-        $changed_list = [];
+        unset($shared_value);
+        $changed_total += $shared_list[0] + $shared_list[99];
+        $changed_check += $shared_list[0] + $given_number + $step_number;
+        $shared_list = [];
     }
 
     // ctype on strings of two pieces: digits, letters, both, or nothing.

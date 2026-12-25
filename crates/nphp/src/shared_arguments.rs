@@ -41,7 +41,6 @@ const CALLING_NAMES: [&str; 4] = [
 /// variable.
 pub fn share_call_arguments(script_program: &mut ScriptProgram) -> Result<(), ScriptError> {
     let called_items = list_sharing_calls(&script_program.function_items);
-    let finds_script_names = script_program.finds_variables_by_name || script_program.uses_globals;
     let file_names: Vec<String> = script_program
         .file_items
         .iter()
@@ -55,22 +54,8 @@ pub fn share_call_arguments(script_program: &mut ScriptProgram) -> Result<(), Sc
             reference_refusal.line_number,
         )
     };
-    let finds_names: Vec<bool> = script_program
-        .function_items
-        .iter()
-        .map(|script_function| {
-            script_function
-                .function_body
-                .as_ref()
-                .is_some_and(|function_body| function_body.finds_variables_by_name)
-        })
-        .collect();
     for (file_index, script_file) in script_program.file_items.iter_mut().enumerate() {
-        let is_reached = match script_file.frame_function {
-            Some(function_index) => finds_names[function_index],
-            None => finds_script_names,
-        };
-        share_list_arguments(&mut script_file.statement_list, &called_items, is_reached)
+        share_list_arguments(&mut script_file.statement_list, &called_items)
             .map_err(|reference_refusal| create_failure(file_index, reference_refusal))?;
     }
     for function_body in script_program
@@ -78,12 +63,9 @@ pub fn share_call_arguments(script_program: &mut ScriptProgram) -> Result<(), Sc
         .iter_mut()
         .filter_map(|script_function| script_function.function_body.as_mut())
     {
-        share_list_arguments(
-            &mut function_body.statement_list,
-            &called_items,
-            function_body.finds_variables_by_name,
-        )
-        .map_err(|reference_refusal| create_failure(function_body.file_index, reference_refusal))?;
+        share_list_arguments(&mut function_body.statement_list, &called_items).map_err(
+            |reference_refusal| create_failure(function_body.file_index, reference_refusal),
+        )?;
     }
     Ok(())
 }
@@ -300,53 +282,28 @@ fn list_sharing_calls(function_items: &[ScriptFunction]) -> SharingCalls {
     }
 }
 
-/// [`share_arguments`] in one list of statements. `is_reached`: something
-/// finds the scope's variables by their names.
+/// [`share_arguments`] in one list of statements.
 fn share_list_arguments(
     statement_list: &mut [ScriptStatement],
     sharing_calls: &SharingCalls,
-    is_reached: bool,
 ) -> Result<(), ReferenceRefusal> {
     let mut first_refusal = None;
-    let mut share_scope = ShareScope {
-        first_shared: None,
-        collects_names: is_reached,
-    };
     visit_statement_parts(statement_list, &mut |tree_part| {
-        share_part_arguments(
-            tree_part,
-            sharing_calls,
-            &mut share_scope,
-            &mut first_refusal,
-        );
+        share_part_arguments(tree_part, sharing_calls, &mut first_refusal);
     });
-    match (first_refusal, share_scope.first_shared) {
-        (Some(first_refusal), _) => Err(first_refusal),
-        (None, Some(line_number)) if share_scope.collects_names => Err(ReferenceRefusal {
-            refusal_text: "an argument by reference beside what finds variables by name \
-                           (\"$$name\", $GLOBALS, compact and the like)",
-            line_number,
-        }),
-        _ => Ok(()),
+    match first_refusal {
+        Some(first_refusal) => Err(first_refusal),
+        None => Ok(()),
     }
-}
-
-/// What a list of statements does with its scope's variables.
-struct ShareScope {
-    /// The line of the first call that is given one.
-    first_shared: Option<u32>,
-    /// Whether something finds them by their names.
-    collects_names: bool,
 }
 
 fn share_part_arguments(
     tree_part: TreePart<'_>,
     sharing_calls: &SharingCalls,
-    share_scope: &mut ShareScope,
     first_refusal: &mut Option<ReferenceRefusal>,
 ) {
     let mut visit_inner = |inner_part: TreePart<'_>| {
-        share_part_arguments(inner_part, sharing_calls, share_scope, first_refusal);
+        share_part_arguments(inner_part, sharing_calls, first_refusal);
     };
     let script_expression = match tree_part {
         TreePart::WrittenTarget(assign_target) => {
@@ -363,44 +320,19 @@ fn share_part_arguments(
         _ => visit_expression_parts(script_expression, &mut visit_inner),
     }
     match script_expression {
-        ScriptExpression::CompactNames { .. } => share_scope.collects_names = true,
         ScriptExpression::NamedCall(named_call) => {
             let NamedCall {
                 call_expression,
                 name_items,
             } = &mut **named_call;
-            share_found_values(
-                call_expression,
-                name_items,
-                sharing_calls,
-                share_scope,
-                first_refusal,
-            );
-            share_values(
-                call_expression,
-                name_items,
-                sharing_calls,
-                share_scope,
-                first_refusal,
-            );
+            share_found_values(call_expression, name_items, sharing_calls, first_refusal);
+            share_values(call_expression, name_items, sharing_calls, first_refusal);
         }
         ScriptExpression::CallByName { .. } => {
-            share_found_values(
-                script_expression,
-                &[],
-                sharing_calls,
-                share_scope,
-                first_refusal,
-            );
+            share_found_values(script_expression, &[], sharing_calls, first_refusal);
         }
         ScriptExpression::CallFunction { .. } => {
-            share_values(
-                script_expression,
-                &[],
-                sharing_calls,
-                share_scope,
-                first_refusal,
-            );
+            share_values(script_expression, &[], sharing_calls, first_refusal);
         }
         _ => {}
     }
@@ -412,7 +344,6 @@ fn share_values(
     call_expression: &mut ScriptExpression,
     name_items: &[ArgumentName],
     sharing_calls: &SharingCalls,
-    share_scope: &mut ShareScope,
     first_refusal: &mut Option<ReferenceRefusal>,
 ) {
     let ScriptExpression::CallFunction {
@@ -477,7 +408,6 @@ fn share_values(
             });
         } else if let ScriptExpression::VariableRead { variable_slot, .. } = *argument_value {
             *argument_value = ScriptExpression::ShareVariable { variable_slot };
-            share_scope.first_shared.get_or_insert(*line_number);
         } else {
             let held_value = take_expression(argument_value);
             *argument_value = ScriptExpression::ShareResult {
@@ -489,7 +419,6 @@ fn share_values(
         }
     }
     if has_spread {
-        share_scope.first_shared.get_or_insert(*line_number);
         let call_line = *line_number;
         let function_name = find_function_name(sharing_calls, *body_index);
         let sharing_items = parameter_items
@@ -539,7 +468,6 @@ fn share_found_values(
     call_expression: &mut ScriptExpression,
     name_items: &[ArgumentName],
     sharing_calls: &SharingCalls,
-    share_scope: &mut ShareScope,
     first_refusal: &mut Option<ReferenceRefusal>,
 ) {
     let ScriptExpression::CallByName {
@@ -576,7 +504,8 @@ fn share_found_values(
             }),
             None => true,
         };
-        if !calls_other || !name_items.is_empty() {
+        // `call_user_func(callback: 'name')` may give it anywhere.
+        if !calls_other || argument_items.len() == name_items.len() && !name_items.is_empty() {
             refuse_call(REFUSED_SEARCH);
         }
         return;
@@ -592,7 +521,6 @@ fn share_found_values(
         .iter()
         .any(|argument_value| matches!(argument_value, ScriptExpression::SpreadValue { .. }));
     if (has_spread || *find_kind == FindKind::ArrayCall) && !found_functions.is_empty() {
-        share_scope.first_shared.get_or_insert(*line_number);
         let sharing_way = match find_kind {
             FindKind::ArrayCall => SpreadSharing::ARRAY_WAY,
             FindKind::UserCall => SpreadSharing::VALUE_WAY,
@@ -606,13 +534,7 @@ fn share_found_values(
             })
             .collect();
         if sharing_way == SpreadSharing::ELEMENT_WAY {
-            share_found_arguments(
-                call_expression,
-                name_items,
-                &found_functions,
-                share_scope,
-                first_refusal,
-            );
+            share_found_arguments(call_expression, name_items, &found_functions, first_refusal);
         }
         wrap_spread_call(
             call_expression,
@@ -622,13 +544,7 @@ fn share_found_values(
         );
         return;
     }
-    share_found_arguments(
-        call_expression,
-        name_items,
-        &found_functions,
-        share_scope,
-        first_refusal,
-    );
+    share_found_arguments(call_expression, name_items, &found_functions, first_refusal);
 }
 
 /// [`share_found_values`] of the values that are no `...<value>`.
@@ -636,7 +552,6 @@ fn share_found_arguments(
     call_expression: &mut ScriptExpression,
     name_items: &[ArgumentName],
     found_functions: &[&(usize, String, SharedParameters)],
-    share_scope: &mut ShareScope,
     first_refusal: &mut Option<ReferenceRefusal>,
 ) {
     let ScriptExpression::CallByName {
@@ -699,20 +614,19 @@ fn share_found_arguments(
             continue;
         }
         if *find_kind != FindKind::UserCall {
-            if matches!(argument_value, ScriptExpression::ShareElement { .. })
-                || is_variable_part(argument_value) && find_shared_element(argument_value).is_none()
-            {
+            if matches!(argument_value, ScriptExpression::ShareElement { .. }) {
                 refuse_call(REFUSED_PART);
                 return;
             }
-            if matches!(argument_value, ScriptExpression::VariableRead { .. }) {
-                share_scope.first_shared.get_or_insert(*line_number);
-            }
         }
+        let is_unbuilt = *find_kind != FindKind::UserCall
+            && is_variable_part(argument_value)
+            && find_shared_element(argument_value).is_none();
         let held_value = take_expression(argument_value);
         *argument_value = ScriptExpression::ShareFound(Box::new(FoundArgument {
             argument_value: held_value,
             sharing_items,
+            is_unbuilt,
             line_number: find_argument_line(argument_index),
         }));
     }

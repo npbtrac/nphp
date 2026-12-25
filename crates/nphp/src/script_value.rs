@@ -1396,6 +1396,31 @@ impl TextValue {
     }
 }
 
+/// In a compiled program the code that arrives while it runs is never
+/// beside `&` (it is refused), so none of its variables is a reference.
+#[cfg(nphp_runtime)]
+impl ScriptValue {
+    #[inline(always)]
+    pub fn see_through(&self) -> &ScriptValue {
+        self
+    }
+
+    #[inline(always)]
+    pub fn see_through_mut(&mut self) -> &mut ScriptValue {
+        self
+    }
+
+    #[inline(always)]
+    pub fn copy_item(&self) -> ScriptValue {
+        self.clone()
+    }
+
+    #[inline(always)]
+    pub fn is_reference(&self) -> bool {
+        false
+    }
+}
+
 #[cfg(test)]
 mod script_value_tests {
     use super::{ScriptValue, TextValue};

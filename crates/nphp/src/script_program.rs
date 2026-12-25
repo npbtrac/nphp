@@ -712,6 +712,10 @@ pub struct FunctionParameter {
     pub line_number: u32,
 }
 
+/// What nphp says of a [`FoundArgument::is_unbuilt`].
+pub const UNBUILT_ARGUMENT: &str = "nphp can't give a variable by its name, or an element of what a \
+                                    call gives, to a parameter by reference (\"&\") yet";
+
 /// PHP's error for a value that is no variable given to a parameter
 /// `&$name`.
 pub fn describe_shared_argument(
@@ -1638,6 +1642,10 @@ pub struct FoundArgument {
     pub argument_value: ScriptExpression,
     /// The functions that take it by reference.
     pub sharing_items: Vec<SharingFunction>,
+    /// Whether it is a variable nphp can't give by reference yet: one
+    /// found by its name, or an element of what a call gives. The script
+    /// stops when the call finds one of those functions.
+    pub is_unbuilt: bool,
     pub line_number: u32,
 }
 
@@ -1650,6 +1658,7 @@ impl Clone for FoundArgument {
         FoundArgument {
             argument_value: self.argument_value.clone(),
             sharing_items: self.sharing_items.clone(),
+            is_unbuilt: self.is_unbuilt,
             line_number: self.line_number,
         }
     }

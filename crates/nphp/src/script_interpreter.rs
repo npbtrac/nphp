@@ -70,7 +70,8 @@ use crate::script_bytecode::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    FunctionBody, IncludeKind, NameMap, ScriptConstant, ScriptProgram, describe_shared_argument,
+    FunctionBody, IncludeKind, NameMap, ScriptConstant, ScriptProgram, UNBUILT_ARGUMENT,
+    describe_shared_argument,
 };
 use crate::script_reader::{
     is_php_bit_function, is_php_constant, is_php_function, is_php_lower_function,
@@ -2288,12 +2289,12 @@ enum GlobalPlace<'cell> {
 /// The value of a variable, or with `is_taken` the array it has, `[]` left
 /// in its place; `None` when it has none.
 fn copy_or_take(variable_cell: &mut ScriptValue, is_taken: bool) -> Option<ScriptValue> {
-    match variable_cell {
+    match variable_cell.see_through_mut() {
         ScriptValue::NoValue => None,
         ScriptValue::ArrayItems(array_value) if is_taken => {
             Some(ScriptValue::ArrayItems(core::mem::take(array_value)))
         }
-        _ => Some(variable_cell.clone()),
+        found_value => Some(found_value.clone()),
     }
 }
 
@@ -2399,7 +2400,7 @@ impl ScopeVariables for FrameScope<'_, '_> {
     ) -> Result<(), ScopeFailure> {
         let new_value = read_item(item_value).ok_or(ScopeFailure::MemoryShortage)?;
         self.script_interpreter
-            .write_slot(variable_place as u32, new_value);
+            .write_through(variable_place as u32, new_value);
         Ok(())
     }
 }
@@ -2430,8 +2431,11 @@ fn fill_name_template(
     let mut listed_array = name_template.clone();
     for (place_index, variable_cell) in variable_cells.iter().enumerate() {
         listed_array
-            .replace_item(place_index, create_item(variable_cell.clone())?)
+            .replace_item(place_index, create_item(variable_cell.copy_item())?)
             .ok()?;
+        if variable_cell.is_reference() {
+            listed_array.mark_references();
+        }
     }
     Some(listed_array)
 }
@@ -9915,7 +9919,8 @@ impl<'run> ScriptInterpreter<'run> {
                     source_operand: ValueOperand::SlotValue(source_slot),
                 }) if !matches!(self.slot_cells[source_slot as usize], ScriptValue::NoValue) => {
                     let source_value = self.slot_cells[source_slot as usize].clone();
-                    self.find_script_cells()[global_slot as usize] = source_value;
+                    *self.find_script_cells()[global_slot as usize].see_through_mut() =
+                        source_value;
                     go_next!()
                 }
                 // `$GLOBALS[$name]` of a variable the script names, by a
@@ -10864,6 +10869,11 @@ impl<'run> ScriptInterpreter<'run> {
             }
             CodeInstruction::RefuseReference { pointer_use } => {
                 return Err(OperationFailure::ValueByReference(pointer_use.find_spot()).into());
+            }
+            CodeInstruction::RefuseUnbuilt => {
+                return Err(InstructionFailure::DescribedFailure(String::from(
+                    UNBUILT_ARGUMENT,
+                )));
             }
             CodeInstruction::RefuseArgument {
                 function_index,
@@ -11887,7 +11897,7 @@ impl<'run> ScriptInterpreter<'run> {
                 .variable_map
                 .get_at(item_index as usize)?,
         };
-        (!matches!(found_value, ScriptValue::NoValue)).then_some(found_value)
+        (!matches!(found_value, ScriptValue::NoValue)).then_some(found_value.see_through())
     }
 
     /// The place of the variable named `name_bytes`: the one the step kept,
@@ -11984,7 +11994,9 @@ impl<'run> ScriptInterpreter<'run> {
         };
         let source_value = self.slot_cells[source_slot as usize].clone();
         match variable_place {
-            VariablePlace::FrameSlot(variable_slot) => self.write_slot(variable_slot, source_value),
+            VariablePlace::FrameSlot(variable_slot) => {
+                self.write_through(variable_slot, source_value);
+            }
             VariablePlace::NamedItem(item_index) => {
                 let call_depth = self.call_depth;
                 let Some(named_value) = self
@@ -12033,7 +12045,7 @@ impl<'run> ScriptInterpreter<'run> {
         };
         match found_value {
             Some(ScriptValue::NoValue) | None => Ok(None),
-            Some(found_value) => Ok(Some(found_value.clone())),
+            Some(found_value) => Ok(Some(found_value.see_through().clone())),
         }
     }
 
@@ -12423,6 +12435,15 @@ impl<'run> ScriptInterpreter<'run> {
         Ok(())
     }
 
+    /// Gives a variable of the frame a value, or its reference, when it has
+    /// one.
+    #[inline(always)]
+    fn write_through(&mut self, variable_slot: u32, new_value: ScriptValue) {
+        let variable_cell = self.slot_cells[variable_slot as usize].see_through_mut();
+        let old_value = core::mem::replace(variable_cell, new_value);
+        drop(old_value);
+    }
+
     /// Gives the variable named `name_bytes` in the frame that runs a
     /// value: one of its slots, or one it makes by name.
     fn write_named_value(
@@ -12437,7 +12458,7 @@ impl<'run> ScriptInterpreter<'run> {
             .find_frame_names(frame_index)
             .find_slot_by_key(name_bytes, name_key)
         {
-            self.write_slot(variable_slot, source_value);
+            self.write_through(variable_slot, source_value);
             return Ok(());
         }
         let call_depth = self.call_depth;
@@ -12751,7 +12772,7 @@ impl<'run> ScriptInterpreter<'run> {
         source_operand: ValueOperand,
     ) -> Result<(), InstructionFailure> {
         let source_value = self.read_operand_value(source_operand)?;
-        self.find_script_cells()[global_slot as usize] = source_value;
+        *self.find_script_cells()[global_slot as usize].see_through_mut() = source_value;
         Ok(())
     }
 
@@ -12850,7 +12871,7 @@ impl<'run> ScriptInterpreter<'run> {
             ScriptValue::NoValue => return false,
             source_value => source_value.clone(),
         };
-        self.find_script_cells()[global_slot] = source_value;
+        *self.find_script_cells()[global_slot].see_through_mut() = source_value;
         true
     }
 
@@ -12921,6 +12942,7 @@ impl<'run> ScriptInterpreter<'run> {
             .ok_or_else(create_text_failure)?;
         for (variable_name, variable_value) in global_items {
             let item_value = create_item(variable_value).ok_or_else(create_text_failure)?;
+            let is_reference = item_value.is_reference();
             globals_array
                 .set_item(
                     crate::value_rules::find_text_key(&variable_name),
@@ -12928,6 +12950,9 @@ impl<'run> ScriptInterpreter<'run> {
                     item_value,
                 )
                 .map_err(|_| create_text_failure())?;
+            if is_reference {
+                globals_array.mark_references();
+            }
         }
         self.write_slot(target_slot, ScriptValue::ArrayItems(globals_array));
         Ok(())
@@ -12946,7 +12971,7 @@ impl<'run> ScriptInterpreter<'run> {
             frame_cells,
             named_scope,
             |variable_name, variable_value| {
-                variable_items.push((variable_name.into(), variable_value.clone()));
+                variable_items.push((variable_name.into(), variable_value.copy_item()));
                 Ok(())
             },
         );
@@ -12992,7 +13017,9 @@ impl<'run> ScriptInterpreter<'run> {
         else {
             unreachable!("a name is a string");
         };
-        let variable_value = self.slot_cells[variable_slot as usize].clone();
+        let variable_value = self.slot_cells[variable_slot as usize]
+            .see_through()
+            .clone();
         if matches!(variable_value, ScriptValue::NoValue) {
             self.warn_compact(CompactNotice::UndefinedName(name_bytes));
             return self.check_messages();
@@ -13055,7 +13082,7 @@ impl<'run> ScriptInterpreter<'run> {
                     _ => true,
                 };
                 if is_written && let Some(new_value) = read_item(item_value) {
-                    *variable_cell = new_value;
+                    *variable_cell.see_through_mut() = new_value;
                     variable_count += 1;
                 }
             }
@@ -13288,8 +13315,8 @@ impl<'run> ScriptInterpreter<'run> {
                     &self.slot_cells,
                     named_scope,
                     |variable_name, variable_value| {
-                        let item_value =
-                            create_item(variable_value.clone()).ok_or_else(create_text_failure)?;
+                        let item_value = create_item(variable_value.copy_item())
+                            .ok_or_else(create_text_failure)?;
                         add_named_item(&mut result_array, variable_name, item_value)
                             .map_err(|_| create_text_failure())
                     },
@@ -19043,7 +19070,11 @@ impl EvalHost for ScriptInterpreter<'_> {
         check_special_name(variable_name, !is_unset).map_err(describe_name_failure)?;
         match self.find_global_place(variable_name) {
             GlobalPlace::FoundCell(global_cell) => {
-                *global_cell = new_value;
+                // `unset` lets go of a reference, not of its value.
+                match is_unset {
+                    true => *global_cell = new_value,
+                    false => *global_cell.see_through_mut() = new_value,
+                }
                 return Ok(());
             }
             GlobalPlace::HostScope => {
