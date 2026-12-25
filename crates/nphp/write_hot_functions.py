@@ -25,6 +25,10 @@ where the build has it now. A pad of the list that the build starts
 elsewhere than on 16 bytes, or has outside the listed code, is one: the
 script writes `# avoid <symbol>` for it at the end of the file and never
 takes it again, so that writing the list a few times settles.
+
+When no pad is left for the room before a function, the function starts
+where the code before it ends: the script says so, and writes that
+offset in the list in place of the old one.
 """
 
 import pathlib
@@ -191,6 +195,12 @@ def write_hot_functions(binary_path):
             ):
                 pad_size = gap_size + LINE_SIZE
                 gap_size += LINE_SIZE
+            if pad_size is None and wanted_offset < LINE_SIZE:
+                # No pad is left for it: the function starts where the
+                # code before it ends, and the list says so from now on.
+                wanted_offset = code_offset % LINE_SIZE
+                print(f"no pad left: {symbol_name} starts at {wanted_offset} now")
+                break
             if pad_size is None:
                 sys.exit(f"no pad of {gap_size} bytes or fewer left in {binary_path}")
             output_lines.append(f"pad {pad_items[pad_size].pop()}")

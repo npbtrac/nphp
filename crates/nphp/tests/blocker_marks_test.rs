@@ -297,6 +297,7 @@ fn refuses_wrong_mark_lines() {
 /// story 9).
 const WAITING_PART_ITEMS: &[&str] = &[
     "arrays",
+    "references",
     "classes",
     "exceptions",
     "built-in functions",

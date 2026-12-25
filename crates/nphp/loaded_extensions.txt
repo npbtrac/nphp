@@ -5,7 +5,7 @@
 # or when the extension is in extensions.txt (its functions come from its
 # own description then).
 # A test compares the order with PHP's.
-Core: exit die func_num_args func_get_arg func_get_args error_reporting define defined function_exists trigger_error user_error set_error_handler restore_error_handler get_error_handler get_loaded_extensions extension_loaded get_extension_funcs
+Core: exit die func_num_args func_get_arg func_get_args error_reporting define defined function_exists get_included_files get_required_files trigger_error user_error set_error_handler restore_error_handler get_error_handler get_defined_functions get_defined_vars get_loaded_extensions get_defined_constants extension_loaded get_extension_funcs
 date
 lexbor
 openssl
@@ -24,7 +24,7 @@ SPL
 mbstring
 Zend OPcache
 session
-standard: set_time_limit count sizeof end prev next reset current pos key constant get_cfg_var error_log call_user_func call_user_func_array register_shutdown_function ini_get ini_set ini_alter ini_restore ini_parse_quantity php_ini_scanned_files php_ini_loaded_file is_callable memory_get_usage memory_get_peak_usage memory_reset_peak_usage
+standard: set_time_limit count sizeof end prev next reset current pos key extract compact constant get_cfg_var error_log call_user_func call_user_func_array register_shutdown_function ini_get ini_set ini_alter ini_restore ini_parse_quantity php_ini_scanned_files php_ini_loaded_file is_callable memory_get_usage memory_get_peak_usage memory_reset_peak_usage
 PDO
 pdo_sqlite
 Phar

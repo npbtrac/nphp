@@ -119,6 +119,10 @@ pub fn read_direct_program(
         finds_variables_by_name: true,
         unset_scope,
         uses_eval: true,
+        global_slot_items: Vec::new(),
+        uses_globals: false,
+        changes_named_items: false,
+        is_arriving_code: true,
         shared_slot_items: (!reaches_any_variable).then(|| {
             (0..)
                 .zip(&named_shared_items)
@@ -146,6 +150,8 @@ pub fn read_direct_program(
         place_path_items: block_compiler.place_path_items,
         named_call_items: Vec::new(),
         inline_site_items: Vec::new(),
+        reaches_globals: script_program.uses_globals,
+        outside_slot_items: None,
         may_limit_time: true,
         // Only a compiled program's own script has any.
         #[cfg(not(nphp_runtime))]
@@ -2590,8 +2596,12 @@ impl DirectReader<'_> {
         if word_kind == word!("func_num_args") || word_kind == word!("func_get_arg") {
             return None;
         }
-        // An array's own pointer: the other reader's.
-        if word_kind == word!("current")
+        // What works on the scope's variables, or on an array's own
+        // pointer: the other reader's.
+        if word_kind == word!("compact")
+            || word_kind == word!("extract")
+            || word_kind == word!("get_defined_vars")
+            || word_kind == word!("current")
             || word_kind == word!("pos")
             || word_kind == word!("key")
             || word_kind == word!("next")

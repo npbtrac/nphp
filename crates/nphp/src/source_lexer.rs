@@ -11,7 +11,7 @@
 use crate::php_messages::{E_COMPILE_WARNING, E_DEPRECATED};
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::source_words::{MarkKind, WordKind, mark};
-use crate::value_rules::SUPERGLOBAL_NAMES;
+use crate::value_rules::{GLOBALS_NAME, SUPERGLOBAL_NAMES};
 use alloc::borrow::Cow;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -307,7 +307,9 @@ pub fn read_source_tokens<'source>(
             | TokenKind::TemplateOffset(TemplateKey::KeyVariable(variable_name)) => variable_name,
             _ => continue,
         };
-        if SUPERGLOBAL_NAMES.contains(&variable_name.as_bytes()) {
+        if variable_name.as_bytes() != GLOBALS_NAME
+            && SUPERGLOBAL_NAMES.contains(&variable_name.as_bytes())
+        {
             return Err(ScriptError::create_error(
                 ErrorKind::NotSupported,
                 format!("the variable ${variable_name} (an array in PHP)"),

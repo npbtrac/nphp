@@ -1,4 +1,4 @@
-Missing in nphp: 488 functions, 53 classes, 181 constants, 2 settings
+Missing in nphp: 485 functions, 53 classes, 180 constants, 2 settings
 Core:
   function class_alias: 36 files, first wp-includes/Requests/src/Autoload.php:181
   function class_exists: 173 files, first wp-admin/includes/ajax-actions.php:1611
@@ -7,7 +7,6 @@ Core:
   function get_class: 33 files, first wp-admin/includes/class-wp-comments-list-table.php:601
   function get_class_methods: 3 files, first wp-includes/SimplePie/src/Parse/Date.php:564
   function get_class_vars: 1 file, first wp-includes/Requests/src/Iri.php:723
-  function get_defined_constants: 2 files, first wp-admin/includes/class-pclzip.php:5687
   function get_object_vars: 35 files, first wp-admin/includes/ajax-actions.php:1697
   function get_resource_type: 3 files, first wp-includes/ID3/getid3.php:580
   function interface_exists: 4 files, first wp-admin/includes/update-core.php:1973
@@ -120,7 +119,6 @@ standard:
   function chunk_split: 2 files, first wp-includes/PHPMailer/PHPMailer.php:3681
   function clearstatcache: 6 files, first wp-admin/includes/class-pclzip.php:1382
   function closedir: 9 files, first wp-admin/includes/class-ftp.php:672
-  function compact: 51 files, first wp-admin/authorize-application.php:82
   function copy: 6 files, first wp-admin/includes/class-pclzip.php:5662
   function count_chars: 1 file, first wp-includes/class-wp-text-diff-renderer-table.php:500
   function crc32: 2 files, first wp-admin/includes/class-pclzip.php:2688
@@ -135,7 +133,6 @@ standard:
   function escapeshellcmd: 1 file, first wp-includes/PHPMailer/PHPMailer.php:1933
   function exec: 2 files, first wp-includes/class-snoopy.php:1018
   function explode: 188 files, first wp-activate.php:23
-  function extract: 2 files, first wp-includes/SimplePie/src/Enclosure.php:881
   function fclose: 38 files, first wp-admin/includes/class-ftp-pure.php:172
   function feof: 15 files, first wp-admin/includes/class-ftp-pure.php:134
   function fflush: 1 file, first wp-admin/includes/misc.php:243
@@ -359,7 +356,6 @@ standard:
   constant ENT_NOQUOTES: 2 files, first wp-includes/deprecated.php:2084
   constant ENT_QUOTES: 42 files, first wp-admin/includes/class-walker-nav-menu-checklist.php:119
   constant ENT_XML1: 1 file, first wp-includes/formatting.php:960
-  constant EXTR_SKIP: 1 file, first wp-includes/template.php:861
   constant GLOB_ONLYDIR: 1 file, first wp-admin/includes/update-core.php:2118
   constant HTML_ENTITIES: 1 file, first wp-includes/formatting.php:4704
   constant IMAGETYPE_BMP: 1 file, first wp-admin/includes/image.php:1178

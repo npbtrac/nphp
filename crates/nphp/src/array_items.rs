@@ -61,6 +61,12 @@ impl ScriptValue {
         matches!(self, ScriptValue::NoValue)
     }
 
+    /// Whether it has no value, or `null`: what `isset` says no to.
+    #[inline(always)]
+    pub fn is_missing(&self) -> bool {
+        matches!(self, ScriptValue::NoValue | ScriptValue::NullValue)
+    }
+
     /// Whether it is a string or an array.
     #[inline(always)]
     pub fn is_block(&self) -> bool {
@@ -206,6 +212,19 @@ pub fn read_key_text(key_text: &KeyText) -> Option<TextValue> {
 #[inline(always)]
 pub fn is_same_key(key_text: &KeyText, text_value: &TextValue) -> bool {
     key_text.is_same_text(text_value)
+}
+
+/// Whether more than one place uses a key's string: a key of an array
+/// written in the script is also its program's.
+#[inline(always)]
+pub fn is_shared_key(key_text: &KeyText) -> bool {
+    key_text.is_shared_block()
+}
+
+/// Whether both keys are the same string in memory.
+#[inline(always)]
+pub fn is_same_key_block(left_key: &KeyText, right_key: &KeyText) -> bool {
+    left_key.is_same_block(right_key)
 }
 
 /// The string an array keeps of a key; `None` past a memory limit.

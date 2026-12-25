@@ -989,6 +989,11 @@ fn keep_small_program() {
         // one array in another and in a call (`...`), and what PHP says
         // of a list taken apart from a value that is no array (5 KB;
         // 235.2 KB in all), of which this script runs none either.
+        // Story 6 adds `$GLOBALS` by key and the list of the included
+        // files kept for the next call, and epic 19, story 2 the types'
+        // messages (8 KB); each way to write a message no longer has a
+        // copy of the code that gives it more memory, which takes 12 KB
+        // away (229.9 KB in all).
         program_bytes.len() < 236 * 1024,
         "the file is {} bytes",
         program_bytes.len()
@@ -1035,7 +1040,11 @@ fn keep_small_program() {
         // the rounds before it, then 2.8 KB; 374.4 KB in all): address
         // space again, of pages this script never reads. Epic 18, story
         // 4 adds its code named above (377.4 KB in all), the same way,
-        // and so does story 5 (5 KB; 382.4 KB in all).
+        // and so does story 5 (5 KB; 382.4 KB in all). Story 6 adds
+        // its code named above and 416 bytes of the program's own
+        // state, for the variables found by a name and the list of
+        // the included files, and the copies it no longer has take
+        // more away (376.6 KB in all).
         memory_total < 383 * 1024,
         "the program asks for {memory_total} bytes"
     );

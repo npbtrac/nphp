@@ -350,6 +350,128 @@ fn answer_concurrent_requests() {
     }
 }
 
+/// The script of [`give_back_shared_arrays`]: it copies, changes and drops
+/// the texts and arrays written in its code, which its workers share or
+/// prepared once, and prints a sum of what it saw.
+const SHARED_ARRAYS_TEXT: &str = r#"<?php
+$label_items = ['first' => 'alpha', 'second' => 'beta', 'inner' => [1, 2, ['deep' => 'gamma']]];
+$number_items = [3, 1, 4, 1, 5, 9, 2, 6];
+$long_text = 'a text that is written in the code, longer than a short one';
+function change_items($given_items, $turn_index)
+{
+    $given_items['inner'][2]['deep'] .= $turn_index;
+    $given_items[] = $given_items['inner'];
+    return $given_items;
+}
+$total_count = 0;
+for ($turn_index = 0; $turn_index < 20; $turn_index++) {
+    $copied_items = $label_items;
+    $changed_items = change_items($copied_items, $turn_index);
+    $copied_items = [...$number_items, $long_text];
+    $copied_items[0] += $turn_index;
+    $changed_text = $long_text;
+    $changed_text[0] = 'A';
+    $total_count += count($changed_items) + $copied_items[0] + count($copied_items);
+    if ($changed_text !== 'A text that is written in the code, longer than a short one'
+        || $label_items['inner'][2]['deep'] !== 'gamma' || $number_items[0] !== 3 || $long_text[0] !== 'a') {
+        echo 'changed';
+    }
+    extract($label_items);
+    $second = null;
+    unset($copied_items, $changed_items);
+}
+echo $total_count, $first, $label_items['second'], count($number_items), $long_text;
+"#;
+
+/// The most the system's allocator takes for the server's threads after
+/// the first 1,000 requests, in KiB: a few pages for each. Losing 80 bytes
+/// at each request is more.
+const THREAD_MEMORY: u64 = 512;
+
+/// 10,000 requests, 16 at a time, to a script that works on the texts and
+/// arrays written in its code: every answer is PHP's, and the server holds
+/// no more memory at the end than after the first 1,000: 5% more at most,
+/// and what the system's allocator keeps for each thread, which it takes
+/// once; 5% at most, with nothing for that, over the second half.
+#[test]
+fn give_back_shared_arrays() {
+    // What PHP 8.5 prints: 20 turns of 4 elements, 3 and the turn, 9
+    // elements.
+    let turn_total = 20 * (4 + 3 + 9) + 190;
+    let expected_body = format!(
+        "{turn_total}alphabeta8a text that is written in the code, longer than a short one"
+    );
+    for serve_mode in BOTH_MODES {
+        let script_folder = create_test_folder(&format!("shared-{serve_mode:?}"));
+        std::fs::write(script_folder.join("index.php"), SHARED_ARRAYS_TEXT).expect("a script");
+        let running_server = start_server(&script_folder, serve_mode, "--http");
+        let server_port = running_server.server_port;
+        let send_requests = |request_count: usize| {
+            std::thread::scope(|thread_scope| {
+                for _ in 0..16 {
+                    thread_scope.spawn(|| {
+                        for _ in 0..request_count / 16 {
+                            let answer_text = send_http_get(server_port, "/");
+                            let body_text = answer_text.split("\r\n\r\n").nth(1);
+                            assert_eq!(body_text, Some(expected_body.as_str()), "{serve_mode:?}");
+                        }
+                    });
+                }
+            });
+        };
+        let server_id = running_server.server_process.id();
+        send_requests(1_008);
+        let [first_memory, first_private] = read_held_memory(server_id);
+        send_requests(4_000);
+        let [middle_memory, middle_private] = read_held_memory(server_id);
+        send_requests(4_992);
+        let [last_memory, last_private] = read_held_memory(server_id);
+        assert!(first_memory > 0, "{serve_mode:?}: the server runs");
+        let memory_text = format!(
+            "{serve_mode:?}: {first_memory}, {middle_memory}, then {last_memory} KiB of its own; \
+             with the pages of its file that it alone has, {first_private}, {middle_private}, \
+             then {last_private} KiB"
+        );
+        assert!(
+            last_memory * 100 <= first_memory * 105 + 100 * THREAD_MEMORY,
+            "{memory_text}"
+        );
+        assert!(last_memory * 100 <= middle_memory * 105, "{memory_text}");
+    }
+}
+
+/// The memory a process holds now and that of the processes it started,
+/// in KiB: first what it asked for and wrote to (`Anonymous`), which is
+/// what a server that gives nothing back would grow by; then all that
+/// Linux counts as its alone (`Private_*`), for the message. The second
+/// has the pages of the server's own file too: in CI some 2,000 KiB of
+/// them came into its memory after the first 1,000 requests, though the
+/// server asked for none.
+fn read_held_memory(process_id: u32) -> [u64; 2] {
+    let started_items =
+        std::fs::read_to_string(format!("/proc/{process_id}/task/{process_id}/children"))
+            .unwrap_or_default();
+    // One that answered its request and ended meanwhile holds nothing.
+    let rollup_text =
+        std::fs::read_to_string(format!("/proc/{process_id}/smaps_rollup")).unwrap_or_default();
+    let sum_lines = |line_start: &str| -> u64 {
+        rollup_text
+            .lines()
+            .filter(|memory_line| memory_line.starts_with(line_start))
+            .filter_map(|memory_line| memory_line.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .sum()
+    };
+    let mut held_memory = [sum_lines("Anonymous:"), sum_lines("Private_")];
+    for started_id in started_items.split_whitespace() {
+        if let Ok(started_id) = started_id.parse() {
+            let [started_memory, started_private] = read_held_memory(started_id);
+            held_memory[0] += started_memory;
+            held_memory[1] += started_private;
+        }
+    }
+    held_memory
+}
+
 /// Silent clients, more than there are workers, hold no worker: a
 /// request still gets its answer at once.
 #[test]

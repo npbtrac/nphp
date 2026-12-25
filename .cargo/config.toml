@@ -11,7 +11,8 @@
 # values in the processor's registers. The code is the same; interpreter
 # mode takes about a tenth less time. crates/nphp/write_build_profile.sh
 # writes the file again; a function changed since then is built with no
-# profile, and says nothing of it.
+# profile, and says nothing of it. The interpreter's loop is left out of
+# the profile on purpose: write_build_profile.sh says why.
 [target.x86_64-unknown-linux-gnu]
 rustflags = [
     "-C", "target-feature=+crt-static",

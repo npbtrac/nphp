@@ -637,6 +637,166 @@ const STOPPED_LINES: &[(&str, &str)] = &[
         "$no_name = 'no_function'; $no_name(...[1, [2]]);",
         "\nFatal error: Uncaught Error: Call to undefined function no_function() in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
+    (
+        "$GLOBALS = [];",
+        "\nFatal error: $GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "function change_globals() { $GLOBALS += [1]; }",
+        "\nFatal error: $GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "$GLOBALS++;",
+        "\nFatal error: $GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "unset($GLOBALS);",
+        "\nFatal error: $GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "foreach ([1] as $GLOBALS) {}",
+        "\nFatal error: $GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "[$GLOBALS] = [1];",
+        "\nFatal error: $GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "$GLOBALS[] = 1;",
+        "\nFatal error: Cannot append to $GLOBALS in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "$first_value = $GLOBALS[];",
+        "\nFatal error: Cannot append to $GLOBALS in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "isset($first_value, $GLOBALS[]);",
+        "\nFatal error: Cannot use [] for reading in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "echo empty($GLOBALS[]);",
+        "\nFatal error: Cannot use [] for reading in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "unset($GLOBALS[]);",
+        "\nFatal error: Cannot use [] for unsetting in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "isset($GLOBALS[]['name']);",
+        "\nFatal error: Cannot append to $GLOBALS in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "function take_globals($GLOBALS) {}",
+        "\nFatal error: Cannot re-assign auto-global variable GLOBALS in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "const FIRST_CONSTANT = $GLOBALS['a'];",
+        "\nFatal error: Constant expression contains invalid operations in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "next($GLOBALS);",
+        "\nFatal error: Uncaught Error: next(): Argument #1 ($array) could not be passed by reference in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$GLOBALS['this'] = 1;",
+        "\nFatal error: Uncaught Error: Cannot re-assign $this in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$global_name = 'this'; $GLOBALS[$global_name] = 1;",
+        "\nFatal error: Uncaught Error: Cannot re-assign $this in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$GLOBALS['no_function']();",
+        "\nWarning: Undefined global variable $no_function in ROOT/main.php on line 2\n\nFatal error: Uncaught Error: Value of type null is not callable in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "eval('$GLOBALS = 1;');",
+        "\nFatal error: $GLOBALS can only be modified using the $GLOBALS[$name] = $value syntax in ROOT/main.php(2) : eval()'d code on line 1\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "compact();",
+        "\nFatal error: Uncaught ArgumentCountError: compact() expects at least 1 argument, 0 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): compact()\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "extract();",
+        "\nFatal error: Uncaught ArgumentCountError: extract() expects at least 1 argument, 0 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract()\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "extract([], 0, '', 1);",
+        "\nFatal error: Uncaught ArgumentCountError: extract() expects at most 3 arguments, 4 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract(Array, 0, '', 1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "extract(['a' => 1], 9);",
+        "\nFatal error: Uncaught ValueError: extract(): Argument #2 ($flags) must be a valid extract type in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract(Array, 9)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "extract(['a' => 1], -1);",
+        "\nFatal error: Uncaught ValueError: extract(): Argument #2 ($flags) must be a valid extract type in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract(Array, -1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "extract(['a' => 1], EXTR_PREFIX_SAME);",
+        "\nFatal error: Uncaught ValueError: extract(): Argument #3 ($prefix) is required when using this extract type in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract(Array, 2)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "extract(['a' => 1], EXTR_PREFIX_ALL, '1');",
+        "\nFatal error: Uncaught ValueError: extract(): Argument #3 ($prefix) must be a valid identifier in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract(Array, 3, '1')\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "extract('text');",
+        "\nFatal error: Uncaught TypeError: extract(): Argument #1 ($array) must be of type array, string given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract('text')\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "extract('text', 'none');",
+        "\nFatal error: Uncaught TypeError: extract(): Argument #1 ($array) must be of type array, string given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract('text', 'none')\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "extract(['a' => 1], 'none');",
+        "\nFatal error: Uncaught TypeError: extract(): Argument #2 ($flags) must be of type int, string given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract(Array, 'none')\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "extract(['a' => 1], EXTR_PREFIX_ALL, []);",
+        "\nFatal error: Uncaught TypeError: extract(): Argument #3 ($prefix) must be of type string, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract(Array, 3, Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "extract(['this' => 1]);",
+        "\nFatal error: Uncaught Error: Cannot re-assign $this in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "call_user_func('extract', 5);",
+        "\nFatal error: Uncaught TypeError: extract(): Argument #1 ($array) must be of type array, int given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): extract(5)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "get_defined_vars(1);",
+        "\nFatal error: Uncaught ArgumentCountError: get_defined_vars() expects exactly 0 arguments, 1 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): get_defined_vars(1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "call_user_func('get_defined_vars', 1);",
+        "\nFatal error: Uncaught ArgumentCountError: get_defined_vars() expects exactly 0 arguments, 1 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): get_defined_vars(1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "get_included_files(1);",
+        "\nFatal error: Uncaught ArgumentCountError: get_included_files() expects exactly 0 arguments, 1 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): get_included_files(1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "get_required_files(1, 2);",
+        "\nFatal error: Uncaught ArgumentCountError: get_required_files() expects exactly 0 arguments, 2 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): get_required_files(1, 2)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "get_defined_functions([]);",
+        "\nFatal error: Uncaught TypeError: get_defined_functions(): Argument #1 ($exclude_disabled) must be of type bool, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): get_defined_functions(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "get_defined_functions(false, 1);",
+        "\nFatal error: Uncaught ArgumentCountError: get_defined_functions() expects at most 1 argument, 2 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): get_defined_functions(false, 1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "get_defined_constants([]);",
+        "\nFatal error: Uncaught TypeError: get_defined_constants(): Argument #1 ($categorize) must be of type bool, array given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): get_defined_constants(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "get_defined_constants(true, 1);",
+        "\nFatal error: Uncaught ArgumentCountError: get_defined_constants() expects at most 1 argument, 2 given in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): get_defined_constants(true, 1)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
 ];
 
 #[test]
@@ -799,6 +959,93 @@ fn hold_a_million_numbers() {
     );
 }
 
+/// The bytes an element of a million takes, in memory of the process, in
+/// both modes: the numbers of `dev-docs/06-memory-design.md`, and what
+/// their blocks grew from (half a byte each in a compiled program).
+#[test]
+fn take_the_bytes_the_design_says() {
+    for (element_name, element_text, most_bytes) in [
+        ("numbers", "$item_list[] = $item_index;", 17.4),
+        (
+            "texts",
+            "$item_list[] = 'v' . (100000000 + $item_index);",
+            57.4,
+        ),
+        (
+            "keys",
+            "$item_list['v' . (100000000 + $item_index)] = $item_index;",
+            78.7,
+        ),
+        ("arrays", "$item_list[] = [$item_index, 1, 2];", 97.4),
+    ] {
+        let test_folder = create_test_folder(&format!("bytes-{element_name}"));
+        for (file_name, element_count) in [("none", 0), ("many", 1_000_000)] {
+            std::fs::write(
+                test_folder.join(format!("{file_name}.php")),
+                format!(
+                    "<?php\nini_set('memory_limit', '-1');\n$item_list = [];\nfor ($item_index = 0; $item_index < {element_count}; $item_index++) {{\n    {element_text}\n}}\nerror_log('ready');\nwhile (count($item_list) >= 0) {{\n}}\n"
+                ),
+            )
+            .expect("the script is written");
+            let compile_output = run_nphp_in(
+                &test_folder,
+                &["compile", &format!("{file_name}.php"), "-o", file_name],
+            );
+            assert!(compile_output.status.success(), "{compile_output:?}");
+        }
+        let nphp_path = Path::new(env!("CARGO_BIN_EXE_nphp"));
+        for (mode_name, held_bytes) in [
+            (
+                "interpreter",
+                read_held_bytes(nphp_path, &["many.php"], &test_folder)
+                    - read_held_bytes(nphp_path, &["none.php"], &test_folder),
+            ),
+            (
+                "compiler",
+                read_held_bytes(&test_folder.join("many"), &[], &test_folder)
+                    - read_held_bytes(&test_folder.join("none"), &[], &test_folder),
+            ),
+        ] {
+            let element_bytes = held_bytes as f64 / 1e6;
+            println!("{element_name}, {mode_name} mode: {element_bytes:.1} bytes");
+            assert!(
+                element_bytes <= most_bytes,
+                "{element_name}, {mode_name} mode: {element_bytes} bytes, more than {most_bytes}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&test_folder);
+    }
+}
+
+/// The memory a program holds when it writes its first line on the error
+/// output; it is stopped then.
+fn read_held_bytes(program_path: &Path, argument_items: &[&str], working_folder: &Path) -> i64 {
+    let mut running_program = Command::new(program_path)
+        .args(argument_items)
+        .env_remove("PHPRC")
+        .env_remove("PHP_INI_SCAN_DIR")
+        .current_dir(working_folder)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the program starts");
+    let mut error_line = String::new();
+    let error_output = running_program.stderr.take().expect("the error output");
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(error_output), &mut error_line)
+        .expect("a line");
+    let status_text = std::fs::read_to_string(format!("/proc/{}/status", running_program.id()))
+        .expect("the program runs");
+    let _ = running_program.kill();
+    let _ = running_program.wait();
+    assert!(error_line.contains("ready"), "{error_line}");
+    status_text
+        .lines()
+        .find_map(|status_line| status_line.strip_prefix("VmRSS:"))
+        .and_then(|size_text| size_text.trim().trim_end_matches(" kB").parse::<i64>().ok())
+        .expect("VmRSS")
+        * 1024
+}
+
 /// A `foreach` over what is no array warns at its line and takes no turn,
 /// in the script, in code from `eval` and in an included file.
 #[test]
@@ -894,6 +1141,71 @@ fn refuse_other_walks() {
     .enumerate()
     {
         let run_answer = run_nphp_once(&format!("refuse-{line_index}"), script_line);
+        assert!(
+            run_answer.contains(expected_error),
+            "{script_line}: {run_answer}"
+        );
+    }
+}
+
+/// PHP's warnings about `$GLOBALS` and `compact`, each at its line: in a
+/// function, in code from `eval` and in an included file.
+#[test]
+fn name_missing_globals() {
+    check_answer(
+        "globals",
+        &[
+            (
+                "main.php",
+                "<?php\nfunction read_globals() {\n  echo $GLOBALS['no_value'],\n    $GLOBALS['no_other']['key'], \"|\\n\";\n  $global_name = 'worked_out';\n  $GLOBALS[$global_name] .= 'made';\n  $GLOBALS['no_number'] += 1;\n  return compact('global_name',\n    'no_name', [1]);\n}\necho count(read_globals()), $worked_out, $no_number, \"\\n\";\neval('\necho $GLOBALS[\"no_eval\"], count(compact(\"no_second\")), \"\\\\n\";');\ninclude 'part.php';\nextract(['a' => 1], null);\n",
+            ),
+            (
+                "part.php",
+                "<?php\n\necho $GLOBALS['no_part'],\n  count(compact('no_third')), \"\\n\";\necho count(get_included_files());\nget_defined_functions(true);\n",
+            ),
+        ],
+        (
+            0,
+            "\nWarning: Undefined global variable $no_value in ROOT/main.php on line 3\n\nWarning: Undefined global variable $no_other in ROOT/main.php on line 4\n\nWarning: Trying to access array offset on null in ROOT/main.php on line 4\n|\n\nWarning: Undefined global variable $worked_out in ROOT/main.php on line 6\n\nWarning: Undefined global variable $no_number in ROOT/main.php on line 7\n\nWarning: compact(): Undefined variable $no_name in ROOT/main.php on line 8\n\nWarning: compact(): Argument #3 must be string or array of strings, int given in ROOT/main.php on line 8\n1made1\n\nWarning: Undefined global variable $no_eval in ROOT/main.php(12) : eval()'d code on line 2\n\nWarning: compact(): Undefined variable $no_second in ROOT/main.php(12) : eval()'d code on line 2\n0\n\nWarning: Undefined global variable $no_part in ROOT/part.php on line 3\n\nWarning: compact(): Undefined variable $no_third in ROOT/part.php on line 4\n0\n2\nDeprecated: get_defined_functions(): The $exclude_disabled parameter has no effect since PHP 8.0 in ROOT/part.php on line 6\n\nDeprecated: extract(): Passing null to parameter #2 ($flags) of type int is deprecated in ROOT/main.php on line 15\n",
+            "",
+        ),
+    );
+}
+
+/// What nphp doesn't understand yet is refused with nphp's own words, never
+/// run in another way.
+#[test]
+fn refuse_scope_forms() {
+    for (line_index, (script_line, expected_error)) in [
+        (
+            "$name_list = ['a']; compact(...$name_list);",
+            "not supported: \"...\" in a call of compact()",
+        ),
+        (
+            "extract(...[['a' => 1]]);",
+            "not supported: \"...\" in a call of extract()",
+        ),
+        (
+            "extract(['a' => 1], EXTR_REFS);",
+            "extract() with EXTR_REFS is not supported by nphp yet",
+        ),
+        (
+            "$first_value = &$GLOBALS['a'];",
+            "not supported: a reference (\"&\")",
+        ),
+        (
+            "extract(['_GET' => 1]);",
+            "the variable $_GET is an array in PHP, which nphp doesn't support yet",
+        ),
+        (
+            "$function_name = 'compact'; call_user_func($function_name, 'a');",
+            "compact() called by call_user_func() is not supported by nphp yet",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let run_answer = run_nphp_once(&format!("scope-{line_index}"), script_line);
         assert!(
             run_answer.contains(expected_error),
             "{script_line}: {run_answer}"

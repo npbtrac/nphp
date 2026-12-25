@@ -1,4 +1,4 @@
-Missing in nphp: 637 functions, 173 classes, 550 constants, 11 settings
+Missing in nphp: 631 functions, 173 classes, 547 constants, 11 settings
 Core:
   function class_alias: 23 files, first vendor/laravel/framework/src/Illuminate/Foundation/AliasLoader.php:74
   function class_exists: 230 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:249
@@ -15,11 +15,7 @@ Core:
   function get_declared_classes: 8 files, first vendor/psy/psysh/src/CodeCleaner/ImplicitUsePass.php:271
   function get_declared_interfaces: 6 files, first vendor/psy/psysh/src/CodeCleaner/ImplicitUsePass.php:272
   function get_declared_traits: 6 files, first vendor/psy/psysh/src/CodeCleaner/ImplicitUsePass.php:273
-  function get_defined_constants: 13 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:700
-  function get_defined_functions: 5 files, first vendor/psy/psysh/src/Command/ListCommand/FunctionEnumerator.php:72
-  function get_defined_vars: 6 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Concerns/HasAttributes.php:448
   function get_exception_handler: 2 files, first vendor/laravel/framework/src/Illuminate/Foundation/Bootstrap/HandleExceptions.php:340
-  function get_included_files: 2 files, first vendor/psy/psysh/src/ExecutionLoop/RunkitReloader.php:77
   function get_object_vars: 15 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlMultiHandler.php:1470
   function get_parent_class: 20 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Concerns/HasEvents.php:63
   function get_resource_id: 1 file, first vendor/laravel/framework/src/Illuminate/Validation/Concerns/ValidatesAttributes.php:1224
@@ -178,7 +174,6 @@ standard:
   function clearstatcache: 9 files, first vendor/guzzlehttp/psr7/src/Stream.php:124
   function closedir: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:293
   function closelog: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/SyslogHandler.php:52
-  function compact: 7 files, first vendor/laravel/framework/src/Illuminate/Database/MariaDbConnection.php:138
   function connection_aborted: 3 files, first vendor/laravel/framework/src/Illuminate/Routing/ResponseFactory.php:143
   function copy: 9 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:351
   function count_chars: 5 files, first vendor/brick/math/src/BigInteger.php:175
@@ -194,7 +189,6 @@ standard:
   function escapeshellcmd: 2 files, first vendor/laravel/framework/src/Illuminate/Foundation/Console/DocsCommand.php:377
   function exec: 4 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:367
   function explode: 344 files, first config/app.php:104
-  function extract: 9 files, first vendor/laravel/framework/src/Illuminate/Console/View/Components/Component.php:55
   function fclose: 47 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:464
   function feof: 22 files, first vendor/guzzlehttp/psr7/src/Stream.php:158
   function fflush: 10 files, first vendor/laravel/framework/src/Illuminate/Filesystem/LockableFile.php:106
@@ -486,9 +480,6 @@ standard:
   constant ENT_NOQUOTES: 7 files, first vendor/laravel/framework/src/Illuminate/Support/EncodedHtmlString.php:47
   constant ENT_QUOTES: 16 files, first vendor/laravel/framework/src/Illuminate/Mail/Markdown.php:139
   constant ENT_SUBSTITUTE: 8 files, first vendor/guzzlehttp/guzzle/src/Handler/UriDiagnostic.php:70
-  constant EXTR_OVERWRITE: 1 file, first vendor/laravel/serializable-closure/src/Serializers/Native.php:191
-  constant EXTR_REFS: 1 file, first vendor/laravel/serializable-closure/src/Serializers/Native.php:191
-  constant EXTR_SKIP: 3 files, first vendor/laravel/framework/src/Illuminate/Database/Connectors/PostgresConnector.php:65
   constant FILE_APPEND: 3 files, first vendor/laravel/framework/src/Illuminate/Filesystem/Filesystem.php:284
   constant FILE_IGNORE_NEW_LINES: 2 files, first vendor/monolog/monolog/src/Monolog/Handler/DeduplicationHandler.php:88
   constant FILE_SKIP_EMPTY_LINES: 1 file, first vendor/monolog/monolog/src/Monolog/Handler/DeduplicationHandler.php:88

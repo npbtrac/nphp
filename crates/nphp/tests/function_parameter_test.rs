@@ -1,4 +1,4 @@
-//! The parameters of the functions epic 16 (#126) brings, as PHP 8.5.13
+//! The parameters of the functions epics 16 to 18 bring, as PHP 8.5.13
 //! has them: the test asks PHP's Reflection for each function's
 //! parameters (their names, types and default values), then calls the
 //! function in ways that show them in PHP's messages: with too few
@@ -23,7 +23,7 @@ use common::RunLimit;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// The functions of epics 16 and 17 that the scripts call, story by story.
+/// The functions of epics 16 to 18 that the scripts call, story by story.
 const FUNCTION_NAMES: &[&str] = &[
     "error_reporting",
     "trigger_error",
@@ -47,6 +47,24 @@ const FUNCTION_NAMES: &[&str] = &[
     "set_time_limit",
     "exit",
     "die",
+    "count",
+    "sizeof",
+    "current",
+    "key",
+    "next",
+    "prev",
+    "reset",
+    "end",
+    "pos",
+    "func_get_args",
+    "call_user_func_array",
+    "compact",
+    "extract",
+    "get_defined_vars",
+    "get_included_files",
+    "get_required_files",
+    "get_defined_functions",
+    "get_defined_constants",
 ];
 
 /// The functions nphp has beside those.
@@ -95,6 +113,11 @@ const GOOD_VALUE_ITEMS: &[(&str, &str)] = &[
     ("ini_parse_quantity:shorthand", "'1K'"),
     ("memory_get_usage:real_usage", "true"),
     ("memory_get_peak_usage:real_usage", "true"),
+    ("call_user_func_array:callback", "'error_reporting'"),
+    ("call_user_func_array:args", "$no_items"),
+    ("compact:var_name", "'item_list'"),
+    ("compact:var_names", "'no_items'"),
+    ("extract:prefix", "'made'"),
 ];
 
 /// One parameter, as PHP's Reflection gives it.
@@ -190,6 +213,8 @@ fn find_good_value(function_name: &str, parameter_shape: &ParameterShape) -> Str
     match parameter_shape.type_name.as_str() {
         "string" => "'text'".to_string(),
         "int" | "string|int" => "0".to_string(),
+        "bool" => "true".to_string(),
+        "array" | "array|object" | "object|array" | "Countable|array" => "$item_list".to_string(),
         _ => "null".to_string(),
     }
 }
@@ -200,6 +225,9 @@ fn find_wrong_value(parameter_shape: &ParameterShape) -> Option<&'static str> {
     match parameter_shape.type_name.as_str() {
         "string" | "string|int" => Some("null"),
         "int" | "?int" => Some("'not a number'"),
+        // A variable: some take their array by reference.
+        "array" | "array|object" | "object|array" | "Countable|array" => Some("$whole_number"),
+        "bool" => Some("[]"),
         _ => None,
     }
 }
@@ -219,7 +247,7 @@ fn create_probe_scripts(function_shape: &FunctionShape) -> Vec<(String, String)>
     };
     let make_script = |argument_items: &[String]| {
         format!(
-            "<?php\necho \"start\\n\";\necho {function_name}({}){compared_part}, \"|\\n\";\necho \"end\\n\";\n",
+            "<?php\n$item_list = ['first' => 1, 2];\n$no_items = [];\n$whole_number = 5;\necho \"start\\n\";\necho {function_name}({}){compared_part}, \"|\\n\";\necho \"end\\n\";\n",
             argument_items.join(", ")
         )
     };
@@ -309,8 +337,26 @@ fn create_name_scripts(function_shape: &FunctionShape) -> Vec<(String, String)> 
     } else {
         ""
     };
-    let call_forms: &[(&str, &str)] = if has_own_scope {
+    // `compact`, `extract` and `get_defined_vars` work on the variables
+    // of the code that calls them, so PHP refuses them through a name
+    // ("Cannot call compact() dynamically"), and nphp refuses that form
+    // before PHP's checks of the values. `next`, `prev`, `reset` and `end`
+    // take their array by reference, which nphp doesn't have through a
+    // name in a variable yet (epic 18, story 4's known difference).
+    let is_written_only = has_own_scope
+        || matches!(
+            function_name.as_str(),
+            "compact" | "extract" | "get_defined_vars"
+        );
+    let is_refused_by_variable =
+        matches!(function_name.as_str(), "next" | "prev" | "reset" | "end");
+    let call_forms: &[(&str, &str)] = if is_written_only {
         &[("", "NAME(VALUES)")]
+    } else if is_refused_by_variable {
+        &[
+            ("", "NAME(VALUES)"),
+            (" by call_user_func()", "call_user_func('NAME', VALUES)"),
+        ]
     } else {
         &[
             ("", "NAME(VALUES)"),
@@ -338,7 +384,7 @@ fn create_name_scripts(function_shape: &FunctionShape) -> Vec<(String, String)> 
             probe_items.push((
                 format!("{value_name}{form_name}"),
                 format!(
-                    "<?php\n$function_name = '{function_name}';\necho \"start\\n\";\necho {result_text}, \"|\\n\";\necho \"end\\n\";\n"
+                    "<?php\n$item_list = ['first' => 1, 2];\n$no_items = [];\n$whole_number = 5;\n$function_name = '{function_name}';\necho \"start\\n\";\necho {result_text}, \"|\\n\";\necho \"end\\n\";\n"
                 ),
             ));
         }
