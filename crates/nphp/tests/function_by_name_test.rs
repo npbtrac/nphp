@@ -579,7 +579,7 @@ fn carry_the_piece_only_when_needed() {
     // The constant data of the piece and its code have a header each.
     // A name in a variable could be one of an extension's: here `Core`'s,
     // whose piece comes too (dev-docs/10-extensions.md).
-    assert_eq!(header_counts, [3, 5, 7]);
+    assert_eq!(header_counts, [5, 7, 9]);
 }
 
 /// Compiled programs keep the functions the last 8 calls by name found:

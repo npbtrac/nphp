@@ -876,8 +876,9 @@ fn read_map_sizes(program_bytes: &[u8]) -> (u64, u64) {
 /// constant data. In CI that is memory too: GitHub's machines read all of
 /// what a new program maps to run, just after it starts, and what they
 /// read counts as held by the program (dev-docs/08-benchmarks.md, epic 19,
-/// story 2). There `script-epic-15.php`'s program, which has more of the
-/// pieces than this one, is the nearest to its limit, 10% of PHP's memory.
+/// story 2). There the program of `script-epic-12-include.php`, which has
+/// the code of 100 files too, is the nearest to its limit, 10% of PHP's
+/// memory.
 #[test]
 fn keep_eval_program() {
     let test_folder = create_test_folder("eval-size");
@@ -907,7 +908,7 @@ fn keep_eval_program() {
     let (run_size, read_size) = read_map_sizes(&program_bytes);
     println!("{run_size} bytes mapped to run, {read_size} only to read");
     assert!(
-        run_size < 1_900 * 1024,
+        run_size < 1_650 * 1024,
         "the program maps {run_size} bytes to run"
     );
     assert!(

@@ -2146,6 +2146,31 @@ What the story did about it:
 and 2,400 KiB when it is read as in CI (2,556 before): 69 KiB of room
 below the limit there.
 
+After epic 18's story 5 was merged, `script-epic-12-include.php` compiled
+held 2,752 KiB in CI, 11.1%. It ends after 1 to 3 ms, so it depends on the
+machine how much the other program reads of it: it held 2,028 KiB there
+one build before. Read whole, it held 2,592 KiB here, and main's 2,544.
+Two more changes:
+
+- `used_runtime_functions.txt` names every function of the pieces now, and
+  `build.rs` has the compiler make those no measured script runs small and
+  not fast (`minsize`, by `-forceattrs-csv-path`): a third of the code of
+  the piece for `eval` was theirs. They start on 16 bytes, not on 64.
+- The constant data of the runtime every program carries, and the
+  program's own, are mapped apart from the code too.
+
+| Compiled, KiB | alone before | after | read whole before | after |
+|---|---:|---:|---:|---:|
+| `script-epic-12-include.php` | 2,060 | 1,700 | 2,592 | 2,352 |
+| `script-epic-15.php` | | | 2,372 | 2,136 |
+| `script-epic-18.php` | 572 | 556 | 680 | 652 |
+| `script-web.php` | 196 | 128 | 256 | 224 |
+
+No measured script takes longer. `keep_eval_program` holds the code of a
+small program with `eval` to less than 1,650 KiB now. Tried and left: the whole piece with
+shorter functions only put into others (`-inline-threshold=75`): 210 KiB
+less, but `eval-code.php` compiled took 21% longer, and 10% at 160.
+
 What changed, by instructions a turn (PHP: 2,157 for
 `foreach-tables.php`, 2,944 for `array-pointers.php`, 20,654 for
 `script-epic-18.php`):

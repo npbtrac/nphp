@@ -5,8 +5,8 @@ The first lists the functions of nphp that running scripts takes: those
 of the script nearest to its memory limit (NEAREST_SCRIPT) first, then
 those most scripts take; the second, those of the runtime's pieces that
 compiled programs take, in two parts: after the line RARE_LINE, those that
-only the scripts of same_output/ take, which build.rs puts in a part of
-each piece that a program maps apart. build.rs gives them to the linker (the first
+only the scripts of same_output/ take, and then those no script takes,
+which build.rs has the compiler make small and not fast. build.rs gives them to the linker (the first
 after hot_functions.txt), so they stand together in the code: Linux maps a
 program's file 64 KiB at a time around each page that is used, so
 functions spread over the whole code (among the compiler and the web
@@ -169,7 +169,8 @@ def find_piece_functions(binary_path):
 def write_list(list_path, function_items, use_counts, is_in_parts=False):
     """Writes the names of the functions used: what NEAREST_SCRIPT takes
     first, then what most measured scripts take, what only another takes
-    last, after RARE_LINE when the list `is_in_parts`."""
+    last, after RARE_LINE when the list `is_in_parts`, which then has those
+    nothing takes too."""
     header_lines = [
         list_line
         for list_line in list_path.read_text().splitlines()
@@ -187,6 +188,14 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False):
     )
     list_lines = header_lines + [function_items[file_address] for file_address in used_items]
     if is_in_parts:
+        list_lines += sorted(
+            {
+                function_name
+                for file_address, function_name in function_items.items()
+                if file_address not in measured_counts and file_address not in other_counts
+            }
+            - set(list_lines)
+        )
         list_lines.insert(len(header_lines) + len(measured_counts), RARE_LINE)
     list_path.write_text("\n".join(list_lines) + "\n")
     print(f"{list_path.name}: {len(used_items)} functions of {len(function_items)}")

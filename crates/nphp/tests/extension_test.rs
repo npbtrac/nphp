@@ -536,6 +536,7 @@ fn carries_needed_extensions() {
         assert_eq!(found_names, carried_names, "{script_text}\n{said_text}");
         // The program has their code, and not the others'.
         let program_bytes = std::fs::read(program_path).expect("the program");
+        let run_bytes = read_run_bytes(&program_bytes);
         for (extension_name, known_text) in [
             ("probe", "must be between 0 and "),
             ("Test twins", "clear_realpath_cache"),
@@ -549,8 +550,38 @@ fn carries_needed_extensions() {
                 carried_names.contains(&extension_name) || script_text.contains(known_text),
                 "{script_text}: {extension_name}"
             );
+            // Its texts are constant data, which can't be run.
+            assert!(
+                !run_bytes
+                    .windows(known_text.len())
+                    .any(|run_text| run_text == known_text.as_bytes()),
+                "{script_text}: {extension_name} is mapped to run"
+            );
         }
     }
+}
+
+/// What a compiled program maps to run.
+fn read_run_bytes(program_bytes: &[u8]) -> Vec<u8> {
+    const RUN_FLAG: u64 = 1;
+    let read_number = |start_offset: usize, byte_count: usize| {
+        program_bytes[start_offset..start_offset + byte_count]
+            .iter()
+            .rev()
+            .fold(0, |number_value: u64, number_byte| {
+                number_value << 8 | u64::from(*number_byte)
+            })
+    };
+    let header_count = read_number(56, 2) as usize;
+    (0..header_count)
+        .map(|header_index| 64 + 56 * header_index)
+        .filter(|header_offset| read_number(header_offset + 4, 4) & RUN_FLAG != 0)
+        .flat_map(|header_offset| {
+            let start_offset = read_number(header_offset + 8, 8) as usize;
+            let part_length = read_number(header_offset + 32, 8) as usize;
+            program_bytes[start_offset..start_offset + part_length].to_vec()
+        })
+        .collect()
 }
 
 /// The code of an extension a program could name only when it runs is

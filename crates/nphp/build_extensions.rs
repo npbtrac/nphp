@@ -203,7 +203,7 @@ pub fn build_extension_pieces(
         linked_items.push(("piece_extension".to_string(), own_library.1.clone()));
         let mut symbol_text = String::new();
         super::build_runtime_piece(
-            (&piece_name, piece_address, &[], true),
+            (&piece_name, piece_address, &[]),
             &linked_items,
             output_folder,
             &mut symbol_text,

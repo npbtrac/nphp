@@ -32,7 +32,15 @@ Its `src/lib.rs` starts with
 ```
 
 Tables the extension needs (mbstring's of letters) are constant data in
-its own files.
+its own files. A compiled program maps them only to be read, apart from the
+code: in CI all that is mapped to run counts as memory it holds
+(`08-benchmarks.md`). nphp can have 30 extensions: a program's headers, two
+for each, are in one page.
+
+The compiler makes the functions of nphp's own runtime that no measured
+script runs small and not fast (`used_runtime_functions.txt`). It doesn't do
+so in the pieces of extensions: the list is not about them, so all their
+code is made to be fast.
 
 ### 2. Describe it
 
@@ -257,11 +265,11 @@ A program that names none carries none. In those last three rows an
 extension is there because it could be named: its code is mapped only to
 be read, so it holds no memory, and is made ready to run the first time
 the script finds something of it. When Linux refuses that, the program
-says so on the error output, after its own output, and ends with 255. The program's file is larger, by about
-110 KB for `Core`'s three functions and as much and more for each
-extension to come: most of it is the same in each (arrays, printing of
-floats, errors). When there are several, one piece for what they share is
-the next thing to build.
+says so on the error output, after its own output, and ends with 255.
+The program's file is larger, by about 110 KB for `Core`'s three
+functions and as much and more for each extension to come: most of it is
+the same in each (arrays, printing of floats, errors). When there are
+several, one piece for what they share is the next thing to build.
 
 ## Names PHP knows and nphp doesn't
 

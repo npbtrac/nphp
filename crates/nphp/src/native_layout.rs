@@ -357,6 +357,9 @@ pub const USER_CALL_FLAG: u64 = 1 << 33;
 /// record's count of parameters with no default value is 1 when it takes
 /// `...$values`, else 0 (the extension's piece counts them itself).
 pub const EXTENSION_RECORD_LINE: u32 = u32::MAX;
-/// How many there can be.
-pub const MOST_EXTENSIONS: u64 =
-    (NAMES_RUNTIME_ADDRESS - EXTENSION_PIECES_ADDRESS) / EXTENSION_PIECE_SIZE;
+/// How many there can be: a program's headers, two for each, are in the
+/// page before the runtime every program carries.
+pub const MOST_EXTENSIONS: u64 = 30;
+const _: () = assert!(
+    EXTENSION_PIECES_ADDRESS + MOST_EXTENSIONS * EXTENSION_PIECE_SIZE <= NAMES_RUNTIME_ADDRESS
+);
