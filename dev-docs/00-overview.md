@@ -1093,10 +1093,12 @@ What makes calls cheaper since improvement 14.2:
     before it (`AddThenWalk`) and with the key compared after it
     (`WalkThenJumpEqual`, `AddWalkJumpEqual`: `if ($key === 7)` or
     `=== 'name'`, by `walk_to_compared` and `walk_added_run`, which
-    read the element first and then write the variables). A loop that
-    is those two steps and nothing else (`if ($key === 7) { break; }
-    $total += $value;`) runs from its start in one call, with no array
-    held for the walk (`find_whole_walk`, `walk_whole_run`);
+    read the element first and then write the variables). A loop whose
+    turns only add but for one key (`if ($key === 7) { ... } $total +=
+    $value;`) runs from its start up to that key in one call
+    (`find_whole_walk`, `walk_whole_run`), and from there on in another
+    (`find_added_total`, `walk_added_run`). No array is held for the
+    walk when what it does for the key is a `break`;
   - in interpreter mode, `$list[] = rand(...)` is one step, which runs
     the turns of a counting loop that is nothing else for as long as
     the list has room (`RandomThenAppend`, `append_random_turns`);

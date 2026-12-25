@@ -165,9 +165,12 @@ enum NumberStep {
     /// [`NumberStep::JumpEqualConstant`] of the key.
     /// With `ends_walk`, the step after it is the loop's
     /// [`NumberStep::UnsetSlot`] of `list_slot`, which the walk does when
-    /// no element is left.
+    /// no element is left. With a `total_slot` that is not
+    /// [`NO_READ_SLOT`], a turn with another key only adds its value there
+    /// ([`find_added_total`]), and such turns run here one after the other.
     WalkThenJumpEqual {
         ends_walk: bool,
+        total_slot: u16,
         list_slot: u16,
         value_slot: u16,
         key_slot: u16,
@@ -381,8 +384,8 @@ enum NumberStep {
     /// `whole_index` that is not 0, the loop is nothing but the
     /// [`NumberStep::WalkThenJumpEqual`] at `next_index` and the
     /// [`NumberStep::AddWalkJumpEqual`] at `whole_index`
-    /// ([`find_whole_walk`]), and runs here at once where it can
-    /// ([`walk_whole_run`]).
+    /// ([`find_whole_walk`]) up to the compared key, and runs that far
+    /// here at once where it can ([`walk_whole_run`]).
     StartWalk {
         list_slot: u16,
         source_slot: u16,
@@ -3217,6 +3220,11 @@ fn join_number_steps(
         if let Some(chosen_step) = join_choice(&number_steps, step_index) {
             number_steps[step_index] = chosen_step;
         }
+        if let Some(found_total) = find_added_total(&number_steps, step_index)
+            && let NumberStep::WalkThenJumpEqual { total_slot, .. } = &mut number_steps[step_index]
+        {
+            *total_slot = found_total;
+        }
         if let Some(found_index) = find_whole_walk(&number_steps, step_index)
             && let NumberStep::StartWalk { whole_index, .. } = &mut number_steps[step_index]
         {
@@ -3267,39 +3275,28 @@ fn join_choice(number_steps: &[NumberStep], step_index: usize) -> Option<NumberS
     })
 }
 
-/// Where the [`NumberStep::AddWalkJumpEqual`] of the loop a
-/// [`NumberStep::StartWalk`] at `step_index` starts is, for a loop that is
-/// `foreach ($source as $key => $value) { if ($key === <compared>) {
-/// break; } $total += $value; }` and nothing else: the walk to the first
-/// element with its comparison, then the sum joined with the walk to the
-/// next, which comes back to itself; both let go of the array at the
-/// loop's end, where the `break` goes too (a `continue`, or anything else
-/// done for that key, goes elsewhere), and the total is none of the slots
-/// the loop writes.
-fn find_whole_walk(number_steps: &[NumberStep], step_index: usize) -> Option<u32> {
-    let NumberStep::StartWalk {
-        list_slot,
-        source_slot,
-        next_index,
-        ..
-    } = *number_steps.get(step_index)?
-    else {
-        return None;
-    };
+/// The total of a loop whose [`NumberStep::WalkThenJumpEqual`] is at
+/// `step_index`, where a turn with another key is `$total += $value` and
+/// nothing else: the step it goes on at is the sum joined with the walk to
+/// the next element ([`NumberStep::AddWalkJumpEqual`]), which does the
+/// same as this one and comes back to itself. The total is none of the
+/// slots the walk writes.
+fn find_added_total(number_steps: &[NumberStep], step_index: usize) -> Option<u16> {
     let NumberStep::WalkThenJumpEqual {
-        ends_walk: true,
-        list_slot: walked_slot,
+        ends_walk,
+        list_slot,
         value_slot,
         key_slot,
         compared_key,
         equal_index,
         other_index,
-    } = *number_steps.get(next_index as usize)?
+        ..
+    } = *number_steps.get(step_index)?
     else {
         return None;
     };
     let NumberStep::AddWalkJumpEqual {
-        ends_walk: true,
+        ends_walk: added_ends,
         target_slot,
         added_slot,
         list_slot: added_list,
@@ -3312,25 +3309,50 @@ fn find_whole_walk(number_steps: &[NumberStep], step_index: usize) -> Option<u32
     else {
         return None;
     };
-    let is_break = matches!(
-        number_steps.get(equal_index as usize),
-        Some(&NumberStep::UnsetSlot {
-            keeps_room: false,
-            variable_slot,
-        }) if variable_slot == list_slot
-    );
-    let is_whole = is_break
-        && other_index != 0
-        && added_other == other_index
-        && added_equal == equal_index
+    let is_added = added_ends == ends_walk
+        && [added_equal, added_other] == [equal_index, other_index]
         && added_compared == compared_key
-        && [walked_slot, added_list] == [list_slot; 2]
-        && [added_value, added_slot] == [value_slot; 2]
-        && added_key == key_slot
+        && [added_list, added_value, added_key] == [list_slot, value_slot, key_slot]
+        && added_slot == value_slot
+        && ![value_slot, key_slot, list_slot, list_slot.saturating_add(1)].contains(&target_slot);
+    is_added.then_some(target_slot)
+}
+
+/// Where the [`NumberStep::AddWalkJumpEqual`] of the loop a
+/// [`NumberStep::StartWalk`] at `step_index` starts is, for a loop that is
+/// `foreach ($source as $key => $value) { if ($key === <compared>) { ... }
+/// $total += $value; }` whose turns with another key do nothing else
+/// ([`find_added_total`]), and that lets go of the array at its end; the
+/// total is none of the slots the loop writes.
+fn find_whole_walk(number_steps: &[NumberStep], step_index: usize) -> Option<u32> {
+    let NumberStep::StartWalk {
+        list_slot,
+        source_slot,
+        next_index,
+        ..
+    } = *number_steps.get(step_index)?
+    else {
+        return None;
+    };
+    let total_slot = find_added_total(number_steps, next_index as usize)?;
+    let NumberStep::WalkThenJumpEqual {
+        ends_walk: true,
+        list_slot: walked_slot,
+        value_slot,
+        key_slot,
+        other_index,
+        ..
+    } = *number_steps.get(next_index as usize)?
+    else {
+        return None;
+    };
+    let list_slots = [list_slot, list_slot.checked_add(1)?];
+    let is_whole = other_index != 0
+        && walked_slot == list_slot
         && value_slot != key_slot
-        && ![value_slot, key_slot, source_slot, list_slot, list_slot + 1].contains(&target_slot)
-        && ![list_slot, list_slot + 1].contains(&value_slot)
-        && ![list_slot, list_slot + 1].contains(&key_slot);
+        && total_slot != source_slot
+        && !list_slots.contains(&value_slot)
+        && !list_slots.contains(&key_slot);
     is_whole.then_some(other_index)
 }
 
@@ -4458,6 +4480,8 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             {
                 return Some(NumberStep::WalkThenJumpEqual {
                     ends_walk: is_walk_end(next_index, list_slot),
+                    // Set once every step is joined.
+                    total_slot: NO_READ_SLOT,
                     list_slot,
                     value_slot,
                     key_slot,
@@ -8813,6 +8837,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
             }
             NumberStep::WalkThenJumpEqual {
                 ends_walk,
+                total_slot,
                 list_slot,
                 value_slot,
                 key_slot,
@@ -8826,7 +8851,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     compared_key,
                     [equal_index, other_index],
                     ends_walk,
-                    None
+                    (total_slot != NO_READ_SLOT).then_some(total_slot)
                 );
             }
             NumberStep::AddWalkJumpEqual {
@@ -9491,15 +9516,25 @@ fn turn_number_steps<const IS_WIDE: bool>(
                             aside_source.constant_values.get(constant_index as usize)
                         ),
                     };
+                    // A `break` goes to the step that lets go of the
+                    // array; anything else the loop does for the key may
+                    // go on with the elements after it.
+                    let is_break = matches!(
+                        number_steps.get(equal_index as usize),
+                        Some(&NumberStep::UnsetSlot {
+                            keeps_room: false,
+                            variable_slot,
+                        }) if variable_slot == list_slot
+                    );
                     match walk_whole_run(
                         slot_cells,
                         [source_slot, list_slot, value_slot, key_slot, target_slot],
                         compared_value,
+                        is_break,
                     ) {
-                        // The `break`: past the step that lets go of the
-                        // array, which holds none ([`find_whole_walk`]).
+                        // Past that step: no array was kept.
                         Some(ComparedWalk::SameKey) => {
-                            step_index = equal_index as usize + 1;
+                            step_index = equal_index as usize + usize::from(is_break);
                             go_on!();
                         }
                         // Past the walk and the step that lets go of the
