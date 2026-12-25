@@ -660,7 +660,7 @@ pub unsafe fn release_uncounted(uncounted_block: *mut TextBlock) {
     // length was taken off the count: it is added back before
     // release_text takes it off again.
     unsafe {
-        heap_state.live_bytes += (*uncounted_block).text_length;
+        heap_state.live_bytes += u64::from((*uncounted_block).text_length);
         text_heap::release_text(heap_state, uncounted_block);
     }
 }

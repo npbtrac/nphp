@@ -28,6 +28,7 @@ mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
 mod eval_code_store;
 mod included_code;
+mod key_texts;
 mod name_hasher;
 mod name_lists;
 #[allow(dead_code)]
