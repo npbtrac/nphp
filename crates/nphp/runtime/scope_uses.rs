@@ -6,7 +6,7 @@
 use crate::array_blocks::{ArrayFailure, ArrayValue};
 use crate::array_items::{ItemValue, KeyText, create_text_key};
 use crate::function_names::write_function_failure;
-use crate::native_layout::{ARRAY_TAG, INTEGER_TAG, STORE_TAG, TEXT_TAG, UNSET_TAG};
+use crate::native_layout::{ARRAY_TAG, INTEGER_TAG, STORE_TAG, STRICT_SCOPE_USE, TEXT_TAG, UNSET_TAG};
 use crate::php_messages::{E_WARNING, NoticeList};
 use crate::scope_rules::{
     ScopeFailure, ScopeVariables, VariableState, add_named_item, check_scope_name, collect_names,
@@ -164,7 +164,7 @@ impl ScopeVariables for FrameScope {
 }
 
 /// `compact`, `extract` or `get_defined_vars` (`scope_use` a
-/// [`ScopeUse`]'s number) on the variables of the frame at `frame_base`,
+/// [`ScopeUse`]'s number, with [`STRICT_SCOPE_USE`] under `strict_types`) on the variables of the frame at `frame_base`,
 /// whose names are in `name_table`: what it gives goes in `target_cell`.
 /// 0, or the message's length.
 ///
@@ -192,7 +192,7 @@ pub unsafe extern "C" fn nphp_use_scope(
         (argument_index < argument_count as usize)
             .then(|| unsafe { view_cell(argument_cells.add(argument_index)) })
     };
-    let Some(scope_use_kind) = ScopeUse::find_number(scope_use) else {
+    let Some(scope_use_kind) = ScopeUse::find_number(scope_use & !STRICT_SCOPE_USE) else {
         return 0;
     };
     let fail_extract = |function_failure| {
@@ -255,6 +255,7 @@ pub unsafe extern "C" fn nphp_use_scope(
             let notice_list = NoticeList::default();
             let extract_result = extract_variables(
                 &[argument_view(0), argument_view(1), argument_view(2)],
+                scope_use & STRICT_SCOPE_USE != 0,
                 &notice_list,
                 &mut frame_scope,
             );

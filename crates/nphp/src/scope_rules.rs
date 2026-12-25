@@ -359,6 +359,7 @@ const SHORT_NAME_SIZE: usize = 64;
 /// that holds it may be written.
 pub fn extract_variables<Scope: ScopeVariables>(
     argument_views: &[Option<ValueView<'_>>; 3],
+    is_strict: bool,
     notice_list: &NoticeList,
     scope_variables: &mut Scope,
 ) -> Result<i64, FunctionFailure<'static>> {
@@ -380,6 +381,9 @@ pub fn extract_variables<Scope: ScopeVariables>(
     };
     let extract_flags = match argument_views[1] {
         Some(ValueView::IntegerNumber(flags_number)) => flags_number,
+        Some(flags_view) if is_strict => {
+            return Err(refuse_type(create_spot(2, "flags"), "int", flags_view));
+        }
         Some(flags_view) => {
             convert_to_integer_argument(create_spot(2, "flags"), flags_view, notice_list)
                 .map_err(FunctionFailure::OperationFailed)?
@@ -388,10 +392,10 @@ pub fn extract_variables<Scope: ScopeVariables>(
     };
     let mut prefix_buffer = ValueBuffer::default();
     let prefix_bytes = match argument_views[2] {
-        Some(prefix_view @ ValueView::ArrayItems(_)) => {
+        Some(ValueView::TextBytes(prefix_bytes)) => Some(prefix_bytes),
+        Some(prefix_view) if is_strict || matches!(prefix_view, ValueView::ArrayItems(_)) => {
             return Err(refuse_type(create_spot(3, "prefix"), "string", prefix_view));
         }
-        Some(ValueView::TextBytes(prefix_bytes)) => Some(prefix_bytes),
         Some(prefix_view) => Some(convert_to_text_argument(
             create_spot(3, "prefix"),
             prefix_view,

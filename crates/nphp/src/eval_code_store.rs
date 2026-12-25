@@ -32,6 +32,9 @@ const PASSED_PER_KEPT: u32 = 16;
 /// What a text takes besides its bytes, its numbers and its shape: the
 /// table's room for it.
 const PIECE_ROOM_BYTES: usize = 80;
+// A piece's shape and its index in the table are numbers of 16 bits.
+const _: () = assert!(MAX_KEPT_BYTES / PIECE_ROOM_BYTES < u16::MAX as usize);
+const _: () = assert!(MAX_PIECE_BYTES <= u16::MAX as usize);
 
 /// Code this store can keep.
 pub(crate) trait KeptCode {
@@ -40,7 +43,7 @@ pub(crate) trait KeptCode {
     /// The whole numbers in its steps, in order.
     fn list_step_numbers(&self) -> Box<[i64]>;
     /// Writes them into its steps: those of code of the same shape.
-    fn put_step_numbers(&mut self, step_numbers: &[i64]);
+    fn put_step_numbers(&mut self, step_numbers: StepNumbers<'_>);
     /// Frees the room it has for more, and shares what it can with
     /// `last_code`, read at the same place; gives how many bytes it holds.
     fn shrink_to_keep(&mut self, last_code: Option<&Self>) -> usize;
@@ -69,19 +72,83 @@ struct KeptPlace<CodeKind> {
 }
 
 /// A text and its code: its place's shape with these numbers in it.
+/// A loop over a thousand texts keeps a thousand of them, so all of it is
+/// in 24 bytes and one block of memory.
 struct KeptPiece {
-    code_bytes: Box<[u8]>,
-    step_numbers: Box<[i64]>,
-    shape_index: u32,
+    /// The text, then its numbers as [`StepNumbers`] reads them.
+    piece_bytes: Box<[u8]>,
     text_key: u32,
+    code_length: u16,
+    shape_index: u16,
 }
 
+const _: () = assert!(size_of::<KeptPiece>() == 24);
+
 impl KeptPiece {
+    fn create_piece(code_bytes: &[u8], step_numbers: &[i64], shape_index: u16) -> KeptPiece {
+        let number_length: usize = step_numbers
+            .iter()
+            .map(|&step_number| (70 - (fold_sign(step_number) | 1).leading_zeros() as usize) / 7)
+            .sum();
+        let mut piece_bytes = Vec::with_capacity(code_bytes.len() + number_length);
+        piece_bytes.extend_from_slice(code_bytes);
+        for &step_number in step_numbers {
+            let mut number_rest = fold_sign(step_number);
+            while number_rest >= 0x80 {
+                piece_bytes.push(number_rest as u8 | 0x80);
+                number_rest >>= 7;
+            }
+            piece_bytes.push(number_rest as u8);
+        }
+        KeptPiece {
+            piece_bytes: piece_bytes.into_boxed_slice(),
+            text_key: find_whole_key(code_bytes),
+            code_length: code_bytes.len() as u16,
+            shape_index,
+        }
+    }
+
+    fn view_code(&self) -> &[u8] {
+        &self.piece_bytes[..usize::from(self.code_length)]
+    }
+
+    fn view_numbers(&self) -> StepNumbers<'_> {
+        StepNumbers {
+            number_bytes: self.piece_bytes[usize::from(self.code_length)..].iter(),
+        }
+    }
+
     /// What a piece takes, about.
     fn count_bytes(&self) -> usize {
-        self.code_bytes.len().next_multiple_of(16)
-            + size_of_val(&*self.step_numbers)
-            + PIECE_ROOM_BYTES
+        self.piece_bytes.len().next_multiple_of(16) + PIECE_ROOM_BYTES
+    }
+}
+
+/// A number near 0, below it or above, as a small one: 0, -1, 1, -2, ...
+/// are 0, 1, 2, 3, ...
+fn fold_sign(step_number: i64) -> u64 {
+    (step_number << 1 ^ step_number >> 63) as u64
+}
+
+/// The numbers of a text: each in groups of 7 bits, the lowest first, a
+/// byte each, with the byte's highest bit set when another follows.
+pub(crate) struct StepNumbers<'piece> {
+    number_bytes: core::slice::Iter<'piece, u8>,
+}
+
+impl Iterator for StepNumbers<'_> {
+    type Item = i64;
+
+    fn next(&mut self) -> Option<i64> {
+        let mut next_byte = *self.number_bytes.next()?;
+        let mut folded_number = u64::from(next_byte & 0x7F);
+        let mut bit_place = 7;
+        while next_byte >= 0x80 {
+            next_byte = *self.number_bytes.next()?;
+            folded_number |= u64::from(next_byte & 0x7F) << bit_place;
+            bit_place += 7;
+        }
+        Some((folded_number >> 1) as i64 ^ -((folded_number & 1) as i64))
     }
 }
 
@@ -95,7 +162,7 @@ struct PieceTable {
     /// Each piece's index plus 1, at its key or in the next free places
     /// after it; 0 in a free place. A power of two long, and at least
     /// half of it free.
-    index_items: Vec<u32>,
+    index_items: Vec<u16>,
 }
 
 impl PieceTable {
@@ -112,7 +179,7 @@ impl PieceTable {
             let kept_piece = self
                 .piece_items
                 .get((piece_number as usize).wrapping_sub(1))?;
-            if kept_piece.text_key == text_key && has_same_bytes(&kept_piece.code_bytes, code_bytes)
+            if kept_piece.text_key == text_key && has_same_bytes(kept_piece.view_code(), code_bytes)
             {
                 return Some(kept_piece);
             }
@@ -143,7 +210,7 @@ impl PieceTable {
         while self.index_items[table_place] != 0 {
             table_place = (table_place + 1) & place_mask;
         }
-        self.index_items[table_place] = piece_index as u32 + 1;
+        self.index_items[table_place] = piece_index as u16 + 1;
     }
 
     /// Takes the piece at `piece_index` out; the last piece gets its index.
@@ -152,7 +219,7 @@ impl PieceTable {
         let last_index = self.piece_items.len() - 1;
         let last_place = self.find_place_of(last_index);
         let mut free_place = self.find_place_of(piece_index);
-        self.index_items[last_place] = piece_index as u32 + 1;
+        self.index_items[last_place] = piece_index as u16 + 1;
         // Those after it move up, so that no search ends at its place too
         // soon.
         let mut next_place = free_place;
@@ -185,7 +252,7 @@ impl PieceTable {
     fn find_place_of(&self, piece_index: usize) -> usize {
         let place_mask = self.index_items.len() - 1;
         let mut table_place = self.piece_items[piece_index].text_key as usize & place_mask;
-        while self.index_items[table_place] != piece_index as u32 + 1 {
+        while self.index_items[table_place] != piece_index as u16 + 1 {
             table_place = (table_place + 1) & place_mask;
         }
         table_place
@@ -279,10 +346,10 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
         let shape_code = &mut kept_place.shape_items[kept_piece.shape_index as usize]
             .as_mut()?
             .shape_code;
-        if !kept_piece.step_numbers.is_empty() {
+        if kept_piece.piece_bytes.len() > code_bytes.len() {
             if let Some(idle_code) = Rc::get_mut(shape_code) {
-                idle_code.put_step_numbers(&kept_piece.step_numbers);
-            } else if shape_code.list_step_numbers() != kept_piece.step_numbers {
+                idle_code.put_step_numbers(kept_piece.view_numbers());
+            } else if !kept_piece.view_numbers().eq(shape_code.list_step_numbers()) {
                 return None;
             }
         }
@@ -376,12 +443,7 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
                 (shape_index, shape_bytes, read_code)
             }
         };
-        let kept_piece = KeptPiece {
-            code_bytes: code_bytes.into(),
-            step_numbers,
-            shape_index: shape_index as u32,
-            text_key: find_whole_key(code_bytes),
-        };
+        let kept_piece = KeptPiece::create_piece(code_bytes, &step_numbers, shape_index as u16);
         let added_bytes = shape_bytes + kept_piece.count_bytes();
         while self.piece_count > 0 && self.byte_count + added_bytes > MAX_KEPT_BYTES {
             self.drop_some_text(code_bytes.len());
@@ -440,7 +502,8 @@ impl<CodeKind: KeptCode> EvalCodeStore<CodeKind> {
 #[cfg(test)]
 mod eval_code_store_tests {
     use super::{
-        EvalCodeStore, EvalSpot, KeptCode, KeptPiece, PieceTable, find_whole_key, has_same_bytes,
+        EvalCodeStore, EvalSpot, KeptCode, KeptPiece, PieceTable, StepNumbers, find_whole_key,
+        has_same_bytes,
     };
     use super::{MAX_KEPT_BYTES, MAX_KEPT_PLACES, MAX_PIECE_BYTES, PIECE_ROOM_BYTES};
     use crate::scope_names::ScopeNames;
@@ -463,8 +526,8 @@ mod eval_code_store_tests {
             Box::new([self.step_number])
         }
 
-        fn put_step_numbers(&mut self, step_numbers: &[i64]) {
-            self.step_number = step_numbers[0];
+        fn put_step_numbers(&mut self, mut step_numbers: StepNumbers<'_>) {
+            self.step_number = step_numbers.next().expect("one number");
         }
 
         fn shrink_to_keep(&mut self, _last_code: Option<&SmallCode>) -> usize {
@@ -572,12 +635,29 @@ mod eval_code_store_tests {
         assert!(code_store.find_code(b"return 2;", eval_spot).is_some());
     }
 
+    #[test]
+    fn keeps_numbers_of_every_size() {
+        let mut step_numbers = vec![0, 1, -1, 63, 64, -64, -65, 1000, i64::MAX, i64::MIN];
+        step_numbers.extend((0..63).flat_map(|bit_place| {
+            let power_number = 1_i64 << bit_place;
+            [power_number, -power_number, power_number - 1]
+        }));
+        let kept_piece = KeptPiece::create_piece(b"return 1;", &step_numbers, 7);
+        assert_eq!(kept_piece.view_code(), b"return 1;");
+        assert!(kept_piece.view_numbers().eq(step_numbers));
+        let kept_piece = KeptPiece::create_piece(b"return 1;", &[1000], 7);
+        assert_eq!(kept_piece.piece_bytes.len(), 9 + 2);
+        let kept_piece = KeptPiece::create_piece(b"", &[], 7);
+        assert_eq!(kept_piece.view_code(), b"");
+        assert_eq!(kept_piece.view_numbers().next(), None);
+    }
+
     /// Every text left is found, and no other, whatever goes in between,
     /// with keys that are often the same.
     #[test]
     fn finds_pieces_after_others_go() {
         let mut piece_table = PieceTable::default();
-        let mut left_numbers: Vec<u32> = Vec::new();
+        let mut left_numbers: Vec<u16> = Vec::new();
         let mut random_state = 7_u32;
         for turn_number in 0..4000_u32 {
             random_state = random_state
@@ -589,13 +669,12 @@ mod eval_code_store_tests {
                 || random_number % 10 < if turn_number < 2000 { 7 } else { 3 }
             {
                 let code_text = turn_number.to_string();
-                piece_table.add_piece(KeptPiece {
-                    code_bytes: code_text.as_bytes().into(),
-                    step_numbers: Box::new([]),
-                    shape_index: turn_number,
-                    text_key: find_whole_key(code_text.as_bytes()),
-                });
-                left_numbers.push(turn_number);
+                piece_table.add_piece(KeptPiece::create_piece(
+                    code_text.as_bytes(),
+                    &[],
+                    turn_number as u16,
+                ));
+                left_numbers.push(turn_number as u16);
             } else {
                 let piece_index = random_number % left_numbers.len();
                 let taken_piece = piece_table.take_piece(piece_index);

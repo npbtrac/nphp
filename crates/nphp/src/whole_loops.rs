@@ -133,6 +133,9 @@ fn find_slot_effect(
         | CodeInstruction::CheckName { .. }
         | CodeInstruction::StopName { .. }
         | CodeInstruction::StopMissing { .. }
+        | CodeInstruction::StopReturn { .. }
+        | CodeInstruction::CheckGiven { .. }
+        | CodeInstruction::EnterBody { .. }
         // It writes only a cell of the place's own.
         | CodeInstruction::KeepDefault { .. } => Vec::new(),
         CodeInstruction::UseScope {
@@ -141,6 +144,7 @@ fn find_slot_effect(
             ..
         } => vec![target_slot],
         CodeInstruction::CopyValue { target_slot, .. }
+        | CodeInstruction::CheckType { target_slot, .. }
         | CodeInstruction::ArithmeticValue { target_slot, .. }
         | CodeInstruction::ReadOffset { target_slot, .. }
         | CodeInstruction::ReadPath { target_slot, .. }
@@ -682,5 +686,7 @@ fn is_path_end(code_instruction: CodeInstruction) -> bool {
             | CodeInstruction::ReturnValue { .. }
             | CodeInstruction::ReturnFromFile { .. }
             | CodeInstruction::StopUnmatched { .. }
+            | CodeInstruction::StopReturn { .. }
+            | CodeInstruction::EnterBody { .. }
     )
 }

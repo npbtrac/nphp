@@ -843,17 +843,42 @@ fn refuse_like_interpreter_mode() {
     let _ = std::fs::remove_dir_all(&test_folder);
 }
 
+/// How many bytes of its file a program maps to run, and how many only to
+/// read, by the program headers of its ELF file.
+fn read_map_sizes(program_bytes: &[u8]) -> (u64, u64) {
+    let read_number = |number_offset: usize, number_size: usize| {
+        let mut number_bytes = [0; 8];
+        number_bytes[..number_size]
+            .copy_from_slice(&program_bytes[number_offset..number_offset + number_size]);
+        u64::from_le_bytes(number_bytes)
+    };
+    let (mut run_size, mut read_size) = (0, 0);
+    // e_phnum headers of 56 bytes, from e_phoff.
+    for header_index in 0..read_number(56, 2) as usize {
+        let header_offset = read_number(32, 8) as usize + 56 * header_index;
+        let (segment_type, segment_flags) = (
+            read_number(header_offset, 4),
+            read_number(header_offset + 4, 4),
+        );
+        let file_length = read_number(header_offset + 32, 8);
+        // PT_LOAD; the flags are 1 to run, 2 to write and 4 to read.
+        match (segment_type, segment_flags) {
+            (1, 5) => run_size += file_length,
+            (1, 4) => read_size += file_length,
+            _ => {}
+        }
+    }
+    (run_size, read_size)
+}
+
 /// A compiled program with `eval` carries the piece of the runtime that
-/// reads and runs code: its file is checked here, so that a change can't
-/// make it larger unseen. In CI a program holds its whole file in memory
-/// and some 430 KiB more, though it reads no more pages of it there than
-/// elsewhere (the same program, on the same version of Linux, held half
-/// of that in a virtual machine: what makes the difference isn't known).
-/// So each KiB of the piece is a KiB of every such program's memory
-/// there, and `script-epic-15.php`'s program, 2,305 KiB of file with
-/// epic 18, story 6, held 2,744 KiB: 11.1% of PHP's memory, over the 10%.
-/// The pieces for `eval` and for names are built smaller since
-/// (`SMALL_PIECE_FLAGS` in `build.rs`).
+/// reads and runs code. It maps to run only the code, not the piece's
+/// constant data. In CI that is memory too: GitHub's machines read all of
+/// what a new program maps to run, just after it starts, and what they
+/// read counts as held by the program (dev-docs/08-benchmarks.md, epic 19,
+/// story 2). There the program of `script-epic-12-include.php`, which has
+/// the code of 100 files too, is the nearest to its limit, 10% of PHP's
+/// memory.
 #[test]
 fn keep_eval_program() {
     let test_folder = create_test_folder("eval-size");
@@ -877,30 +902,18 @@ fn keep_eval_program() {
         .current_dir(&test_folder)
         .output()
         .expect("the program runs");
-    let program_size = std::fs::metadata(&program_path).expect("the program").len();
-    let _ = std::fs::remove_dir_all(&test_folder);
     assert_eq!(String::from_utf8_lossy(&run_output.stdout), "ok");
+    let program_bytes = std::fs::read(&program_path).expect("the program");
+    let _ = std::fs::remove_dir_all(&test_folder);
+    let (run_size, read_size) = read_map_sizes(&program_bytes);
+    println!("{run_size} bytes mapped to run, {read_size} only to read");
     assert!(
-        // 1,976 KiB after epic 18, story 4: the piece for `eval` was
-        // 1,492 KiB of it. 1,959 KiB after story 5, whose piece is
-        // 1,463 KiB: the story's code adds 57 KiB to it, the maps by
-        // name that are no tree maps any more take 59 KiB away, and
-        // failures that are no longer printed with `{:?}` 17 KiB.
-        // 2,216 KiB after story 6: its piece is 1,656 KiB and the piece
-        // of names 317 KiB (258 before). `$GLOBALS` by key, `compact`,
-        // `extract`, `get_defined_vars` and the functions that list
-        // what is declared add 229 KiB, and their quick ways 28 KiB.
-        // `script-epic-15.php`'s program holds 1,464 KiB in all, counted
-        // with the 64 KiB around each page (PHP: 24,400 KiB): the story
-        // lays what is seldom read (the names of all of PHP's functions,
-        // constants and settings) apart from what is read. The
-        // comparison with PHP checks that memory. 2,245 KiB with the
-        // story's steps for `extract`, `count(get_defined_vars())` and
-        // `$GLOBALS[...] +=` in one, and bodies with `$GLOBALS` copied
-        // into their calls, most of it in the piece for `eval`. 1,908
-        // KiB with both pieces built smaller: 1,408 and 259 KiB.
-        program_size < 1_920 * 1024,
-        "the file is {program_size} bytes"
+        run_size < 1_650 * 1024,
+        "the program maps {run_size} bytes to run"
+    );
+    assert!(
+        read_size > 200 * 1024,
+        "the constant data of the pieces isn't apart: {read_size} bytes"
     );
 }
 
@@ -977,9 +990,11 @@ fn keep_small_program() {
         // of a list taken apart from a value that is no array (5 KB;
         // 235.2 KB in all), of which this script runs none either.
         // Story 6 adds `$GLOBALS` by key and the list of the included
-        // files kept for the next call (2.2 KB; 237.4 KB in all), of
-        // which this script runs none.
-        program_bytes.len() < 238 * 1024,
+        // files kept for the next call, and epic 19, story 2 the types'
+        // messages (8 KB); each way to write a message no longer has a
+        // copy of the code that gives it more memory, which takes 12 KB
+        // away (229.9 KB in all).
+        program_bytes.len() < 236 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -1028,8 +1043,9 @@ fn keep_small_program() {
         // and so does story 5 (5 KB; 382.4 KB in all). Story 6 adds
         // its code named above and 416 bytes of the program's own
         // state, for the variables found by a name and the list of
-        // the included files (2.6 KB; 385.0 KB in all).
-        memory_total < 386 * 1024,
+        // the included files, and the copies it no longer has take
+        // more away (376.6 KB in all).
+        memory_total < 383 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

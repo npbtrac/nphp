@@ -15,13 +15,14 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use crate::array_blocks::ArrayValue;
-use crate::scope_names::ScopeNames;
+use crate::scope_names::{ScopeNames, sort_by_order};
 use crate::source_files::FileCheck;
 use crate::source_lexer::SourceNotice;
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, ScopeUse, StepDirection,
     is_integer_range,
 };
+use crate::value_types::TypeSet;
 
 /// A map by name: a hash map in nphp, an ordered map in the runtime's
 /// piece for code from `eval`, which has no standard library.
@@ -607,6 +608,10 @@ pub struct FunctionBody {
     pub is_top_level: bool,
     /// Its parameters, in order: they are its first variables.
     pub parameter_items: Vec<FunctionParameter>,
+    /// The types of what it returns; `None` when it says none.
+    pub returned_type: Option<TypeSet>,
+    /// The line of its last `}`, where it ends with no `return`.
+    pub last_line: u32,
     /// Its variables' names, by slot in its own scope.
     pub variable_names: Rc<ScopeNames>,
     pub statement_list: Vec<ScriptStatement>,
@@ -635,6 +640,28 @@ impl FunctionBody {
             .count()
     }
 
+    /// Whether it says the type of a parameter, or of what it returns.
+    pub fn has_types(&self) -> bool {
+        self.returned_type.is_some()
+            || self
+                .parameter_items
+                .iter()
+                .any(|function_parameter| function_parameter.declared_type.is_some())
+    }
+
+    /// Whether a call can leave out a parameter before its last value whose
+    /// default value PHP works out before it checks the type of a parameter
+    /// before that one.
+    pub fn may_fill_first(&self) -> bool {
+        let last_filled = self.parameter_items.len().saturating_sub(2);
+        self.count_required() <= last_filled
+            && self
+                .parameter_items
+                .iter()
+                .take(last_filled)
+                .any(|function_parameter| function_parameter.declared_type.is_some())
+    }
+
     /// The parameter of this name (in the case the declaration writes it),
     /// by its place in the list.
     pub fn find_parameter(&self, parameter_name: &[u8]) -> Option<usize> {
@@ -659,8 +686,10 @@ pub struct FunctionParameter {
     /// worked out when a call needs it. `None` when each call must give it
     /// one.
     pub default_value: Option<ScriptExpression>,
-    /// Its line in the declaration, where PHP names what goes wrong with
-    /// it.
+    /// The types its value may have; `None` when it says none.
+    pub declared_type: Option<TypeSet>,
+    /// Its line in the declaration (its type's, when it has one), where PHP
+    /// names what goes wrong with it.
     pub line_number: u32,
 }
 
@@ -677,6 +706,10 @@ pub struct ScriptFile {
     /// it can't be found): an `include_once` of it by another path finds
     /// it ran.
     pub canonical_path: String,
+    /// Whether it has `declare(strict_types=1)`: the calls in it convert no
+    /// value but a whole number to a float, and what its functions return
+    /// is not converted either.
+    pub is_strict: bool,
     pub statement_list: Vec<ScriptStatement>,
     /// The function whose variables the file's are, when an `include`
     /// inside that function includes it; `None` for the script's.
@@ -736,7 +769,9 @@ impl ScriptProgram {
                     .iter()
                     .map(|&(function_index, _)| function_index),
             );
-            later_items.sort_unstable();
+            sort_by_order(&mut later_items, |&(declared_line, function_index)| {
+                u64::from(declared_line) << 32 | function_index as u64
+            });
             ordered_items.extend(
                 later_items
                     .into_iter()
@@ -828,12 +863,23 @@ pub struct UnsetScope {
     pub outside_slots: BTreeSet<usize>,
     /// Whether `unset($GLOBALS[<value>])` can name any of them.
     pub reaches_outside: bool,
+    /// Whether the scope changes an array or a string where it is: writes
+    /// or takes out an element, moves an array's pointer, or `.=`. That
+    /// copies one that something else holds too, so in such a scope what a
+    /// call was given goes as soon as the call ends.
+    pub changes_in_place: bool,
 }
 
 impl UnsetScope {
     /// Whether the code of a function can take the variable's value away.
     pub fn is_reached_outside(&self, variable_slot: usize) -> bool {
         self.reaches_outside || self.outside_slots.contains(&variable_slot)
+    }
+
+    /// Whether what calls hold must go when they end: also when code that
+    /// arrives while the scope runs may change its variables.
+    pub fn may_change_in_place(&self) -> bool {
+        self.changes_in_place || self.reaches_any_variable
     }
 
     /// Whether any variable can lose its value.
@@ -1235,6 +1281,9 @@ pub enum ScriptExpression {
         left_value: Box<ScriptExpression>,
         right_value: Box<ScriptExpression>,
         line_number: u32,
+        /// In a `const` or a default value, PHP never looks at the right
+        /// side first ([`ScriptExpression::settle_constant_form`]).
+        keeps_sides: bool,
     },
     /// `<left> . <right>`: the two values' texts, joined.
     JoinValues {
@@ -1367,6 +1416,38 @@ pub struct ArgumentName {
 }
 
 impl ScriptExpression {
+    /// Whether it is what a call gives, as PHP sees it: some of PHP's own
+    /// functions are worked out with no call.
+    pub fn is_call_result(&self) -> bool {
+        match self {
+            ScriptExpression::CallFunction { .. }
+            | ScriptExpression::NamedCall(_)
+            | ScriptExpression::CheckFunction { .. }
+            | ScriptExpression::ReadArgument { .. }
+            | ScriptExpression::RandomNumber { .. }
+            | ScriptExpression::IncludeFile { .. }
+            | ScriptExpression::IncludePath { .. }
+            | ScriptExpression::EvalCode { .. } => true,
+            ScriptExpression::CallByName {
+                name_value,
+                argument_items,
+                find_kind: FindKind::VariableCall,
+                ..
+            } if let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) =
+                &**name_value =>
+            {
+                !matches!(
+                    (name_bytes.as_slice(), argument_items.as_slice()),
+                    (b"count" | b"sizeof", [_])
+                        | (b"defined", [ScriptExpression::ConstantValue(_)])
+                )
+            }
+            ScriptExpression::CallByName { .. } => true,
+            ScriptExpression::SilencedValue(silenced_value) => silenced_value.is_call_result(),
+            _ => false,
+        }
+    }
+
     /// Whether the expression gives `true` or `false`, whatever its
     /// values.
     pub fn gives_boolean(&self) -> bool {
@@ -1512,7 +1593,8 @@ impl ScriptExpression {
 
     /// Whether PHP takes the expression as the value of a `const`: values,
     /// constants, and operations on them. Each operation is then on
-    /// `line_number`, as PHP works them out where the `const` is.
+    /// `line_number`, as PHP works them out where the `const` is, and
+    /// keeps its sides as they are written.
     pub fn settle_constant_form(&mut self, line_number: u32) -> bool {
         if let ScriptExpression::ArithmeticValue {
             line_number: value_line,
@@ -1540,6 +1622,9 @@ impl ScriptExpression {
         } = self
         {
             *value_line = line_number;
+        }
+        if let ScriptExpression::ArithmeticValue { keeps_sides, .. } = self {
+            *keeps_sides = true;
         }
         match self {
             ScriptExpression::ConstantValue(_)

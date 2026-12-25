@@ -452,7 +452,9 @@ impl<Value> NamedItems<Value> {
             } => NamedItemsIter::FewItems(name_items.iter().zip(value_items.iter())),
             NamedItems::ManyItems { value_map, .. } => {
                 let mut ordered_items: Vec<_> = value_map.iter().collect();
-                ordered_items.sort_unstable_by_key(|(_, ordered_item)| ordered_item.item_order);
+                sort_by_order(&mut ordered_items, |(_, ordered_item)| {
+                    ordered_item.item_order as u64
+                });
                 NamedItemsIter::ManyItems(ordered_items.into_iter())
             }
         }
@@ -508,7 +510,9 @@ impl<Value> IntoIterator for NamedItems<Value> {
             } => name_items.into_iter().zip(value_items).collect(),
             NamedItems::ManyItems { value_map, .. } => {
                 let mut ordered_items: Vec<_> = value_map.into_iter().collect();
-                ordered_items.sort_unstable_by_key(|(_, ordered_item)| ordered_item.item_order);
+                sort_by_order(&mut ordered_items, |(_, ordered_item)| {
+                    ordered_item.item_order as u64
+                });
                 ordered_items
                     .into_iter()
                     .map(|(name_bytes, ordered_item)| (name_bytes, ordered_item.item_value))
@@ -646,9 +650,46 @@ impl PartialEq for ScopeNames {
     }
 }
 
+/// Puts the items in the order `find_order` gives for each, no two the
+/// same. It is small, as the pieces of the runtime that have it are in
+/// every compiled program with `eval`: the library's sort takes some 4 KiB
+/// for each type of item.
+#[inline(never)]
+pub fn sort_by_order<Item>(item_list: &mut [Item], find_order: impl Fn(&Item) -> u64) {
+    // A heap with the last item on top: those of its first half are put in
+    // place, then the top goes to the end, time after time.
+    let mut sift_start = item_list.len() / 2;
+    let mut heap_end = item_list.len();
+    while heap_end > 1 {
+        if sift_start > 0 {
+            sift_start -= 1;
+        } else {
+            heap_end -= 1;
+            item_list.swap(0, heap_end);
+        }
+        let mut item_place = sift_start;
+        loop {
+            let mut next_place = 2 * item_place + 1;
+            if next_place >= heap_end {
+                break;
+            }
+            if next_place + 1 < heap_end
+                && find_order(&item_list[next_place]) < find_order(&item_list[next_place + 1])
+            {
+                next_place += 1;
+            }
+            if find_order(&item_list[item_place]) >= find_order(&item_list[next_place]) {
+                break;
+            }
+            item_list.swap(item_place, next_place);
+            item_place = next_place;
+        }
+    }
+}
+
 #[cfg(test)]
 mod scope_names_tests {
-    use super::ScopeNames;
+    use super::{ScopeNames, sort_by_order};
     use alloc::rc::Rc;
     use alloc::string::ToString;
 
@@ -721,5 +762,18 @@ mod scope_names_tests {
             whole_names.add_name(variable_name);
         }
         assert!(inner_names == whole_names);
+    }
+
+    #[test]
+    fn sort_lists_of_each_length() {
+        for item_count in 0..70u64 {
+            let mut item_list: Vec<(u64, u64)> = (0..item_count)
+                .map(|item_index| ((item_index * 37 + 11) % 71, item_index))
+                .collect();
+            let mut expected_list = item_list.clone();
+            expected_list.sort();
+            sort_by_order(&mut item_list, |&(item_order, _)| item_order);
+            assert_eq!(item_list, expected_list);
+        }
     }
 }

@@ -362,6 +362,90 @@ const STOPPED_LINES: &[(&str, &str)] = &[
         "\nFatal error: Uncaught TypeError: Unsupported operand types: array ^ null in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
     (
+        "function f($a) { $m = 'abc'; return $m * $a; } $x = [2]; echo f($x);",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: string * array in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): f(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function f($a) { $m = [2]; return $m & $a; } $x = 'abc'; echo f($x);",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array & string in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): f('abc')\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function f($a) { return ($a + 1) | $a; } function g($a, $b) { return $a ^ $b; } echo g(1, [3]);",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int ^ array in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): g(1, Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function f($a, $b) { return $a * $b; } $x = [2]; echo f(4, $x);",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int * array in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): f(4, Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function f($a, $b) { return ($a . '') * $b; } echo f(4, [2]);",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array * string in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): f(4, Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function f($a, $b) { return $b * ($a . ''); } echo f(4, [2]);",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array * string in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): f(4, Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function f($a) { return 3 | $a; } echo f([4]);",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array | int in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): f(Array)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function g() { return [1]; } $y = 1; echo ($y + 1) * g();",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array * int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function g() { return [1]; } $y = 1; echo g() * ($y + 1);",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array * int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function g() { return [1]; } $y = 1; echo $y * g();",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int * array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function g() { return [1]; } $y = 1; echo eval('return ($y + 1) & g();');",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array & int in ROOT/main.php(2) : eval()'d code:1\nStack trace:\n#0 ROOT/main.php(2): eval()\n#1 {main}\n  thrown in ROOT/main.php(2) : eval()'d code on line 1\n",
+    ),
+    (
+        "function g() { return [1]; } $y = [1]; echo count($y) * g();",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array * int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function g() { return [1]; } echo rand(1, 1) * g();",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int * array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$y = 1; echo ($z = 1) * [$y];",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int * array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo 5 * ($z = [1]);",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array * int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "const L = [1]; const M = 2 * L; echo M;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int * array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "const L = [1]; function f($a = 2 | L) { return $a; } echo f();",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: int | array in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): f()\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "const L = [1]; echo 2 * L;",
+        "\nFatal error: Uncaught TypeError: Unsupported operand types: array * int in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "echo 'xy' & (2 & 1.5);",
+        "\nDeprecated: Implicit conversion from float 1.5 to int loses precision in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: Unsupported operand types: int & string in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "$some_value = 'xy' | (3 * [1.5][0] & 1.5);",
+        "\nDeprecated: Implicit conversion from float 4.5 to int loses precision in ROOT/main.php on line 2\n\nDeprecated: Implicit conversion from float 1.5 to int loses precision in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: Unsupported operand types: int | string in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
+        "function f() { return ('xy' ^ (2 | 1.5)) . ''; } echo f();",
+        "\nDeprecated: Implicit conversion from float 1.5 to int loses precision in ROOT/main.php on line 2\n\nFatal error: Uncaught TypeError: Unsupported operand types: int ^ string in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): f()\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+    ),
+    (
         "$other_list=[1]; echo 1 ** $other_list;",
         "\nFatal error: Uncaught TypeError: Unsupported operand types: int ** array in ROOT/main.php:2\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
@@ -520,6 +604,14 @@ const STOPPED_LINES: &[(&str, &str)] = &[
     (
         "function take_items(...$rest_items = []) {}",
         "\nFatal error: Variadic parameter cannot have a default value in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "function take_items(...$rest_items = [], $last_item): ?mixed {}",
+        "\nFatal error: Type mixed cannot be marked as nullable since mixed already includes null in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+    ),
+    (
+        "function take_items(int $first_item, ...$rest_items) {} $found_name = 'call_user_func_array'; $found_name('take_items', ['x', 9]);",
+        "\nFatal error: Uncaught TypeError: take_items(): Argument #1 ($first_item) must be of type int, string given in ROOT/main.php:2\nStack trace:\n#0 [internal function]: take_items('x', 9)\n#1 ROOT/main.php(2): call_user_func_array('take_items', Array)\n#2 {main}\n  thrown in ROOT/main.php on line 2\n",
     ),
     (
         "[] = [1];",

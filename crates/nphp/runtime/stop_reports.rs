@@ -11,38 +11,21 @@
 //! addresses the program's table of call places names; the includes
 //! that run are records the code keeps on the stack.
 //!
-//! The records nphp writes in the program's constant data (all numbers
-//! little-endian):
-//! - a place: the line (4 bytes), the length of the file's path below
-//!   the site's root (4), the address of the record of the call copied
-//!   there (8; 0 for none), then the path's bytes;
-//! - a call copied into its caller: the call's line (4), the length of
-//!   the function's name (4), how many parameters (4), the length of the
-//!   caller's file's path (4), for each parameter where its value is
-//!   (16: a kind, then a value; see [`read_parameter_view`]), then the
-//!   name's bytes and the path's;
-//! - a call: the address of its place (8; 0 for none), the length of the
-//!   function's name (4), how many parameters (4), the size of the
-//!   frame (8, for an entrance of calls by name), the name's bytes;
-//! - an include: the address of its place (8), the length of its word
-//!   (`include`, 4), the length of the file's path (4), the word's bytes
-//!   and the path's;
-//! - the table of call places, sorted by address: how many (8), then for
-//!   each the return address (8), its kind (8, [`CALL_KIND`] ...) and
-//!   the address of its record (8).
-//!
-//! Texts nphp knows when it compiles may hold a file's path below the
-//! root between [`PATH_START`] and [`PATH_END`]: the root is put before
-//! it when the text is printed.
+//! The records nphp writes in the program's constant data are those of
+//! `runtime/call_places.rs`.
 
 use crate::error_handlers::{
     DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_NONE, HANDLER_TAKEN, find_handler_state,
 };
 use crate::native_layout::{
-    DATA_ADDRESS, ERROR_LEVEL_ADDRESS, EXIT_STATUS_ADDRESS, FALSE_TAG, INCLUDE_TOP_FIELD, INTEGER_TAG,
-    MESSAGE_ADDRESS,
-    OUTPUT_LINK_FIELD, PENDING_ADDRESS, RETURN_CELL_ADDRESS, SHOW_RULE_ADDRESS, STACK_LIMIT_FIELD,
-    STACK_TOP_FIELD, TEXT_TAG, TRACE_TABLE_FIELD, UNSET_TAG,
+    DATA_ADDRESS, ERROR_LEVEL_ADDRESS, EXIT_STATUS_ADDRESS, INCLUDE_TOP_FIELD, 
+    GIVEN_COUNT_SLOT, MESSAGE_ADDRESS, 
+    OUTPUT_LINK_FIELD, PENDING_ADDRESS, SHOW_RULE_ADDRESS, 
+    STACK_TOP_FIELD, UNSET_TAG,
+};
+use crate::call_places::{
+    CALL_KIND, ENTRANCE_KIND, FOUND_KIND, FoundRecord, HANDLER_KIND, INLINE_HEADER_SIZE, NAMED_KIND, PATH_END, PATH_START, find_call_place,
+    read_place,
 };
 use crate::named_calls::{NamedState, write_user_call};
 use crate::php_messages::{
@@ -52,31 +35,10 @@ use crate::site_places::visit_site_path;
 use crate::text_heap::{self, TextBlock, find_text_bytes};
 use crate::value_cells::{
     BEGUN_REPORT_KIND, EXIT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, USER_CALL_MARK, ValueCell,
-    find_heap_state, release_uncounted, release_value, view_cell, write_failure, write_stop,
+    read_tag, release_uncounted, view_cell, write_failure, write_stop,
 };
 use crate::value_rules::{CallFailure, OperationFailure, ValueView, check_exhausted_message};
 use core::fmt::Write;
-
-/// Marks the start and the end of a path below the site's root in a text
-/// nphp wrote when it compiled.
-pub const PATH_START: u8 = 1;
-pub const PATH_END: u8 = 2;
-
-/// The kinds of the table of call places: a call written in the script
-/// (its record is a call's), an entrance of calls by name (a call's
-/// record, with the frame's size), a call by name (its record is a
-/// place's).
-pub const CALL_KIND: u64 = 0;
-pub const ENTRANCE_KIND: u64 = 1;
-pub const FOUND_KIND: u64 = 2;
-/// As [`FOUND_KIND`], for a call whose last values have names: what it
-/// keeps on the stack is above its return address
-/// (`runtime/named_arguments.rs`).
-pub const NAMED_KIND: u64 = 4;
-/// The return address in the program's routine that calls a function for
-/// the runtime (an error handler, a function for the end): the place the
-/// call shows is the 8 bytes above it (0: none, `[internal function]`).
-pub const HANDLER_KIND: u64 = 3;
 
 /// The flag of [`nphp_report_stop`] for a message nphp wrote when it
 /// compiled, which may hold paths below the root.
@@ -792,29 +754,6 @@ unsafe fn write_notices(output_writer: &mut OutputWriter, place_record: *const u
     0
 }
 
-/// A place's line, its file's path below the root, and the record of the
-/// call copied there (null for none).
-///
-/// # Safety
-/// `place_record` is a record of a place nphp wrote.
-unsafe fn read_place<'record>(place_record: *const u8) -> (u32, &'record [u8], *const u8) {
-    if place_record.is_null() {
-        return (0, b"", core::ptr::null());
-    }
-    // Safety: a record nphp wrote has its line, its path's length, the
-    // address of a copied call, then that many bytes of path.
-    unsafe {
-        let place_line = *(place_record as *const u32);
-        let part_length = *(place_record.add(4) as *const u32) as usize;
-        let inline_record = *(place_record.add(8) as *const u64) as *const u8;
-        (
-            place_line,
-            core::slice::from_raw_parts(place_record.add(16), part_length),
-            inline_record,
-        )
-    }
-}
-
 /// `#<count> <path>(<line>): ` (`[internal function]: ` with no place).
 fn write_frame_head(output_writer: &mut OutputWriter, frame_count: u32, call_place: Option<(&[u8], u32)>) {
     let _ = write!(output_writer, "#{frame_count} ");
@@ -860,7 +799,7 @@ unsafe fn write_inline_frame(
         let parameter_count = *(inline_record.add(8) as *const u32) as usize;
         let part_length = *(inline_record.add(12) as *const u32) as usize;
         let user_count = *(inline_record.add(16) as *const u64) as usize;
-        let parameter_start = inline_record.add(24);
+        let parameter_start = inline_record.add(INLINE_HEADER_SIZE);
         let name_start = parameter_start.add(16 * parameter_count);
         let function_name = core::slice::from_raw_parts(name_start, name_length);
         let caller_part = core::slice::from_raw_parts(name_start.add(name_length), part_length);
@@ -1025,6 +964,8 @@ unsafe fn write_frames(
         // The call of `call_user_func` that made this one, when it gives
         // values by name.
         let mut user_state: *const NamedState = core::ptr::null();
+        // The same, when a call by name found it: its values.
+        let mut user_values: Option<crate::call_places::UserValues> = None;
         let call_place = match call_kind {
             // Safety: a record of a call has its place's address first.
             CALL_KIND => (unsafe { *(call_record as *const u64) }) as *const u8,
@@ -1040,7 +981,17 @@ unsafe fn write_frames(
                 }
                 // Safety: the address is on the stack, checked above.
                 match find_call_place(unsafe { *(outer_address as *const u64) }) {
-                    Some((FOUND_KIND, found_place)) => found_place,
+                    Some((FOUND_KIND, found_record)) => {
+                        // Safety: the record is one nphp wrote; the word
+                        // below the frame, checked above, is the caller's
+                        // frame.
+                        unsafe {
+                            let found_record = &*(found_record as *const FoundRecord);
+                            let caller_frame = *((frame_pointer - 8) as *const u64);
+                            user_values = found_record.find_user_values(caller_frame);
+                            found_record.place_record
+                        }
+                    }
                     Some((NAMED_KIND, found_place)) => {
                         user_state = (outer_address + 8) as *const NamedState;
                         // Safety: the code that made the call keeps the state
@@ -1083,12 +1034,20 @@ unsafe fn write_frames(
                 let (call_line, call_part, _) = read_place(call_place);
                 Some((call_part, call_line))
             };
-            let inner_place = if user_state.is_null() { place_item } else { None };
+            let is_user_call = !user_state.is_null() || user_values.is_some();
+            let inner_place = if is_user_call { None } else { place_item };
             write_frame_head(output_writer, frame_count, inner_place);
             // A function that keeps its call's values: as many as the
             // call gave, those past its parameters in its list.
             let (argument_count, argument_list) = match count_slot {
                 u32::MAX => (parameter_count, 0),
+                GIVEN_COUNT_SLOT => {
+                    let given_count = (0..parameter_count).position(|parameter_index| {
+                        let parameter_address = frame_pointer + 16 * parameter_index as u64;
+                        read_tag(parameter_address as *const ValueCell) == UNSET_TAG
+                    });
+                    (given_count.unwrap_or(parameter_count), 0)
+                }
                 _ => {
                     let count_cell = (frame_pointer + 16 * u64::from(count_slot)) as *const u64;
                     // The list's cell holds a list (as a string's block,
@@ -1120,6 +1079,15 @@ unsafe fn write_frames(
                 write_frame_head(output_writer, frame_count, place_item);
                 let _ = write_user_call(&*user_state, output_writer);
                 output_writer.write_bytes(b"\n");
+            }
+            if let Some((own_name, first_cell, value_count)) = user_values
+                && frame_count + 1 < frame_limit
+            {
+                frame_count += 1;
+                write_frame_head(output_writer, frame_count, place_item);
+                let mut value_views =
+                    (0..value_count).map(|value_index| view_cell(first_cell.add(value_index)));
+                write_call_text(output_writer, own_name.as_bytes(), &mut value_views);
             }
         }
         frame_count += 1;
@@ -1163,30 +1131,6 @@ unsafe fn write_include_frame(output_writer: &mut OutputWriter, frame_count: u32
         );
         output_writer.write_bytes(b")\n");
     }
-}
-
-/// The kind and the record of the call place whose return address is
-/// `return_address`, from the program's table.
-fn find_call_place(return_address: u64) -> Option<(u64, *const u8)> {
-    // The field holds where the table's address is.
-    // Safety: the field is in the program's data, written when it starts.
-    let trace_link = unsafe { *((DATA_ADDRESS + u64::from(TRACE_TABLE_FIELD)) as *const u64) };
-    if trace_link == 0 {
-        return None;
-    }
-    // Safety: the field points to where nphp keeps the table's address.
-    let trace_table = unsafe { *(trace_link as *const u64) };
-    // Safety: the table nphp wrote starts with how many entries.
-    let entry_count = unsafe { *(trace_table as *const u64) } as usize;
-    // Safety: the table's entries follow its count, three words each.
-    let entry_items =
-        unsafe { core::slice::from_raw_parts((trace_table + 8) as *const [u64; 3], entry_count) };
-    let entry_index = entry_items
-        .binary_search_by_key(&return_address, |table_entry| table_entry[0])
-        .ok()?;
-    // The index is one the search found in the slice.
-    let [_, call_kind, call_record] = entry_items[entry_index];
-    Some((call_kind, call_record as *const u8))
 }
 
 /// Writes a path below the root with the root before it.
