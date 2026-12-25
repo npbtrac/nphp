@@ -85,9 +85,9 @@ pub const RETURN_CELL_FIELD: u32 = 104;
 pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
-/// offset of the program's memory.
+/// offset of the program's memory, and what the runtime keeps after it.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 4768;
+pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 5312;
 /// The state itself: the lists of freed blocks, and three numbers. Other
 /// fields of the program follow it.
 pub const HEAP_LISTS_SIZE: u32 = 568;
@@ -209,12 +209,22 @@ const _: () = assert!(CHECKED_BYTES_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_S
 pub const KEPT_BLOCKS_FIELD: u32 = CHECKED_BYTES_FIELD + 8;
 pub const KEPT_BLOCK_COUNT: usize = 9;
 pub const KEPT_BLOCKS_ADDRESS: u64 = DATA_ADDRESS + KEPT_BLOCKS_FIELD as u64;
+/// The places the keys of large tables were last found at
+/// (`array_blocks.rs`, since improvement 18.3), 8 bytes each: the place,
+/// under a number worked out of the table's address and the key.
+pub const RECENT_PLACES_FIELD: u32 = KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32;
+pub const RECENT_PLACE_COUNT: usize = 32;
+pub const RECENT_PLACES_ADDRESS: u64 = DATA_ADDRESS + RECENT_PLACES_FIELD as u64;
+const _: () = assert!(
+    RECENT_PLACES_FIELD + 8 * RECENT_PLACE_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE
+);
+const _: () = assert!(RECENT_PLACES_FIELD.is_multiple_of(8));
 const _: () =
     assert!(KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The routine of the piece for `eval` that finds a parameter of a
 /// function code from `eval` declared, by its name (epic 19): 0 until
 /// that piece starts.
-pub const EVAL_PARAMETER_FIELD: u32 = KEPT_BLOCKS_FIELD + 8 * KEPT_BLOCK_COUNT as u32;
+pub const EVAL_PARAMETER_FIELD: u32 = RECENT_PLACES_FIELD + 8 * RECENT_PLACE_COUNT as u32;
 pub const EVAL_PARAMETER_ADDRESS: u64 = DATA_ADDRESS + EVAL_PARAMETER_FIELD as u64;
 const _: () = assert!(EVAL_PARAMETER_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The routine of the piece for `eval` that says where a function code
@@ -264,29 +274,75 @@ const _: () = assert!(EVAL_LIST_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE)
 /// included when it was made, 8 bytes each.
 pub const FILE_LIST_FIELD: u32 = CALL_RULE_FIELD + 64;
 pub const FILE_LIST_ADDRESS: u64 = DATA_ADDRESS + FILE_LIST_FIELD as u64;
-const _: () = assert!(FILE_LIST_FIELD + 16 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The strings of the short keys read last (`key_texts.rs`, `KeptKey`,
+/// since improvement 18.3), 16 bytes for each.
+pub const KEPT_KEYS_FIELD: u32 = FILE_LIST_FIELD + 16;
+pub const KEPT_KEYS_SIZE: u32 = 256;
+pub const KEPT_KEYS_ADDRESS: u64 = DATA_ADDRESS + KEPT_KEYS_FIELD as u64;
+/// The last string key a table was found not to have (`array_blocks.rs`,
+/// `LastMiss`, since improvement 18.3).
+pub const LAST_MISS_FIELD: u32 = KEPT_KEYS_FIELD + KEPT_KEYS_SIZE;
+pub const LAST_MISS_SIZE: u32 = 32;
+pub const LAST_MISS_ADDRESS: u64 = DATA_ADDRESS + LAST_MISS_FIELD as u64;
 /// The address of the table of the extensions the program carries (epic
 /// 34, story 1; `runtime/extension_links.rs`), in its constant data; 0 for
 /// none.
-pub const EXTENSION_TABLE_FIELD: u32 = FILE_LIST_FIELD + 16;
+pub const EXTENSION_TABLE_FIELD: u32 = LAST_MISS_FIELD + LAST_MISS_SIZE;
 pub const EXTENSION_TABLE_ADDRESS: u64 = DATA_ADDRESS + EXTENSION_TABLE_FIELD as u64;
 /// How many calls the extensions' functions make of the script's run
 /// inside each other (`MAX_CALLBACK_DEPTH`).
 pub const CALLBACK_DEPTH_FIELD: u32 = EXTENSION_TABLE_FIELD + 8;
 pub const CALLBACK_DEPTH_ADDRESS: u64 = DATA_ADDRESS + CALLBACK_DEPTH_FIELD as u64;
-const _: () = assert!(CALLBACK_DEPTH_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The record of the place (`runtime/stop_reports.rs`) where code from
 /// `eval` calls a function of an extension; 0 when no such call runs.
 pub const EVAL_SPOT_FIELD: u32 = CALLBACK_DEPTH_FIELD + 8;
 pub const EVAL_SPOT_ADDRESS: u64 = DATA_ADDRESS + EVAL_SPOT_FIELD as u64;
-const _: () = assert!(EVAL_SPOT_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 /// The call that calls a function of an extension with [`USER_CALL_FLAG`]
 /// (`UserCall` in `runtime/value_cells.rs`): right only until something
 /// else is called, so the extension's piece reads it first.
 pub const USER_CALL_FIELD: u32 = EVAL_SPOT_FIELD + 8;
 #[allow(dead_code)]
 pub const USER_CALL_ADDRESS: u64 = DATA_ADDRESS + USER_CALL_FIELD as u64;
-const _: () = assert!(USER_CALL_FIELD + 24 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+/// The fields of the heap, of arrays, of scopes, of the piece for
+/// `eval` and of extensions, each with its size, in the order they are in: none may be where
+/// another is, and the last ends where the fields here do.
+const LAST_FIELD_ITEMS: [(u32, u32); 24] = [
+    (HEAP_STATE_FIELD, HEAP_LISTS_SIZE),
+    (SETTINGS_STATE_FIELD, 8),
+    (NAME_SHAPE_FIELD, 8),
+    (HASH_SEED_FIELD, 16),
+    (NUMBER_HINTS_FIELD, 2 * NUMBER_HINT_COUNT as u32),
+    (CHECKED_BYTES_FIELD, 8),
+    (KEPT_BLOCKS_FIELD, 8 * KEPT_BLOCK_COUNT as u32),
+    (RECENT_PLACES_FIELD, 8 * RECENT_PLACE_COUNT as u32),
+    (EVAL_PARAMETER_FIELD, 8),
+    (EVAL_PLACE_FIELD, 8),
+    (CALL_RULE_FIELD, 8),
+    (GLOBAL_BASE_FIELD, 8),
+    (GLOBAL_TABLE_FIELD, 8),
+    (GLOBAL_USE_FIELD, 8),
+    (INCLUDE_COUNT_FIELD, 8),
+    (INCLUDE_TABLE_FIELD, 8),
+    (INCLUDE_MARKS_FIELD, 8),
+    (EVAL_LIST_FIELD, 8),
+    (FILE_LIST_FIELD, 16),
+    (KEPT_KEYS_FIELD, KEPT_KEYS_SIZE),
+    (LAST_MISS_FIELD, LAST_MISS_SIZE),
+    (EXTENSION_TABLE_FIELD, 8),
+    (CALLBACK_DEPTH_FIELD, 8),
+    (EVAL_SPOT_FIELD, 8),
+];
+const _: () = {
+    let mut field_index = 1;
+    while field_index < LAST_FIELD_ITEMS.len() {
+        let (last_field, last_size) = LAST_FIELD_ITEMS[field_index - 1];
+        assert!(last_field + last_size <= LAST_FIELD_ITEMS[field_index].0);
+        field_index += 1;
+    }
+    let (last_field, last_size) = LAST_FIELD_ITEMS[LAST_FIELD_ITEMS.len() - 1];
+    assert!(last_field + last_size <= USER_CALL_FIELD);
+    assert!(USER_CALL_FIELD + 24 == HEAP_STATE_FIELD + HEAP_STATE_SIZE);
+};
 const _: () = assert!(NAME_SHAPE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 const _: () = assert!(TIME_PASSED_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 pub const EXIT_STATUS_ADDRESS: u64 = DATA_ADDRESS + EXIT_STATUS_FIELD as u64;
@@ -361,9 +417,13 @@ pub const PLACE_LENGTH_MASK: u32 = INTERNAL_PLACE_FLAG - 1;
 /// script, kept in the program's constant data.
 pub const STATIC_COUNT: u64 = u64::MAX;
 /// How many bytes are before a string's own in its block.
-pub const TEXT_HEADER_SIZE: u64 = 24;
-/// Where a string's block keeps its own size, header included.
-pub const TEXT_SIZE_OFFSET: u64 = 16;
+pub const TEXT_HEADER_SIZE: u64 = 16;
+/// Where a string's block keeps its length, in 4 bytes: all strings
+/// together are at most [`MAX_TEXT_TOTAL`] bytes.
+pub const TEXT_LENGTH_OFFSET: u64 = 8;
+/// Where a string's block keeps its own size, header included, in 4
+/// bytes.
+pub const TEXT_SIZE_OFFSET: u64 = 12;
 
 /// The most bytes the strings of one run may hold together: past it, the
 /// script stops with an error instead of running out of memory.

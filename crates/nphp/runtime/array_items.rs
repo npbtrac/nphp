@@ -2,14 +2,16 @@
 //! (`src/array_blocks.rs`): the program's cells, and the blocks of its
 //! heap. Code from `eval` in the program works on the same arrays.
 
-use core::sync::atomic::AtomicU16;
+use core::sync::atomic::{AtomicU16, AtomicU64};
 
-use crate::array_blocks::{ArrayValue, ArrayView};
+use crate::array_blocks::{ArrayValue, ArrayView, LastMiss};
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG,
-    KEPT_BLOCKS_ADDRESS, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, TEXT_TAG, UNSET_TAG,
+    KEPT_BLOCKS_ADDRESS, KEPT_KEYS_ADDRESS, KEPT_KEYS_SIZE, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
+    RECENT_PLACES_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 pub use crate::native_layout::KEPT_BLOCK_COUNT;
+use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, pack_key_bytes};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell,
@@ -190,8 +192,8 @@ impl ItemValue {
                 text_heap::find_text_bytes(text_block),
                 most_length,
             );
-            (*text_block).text_length = fill_bytes(text_bytes).min(most_length) as u64;
-            Some(ItemValue(KeyText(text_block).into_cell()))
+            (*text_block).text_length = fill_bytes(text_bytes).min(most_length) as u32;
+            Some(ItemValue(KeyBlock(text_block).into_cell()))
         }
     }
 
@@ -273,7 +275,7 @@ pub unsafe fn own_text(value_cell: *mut ValueCell, needed_length: u64) -> *mut T
     // larger of the two lengths, so every byte written is inside it.
     unsafe {
         let text_block = (*value_cell).cell_payload as *mut TextBlock;
-        let text_length = (*text_block).text_length;
+        let text_length = u64::from((*text_block).text_length);
         let is_alone = (*text_block).reference_count == 1;
         if is_alone && needed_length <= text_length {
             return text_block;
@@ -323,31 +325,34 @@ impl Drop for ItemValue {
     }
 }
 
-/// An array's key that is a string: one use of its block.
-#[repr(transparent)]
-pub struct KeyText(*mut TextBlock);
+pub use crate::key_texts::KeyText;
 
-impl KeyText {
+/// A string of a compiled program: one use of its block, which an array's
+/// key that is no short string is too.
+#[repr(transparent)]
+pub struct KeyBlock(*mut TextBlock);
+
+impl KeyBlock {
     /// One more use of a string's block.
     ///
     /// # Safety
     /// The block is live.
     #[allow(dead_code)]
-    pub unsafe fn share_block(text_block: *mut TextBlock) -> KeyText {
+    pub unsafe fn share_block(text_block: *mut TextBlock) -> KeyBlock {
         // Safety: the caller's promise.
         unsafe { text_heap::retain_text(text_block) };
-        KeyText(text_block)
+        KeyBlock(text_block)
     }
 
     /// A string of its own; `None` past a memory limit.
-    pub fn create_text(text_bytes: &[u8]) -> Option<KeyText> {
-        KeyText::create_joined([text_bytes])
+    pub fn copy_bytes(text_bytes: &[u8]) -> Option<KeyBlock> {
+        KeyBlock::join_bytes([text_bytes])
     }
 
-    /// [`Self::create_text`] of strings joined.
-    pub fn create_joined<const PART_COUNT: usize>(
+    /// [`Self::copy_bytes`] of strings joined.
+    pub fn join_bytes<const PART_COUNT: usize>(
         text_parts: [&[u8]; PART_COUNT],
-    ) -> Option<KeyText> {
+    ) -> Option<KeyBlock> {
         // Safety: the program's only heap state; the new block has room
         // for the bytes of both.
         unsafe {
@@ -363,24 +368,63 @@ impl KeyText {
                 core::ptr::copy_nonoverlapping(text_part.as_ptr(), text_end, text_part.len());
                 text_end = text_end.add(text_part.len());
             }
-            Some(KeyText(text_block))
+            Some(KeyBlock(text_block))
         }
     }
 
-    /// Where the string's block is.
+    /// The key an array has for a live block's string, with a use of the
+    /// block of its own when it is not packed.
+    ///
+    /// # Safety
+    /// The block is live.
+    #[allow(dead_code)]
     #[inline(always)]
-    pub fn find_block_address(&self) -> u64 {
-        self.0 as u64
+    pub unsafe fn share_key(text_block: *mut TextBlock) -> KeyText {
+        // Safety: a block's address, looked at while it is live: what is
+        // made of it here is not let go of.
+        KeyText::share_text(unsafe { &*(&raw const text_block as *const KeyBlock) })
     }
 
-    /// Where the string's block is, when it is one written in the
-    /// program, which stays where it is as it is: no other string is ever
-    /// at that address. `None` for any other.
+    /// The word an array has for a live block's string as its key, with
+    /// no use of the block counted.
+    ///
+    /// # Safety
+    /// The block is live.
+    #[allow(dead_code)]
     #[inline(always)]
-    pub fn find_static_address(&self) -> Option<u64> {
+    pub unsafe fn find_key_word(text_block: *mut TextBlock) -> u64 {
+        // Safety: as [`Self::share_key`].
+        KeyText::find_word(unsafe { &*(&raw const text_block as *const KeyBlock) })
+    }
+
+    /// The word of the string as a short key; 0 for a longer one.
+    #[inline(always)]
+    pub fn pack_word(&self) -> u64 {
+        pack_key_bytes(self.find_bytes())
+    }
+
+    /// The string of a short key, its bytes as one number; `None` past a
+    /// memory limit.
+    pub fn create_packed(key_number: u64, key_length: usize) -> Option<KeyBlock> {
+        KeyBlock::copy_bytes(key_number.to_le_bytes().get(..key_length)?)
+    }
+
+    /// Whether it is a string written in the program, which stays where
+    /// it is as it is: no other string is ever at its address.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn is_static(&self) -> bool {
         // Safety: the block is live as long as this use of it.
-        (unsafe { (*self.0).reference_count } == crate::native_layout::STATIC_COUNT)
-            .then_some(self.0 as u64)
+        unsafe { (*self.0).reference_count == crate::native_layout::STATIC_COUNT }
+    }
+
+    /// Whether more than one place uses the string, or it is one written
+    /// in the program.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn is_shared_block(&self) -> bool {
+        // Safety: the block is live as long as this use of it.
+        unsafe { (*self.0).reference_count != 1 }
     }
 
     #[inline(always)]
@@ -406,34 +450,14 @@ impl KeyText {
     }
 }
 
-impl AsRef<[u8]> for KeyText {
-    fn as_ref(&self) -> &[u8] {
-        self.find_bytes()
-    }
-}
-
-/// Whether more than one place uses a key's string, or it is one written
-/// in the program.
-#[inline(always)]
-pub fn is_shared_key(key_text: &KeyText) -> bool {
-    // Safety: the block is live as long as this use of it.
-    unsafe { (*key_text.0).reference_count != 1 }
-}
-
-/// Whether both keys are the same string in memory.
-#[inline(always)]
-pub fn is_same_key_block(left_key: &KeyText, right_key: &KeyText) -> bool {
-    left_key.0 == right_key.0
-}
-
-impl Clone for KeyText {
-    fn clone(&self) -> KeyText {
+impl Clone for KeyBlock {
+    fn clone(&self) -> KeyBlock {
         // Safety: the block is live as long as this use of it.
-        unsafe { KeyText::share_block(self.0) }
+        unsafe { KeyBlock::share_block(self.0) }
     }
 }
 
-impl Drop for KeyText {
+impl Drop for KeyBlock {
     fn drop(&mut self) {
         // Safety: this use of the block ends.
         unsafe { text_heap::release_text(find_heap_state(), self.0) };
@@ -523,6 +547,51 @@ pub fn find_number_hints() -> &'static [AtomicU16; NUMBER_HINT_COUNT] {
     // Safety: the field is the program's own, always mapped; all zeros
     // is a valid state.
     unsafe { &*(NUMBER_HINTS_ADDRESS as *const [AtomicU16; NUMBER_HINT_COUNT]) }
+}
+
+/// Where the places the keys of large tables were last found at are
+/// kept ([`crate::array_blocks::ArrayView::read_recent_place`]).
+#[inline(always)]
+pub fn find_recent_places() -> &'static [AtomicU64; RECENT_PLACE_COUNT] {
+    // Safety: as [`find_number_hints`].
+    unsafe { &*(RECENT_PLACES_ADDRESS as *const [AtomicU64; RECENT_PLACE_COUNT]) }
+}
+
+/// The numbers of the last key a large table was found not to have.
+#[inline(always)]
+pub fn read_miss_numbers() -> LastMiss {
+    // Safety: the field is the program's own, always mapped, and a
+    // program has one thread; all zeros is no key's.
+    unsafe { *(LAST_MISS_ADDRESS as *const LastMiss) }
+}
+
+#[inline(always)]
+pub fn write_miss_numbers(miss_numbers: LastMiss) {
+    const _: () = assert!(size_of::<LastMiss>() == LAST_MISS_SIZE as usize);
+    // Safety: as [`read_miss_numbers`].
+    unsafe { *(LAST_MISS_ADDRESS as *mut LastMiss) = miss_numbers };
+}
+
+/// No table has the address 0.
+#[inline(always)]
+pub fn forget_last_miss() {
+    // Safety: as [`read_miss_numbers`].
+    unsafe { *(LAST_MISS_ADDRESS as *mut u64) = 0 };
+}
+
+/// What is kept of the short keys read last (`src/key_texts.rs`), at a
+/// place.
+#[inline(always)]
+pub fn read_kept_key(key_place: usize) -> KeptKey {
+    // Safety: as [`read_miss_numbers`]; the place is one there is.
+    unsafe { *(KEPT_KEYS_ADDRESS as *const KeptKey).add(key_place % KEPT_KEY_COUNT) }
+}
+
+#[inline(always)]
+pub fn write_kept_key(key_place: usize, kept_key: KeptKey) {
+    const _: () = assert!(size_of::<[KeptKey; KEPT_KEY_COUNT]>() == KEPT_KEYS_SIZE as usize);
+    // Safety: as [`read_kept_key`].
+    unsafe { *(KEPT_KEYS_ADDRESS as *mut KeptKey).add(key_place % KEPT_KEY_COUNT) = kept_key };
 }
 
 /// The block kept at a place, which stays there

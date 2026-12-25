@@ -9,6 +9,9 @@
 #[path = "../src/name_lists.rs"]
 #[allow(dead_code)]
 mod name_lists;
+#[path = "../src/key_texts.rs"]
+#[allow(dead_code)]
+mod key_texts;
 #[path = "../src/native_layout.rs"]
 #[allow(dead_code)]
 mod native_layout;

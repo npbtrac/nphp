@@ -54,6 +54,9 @@ mod array_paths;
 #[path = "array_items.rs"]
 #[allow(dead_code)]
 mod array_items;
+#[path = "../src/key_texts.rs"]
+#[allow(dead_code)]
+mod key_texts;
 #[path = "../src/name_hasher.rs"]
 #[allow(dead_code)]
 mod name_hasher;

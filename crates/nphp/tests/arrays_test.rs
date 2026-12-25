@@ -854,6 +854,27 @@ fn stop_at_the_memory_limit() {
     );
 }
 
+/// A table of string keys that grows key by key counts against
+/// `memory_limit` too, through every size of block its rows and its
+/// keys take on the way to tens of thousands of keys (improvement 18.3).
+#[test]
+fn stop_a_table_at_the_memory_limit() {
+    let run_answer = run_both_modes(
+        "memory-table",
+        &[(
+            "main.php",
+            "<?php\nini_set('memory_limit', '8M');\n$label_items = [];\n$key_number = 0;\nwhile (true) {\n    $label_items['key ' . $key_number] = 'label ' . $key_number;\n    $key_number++;\n}\n",
+        )],
+    );
+    assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE));
+    assert!(
+        run_answer.output_text.starts_with(
+            "\nFatal error: Allowed memory size of 8388608 bytes exhausted (tried to allocate "
+        ),
+        "{run_answer:?}"
+    );
+}
+
 /// Arrays a million deep are let go of without running out of stack.
 #[test]
 fn let_go_of_deep_arrays() {
@@ -1017,8 +1038,10 @@ fn take_the_bytes_the_design_says() {
     }
 }
 
-/// The memory a program holds when it writes its first line on the error
-/// output; it is stopped then.
+/// The memory a program has taken for itself when it writes its first line
+/// on the error output; it is stopped then. The pages of the program's own
+/// file are left out: Linux maps more or fewer of them around the code that
+/// runs, up to 1.3 MB apart in a test build, however large the array is.
 fn read_held_bytes(program_path: &Path, argument_items: &[&str], working_folder: &Path) -> i64 {
     let mut running_program = Command::new(program_path)
         .args(argument_items)
@@ -1040,9 +1063,9 @@ fn read_held_bytes(program_path: &Path, argument_items: &[&str], working_folder:
     assert!(error_line.contains("ready"), "{error_line}");
     status_text
         .lines()
-        .find_map(|status_line| status_line.strip_prefix("VmRSS:"))
+        .find_map(|status_line| status_line.strip_prefix("RssAnon:"))
         .and_then(|size_text| size_text.trim().trim_end_matches(" kB").parse::<i64>().ok())
-        .expect("VmRSS")
+        .expect("RssAnon")
         * 1024
 }
 
@@ -1224,4 +1247,412 @@ fn run_nphp_once(test_name: &str, script_line: &str) -> String {
     let run_answer = describe_output(run_nphp_in(&test_folder, &["main.php"]));
     assert_ne!(run_answer.exit_code, Some(0), "{script_line}");
     format!("{}{}", run_answer.output_text, run_answer.error_text)
+}
+
+/// Variables that only ever get whole numbers, and arrays written with
+/// them: compiled code leaves out the looks at their types, and must not
+/// where one has no value (yet, or since `unset`), where a file included
+/// or a call gives it something else, or where a sum became a float.
+#[test]
+fn keep_variables_of_numbers() {
+    check_answer(
+        "number-variables",
+        &[
+            (
+                "main.php",
+                "<?php\nfunction list_pair($first, $count) { $number = $count % 5; $first_items = [$first, $number, 'k' => 7, $number]; $first = 'text'; unset($number); $second_items = [@$number, $first]; $number = 3; return [$first_items, $second_items, $number]; }\nfor ($i = 0; $i < 2; ++$i) { $rest = $i % 2; if ($i > 0) { unset($rest); } $pair = [$i, @$rest, 9]; echo $pair[1] === null ? 'null ' : 'number ', $pair[0] + $pair[2], ' '; }\n$changed = 5 % 3; include 'part.php'; $kept = [$changed, 1, $changed]; echo $kept[0], $kept[2], \"\\n\";\n$most = PHP_INT_MAX; $most++; $sum_items = [$most, 1, $most]; echo $sum_items[0] === $sum_items[2] ? 'same ' : 'other ', $sum_items[0], ' ';\n[$one, $two, $three] = list_pair('a', 13); echo $one[0], $one[1], $one['k'], $one[2], ' ', $two[0] ?? 'none', $two[1], $three, \"\\n\";\n$turn = 4 % 3; $turn_items = [$turn, $turn, [$turn, 'x' . $turn, $turn], $turn]; $other_items = $turn_items; $turn = 9 % 5; $turn_items[1] = $turn; echo $turn_items[1], $other_items[1], $turn_items[2][1], $other_items[2][2], $other_items[3], \"\\n\";\n",
+            ),
+            ("part.php", "<?php\n$changed = 'part';\n"),
+        ],
+        (
+            0,
+            "number 9 null 10 partpart\nsame 9.2233720368548E+18 a373 nonetext3\n41x111\n",
+            "",
+        ),
+    );
+}
+
+/// `+=`, `-=`, `++` and `--` of one element, which are done in its place
+/// where it holds a whole number: not in an array something else uses, nor
+/// past the largest number, for another type, or with no such element.
+#[test]
+fn change_elements_in_place() {
+    check_answer(
+        "changed-elements",
+        &[(
+            "main.php",
+            r#"<?php
+function change_items($given_items, $turn_count) {
+    $number_key = 70; $text_key = 'text'; $added = 3;
+    for ($i = 0; $i < $turn_count; $i++) {
+        $given_items[$number_key] += $added; $given_items[70] -= 1; $given_items['name'] += $i;
+        $given_items[$text_key] -= $added; $given_items[$number_key]++; --$given_items['name'];
+        $given_items[1] += $given_items[1]; $given_items[$i % 2]--;
+    }
+    return $given_items;
+}
+$first_items = [5, 6, 70 => 7, 'name' => 8, 'text' => 9];
+$second_items = change_items($first_items, 4);
+foreach ($first_items as $first_key => $first_value) { echo $first_key, ':', $first_value, ' ', $second_items[$first_key], ' '; }
+echo "\n";
+$edge_items = ['most' => PHP_INT_MAX, 'least' => PHP_INT_MIN, 3 => 1.5, 4 => '12', 5 => null, 6 => true];
+for ($i = 0; $i < 2; $i++) {
+    $shared_items = $edge_items;
+    $edge_items['most'] += 1; $edge_items['least']--; $edge_items[3] += 2; $edge_items[4] += 2; $edge_items[5]++;
+    foreach ($edge_items as $edge_key => $edge_value) { echo $edge_key, '=', $edge_value, ' '; }
+    echo $shared_items['most'] === $edge_items['most'] ? 'same' : 'other', "\n";
+}
+for ($i = 0; $i < 3; $i++) { @$new_items[$i] += 2; @$new_items['k']++; $new_items[] = $i; }
+foreach ($new_items as $new_key => $new_value) { echo $new_key, ':', $new_value, ' '; }
+echo "\n";
+"#,
+        )],
+        (
+            0,
+            r#"0:5 3 1:6 91 70:7 19 name:8 10 text:9 -3 
+most=9.2233720368548E+18 least=-9.2233720368548E+18 3=3.5 4=14 5=1 6=1 other
+most=9.2233720368548E+18 least=-9.2233720368548E+18 3=5.5 4=16 5=2 6=1 same
+0:2 k:3 1:2 2:3 3:2 
+"#,
+            "",
+        ),
+    );
+}
+
+/// Strings read from an array into a variable that holds another string,
+/// the key itself or the very array, and short strings made from numbers
+/// of every length and both signs.
+#[test]
+fn read_strings_of_elements() {
+    check_answer(
+        "read-strings",
+        &[(
+            "main.php",
+            r#"<?php
+$name_items = ['short' => 'ab', 'long' => 'a string longer than most of them', 'next' => 'short', 'list' => [1, 2]];
+for ($i = 0; $i < 3; $i++) {
+    $found = $name_items['short']; $name_items['short'] .= 'c'; echo $found, ' ';
+    $found = $name_items['long']; echo $found, ' ';
+    $key = 'next'; $key = $name_items[$key]; $key = $name_items[$key]; echo $key, ' ';
+    $inner = $name_items; $inner = $inner['list']; $inner = $inner[1]; echo $inner, ' ';
+    $inner = $name_items; $inner = $inner['next']; echo $inner, isset($name_items['long']) ? ' set ' : ' unset ';
+    echo empty($name_items['short']) ? 'empty' : 'full', ' ', $name_items['none'] ?? 'none', "\n";
+}
+for ($i = -10001; $i < 100000; $i += 9973) { $key = 'n' . $i; $made[$key] = $i . '|' . -$i; echo $key, $made[$key], ' '; }
+echo "\n";
+"#,
+        )],
+        (
+            0,
+            r#"ab a string longer than most of them abc 2 short set full none
+abc a string longer than most of them abcc 2 short set full none
+abcc a string longer than most of them abccc 2 short set full none
+n-10001-10001|10001 n-28-28|28 n99459945|-9945 n1991819918|-19918 n2989129891|-29891 n3986439864|-39864 n4983749837|-49837 n5981059810|-59810 n6978369783|-69783 n7975679756|-79756 n8972989729|-89729 n9970299702|-99702 
+"#,
+            "",
+        ),
+    );
+}
+
+/// Keys of every length in an array written with `[...]`, looked for by
+/// strings made as the script runs: a compiled program has the strings of
+/// the longer ones in its constant data, each where a key that is a
+/// string's address can be told from a short key (at an even address).
+#[test]
+fn find_written_keys() {
+    check_answer(
+        "written-keys",
+        &[(
+            "main.php",
+            r#"<?php
+$written_items = ['a' => 'vv1', 'abc' => 'vvvv3', 'abcdefg' => 'vvv7', 'abcdefgh' => 'vvvv8', 'abcdefghi' => 'vvvvv9', 'abcdefghij' => 'v10', 'abcdefghijk' => 'vv11', 'abcdefghijklm' => 'vvvv13', 'abcdefghijklmno' => 'v15', 'abcdefghijklmnop' => 'vv16', 'abcdefghijklmnopq' => 'vvv17', 'abcdefghijklmnopqrs' => 'vvvvv19', 'abcdefghijklmnopqrstuvwx' => 'vvvvv24', 'abcdefghijklmnopqrstuvwxyz01234' => 'vv31', 'abcdefghijklmnopqrstuvwxyz0123456' => 'vvvv33', 'abcdefghijklmnopqrstuvwxyz0123456789ABCD' => 'v40', 'abcdefghijklmnopqrstuvwxyz0123456789ABCDE' => 'vv41'];
+$written_items['one more'] = 'last';
+$empty_text = rand(0, 0) ? 'x' : '';
+foreach ($written_items as $written_key => $written_value) {
+    $joined_key = $empty_text . $written_key;
+    echo $written_key, ' ', $written_items[$joined_key] ?? 'none', isset($written_items[$joined_key . 'z']) ? ' set' : ' ', "\n";
+}
+echo $written_items['abcdefghi'] ?? 'none', ' ', $written_items['abcdefghijklmnopqrstuvwxyz0123456'] ?? 'none', ' ', count($written_items), "\n";
+unset($written_items['abcdefghijklmnopq'], $written_items['abcdefgh']);
+$written_items['abcdefghijklmnopqrstuvwxyz0123456789ABCDE'] .= '!';
+echo $written_items['abcdefghijklmnopq'] ?? 'none', ' ', $written_items['abcdefghijklmnopqrstuvwxyz0123456789ABCDE'], ' ', count($written_items), "\n";
+"#,
+        )],
+        (
+            0,
+            r#"a vv1 
+abc vvvv3 
+abcdefg vvv7 
+abcdefgh vvvv8 
+abcdefghi vvvvv9 
+abcdefghij v10 
+abcdefghijk vv11 
+abcdefghijklm vvvv13 
+abcdefghijklmno v15 
+abcdefghijklmnop vv16 
+abcdefghijklmnopq vvv17 
+abcdefghijklmnopqrs vvvvv19 
+abcdefghijklmnopqrstuvwx vvvvv24 
+abcdefghijklmnopqrstuvwxyz01234 vv31 
+abcdefghijklmnopqrstuvwxyz0123456 vvvv33 
+abcdefghijklmnopqrstuvwxyz0123456789ABCD v40 
+abcdefghijklmnopqrstuvwxyz0123456789ABCDE vv41 
+one more last 
+vvvvv9 vvvv33 18
+none vv41! 16
+"#,
+            "",
+        ),
+    );
+}
+
+/// The last key a table did not have is kept for the next search: what a
+/// script writes, takes out, copies or frees in between is seen, in small
+/// tables and large ones.
+#[test]
+fn find_missed_keys() {
+    check_answer(
+        "missed-keys",
+        &[(
+            "main.php",
+            r#"<?php
+// A search that found nothing is kept: each change below must be seen by the next one.
+$name_items = ['first' => 1, 'second' => 2, 'a much longer name' => 3];
+$short_key = 'k' . rand(5, 5);
+$long_key = 'a much longer key ' . rand(5, 5);
+foreach ([$short_key, $long_key] as $asked_key) {
+    echo isset($name_items[$asked_key]) ? 'set' : 'none', ' ', $name_items[$asked_key] ?? 'none';
+    $name_items[$asked_key] = 'written';
+    echo ' ', isset($name_items[$asked_key]) ? 'set' : 'none', ' ', $name_items[$asked_key] ?? 'none';
+    unset($name_items[$asked_key]);
+    echo ' ', isset($name_items[$asked_key]) ? 'set' : 'none', ' ', $name_items[$asked_key] ?? 'none';
+    $name_items[$asked_key] ??= 'again';
+    echo ' ', $name_items[$asked_key], ' ', count($name_items), "\n";
+    unset($name_items[$asked_key]);
+}
+// The same key missing in one table and there in another, and in a copy.
+$other_items = [$short_key => 'other', 'x' => 1];
+echo isset($name_items[$short_key]) ? 'set' : 'none', ' ', $other_items[$short_key] ?? 'none', ' ';
+$copied_items = $name_items;
+echo $copied_items[$short_key] ?? 'none', ' ';
+$copied_items[$short_key] = 'copy';
+echo $name_items[$short_key] ?? 'none', ' ', $copied_items[$short_key] ?? 'none', "\n";
+// The other keys written between the search and the write.
+echo isset($name_items[$long_key]) ? 'set' : 'none';
+for ($item_index = 0; $item_index < 40; $item_index++) {
+    $name_items['more ' . $item_index] = $item_index;
+}
+$name_items[$long_key] = 'late';
+echo ' ', $name_items[$long_key] ?? 'none', ' ', $name_items['more 39'], ' ', $name_items['more 0'], ' ', count($name_items), "\n";
+// Tables freed and made again where the last one was, by turns with the key and without.
+$found_total = 0;
+for ($turn_index = 0; $turn_index < 2000; $turn_index++) {
+    $made_items = ['one' => 1, 'two' => 2];
+    if ($turn_index % 2) { $made_items[$short_key] = 1; }
+    $found_total += isset($made_items[$short_key]) ? 1 : 0;
+    $made_items = null;
+}
+echo $found_total, "\n";
+// Strings that PHP hashes to the same number, and a number written as a string.
+$same_items = ['Ez' => 'first', 'y' => 0];
+$same_key = 'F' . (rand(1, 1) ? 'Y' : 'z');
+echo $same_items[$same_key] ?? 'none', ' ', $same_items['E' . 'z'] ?? 'none', ' ';
+$same_items[$same_key] = 'second';
+echo $same_items[$same_key], ' ', $same_items['Ez'], ' ';
+$digit_key = '1' . rand(2, 2);
+echo $same_items[$digit_key] ?? 'none', ' ';
+$same_items[12] = 'twelve';
+echo $same_items[$digit_key] ?? 'none', ' ', isset($same_items['0' . $digit_key]) ? 'set' : 'none', "\n";
+// A large table, random, against a list kept beside it.
+$large_items = []; $known_items = []; $wrong_count = 0;
+for ($item_index = 0; $item_index < 3000; $item_index++) { $large_items['n' . $item_index] = $item_index; $known_items[] = 1; }
+for ($turn_index = 0; $turn_index < 20000; $turn_index++) {
+    $item_number = rand(0, 2999);
+    $item_key = 'n' . $item_number;
+    $wrong_count += isset($large_items[$item_key]) !== ($known_items[$item_number] === 1);
+    if (rand(0, 1)) { unset($large_items[$item_key]); $known_items[$item_number] = 0; }
+    $wrong_count += ($large_items[$item_key] ?? -1) !== ($known_items[$item_number] ? $item_number : -1);
+    if (rand(0, 1)) { $large_items[$item_key] = $item_number; $known_items[$item_number] = 1; }
+    $wrong_count += empty($large_items[$item_key]) !== ($known_items[$item_number] === 0 || $item_number === 0);
+}
+echo $wrong_count, "\n";
+"#,
+        )],
+        (
+            0,
+            r#"none none set written none none again 4
+none none set written none none again 4
+none other none none copy
+none late 39 0 44
+1000
+none first second first none twelve none
+0
+"#,
+            "",
+        ),
+    );
+}
+
+/// One `extract` given arrays whose keys change from turn to turn, short
+/// and long, written in the script and joined as it runs: each value goes
+/// to its own key's variable, whatever the call kept of the array before.
+#[test]
+fn extract_changing_keys() {
+    check_answer(
+        "changing-keys",
+        &[(
+            "main.php",
+            r#"<?php
+function take_values($row) {
+    $id = $ie = $name = $seven77 = $eight888 = $eight889 = '-';
+    extract($row);
+    return "$id $ie $name $seven77 $eight888 $eight889\n";
+}
+for ($turn = 0; $turn < 6; $turn++) {
+    $last = $turn % 3 === 2 ? 'e' : 'd';
+    echo take_values(['i' . $last => $turn, 'name' => 'n' . $turn]);
+    echo take_values(['id' => $turn, 'name' => 'w']);
+    echo take_values(['name' => $turn, 'ie' => 'x']);
+    echo take_values(['seven' . 77 => $turn, 'eight88' . (8 + $turn % 2) => 'long' . $turn]);
+}
+"#,
+        )],
+        (
+            0,
+            "0 - n0 - - -\n0 - w - - -\n- x 0 - - -\n- - - 0 long0 -\n1 - n1 - - -\n1 - w - - -\n- x 1 - - -\n- - - 1 - long1\n- 2 n2 - - -\n2 - w - - -\n- x 2 - - -\n- - - 2 long2 -\n3 - n3 - - -\n3 - w - - -\n- x 3 - - -\n- - - 3 - long3\n4 - n4 - - -\n4 - w - - -\n- x 4 - - -\n- - - 4 long4 -\n- 5 n5 - - -\n5 - w - - -\n- x 5 - - -\n- - - 5 - long5\n",
+            "",
+        ),
+    );
+}
+
+/// The strings a `foreach` gives for the keys a table keeps itself are
+/// given again on the next row: each is right, whatever keys come in
+/// between and whatever the script does with one.
+#[test]
+fn walk_short_keys() {
+    check_answer(
+        "walked-keys",
+        &[(
+            "main.php",
+            r#"<?php
+// Rows of the same short keys, of more keys than strings are kept for, of
+// long, empty and number keys, one loop in another.
+$row_items = [];
+for ($row_index = 0; $row_index < 4; $row_index++) {
+    $row_items[] = ['id' => $row_index, 'age' => 7, 'role' => 'a', '' => 1, 0 => 2, -5 => 3, '08' => 4,
+        'longer key' => 5, 'seven77' => 6, 'eight888' => 7, "a\0" => 8];
+}
+$many_items = [];
+for ($key_number = 0; $key_number < 40; $key_number++) { $many_items['k' . $key_number] = $key_number; }
+$seen_text = '';
+$kept_key = null;
+$key_items = [];
+foreach ($row_items as $row_key => $row) {
+    foreach ($row as $name => $value) {
+        $seen_text .= $row_key . '/' . $name . '=' . $value . ($name === 0 || $name === -5 ? 'i' : 's') . ' ';
+        if ($name === 'role') { $kept_key = $name; }
+        if ($name === 'age') { unset($row['role']); }
+        $key_items[] = $name;
+        $name .= '!';
+        $name = $name . $value;
+        $seen_text .= $name . ' ';
+        foreach (['id' => 1, 'x' => 2] as $inner_name => $inner_value) { $seen_text .= $inner_name . $inner_value; }
+    }
+    foreach ($many_items as $name => $value) { if ($name !== 'k' . $value) { echo "wrong $name\n"; } }
+    foreach ($row as $value => $value) { $seen_text .= $value . ','; }
+}
+echo $seen_text, "\n", $kept_key, ' ', count($key_items), "\n";
+unset($row['age']);
+foreach ($row as $name => $value) { echo $name, ':', $value, ' '; }
+foreach ($key_items as $place => $key) { if ($key !== $key_items[$place % 11]) { echo "wrong $place\n"; } }
+end($row_items[0]); prev($row_items[0]); echo key($row_items[0]), key($row_items[0]), key($row_items[0]), "\n";
+"#,
+        )],
+        (
+            0,
+            "0/id=0s id!0 id1x20/age=7s age!7 id1x20/role=as role!a id1x20/=1s !1 id1x20/0=2i 0!2 id1x20/-5=3i -5!3 id1x20/08=4s 08!4 id1x20/longer key=5s longer key!5 id1x20/seven77=6s seven77!6 id1x20/eight888=7s eight888!7 id1x20/a\0=8s a\0!8 id1x2id,age,,0,-5,08,longer key,seven77,eight888,a\0,1/id=1s id!1 id1x21/age=7s age!7 id1x21/role=as role!a id1x21/=1s !1 id1x21/0=2i 0!2 id1x21/-5=3i -5!3 id1x21/08=4s 08!4 id1x21/longer key=5s longer key!5 id1x21/seven77=6s seven77!6 id1x21/eight888=7s eight888!7 id1x21/a\0=8s a\0!8 id1x2id,age,,0,-5,08,longer key,seven77,eight888,a\0,2/id=2s id!2 id1x22/age=7s age!7 id1x22/role=as role!a id1x22/=1s !1 id1x22/0=2i 0!2 id1x22/-5=3i -5!3 id1x22/08=4s 08!4 id1x22/longer key=5s longer key!5 id1x22/seven77=6s seven77!6 id1x22/eight888=7s eight888!7 id1x22/a\0=8s a\0!8 id1x2id,age,,0,-5,08,longer key,seven77,eight888,a\0,3/id=3s id!3 id1x23/age=7s age!7 id1x23/role=as role!a id1x23/=1s !1 id1x23/0=2i 0!2 id1x23/-5=3i -5!3 id1x23/08=4s 08!4 id1x23/longer key=5s longer key!5 id1x23/seven77=6s seven77!6 id1x23/eight888=7s eight888!7 id1x23/a\0=8s a\0!8 id1x2id,age,,0,-5,08,longer key,seven77,eight888,a\0,\nrole 44\nid:3 :1 0:2 -5:3 08:4 longer key:5 seven77:6 eight888:7 a\0:8 eight888eight888eight888\n",
+            "",
+        ),
+    );
+}
+
+/// An element compared with a text joined for the comparison alone, which
+/// a compiled program compares where it is.
+#[test]
+fn compare_joined_elements() {
+    check_answer(
+        "joined-elements",
+        &[(
+            "main.php",
+            r#"<?php
+// An element compared with a text joined for the comparison alone.
+$number = rand(12, 12);
+$large_number = rand(1234567, 1234567);
+$name_items = ['name' => 'n' . $number, 'large' => 'n' . $large_number, 3 => 'n12', 'count' => 12, 'none' => null, 'list' => ['n12'], 'in' => ['name' => 'n' . $number]];
+$kept_name = $name_items['name'];
+$name_list = ['n12', 'n13', 12, true, null, 'n', '12'];
+for ($turn_index = 0; $turn_index < 3; $turn_index++) {
+    $answer_text = '';
+    $answer_text .= ($name_items['name'] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['name'] !== 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['name'] == 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['name'] != 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ('n' . $number === $name_items['name']) ? 'y' : 'n';
+    $answer_text .= ($name_items['name'] === 'm' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['name'] === 'n1' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['large'] === 'n' . $large_number) ? 'y' : 'n';
+    $answer_text .= ($name_items['large'] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items[3] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['count'] == 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['none'] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['list'] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['list'][0] === 'n' . $number) ? 'y' : 'n';
+    $answer_text .= ($name_items['in']['name'] === 'n' . $number) ? 'y' : 'n';
+    echo $answer_text, ' ';
+    $same_total = 0;
+    foreach ($name_list as $list_place => $list_value) {
+        $same_total += $name_list[$list_place] === 'n' . $number;
+        $same_total += 10 * ($name_list[$list_place] == 'n' . $number);
+        if ($name_list[$list_place] !== 'n' . $number) { $same_total += 100; }
+    }
+    echo $same_total, "\n";
+}
+// Right after the element is written, and with a number that is none.
+$written_items = [];
+$found_total = 0;
+for ($turn_index = 0; $turn_index < 200; $turn_index++) {
+    $label_key = 'k' . $turn_index % 7;
+    $written_items[$label_key] = 'label ' . $turn_index;
+    $found_total += $written_items[$label_key] === 'label ' . $turn_index;
+    $found_total += $written_items[$label_key] === 'label ' . ($turn_index + 1);
+}
+echo $found_total, ' ', count($written_items), ' ', $written_items['k3'], "\n";
+$text_number = '1' . rand(2, 2);
+$float_number = $number / 8;
+echo $name_items['name'] === 'n' . $text_number ? 'same' : 'other', ' ', $name_items['name'] === 'n' . $float_number ? 'same' : 'other', "\n";
+// The string is still held by both, and only by them.
+$kept_name .= '!';
+echo $kept_name, ' ', $name_items['name'], ' ', $name_items['in']['name'], "\n";
+echo $name_items['gone'] === 'n' . $number ? 'same' : 'other', "\n";
+echo $name_items['name'] === 'n' . $unknown_number ? 'same' : 'other', "\n";
+"#,
+        )],
+        (
+            0,
+            r#"ynynynnynynnnyy 621
+ynynynnynynnnyy 621
+ynynynnynynnnyy 621
+200 7 label 199
+same other
+n12! n12 n12
+
+Warning: Undefined array key "gone" in ROOT/main.php on line 50
+other
+
+Warning: Undefined variable $unknown_number in ROOT/main.php on line 51
+other
+"#,
+            "",
+        ),
+    );
 }

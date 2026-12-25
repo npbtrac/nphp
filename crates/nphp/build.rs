@@ -147,6 +147,9 @@ fn build_runtime_piece(
             size_path.display()
         ));
     }
+    // Blocks in the order with the fewest jumps taken: programs are smaller
+    // and a little faster with it.
+    library_command.args(["-C", "llvm-args=-enable-ext-tsp-block-placement"]);
     if piece_name == "names_runtime" {
         library_command.arg("-Cllvm-args=-inline-threshold=50");
     }
