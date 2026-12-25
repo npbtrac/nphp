@@ -80,7 +80,22 @@ unsafe extern "C" {
     fn waitpid(process_id: i32, wait_status: *mut i32, wait_options: i32) -> i32;
     fn kill(process_id: i32, signal_number: i32) -> i32;
     fn posix_fadvise(file_number: i32, first_byte: i64, byte_count: i64, given_advice: i32) -> i32;
+    fn mmap(
+        wanted_address: *mut u8,
+        byte_count: usize,
+        page_protection: i32,
+        map_flags: i32,
+        file_number: i32,
+        first_byte: i64,
+    ) -> *mut u8;
+    fn munmap(mapped_address: *mut u8, byte_count: usize) -> i32;
 }
+
+/// `PROT_READ`, and with `PROT_EXEC`.
+const READ_PROTECTION: i32 = 1;
+const RUN_PROTECTION: i32 = 1 | 4;
+/// `MAP_PRIVATE`.
+const PRIVATE_MAP: i32 = 2;
 
 /// `POSIX_FADV_DONTNEED`: the file's pages may leave the memory.
 const DROP_PAGES_ADVICE: i32 = 4;
@@ -395,8 +410,100 @@ fn describe_program_copies(
         "    read ahead: {}\n",
         read_ahead_items.join("; ")
     ));
+    copy_text.push_str(&describe_fault_sizes(working_folder));
+    copy_text.push_str(&describe_fault_sizes(own_folder));
     copy_text.push_str(&describe_memory_settings(own_folder));
     copy_text
+}
+
+/// How much of a mapped file the kernel puts in a process's memory when
+/// one byte of it is read: a file of 8 MiB in `probe_folder`, written in
+/// one piece or a page at a time, kept in memory or read again from the
+/// disk, mapped to read or to run, and read at three places 3 MiB apart.
+/// Each line gives what the mapping holds after each read.
+fn describe_fault_sizes(probe_folder: &Path) -> String {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    const PROBE_SIZE: usize = 8 << 20;
+    let probe_bytes: Vec<u8> = (0..PROBE_SIZE)
+        .map(|byte_index| (byte_index / 4096) as u8 | 1)
+        .collect();
+    let mut size_text = String::new();
+    for (write_name, piece_size, is_dropped) in [
+        ("one piece", PROBE_SIZE, false),
+        ("a page at a time", 4096, false),
+        ("one piece, read again from the disk", PROBE_SIZE, true),
+    ] {
+        for (map_name, page_protection) in
+            [("to read", READ_PROTECTION), ("to run", RUN_PROTECTION)]
+        {
+            let probe_path = probe_folder.join(format!("memory-probe-{}", std::process::id()));
+            let _ = std::fs::remove_file(&probe_path);
+            let mut probe_file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&probe_path)
+                .expect("the probe");
+            for byte_piece in probe_bytes.chunks(piece_size) {
+                probe_file.write_all(byte_piece).expect("writes the probe");
+            }
+            if is_dropped {
+                probe_file.sync_all().expect("the probe reaches the disk");
+                unsafe { posix_fadvise(probe_file.as_raw_fd(), 0, 0, DROP_PAGES_ADVICE) };
+            }
+            // Safety: a new private mapping of the whole file, read inside
+            // its size and unmapped before the file is closed.
+            let mapped_address = unsafe {
+                mmap(
+                    core::ptr::null_mut(),
+                    PROBE_SIZE,
+                    page_protection,
+                    PRIVATE_MAP,
+                    probe_file.as_raw_fd(),
+                    0,
+                )
+            };
+            if mapped_address as isize == -1 {
+                size_text.push_str(&format!(
+                    "    {write_name}, mapped {map_name}: not mapped\n"
+                ));
+                let _ = std::fs::remove_file(&probe_path);
+                continue;
+            }
+            let mut held_items = Vec::new();
+            for read_place in [20 << 10, (3 << 20) + (20 << 10), (6 << 20) + (20 << 10)] {
+                // Safety: inside the mapping.
+                let read_byte = unsafe { core::ptr::read_volatile(mapped_address.add(read_place)) };
+                assert_ne!(read_byte, 0);
+                held_items.push(format!(
+                    "{} kB",
+                    read_mapping_memory(mapped_address as usize)
+                ));
+            }
+            unsafe { munmap(mapped_address, PROBE_SIZE) };
+            let _ = std::fs::remove_file(&probe_path);
+            size_text.push_str(&format!(
+                "    in {}, {write_name}, mapped {map_name}, after one, two and three bytes read: {}\n",
+                probe_folder.display(),
+                held_items.join(", ")
+            ));
+        }
+    }
+    size_text
+}
+
+/// The `Rss` in kB of this process's mapping that starts at
+/// `mapped_address`.
+fn read_mapping_memory(mapped_address: usize) -> u64 {
+    let map_text = std::fs::read_to_string("/proc/self/smaps").expect("its mappings");
+    let start_text = format!("{mapped_address:x}-");
+    map_text
+        .lines()
+        .skip_while(|map_line| !map_line.starts_with(&start_text))
+        .find_map(|map_line| map_line.strip_prefix("Rss:"))
+        .and_then(|value_text| value_text.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap_or(0)
 }
 
 /// What of the machine decides how much of a file or of its own memory
