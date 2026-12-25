@@ -140,6 +140,7 @@ fn find_slot_effect(
         | CodeInstruction::CountItems { target_slot, .. }
         | CodeInstruction::StartArray { target_slot, .. }
         | CodeInstruction::AddElement { target_slot, .. }
+        | CodeInstruction::SpreadArray { target_slot, .. }
         | CodeInstruction::SetPlace { target_slot, .. }
         | CodeInstruction::MoveValue { target_slot, .. }
         | CodeInstruction::JoinParts { target_slot, .. }
@@ -155,6 +156,7 @@ fn find_slot_effect(
         | CodeInstruction::FindFunction { target_slot, .. }
         | CodeInstruction::CheckFunction { target_slot, .. }
         | CodeInstruction::CountArguments { target_slot, .. }
+        | CodeInstruction::ListArguments { target_slot, .. }
         | CodeInstruction::ReadArgument { target_slot, .. } => vec![target_slot],
         // A function has a frame of its own, and no way to this one yet:
         // `global`, a parameter by reference and `extract` would be. The

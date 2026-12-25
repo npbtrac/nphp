@@ -239,6 +239,8 @@ pub enum ValueNotice {
     /// A use of a number function that PHP will not have for ever (epic
     /// 20, story 6): PHP's whole message.
     DeprecatedUse(&'static str),
+    /// `[$first] = <value>` of what is no array: its type.
+    NoArraySource(&'static str),
 }
 
 impl ValueNotice {
@@ -332,6 +334,9 @@ impl ValueNotice {
                     message_writer,
                     "Trying to access array offset on {value_name}"
                 )
+            }
+            ValueNotice::NoArraySource(type_name) => {
+                write!(message_writer, "Cannot use {type_name} as array")
             }
             ValueNotice::EmptyDecrement => {
                 message_writer.write_str("Decrement on empty string is deprecated as non-numeric")

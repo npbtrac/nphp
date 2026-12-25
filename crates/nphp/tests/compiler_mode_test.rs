@@ -773,10 +773,13 @@ fn refuse_like_interpreter_mode() {
         "nphp: not supported: the operator \"|>\" in main.php on line 3\n"
     );
     assert!(!test_folder.join("main").exists());
-    // Arrays taken apart, objects, classes, user functions, constants and the forms
+    // Arrays taken apart by reference, objects, classes, user functions, constants and the forms
     // the list leaves out.
     for (script_text, refusal_text) in [
-        ("<?php [$a, $b] = $c;", "taking an array apart"),
+        (
+            "<?php [&$a, $b] = $c;",
+            "taking an array apart by reference",
+        ),
         ("<?php $a = new Foo();", "the keyword \"new\""),
         ("<?php class A {}", "the keyword \"class\""),
         ("<?php $f = function () {};", "a function without a name"),
@@ -878,18 +881,19 @@ fn keep_eval_program() {
     let _ = std::fs::remove_dir_all(&test_folder);
     assert_eq!(String::from_utf8_lossy(&run_output.stdout), "ok");
     assert!(
-        // 1,976 KiB after epic 18, story 4: the piece for `eval` is
-        // 1,492 KiB of it. 2,216 KiB after epic 20, story 6: the piece
-        // of the functions on numbers is 153 KiB, which a program with
-        // `eval` carries whole, as the code it reads may call any of
-        // them, and what reads, compiles and runs their calls adds 71
-        // KiB to the piece for `eval` (1,563 KiB). A program with no
-        // `eval` whose script calls none of them carries none of it.
-        // `script-epic-15.php`'s program holds 1,424 KiB in all, counted
-        // with the 64 KiB around each page (PHP: 24,400 KiB): it reads
-        // no page of the functions on numbers. The comparison with PHP
-        // checks that memory.
-        program_size < 2_224 * 1024,
+        // 1,976 KiB after epic 18, story 4: the piece for `eval` was
+        // 1,492 KiB of it. 1,959 KiB after story 5, whose piece is
+        // 1,463 KiB: the story's code adds 57 KiB to it, the maps by
+        // name that are no tree maps any more take 59 KiB away, and
+        // failures that are no longer printed with `{:?}` 17 KiB.
+        // 2,189 KiB after epic 20, story 6: the piece of the functions
+        // on numbers is 153 KiB, which a program with `eval` carries
+        // whole, as the code it reads may call any of them, and what
+        // reads, compiles and runs their calls adds 70 KiB to the piece
+        // for `eval` (1,533 KiB). A program with no `eval` whose script
+        // calls none of them carries none of it. The comparison with
+        // PHP checks the memory of `script-epic-15.php`'s program.
+        program_size < 2_198 * 1024,
         "the file is {program_size} bytes"
     );
 }
@@ -962,8 +966,11 @@ fn keep_small_program() {
         // takes 9 KB away. Epic 18, story 4 adds `foreach` and the array's
         // own pointer, with the loop over a list of whole numbers run in
         // one call and the pointer's quick way (4.8 KB; 230.2 KB in all),
-        // of which this script runs none.
-        program_bytes.len() < 231 * 1024,
+        // of which this script runs none. Story 5 adds the elements of
+        // one array in another and in a call (`...`), and what PHP says
+        // of a list taken apart from a value that is no array (5 KB;
+        // 235.2 KB in all), of which this script runs none either.
+        program_bytes.len() < 236 * 1024,
         "the file is {} bytes",
         program_bytes.len()
     );
@@ -1008,11 +1015,12 @@ fn keep_small_program() {
         // Epic 18, story 3 adds its code named above (371.6 KB with
         // the rounds before it, then 2.8 KB; 374.4 KB in all): address
         // space again, of pages this script never reads. Epic 18, story
-        // 4 adds its code named above (377.4 KB in all), the same way.
+        // 4 adds its code named above (377.4 KB in all), the same way,
+        // and so does story 5 (5 KB; 382.4 KB in all).
         // Epic 20, story 6 adds the calls of its functions on numbers
-        // (0.7 KB; 378.1 KB in all); the functions are in a piece of
+        // (0.7 KB; 383.1 KB in all); the functions are in a piece of
         // their own, which this program doesn't carry.
-        memory_total < 379 * 1024,
+        memory_total < 384 * 1024,
         "the program asks for {memory_total} bytes"
     );
 }

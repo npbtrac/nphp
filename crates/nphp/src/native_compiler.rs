@@ -61,21 +61,22 @@ use crate::seeded_source::{NEXT_INDEX_OFFSET, READY_WORD_COUNT, READY_WORDS_OFFS
 use crate::slot_types::{SlotFact, SlotTypes, TypeSet};
 use crate::value_rules::float_power::PATH_FUSED;
 use crate::value_rules::{
-    ABSOLUTE_FUNCTION, ArithmeticOperator, COMMON_LOG_FUNCTION, CONSTANT_FUNCTION,
-    CONVERT_BASE_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind, ComparisonOperator,
-    DEFINED_FUNCTION, DIVIDE_FLOAT_FUNCTION, DIVIDE_WHOLE_FUNCTION, ERROR_REPORTING_FUNCTION,
-    EXPONENTIAL_FUNCTION, FunctionFailure, GET_HANDLER_FUNCTION, GIVEN_VALUE, GREATEST_FUNCTION,
-    GREATEST_PAIR_FUNCTION, HYPOTENUSE_FUNCTION, INI_GET_FUNCTION, INI_RESTORE_FUNCTION,
-    INI_SET_FUNCTION, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION, IS_NAN_FUNCTION, LEAST_FUNCTION,
-    LEAST_PAIR_FUNCTION, MERSENNE_RAND_FUNCTION, MERSENNE_SEED_FUNCTION, NATURAL_LOG_FUNCTION,
-    NumberValue, OffsetReadKind, PARSE_QUANTITY_FUNCTION, PointerUse, RAISE_FLOAT_FUNCTION,
-    RAISE_FUNCTION, RAND_FUNCTION, READ_ARGUMENT_FUNCTION, READ_BINARY_FUNCTION, READ_HEX_FUNCTION,
+    ABSOLUTE_FUNCTION, ARRAY_CALL_FUNCTION, ArithmeticOperator, COMMON_LOG_FUNCTION,
+    CONSTANT_FUNCTION, CONVERT_BASE_FUNCTION, COUNT_ARGUMENTS_FUNCTION, CastKind,
+    ComparisonOperator, DEFINED_FUNCTION, DIVIDE_FLOAT_FUNCTION, DIVIDE_WHOLE_FUNCTION,
+    ERROR_REPORTING_FUNCTION, EXPONENTIAL_FUNCTION, FunctionFailure, GET_HANDLER_FUNCTION,
+    GIVEN_VALUE, GREATEST_FUNCTION, GREATEST_PAIR_FUNCTION, HYPOTENUSE_FUNCTION, INI_GET_FUNCTION,
+    INI_RESTORE_FUNCTION, INI_SET_FUNCTION, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION,
+    IS_NAN_FUNCTION, LEAST_FUNCTION, LEAST_PAIR_FUNCTION, LIST_ARGUMENTS_FUNCTION,
+    MERSENNE_RAND_FUNCTION, MERSENNE_SEED_FUNCTION, NATURAL_LOG_FUNCTION, NumberValue,
+    OffsetReadKind, PARSE_QUANTITY_FUNCTION, PointerUse, RAISE_FLOAT_FUNCTION, RAISE_FUNCTION,
+    RAND_FUNCTION, READ_ARGUMENT_FUNCTION, READ_BINARY_FUNCTION, READ_HEX_FUNCTION,
     READ_OCTAL_FUNCTION, REGISTER_SHUTDOWN_FUNCTION, REMAINDER_FUNCTION, RESTORE_HANDLER_FUNCTION,
     ROUND_DOWN_FUNCTION, ROUND_FUNCTION, ROUND_UP_FUNCTION, SEED_FUNCTION, SET_HANDLER_FUNCTION,
-    SQUARE_ROOT_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION,
-    USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView, WRITE_BINARY_FUNCTION,
-    WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION, find_own_name, format_value, is_number_function,
-    read_plain_number, write_missing_argument,
+    SPREAD_ARRAY_CALL, SPREAD_CALL, SQUARE_ROOT_FUNCTION, StepDirection, TIME_LIMIT_FUNCTION,
+    TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView,
+    WRITE_BINARY_FUNCTION, WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION, find_own_name, format_value,
+    is_number_function, read_plain_number, write_missing_argument,
 };
 use crate::whole_loops::{
     SlotSet, WholeLoop, find_whole_loops, has_whole_form, list_written_slots,
@@ -129,25 +130,26 @@ use native_runtime_symbols::{
     NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS,
     NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS,
     NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
-    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
-    NPHP_MARK_USER_CALL_ADDRESS, NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS,
-    NPHP_PICK_SEEDED_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS,
-    NPHP_PRINT_WARNING_ADDRESS, NPHP_RAISE_FLOAT_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
-    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
-    NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
-    NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS,
-    NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
-    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
-    NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
-    NPHP_RESOLVE_CALL_ADDRESS, NPHP_ROUND_DOWN_ADDRESS, NPHP_ROUND_FLOAT_ADDRESS,
-    NPHP_ROUND_UP_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
-    NPHP_SET_PLACE_ADDRESS, NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
-    NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
-    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS, NPHP_VIEW_TEXT_ADDRESS,
-    NPHP_WALK_TURNS_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
-    NPHP_WRITE_CHANGED_COPY_ADDRESS, NPHP_WRITE_CHANGED_NUMBER_ADDRESS,
-    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
-    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_LIST_ARGUMENTS_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS,
+    NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_MARK_USER_CALL_ADDRESS, NPHP_OPEN_ITEM_ADDRESS,
+    NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PICK_SEEDED_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS,
+    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_RAISE_FLOAT_ADDRESS,
+    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS,
+    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
+    NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS,
+    NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS,
+    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS,
+    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
+    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_ROUND_DOWN_ADDRESS,
+    NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
+    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS,
+    NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS,
+    NPHP_USE_POINTER_ADDRESS, NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_TURNS_ADDRESS,
+    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
+    NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
+    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS,
+    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The bits of an infinite float shifted left by one, which loses its
@@ -400,21 +402,42 @@ fn find_number_use(bytecode_program: &BytecodeProgram) -> NumberUse {
                 CodeInstruction::CallFound { .. } | CodeInstruction::CallNamed { .. } => {
                     // How many values one with names has is known when it
                     // runs: with none, every function on numbers is one.
-                    let argument_count = match *code_instruction {
+                    let mut argument_count = match *code_instruction {
                         CodeInstruction::CallFound { argument_count, .. } => argument_count,
                         _ => 0,
                     };
-                    match find_called_number(&code_block.instruction_items, instruction_index) {
+                    let instruction_items = &code_block.instruction_items;
+                    let mut called_number =
+                        find_called_number(instruction_items, instruction_index);
+                    let mut is_by_number =
+                        matches!(code_instruction, CodeInstruction::CallNamed { .. });
+                    // `name(...$values)` and `call_user_func_array`: the
+                    // function is the call's first value, and how many
+                    // values it gets is known when it runs. The piece
+                    // for names calls it.
+                    if let (
+                        Some(SPREAD_CALL | SPREAD_ARRAY_CALL),
+                        CodeInstruction::CallFound { argument_slot, .. },
+                    ) = (called_number, *code_instruction)
+                    {
+                        called_number =
+                            find_slot_constant(instruction_items, instruction_index, argument_slot);
+                        argument_count = 0;
+                        is_by_number = true;
+                    }
+                    match called_number {
                         // The functions that call one by its name.
                         None
                         | Some(
-                            USER_CALL_FUNCTION | SET_HANDLER_FUNCTION | REGISTER_SHUTDOWN_FUNCTION,
+                            USER_CALL_FUNCTION
+                            | ARRAY_CALL_FUNCTION
+                            | SET_HANDLER_FUNCTION
+                            | REGISTER_SHUTDOWN_FUNCTION,
                         ) => true,
                         Some(function_number) => {
                             let is_number = is_number_function(function_number, argument_count);
                             number_use.calls_functions |= is_number;
-                            number_use.calls_by_number |= is_number
-                                && matches!(code_instruction, CodeInstruction::CallNamed { .. });
+                            number_use.calls_by_number |= is_number && is_by_number;
                             number_use.may_give_seed |=
                                 matches!(function_number, SEED_FUNCTION | MERSENNE_SEED_FUNCTION);
                             false
@@ -445,10 +468,20 @@ fn find_called_number(instruction_items: &[CodeInstruction], call_index: usize) 
     else {
         return None;
     };
+    find_slot_constant(instruction_items, call_index, callee_slot)
+}
+
+/// The number the last instruction before `call_index` that writes
+/// `number_slot` puts there, when it is one the script's code has.
+fn find_slot_constant(
+    instruction_items: &[CodeInstruction],
+    call_index: usize,
+    number_slot: u32,
+) -> Option<i64> {
     let last_writer = instruction_items[..call_index]
         .iter()
         .rev()
-        .find(|&&code_instruction| find_written_slot(code_instruction) == Some(callee_slot))?;
+        .find(|&&code_instruction| find_written_slot(code_instruction) == Some(number_slot))?;
     let CodeInstruction::CopyValue {
         source_operand: ValueOperand::ConstantValue(function_number),
         ..
@@ -490,7 +523,11 @@ fn find_own_callee(instruction_items: &[CodeInstruction], call_index: usize) -> 
     let has_value = match function_number {
         // With two values, `rand` is the compiled code's.
         RAND_FUNCTION => is_number_function(function_number, argument_count),
-        USER_CALL_FUNCTION | COUNT_ARGUMENTS_FUNCTION | READ_ARGUMENT_FUNCTION => false,
+        USER_CALL_FUNCTION
+        | ARRAY_CALL_FUNCTION
+        | COUNT_ARGUMENTS_FUNCTION
+        | READ_ARGUMENT_FUNCTION
+        | LIST_ARGUMENTS_FUNCTION => false,
         _ => find_own_name(function_number).is_some(),
     };
     has_value.then_some(function_number)
@@ -4464,6 +4501,30 @@ impl NativeCompiler<'_> {
                 self.emit_moved_release(source_operand, is_moved);
                 self.end_general_way(general_label);
             }
+            CodeInstruction::SpreadArray {
+                target_slot,
+                source_operand,
+                later_count,
+                is_call,
+            } => {
+                self.emit_operand_address(
+                    bytecode_program,
+                    RSI_REGISTER,
+                    source_operand,
+                    block_index,
+                    0,
+                );
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(
+                    RDI_REGISTER,
+                    find_cell_field(self.slot_base, target_slot),
+                );
+                assembler.emit_load_constant(
+                    RDX_REGISTER,
+                    i64::from(later_count) << 1 | i64::from(is_call),
+                );
+                self.emit_offset_call(NPHP_SPREAD_ARRAY_ADDRESS, block_index, instruction_line);
+            }
             CodeInstruction::SetPlace {
                 target_slot,
                 source_operand,
@@ -5079,6 +5140,32 @@ impl NativeCompiler<'_> {
                 self.code_assembler
                     .emit_load_memory(RAX_REGISTER, find_cell_field(self.slot_base, count_slot));
                 self.emit_store_slot(target_slot, RAX_REGISTER);
+            }
+            CodeInstruction::ListArguments {
+                target_slot,
+                frame_index,
+                first_position,
+            } => {
+                let frame_layout = &bytecode_program.frame_items[frame_index as usize];
+                let (Some(count_slot), Some(function_index)) =
+                    (frame_layout.argument_list_slot, frame_layout.function_index)
+                else {
+                    self.emit_context_failure(block_index, ("func_get_args", ""), instruction_line);
+                    return;
+                };
+                let parameter_count = bytecode_program
+                    .find_parameter_count(self.script_program, function_index as u32);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(
+                    RDI_REGISTER,
+                    find_cell_field(self.slot_base, target_slot),
+                );
+                assembler.emit_load_constant(RSI_REGISTER, i64::from(first_position));
+                assembler.emit_load_effective(RDX_REGISTER, find_cell_field(self.slot_base, 0));
+                assembler.emit_load_constant(RCX_REGISTER, i64::from(parameter_count));
+                assembler.emit_load_extended_constant(0, count_slot);
+                self.emit_names_routine(NPHP_LIST_ARGUMENTS_ADDRESS);
+                self.emit_names_check(block_index, instruction_line);
             }
             CodeInstruction::ReadArgument {
                 target_slot,
@@ -11528,6 +11615,7 @@ pub(crate) fn list_read_slots(
         | CodeInstruction::SilenceStart { .. }
         | CodeInstruction::LoadPlacePath { .. }
         | CodeInstruction::RefuseReference { .. }
+        | CodeInstruction::ListArguments { .. }
         | CodeInstruction::CountArguments { .. } => (None, None, None),
         // The array a `foreach` goes over, and the place it is at.
         CodeInstruction::WalkNext { list_slot, .. } => {
@@ -11669,6 +11757,11 @@ pub(crate) fn list_read_slots(
             key_operand.and_then(find_slot),
         ),
         CodeInstruction::SetPlace {
+            target_slot,
+            source_operand,
+            ..
+        }
+        | CodeInstruction::SpreadArray {
             target_slot,
             source_operand,
             ..

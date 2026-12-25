@@ -23,6 +23,8 @@
 //! `value_rules.rs`.
 
 use core::fmt::Write;
+use crate::array_blocks::{ArrayFailure, ArrayValue, ArrayView};
+use crate::array_items::ItemValue;
 use crate::constant_names::{define_constant, find_constant_value};
 use crate::error_handlers::{
     DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_TAKEN, HandlerEntry,
@@ -65,6 +67,7 @@ use crate::value_rules::{
     USER_ERROR_FUNCTION, convert_error_level, convert_to_text_argument, find_log_target,
     find_user_level, ValueView,
     DEFINED_FUNCTION, EVAL_FUNCTION_BASE, EXISTS_FUNCTION, FindKind, FunctionFailure, GIVEN_VALUE,
+    ARRAY_CALL_FUNCTION, NAMED_ARGUMENT_FAILURE, SPREAD_ARRAY_CALL, SPREAD_CALL, refuse_call_values,
     MISSING_FUNCTION, OWN_FUNCTION_ITEMS, OWN_NAME_FILTER, OperationFailure, RAND_FUNCTION, USER_CALL_FUNCTION,
     ValueBuffer, check_argument_position, check_own_count, is_number_function, is_same_function_name,
     convert_to_integer_argument, find_named_function, has_php_function, NameFilter, PHP_FUNCTION_NAMES,
@@ -174,6 +177,7 @@ pub unsafe extern "C" fn nphp_find_function(
                 FindKind::VariableCall
                 | FindKind::UserCall
                 | FindKind::HandlerCheck
+                | FindKind::ArrayCall
                 | FindKind::ShutdownCheck => {
                     // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
                     found_number.expect("a call finds a function, or fails") as u64
@@ -319,6 +323,16 @@ pub unsafe extern "C" fn nphp_resolve_call(
 ) -> u64 {
     // Safety: the emitted code passes its call state, three words on its stack, which no one else uses during the call.
     let call_state = unsafe { &mut *call_state };
+    // `name(...$values)`: a function of the script needs nothing else.
+    if matches!(call_state.function_number, SPREAD_CALL | SPREAD_ARRAY_CALL) {
+        // Safety: as this function's contract: the call's cells are the
+        // number and the values.
+        match unsafe { spread_call_values(call_state) } {
+            0 if call_state.function_number >= 0 && call_state.function_number < EVAL_FUNCTION_BASE => return 0,
+            0 => {}
+            message_length => return message_length,
+        }
+    }
     // The usual calls of the handlers' functions and of some functions
     // for settings first; the others don't pay for a call.
     if matches!(
@@ -338,6 +352,135 @@ pub unsafe extern "C" fn nphp_resolve_call(
     }
     // Safety: as this function's contract.
     unsafe { resolve_long_call(call_state, function_table, switch_base, constant_cell) }
+}
+
+/// `name(...$values)`: the call's cells are the number of its function and
+/// the array of its values; the call becomes that function's, with the
+/// array's elements where they are. 0, or the length of the message of why
+/// it fails.
+///
+/// # Safety
+/// The call state is such a call's, whose cells nothing else uses.
+#[inline(always)]
+unsafe fn spread_call_values(call_state: &mut CallState) -> u64 {
+    let is_array_call = call_state.function_number == SPREAD_ARRAY_CALL;
+    // Safety: the caller's promise.
+    unsafe {
+        let number_cell = call_state.argument_cells as *mut ValueCell;
+        let function_number = (*number_cell).cell_payload as i64;
+        match find_spread_cells(number_cell.add(1), is_array_call) {
+            Ok((first_cell, value_count)) => {
+                *call_state = CallState {
+                    function_number,
+                    argument_cells: first_cell as u64,
+                    argument_count: value_count,
+                };
+                0
+            }
+            Err(message_length) => message_length,
+        }
+    }
+}
+
+/// `call_user_func_array(name, $values)` called by its name: as
+/// [`spread_call_values`], its function found first.
+///
+/// # Safety
+/// The call state is such a call's, with 2 cells nothing else uses; the
+/// table and the switches are the program's.
+#[inline(never)]
+unsafe fn spread_named_call(
+    call_state: &mut CallState,
+    function_table: *const u8,
+    switch_base: *const u8,
+    notice_list: &NoticeList,
+) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        let name_cell = call_state.argument_cells as *mut ValueCell;
+        let found_result = find_function(
+            view_cell(name_cell),
+            FindKind::ArrayCall,
+            function_table,
+            switch_base,
+            notice_list,
+        );
+        let spread_result = match found_result {
+            // Can't fail: find_named_function gives a call's kinds a number or an error, never none.
+            Ok(found_number) => find_spread_cells(name_cell.add(1), true)
+                .map(|spread_cells| (found_number.expect("a call finds a function"), spread_cells)),
+            Err(message_length) => Err(message_length),
+        };
+        match spread_result {
+            Ok((function_number, (first_cell, value_count))) => {
+                *call_state = CallState {
+                    function_number,
+                    argument_cells: first_cell as u64,
+                    argument_count: value_count,
+                };
+                0
+            }
+            Err(message_length) => append_own_frame(message_length, call_state),
+        }
+    }
+}
+
+/// The elements of the array in `array_cell`, one after the other, and how
+/// many there are; or the length of the message of why a call can't have
+/// them. An array that has them another way is made a list, in its cell.
+///
+/// # Safety
+/// The cell has a value, and nothing else uses the cell.
+#[inline(always)]
+unsafe fn find_spread_cells(
+    array_cell: *mut ValueCell,
+    is_array_call: bool,
+) -> Result<(*const ValueCell, u64), u64> {
+    // Safety: the caller's promise.
+    unsafe {
+        if read_tag(array_cell) == ARRAY_TAG {
+            let array_view = ArrayView::from_address((*array_cell).cell_payload);
+            if let Some(first_item) = array_view.find_first_item() {
+                return Ok((first_item as *const ValueCell, array_view.count_elements() as u64));
+            }
+        }
+        list_spread_cells(array_cell, is_array_call)
+    }
+}
+
+/// [`find_spread_cells`] of what is no list.
+///
+/// # Safety
+/// As [`find_spread_cells`]'s.
+#[cold]
+#[inline(never)]
+unsafe fn list_spread_cells(
+    array_cell: *mut ValueCell,
+    is_array_call: bool,
+) -> Result<(*const ValueCell, u64), u64> {
+    // Safety: the caller's promise; an item is a cell.
+    unsafe {
+        let array_item = &mut *(array_cell as *mut ItemValue);
+        let Some(array_view) = array_item.view_array() else {
+            return Err(write_failure(refuse_call_values(array_item.view_value(), is_array_call)));
+        };
+        if array_view.has_text_keys() {
+            return Err(write_function_failure(NAMED_ARGUMENT_FAILURE));
+        }
+        let value_count = array_view.count_elements();
+        let mut next_place = 0;
+        let value_list = ArrayValue::create_list(value_count, |_| {
+            // Can't fail: the array has `value_count` elements.
+            let item_place = array_view.find_next_place(next_place).expect("one more element");
+            next_place = item_place + 1;
+            array_view.find_place_value(item_place).cloned().unwrap_or(ItemValue::NULL_VALUE)
+        })
+        .ok_or_else(|| write_failure(ArrayFailure::MemoryShortage.into()))?;
+        // Can't fail: a list just made, with nothing taken out.
+        let first_item = value_list.find_view().find_first_item().expect("a list has its values in a row");
+        array_item.write_over(ItemValue::create_array(value_list));
+        Ok((first_item as *const ValueCell, value_count as u64))
+    }
 }
 
 /// [`resolve_quick_call`] of a function known only when it runs.
@@ -374,6 +517,14 @@ unsafe fn resolve_long_call(
             let message_length = write_function_failure(function_failure);
             // Safety: the call state still holds the call's own cells, `argument_count` of them.
             return unsafe { append_own_frame(message_length, call_state) };
+        }
+        if call_state.function_number == ARRAY_CALL_FUNCTION {
+            // Safety: check_own_count let `call_user_func_array` through
+            // only with 2 values, in cells of the call's own.
+            match unsafe { spread_named_call(call_state, function_table, switch_base, &notice_list) } {
+                0 => continue,
+                message_length => return message_length,
+            }
         }
         if call_state.function_number != USER_CALL_FUNCTION {
             break;
@@ -1813,6 +1964,56 @@ pub unsafe extern "C" fn nphp_read_argument_at(
                 (*target_cell).cell_tag = u64::from(crate::native_layout::NULL_TAG);
             }
         }
+    }
+    0
+}
+
+/// `target = func_get_args()`, or `...$target` of a function's parameters,
+/// in a frame as [`nphp_read_argument_at`]'s: a list of the call's values
+/// from `first_position` on. Gives 0, or the length of the message of why
+/// it fails.
+///
+/// # Safety
+/// As [`nphp_read_argument_at`]'s; the target is a cell of the frame.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_list_arguments(
+    target_cell: *mut ValueCell,
+    first_position: u64,
+    frame_cells: *mut ValueCell,
+    parameter_count: u64,
+    count_slot: u64,
+) -> u64 {
+    // Safety: the compiler passes this function's count slot, which the
+    // call wrote; the call kept its values past the parameters in the list,
+    // or in the frame's room after the list's cell when it made none.
+    unsafe {
+        let count_cell = frame_cells.add(count_slot as usize);
+        let argument_count = (*count_cell).cell_payload;
+        let value_count = argument_count.saturating_sub(first_position);
+        let list_cell = count_cell.add(1);
+        let extra_cells = if read_tag(list_cell) == STORE_TAG {
+            find_list_cell((*list_cell).cell_payload as *mut ArgumentList, 0)
+        } else {
+            list_cell.add(1)
+        };
+        let value_list = ArrayValue::create_list(value_count as usize, |place_index| {
+            let argument_position = first_position + place_index as u64;
+            let source_cell = if argument_position < parameter_count {
+                frame_cells.add(argument_position as usize)
+            } else {
+                extra_cells.add((argument_position - parameter_count) as usize)
+            };
+            // A parameter the function took the value of away is `null`.
+            if read_tag(source_cell) == UNSET_TAG {
+                ItemValue::NULL_VALUE
+            } else {
+                ItemValue::copy_from(source_cell)
+            }
+        });
+        let Some(value_list) = value_list else {
+            return write_failure(ArrayFailure::MemoryShortage.into());
+        };
+        (*(target_cell as *mut ItemValue)).write_over(ItemValue::create_array(value_list));
     }
     0
 }

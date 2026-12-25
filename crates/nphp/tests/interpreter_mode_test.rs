@@ -368,10 +368,14 @@ fn refuse_what_is_not_on_the_list() {
         &[("main.php", "<?php\n$a = 1;\necho $a -> b;")],
         "nphp: not supported: the operator \"->\" in main.php on line 3",
     );
-    // Arrays taken apart, objects, classes, user functions, constants and the forms
+    // Arrays taken apart by reference, objects, classes, user functions, constants and the forms
     // the list leaves out.
     for (test_name, script_text, refusal_text) in [
-        ("array", "<?php [$a, $b] = $c;", "taking an array apart"),
+        (
+            "array",
+            "<?php [&$a, $b] = $c;",
+            "taking an array apart by reference",
+        ),
         ("new", "<?php $a = new Foo();", "the keyword \"new\""),
         ("class", "<?php class A {}", "the keyword \"class\""),
         (
