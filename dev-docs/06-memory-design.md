@@ -76,6 +76,15 @@ large again at least, so `.=` in a loop copies it a few times, as it did
 when each block was twice the one before. A block of 64 KiB or more that
 is grown out of gives its memory back to Linux at once.
 
+The interpreter a compiled program carries for `eval` and `include` takes
+its memory from this heap: a block of its own for what is over 512 bytes,
+and small pieces cut from larger blocks. A block for small pieces is first
+one the heap has free, the smallest of 1 KiB to 64 KiB, and a new block of
+16 KiB only when it has none (`take_piece_block`): with four sizes for each
+doubling, a block that a list of the interpreter grew out of is seldom
+asked for again at its own size, and would stay in its list, held and
+unused.
+
 Interpreter mode's blocks are still steps of 16 bytes
 (`small_blocks.rs`): steps of 8 would take the strings of the two pages
 from 2.48 to 2.16 MB, and 2.73 to 2.51 (story 6, which measures them).

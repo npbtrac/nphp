@@ -193,6 +193,62 @@ pub unsafe fn give_block(heap_state: &mut HeapState, block_address: *mut u8, nee
     }
 }
 
+/// The smallest freed block of `least_size` to `most_size` bytes, taken
+/// out of its list, with its size; null when the lists have none. For
+/// memory that is cut into pieces of other sizes and never given back
+/// (the small pieces of a program with `eval`): a freed block of any size
+/// does for it, where one that something grew out of is seldom asked for
+/// again at its own size, and stays in its list.
+///
+/// # Safety
+/// `heap_state` is the heap's only state; both sizes are 1 byte to
+/// [`LARGEST_CLASS_SIZE`].
+pub unsafe fn take_freed_block(
+    heap_state: &mut HeapState,
+    least_size: u64,
+    most_size: u64,
+) -> (*mut u8, u64) {
+    let mut class_index = find_class(least_size);
+    while class_index < CLASS_COUNT {
+        let class_size = find_class_size(class_index);
+        if class_size > most_size {
+            break;
+        }
+        let free_head = heap_state.free_heads[class_index];
+        if free_head != 0 {
+            // Safety: a freed block of this size, whose first 8 bytes
+            // give_block wrote with the next one's address.
+            heap_state.free_heads[class_index] = unsafe { *(free_head as *const u64) };
+            return (free_head as *mut u8, class_size);
+        }
+        class_index += 1;
+    }
+    (core::ptr::null_mut(), 0)
+}
+
+/// Memory to cut into small pieces that are never given back, with its
+/// size: a freed block of `least_size` to `most_size` bytes when the
+/// lists have one ([`take_freed_block`]), a block of `new_size` bytes
+/// otherwise; null when Linux has no memory to give.
+///
+/// # Safety
+/// As [`take_freed_block`]; `new_size` is at most [`LARGEST_CLASS_SIZE`].
+pub unsafe fn take_piece_block(
+    heap_state: &mut HeapState,
+    least_size: u64,
+    most_size: u64,
+    new_size: u64,
+) -> (*mut u8, u64) {
+    // Safety: the caller's promise.
+    let (freed_block, freed_size) = unsafe { take_freed_block(heap_state, least_size, most_size) };
+    if !freed_block.is_null() {
+        return (freed_block, freed_size);
+    }
+    // Safety: the caller's promise.
+    let new_block = unsafe { take_block(heap_state, new_size) };
+    (new_block, find_given_size(new_size))
+}
+
 /// Memory [`take_block`] gave for `old_size` bytes made larger, with the
 /// bytes it has: where it is, moved without a copy, or copied; null, with
 /// the memory as it was, when there is none. A block of
@@ -605,6 +661,93 @@ mod text_heap_tests {
             }
         }
         assert_eq!(heap_state.live_bytes, 0);
+    }
+
+    /// A freed block is taken out of its list for other use, the
+    /// smallest of the sizes asked for first, and never one outside
+    /// them; the heap then gives it to nobody else.
+    #[test]
+    fn takes_freed_blocks() {
+        let mut heap_state = HeapState::default();
+        // Safety: a heap of the test's own, whose blocks are given back
+        // once, with the size they were asked with.
+        unsafe {
+            assert!(
+                take_freed_block(&mut heap_state, 1024, 64 * 1024)
+                    .0
+                    .is_null()
+            );
+            let small_block = take_block(&mut heap_state, 600);
+            let middle_block = take_block(&mut heap_state, 3000);
+            let large_block = take_block(&mut heap_state, 20_000);
+            let huge_block = take_block(&mut heap_state, 100_000);
+            give_block(&mut heap_state, huge_block, 100_000);
+            give_block(&mut heap_state, large_block, 20_000);
+            give_block(&mut heap_state, middle_block, 3000);
+            give_block(&mut heap_state, small_block, 600);
+            assert_eq!(
+                take_freed_block(&mut heap_state, 1024, 64 * 1024),
+                (middle_block, find_given_size(3000))
+            );
+            assert_eq!(
+                take_freed_block(&mut heap_state, 1024, 64 * 1024),
+                (large_block, find_given_size(20_000))
+            );
+            assert!(
+                take_freed_block(&mut heap_state, 1024, 64 * 1024)
+                    .0
+                    .is_null()
+            );
+            // What was taken is no longer the heap's to give; the others
+            // still are.
+            assert_ne!(take_block(&mut heap_state, 3000), middle_block);
+            assert_ne!(take_block(&mut heap_state, 20_000), large_block);
+            assert_eq!(take_block(&mut heap_state, 600), small_block);
+            assert_eq!(take_block(&mut heap_state, 100_000), huge_block);
+        }
+    }
+
+    /// Memory for small pieces is what a list grew out of before it is
+    /// new memory: a list that doubles five times leaves five blocks,
+    /// and the pieces asked for meanwhile are cut from those, so the
+    /// heap cuts nothing new for them.
+    #[test]
+    fn cuts_pieces_from_freed_blocks() {
+        const PIECE_SIZE: u64 = 16 * 1024;
+        let mut heap_state = HeapState::default();
+        // Safety: a heap of the test's own, whose blocks are given back
+        // once, with the size they were asked with.
+        unsafe {
+            // With nothing freed, a new block of the size asked for.
+            let (first_piece, first_size) =
+                take_piece_block(&mut heap_state, 1024, 64 * 1024, PIECE_SIZE);
+            assert!(!first_piece.is_null());
+            assert_eq!(first_size, PIECE_SIZE);
+            let mut list_size = 1500;
+            let mut list_block = take_block(&mut heap_state, list_size);
+            let mut left_sizes = Vec::new();
+            for _ in 0..5 {
+                let grown_block = take_block(&mut heap_state, list_size * 2);
+                give_block(&mut heap_state, list_block, list_size);
+                left_sizes.push(find_given_size(list_size));
+                list_block = grown_block;
+                list_size *= 2;
+            }
+            let cut_end = heap_state.piece_next;
+            for left_size in left_sizes {
+                let (piece_block, piece_size) =
+                    take_piece_block(&mut heap_state, 1024, 64 * 1024, PIECE_SIZE);
+                assert!(!piece_block.is_null());
+                assert_eq!(piece_size, left_size);
+            }
+            assert_eq!(heap_state.piece_next, cut_end, "no new memory was cut");
+            // The lists are empty again: new memory.
+            let (last_piece, last_size) =
+                take_piece_block(&mut heap_state, 1024, 64 * 1024, PIECE_SIZE);
+            assert!(!last_piece.is_null());
+            assert_eq!(last_size, PIECE_SIZE);
+            assert_eq!(heap_state.piece_next, cut_end + PIECE_SIZE);
+        }
     }
 
     /// A string that grows keeps its bytes, in its block while there is

@@ -1831,7 +1831,7 @@ The small parts, the same way (the peak, not the array's own):
   loop of numbers) and asks for 1.2 KiB more address space (378.6
   KiB): the heap's code and its 68 lists, the removal of a string key
   and the 32 recent places. **One that carries `eval` or `include` is
-  38 KiB larger** (2,014 KiB): the searches of a large table, the
+  39 KiB larger** (2,015 KiB): the searches of a large table, the
   removal of a string key, and a string's block counted with no second
   count, which the build copies into more of the front end's code. It
   was 57 KiB: the writing of a string key was copied whole into each
@@ -1842,19 +1842,52 @@ The small parts, the same way (the peak, not the array's own):
   code is the same, byte for byte, so its profile and its times stand,
   and the compiled times above did not move (7 rounds in turn, one
   build against the other). `compiler_mode_test` holds the sizes.
-- **The compiled `script-epic-12-include.php` holds 64 KiB more**
-  (1,788 KiB against 1,720 KiB on `main`), and `script-epic-15.php`
-  36 KiB more (1,308 against 1,272 KiB). None of it is the heap: of
-  the piece a program carries for `eval` and `include`, 896 KiB are in
-  memory where 832 KiB were, and Linux reads a program's code in
-  steps of 64 KiB, so the code this improvement adds there reaches
-  one step more. Here that is 10.4% of what PHP 8.5.14 holds (17,132
-  KiB) against a limit of 10%, where `main` is at 10.04%; in CI's
-  image, where PHP holds about 24,700 KiB, it is 7.2%. On the commit
-  this improvement started from the same change left that script 60
-  KiB below (1,568 against 1,628 KiB), so which side of a step the
-  code falls on decides it. **Still to do:** the code of that piece
-  that a script with `include` runs, laid out to fit in fewer steps.
+- **A compiled program with `eval` held more, and no longer does.**
+  The first run of CI for this improvement failed on one limit of
+  memory: the compiled `script-epic-15.php` held 2,520 KiB there, 10.2%
+  of PHP's 24,716 KiB against a limit of 10%, where `main` holds 2,450
+  KiB (9.9%). GitHub's machines count all the code a compiled program
+  maps, whole, with what it holds of the rest (found for story 2 of
+  epic 19), so there every KiB of code counts: the piece for `eval`
+  was 40 KiB larger. The other 32 KiB were the heap's, on every
+  machine (1,308 KiB here against 1,272 KiB on `main`). The
+  interpreter in that piece takes its memory from the program's heap:
+  small pieces cut from blocks of 16 KiB, and a block of its own for
+  each list over 512 bytes. A list that grows leaves the block it was
+  in, and with one size of block for each doubling the next block of
+  16 KiB for small pieces was often one of those; with four sizes for
+  each doubling no freed block has that size, so they stayed in their
+  lists, held and unused (113 KiB of them at the end of that script,
+  96 KiB on `main`), while new memory was cut for small pieces. Now a
+  block for small pieces is first a freed block of the heap, the
+  smallest of 1 KiB to 64 KiB (`take_piece_block` in `text_heap.rs`,
+  `take_new_block` in `eval_runtime.rs`): 2 KiB are left in the lists
+  at the end of that script. A larger freed block is left for what
+  asks for its size.
+
+  | `script-epic-15.php` compiled | `main` | before this | now |
+  |---|---|---|---|
+  | held here (PHP 8.5.14: 17,012 KiB) | 1,272 KiB (7.5%) | 1,308 KiB (7.7%) | 1,216 KiB (7.1%) |
+  | as CI counts (PHP 8.5.13: 24,716 KiB, limit 2,471 KiB) | 2,444 KiB (measured there: 2,450) | 2,512 KiB (measured there: 2,520) | 2,420 KiB |
+
+  "As CI counts" is counted here as CI does: the size of each mapping
+  the program can run, and what it holds of the others. A loop of
+  4,000 texts given to `eval` once each holds 1,204 KiB (`main`:
+  1,248 KiB); one of 60,000 texts, more than `eval` keeps code for,
+  1,220 to 1,476 KiB by what the texts are (`main`: 1,252 to 1,396
+  KiB): there the lists of the kept code grow past 64 KiB, and the
+  blocks they leave stay in the heap's lists, as on `main`.
+- **The compiled `script-epic-12-include.php` holds 40 KiB less**:
+  1,872 KiB against 1,912 KiB on `main` (PHP 8.5.14: 17,120 KiB); in
+  CI, before the change above, 1,972 KiB against 2,000 KiB (PHP
+  8.5.13: 24,828 KiB, 7.9%).
+  An earlier text of this record said 64 KiB more (1,788 against
+  1,720 KiB): those were runs in which the program did not find the
+  files it includes (it was started without `--root`), so they
+  measured the message of a failed `include`, not the script. With
+  PHP 8.5.14 that script is over its limit of 10% here on `main` too
+  (11.2%; 10.9% with this improvement), and below it in CI, where PHP
+  holds 7,700 KiB more.
 - The header's byte `key_marks` now has a table's two marks in its
   low bits and, for a list, the room PHP has for it (story 3's) in
   the six bits above them, where story 3 had it from the second bit.

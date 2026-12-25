@@ -877,11 +877,12 @@ fn keep_eval_program() {
     assert_eq!(String::from_utf8_lossy(&run_output.stdout), "ok");
     assert!(
         // 1,976 KiB after epic 18, story 4: the piece for `eval` is
-        // 1,492 KiB of it. Improvement 18.3 adds 38 KiB (2,014 KiB in
+        // 1,492 KiB of it. Improvement 18.3 adds 39 KiB (2,015 KiB in
         // all): the searches of a large table, the removal of a string
-        // key, and a string's block counted with no second count, which
-        // the build copies into more of the front end's code. The
-        // writing of a string key is a function of its own here
+        // key, a string's block counted with no second count, which the
+        // build copies into more of the front end's code, and the small
+        // pieces cut from freed blocks (`take_new_block`). The writing
+        // of a string key is a function of its own here
         // (`ArrayValue::write_own_text`): in each step that writes an
         // element it was 19 KiB more.
         program_size < 2_030 * 1024,

@@ -144,8 +144,16 @@ use text_heap::TextBlock;
 struct HeapAllocator;
 
 /// The memory asked from the program's heap at a time for small pieces,
-/// with the block's header.
+/// when it has no freed block for them.
 const PIECE_SIZE: usize = 16 * 1024;
+
+/// The smallest freed block of the heap that small pieces are cut from:
+/// room for the largest small piece, with what the block's start may
+/// lose to be on 16 bytes.
+const SMALLEST_REUSED_SIZE: u64 = 1024;
+
+/// The largest: a larger block is left for what asks for its size.
+const LARGEST_REUSED_SIZE: u64 = 64 * 1024;
 
 /// The lists of small pieces, made when they are first asked for.
 #[inline(always)]
@@ -187,13 +195,35 @@ fn take_heap_piece(byte_count: usize) -> *mut u8 {
     }
 }
 
-/// A small piece when the lists have none: cut from a block of the heap.
+/// A small piece when the lists have none: cut from a block the heap has
+/// free, of whatever size from [`SMALLEST_REUSED_SIZE`] to
+/// [`LARGEST_REUSED_SIZE`], and from a new block of [`PIECE_SIZE`] bytes
+/// only when it has none ([`text_heap::take_piece_block`]). What a list
+/// of the interpreter grew out of (the texts `eval` keeps, the steps of a
+/// function) is such a block: nothing asks for its size again, so it
+/// would stay in the heap's list, held and unused, while new memory was
+/// asked for small pieces.
 #[cold]
 fn take_new_block(small_blocks: &mut SmallBlocks, byte_count: usize) -> *mut u8 {
-    let piece_size = PIECE_SIZE - text_heap::TEXT_HEADER_SIZE as usize - 8;
-    let piece_start = take_heap_piece(piece_size);
-    // Safety: the piece was just given, on 16 bytes, and is never freed.
-    unsafe { small_blocks.add_piece(piece_start, piece_size) };
+    // Safety: the program's only heap state, and sizes of its lists.
+    let (piece_block, block_size) = unsafe {
+        text_heap::take_piece_block(
+            value_cells::find_heap_state(),
+            SMALLEST_REUSED_SIZE,
+            LARGEST_REUSED_SIZE,
+            PIECE_SIZE as u64,
+        )
+    };
+    if piece_block.is_null() {
+        eval_glue::report_memory_failure();
+    }
+    // A block starts on 8 bytes and a piece on 16; the sizes of small
+    // pieces are whole numbers of 16 bytes.
+    let piece_start = (piece_block as usize).next_multiple_of(16);
+    let piece_end = (piece_block as usize + block_size as usize) / 16 * 16;
+    // Safety: the block was just given, to nobody else, and is never
+    // freed; the piece is inside it, on 16 bytes.
+    unsafe { small_blocks.add_piece(piece_start as *mut u8, piece_end - piece_start) };
     small_blocks.take_block(byte_count)
 }
 
