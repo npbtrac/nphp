@@ -201,6 +201,9 @@ strings with the same bytes.
 made when a short key is read. For a key read twice, the string is kept
 and given again (16 at most, see "What nphp keeps" in the overview): the
 usual loop over rows with the same few keys makes no string for each row.
+Each is kept at the place its key has in its table, not by a hash of the
+key: by a hash, two keys of one row could share a place, and each then
+took the other's on every row.
 
 ### Why the index starts at one element
 

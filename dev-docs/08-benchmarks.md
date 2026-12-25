@@ -98,7 +98,8 @@ row, and those of the three parts of each of stories 4 and 5, wait for
 a run on the i5-10400. Improvement 18.3 (#242, see its section below)
 was measured there before stories 3 and 4 were merged: the script took
 1,008 ms interpreted (42.7% of PHP's 2,357 ms in that run of ten
-rounds) and 438 ms compiled (18.6%). The nearest of the others is `include` compiled, at 9.8%
+rounds) and 438 ms compiled (18.6%). With its second round and story 5 merged it takes
+1,228 ms (41.6% of PHP's 2,952 ms in a slower run) and 574 ms (19.4%). The nearest of the others is `include` compiled, at 9.8%
 of PHP's memory against 10%; in CI's image PHP holds more (about 24,700
 KiB), so there every limit has more room. Measured by
 `php_comparison_test` (3 rounds) after story 2 of epic 18; the last two
@@ -2021,6 +2022,96 @@ and removed: each call of nphp's own functions looked at its values one
 by one for an array before anything else (`error_reporting` 10% slower),
 and reading a character saved registers that only an element needs
 (`string-forms` 13% slower compiled, now 5%).
+
+**The second round** (Dec 25, 2026, with story 2 of epic 19 merged):
+`main` as it is now (`77f85496`) against this improvement, 10 rounds in
+turn, the middle run, nothing else running. **Every large part takes less
+time than PHP in both modes, and every table of strings holds less.**
+Time (% of PHP's), then the array's own memory (% of PHP's own); bold
+misses a goal (50% and 25% of PHP's time, 100% of its memory).
+
+| Part | PHP | Interpreter, `main` | Interpreter, now | Compiled, `main` | Compiled, now |
+|---|---|---|---|---|---|
+| `key-checks-10000.php` | 410 ms, 1,456 KiB | 665 ms (162.2%), 3,600 KiB (247%) | 304 ms (**74.1%**), 1,240 KiB (85%) | 445 ms (108.5%), 3,344 KiB (230%) | 256 ms (**62.5%**), 1,036 KiB (71%) |
+| `key-checks-100000.php` | 743 ms, 9,074 KiB | 1,204 ms (162.1%), 23,952 KiB (264%) | 587 ms (**79.0%**), 6,616 KiB (73%) | 959 ms (129.1%), 21,282 KiB (235%) | 576 ms (**77.6%**), 7,884 KiB (87%) |
+| `list-items.php` | 162 ms, 17,162 KiB | 103 ms (63.4%), 16,152 KiB (94%) | 104 ms (**64.4%**), 16,088 KiB (94%) | 44.5 ms (27.5%), 16,824 KiB (98%) | 45.5 ms (**28.1%**), 15,832 KiB (92%) |
+| `nested-arrays-10000.php` | 570 ms, 14,370 KiB | 411 ms (72.2%), 11,160 KiB (78%) | 395 ms (**69.3%**), 11,224 KiB (78%) | 306 ms (53.7%), 10,744 KiB (75%) | 285 ms (**50.0%**), 11,128 KiB (77%) |
+| `nested-arrays-100000.php` | 716 ms, 88,394 KiB | 538 ms (75.2%), 58,392 KiB (66%) | 511 ms (**71.4%**), 58,456 KiB (66%) | 502 ms (70.1%), 93,908 KiB (106%) | 486 ms (**67.9%**), 61,866 KiB (70%) |
+| `number-keys-10000.php` | 174 ms, 1,032 KiB | 128 ms (73.5%), 1,176 KiB (114%) | 113 ms (**64.8%**), 1,240 KiB (**120%**) | 68.0 ms (39.0%), 1,188 KiB (115%) | 69.2 ms (**39.7%**), 680 KiB (66%) |
+| `number-keys-100000.php` | 339 ms, 7,034 KiB | 290 ms (85.6%), 4,888 KiB (69%) | 268 ms (**79.1%**), 5,080 KiB (72%) | 186 ms (55.0%), 5,512 KiB (78%) | 185 ms (**54.4%**), 4,428 KiB (63%) |
+| `text-keys-10000.php` | 363 ms, 1,426 KiB | 187 ms (51.7%), 2,072 KiB (145%) | 157 ms (43.4%), 1,240 KiB (87%) | 114 ms (31.3%), 2,188 KiB (153%) | 85.5 ms (23.6%), 992 KiB (70%) |
+| `text-keys-100000.php` | 508 ms, 11,236 KiB | 472 ms (92.9%), 14,360 KiB (128%) | 318 ms (**62.6%**), 6,488 KiB (58%) | 282 ms (55.5%), 14,948 KiB (133%) | 246 ms (**48.4%**), 7,552 KiB (67%) |
+
+- **What changed since the table before it:**
+  - a string key of up to 7 bytes is kept in the table itself, with no
+    string of its own (`06-memory-design.md`, "Short keys are in the
+    table itself"), so a search compares one number;
+  - the last string key a table was found not to have is kept, so
+    `isset`, `empty` and `??` of the same key search once;
+  - a compiled program changes, writes and takes out one element with one
+    call, and compares an element with a text joined for the comparison
+    where it is;
+  - both modes take fewer jumps: the compiler of nphp copies the short
+    ends of code into the code before them (`-tail-dup-*` in
+    `.cargo/config.toml`), and orders blocks by the jumps they save
+    (`-enable-ext-tsp-block-placement`, for the runtime too).
+- **The time goals are still missed** by 8 of 9 parts in each mode; only
+  `text-keys-10000.php` is below them (43.4% and 23.6%). The likely
+  reason is that with this many keys nphp and PHP both wait for the
+  machine's memory, which neither can shorten by running less code; the
+  waits themselves were not measured.
+- **`number-keys-10000.php` interpreted is as good as equal to PHP in
+  memory.** This run shows 120%, two runs before it on nearly the same
+  build 92% and 98%: PHP's peak moves by 100 to 300 KiB from run to run.
+  In 25 runs of each the middle is 1,240 KiB against PHP's 1,244. Of
+  nphp's, 668 KiB are what such a loop needs above an empty script with
+  any number of keys, its code mostly: a table of 10,000 keys against one of 100 takes 572 KiB,
+  PHP's 1,100. The whole program holds 2,988 KiB, PHP 18,072.
+
+The small parts, the same way with 7 rounds (the peak, not the array's
+own):
+
+| Part | PHP | Interpreter, `main` | Interpreter, now | Compiled, `main` | Compiled, now |
+|---|---|---|---|---|---|
+| `array-copies.php` | 253 ms, 17,004 KiB | 94.8 ms (37.5%), 2,560 KiB | 94.5 ms (37.4%), 2,364 KiB | 49.6 ms (19.6%), 288 KiB | 49.2 ms (19.4%), 288 KiB |
+| `array-literals.php` | 425 ms, 16,972 KiB | 158 ms (37.2%), 2,548 KiB | 143 ms (33.7%), 2,288 KiB | 53.9 ms (12.7%), 228 KiB | 49.3 ms (11.6%), 224 KiB |
+| `array-pointers.php` | 307 ms, 17,008 KiB | 119 ms (38.7%), 2,548 KiB | 104 ms (33.9%), 2,416 KiB | 38.6 ms (12.6%), 224 KiB | 41.0 ms (13.4%), 224 KiB |
+| `array-spreads.php` | 430 ms, 16,940 KiB | 144 ms (33.5%), 2,428 KiB | 138 ms (32.1%), 2,168 KiB | 47.4 ms (11.0%), 204 KiB | 47.7 ms (11.1%), 200 KiB |
+| `arrays-apart.php` | 513 ms, 17,032 KiB | 173 ms (33.7%), 2,700 KiB | 162 ms (31.6%), 2,500 KiB | 68.6 ms (13.4%), 200 KiB | 60.3 ms (11.7%), 200 KiB |
+| `foreach-lists.php` | 46 ms, 16,936 KiB | 19.9 ms (43.0%), 2,420 KiB | 19.2 ms (41.5%), 2,224 KiB | 11.9 ms (25.6%), 288 KiB | 11.6 ms (**25.1%**), 260 KiB |
+| `foreach-tables.php` | 239 ms, 16,980 KiB | 100 ms (41.9%), 2,608 KiB | 90.0 ms (37.6%), 2,348 KiB | 48.6 ms (20.3%), 188 KiB | 53.4 ms (22.3%), 216 KiB |
+| `item-counts.php` | 148 ms, 17,012 KiB | 62.5 ms (42.3%), 2,484 KiB | 58.5 ms (39.6%), 2,160 KiB | 22.3 ms (15.1%), 336 KiB | 22.5 ms (15.2%), 364 KiB |
+| `key-checks.php` | 215 ms, 17,028 KiB | 106 ms (49.3%), 2,544 KiB | 99.5 ms (46.3%), 2,284 KiB | 41.1 ms (19.1%), 216 KiB | 36.6 ms (17.0%), 216 KiB |
+| `list-items.php` | 326 ms, 17,012 KiB | 72.2 ms (22.2%), 2,412 KiB | 68.1 ms (20.9%), 2,088 KiB | 36.3 ms (11.1%), 276 KiB | 35.7 ms (11.0%), 252 KiB |
+| `nested-arrays.php` | 349 ms, 16,992 KiB | 150 ms (42.8%), 2,492 KiB | 143 ms (40.9%), 2,424 KiB | 65.8 ms (18.9%), 224 KiB | 72.3 ms (20.7%), 228 KiB |
+| `rest-arguments.php` | 440 ms, 16,992 KiB | 137 ms (31.2%), 2,760 KiB | 128 ms (29.1%), 2,564 KiB | 55.5 ms (12.6%), 424 KiB | 53.4 ms (12.1%), 420 KiB |
+| `table-labels.php` | 284 ms, 16,992 KiB | 121 ms (42.5%), 2,672 KiB | 105 ms (37.0%), 2,344 KiB | 49.0 ms (17.3%), 284 KiB | 44.7 ms (15.7%), 216 KiB |
+| `text-offsets.php` | 376 ms, 17,008 KiB | 161 ms (42.8%), 2,608 KiB | 152 ms (40.3%), 2,348 KiB | 71.4 ms (19.0%), 212 KiB | 70.3 ms (18.7%), 212 KiB |
+| `script-epic-18.php` | 2,952 ms, 17,012 KiB | 1,287 ms (43.6%), 2,964 KiB | 1,228 ms (41.6%), 2,696 KiB | 607 ms (20.6%), 560 KiB | 574 ms (19.4%), 532 KiB |
+
+- Compiled, `foreach-tables.php` and `nested-arrays.php` take about 10%
+  longer than on `main` (22.3% and 20.7% of PHP's time, below the goal
+  of 25%), and `array-pointers.php` 6% (13.4%): a `foreach` has to give
+  a short key a string, and a write on the way to an element packs it. `foreach-lists.php`, 12 ms a run, is at
+  the edge of its goal as on `main`.
+- **Two losses of this improvement that the parts did not show at first**
+  came from places picked by too little of a key. The strings kept for
+  `foreach` had 16 places by a hash, and `id`, `age` and `role` shared
+  one, so each was made again on every row: `foreach-tables.php` took 75
+  ms compiled where `main` takes 43. They are now kept by the key's place
+  in its array. The freed arrays of one element were kept by a short
+  key's length and one bit of its first letter: `nested-arrays.php` with
+  the key `c` for `b` took 97 ms where `main` takes 59, and takes 64 with
+  the place worked out of the whole key. Each has a test
+  (`gives_each_row_the_same_strings`,
+  `spreads_short_keys_over_kept_places`).
+- `script-epic-18.php` missed its limits in CI once more before this, on
+  an AMD EPYC 9V45 (51.1% interpreted, 25.9% compiled). Here it takes 4%
+  to 7% less time than that build in both modes. In CI on an EPYC 9V74 it
+  is at 39.2% and 20.0%; no run was on a 9V45 since.
+- **What it costs:** a compiled program with `eval` is 38 KiB larger than
+  on `main` (1,809 against 1,771 KiB); one without is as large as before
+  (233.8 KiB).
 
 ### Epic 19: functions (`comparison/parts-epic-19/`)
 
