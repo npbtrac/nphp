@@ -15907,7 +15907,7 @@ fn raise_integer(left_number: i64, right_number: i64) -> Option<i64> {
 
 /// `left <operator> right` on two strings: at once when it asks whether
 /// they are equal and one is a word. `ARE_PACKED` is for the loop of
-/// numbers ([`TextValue::is_same_packed`]).
+/// numbers ([`TextValue::is_same_text`]).
 #[inline(always)]
 fn compare_text_values<const ARE_PACKED: bool>(
     comparison_operator: ComparisonOperator,
@@ -15926,7 +15926,7 @@ fn compare_text_values<const ARE_PACKED: bool>(
     {
         // The same bytes are equal, numbers or not.
         let is_same = if ARE_PACKED {
-            left_text.is_same_packed(right_text)
+            left_text.is_same_text(right_text)
         } else {
             left_text.is_same_text(right_text)
         };

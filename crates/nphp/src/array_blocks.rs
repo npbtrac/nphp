@@ -349,6 +349,94 @@ fn read_text_word(key_bytes: &[u8]) -> u64 {
     key_word ^ (key_length as u64) << 56
 }
 
+/// A string key a table is searched for: its bytes, or a string the
+/// caller holds ([`HeldKey`]), of which less is read.
+pub trait SearchedKey: Copy {
+    /// [`read_text_word`] of the key.
+    fn read_word(self) -> u64;
+    /// [`hash_array_key`] of the key.
+    fn hash_key(self, hash_seed: (u64, u64)) -> u32;
+    /// Whether the string of a table's key has the same bytes.
+    fn is_held_key(self, held_text: &KeyText) -> bool;
+}
+
+impl SearchedKey for &[u8] {
+    #[inline(always)]
+    fn read_word(self) -> u64 {
+        read_text_word(self)
+    }
+
+    #[inline(always)]
+    fn hash_key(self, hash_seed: (u64, u64)) -> u32 {
+        hash_array_key(hash_seed, ArrayKey::TextKey(self))
+    }
+
+    #[inline(always)]
+    fn is_held_key(self, held_text: &KeyText) -> bool {
+        let held_bytes = held_text.find_bytes();
+        core::ptr::eq(held_bytes, self) || is_same_bytes(held_bytes, self)
+    }
+}
+
+/// A string of interpreter mode, no whole number and of 16 bytes at
+/// most, looked for as a key: its hash and [`read_text_word`] are worked
+/// out of the two words its block has it in, and it is compared with a
+/// table's keys as they are, so nothing waits for a string just made to
+/// be in memory whole.
+#[cfg(not(nphp_runtime))]
+#[derive(Clone, Copy)]
+pub struct HeldKey<'text> {
+    key_text: &'text KeyText,
+    packed_bytes: u128,
+    key_length: usize,
+}
+
+#[cfg(not(nphp_runtime))]
+impl<'text> HeldKey<'text> {
+    /// `None` for a longer string, and for one that starts as a whole
+    /// number does.
+    #[inline(always)]
+    pub fn create_key(key_text: &'text KeyText) -> Option<HeldKey<'text>> {
+        let (packed_bytes, key_length) = key_text.read_packed()?;
+        (packed_bytes as u8 > b'9').then_some(HeldKey {
+            key_text,
+            packed_bytes,
+            key_length,
+        })
+    }
+}
+
+#[cfg(not(nphp_runtime))]
+impl SearchedKey for HeldKey<'_> {
+    #[inline(always)]
+    fn read_word(self) -> u64 {
+        let read_from =
+            |byte_offset: usize| (self.packed_bytes >> ((8 * byte_offset) & 127)) as u64;
+        let key_word = if self.key_length >= 8 {
+            read_from(self.key_length - 8)
+        } else if self.key_length >= 4 {
+            u64::from(self.packed_bytes as u32) << 32 | read_from(self.key_length - 4)
+        } else {
+            // One byte at least ([`HeldKey::create_key`]).
+            (self.packed_bytes as u64 & 0xFF) << 16
+                | (read_from(self.key_length / 2) & 0xFF) << 8
+                | read_from(self.key_length - 1)
+        };
+        key_word ^ (self.key_length as u64) << 56
+    }
+
+    #[inline(always)]
+    fn hash_key(self, hash_seed: (u64, u64)) -> u32 {
+        let packed_hash = NameHasher::hash_packed(hash_seed, self.packed_bytes, self.key_length);
+        (packed_hash >> 32) as u32 | TEXT_KEY_FLAG
+    }
+
+    #[inline(always)]
+    fn is_held_key(self, held_text: &KeyText) -> bool {
+        held_text.is_same_text(self.key_text)
+    }
+}
+
 /// The hash of a key, with [`TEXT_KEY_FLAG`] when it is a string.
 #[inline(always)]
 pub fn hash_array_key(hash_seed: (u64, u64), array_key: ArrayKey<'_>) -> u32 {
@@ -822,6 +910,18 @@ impl<'array> ArrayView<'array> {
             return None;
         }
         self.find_quick_text(key_bytes)
+            .map(|place_index| self.read_found_place(place_index))
+    }
+
+    /// [`Self::find_text_quickly`] for a string of interpreter mode.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    pub fn find_held_text(self, held_key: HeldKey<'_>) -> Option<&'array ItemValue> {
+        let array_header = self.find_header();
+        if array_header.block_form == LIST_FORM || array_header.element_count == 0 {
+            return None;
+        }
+        self.find_quick_text(held_key)
             .map(|place_index| self.read_found_place(place_index))
     }
 
@@ -1356,7 +1456,7 @@ impl<'array> ArrayView<'array> {
     /// looked for in a table of whole-number keys, and a key found at
     /// the place it was last found at is not hashed.
     #[inline(always)]
-    fn find_quick_text(self, key_bytes: &[u8]) -> Option<usize> {
+    fn find_quick_text(self, key_bytes: impl SearchedKey) -> Option<usize> {
         if self.find_header().key_marks & NUMBER_KEYS_MARK != 0 {
             return None;
         }
@@ -1376,7 +1476,7 @@ impl<'array> ArrayView<'array> {
     /// [`Self::find_text_place`] by the key's hash, when no place is
     /// known for it.
     #[inline(always)]
-    fn find_hashed_text(self, key_bytes: &[u8]) -> Option<usize> {
+    fn find_hashed_text(self, key_bytes: impl SearchedKey) -> Option<usize> {
         self.search_hashed_text(key_bytes).ok()
     }
 
@@ -1384,7 +1484,7 @@ impl<'array> ArrayView<'array> {
     /// nothing knows of the key: at the place it was last found at, with
     /// no hash, or by its hash.
     #[inline(always)]
-    fn search_text_place(self, key_bytes: &[u8]) -> Result<usize, MissedKey> {
+    fn search_text_place(self, key_bytes: impl SearchedKey) -> Result<usize, MissedKey> {
         if self.uses_text_hints() {
             let hinted_place = self.find_text_hint(key_bytes).load(Ordering::Relaxed) as usize;
             if self.has_text_key(hinted_place, key_bytes) {
@@ -1398,18 +1498,17 @@ impl<'array> ArrayView<'array> {
     /// all tables were last found: where those of the large ones were,
     /// for a large table, then by its hash.
     #[inline(never)]
-    fn search_hashed_text(self, key_bytes: &[u8]) -> Result<usize, MissedKey> {
+    fn search_hashed_text(self, key_bytes: impl SearchedKey) -> Result<usize, MissedKey> {
         if !self.uses_text_hints() {
-            let recent_place = self.read_recent_place(read_text_word(key_bytes));
+            let recent_place = self.read_recent_place(key_bytes.read_word());
             if self.has_text_key(recent_place, key_bytes) {
                 return Ok(recent_place);
             }
         }
-        let key_hash = hash_array_key(self.find_seed(), ArrayKey::TextKey(key_bytes));
+        let key_hash = key_bytes.hash_key(self.find_seed());
         let (index_position, found_place) = self.walk_index(key_hash, |key_place| {
             // Safety: the place of a string key, by its hash.
-            let held_bytes = unsafe { (*(key_place as *const KeyText)).find_bytes() };
-            core::ptr::eq(held_bytes, key_bytes) || is_same_bytes(held_bytes, key_bytes)
+            key_bytes.is_held_key(unsafe { &*(key_place as *const KeyText) })
         });
         match found_place {
             Some(place_index) => {
@@ -1447,24 +1546,23 @@ impl<'array> ArrayView<'array> {
     /// its length and the table's address. A place is used only where
     /// the table has a key with the same bytes ([`Self::has_text_key`]).
     #[inline(always)]
-    fn find_text_hint(self, key_bytes: &[u8]) -> &'static AtomicU16 {
+    fn find_text_hint(self, key_bytes: impl SearchedKey) -> &'static AtomicU16 {
         let number_hints = find_number_hints();
         let block_number = self.header_address.as_ptr() as u64 >> 4;
         let hint_bits = number_hints.len().trailing_zeros();
-        let mixed_word =
-            (read_text_word(key_bytes) ^ block_number).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mixed_word = (key_bytes.read_word() ^ block_number).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         &number_hints[(mixed_word >> (64 - hint_bits)) as usize]
     }
 
     /// Keeps the place a string key of this table was found at, by its
     /// bytes: among those of all tables, or of the large ones.
     #[inline(always)]
-    fn write_text_hint(self, key_bytes: &[u8], place_index: usize) {
+    fn write_text_hint(self, key_bytes: impl SearchedKey, place_index: usize) {
         if self.uses_text_hints() {
             self.find_text_hint(key_bytes)
                 .store(place_index as u16, Ordering::Relaxed);
         } else {
-            self.write_recent_place(read_text_word(key_bytes), place_index);
+            self.write_recent_place(key_bytes.read_word(), place_index);
         }
     }
 
@@ -1517,7 +1615,7 @@ impl<'array> ArrayView<'array> {
     /// Whether a place of this table has a string of these bytes as its
     /// key, and a value.
     #[inline(always)]
-    fn has_text_key(self, place_index: usize, key_bytes: &[u8]) -> bool {
+    fn has_text_key(self, place_index: usize, key_bytes: impl SearchedKey) -> bool {
         // Safety: a place below the count of those used has its key, its
         // hash and its value; the flag says the key is a string.
         // In a table of string keys only, the row of hashes is not read
@@ -1528,11 +1626,8 @@ impl<'array> ArrayView<'array> {
                 (array_header.key_marks & TEXT_KEYS_MARK != 0
                     || *self.find_hashes().add(place_index) & TEXT_KEY_FLAG != 0)
                     && !(*self.find_items().add(place_index)).is_unset()
-                    && {
-                        let held_bytes =
-                            (*(self.find_keys().add(place_index) as *const KeyText)).find_bytes();
-                        core::ptr::eq(held_bytes, key_bytes) || is_same_bytes(held_bytes, key_bytes)
-                    }
+                    && key_bytes
+                        .is_held_key(&*(self.find_keys().add(place_index) as *const KeyText))
             }
     }
 
@@ -2474,7 +2569,7 @@ impl ArrayValue {
     #[inline(always)]
     pub fn search_own_text(
         &mut self,
-        key_bytes: &[u8],
+        key_bytes: impl SearchedKey,
     ) -> Option<Result<NonNull<ItemValue>, MissedKey>> {
         // Safety: the header of the array, and a place the search gave.
         unsafe {
@@ -2487,6 +2582,15 @@ impl ArrayValue {
                 NonNull::new_unchecked(array_view.find_items().add(place_index))
             }))
         }
+    }
+
+    /// Whether there is a place past those used: a new element makes the
+    /// array no larger.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn has_free_place(&self) -> bool {
+        let array_header = self.find_view().find_header();
+        array_header.used_count < array_header.room_count
     }
 
     /// Adds the element of a string key [`Self::search_own_text`] did not
@@ -3396,7 +3500,7 @@ impl ArrayValue {
     /// walked once, which [`Self::remove_item`] after its search does
     /// twice. `false`, with nothing done, for any other array.
     #[inline(never)]
-    pub fn remove_text_item(&mut self, key_bytes: &[u8]) -> bool {
+    pub fn remove_text_item(&mut self, key_bytes: impl SearchedKey) -> bool {
         // Safety: as [`Self::store_number_item`]; a place the index has
         // has its key, a string's by its hash.
         unsafe {
@@ -3410,10 +3514,9 @@ impl ArrayValue {
                 return true;
             }
             let array_view = self.find_view();
-            let key_hash = hash_array_key(find_hash_seed(), ArrayKey::TextKey(key_bytes));
+            let key_hash = key_bytes.hash_key(find_hash_seed());
             let (index_position, found_place) = array_view.walk_index(key_hash, |key_place| {
-                let held_bytes = (*(key_place as *const KeyText)).find_bytes();
-                core::ptr::eq(held_bytes, key_bytes) || is_same_bytes(held_bytes, key_bytes)
+                key_bytes.is_held_key(&*(key_place as *const KeyText))
             });
             let Some(place_index) = found_place else {
                 return true;
@@ -4636,7 +4739,7 @@ mod tests {
                                 array_value.remove_number_item(*key_number)
                             }
                             ModelKey::TextBytes(key_bytes) => {
-                                array_value.remove_text_item(key_bytes)
+                                array_value.remove_text_item(&key_bytes[..])
                             }
                         };
                         if !is_removed {
@@ -4690,6 +4793,52 @@ mod tests {
         assert!(most_places > super::MOST_HINTED_PLACES as usize);
         release_kept_blocks();
         assert_eq!(count_thread_bytes(), bytes_before);
+    }
+
+    /// A string looked for as the interpreter holds it is hashed, and kept
+    /// a place for, as by its bytes, and found in the same tables.
+    #[test]
+    fn finds_held_strings_like_their_bytes() {
+        use super::{HeldKey, SearchedKey, ValueView, find_hash_seed};
+        let hash_seed = find_hash_seed();
+        let mut array_value = ArrayValue::create_empty();
+        let mut held_count = 0;
+        for text_length in 0..20 {
+            for last_byte in [b'a', b'0', 0, 0xFF] {
+                let mut key_bytes = vec![b'k'; text_length];
+                if let Some(changed_byte) = key_bytes.last_mut() {
+                    *changed_byte = last_byte;
+                }
+                let key_text = create_text_key(&key_bytes).expect("room");
+                let Some(held_key) = HeldKey::create_key(&key_text) else {
+                    let starts_low = key_bytes
+                        .first()
+                        .is_none_or(|first_byte| *first_byte <= b'9');
+                    assert!(text_length > 16 || starts_low);
+                    continue;
+                };
+                held_count += 1;
+                let shown_key = &key_bytes[..];
+                assert_eq!(held_key.hash_key(hash_seed), shown_key.hash_key(hash_seed));
+                assert_eq!(held_key.read_word(), shown_key.read_word());
+                assert!(array_value.find_view().find_held_text(held_key).is_none());
+                array_value
+                    .set_item(
+                        ArrayKey::TextKey(shown_key),
+                        || create_text_key(shown_key),
+                        create_text_item(shown_key),
+                    )
+                    .expect("room");
+                let found_item = array_value.find_view().find_held_text(held_key);
+                let ValueView::TextBytes(found_bytes) = found_item.expect("found").view_value()
+                else {
+                    panic!("a string was written");
+                };
+                assert_eq!(found_bytes, shown_key);
+            }
+        }
+        assert!(held_count > 40);
+        assert_eq!(array_value.find_view().count_elements(), held_count);
     }
 
     /// Epic 18's rule for large arrays: nothing nphp keeps of the places

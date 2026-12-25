@@ -168,7 +168,7 @@ impl ItemValue {
                 text_heap::find_text_bytes(text_block),
                 most_length,
             );
-            (*text_block).text_length = fill_bytes(text_bytes).min(most_length) as u64;
+            (*text_block).text_length = fill_bytes(text_bytes).min(most_length) as u32;
             Some(ItemValue(KeyText(text_block).into_cell()))
         }
     }
@@ -251,7 +251,7 @@ pub unsafe fn own_text(value_cell: *mut ValueCell, needed_length: u64) -> *mut T
     // larger of the two lengths, so every byte written is inside it.
     unsafe {
         let text_block = (*value_cell).cell_payload as *mut TextBlock;
-        let text_length = (*text_block).text_length;
+        let text_length = u64::from((*text_block).text_length);
         let is_alone = (*text_block).reference_count == 1;
         if is_alone && needed_length <= text_length {
             return text_block;

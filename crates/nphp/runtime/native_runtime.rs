@@ -157,7 +157,7 @@ pub unsafe extern "C" fn nphp_replace_text(
     unsafe {
         let old_block = (*element_cell).cell_payload as *mut TextBlock;
         if (*new_block).reference_count == 2 && (*old_block).reference_count == 1 {
-            let new_length = (*new_block).text_length;
+            let new_length = u64::from((*new_block).text_length);
             if text_heap::resize_kept_text(find_heap_state(), old_block, new_length) {
                 runtime_support::copy_text_part(
                     text_heap::find_text_bytes(old_block),
@@ -298,7 +298,7 @@ pub unsafe extern "C" fn nphp_compute_arithmetic(
                 right_bytes,
                 result_bytes,
             );
-            (*text_block).text_length = result_length as u64;
+            (*text_block).text_length = result_length as u32;
             release_value(target_cell);
             (*target_cell) = ValueCell {
                 cell_payload: text_block as u64,
@@ -421,7 +421,7 @@ pub unsafe extern "C" fn nphp_step_value(
                     text_bytes.len() + 1,
                 );
                 let next_length = value_rules::increment_text(text_bytes, next_bytes);
-                (*text_block).text_length = next_length as u64;
+                (*text_block).text_length = next_length as u32;
                 release_value(variable_cell);
                 (*variable_cell) = ValueCell {
                     cell_payload: text_block as u64,
@@ -699,7 +699,7 @@ pub unsafe extern "C" fn nphp_read_offset(
         // the container, lets go of its value.
         unsafe {
             let text_block = (*container_cell).cell_payload as *mut TextBlock;
-            let text_length = (*text_block).text_length;
+            let text_length = u64::from((*text_block).text_length);
             let offset_value = (*key_cell).cell_payload;
             let byte_offset = if (offset_value as i64) < 0 {
                 offset_value.wrapping_add(text_length)
@@ -2372,7 +2372,7 @@ pub unsafe extern "C" fn nphp_write_offset(
             let source_block = (*source_cell).cell_payload as *mut TextBlock;
             let byte_offset = (*key_cell).cell_payload;
             if (*text_block).reference_count == 1
-                && byte_offset < (*text_block).text_length
+                && byte_offset < u64::from((*text_block).text_length)
                 && (*source_block).text_length == 1
             {
                 *text_heap::find_text_bytes(text_block).add(byte_offset as usize) =
@@ -2521,7 +2521,7 @@ unsafe fn join_short_number(
             return false;
         }
         let part_block = (*text_cell).cell_payload as *mut TextBlock;
-        let part_length = (*part_block).text_length;
+        let part_length = u64::from((*part_block).text_length);
         let (digit_bytes, digit_count) = value_rules::pack_short_number(short_number as u32);
         let text_block = text_heap::reuse_text(
             find_heap_state(),
@@ -2719,7 +2719,7 @@ unsafe fn join_number_slowly(
                 held_block = text_block;
                 // One digit in place of another, as names made in a loop
                 // often end with: nothing but the bytes changes.
-                if right_number as u64 <= 9 && (*text_block).text_length == left_length + 1 {
+                if right_number as u64 <= 9 && u64::from((*text_block).text_length) == left_length + 1 {
                     let joined_bytes = text_heap::find_text_bytes(text_block);
                     runtime_support::copy_text_part(joined_bytes, left_bytes, left_length as usize);
                     *joined_bytes.add(left_length as usize) = b'0' + right_number as u8;
@@ -2736,7 +2736,7 @@ unsafe fn join_number_slowly(
             // As long as the string it holds alone: the bytes change,
             // and nothing else (most numbers of a loop have as many
             // digits as the one before).
-            let text_block = if !held_block.is_null() && (*held_block).text_length == joined_length
+            let text_block = if !held_block.is_null() && u64::from((*held_block).text_length) == joined_length
             {
                 held_block
             } else {

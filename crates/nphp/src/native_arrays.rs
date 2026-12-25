@@ -24,8 +24,8 @@ use crate::value_rules::{OffsetReadKind, PointerUse, StepDirection, find_text_ke
 /// [`CodeAssembler::emit_base_operation`].
 pub(super) const LOAD_WORD: &[u8] = &[0x48, 0x8B];
 const STORE_WORD: &[u8] = &[0x48, 0x89];
-const LOAD_HALF: &[u8] = &[0x8B];
-const COMPARE_HALF: &[u8] = &[0x3B];
+pub(super) const LOAD_HALF: &[u8] = &[0x8B];
+pub(super) const COMPARE_HALF: &[u8] = &[0x3B];
 /// With the operation in the register's place: `inc` 0, `cmp` 7.
 const STEP_WORD: &[u8] = &[0x48, 0xFF];
 const STEP_HALF: &[u8] = &[0xFF];
@@ -1440,7 +1440,7 @@ impl NativeCompiler<'_> {
             assembler.emit_jump_if(NOT_EQUAL_CONDITION, plain_label);
             assembler.emit_base_operation(LOAD_WORD, RDI_REGISTER, RDX_REGISTER, 0);
             assembler.emit_base_operation(
-                CONSTANT_WORD,
+                CONSTANT_HALF,
                 COMPARE_NUMBER,
                 RDI_REGISTER,
                 TEXT_SIZE_OFFSET as u8,

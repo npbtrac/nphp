@@ -7993,6 +7993,11 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     Some(ScriptValue::ArrayItems(array_value)) => {
                         array_value.find_view().count_elements() != 0
                     }
+                    // `empty` of an element that is not there.
+                    Some(ScriptValue::NullValue) => false,
+                    Some(ScriptValue::TextString(text_value)) => {
+                        !matches!(text_value.find_bytes(), b"" | b"0")
+                    }
                     _ => break,
                 };
                 go_to_either!(is_true, true_index, false_index)
@@ -8009,6 +8014,11 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     Some(&ScriptValue::IntegerNumber(condition_number)) => condition_number != 0,
                     Some(ScriptValue::ArrayItems(array_value)) => {
                         array_value.find_view().count_elements() != 0
+                    }
+                    // `empty` of an element that is not there.
+                    Some(ScriptValue::NullValue) => false,
+                    Some(ScriptValue::TextString(text_value)) => {
+                        !matches!(text_value.find_bytes(), b"" | b"0")
                     }
                     _ => break,
                 };

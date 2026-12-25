@@ -8,6 +8,8 @@ use super::{
     PartOperand, RunInstruction, ScriptValue, TextValue, compare_present_cells, pack_known_parts,
     view_value,
 };
+#[cfg(not(nphp_runtime))]
+use crate::array_blocks::HeldKey;
 use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, hash_array_key};
 use crate::array_items::{ItemValue, KeyText, create_text_key, find_hash_seed};
 #[cfg(not(nphp_runtime))]
@@ -1028,6 +1030,17 @@ pub(super) fn write_keyed_item(
     (stored_operand, is_moved): (StoredOperand, bool),
 ) -> bool {
     let stored_operand = stored_operand.find_operand();
+    #[cfg(not(nphp_runtime))]
+    if let (ValueOperand::SlotValue(key_slot), ValueOperand::SlotValue(stored_slot)) =
+        (key_operand, stored_operand)
+        && write_held_text(
+            slot_cells,
+            [container_slot, key_slot, stored_slot],
+            is_moved,
+        )
+    {
+        return true;
+    }
     // Apart from the write below: with the two in one function, the
     // value written was put together in memory first again.
     if is_moved
@@ -1047,6 +1060,82 @@ pub(super) fn write_keyed_item(
         (container_slot, key_operand),
         (stored_operand, is_moved),
     )
+}
+
+/// `$container[$key] = $stored` for a short string in a variable as the
+/// key, in a table nothing else uses: the table is searched once, whether
+/// it has the key or not. A temporary string takes the place of a short
+/// one, which waits in the temporary slot, as in [`swap_moved_text`].
+/// `false`, with nothing done, for anything else.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn write_held_text(
+    slot_cells: &mut [ScriptValue],
+    [container_slot, key_slot, stored_slot]: [u32; 3],
+    is_moved: bool,
+) -> bool {
+    let Ok([container_value, key_value, stored_value]) = slot_cells.get_disjoint_mut([
+        container_slot as usize,
+        key_slot as usize,
+        stored_slot as usize,
+    ]) else {
+        return false;
+    };
+    let (ScriptValue::ArrayItems(array_value), ScriptValue::TextString(key_text)) =
+        (container_value, &*key_value)
+    else {
+        return false;
+    };
+    let Some(held_key) = HeldKey::create_key(key_text) else {
+        return false;
+    };
+    if matches!(stored_value, ScriptValue::NoValue) {
+        return false;
+    }
+    let Some(found_item) = array_value.search_own_text(held_key) else {
+        return false;
+    };
+    let missed_key = match found_item {
+        Ok(item_address) => {
+            // Safety: the element of an array nothing else uses, borrowed
+            // here alone.
+            let held_item = unsafe { &mut *item_address.as_ptr() };
+            match (&*held_item, &*stored_value) {
+                (_, &ScriptValue::IntegerNumber(stored_number)) => {
+                    held_item.write_over(ScriptValue::IntegerNumber(stored_number));
+                }
+                (ScriptValue::TextString(held_text), ScriptValue::TextString(_))
+                    if is_moved && held_text.is_short_text() =>
+                {
+                    core::mem::swap(held_item, stored_value);
+                }
+                _ => held_item.write_over(take_stored_value(stored_value, is_moved)),
+            }
+            return true;
+        }
+        Err(missed_key) => missed_key,
+    };
+    // More room is the general way's to make: it may be past the memory
+    // limit, and the value is still the slot's then.
+    if !array_value.has_free_place() {
+        return false;
+    }
+    let new_item = take_stored_value(stored_value, is_moved);
+    // Safety: what the search just gave, of this array, with nothing of
+    // it changed since.
+    unsafe { array_value.add_missed_text(missed_key, key_text.clone(), new_item) }.is_ok()
+}
+
+/// The value a slot gives to an array: a temporary one is given away, and
+/// a whole number stays, as in [`release_moved`].
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn take_stored_value(stored_value: &mut ScriptValue, is_moved: bool) -> ScriptValue {
+    if is_moved && !matches!(stored_value, ScriptValue::IntegerNumber(_)) {
+        core::mem::take(stored_value)
+    } else {
+        stored_value.clone()
+    }
 }
 
 /// [`swap_moved_text`] for [`write_keyed_item`].
@@ -1232,6 +1321,12 @@ fn remove_keyed_text(
     else {
         return false;
     };
+    #[cfg(not(nphp_runtime))]
+    if let Some(held_key) = HeldKey::create_key(key_text)
+        && array_value.remove_text_item(held_key)
+    {
+        return true;
+    }
     match find_text_key(key_text.find_bytes()) {
         ArrayKey::TextKey(key_bytes) if array_value.remove_text_item(key_bytes) => true,
         array_key => array_value.remove_item(array_key).is_ok(),
@@ -1274,6 +1369,20 @@ fn read_slot_slowly(
     [target_slot, container_slot, key_slot]: [u32; 3],
     read_kind: OffsetReadKind,
 ) -> bool {
+    // A short string, as nearly every key is: by the string itself.
+    #[cfg(not(nphp_runtime))]
+    if let (Some(ScriptValue::ArrayItems(array_value)), Some(ScriptValue::TextString(key_text))) = (
+        slot_cells.get(container_slot as usize),
+        slot_cells.get(key_slot as usize),
+    ) && let Some(held_key) = HeldKey::create_key(key_text)
+    {
+        let found_item = array_value.find_view().find_held_text(held_key);
+        let Some(found_value) = give_found_item(found_item, read_kind) else {
+            return false;
+        };
+        write_found_item(slot_cells, target_slot, found_value);
+        return true;
+    }
     read_item_at(
         slot_cells,
         &[],

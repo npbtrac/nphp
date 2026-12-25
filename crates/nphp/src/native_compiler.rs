@@ -38,8 +38,8 @@ use crate::native_layout::{
     HEAP_STATE_SIZE, INCLUDE_TOP_FIELD, INTEGER_TAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD,
     NAMES_RUNTIME_ADDRESS, NULL_TAG, OUTPUT_LINK_FIELD, PENDING_FIELD, RETURN_CELL_FIELD,
     ROOT_BUFFER_SIZE, RUNTIME_ADDRESS, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE,
-    STATIC_COUNT, STORE_TAG, TEXT_HEADER_SIZE, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD,
-    TRUE_TAG, UNSET_TAG,
+    STATIC_COUNT, STORE_TAG, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET, TEXT_TAG, TIME_PENDING_FIELD,
+    TRACE_TABLE_FIELD, TRUE_TAG, UNSET_TAG,
 };
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
@@ -6704,9 +6704,19 @@ impl NativeCompiler<'_> {
         assembler.emit_base_operation(native_arrays::LOAD_WORD, RCX_REGISTER, RCX_REGISTER, 0);
         assembler.emit_register_operation(CMP_OPCODE, RAX_REGISTER, RCX_REGISTER);
         assembler.emit_jump_if(EQUAL_CONDITION, same_label);
-        // The length follows the count of the block's uses.
-        assembler.emit_base_operation(native_arrays::LOAD_WORD, RAX_REGISTER, RAX_REGISTER, 8);
-        assembler.emit_base_operation(native_arrays::COMPARE_WORD, RAX_REGISTER, RCX_REGISTER, 8);
+        const LENGTH_OFFSET: u8 = TEXT_LENGTH_OFFSET as u8;
+        assembler.emit_base_operation(
+            native_arrays::LOAD_HALF,
+            RAX_REGISTER,
+            RAX_REGISTER,
+            LENGTH_OFFSET,
+        );
+        assembler.emit_base_operation(
+            native_arrays::COMPARE_HALF,
+            RAX_REGISTER,
+            RCX_REGISTER,
+            LENGTH_OFFSET,
+        );
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
         assembler.emit_jump(general_label);
         Some(general_label)
@@ -8701,8 +8711,8 @@ impl NativeCompiler<'_> {
             return block_offset;
         }
         let block_offset = self.add_constant(&STATIC_COUNT.to_le_bytes());
+        // The length in the low 4 bytes, and no size: it is never freed.
         self.add_constant(&(text_bytes.len() as u64).to_le_bytes());
-        self.add_constant(&0u64.to_le_bytes());
         self.add_constant(text_bytes);
         self.static_text_map
             .insert(text_bytes.to_vec(), block_offset);
@@ -8973,7 +8983,8 @@ impl NativeCompiler<'_> {
                 if (0..i64::from(i32::MAX) / 2).contains(&offset_value) =>
             {
                 emit_text_load(assembler);
-                assembler.emit_bytes(&[0x48, 0x81, 0x78, 0x08]); // cmp qword [rax+8], imm32
+                // cmp dword [rax+length], imm32
+                assembler.emit_bytes(&[0x81, 0x78, TEXT_LENGTH_OFFSET as u8]);
                 assembler.emit_bytes(&(offset_value as i32).to_le_bytes());
                 assembler.emit_jump_if(BELOW_EQUAL_CONDITION, general_label);
                 assembler.emit_bytes(&[0x80, 0xB8]); // cmp byte [rax+disp32], imm8
@@ -8985,8 +8996,15 @@ impl NativeCompiler<'_> {
                 assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
                 emit_text_load(assembler);
                 assembler.emit_load_memory(RCX_REGISTER, find_cell_field(slot_base, key_slot));
-                // Below 0 is above every length here.
-                assembler.emit_bytes(&[0x48, 0x3B, 0x48, 0x08]); // cmp rcx, [rax+8]
+                // The length's 4 bytes, as a whole number of 8; below 0
+                // is above every length here.
+                assembler.emit_base_operation(
+                    native_arrays::LOAD_HALF,
+                    RDX_REGISTER,
+                    RAX_REGISTER,
+                    TEXT_LENGTH_OFFSET as u8,
+                );
+                assembler.emit_register_operation(CMP_OPCODE, RCX_REGISTER, RDX_REGISTER);
                 assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, general_label);
                 // cmp byte [rax+rcx+header], imm8
                 assembler.emit_bytes(&[0x80, 0x7C, 0x08, HEADER_SIZE as u8, text_byte]);
