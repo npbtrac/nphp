@@ -15,14 +15,9 @@ use crate::value_rules::is_same_bytes;
 /// How many bytes a key has at most that is kept in the table itself.
 pub const MOST_PACKED_KEY: usize = 7;
 
-/// A packed key's place among the strings kept is the highest bits of
-/// its word times this number, which depend on all of the word's.
-pub const KEPT_KEY_FACTOR: u64 = 0x9E37_79B9_7F4A_7C15;
-/// How far those bits are moved down.
-pub const KEPT_KEY_SHIFT: u8 = 60;
-
 /// How many strings of packed keys are kept to be given again
-/// ([`share_kept_key`]).
+/// ([`share_kept_key`]): each at the place its key has in its table, so
+/// the keys of one table of no more than these never take each other's.
 pub const KEPT_KEY_COUNT: usize = 16;
 
 /// What is kept of a packed key a script read as a string: its word, and
@@ -149,12 +144,13 @@ impl KeyText {
     }
 
     /// The key as a string of the mode: one more use of its block, or a
-    /// new one for a packed key; `None` past a memory limit.
+    /// new one for a packed key; `None` past a memory limit. `key_place`
+    /// is the key's place in its table.
     #[inline(always)]
-    pub fn read_text(&self) -> Option<KeyBlock> {
+    pub fn read_text(&self, key_place: usize) -> Option<KeyBlock> {
         match self.find_block() {
             Some(key_block) => Some(key_block.clone()),
-            None => share_kept_key(self.0)
+            None => share_kept_key(key_place, self.0)
                 .or_else(|| KeyBlock::create_packed(self.0 >> 8, self.count_packed())),
         }
     }
@@ -199,14 +195,13 @@ impl KeyText {
 
 /// One more use of the string kept for a packed key: a `foreach` over rows
 /// of the same few keys gives the same strings on each row, with none
-/// made. `None` for a key that was not the last one read of those that
-/// share its place, which is what a table of many keys gives: its strings
-/// are the caller's to make, and none is kept for a key read once. What
-/// is kept uses the block itself, so nothing writes over its bytes.
+/// made. `key_place` is the key's place in its table. `None` for a key
+/// that was not the last one read of those that share its place here,
+/// which is what a table of many keys gives: its strings are the caller's
+/// to make, and none is kept for a key read once. What is kept uses the
+/// block itself, so nothing writes over its bytes.
 #[inline(always)]
-pub fn share_kept_key(key_word: u64) -> Option<KeyBlock> {
-    let key_place = (key_word.wrapping_mul(KEPT_KEY_FACTOR) >> KEPT_KEY_SHIFT) as usize;
-    const _: () = assert!(KEPT_KEY_COUNT == 1 << (64 - KEPT_KEY_SHIFT));
+pub fn share_kept_key(key_place: usize, key_word: u64) -> Option<KeyBlock> {
     let [kept_word, block_word] = read_kept_key(key_place);
     if kept_word == key_word && block_word != 0 {
         let kept_text = core::mem::ManuallyDrop::new(KeyText(block_word));
@@ -293,7 +288,7 @@ mod key_text_tests {
                 is_packed_word(key_text.read_word()),
                 key_bytes.len() <= MOST_PACKED_KEY
             );
-            let text_value = key_text.read_text().expect("room");
+            let text_value = key_text.read_text(key_index).expect("room");
             assert_eq!(text_value.find_bytes(), key_bytes);
             let shared_key = KeyText::share_text(&text_value);
             assert_eq!(shared_key.find_bytes(), key_bytes);
@@ -322,25 +317,28 @@ mod key_text_tests {
     /// no more than [`KEPT_KEY_COUNT`] are kept.
     #[test]
     fn keeps_few_strings_of_keys() {
-        let read_key = |key_bytes: &[u8]| {
+        let read_key = |key_place: usize, key_bytes: &[u8]| {
             let key_text = KeyText::create_text(key_bytes).expect("room");
-            key_text.read_text().expect("room")
+            key_text.read_text(key_place).expect("room")
         };
         let start_bytes = count_thread_bytes();
         let row_keys = [&b"id"[..], b"name", b"price", b"", b"7a", b"total", b"\0"];
         let mut held_texts = Vec::new();
         for turn_index in 0..50u32 {
-            for row_key in row_keys {
-                let mut key_text = read_key(row_key);
+            for (key_place, row_key) in row_keys.into_iter().enumerate() {
+                let mut key_text = read_key(key_place, row_key);
                 assert_eq!(key_text.find_bytes(), row_key);
                 held_texts.push((key_text.clone(), row_key));
                 // What a script writes over is its own string only.
                 key_text.replace_short(&[b"other"], 5);
-                assert_eq!(read_key(row_key).find_bytes(), row_key);
+                assert_eq!(read_key(key_place, row_key).find_bytes(), row_key);
             }
             for key_number in 0..100 {
                 let key_bytes = format!("{:x}", turn_index % 3 * 100 + key_number).into_bytes();
-                assert_eq!(read_key(&key_bytes).find_bytes(), key_bytes);
+                assert_eq!(
+                    read_key(key_number as usize, &key_bytes).find_bytes(),
+                    key_bytes
+                );
             }
         }
         for (held_text, row_key) in &held_texts {
@@ -349,6 +347,31 @@ mod key_text_tests {
         drop(held_texts);
         let kept_bytes = count_thread_bytes() - start_bytes;
         assert!(kept_bytes <= (KEPT_KEY_COUNT * MOST_PACKED_KEY) as u64);
+    }
+
+    /// Every row of up to [`KEPT_KEY_COUNT`] keys gives the same strings
+    /// from its third turn on, whatever the keys are: none is made again.
+    #[test]
+    fn gives_each_row_the_same_strings() {
+        for row_number in 0..200 {
+            let key_texts: Vec<KeyText> = (0..KEPT_KEY_COUNT)
+                .map(|key_index| format!("{row_number:x}k{key_index:x}"))
+                .map(|key_text| KeyText::create_text(key_text.as_bytes()).expect("room"))
+                .collect();
+            let read_row = || -> Vec<*const u8> {
+                key_texts
+                    .iter()
+                    .enumerate()
+                    .map(|(key_place, key_text)| {
+                        let text_value = key_text.read_text(key_place).expect("room");
+                        text_value.find_bytes().as_ptr()
+                    })
+                    .collect()
+            };
+            read_row();
+            let kept_addresses = read_row();
+            assert_eq!(read_row(), kept_addresses);
+        }
     }
 
     /// A string written over keeps bytes of the longer one before it: they

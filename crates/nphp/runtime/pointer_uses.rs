@@ -40,7 +40,8 @@ pub fn read_pointed_item(array_view: ArrayView<'_>, pointer_use: PointerUse) -> 
     ) {
         // Safety: the cell is the string's own use of its block.
         (Some(key_text), _) => key_text
-            .read_text()
+            // As the compiled code counts places: from 1.
+            .read_text(item_place + 1)
             .map_or(ItemValue::NULL_VALUE, |key_block| unsafe {
                 ItemValue::take_cell(key_block.into_cell())
             }),

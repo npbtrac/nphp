@@ -1179,6 +1179,57 @@ none first second first none twelve none
     );
 }
 
+/// The strings a `foreach` gives for the keys a table keeps itself are
+/// given again on the next row: each is right, whatever keys come in
+/// between and whatever the script does with one.
+#[test]
+fn walk_short_keys() {
+    check_answer(
+        "walked-keys",
+        &[(
+            "main.php",
+            r#"<?php
+// Rows of the same short keys, of more keys than strings are kept for, of
+// long, empty and number keys, one loop in another.
+$row_items = [];
+for ($row_index = 0; $row_index < 4; $row_index++) {
+    $row_items[] = ['id' => $row_index, 'age' => 7, 'role' => 'a', '' => 1, 0 => 2, -5 => 3, '08' => 4,
+        'longer key' => 5, 'seven77' => 6, 'eight888' => 7, "a\0" => 8];
+}
+$many_items = [];
+for ($key_number = 0; $key_number < 40; $key_number++) { $many_items['k' . $key_number] = $key_number; }
+$seen_text = '';
+$kept_key = null;
+$key_items = [];
+foreach ($row_items as $row_key => $row) {
+    foreach ($row as $name => $value) {
+        $seen_text .= $row_key . '/' . $name . '=' . $value . ($name === 0 || $name === -5 ? 'i' : 's') . ' ';
+        if ($name === 'role') { $kept_key = $name; }
+        if ($name === 'age') { unset($row['role']); }
+        $key_items[] = $name;
+        $name .= '!';
+        $name = $name . $value;
+        $seen_text .= $name . ' ';
+        foreach (['id' => 1, 'x' => 2] as $inner_name => $inner_value) { $seen_text .= $inner_name . $inner_value; }
+    }
+    foreach ($many_items as $name => $value) { if ($name !== 'k' . $value) { echo "wrong $name\n"; } }
+    foreach ($row as $value => $value) { $seen_text .= $value . ','; }
+}
+echo $seen_text, "\n", $kept_key, ' ', count($key_items), "\n";
+unset($row['age']);
+foreach ($row as $name => $value) { echo $name, ':', $value, ' '; }
+foreach ($key_items as $place => $key) { if ($key !== $key_items[$place % 11]) { echo "wrong $place\n"; } }
+end($row_items[0]); prev($row_items[0]); echo key($row_items[0]), key($row_items[0]), key($row_items[0]), "\n";
+"#,
+        )],
+        (
+            0,
+            "0/id=0s id!0 id1x20/age=7s age!7 id1x20/role=as role!a id1x20/=1s !1 id1x20/0=2i 0!2 id1x20/-5=3i -5!3 id1x20/08=4s 08!4 id1x20/longer key=5s longer key!5 id1x20/seven77=6s seven77!6 id1x20/eight888=7s eight888!7 id1x20/a\0=8s a\0!8 id1x2id,age,,0,-5,08,longer key,seven77,eight888,a\0,1/id=1s id!1 id1x21/age=7s age!7 id1x21/role=as role!a id1x21/=1s !1 id1x21/0=2i 0!2 id1x21/-5=3i -5!3 id1x21/08=4s 08!4 id1x21/longer key=5s longer key!5 id1x21/seven77=6s seven77!6 id1x21/eight888=7s eight888!7 id1x21/a\0=8s a\0!8 id1x2id,age,,0,-5,08,longer key,seven77,eight888,a\0,2/id=2s id!2 id1x22/age=7s age!7 id1x22/role=as role!a id1x22/=1s !1 id1x22/0=2i 0!2 id1x22/-5=3i -5!3 id1x22/08=4s 08!4 id1x22/longer key=5s longer key!5 id1x22/seven77=6s seven77!6 id1x22/eight888=7s eight888!7 id1x22/a\0=8s a\0!8 id1x2id,age,,0,-5,08,longer key,seven77,eight888,a\0,3/id=3s id!3 id1x23/age=7s age!7 id1x23/role=as role!a id1x23/=1s !1 id1x23/0=2i 0!2 id1x23/-5=3i -5!3 id1x23/08=4s 08!4 id1x23/longer key=5s longer key!5 id1x23/seven77=6s seven77!6 id1x23/eight888=7s eight888!7 id1x23/a\0=8s a\0!8 id1x2id,age,,0,-5,08,longer key,seven77,eight888,a\0,\nrole 44\nid:3 :1 0:2 -5:3 08:4 longer key:5 seven77:6 eight888:7 a\0:8 eight888eight888eight888\n",
+            "",
+        ),
+    );
+}
+
 /// An element compared with a text joined for the comparison alone, which
 /// a compiled program compares where it is.
 #[test]

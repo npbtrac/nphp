@@ -2082,18 +2082,18 @@ pub unsafe extern "C" fn nphp_walk_turns(list_cell: *mut ValueCell, slot_offsets
 
 /// Writes a short key a table keeps itself, its word as the table has it
 /// ([`key_texts`]), over a cell as a string: over the string there, when
-/// it can be, or a new one. 0, or as [`nphp_join_values`] past a memory
-/// limit.
+/// it can be, or a new one. `key_place` is where the element after it is
+/// in its table. 0, or as [`nphp_join_values`] past a memory limit.
 ///
 /// # Safety
 /// `target_cell` is a cell, and `key_word` the word of a packed key.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nphp_write_key(target_cell: *mut ValueCell, key_word: u64) -> u64 {
+pub unsafe extern "C" fn nphp_write_key(target_cell: *mut ValueCell, key_word: u64, key_place: usize) -> u64 {
     let key_text = key_texts::KeyText::hold_packed(key_word);
     // Safety: the caller's promise; the tag says the payload is a live
     // block, whose string is let go of.
     unsafe {
-        if let Some(kept_block) = key_texts::share_kept_key(key_word) {
+        if let Some(kept_block) = key_texts::share_kept_key(key_place, key_word) {
             write_item(target_cell, ItemValue::take_cell(kept_block.into_cell()));
             return 0;
         }

@@ -258,10 +258,10 @@ pub fn create_key_text(text_value: &TextValue) -> Option<KeyText> {
     Some(KeyText::share_text(text_value))
 }
 
-/// The string a key of an array is, as the interpreter's.
+/// The string the key at a place of an array is, as the interpreter's.
 #[inline(always)]
-pub fn read_key_text(key_text: &KeyText) -> Option<TextValue> {
-    key_text.read_text()
+pub fn read_key_text(key_place: usize, key_text: &KeyText) -> Option<TextValue> {
+    key_text.read_text(key_place)
 }
 
 /// Whether a key of an array is a string of the interpreter's.

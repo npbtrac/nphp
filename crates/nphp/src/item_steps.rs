@@ -1799,7 +1799,9 @@ fn read_place_key(
     item_place: usize,
 ) -> Option<Result<i64, ScriptValue>> {
     match array_view.find_place_text(item_place) {
-        Some(key_text) => Some(Err(ScriptValue::TextString(read_key_text(key_text)?))),
+        Some(key_text) => Some(Err(ScriptValue::TextString(read_key_text(
+            item_place, key_text,
+        )?))),
         None => match array_view.find_place_key(item_place) {
             ArrayKey::WholeNumber(key_number) => Some(Ok(key_number)),
             ArrayKey::TextKey(_) => None,
@@ -1837,7 +1839,9 @@ pub(super) fn walk_to_next(
     } else {
         let found_key = match place_key {
             Ok(key_number) => Ok(key_number),
-            Err(key_text) => Err(ScriptValue::TextString(read_key_text(key_text)?)),
+            Err(key_text) => Err(ScriptValue::TextString(read_key_text(
+                item_place, key_text,
+            )?)),
         };
         write_found_item(slot_cells, value_slot, found_value);
         write_found_item(slot_cells, key_slot, found_key);
@@ -1915,7 +1919,7 @@ pub(super) fn walk_to_compared(
     // then the key, as PHP writes them.
     let is_same = is_compared_key(place_key, compared_value);
     let walked_value = read_walked_value(item_value)?;
-    let walked_key = read_walked_key(place_key)?;
+    let walked_key = read_walked_key(item_place, place_key)?;
     write_walked_number(&mut slot_cells[list_index + 1], item_place as i64 + 1);
     write_walked_value(&mut slot_cells[value_index], walked_value);
     write_walked_value(&mut slot_cells[key_index], walked_key);
@@ -1938,10 +1942,15 @@ fn read_walked_value(item_value: &ItemValue) -> Option<Result<i64, ScriptValue>>
 
 /// The key of an element a `foreach` walked to, for its variable.
 #[inline(always)]
-fn read_walked_key(place_key: Result<i64, &KeyText>) -> Option<Result<i64, ScriptValue>> {
+fn read_walked_key(
+    item_place: usize,
+    place_key: Result<i64, &KeyText>,
+) -> Option<Result<i64, ScriptValue>> {
     Some(match place_key {
         Ok(key_number) => Ok(key_number),
-        Err(key_text) => Err(ScriptValue::TextString(read_key_text(key_text)?)),
+        Err(key_text) => Err(ScriptValue::TextString(read_key_text(
+            item_place, key_text,
+        )?)),
     })
 }
 
@@ -2033,7 +2042,8 @@ pub(super) fn walk_added_run(
         None => (
             match added_item {
                 Some((item_number, place_key)) => {
-                    Some((Ok(item_number), read_walked_key(place_key)?))
+                    // It is the element before `walk_place`.
+                    Some((Ok(item_number), read_walked_key(walk_place - 1, place_key)?))
                 }
                 None => None,
             },
@@ -2042,7 +2052,10 @@ pub(super) fn walk_added_run(
         Some((item_place, item_value, place_key, is_same)) => {
             walk_place = item_place + 1;
             (
-                Some((read_walked_value(item_value)?, read_walked_key(place_key)?)),
+                Some((
+                    read_walked_value(item_value)?,
+                    read_walked_key(item_place, place_key)?,
+                )),
                 if is_same {
                     ComparedWalk::SameKey
                 } else {
@@ -2125,14 +2138,18 @@ pub(super) fn walk_whole_run(
         None => (
             match added_item {
                 Some((item_number, place_key)) => {
-                    Some((Ok(item_number), read_walked_key(place_key)?))
+                    // It is the element before `walk_place`.
+                    Some((Ok(item_number), read_walked_key(walk_place - 1, place_key)?))
                 }
                 None => None,
             },
             ComparedWalk::NoneLeft,
         ),
         Some((item_value, place_key)) => (
-            Some((read_walked_value(item_value)?, read_walked_key(place_key)?)),
+            Some((
+                read_walked_value(item_value)?,
+                read_walked_key(walk_place - 1, place_key)?,
+            )),
             ComparedWalk::SameKey,
         ),
     };

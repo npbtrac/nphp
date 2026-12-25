@@ -73,6 +73,6 @@ pub fn is_same_key(key_text: &KeyText, text_value: &TextValue) -> bool {
 }
 
 /// The string a key of an array is, as the interpreter's own.
-pub fn read_key_text(key_text: &KeyText) -> Option<TextValue> {
+pub fn read_key_text(_key_place: usize, key_text: &KeyText) -> Option<TextValue> {
     TextValue::create_joined(key_text.find_bytes(), b"")
 }

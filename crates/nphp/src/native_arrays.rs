@@ -15,7 +15,7 @@ use crate::array_blocks::{
     NO_NEXT_KEY, POINTER_PLACE_OFFSET, ROOM_COUNT_OFFSET, USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
-use crate::key_texts::{KEPT_KEY_FACTOR, KEPT_KEY_SHIFT, KeptKey};
+use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
 use crate::native_layout::{
     KEPT_KEYS_ADDRESS, NUMBER_HINT_COUNT, NUMBER_HINTS_FIELD, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET,
     TEXT_SIZE_OFFSET, WALK_ADDS_KEY, WALK_STEPS_DOWN,
@@ -401,6 +401,14 @@ enum ItemKey {
     /// A string written in the script: its cell in the constant data.
     WrittenText(u32),
     SlotValue(u32),
+}
+
+/// Where [`NativeCompiler::emit_table_key`] goes on for each kind of key.
+struct TableKeyLabels {
+    number_label: CodeLabel,
+    block_label: CodeLabel,
+    miss_label: CodeLabel,
+    ready_label: CodeLabel,
 }
 
 /// What a search does about a key that isn't there.
@@ -1045,38 +1053,23 @@ impl NativeCompiler<'_> {
             assembler.emit_bytes(&[0x48, 0xFF, 0xC8]); // dec rax
             assembler.begin_cold_code();
             assembler.place_label(table_label);
-            // A short key, which the table keeps itself, becomes a string.
-            let packed_label = assembler.create_label();
-            let kept_label = assembler.create_label();
-            let miss_label = assembler.create_label();
+            let key_labels = TableKeyLabels {
+                number_label: assembler.create_label(),
+                block_label: assembler.create_label(),
+                miss_label: assembler.create_label(),
+                ready_label: assembler.create_label(),
+            };
             let stub_label = self.add_runtime_stub(block_index, instruction_line);
-            self.emit_table_key(place_field, packed_label);
-            self.code_assembler.place_label(kept_label);
+            self.emit_table_key(place_field, &key_labels);
             self.emit_pair_release(key_slot, (RAX_REGISTER, RCX_REGISTER));
             let assembler = &mut self.code_assembler;
             assembler.emit_store_memory(find_cell_field(slot_base, key_slot), RAX_REGISTER);
             assembler.emit_store_memory(find_tag_field(slot_base, key_slot), RCX_REGISTER);
             assembler.emit_jump(body_label);
-            // The string kept for it, as `key_texts::share_kept_key`.
-            assembler.place_label(packed_label);
-            assembler.emit_load_constant(RCX_REGISTER, KEPT_KEY_FACTOR as i64);
-            assembler.emit_bytes(&[0x48, 0x0F, 0xAF, 0xC8]); // imul rcx, rax
-            assembler.emit_bytes(&[0x48, 0xC1, 0xE9, KEPT_KEY_SHIFT]); // shr rcx, imm8
-            const _: () = assert!(size_of::<KeptKey>() == 1 << 4);
-            assembler.emit_bytes(&[0xC1, 0xE1, 0x04]); // shl ecx, 4
-            let kept_address = KEPT_KEYS_ADDRESS as u32;
-            assembler.emit_bytes(&[0x48, 0x39, 0x81]); // cmp [rcx+disp32], rax
-            assembler.emit_bytes(&kept_address.to_le_bytes());
-            assembler.emit_jump_if(NOT_EQUAL_CONDITION, miss_label);
-            assembler.emit_bytes(&[0x48, 0x8B, 0x89]); // mov rcx, [rcx+disp32]
-            assembler.emit_bytes(&(kept_address + 8).to_le_bytes());
-            assembler.emit_register_operation(TEST_OPCODE, RCX_REGISTER, RCX_REGISTER);
-            assembler.emit_jump_if(EQUAL_CONDITION, miss_label);
-            assembler.emit_base_operation(STEP_WORD, STEP_NUMBER, RCX_REGISTER, 0);
-            assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RCX_REGISTER);
-            assembler.emit_load_constant(RCX_REGISTER, i64::from(TEXT_TAG));
-            assembler.emit_jump(kept_label);
-            assembler.place_label(miss_label);
+            self.emit_other_keys(&key_labels);
+            // A short key whose string isn't kept: the runtime makes one.
+            let assembler = &mut self.code_assembler;
+            assembler.place_label(key_labels.miss_label);
             assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
             assembler.emit_load_effective(RDI_REGISTER, find_cell_field(slot_base, key_slot));
             self.emit_value_routine(NPHP_WRITE_KEY_ADDRESS, block_index);
@@ -1094,12 +1087,14 @@ impl NativeCompiler<'_> {
 
     /// rax = the key of the element before the place in `place_field`, of
     /// the table rax points at, and rcx = its type: a whole number, or a
-    /// string, of which this is one use more. On to `packed_label` with
-    /// rax = the word of a key the table keeps itself (`key_texts.rs`).
-    fn emit_table_key(&mut self, place_field: u32, packed_label: CodeLabel) {
+    /// string, of which this is one use more. A short key, which the table
+    /// keeps itself, is the string kept for it, as
+    /// `key_texts::share_kept_key` gives it; when none is, on to
+    /// `miss_label` with rax = the key's word and rdx = the place in
+    /// `place_field`. [`Self::emit_other_keys`] writes the way of the
+    /// others.
+    fn emit_table_key(&mut self, place_field: u32, key_labels: &TableKeyLabels) {
         let assembler = &mut self.code_assembler;
-        let number_label = assembler.create_label();
-        let ready_label = assembler.create_label();
         let room_offset = ROOM_COUNT_OFFSET as u8;
         // The keys follow the room for the values, 8 bytes each, and the
         // hashes the room for the keys, 4 bytes each.
@@ -1108,28 +1103,52 @@ impl NativeCompiler<'_> {
         assembler.emit_load_memory(RDX_REGISTER, place_field);
         assembler.emit_bytes(&[0x48, 0xC1, 0xE1, 0x04]); // shl rcx, 4
         assembler.emit_bytes(&[0x48, 0x01, 0xC1]); // add rcx, rax
-        assembler.emit_bytes(&[0x48, 0x8B, 0x74, 0xD1, 0x18]); // mov rsi, [rcx+rdx*8+24]
         assembler.emit_bytes(&[0x8B, 0x78, room_offset]); // mov edi, [rax+disp8]
+        assembler.emit_bytes(&[0x48, 0x8B, 0x44, 0xD1, 0x18]); // mov rax, [rcx+rdx*8+24]
         assembler.emit_bytes(&[0x48, 0x8D, 0x0C, 0xF9]); // lea rcx, [rcx+rdi*8]
         assembler.emit_bytes(&[0x8B, 0x4C, 0x91, 0x1C]); // mov ecx, [rcx+rdx*4+28]
-        assembler.emit_bytes(&[0x48, 0x89, 0xF0]); // mov rax, rsi
-        // A string's hash has its highest bit set; the key 0 is no block.
+        // A string's hash has its highest bit set.
         assembler.emit_bytes(&[0x85, 0xC9]); // test ecx, ecx
-        assembler.emit_jump_if(NOT_SIGN_CONDITION, number_label);
-        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
-        assembler.emit_jump_if(EQUAL_CONDITION, number_label);
+        assembler.emit_jump_if(NOT_SIGN_CONDITION, key_labels.number_label);
         assembler.emit_bytes(&[0xA8, 0x01]); // test al, 1
-        assembler.emit_jump_if(NOT_EQUAL_CONDITION, packed_label);
+        assembler.emit_jump_if(EQUAL_CONDITION, key_labels.block_label);
+        const _: () = assert!(size_of::<KeptKey>() == 1 << 4);
+        const _: () = assert!(KEPT_KEY_COUNT.is_power_of_two() && KEPT_KEY_COUNT <= 128);
+        let kept_address = KEPT_KEYS_ADDRESS as u32;
+        assembler.emit_bytes(&[0x89, 0xD1]); // mov ecx, edx
+        assembler.emit_bytes(&[0x83, 0xE1, KEPT_KEY_COUNT as u8 - 1]); // and ecx, imm8
+        assembler.emit_bytes(&[0xC1, 0xE1, 0x04]); // shl ecx, 4
+        assembler.emit_bytes(&[0x48, 0x39, 0x81]); // cmp [rcx+disp32], rax
+        assembler.emit_bytes(&kept_address.to_le_bytes());
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, key_labels.miss_label);
+        assembler.emit_bytes(&[0x48, 0x8B, 0x89]); // mov rcx, [rcx+disp32]
+        assembler.emit_bytes(&(kept_address + 8).to_le_bytes());
+        assembler.emit_register_operation(TEST_OPCODE, RCX_REGISTER, RCX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, key_labels.miss_label);
+        assembler.emit_base_operation(STEP_WORD, STEP_NUMBER, RCX_REGISTER, 0);
+        assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RCX_REGISTER);
+        assembler.emit_load_constant(RCX_REGISTER, i64::from(TEXT_TAG));
+        assembler.place_label(key_labels.ready_label);
+    }
+
+    /// The way of the keys [`Self::emit_table_key`] doesn't go straight
+    /// on with: a longer string, which has a block, and a whole number.
+    fn emit_other_keys(&mut self, key_labels: &TableKeyLabels) {
+        let assembler = &mut self.code_assembler;
+        assembler.place_label(key_labels.block_label);
+        // The key 0 is no block.
+        assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, key_labels.number_label);
         assembler.emit_load_constant(RCX_REGISTER, i64::from(TEXT_TAG));
         const _: () = assert!(STATIC_COUNT == u64::MAX);
         assembler.emit_base_operation(CONSTANT_WORD, COMPARE_NUMBER, RAX_REGISTER, 0);
         assembler.emit_bytes(&[0xFF]);
-        assembler.emit_jump_if(EQUAL_CONDITION, ready_label);
+        assembler.emit_jump_if(EQUAL_CONDITION, key_labels.ready_label);
         assembler.emit_base_operation(STEP_WORD, STEP_NUMBER, RAX_REGISTER, 0);
-        assembler.emit_jump(ready_label);
-        assembler.place_label(number_label);
+        assembler.emit_jump(key_labels.ready_label);
+        assembler.place_label(key_labels.number_label);
         assembler.emit_load_constant(RCX_REGISTER, i64::from(INTEGER_TAG));
-        assembler.place_label(ready_label);
+        assembler.emit_jump(key_labels.ready_label);
     }
 
     /// rax = the block of the array a slot has.
