@@ -148,6 +148,8 @@ ext/opcache/tests/ssa_bug_011.phpt
 ext/opcache/tests/switch_string_free_opt.phpt
 ext/opcache/tests/switch_with_coinciding_targets.phpt
 ext/opcache/tests/verify_return_dfg.phpt
+ext/standard/tests/array/range/bug54459.phpt
+ext/standard/tests/array/range/range_bug71197.phpt
 ext/standard/tests/file/bug35740.phpt
 ext/standard/tests/math/base_convert_basic.phpt
 ext/standard/tests/math/bug30069.phpt

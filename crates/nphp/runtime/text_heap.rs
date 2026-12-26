@@ -59,6 +59,8 @@ const CLASS_COUNT: usize = find_class(LARGEST_CLASS_SIZE) + 1;
 const SMALLEST_RETURNED_SIZE: u64 = 64 * 1024;
 /// The memory asked from Linux at a time for the small blocks.
 const PIECE_SIZE: u64 = 1 << 20;
+// A piece's room would pass its end otherwise.
+const _: () = assert!(LARGEST_CLASS_SIZE <= PIECE_SIZE);
 
 // The size of its field of the program's memory (`HEAP_STATE_FIELD`).
 const _: () = assert!(core::mem::size_of::<HeapState>() == HEAP_LISTS_SIZE as usize);
@@ -167,14 +169,16 @@ pub unsafe fn take_block(heap_state: &mut HeapState, needed_size: u64) -> *mut u
     // so this can't wrap.
     if heap_state.piece_end - heap_state.piece_next < block_size {
         // Safety: an anonymous mapping touches no memory of ours.
-        let piece_address = unsafe { map_memory(PIECE_SIZE) };
+        // The page after the piece is there for a read alone: the first 8
+        // bytes of a string are read at once, also those of an empty one,
+        // whose block is its header and may be the piece's last. The piece
+        // itself is as large as the largest block.
+        let piece_address = unsafe { map_memory(PIECE_SIZE + 4096) };
         if piece_address == 0 {
             return core::ptr::null_mut();
         }
         heap_state.piece_next = piece_address;
-        // The first 8 bytes of a string can be read at once, also those of
-        // an empty one, whose block is its header.
-        heap_state.piece_end = piece_address + PIECE_SIZE - 8;
+        heap_state.piece_end = piece_address + PIECE_SIZE;
     }
     let block_address = heap_state.piece_next;
     heap_state.piece_next += block_size;
@@ -710,6 +714,32 @@ mod text_heap_tests {
             assert_ne!(take_block(&mut heap_state, 20_000), large_block);
             assert_eq!(take_block(&mut heap_state, 600), small_block);
             assert_eq!(take_block(&mut heap_state, 100_000), huge_block);
+        }
+    }
+
+    /// The largest block takes a whole piece and no more: the blocks after
+    /// it are in another one, with none over it.
+    #[test]
+    fn keeps_blocks_in_their_piece() {
+        let mut heap_state = HeapState::default();
+        let mut taken_ranges: Vec<(u64, u64)> = Vec::new();
+        for needed_size in [
+            LARGEST_CLASS_SIZE,
+            64,
+            LARGEST_CLASS_SIZE,
+            LARGEST_CLASS_SIZE / 2,
+            LARGEST_CLASS_SIZE / 2,
+            64,
+        ] {
+            // Safety: a heap of the test's own, whose blocks nothing uses.
+            let block_address = unsafe { take_block(&mut heap_state, needed_size) } as u64;
+            assert_ne!(block_address, 0);
+            assert!(heap_state.piece_next <= heap_state.piece_end);
+            let block_end = block_address + find_given_size(needed_size);
+            for (taken_start, taken_end) in &taken_ranges {
+                assert!(block_end <= *taken_start || *taken_end <= block_address);
+            }
+            taken_ranges.push((block_address, block_end));
         }
     }
 

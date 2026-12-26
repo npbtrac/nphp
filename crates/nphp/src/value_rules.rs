@@ -461,11 +461,14 @@ impl OperationFailure {
     /// The message, as PHP gives it (nphp's own words for its limits).
     #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        #[cfg(nphp_shares_writers)]
+        let message_writer: &mut dyn Write = message_writer;
         self.write_text(message_writer)
     }
 
-    /// [`Self::write_message`], in one copy for all it is written to.
-    fn write_text(self, mut message_writer: &mut dyn Write) -> core::fmt::Result {
+    /// [`Self::write_message`]: the piece for `eval`, which writes to a
+    /// string too, has one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut (impl Write + ?Sized)) -> core::fmt::Result {
         let message_writer = &mut message_writer;
         match self {
             OperationFailure::DivisionByZero => message_writer.write_str("Division by zero"),
@@ -982,6 +985,8 @@ pub struct ArgumentSpot {
 }
 
 impl ArgumentSpot {
+    /// The start of a message about it, in one copy for them all.
+    #[inline(never)]
     pub fn write_start(self, message_writer: &mut impl Write) -> core::fmt::Result {
         write!(
             message_writer,
@@ -4844,11 +4849,14 @@ impl FunctionFailure<'_> {
     /// The message, as PHP gives it (nphp's own words for its limits).
     #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        #[cfg(nphp_shares_writers)]
+        let message_writer: &mut dyn Write = message_writer;
         self.write_text(message_writer)
     }
 
-    /// [`Self::write_message`], in one copy for all it is written to.
-    fn write_text(self, mut message_writer: &mut dyn Write) -> core::fmt::Result {
+    /// [`Self::write_message`]: the piece for `eval`, which writes to a
+    /// string too, has one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut (impl Write + ?Sized)) -> core::fmt::Result {
         let message_writer = &mut message_writer;
         match self {
             FunctionFailure::NotCallable(value_type) => {
@@ -6174,11 +6182,14 @@ impl NameFailure<'_> {
     /// The message, as PHP gives it (nphp's own words for its limits).
     #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        #[cfg(nphp_shares_writers)]
+        let message_writer: &mut dyn Write = message_writer;
         self.write_text(message_writer)
     }
 
-    /// [`Self::write_message`], in one copy for all it is written to.
-    fn write_text(self, mut message_writer: &mut dyn Write) -> core::fmt::Result {
+    /// [`Self::write_message`]: the piece for `eval`, which writes to a
+    /// string too, has one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut (impl Write + ?Sized)) -> core::fmt::Result {
         let message_writer = &mut message_writer;
         match self {
             NameFailure::UnsetName(name_bytes) => {

@@ -288,7 +288,9 @@ impl MessageWriter {
     }
 
     /// Writes bytes that may not be text; fails when the heap has no
-    /// memory for them (what was written stays).
+    /// memory for them (what was written stays). One copy: a function that
+    /// writes one of many messages calls it for each of their parts.
+    #[inline(never)]
     pub fn write_bytes(&mut self, written_bytes: &[u8]) -> core::fmt::Result {
         let needed_length = self.written_length + written_bytes.len();
         let capacity_size = if self.spill_block.is_null() {
@@ -364,6 +366,7 @@ impl MessageWriter {
 }
 
 impl core::fmt::Write for MessageWriter {
+    #[inline(always)]
     fn write_str(&mut self, written_text: &str) -> core::fmt::Result {
         self.write_bytes(written_text.as_bytes())
     }

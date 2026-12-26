@@ -40,7 +40,7 @@ fn read_size_word(row_view: ArrayView<'_>) -> u64 {
     // Safety: two fields of the block's header.
     unsafe {
         let block_start = row_view.header_address.as_ptr() as *const u8;
-        (block_start.add(USED_COUNT_OFFSET as usize) as *const u64).read_unaligned()
+        (block_start.add(USED_COUNT_OFFSET) as *const u64).read_unaligned()
     }
 }
 

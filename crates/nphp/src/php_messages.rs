@@ -271,11 +271,14 @@ impl ValueNotice {
     /// The message, as PHP gives it.
     #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        #[cfg(nphp_shares_writers)]
+        let message_writer: &mut dyn Write = message_writer;
         self.write_text(message_writer)
     }
 
-    /// [`Self::write_message`], in one copy for all it is written to.
-    fn write_text(self, mut message_writer: &mut dyn Write) -> core::fmt::Result {
+    /// [`Self::write_message`]: the piece for `eval`, which writes to a
+    /// string too, has one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut (impl Write + ?Sized)) -> core::fmt::Result {
         let message_writer = &mut message_writer;
         match self {
             ValueNotice::NonNumericValue => {

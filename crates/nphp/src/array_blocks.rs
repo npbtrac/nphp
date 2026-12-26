@@ -2168,15 +2168,24 @@ unsafe fn release_emptied_block(array_view: ArrayView<'_>) {
 #[inline(always)]
 unsafe fn release_table_keys(array_view: ArrayView<'_>) {
     let key_marks = array_view.find_header().key_marks;
+    if key_marks & NUMBER_KEYS_MARK == 0 {
+        // Safety: the caller's promise.
+        unsafe { release_text_keys(array_view, key_marks & TEXT_KEYS_MARK != 0) }
+    }
+}
+
+/// [`release_table_keys`] of a table that has strings among its keys:
+/// `has_texts_alone` when all are.
+///
+/// # Safety
+/// As [`release_table_keys`]'s.
+#[inline(never)]
+unsafe fn release_text_keys(array_view: ArrayView<'_>, has_texts_alone: bool) {
     // Safety: the caller's promise; every place in use has a key.
     unsafe {
-        if key_marks & NUMBER_KEYS_MARK == 0
-            && !(key_marks & TEXT_KEYS_MARK != 0
-                && are_packed_words(core::slice::from_raw_parts(
-                    array_view.find_keys(),
-                    array_view.count_places(),
-                )))
-        {
+        let key_words =
+            core::slice::from_raw_parts(array_view.find_keys(), array_view.count_places());
+        if !(has_texts_alone && are_packed_words(key_words)) {
             for place_index in 0..array_view.count_places() {
                 release_key(array_view, place_index);
             }
@@ -2189,7 +2198,7 @@ unsafe fn release_table_keys(array_view: ArrayView<'_>) {
 /// # Safety
 /// The block is the caller's, and its values are not read after.
 #[allow(dead_code)]
-#[inline(always)]
+#[inline(never)]
 unsafe fn release_text_items(array_view: ArrayView<'_>) {
     for place_index in 0..array_view.count_places() {
         // Safety: the caller's promise; each is let go of once.

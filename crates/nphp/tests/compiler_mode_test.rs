@@ -999,6 +999,10 @@ fn keep_small_program() {
         // messages (8 KB); each way to write a message no longer has a
         // copy of the code that gives it more memory, which takes 12 KB
         // away. With all of these and improvement 18.3 it is 225.9 KB.
+        // Epic 21, story 1 adds an array written over the one a variable
+        // held and keys looked for by the word they are kept as (8 KB;
+        // 233.9 KB in all), of which this script runs none; the functions
+        // that look into an array are in a piece of their own.
         program_bytes.len() < 236 * 1024,
         "the file is {} bytes",
         program_bytes.len()

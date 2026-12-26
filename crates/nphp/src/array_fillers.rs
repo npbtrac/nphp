@@ -327,7 +327,14 @@ impl<'array> ArrayView<'array> {
     #[allow(dead_code)]
     #[inline(always)]
     pub fn has_word_key(self, key_word: u64) -> bool {
-        self.find_word_place::<true>(key_word).is_ok()
+        self.find_word_apart(key_word).is_ok()
+    }
+
+    /// [`Self::find_word_place`] of a packed string, in one copy.
+    #[allow(dead_code)]
+    #[inline(never)]
+    fn find_word_apart(self, key_word: u64) -> Result<usize, MissedKey> {
+        self.find_word_place::<true>(key_word)
     }
 
     /// The place of a table's element whose key is a whole number, or the
@@ -387,7 +394,7 @@ impl<'array> ArrayView<'array> {
     #[inline(always)]
     pub fn find_packed_text(self, key_word: u64, key_bytes: &[u8]) -> Option<&'array ItemValue> {
         let searched_key = ByteKey::create_key(key_bytes);
-        match self.find_word_place::<true>(key_word) {
+        match self.find_word_apart(key_word) {
             Ok(place_index) => {
                 self.write_text_hint(searched_key, place_index);
                 self.find_place_value(place_index)
