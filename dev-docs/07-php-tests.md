@@ -144,14 +144,14 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 20, story 6 (2026-12-25), which made 6 more pass, all on
-numbers:
+After epic 19, story 3 (2026-12-26), which made 33 more pass, all with
+references:
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 127 | 177 | 4983 | 140 |
-| `tests` | 895 | 758 | 75 | 13 | 670 | 137 |
-| `ext/standard/tests` | 3900 | 3215 | 8 | 9 | 3198 | 685 |
+| `Zend/tests` | 5427 | 5287 | 157 | 181 | 4949 | 140 |
+| `tests` | 895 | 757 | 77 | 13 | 667 | 138 |
+| `ext/standard/tests` | 3900 | 3208 | 8 | 9 | 3191 | 692 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
 | `ext/reflection/tests` | 540 | 534 | 0 | 0 | 534 | 6 |
 | `ext/pcre/tests` | 174 | 166 | 0 | 0 | 166 | 8 |
@@ -160,8 +160,8 @@ numbers:
 | `ext/hash/tests` | 85 | 82 | 0 | 0 | 82 | 3 |
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
-| `ext/opcache/tests` | 998 | 952 | 19 | 1 | 932 | 46 |
-| **All** | 14029 | 12975 | 229 | 202 | 12544 | 1054 |
+| `ext/opcache/tests` | 998 | 952 | 20 | 1 | 931 | 46 |
+| **All** | 14029 | 12967 | 262 | 206 | 12499 | 1062 |
 
 `ext/ctype/tests` (epic 34, story 3; not in the table's sum): 49 tests,
 PHP passes 48, 1 left out (it needs a German locale). nphp has all of
