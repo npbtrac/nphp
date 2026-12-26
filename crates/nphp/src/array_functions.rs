@@ -8,7 +8,7 @@
 //! names its parameters; [`call_array_function`] does the call, with PHP's
 //! conversions, warnings and errors.
 
-use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView};
+use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, ListFiller};
 use crate::array_items::{ItemValue, create_text_key};
 use crate::own_arguments::{ArgumentReader, OwnFunction};
 use crate::php_messages::{NoticeList, ValueNotice};
@@ -96,11 +96,13 @@ impl RangeEnd {
 
 /// The call of an array function: what it gives, or the error PHP throws.
 /// PHP's warnings go through `give_notices`, each time there are any: a
-/// function may give one for each element.
+/// function may give one for each element. (One copy of the functions'
+/// code for every way a call holds its values: `quick_arrays.rs` does the
+/// calls that must be fast.)
 #[inline(never)]
 pub fn call_array_function<'value>(
     array_call: ArrayCall,
-    read_argument: impl Fn(u32) -> ValueView<'value>,
+    read_argument: &dyn Fn(u32) -> ValueView<'value>,
     random_source: &mut RandomSource,
     give_notices: &mut dyn FnMut(&NoticeList),
 ) -> GivenItem {
@@ -1087,27 +1089,20 @@ pub fn create_float_range(start_float: f64, last_float: f64, float_step: f64) ->
 /// The strings of one byte from one to the other, up or down.
 pub fn create_byte_range(start_byte: u8, last_byte: u8, byte_step: u8) -> GivenItem {
     let byte_count = usize::from(start_byte.abs_diff(last_byte) / byte_step) + 1;
-    let mut has_memory = true;
-    let mut byte_index = 0;
-    let byte_list = ArrayValue::fill_list(byte_count, || {
-        let byte_distance = byte_index * byte_step;
-        byte_index = byte_index.wrapping_add(1);
-        let range_byte = if start_byte > last_byte {
-            start_byte - byte_distance
-        } else {
-            start_byte + byte_distance
-        };
-        let byte_text = ItemValue::create_filled(1, |text_bytes| {
-            text_bytes[0] = range_byte;
-            1
-        });
-        has_memory &= byte_text.is_some();
-        byte_text
-    });
-    byte_list
-        .filter(|_| has_memory)
-        .map(ItemValue::create_array)
-        .ok_or_else(fail_memory)
+    let signed_step = if start_byte > last_byte {
+        byte_step.wrapping_neg()
+    } else {
+        byte_step
+    };
+    let mut list_filler = ListFiller::create_filler(byte_count).ok_or_else(fail_memory)?;
+    let mut range_byte = start_byte;
+    for _ in 0..byte_count {
+        let byte_text = ItemValue::create_character(range_byte).ok_or_else(fail_memory)?;
+        // Safety: as many as the list was made for.
+        unsafe { list_filler.add_item(byte_text) };
+        range_byte = range_byte.wrapping_add(signed_step);
+    }
+    Ok(ItemValue::create_array(list_filler.finish_list()))
 }
 
 /// A value of a call that failed, as a stack trace shows it: `range`

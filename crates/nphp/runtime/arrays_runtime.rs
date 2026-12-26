@@ -132,7 +132,7 @@ pub unsafe extern "C" fn nphp_call_array(
     };
     // Safety: a function reads only the values it got.
     unsafe {
-        call_with_cells(array_call, |argument_index| {
+        call_with_cells(array_call, &|argument_index| {
             view_cell(argument_cells[argument_index as usize % 3])
         })
     }
@@ -200,6 +200,7 @@ create_array_entries! {
     extern "C" fn nphp_search_array(NAMED_SEARCH_FUNCTION);
     extern "C" fn nphp_find_array_key(SEARCH_FUNCTION);
     extern "C" fn nphp_has_array_key(NAMED_KEY_FUNCTION);
+    extern "C" fn nphp_has_named_key(KEY_EXISTS_FUNCTION);
     extern "C" fn nphp_list_array_keys(LIST_KEYS_FUNCTION);
     extern "C" fn nphp_list_array_values(LIST_VALUES_FUNCTION);
     extern "C" fn nphp_find_first_key(FIRST_KEY_FUNCTION);
@@ -234,7 +235,7 @@ pub unsafe extern "C" fn nphp_call_array_list(
     };
     // Safety: a function reads only the values it got.
     unsafe {
-        call_with_cells(array_call, |argument_index| {
+        call_with_cells(array_call, &|argument_index| {
             view_cell(argument_cells.add(argument_index as usize))
         })
     }

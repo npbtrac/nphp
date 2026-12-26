@@ -1265,10 +1265,43 @@ pub unsafe extern "C" fn nphp_add_element(
 ) -> u64 {
     // Safety: the caller's promise; a cell is an item's.
     unsafe {
+        let source_item = source_cell as *const ItemValue;
+        if !key_cell.is_null()
+            && !(*source_item).is_block()
+            && let Some(array_value) = (*(target_cell as *mut ItemValue)).find_array_mut()
+            // A value with no block of its own is its bytes.
+            && array_value
+                .add_plain_key(&*(key_cell as *const ItemValue), source_item.read())
+                .is_ok()
+        {
+            return 0;
+        }
+        add_any_element(target_cell, key_cell, source_cell)
+    }
+}
+
+/// [`nphp_add_element`] of any key and value.
+///
+/// # Safety
+/// As [`nphp_add_element`]'s.
+#[inline(never)]
+unsafe fn add_any_element(
+    target_cell: *mut ValueCell,
+    key_cell: *const ValueCell,
+    source_cell: *const ValueCell,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
         let Some(array_value) = (*(target_cell as *mut ItemValue)).find_array_mut() else {
             return 0;
         };
-        let item_value = ItemValue::copy_from(source_cell);
+        let mut item_value = ItemValue::copy_from(source_cell);
+        if !key_cell.is_null() {
+            match array_value.add_plain_key(&*(key_cell as *const ItemValue), item_value) {
+                Ok(()) => return 0,
+                Err(kept_value) => item_value = kept_value,
+            }
+        }
         let add_result = if key_cell.is_null() {
             array_value.append_item(item_value).map_err(OperationFailure::from)
         } else {

@@ -14,7 +14,7 @@ use crate::php_messages::NoticeList;
 use crate::random_source::RandomSource;
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
-    ValueCell, append_frame_views, copy_cell, find_heap_state, find_stop_kind, keep_notices,
+    ValueCell, append_frame_views, copy_cell, find_heap_state, find_call_kind, keep_notices,
     read_tag, view_cell, write_failure, write_stop,
 };
 use crate::value_rules::{FunctionFailure, NumberValue, ValueBuffer, ValueView, find_own_name};
@@ -140,7 +140,7 @@ pub(crate) unsafe fn call_number(number_call: NumberCall, argument_cells: *const
     // Safety: the first field of the program's memory.
     let mut random_source = RandomSource::create_from_seed(unsafe { *random_state });
     let given_result =
-        call_number_function(number_call, read_argument, &mut random_source, &notice_list);
+        call_number_function(number_call, &read_argument, &mut random_source, &notice_list);
     // Safety: as above.
     unsafe { *random_state = random_source.find_state() };
     keep_notices(&notice_list);
@@ -164,7 +164,7 @@ fn write_call_failure<'cell>(
     read_argument: impl Fn(u32) -> ValueView<'cell>,
 ) -> u64 {
     let message_length = write_stop(
-        find_stop_kind(function_failure.find_thrown_class()),
+        find_call_kind(function_failure),
         |message_writer| function_failure.write_message(message_writer),
     );
     let mut value_buffer = ValueBuffer::default();

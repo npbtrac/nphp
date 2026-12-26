@@ -4814,6 +4814,11 @@ impl FunctionFailure<'_> {
         }
     }
 
+    /// Whether PHP ends the script with a fatal error it doesn't throw.
+    pub fn is_fatal(self) -> bool {
+        matches!(self, FunctionFailure::OperationFailed(operation_failure) if operation_failure.is_fatal())
+    }
+
     /// The message, as PHP gives it (nphp's own words for its limits).
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
         match self {

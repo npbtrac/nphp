@@ -39,6 +39,7 @@ use crate::extension_registry::{
 use crate::included_code::{IncludedCode, IncludedPlace};
 #[cfg(nphp_runtime)]
 use crate::item_crossing::{create_item, create_key_text, read_item, take_item};
+use crate::item_scans::find_end_number;
 use crate::number_functions::{
     GivenNumber, NumberCall, call_number_function, convert_shown_value, pick_extreme,
     pick_plain_number, write_digits,
@@ -66,9 +67,10 @@ use crate::scope_rules::{
 use crate::script_bytecode::{
     BytecodeProgram, CallFailure, CodeBlock, CodeInstruction, FRAME_MEMORY_SIZE, GLOBAL_FRAME,
     InlineSite, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT, PartOperand, RETURNED_VALUE,
-    SHORT_ARGUMENT_COUNT, StoredOperand, ValueOperand, compile_bytecode, find_character_jump,
-    find_jump_target, find_once_read_texts, find_whole_cast, find_written_slot, list_operands,
-    list_shown_slots, read_direct_program, replace_operand, view_constant,
+    SHORT_ARGUMENT_COUNT, STRICT_CALL_BIT, StoredOperand, ValueOperand, compile_bytecode,
+    find_character_jump, find_jump_target, find_once_read_texts, find_whole_cast,
+    find_written_slot, list_operands, list_shown_slots, read_direct_program, replace_operand,
+    view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{FunctionBody, IncludeKind, NameMap, ScriptConstant, ScriptProgram};
@@ -121,6 +123,7 @@ use crate::value_rules::{
     NAMED_SEARCH_FUNCTION, PICK_KEYS_FUNCTION, PRODUCT_FUNCTION, RANGE_FUNCTION, SEARCH_FUNCTION,
     SUM_FUNCTION,
 };
+use crate::value_rules::{GREATEST_FUNCTION, LEAST_FUNCTION};
 use crate::value_types::{
     CallPlace, CallRule, PlainConversion, RefusedValue, StrictRule, TypeOutcome, TypeSet,
     convert_typed_value, find_plain_conversion, write_type_refusal,
@@ -2625,6 +2628,15 @@ impl InstructionFailure {
     }
 }
 
+/// The class a failure of a function throws; `Some(None)` for a fatal
+/// error PHP doesn't throw, `None` for nphp's own limits.
+fn find_failure_class(function_failure: FunctionFailure<'_>) -> Option<Option<ThrownClass>> {
+    match function_failure.find_thrown_class() {
+        None if function_failure.is_fatal() => Some(None),
+        thrown_class => thrown_class.map(Some),
+    }
+}
+
 /// The failure of a call of PHP's function `function_name` with these
 /// values: the frame of the call goes with it.
 fn fail_function_call(
@@ -2636,7 +2648,7 @@ fn fail_function_call(
     let _ = function_failure.write_message(&mut error_message);
     let call_frame = create_call_frame(function_name, argument_values);
     describe_failure(
-        function_failure.find_thrown_class().map(Some),
+        find_failure_class(function_failure),
         error_message,
         Some(call_frame),
     )
@@ -3224,11 +3236,7 @@ pub(crate) fn describe_function_failure(
 ) -> InstructionFailure {
     let mut error_message = String::new();
     let _ = function_failure.write_message(&mut error_message);
-    describe_failure(
-        function_failure.find_thrown_class().map(Some),
-        error_message,
-        None,
-    )
+    describe_failure(find_failure_class(function_failure), error_message, None)
 }
 
 /// The script's functions a call by name can find, by their names in
@@ -14388,10 +14396,8 @@ impl<'run> ScriptInterpreter<'run> {
         const _: () = assert!(SHORT_ARGUMENT_COUNT == 4);
         let cell_list = [find_cell!(0), find_cell!(1), find_cell!(2), find_cell!(3)];
         let mut call_place = self.create_call_place(function_entry.extension_index);
-        let call_facts = create_call_facts(
-            u32::from(argument_count),
-            call_bits & crate::script_bytecode::STRICT_CALL_BIT != 0,
-        );
+        let call_facts =
+            create_call_facts(u32::from(argument_count), call_bits & STRICT_CALL_BIT != 0);
         let [first_cell, second_cell, third_cell, fourth_cell] = cell_list;
         // Safety: the values are the frame's and the program's, which stay
         // while the function runs: it can't call the script. The value it
@@ -14446,6 +14452,23 @@ impl<'run> ScriptInterpreter<'run> {
         argument_items: &[PartOperand; SHORT_ARGUMENT_COUNT],
     ) -> Result<(), InstructionFailure> {
         let argument_items = &argument_items[..usize::from(argument_count)];
+        let array_call = ArrayCall {
+            function_number: find_array_number(function_place),
+            argument_count: u32::from(argument_count),
+            is_strict: call_bits & STRICT_CALL_BIT != 0,
+        };
+        #[cfg(not(nphp_runtime))]
+        if let Some(given_value) = call_quick_operands(
+            array_call,
+            &self.slot_cells,
+            self.constant_values,
+            argument_items,
+            self.random_source,
+        ) {
+            release_call_operands(&mut self.slot_cells, argument_items, call_bits);
+            self.write_slot(target_slot, given_value);
+            return Ok(());
+        }
         for (argument_index, argument_operand) in argument_items.iter().enumerate() {
             if let Some(slot_index) = argument_operand.find_slot()
                 && matches!(self.slot_cells[slot_index as usize], ScriptValue::NoValue)
@@ -14453,28 +14476,11 @@ impl<'run> ScriptInterpreter<'run> {
                 return Err(InstructionFailure::UnsetOperand(argument_index));
             }
         }
-        let array_call = ArrayCall {
-            function_number: FIRST_ARRAY_FUNCTION - i64::from(function_place),
-            argument_count: u32::from(argument_count),
-            is_strict: call_bits & crate::script_bytecode::STRICT_CALL_BIT != 0,
-        };
-        #[cfg(not(nphp_runtime))]
-        if let Some(given_value) = call_quick_operands(
-            array_call,
-            &self.slot_cells,
-            &self.constant_values,
-            argument_items,
-            self.random_source,
-        ) {
-            self.release_call_operands(argument_items, call_bits);
-            self.write_slot(target_slot, given_value);
-            return Ok(());
-        }
         let slot_cells = &self.slot_cells;
         let constant_values = &self.constant_values;
         let given_value = give_array_value(
             array_call,
-            |argument_index| {
+            &|argument_index| {
                 let argument_operand = &argument_items[argument_index as usize];
                 view_argument(match argument_operand.find_slot() {
                     Some(slot_index) => &slot_cells[slot_index as usize],
@@ -14484,21 +14490,8 @@ impl<'run> ScriptInterpreter<'run> {
             self.random_source,
             &mut self.pending_message_items,
         )?;
-        self.release_call_operands(argument_items, call_bits);
+        release_call_operands(&mut self.slot_cells, argument_items, call_bits);
         self.give_call_result(target_slot, given_value)
-    }
-
-    /// Lets go of the temporary values a call was given: those of
-    /// `call_bits`.
-    #[inline(always)]
-    fn release_call_operands(&mut self, argument_items: &[PartOperand], call_bits: u8) {
-        for (argument_index, argument_operand) in argument_items.iter().enumerate() {
-            if call_bits >> argument_index & 1 != 0
-                && let Some(slot_index) = argument_operand.find_slot()
-            {
-                release_given_value(&mut self.slot_cells[slot_index as usize]);
-            }
-        }
     }
 
     /// Calls a function of an extension with the values of these slots,
@@ -15189,7 +15182,7 @@ impl<'run> ScriptInterpreter<'run> {
             };
             return give_array_value(
                 array_call,
-                |argument_index| view_argument(&argument_values[argument_index as usize]),
+                &|argument_index| view_argument(&argument_values[argument_index as usize]),
                 self.random_source,
                 &mut self.pending_message_items,
             );
@@ -19117,7 +19110,7 @@ fn give_number_value(
     };
     let given_number = call_number_function(
         number_call,
-        |argument_index| view_argument(&argument_cells[argument_index as usize]),
+        &|argument_index| view_argument(&argument_cells[argument_index as usize]),
         random_source,
         notice_list,
     )
@@ -19178,6 +19171,31 @@ fn give_number_value(
     Ok(given_value)
 }
 
+/// The function on arrays of a [`RunInstruction::CallArray`].
+#[inline(always)]
+fn find_array_number(function_place: u8) -> i64 {
+    FIRST_ARRAY_FUNCTION - i64::from(function_place)
+}
+
+/// Lets go of the temporary values a call was given: those of `call_bits`.
+#[inline(always)]
+fn release_call_operands(
+    slot_cells: &mut [ScriptValue],
+    argument_items: &[PartOperand],
+    call_bits: u8,
+) {
+    if call_bits & !STRICT_CALL_BIT == 0 {
+        return;
+    }
+    for (argument_index, argument_operand) in argument_items.iter().enumerate() {
+        if call_bits >> argument_index & 1 != 0
+            && let Some(slot_index) = argument_operand.find_slot()
+        {
+            release_given_value(&mut slot_cells[slot_index as usize]);
+        }
+    }
+}
+
 /// [`call_quick_array`] with the values of a call's operands, which have
 /// one each. The functions that take a few steps are apart from the others,
 /// whose code uses more registers.
@@ -19236,7 +19254,7 @@ fn call_quick_operands(
 /// are; PHP's warnings for it are added to `message_items`.
 fn give_array_value<'value>(
     array_call: ArrayCall,
-    read_argument: impl Fn(u32) -> ValueView<'value>,
+    read_argument: &dyn Fn(u32) -> ValueView<'value>,
     random_source: &mut RandomSource,
     message_items: &mut Vec<(i64, String)>,
 ) -> Result<ScriptValue, InstructionFailure> {
@@ -19247,7 +19265,7 @@ fn give_array_value<'value>(
             message_items.push((value_notice.find_level(), error_message));
         }
     };
-    call_array_function(array_call, &read_argument, random_source, &mut give_notices)
+    call_array_function(array_call, read_argument, random_source, &mut give_notices)
         .map_err(|function_failure| {
             if is_unshown_call(array_call.function_number) {
                 // PHP runs it with no call, so no trace shows one.
@@ -19356,7 +19374,13 @@ fn call_number_cells(
         random_source,
         (target_slot, function_index),
         &operand_items[..argument_count as usize],
-    )
+    ) && {
+        // The array `min` and `max` looked at: the call's own.
+        if argument_count == 1 {
+            release_given_value(&mut slot_cells[argument_slot as usize]);
+        }
+        true
+    }
 }
 
 /// A call of a function on numbers whose values need no conversion:
@@ -19391,6 +19415,23 @@ fn call_packed_operands(
         };
         let given_number = GivenNumber::NumberValue(NumberValue::IntegerNumber(picked_number));
         return write_known_number(slot_cells, target_slot, given_number);
+    }
+    // `min` and `max` of an array of whole numbers.
+    if let &[array_operand] = given_operands
+        && matches!(function_number, LEAST_FUNCTION | GREATEST_FUNCTION)
+    {
+        return array_operand
+            .view_array(slot_cells, constant_values)
+            .and_then(|array_view| {
+                find_end_number(
+                    array_view.read_place_items(),
+                    function_number == LEAST_FUNCTION,
+                )
+            })
+            .is_some_and(|end_number| {
+                let given_number = GivenNumber::NumberValue(NumberValue::IntegerNumber(end_number));
+                write_known_number(slot_cells, target_slot, given_number)
+            });
     }
     let Some(number_routine) =
         NumberRoutine::find_call(function_number, given_operands.len() as u32)
@@ -19843,7 +19884,13 @@ fn read_character_of(
     container_slot: u32,
     offset_value: i64,
 ) -> Option<u8> {
-    let ScriptValue::TextString(text_value) = &slot_cells[container_slot as usize] else {
+    find_character(&slot_cells[container_slot as usize], offset_value)
+}
+
+/// [`read_character_of`] a value, wherever it is.
+#[inline(always)]
+fn find_character(container_value: &ScriptValue, offset_value: i64) -> Option<u8> {
+    let ScriptValue::TextString(text_value) = container_value else {
         return None;
     };
     let text_bytes = text_value.find_bytes();
@@ -19864,10 +19911,16 @@ fn read_character_into(
     [target_slot, container_slot]: [u32; 2],
     offset_value: i64,
 ) -> bool {
-    let Some(text_byte) = read_character_of(slot_cells, container_slot, offset_value) else {
-        return false;
-    };
-    let target_value = &mut slot_cells[target_slot as usize];
+    let found_byte = read_character_of(slot_cells, container_slot, offset_value);
+    found_byte.is_some_and(|text_byte| {
+        write_character_into(&mut slot_cells[target_slot as usize], text_byte)
+    })
+}
+
+/// The string of one byte into a slot, where the one it holds is when
+/// nothing else uses that: `false`, with nothing done, past a memory limit.
+#[inline(always)]
+fn write_character_into(target_value: &mut ScriptValue, text_byte: u8) -> bool {
     if let ScriptValue::TextString(text_value) = target_value
         && text_value.replace_character(text_byte)
     {
@@ -20950,7 +21003,7 @@ fn add_extension_jumps(
             ),
             _ => (NextJump::NoJump, 0),
         };
-        let is_strict = call_bits & crate::script_bytecode::STRICT_CALL_BIT != 0;
+        let is_strict = call_bits & STRICT_CALL_BIT != 0;
         run_instruction_items[call_index] = RunInstruction::CallExtensionJump(ExtensionStep {
             short_routine,
             call_facts: create_call_facts(1, is_strict),

@@ -415,10 +415,22 @@ pub fn write_exit_call(exit_status: Option<u8>, exit_text: &[u8]) -> u64 {
 }
 
 /// As [`append_call_frame`], with the values' views.
+#[inline(always)]
 pub fn append_frame_views<'value>(
     message_length: u64,
     function_name: &str,
-    argument_views: impl Iterator<Item = ValueView<'value>>,
+    mut argument_views: impl Iterator<Item = ValueView<'value>>,
+) -> u64 {
+    append_listed_views(message_length, function_name, &mut argument_views)
+}
+
+/// [`append_frame_views`], in one copy for all the callers.
+#[cold]
+#[inline(never)]
+fn append_listed_views<'value>(
+    message_length: u64,
+    function_name: &str,
+    argument_views: &mut dyn Iterator<Item = ValueView<'value>>,
 ) -> u64 {
     append_frame_text(message_length, |frame_writer| {
         write_call_frame(function_name.as_bytes(), argument_views, frame_writer)
@@ -581,6 +593,16 @@ pub fn find_stop_kind(thrown_class: Option<ThrownClass>) -> u8 {
     match thrown_class {
         Some(thrown_class) => thrown_class as u8,
         None => OWN_LIMIT_KIND,
+    }
+}
+
+/// The kind byte of a failure of one of PHP's functions.
+#[allow(dead_code)]
+pub fn find_call_kind(function_failure: crate::value_rules::FunctionFailure<'_>) -> u8 {
+    if function_failure.is_fatal() {
+        FATAL_KIND
+    } else {
+        find_stop_kind(function_failure.find_thrown_class())
     }
 }
 

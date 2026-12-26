@@ -5,10 +5,16 @@
 //! function's number a constant; for a value they don't know a routine
 //! does nothing, and the interpreter's loop makes the call.
 
+use super::number_steps::replace_value;
+#[cfg(not(nphp_runtime))]
+use super::release_given_value;
 use super::{ScriptValue, ValueOperand, write_known_number};
+use crate::array_blocks::ArrayView;
 use crate::number_functions::{
     GivenNumber, NumberCall, call_quick_function, find_usual_float, has_usual_form,
 };
+#[cfg(not(nphp_runtime))]
+use crate::quick_arrays::call_quick_array;
 use crate::random_source::RandomSource;
 use crate::value_rules::float_power::{choose_bits, convert_whole};
 use crate::value_rules::*;
@@ -18,6 +24,10 @@ pub(super) const MOST_OPERANDS: usize = 3;
 /// In a [`PackedOperand`]: a number written in the script, in the other
 /// 15 bits.
 const NUMBER_MARK: u16 = 1 << 15;
+/// In a [`PackedOperand`] of a function on arrays, which has no number in
+/// itself: a slot whose value the call lets go of.
+#[cfg(not(nphp_runtime))]
+const MOVED_MARK: u16 = NUMBER_MARK;
 /// In a [`PackedOperand`]: the index of a constant.
 const CONSTANT_MARK: u16 = 1 << 14;
 
@@ -43,6 +53,14 @@ impl PackedOperand {
                 (packed_number.read_number() == whole_number).then_some(packed_number)
             }
         }
+    }
+
+    /// The same operand of a function on arrays, whose call lets go of the
+    /// slot's value.
+    #[cfg(not(nphp_runtime))]
+    pub(super) fn mark_moved(self) -> PackedOperand {
+        debug_assert!(self.find_slot().is_some());
+        PackedOperand(self.0 | MOVED_MARK)
     }
 
     /// The slot whose value it is; `None` for a value written in the
@@ -98,6 +116,43 @@ impl PackedOperand {
             _ => 0,
         };
         Some((is_whole, number_bits))
+    }
+
+    /// The value of a slot or of a constant, for a function on arrays.
+    #[cfg(not(nphp_runtime))]
+    #[inline(always)]
+    fn find_value<'value>(
+        self,
+        slot_cells: &'value [ScriptValue],
+        constant_values: &'value [ScriptValue],
+    ) -> &'value ScriptValue {
+        let found_value = if self.0 & CONSTANT_MARK != 0 {
+            constant_values.get(usize::from(self.0 ^ CONSTANT_MARK))
+        } else {
+            slot_cells.get(usize::from(self.0 & !MOVED_MARK))
+        };
+        found_value.unwrap_or(&ScriptValue::NoValue)
+    }
+
+    /// The array it is, when it is one.
+    #[inline(always)]
+    pub(super) fn view_array<'value>(
+        self,
+        slot_cells: &'value [ScriptValue],
+        constant_values: &'value [ScriptValue],
+    ) -> Option<ArrayView<'value>> {
+        if self.0 & NUMBER_MARK != 0 {
+            return None;
+        }
+        let script_value = if self.0 & CONSTANT_MARK != 0 {
+            constant_values.get(usize::from(self.0 ^ CONSTANT_MARK))?
+        } else {
+            slot_cells.get(usize::from(self.0))?
+        };
+        match script_value {
+            ScriptValue::ArrayItems(array_value) => Some(array_value.find_view()),
+            _ => None,
+        }
     }
 
     /// A number, and a string for a function that reads one; `None` for
@@ -203,6 +258,53 @@ impl NumberRoutine {
         }))
     }
 
+    /// The routine of a function on arrays (`quick_arrays.rs`) for that
+    /// many values; `None` for one that has none, as `array_rand`, which
+    /// needs the script's random numbers.
+    #[cfg(not(nphp_runtime))]
+    pub(super) fn find_array_call(
+        function_number: i64,
+        argument_count: u32,
+    ) -> Option<NumberRoutine> {
+        macro_rules! pick_routine {
+            ($($function_name:ident: $count:literal,)*) => {
+                match (function_number, argument_count) {
+                    $(($function_name, $count) => {
+                        call_array_directly::<{ $function_name }, $count> as CallRoutine
+                    })*
+                    _ => return None,
+                }
+            };
+        }
+        Some(NumberRoutine(pick_routine! {
+            IN_ARRAY_FUNCTION: 2,
+            IN_ARRAY_FUNCTION: 3,
+            NAMED_SEARCH_FUNCTION: 2,
+            NAMED_SEARCH_FUNCTION: 3,
+            SEARCH_FUNCTION: 2,
+            SEARCH_FUNCTION: 3,
+            HAS_KEY_FUNCTION: 2,
+            KEY_EXISTS_FUNCTION: 2,
+            NAMED_KEY_FUNCTION: 2,
+            LIST_KEYS_FUNCTION: 1,
+            LIST_KEYS_FUNCTION: 2,
+            LIST_KEYS_FUNCTION: 3,
+            LIST_VALUES_FUNCTION: 1,
+            FIRST_KEY_FUNCTION: 1,
+            LAST_KEY_FUNCTION: 1,
+            FIRST_VALUE_FUNCTION: 1,
+            LAST_VALUE_FUNCTION: 1,
+            IS_LIST_FUNCTION: 1,
+            COUNT_VALUES_FUNCTION: 1,
+            SUM_FUNCTION: 1,
+            PRODUCT_FUNCTION: 1,
+            COLUMN_FUNCTION: 2,
+            COLUMN_FUNCTION: 3,
+            RANGE_FUNCTION: 2,
+            RANGE_FUNCTION: 3,
+        }))
+    }
+
     #[inline(always)]
     pub(super) fn run_call(
         self,
@@ -212,6 +314,51 @@ impl NumberRoutine {
     ) -> bool {
         (self.0)(slot_cells, constant_values, call_place)
     }
+}
+
+/// The routine of one function on arrays with that many values, each where
+/// it is.
+#[cfg(not(nphp_runtime))]
+fn call_array_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &NumberPlace,
+) -> bool {
+    let given_value = call_quick_array(
+        FUNCTION_NUMBER,
+        ARGUMENT_COUNT,
+        #[inline(always)]
+        |argument_index| {
+            call_place.operand_items[argument_index as usize]
+                .find_value(slot_cells, constant_values)
+        },
+        // Never called: no function here takes a random number.
+        |last_number| last_number,
+    );
+    let Some(given_value) = given_value else {
+        return false;
+    };
+    let joined_marks = call_place
+        .operand_items
+        .iter()
+        .fold(0, |joined_marks, packed_operand| {
+            joined_marks | packed_operand.0
+        });
+    if joined_marks & MOVED_MARK != 0 {
+        for packed_operand in call_place.operand_items {
+            if packed_operand.0 & MOVED_MARK != 0
+                && let Some(moved_cell) =
+                    slot_cells.get_mut(usize::from(packed_operand.0 ^ MOVED_MARK))
+            {
+                release_given_value(moved_cell);
+            }
+        }
+    }
+    let Some(target_cell) = slot_cells.get_mut(usize::from(call_place.target_slot)) else {
+        return false;
+    };
+    replace_value(target_cell, given_value);
+    true
 }
 
 /// Whether a function's quick rules know strings.

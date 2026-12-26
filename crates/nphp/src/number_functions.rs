@@ -411,11 +411,12 @@ pub fn pick_extreme(
 }
 
 /// The call of a number function: what it gives, or the error PHP throws.
-/// PHP's warnings go in `notice_list`.
+/// PHP's warnings go in `notice_list`. (One copy of the functions' code
+/// for every way a call holds its values.)
 #[inline(never)]
 pub fn call_number_function<'value>(
     number_call: NumberCall,
-    read_argument: impl Fn(u32) -> ValueView<'value>,
+    read_argument: &dyn Fn(u32) -> ValueView<'value>,
     random_source: &mut RandomSource,
     notice_list: &NoticeList,
 ) -> Result<GivenNumber, FunctionFailure<'static>> {

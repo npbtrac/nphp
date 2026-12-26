@@ -23,17 +23,21 @@ use crate::array_items::{
     find_recent_places, forget_last_miss, read_kept_block, read_miss_numbers, release_bytes,
     resize_bytes, swap_kept_block, write_miss_numbers,
 };
-use crate::item_scans::{has_block_items, write_number_run};
-use crate::key_texts::pack_key_bytes;
+use crate::item_scans::{copy_item_bytes, has_block_items, write_number_run};
+use crate::key_texts::{are_packed_words, pack_key_bytes};
 use crate::name_hasher::NameHasher;
 #[cfg(not(nphp_runtime))]
 use crate::script_value::TextValue;
 use crate::value_rules::{PointerUse, ValueView};
 
-#[path = "table_filler.rs"]
-mod table_filler;
+#[path = "array_fillers.rs"]
+mod array_fillers;
+#[path = "row_keys.rs"]
+mod row_keys;
 #[allow(unused_imports)]
-pub use table_filler::{TableFiller, TableKey};
+pub use array_fillers::{ListFiller, MOST_COUNTED_ITEMS, TableFiller, TableKey, ValueCounter};
+#[allow(unused_imports)]
+pub use row_keys::RowKey;
 
 /// The use count of an array that is never freed: the empty one, and
 /// those written in the script of a compiled program.
@@ -417,7 +421,10 @@ impl SearchedKey for ByteKey<'_> {
 
     #[inline(always)]
     fn hash_key(self, hash_seed: (u64, u64)) -> u32 {
-        hash_array_key(hash_seed, ArrayKey::TextKey(self.key_bytes))
+        if self.packed_word != 0 {
+            return hash_key_word(hash_seed, self.packed_word) | TEXT_KEY_FLAG;
+        }
+        hash_long_key(hash_seed, self.key_bytes)
     }
 
     #[inline(always)]
@@ -500,6 +507,9 @@ impl SearchedKey for HeldKey<'_> {
 
     #[inline(always)]
     fn hash_key(self, hash_seed: (u64, u64)) -> u32 {
+        if self.packed_word != 0 {
+            return hash_key_word(hash_seed, self.packed_word) | TEXT_KEY_FLAG;
+        }
         let packed_hash = NameHasher::hash_packed(hash_seed, self.read_bytes(), self.key_length);
         (packed_hash >> 32) as u32 | TEXT_KEY_FLAG
     }
@@ -528,18 +538,29 @@ impl SearchedKey for HeldKey<'_> {
     }
 }
 
+/// The hash of the word a table keeps for a whole number or a packed
+/// string ([`crate::key_texts`]): both halves of a product of 128 bits by
+/// numbers nobody outside knows.
+#[inline(always)]
+pub fn hash_key_word(hash_seed: (u64, u64), key_word: u64) -> u32 {
+    let number_product = u128::from(key_word ^ hash_seed.0) * u128::from(hash_seed.1 | 1);
+    ((number_product as u64 ^ (number_product >> 64) as u64) >> 32) as u32
+}
+
+/// The hash of a string that is not packed.
+#[inline(always)]
+fn hash_long_key(hash_seed: (u64, u64), key_bytes: &[u8]) -> u32 {
+    (NameHasher::hash_bytes(hash_seed, key_bytes) >> 32) as u32 | TEXT_KEY_FLAG
+}
+
 /// The hash of a key, with [`TEXT_KEY_FLAG`] when it is a string.
 #[inline(always)]
 pub fn hash_array_key(hash_seed: (u64, u64), array_key: ArrayKey<'_>) -> u32 {
     match array_key {
         ArrayKey::WholeNumber(key_number) => {
-            let number_product =
-                u128::from(key_number as u64 ^ hash_seed.0) * u128::from(hash_seed.1 | 1);
-            ((number_product as u64 ^ (number_product >> 64) as u64) >> 32) as u32 & !TEXT_KEY_FLAG
+            hash_key_word(hash_seed, key_number as u64) & !TEXT_KEY_FLAG
         }
-        ArrayKey::TextKey(key_bytes) => {
-            (NameHasher::hash_bytes(hash_seed, key_bytes) >> 32) as u32 | TEXT_KEY_FLAG
-        }
+        ArrayKey::TextKey(key_bytes) => ByteKey::create_key(key_bytes).hash_key(hash_seed),
     }
 }
 
@@ -990,6 +1011,23 @@ impl<'array> ArrayView<'array> {
                 Some(&*(self.find_keys().add(place_index) as *const KeyText))
             },
             ArrayKey::WholeNumber(_) => None,
+        }
+    }
+
+    /// The words and the hashes of a table's used places, one after the
+    /// other; `None` for a list.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn read_key_rows(self) -> Option<(&'array [u64], &'array [u32])> {
+        if self.is_list() {
+            return None;
+        }
+        // Safety: every place in use has both.
+        unsafe {
+            Some((
+                core::slice::from_raw_parts(self.find_keys(), self.count_places()),
+                core::slice::from_raw_parts(self.find_hashes(), self.count_places()),
+            ))
         }
     }
 
@@ -1777,13 +1815,6 @@ impl<'array> ArrayView<'array> {
         );
     }
 
-    /// [`Self::has_text_key`] of a string's bytes, in a table.
-    #[allow(dead_code)]
-    #[inline(always)]
-    pub fn has_text_at(self, place_index: usize, byte_key: ByteKey<'_>) -> bool {
-        self.has_text_key(place_index, byte_key)
-    }
-
     /// Whether a place of this table has a string of these bytes as its
     /// key, and a value.
     #[inline(always)]
@@ -2060,7 +2091,7 @@ unsafe fn release_block_chain(first_header: *mut ArrayHeader) {
             };
             for place_index in 0..block_count {
                 let item_address = item_start.add(place_index);
-                if !(*item_address).is_block() {
+                if (*item_address).release_shared_text() || !(*item_address).is_block() {
                     continue;
                 }
                 let item_value = item_address.read();
@@ -2093,7 +2124,17 @@ unsafe fn release_emptied_block(array_view: ArrayView<'_>) {
     // Safety: the caller's promise.
     unsafe {
         let array_header = array_view.header_address.as_ptr();
-        if !array_view.is_list() {
+        // Keys of whole numbers, and strings that are in the table itself,
+        // have nothing to let go of.
+        let key_marks = (*array_header).key_marks;
+        if !array_view.is_list()
+            && key_marks & NUMBER_KEYS_MARK == 0
+            && !(key_marks & TEXT_KEYS_MARK != 0
+                && are_packed_words(core::slice::from_raw_parts(
+                    array_view.find_keys(),
+                    array_view.count_places(),
+                )))
+        {
             for place_index in 0..array_view.count_places() {
                 release_key(array_view, place_index);
             }
@@ -3214,11 +3255,7 @@ impl ArrayValue {
         // Safety: a list of ours with room for them; a value with no block
         // of its own is its bytes.
         unsafe {
-            core::ptr::copy_nonoverlapping(
-                place_items.as_ptr(),
-                array_value.find_view().find_items(),
-                place_items.len(),
-            );
+            copy_item_bytes(place_items, array_value.find_view().find_items());
             let array_header = array_value.header_address.as_ptr();
             (*array_header).used_count = place_items.len() as u32;
             (*array_header).element_count = place_items.len() as u32;

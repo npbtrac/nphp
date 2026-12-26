@@ -5,12 +5,12 @@ use std::alloc::{Layout, alloc, dealloc, realloc};
 use std::sync::atomic::{AtomicU16, AtomicU64};
 
 use crate::array_blocks::{
-    ARRAY_HEADER_SIZE, ArrayValue, ArrayView, LastMiss, TABLE_PLACE_SIZE, fill_table_index,
-    find_block_size,
+    ARRAY_HEADER_SIZE, ArrayKey, ArrayValue, ArrayView, HeldKey, LastMiss, TABLE_PLACE_SIZE,
+    fill_table_index, find_block_size,
 };
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
 use crate::script_value::{ScriptValue, TextValue, release_block_bytes, reserve_block_bytes};
-use crate::value_rules::NumberValue;
+use crate::value_rules::{NumberValue, find_text_key};
 
 pub type ItemValue = ScriptValue;
 /// A string as the interpreter has it, whose block a longer key uses.
@@ -36,6 +36,10 @@ thread_local! {
     /// (`script_allocator.rs`).
     static KEPT_FIRST_BLOCKS: [core::cell::Cell<*mut u8>; KEPT_BLOCK_COUNT] =
         const { [const { core::cell::Cell::new(core::ptr::null_mut()) }; KEPT_BLOCK_COUNT] };
+    /// The strings of one byte `range` gave, by their byte, as their
+    /// blocks' addresses: 0 for one not made yet.
+    static BYTE_TEXTS: [core::cell::Cell<u64>; 256] =
+        const { [const { core::cell::Cell::new(0) }; 256] };
     /// The last key a large table was found not to have.
     static LAST_MISS: [core::cell::Cell<u64>; 4] = const { [const { core::cell::Cell::new(0) }; 4] };
     /// The strings of the short keys read last, as their blocks' addresses
@@ -147,6 +151,13 @@ impl ScriptValue {
         matches!(self, ScriptValue::NoValue | ScriptValue::NullValue)
     }
 
+    /// Lets go of a string that more places use: `false`, with nothing
+    /// done, for any other value. What is in memory is then no use of it.
+    #[inline(always)]
+    pub fn release_shared_text(&mut self) -> bool {
+        matches!(self, ScriptValue::TextString(text_value) if text_value.release_shared())
+    }
+
     /// Whether it is a string or an array.
     #[inline(always)]
     pub fn is_block(&self) -> bool {
@@ -190,11 +201,31 @@ impl ScriptValue {
         ScriptValue::IntegerNumber(whole_number)
     }
 
-    /// Adds 1 to a whole number, whose count is far from the largest.
+    /// Whether an array has this value as a key: `None` for one that is
+    /// neither a whole number nor a string.
     #[inline(always)]
-    pub fn add_one(&mut self) {
+    pub fn is_key_of(&self, array_view: ArrayView<'_>) -> Option<bool> {
+        let found_item = match self {
+            ScriptValue::IntegerNumber(key_number) => {
+                array_view.find_item(ArrayKey::WholeNumber(*key_number))
+            }
+            ScriptValue::TextString(key_text) => match HeldKey::create_key(key_text) {
+                _ if let Some(key_word) = self.read_letter_word() => {
+                    return Some(array_view.has_word_key(key_word));
+                }
+                Some(held_key) => array_view.find_held_text(held_key),
+                None => array_view.find_item(find_text_key(key_text.find_bytes())),
+            },
+            _ => return None,
+        };
+        Some(found_item.is_some())
+    }
+
+    /// Adds to a whole number, a count far from the largest.
+    #[inline(always)]
+    pub fn add_whole(&mut self, added_number: i64) {
         if let ScriptValue::IntegerNumber(whole_number) = self {
-            *whole_number += 1;
+            *whole_number += added_number;
         }
     }
 
@@ -258,6 +289,33 @@ impl ScriptValue {
         let mut text_bytes = vec![0; most_length];
         let text_length = fill_bytes(&mut text_bytes);
         TextValue::create_joined(&text_bytes[..text_length], b"").map(ScriptValue::TextString)
+    }
+
+    /// A string of one byte: another use of the one kept for each byte
+    /// ([`BYTE_TEXTS`]). `None` past a memory limit.
+    #[inline(always)]
+    pub fn create_character(text_byte: u8) -> Option<ScriptValue> {
+        BYTE_TEXTS.with(|byte_texts| {
+            let mut kept_address = byte_texts[usize::from(text_byte)].get();
+            if kept_address == 0 {
+                kept_address = ScriptValue::keep_character(text_byte)?;
+            }
+            // Safety: the address of a string that is never let go of.
+            let kept_text = core::mem::ManuallyDrop::new(unsafe {
+                core::mem::transmute::<u64, TextValue>(kept_address)
+            });
+            Some(ScriptValue::TextString(TextValue::clone(&kept_text)))
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keep_character(text_byte: u8) -> Option<u64> {
+        let text_value = TextValue::create_joined(&[text_byte], b"")?;
+        // Safety: a string is the address of its block, 8 bytes and never 0.
+        let kept_address = unsafe { core::mem::transmute::<TextValue, u64>(text_value) };
+        BYTE_TEXTS.with(|byte_texts| byte_texts[usize::from(text_byte)].set(kept_address));
+        Some(kept_address)
     }
 
     /// `.=` on a string: `false` past a memory limit.

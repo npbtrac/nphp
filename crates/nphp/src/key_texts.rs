@@ -18,7 +18,7 @@ pub const MOST_PACKED_KEY: usize = 7;
 /// How many strings of packed keys are kept to be given again
 /// ([`share_kept_key`]): each at the place its key has in its table, so
 /// the keys of one table of no more than these never take each other's.
-pub const KEPT_KEY_COUNT: usize = 16;
+pub const KEPT_KEY_COUNT: usize = 64;
 
 /// What is kept of a packed key a script read as a string: its word, and
 /// the address of its string's block, 0 until it was read twice.
@@ -65,6 +65,15 @@ pub const fn pack_key_bytes(key_bytes: &[u8]) -> u64 {
         0
     };
     join_key_word(key_number, key_length)
+}
+
+/// Whether all these words of string keys are the keys themselves.
+#[inline(always)]
+pub fn are_packed_words(key_words: &[u64]) -> bool {
+    key_words
+        .iter()
+        .fold(1, |joined_bits, key_word| joined_bits & key_word)
+        != 0
 }
 
 /// Whether a word a table keeps for a string key is the key itself.
@@ -241,10 +250,11 @@ impl KeyText {
 /// block itself, so nothing writes over its bytes.
 #[inline(always)]
 pub fn share_kept_key(key_place: usize, key_word: u64) -> Option<KeyBlock> {
-    let [kept_word, block_word] = read_kept_key(key_place);
-    if kept_word == key_word && block_word != 0 {
-        let kept_text = core::mem::ManuallyDrop::new(KeyText(block_word));
-        return kept_text.find_block().cloned();
+    let kept_key = read_kept_key(key_place);
+    if kept_key[0] == key_word && kept_key[1] != 0 {
+        // Safety: the address is that of a block, all a string of the mode
+        // is, which has a use while it is kept.
+        return Some(unsafe { (*(&raw const kept_key[1] as *const KeyBlock)).clone() });
     }
     keep_read_key(key_place, key_word)
 }

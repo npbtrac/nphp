@@ -845,6 +845,60 @@ fn survive_hostile_arrays() {
     ]);
 }
 
+/// The functions that look into an array (epic 21, story 1): ranges past
+/// every limit, sums past 64 bits, and a list too large to be kept twice.
+#[test]
+fn survive_array_functions() {
+    check_hostile_cases(vec![
+        create_case(
+            "range-past-memory-limit",
+            "<?php\n$a = range(1, 100000000);\n",
+            (FAILURE_EXIT_CODE, MEMORY_TEXT),
+        ),
+        create_case(
+            "float-range-past-memory-limit",
+            "<?php\n$a = range(0, 1e8, 0.5);\n",
+            (FAILURE_EXIT_CODE, MEMORY_TEXT),
+        ),
+        create_case(
+            "widest-range",
+            "<?php\n$a = range(PHP_INT_MIN, PHP_INT_MAX);\n",
+            (
+                FAILURE_EXIT_CODE,
+                "ValueError: The supplied range exceeds the maximum array size",
+            ),
+        ),
+        create_case(
+            "widest-steps",
+            "<?php\n$n = PHP_INT_MAX;\necho count(range(PHP_INT_MIN, $n, $n)), array_sum(range(PHP_INT_MIN, $n, $n)), count(range($n, $n - 2)), 'end';\n",
+            (0, "303end"),
+        ),
+        create_case(
+            "keys-past-memory-limit",
+            "<?php\nini_set('memory_limit', '2M');\n$a = range(1, 60000);\n$k = array_keys($a);\n$m = array_keys($a);\n",
+            (FAILURE_EXIT_CODE, SMALL_MEMORY_TEXT),
+        ),
+        create_case(
+            "counts-past-memory-limit",
+            "<?php\nini_set('memory_limit', '2M');\n$a = range(60000, 1);\n$c = array_count_values($a);\n",
+            (FAILURE_EXIT_CODE, SMALL_MEMORY_TEXT),
+        ),
+        create_case(
+            "sums-past-64-bits",
+            "<?php\n$a = range(1, 40);\n$b = [PHP_INT_MAX, PHP_INT_MAX, PHP_INT_MIN];\necho array_product($a), ' ', array_sum($b), ' ', max($b), ' ', min($b), 'end';\n",
+            (
+                0,
+                "8.159152832479E+47 9.2233720368548E+18 9223372036854775807 -9223372036854775808end",
+            ),
+        ),
+        create_case(
+            "array-in-itself-many-times",
+            "<?php\n$a = [1];\nfor ($i = 0; $i < 300; $i++) { $a = array_values([$a]); }\necho in_array([2], $a) ? 'in' : 'out', array_sum(array_keys($a)), 'end';\n",
+            (0, "out0end"),
+        ),
+    ]);
+}
+
 /// Functions on numbers (epic 20, story 6) with digits without end, sizes
 /// past the memory, modes, bases and types there are none of, hundreds of
 /// values, and calls inside calls.

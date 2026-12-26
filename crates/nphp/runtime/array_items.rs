@@ -4,19 +4,47 @@
 
 use core::sync::atomic::{AtomicU16, AtomicU64};
 
-use crate::array_blocks::{ArrayValue, ArrayView, LastMiss};
+use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, LastMiss};
 use crate::native_layout::{
-    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG,
+    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, STATIC_COUNT, NULL_TAG,
     KEPT_BLOCKS_ADDRESS, KEPT_KEYS_ADDRESS, KEPT_KEYS_SIZE, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
     RECENT_PLACES_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 pub use crate::native_layout::KEPT_BLOCK_COUNT;
-use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, MOST_PACKED_KEY, join_key_word, pack_key_bytes};
+use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, MOST_PACKED_KEY, pack_key_bytes};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell,
 };
-use crate::value_rules::{NumberValue, ValueView};
+use crate::value_rules::{NumberValue, ValueView, find_text_key};
+
+/// A string of one byte as the program's data has a string written in the
+/// script: a block that is never counted, changed or freed.
+#[repr(C, align(8))]
+struct ByteText {
+    text_block: TextBlock,
+    text_bytes: [u8; 8],
+}
+
+/// The string of each byte, 6 KiB in the program's file.
+static BYTE_TEXTS: [ByteText; 256] = {
+    let mut byte_texts = [const {
+        ByteText {
+            text_block: TextBlock {
+                reference_count: STATIC_COUNT,
+                text_length: 1,
+                block_size: 0,
+            },
+            text_bytes: [0; 8],
+        }
+    }; 256];
+    let mut byte_index = 0;
+    while byte_index < byte_texts.len() {
+        byte_texts[byte_index].text_bytes[0] = byte_index as u8;
+        byte_index += 1;
+    }
+    byte_texts
+};
 
 /// A value in an array: a cell, which holds its string or its array.
 #[repr(transparent)]
@@ -47,11 +75,18 @@ impl ItemValue {
     /// # Safety
     /// The cell has a value.
     #[allow(dead_code)]
+    #[inline(always)]
     pub unsafe fn copy_from(value_cell: *const ValueCell) -> ItemValue {
-        let mut item_value = ItemValue::NO_VALUE;
-        // Safety: the caller's promise.
-        unsafe { copy_cell(&mut item_value.0, value_cell) };
-        item_value
+        // Safety: the caller's promise; a value with no block of its own is
+        // its bytes.
+        unsafe {
+            if !(*(value_cell as *const ItemValue)).is_block() {
+                return (value_cell as *const ItemValue).read();
+            }
+            let mut item_value = ItemValue::NO_VALUE;
+            copy_cell(&mut item_value.0, value_cell);
+            item_value
+        }
     }
 
     /// The cell, which now holds the value's use.
@@ -93,6 +128,29 @@ impl ItemValue {
     #[inline(always)]
     pub fn is_missing(&self) -> bool {
         matches!(read_tag(&self.0), UNSET_TAG | NULL_TAG)
+    }
+
+    /// Lets go of a string that more places use, or of one written in the
+    /// program: `false`, with nothing done, for any other value. What is in
+    /// memory is then no use of it.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn release_shared_text(&mut self) -> bool {
+        if read_tag(&self.0) != TEXT_TAG {
+            return false;
+        }
+        // Safety: the tag says that the payload is a live block.
+        unsafe {
+            let use_count = &mut (*(self.0.cell_payload as *mut TextBlock)).reference_count;
+            if *use_count < 2 {
+                return false;
+            }
+            // One written in the program counts no uses.
+            if *use_count != crate::native_layout::STATIC_COUNT {
+                *use_count -= 1;
+            }
+        }
+        true
     }
 
     /// Whether it is a string or an array.
@@ -173,11 +231,27 @@ impl ItemValue {
         })
     }
 
-    /// Adds 1 to a whole number, whose count is far from the largest.
+    /// Whether an array has this value as a key: `None` for one that is
+    /// neither a whole number nor a string.
     #[allow(dead_code)]
     #[inline(always)]
-    pub fn add_one(&mut self) {
-        self.0.cell_payload += 1;
+    pub fn is_key_of(&self, array_view: ArrayView<'_>) -> Option<bool> {
+        if let Some(key_word) = self.read_letter_word() {
+            return Some(array_view.has_word_key(key_word));
+        }
+        let array_key = match self.view_value() {
+            ValueView::IntegerNumber(key_number) => ArrayKey::WholeNumber(key_number),
+            ValueView::TextBytes(key_bytes) => find_text_key(key_bytes),
+            _ => return None,
+        };
+        Some(array_view.find_item(array_key).is_some())
+    }
+
+    /// Adds to a whole number, a count far from the largest.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn add_whole(&mut self, added_number: i64) {
+        self.0.cell_payload += added_number as u64;
     }
 
     /// The word a string of at most 7 bytes has as a key
@@ -203,9 +277,13 @@ impl ItemValue {
             if first_word as u8 <= b'9' {
                 return None;
             }
-            // What is past its last byte is not the string's.
-            let key_number = first_word & (u64::MAX >> (64 - 8 * text_length));
-            Some(join_key_word(key_number, text_length as usize))
+            // What is past its last byte is not the string's. In two
+            // shifts, [`crate::key_texts::join_key_word`].
+            let unused_bits = 64 - 8 * text_length;
+            let key_word = (first_word << unused_bits) >> (unused_bits - 8)
+                | u64::from(2 * text_length + 1);
+            debug_assert!(key_word as u8 as u32 / 2 == text_length);
+            Some(key_word)
         }
     }
 
@@ -263,6 +341,17 @@ impl ItemValue {
             (*text_block).text_length = fill_bytes(text_bytes).min(most_length) as u32;
             Some(ItemValue(KeyBlock(text_block).into_cell()))
         }
+    }
+
+    /// A string of one byte: the program's own of that byte, which is
+    /// never counted ([`BYTE_TEXTS`]).
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn create_character(text_byte: u8) -> Option<ItemValue> {
+        Some(ItemValue(ValueCell {
+            cell_payload: &raw const BYTE_TEXTS[usize::from(text_byte)] as u64,
+            cell_tag: u64::from(TEXT_TAG),
+        }))
     }
 
     /// `.=` on a string: `false` past a memory limit.
@@ -438,13 +527,18 @@ impl TextStart {
                 if read_tag(&item_value.0) != TEXT_TAG {
                     return true;
                 }
-                // Safety: as in [`ItemValue::read_letter_word`]; one of
-                // this length has a byte.
+                // Safety: as in [`ItemValue::read_letter_word`]. After an
+                // empty string there may be nothing: its own header is
+                // read for it, whose length is not the wanted one.
                 unsafe {
                     let text_block = item_value.0.cell_payload as *const TextBlock;
-                    (*text_block).text_length == self.text_length
-                        && (*(text_block.add(1) as *const u64) ^ self.first_word) & self.used_bits
-                            == 0
+                    let text_length = (*text_block).text_length;
+                    let word_address = text_block.add(usize::from(text_length != 0)) as *const u64;
+                    // One jump for the two tests: which of the lengths the
+                    // next string has can't be guessed.
+                    u64::from(text_length ^ self.text_length)
+                        | (*word_address ^ self.first_word) & self.used_bits
+                        == 0
                 }
             })
             .unwrap_or(place_items.len())
@@ -575,6 +669,7 @@ impl KeyBlock {
 }
 
 impl Clone for KeyBlock {
+    #[inline(always)]
     fn clone(&self) -> KeyBlock {
         // Safety: the block is live as long as this use of it.
         unsafe { KeyBlock::share_block(self.0) }
@@ -598,8 +693,9 @@ pub fn create_text_key(key_bytes: &[u8]) -> Option<KeyText> {
 pub fn allocate_bytes(byte_count: usize) -> *mut u8 {
     let heap_state = find_heap_state();
     let byte_count = byte_count as u64;
-    if byte_count > MAX_TEXT_TOTAL - heap_state.live_bytes
-        || !crate::script_memory::check_block_memory(byte_count)
+    // The script's limit first: its error is PHP's.
+    if !crate::script_memory::check_block_memory(byte_count)
+        || byte_count > MAX_TEXT_TOTAL - heap_state.live_bytes
     {
         return core::ptr::null_mut();
     }

@@ -26,10 +26,18 @@ use super::{
     walk_whole_run, write_held_text, write_joined_text, write_keyed_item, write_known_character,
     write_known_item, write_nearby_keyed, write_nearby_known,
 };
+#[cfg(not(nphp_runtime))]
+use super::{call_quick_operands, find_array_number, release_call_operands};
+#[cfg(not(nphp_runtime))]
+use crate::array_functions::ArrayCall;
 use crate::php_messages::NoticeList;
 use crate::random_source::measure_range;
 use crate::scope_names::ScopeNames;
+#[cfg(not(nphp_runtime))]
+use crate::script_bytecode::STRICT_CALL_BIT;
 use crate::script_bytecode::WholeCast;
+#[cfg(not(nphp_runtime))]
+use crate::value_rules::PICK_KEYS_FUNCTION;
 use crate::value_rules::float_power::convert_whole;
 use crate::value_rules::{
     CastKind, IS_FINITE_FUNCTION, IS_INFINITE_FUNCTION, IS_NAN_FUNCTION, MERSENNE_RAND_FUNCTION,
@@ -1479,6 +1487,39 @@ fn find_direct_call(
                     next_index: next_index.wrapping_add(u32::from(argument_count) + 1),
                 });
             }
+            #[cfg(not(nphp_runtime))]
+            RunInstruction::CallArray {
+                target_slot,
+                function_place,
+                argument_count,
+                call_bits,
+                argument_items,
+            } => {
+                let number_routine = NumberRoutine::find_array_call(
+                    find_array_number(function_place),
+                    argument_count.into(),
+                )?;
+                let mut operand_items = [PackedOperand::default(); MOST_OPERANDS];
+                for argument_index in 0..usize::from(argument_count) {
+                    let argument_operand = argument_items.get(argument_index)?.find_operand()?;
+                    let packed_operand = PackedOperand::pack_operand(argument_operand)?;
+                    let is_moved = call_bits >> argument_index & 1 != 0
+                        && packed_operand.find_slot().is_some();
+                    *operand_items.get_mut(argument_index)? = if is_moved {
+                        packed_operand.mark_moved()
+                    } else {
+                        packed_operand
+                    };
+                }
+                return Some(NumberStep::CallDirect {
+                    number_routine,
+                    call_place: NumberPlace {
+                        target_slot: find_slots([target_slot])?[0],
+                        operand_items,
+                    },
+                    next_index,
+                });
+            }
             _ => (0..=MOST_COPIES).find_map(|copy_distance| {
                 match *step_items.get(step_index + copy_distance)? {
                     RunInstruction::CallNumberSlots {
@@ -1848,6 +1889,10 @@ fn find_item_end(run_instruction: &RunInstruction, step_index: usize) -> usize {
 
 /// Whether [`run_aside_step`] knows a step.
 fn is_aside_step(run_instruction: &RunInstruction) -> bool {
+    #[cfg(not(nphp_runtime))]
+    if let RunInstruction::CallArray { function_place, .. } = *run_instruction {
+        return find_array_number(function_place) != PICK_KEYS_FUNCTION;
+    }
     matches!(
         run_instruction,
         RunInstruction::CopyConstant { .. }
@@ -5669,6 +5714,34 @@ fn run_aside_step(
                 (*right_number, *added_number),
             )?;
             return (after_index as usize).checked_sub(aside_source.first_index);
+        }
+        // One with no routine of its own.
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::CallArray {
+            target_slot,
+            function_place,
+            argument_count,
+            call_bits,
+            ref argument_items,
+        } => {
+            let argument_items = &argument_items[..usize::from(argument_count)];
+            let array_call = ArrayCall {
+                function_number: find_array_number(function_place),
+                argument_count: argument_count.into(),
+                is_strict: call_bits & STRICT_CALL_BIT != 0,
+            };
+            // Never read: `array_rand` is no step of this loop.
+            let mut unused_source = RandomSource::create_from_seed(0);
+            let given_value = call_quick_operands(
+                array_call,
+                slot_cells,
+                constant_values,
+                argument_items,
+                &mut unused_source,
+            )?;
+            release_call_operands(slot_cells, argument_items, call_bits);
+            slot_cells[target_slot as usize] = given_value;
+            return Some(step_index + 1);
         }
         // Off when the loop's steps were made ([`find_switch_step`]).
         RunInstruction::GeneralStep(CodeInstruction::JumpUnlessDeclared {

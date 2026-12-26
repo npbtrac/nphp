@@ -6,17 +6,22 @@
 //!
 //! [`call_array_function`]: crate::array_functions::call_array_function
 
-use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, ByteKey, TableFiller, TableKey};
+use crate::array_blocks::{
+    ArrayKey, ArrayValue, ArrayView, ListFiller, MOST_COUNTED_ITEMS, RowKey, TableFiller,
+    ValueCounter, is_text_hash,
+};
 use crate::array_functions::{
     create_byte_range, create_float_range, find_next_match, has_list_keys, pick_places,
 };
 use crate::array_items::{ItemValue, TextStart};
 use crate::item_scans::{add_numbers, find_number_stop};
+use crate::key_texts::{is_packed_word, share_kept_key};
 use crate::value_rules::*;
 
 /// A call of the function `function_number`, which its caller knows when it
-/// is built. `read_item` gives the values, `argument_count` of them;
-/// `pick_index` a number from 0 to the one it gets, at random.
+/// is built. `read_item` gives the values, `argument_count` of them, where
+/// a variable with no value is never an ordinary one; `pick_index` gives a
+/// number from 0 to the one it gets, at random.
 #[inline(always)]
 pub fn call_quick_array<'value>(
     function_number: i64,
@@ -28,6 +33,9 @@ pub fn call_quick_array<'value>(
         (IN_ARRAY_FUNCTION | NAMED_SEARCH_FUNCTION | SEARCH_FUNCTION, 2 | 3) => {
             let array_view = read_item(1).view_array()?;
             let is_exact = argument_count == 3 && read_boolean(read_item(2))?;
+            if read_item(0).is_unset() {
+                return None;
+            }
             let found_place = find_quick_match(array_view, read_item(0), is_exact, 0);
             match found_place {
                 Some(place_index) if function_number == SEARCH_FUNCTION => {
@@ -38,14 +46,16 @@ pub fn call_quick_array<'value>(
         }
         (HAS_KEY_FUNCTION | KEY_EXISTS_FUNCTION | NAMED_KEY_FUNCTION, 2) => {
             let array_view = read_item(1).view_array()?;
-            let array_key = read_plain_key(read_item(0))?;
-            Some(ItemValue::create_boolean(
-                array_view.find_key_place(array_key).is_some(),
-            ))
+            read_item(0)
+                .is_key_of(array_view)
+                .map(ItemValue::create_boolean)
         }
         (LIST_KEYS_FUNCTION, 1) => list_quick_keys(read_item(0).view_array()?),
         (LIST_KEYS_FUNCTION, 2 | 3) => {
             let is_exact = argument_count == 3 && read_boolean(read_item(2))?;
+            if read_item(1).is_unset() {
+                return None;
+            }
             list_quick_matches(read_item(0).view_array()?, read_item(1), is_exact)
         }
         (LIST_VALUES_FUNCTION, 1) => list_quick_values(read_item(0).view_array()?),
@@ -210,15 +220,23 @@ fn list_quick_keys(array_view: ArrayView<'_>) -> Option<ItemValue> {
     if array_view.is_list() {
         return ArrayValue::create_number_list(0, element_count, 1).map(ItemValue::create_array);
     }
-    let mut place_index = 0;
-    let key_list = ArrayValue::fill_list(element_count, || {
-        let key_item = create_quick_key(array_view, place_index);
-        place_index += 1;
-        key_item
-    })?;
-    // Fewer: past a memory limit.
-    (place_index == element_count && key_list.find_view().count_elements() == element_count)
-        .then(|| ItemValue::create_array(key_list))
+    let (key_words, key_hashes) = array_view.read_key_rows()?;
+    let mut list_filler = ListFiller::create_filler(element_count)?;
+    for (place_index, (&key_word, &key_hash)) in key_words.iter().zip(key_hashes).enumerate() {
+        let key_item = if !is_text_hash(key_hash) {
+            ItemValue::create_integer(key_word as i64)
+        } else if is_packed_word(key_word)
+            // As both modes count places: from 1.
+            && let Some(key_text) = share_kept_key(place_index + 1, key_word)
+        {
+            ItemValue::create_text(key_text)
+        } else {
+            create_quick_key(array_view, place_index)?
+        };
+        // Safety: one for each element.
+        unsafe { list_filler.add_item(key_item) };
+    }
+    Some(ItemValue::create_array(list_filler.finish_list()))
 }
 
 /// `array_keys($array, $value)`.
@@ -259,38 +277,92 @@ fn list_quick_values(array_view: ArrayView<'_>) -> Option<ItemValue> {
 fn count_quick_values(array_view: ArrayView<'_>) -> Option<ItemValue> {
     let place_items = array_view.read_place_items();
     let first_item = place_items.first()?;
-    let mut table_filler = if first_item.view_integer().is_some_and(|number| number != 0)
-        || first_item.read_letter_word().is_some()
+    let has_numbers = first_item.view_integer().is_some();
+    // A table whose first key is 0 may be a list.
+    if first_item.view_integer() == Some(0)
+        || !has_numbers && first_item.read_letter_word().is_none()
     {
-        TableFiller::create_filler(place_items.len())?
-    } else {
         return None;
-    };
-    if first_item.view_integer().is_some() {
-        for item_value in place_items {
-            let table_key = table_filler.hash_number(item_value.view_integer()?);
-            count_table_key(&mut table_filler, table_key)?;
-        }
-    } else {
-        for item_value in place_items {
-            let table_key = table_filler.hash_word(item_value.read_letter_word()?);
-            count_table_key(&mut table_filler, table_key)?;
-        }
     }
-    table_filler.finish_table().map(ItemValue::create_array)
+    let counts_table = if has_numbers {
+        count_quick_words::<false>(place_items, |item_value| {
+            item_value
+                .view_integer()
+                .map(|item_number| item_number as u64)
+        })
+    } else {
+        count_quick_words::<true>(place_items, ItemValue::read_letter_word)
+    };
+    counts_table.map(ItemValue::create_array)
 }
 
+/// The counts of the words the values have; `None` when one has none.
+/// `IS_TEXT` is [`ValueCounter::count_words`]'s.
 #[inline(always)]
-fn count_table_key(table_filler: &mut TableFiller, table_key: TableKey) -> Option<()> {
-    match table_filler.find_item(table_key) {
-        Ok(counted_item) => {
-            counted_item.add_one();
-            Some(())
+fn count_quick_words<const IS_TEXT: bool>(
+    place_items: &[ItemValue],
+    read_word: impl Fn(&ItemValue) -> Option<u64>,
+) -> Option<ArrayValue> {
+    let mut value_counter = ValueCounter::create_counter();
+    let mut counts_table: Option<TableFiller> = None;
+    // How many of the values are the same nobody knows yet, but for a list
+    // that is counted at once.
+    let has_more = place_items.len() > MOST_COUNTED_ITEMS;
+    for counted_items in place_items.chunks(MOST_COUNTED_ITEMS) {
+        if !value_counter.take_items(counted_items, &read_word) {
+            return None;
         }
-        Err(index_position) => table_filler
-            .add_item(table_key, index_position, ItemValue::create_integer(1))
-            .then_some(()),
+        let mut used_positions = 0;
+        let is_counted =
+            value_counter.count_words::<IS_TEXT>(|key_word, word_count, key_count| {
+                if has_more {
+                    return add_word_count::<IS_TEXT>(&mut counts_table, key_word, word_count);
+                }
+                if counts_table.is_none() {
+                    counts_table = Some(TableFiller::create_filler(key_count)?);
+                }
+                let table_filler = counts_table.as_mut()?;
+                table_filler
+                    .add_new_item(
+                        table_filler.hash_key::<IS_TEXT>(key_word),
+                        ItemValue::create_integer(word_count),
+                        &mut used_positions,
+                    )
+                    .then_some(())
+            })?;
+        if !is_counted {
+            for &key_word in value_counter.read_words() {
+                add_word_count::<IS_TEXT>(&mut counts_table, key_word, 1)?;
+            }
+        }
     }
+    counts_table?.finish_table()
+}
+
+/// Adds to the count a word has in a table, which is made with the first.
+#[inline(never)]
+fn add_word_count<const IS_TEXT: bool>(
+    counts_table: &mut Option<TableFiller>,
+    key_word: u64,
+    word_count: i64,
+) -> Option<()> {
+    /// The room a table starts with: one with more keys grows.
+    const FIRST_COUNT_ROOM: usize = 64;
+    if counts_table.is_none() {
+        *counts_table = Some(TableFiller::create_filler(FIRST_COUNT_ROOM)?);
+    }
+    let table_filler = counts_table.as_mut()?;
+    let table_key = table_filler.hash_key::<IS_TEXT>(key_word);
+    match table_filler.find_item(table_key) {
+        Ok(held_count) => held_count.add_whole(word_count),
+        Err(index_position) => {
+            let count_item = ItemValue::create_integer(word_count);
+            if !table_filler.add_item(table_key, index_position, count_item) {
+                return None;
+            }
+        }
+    }
+    Some(())
 }
 
 /// `array_sum` or `array_product` of whole numbers and floats.
@@ -333,52 +405,20 @@ fn join_quick_numbers(place_items: &[ItemValue], is_product: bool) -> Option<Ite
     )))
 }
 
-/// The elements of rows at one key, most often at the same place in each.
-struct RowColumn<'text> {
-    column_key: ArrayKey<'text>,
-    last_place: usize,
-}
-
-impl<'text> RowColumn<'text> {
-    #[inline(always)]
-    fn create_column(key_item: &'text ItemValue) -> Option<RowColumn<'text>> {
-        Some(RowColumn {
-            column_key: read_plain_key(key_item)?,
-            last_place: 0,
-        })
-    }
-
-    #[inline(always)]
-    fn find_value<'row>(&mut self, row_view: ArrayView<'row>) -> Option<&'row ItemValue> {
-        if let ArrayKey::TextKey(key_bytes) = self.column_key
-            && !row_view.is_list()
-        {
-            if row_view.has_text_at(self.last_place, ByteKey::create_key(key_bytes)) {
-                return row_view.find_place_value(self.last_place);
-            }
-            self.last_place = row_view.find_key_place(self.column_key)?;
-            return row_view.find_place_value(self.last_place);
-        }
-        row_view.find_item(self.column_key)
-    }
-}
-
 /// `array_column($array, $column_key)` of rows that are arrays.
 #[inline(always)]
 fn collect_quick_column(array_view: ArrayView<'_>, column_item: &ItemValue) -> Option<ItemValue> {
-    let mut row_column = RowColumn::create_column(column_item)?;
-    let mut row_items = array_view.read_place_items().iter();
-    ArrayValue::fill_list(array_view.count_elements(), || {
-        for row_item in row_items.by_ref() {
-            if let Some(row_view) = row_item.view_array()
-                && let Some(column_value) = row_column.find_value(row_view)
-            {
-                return Some(column_value.clone());
-            }
+    let mut row_key = RowKey::create_key(read_plain_key(column_item)?);
+    let mut list_filler = ListFiller::create_filler(array_view.count_elements())?;
+    for row_item in array_view.read_place_items() {
+        if let Some(row_view) = row_item.view_array()
+            && let Some(column_value) = row_key.find_value(row_view)
+        {
+            // Safety: at most one for each element.
+            unsafe { list_filler.add_item(column_value.clone()) };
         }
-        None
-    })
-    .map(ItemValue::create_array)
+    }
+    Some(ItemValue::create_array(list_filler.finish_list()))
 }
 
 /// `array_column($array, $column_key, $index_key)` of rows that are arrays
@@ -390,8 +430,8 @@ fn index_quick_column(
     column_item: &ItemValue,
     index_item: &ItemValue,
 ) -> Option<ItemValue> {
-    let mut row_column = RowColumn::create_column(column_item)?;
-    let mut index_column = RowColumn::create_column(index_item)?;
+    let mut row_column = RowKey::create_key(read_plain_key(column_item)?);
+    let mut index_column = RowKey::create_key(read_plain_key(index_item)?);
     let mut table_filler = TableFiller::create_filler(array_view.count_elements())?;
     for row_item in array_view.read_place_items() {
         let Some(row_view) = row_item.view_array() else {
@@ -461,7 +501,12 @@ fn create_quick_range(
             ValueView::IntegerNumber(number_step @ 1..),
         ) => {
             let number_distance = start_number.abs_diff(last_number);
-            let step_count = number_distance / number_step as u64;
+            // A division of 32 bits takes half the time.
+            let step_count = if (number_distance | number_step as u64) >> 32 == 0 {
+                u64::from(number_distance as u32 / number_step as u32)
+            } else {
+                number_distance / number_step as u64
+            };
             if step_count >= MOST_RANGE_COUNT - 1 || (step_count == 0 && number_distance != 0) {
                 return None;
             }

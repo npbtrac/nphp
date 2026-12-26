@@ -99,7 +99,7 @@ pub const RETURN_CELL_ADDRESS: u64 = DATA_ADDRESS + RETURN_CELL_FIELD as u64;
 /// The strings' heap state ([`crate::text_heap::HeapState`]), at this
 /// offset of the program's memory, and what the runtime keeps after it.
 pub const HEAP_STATE_FIELD: u32 = 1024;
-pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 5336;
+pub const HEAP_STATE_SIZE: u32 = HEAP_LISTS_SIZE + 6104;
 /// The state itself: the lists of freed blocks, and three numbers. Other
 /// fields of the program follow it.
 pub const HEAP_LISTS_SIZE: u32 = 568;
@@ -289,7 +289,7 @@ pub const FILE_LIST_ADDRESS: u64 = DATA_ADDRESS + FILE_LIST_FIELD as u64;
 /// The strings of the short keys read last (`key_texts.rs`, `KeptKey`,
 /// since improvement 18.3), 16 bytes for each.
 pub const KEPT_KEYS_FIELD: u32 = FILE_LIST_FIELD + 16;
-pub const KEPT_KEYS_SIZE: u32 = 256;
+pub const KEPT_KEYS_SIZE: u32 = 1024;
 pub const KEPT_KEYS_ADDRESS: u64 = DATA_ADDRESS + KEPT_KEYS_FIELD as u64;
 /// The last string key a table was found not to have (`array_blocks.rs`,
 /// `LastMiss`, since improvement 18.3).

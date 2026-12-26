@@ -5,8 +5,8 @@
 //! messages and errors. Both of the interpreter's loops run them.
 
 use super::{
-    PartOperand, RunInstruction, ScriptValue, TextValue, compare_present_cells, pack_known_parts,
-    view_value,
+    PartOperand, RunInstruction, ScriptValue, TextValue, compare_present_cells, find_character,
+    pack_known_parts, view_value, write_character_into,
 };
 #[cfg(not(nphp_runtime))]
 use crate::array_blocks::HeldKey;
@@ -70,6 +70,37 @@ macro_rules! with_stored_item {
             $code
         }
     }};
+}
+
+/// [`ArrayValue::add_plain_key`] with the key of an operand.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn add_plain_item(
+    array_value: &mut ArrayValue,
+    (slot_cells, constant_values, key_operand): (&[ScriptValue], &[ScriptValue], ValueOperand),
+    stored_item: ItemValue,
+) -> Result<(), ItemValue> {
+    let written_number;
+    let key_item = match key_operand {
+        ValueOperand::SlotValue(key_slot) => &slot_cells[key_slot as usize],
+        ValueOperand::ConstantItem(constant_index) => &constant_values[constant_index as usize],
+        ValueOperand::ConstantValue(whole_number) => {
+            written_number = ScriptValue::IntegerNumber(whole_number);
+            &written_number
+        }
+    };
+    array_value.add_plain_key(key_item, stored_item)
+}
+
+/// Code from `eval` in a compiled program has values of another form.
+#[cfg(nphp_runtime)]
+#[inline(always)]
+fn add_plain_item(
+    _array_value: &mut ArrayValue,
+    _key_place: (&[ScriptValue], &[ScriptValue], ValueOperand),
+    stored_item: ItemValue,
+) -> Result<(), ItemValue> {
+    Err(stored_item)
 }
 
 /// Gives a slot a value read from an array, a whole number with no way
@@ -2362,6 +2393,28 @@ pub(super) fn run_item_quickly(
             ));
         }
         RunInstruction::ItemStep(code_instruction) => match code_instruction {
+            // A character of a string written in the script.
+            CodeInstruction::ReadOffset {
+                target_slot,
+                container_operand: ValueOperand::ConstantItem(constant_index),
+                key_operand: ValueOperand::SlotValue(key_slot),
+                read_kind,
+                ..
+            } if matches!(
+                constant_values[constant_index as usize],
+                ScriptValue::TextString(_)
+            ) =>
+            {
+                let ScriptValue::IntegerNumber(offset_value) = slot_cells[key_slot as usize] else {
+                    return None;
+                };
+                let found_byte =
+                    find_character(&constant_values[constant_index as usize], offset_value);
+                read_kind != OffsetReadKind::ListRead
+                    && found_byte.is_some_and(|text_byte| {
+                        write_character_into(&mut slot_cells[target_slot as usize], text_byte)
+                    })
+            }
             CodeInstruction::ReadOffset {
                 target_slot,
                 container_operand,
@@ -2660,27 +2713,35 @@ fn make_array(
                         keep_array(slot_cells, target_slot, array_value, step_index),
                         |stored_item| array_value.append_item(stored_item)
                     ),
-                    Some(key_operand) => {
-                        let Some(array_key) =
-                            find_operand_key(slot_cells, constant_values, key_operand)
-                        else {
-                            break;
-                        };
-                        with_stored_item!(
-                            (slot_cells, constant_values, source_operand),
-                            keep_array(slot_cells, target_slot, array_value, step_index),
-                            |stored_item| array_value.set_item(
-                                array_key,
-                                || create_step_text(
-                                    slot_cells,
-                                    constant_values,
-                                    key_operand,
-                                    array_key
-                                ),
-                                stored_item,
-                            )
-                        )
-                    }
+                    Some(key_operand) => with_stored_item!(
+                        (slot_cells, constant_values, source_operand),
+                        keep_array(slot_cells, target_slot, array_value, step_index),
+                        |stored_item| {
+                            let key_place = (&*slot_cells, constant_values, key_operand);
+                            match add_plain_item(&mut array_value, key_place, stored_item) {
+                                Ok(()) => Ok(()),
+                                Err(stored_item) => {
+                                    let Some(array_key) =
+                                        find_operand_key(slot_cells, constant_values, key_operand)
+                                    else {
+                                        break;
+                                    };
+                                    array_value.set_item(
+                                        array_key,
+                                        || {
+                                            create_step_text(
+                                                slot_cells,
+                                                constant_values,
+                                                key_operand,
+                                                array_key,
+                                            )
+                                        },
+                                        stored_item,
+                                    )
+                                }
+                            }
+                        }
+                    ),
                 };
                 if add_result.is_err() {
                     break;

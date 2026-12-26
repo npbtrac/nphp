@@ -324,6 +324,33 @@ unsafe fn write_run_widely(
     }
 }
 
+/// Copies values with no block of their own, which are their bytes.
+///
+/// # Safety
+/// There is room for them at `target_start`, in an array of its own.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn copy_item_bytes(place_items: &[ItemValue], target_start: *mut ItemValue) {
+    let item_start = place_items.as_ptr();
+    let pair_end = place_items.len() & !1;
+    let mut place_index = 0;
+    // Safety: the caller's promise; every processor nphp runs on has these
+    // steps, and two at a time are inside the places.
+    unsafe {
+        while place_index < pair_end {
+            let first_item = _mm_loadu_si128(item_start.add(place_index).cast());
+            let second_item = _mm_loadu_si128(item_start.add(place_index + 1).cast());
+            _mm_storeu_si128(target_start.add(place_index).cast(), first_item);
+            _mm_storeu_si128(target_start.add(place_index + 1).cast(), second_item);
+            place_index += 2;
+        }
+        if place_index < place_items.len() {
+            let last_item = _mm_loadu_si128(item_start.add(place_index).cast());
+            _mm_storeu_si128(target_start.add(place_index).cast(), last_item);
+        }
+    }
+}
+
 #[cfg(test)]
 mod item_scan_tests {
     use super::*;

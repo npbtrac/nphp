@@ -25,10 +25,14 @@ use crate::value_rules::{
 };
 
 /// A variable's or a temporary value's value.
-/// (The numbers of its forms and where its parts are is what the loops of
-/// `item_scans.rs` read.)
+///
+/// What a form holds is always in the second 8 bytes, a truth value too:
+/// a value is then moved as two whole parts. Where Rust puts one next to
+/// the form, each move is of pieces that overlap, and the next read of the
+/// value waits for them. The loops of `item_scans.rs` read the parts
+/// where they are here.
 #[derive(Debug, Clone, Default)]
-#[repr(u8)]
+#[repr(C, u8)]
 pub enum ScriptValue {
     /// A variable that has not been given a value yet.
     #[default]
@@ -342,6 +346,23 @@ impl Clone for TextValue {
         // which a script has 1 GiB: 4 bytes hold their count.
         use_count.set(use_count.get() + 1);
         TextValue(self.0)
+    }
+}
+
+impl TextValue {
+    /// Ends this use of the string when it is not the last one: `false`,
+    /// with nothing done, when it is. This is then no string any more, and
+    /// is not dropped.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn release_shared(&self) -> bool {
+        // Safety: the block is live while this uses it.
+        let use_count = unsafe { &self.0.as_ref().use_count };
+        let is_shared = use_count.get() > 1;
+        if is_shared {
+            use_count.set(use_count.get() - 1);
+        }
+        is_shared
     }
 }
 
