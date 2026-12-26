@@ -1001,8 +1001,18 @@ What makes calls cheaper since improvement 14.2:
   the copy, and the body's end gives `null`. A body is copied only when
   every variable it reads surely has a value whichever way it went
   there (`find_set_variables`): a copy in a loop would find a variable
-  of an earlier turn set where PHP warns. `isset` and `??` in a body,
-  and calls in it, keep it a call;
+  of an earlier turn set where PHP warns. `isset` and `??` in a body
+  keep it a call, but for those of a `static` variable;
+- since epic 19, story 4, a function that is a call only for its own
+  calls of such short functions is copied too, with theirs in it
+  (`create_inline_body`, once all others are known). A stack trace still
+  names each call: an `InlineSite` names the one it is in
+  (`outer_site`), and a compiled program's record of a copied call the
+  record of that one (`write_inline_frame`);
+- a function whose `static` variable starts with a value that is worked
+  out is copied for every call after the first: the copy starts with a
+  look at whether that value is there, and calls the function when it
+  isn't (`compile_later_call`);
 - since story 3 of epic 18, a body that writes an element of a
   variable (`$given_list[$place] = $value; return $given_list;`) is
   copied too, when it has no `if` or loop and the variable surely has a
@@ -1349,8 +1359,11 @@ What makes finding by name fast (improvement 15.1):
   (`AddGlobalJoined`, `nphp_add_by_joined_name`); a short function
   whose body reads or writes `$GLOBALS['name']` is copied into its
   calls as other short bodies are, and where the copy runs in the
-  script's own scope its steps are the script's own on that variable
-  (`join_global_steps`); a body that changes the script's variables is
+  script's own scope its steps are the script's own on that variable,
+  and so are those on the variables of `global` and `static`
+  (`join_global_steps`, `joined_globals.rs`: `$total += $size;` is one
+  step, with no value
+  read out and written back); a body that changes the script's variables is
   given a copy of each variable passed to it, as a call gives; see
   "What nphp keeps" for what these steps keep;
 - `eval`'s interpreter ends where it is, with no copy of it first;
@@ -1894,11 +1907,13 @@ A script added to the folder is checked from then on.
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
 the core's folders, PHP 8.5.13 passes **12,967** here, and nphp passes
-**262** of them in both modes (60 after epic 17, story 1; 131 at its end;
+**271** of them in both modes (60 after epic 17, story 1; 131 at its end;
 146 after epic 18, stories 2 and 3; 150 after epic 19, stories 1 and 6;
 214 after its story 2 and epic 18's story 4; 217 after epic 18's story
-5; 229 after epic 20's story 6; 262 after epic 19's story 3). Most of the others it refuses (`not supported`): they use classes or
-functions nphp doesn't have yet. Every later epic makes the 262 more.
+5; 229 after epic 20's story 6; 262 after epic 19's story 3, 271 after
+its story 4). Most of the others it refuses (`not supported`): they use
+classes or functions nphp doesn't have yet. Every later epic makes the 271
+more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.
@@ -1980,6 +1995,8 @@ crates/nphp/               the nphp program
   src/quick_shared.rs      interpreter mode: the quick ways of those steps,
                            where the values are numbers
   src/linked_variables.rs  settles `global` and `static` variables
+  src/joined_globals.rs    both modes: the steps of a copied body on the
+                           script's own variables
   src/shared_variables.rs  both modes: finds the variables used with "&"
   src/reference_blocks.rs  both modes: a reference's block of memory
   src/walk_records.rs      both modes: where a foreach by reference is

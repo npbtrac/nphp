@@ -297,6 +297,14 @@ the script runs, how the function reaches it:
   variable is a parameter, is used before, in another branch or with `&`,
   is taken out with `unset`, or is found by a name. The declaration then
   binds it (`ShareGlobal`).
+- **It is lent to a small function**, when all that uses it with `&` is
+  a statement that calls one like `function add_into(&$total, $size)
+  { $total += $size; }`, which changes a number in one step and does
+  nothing else. The call then gets a variable of its own with the value,
+  written back after it (`lend_values`), and is copied into its caller
+  with no reference made. PHP can't tell: when the function stops with
+  an error, the variable hasn't changed there either, and an error
+  handler finds the value from before the step.
 
 A `static` value written in the script is there from the start. One that
 is worked out is worked out when its declaration first runs, and a second

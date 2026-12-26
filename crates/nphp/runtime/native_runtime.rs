@@ -92,6 +92,7 @@ use native_layout::{
 };
 use array_blocks::{ArrayKey, ArrayValue, ArrayView, ByteKey};
 use array_items::{ItemValue, KeyBlock, KeyText};
+use error_handlers::LATE_VALUE_FLAG;
 use pointer_uses::{read_pointed_item, refuse_pointer_value};
 use array_paths::{PathAction, PathReader, change_path, find_read_item};
 use text_heap::TextBlock;
@@ -116,19 +117,34 @@ unsafe fn write_number(target_cell: *mut ValueCell, number_value: NumberValue) {
     // Safety: the caller gives a cell; what it held is let go of first.
     unsafe {
         release_value(target_cell);
-        (*target_cell) = match number_value {
-            NumberValue::IntegerNumber(integer_value) => ValueCell {
-                cell_payload: integer_value as u64,
-                cell_tag: u64::from(INTEGER_TAG),
-            },
-            NumberValue::FloatNumber(float_value) => ValueCell {
-                cell_payload: float_value.to_bits(),
-                cell_tag: u64::from(FLOAT_TAG),
-            },
-        };
+        (*target_cell) = create_number_cell(number_value);
     }
 }
 
+fn create_number_cell(number_value: NumberValue) -> ValueCell {
+    match number_value {
+        NumberValue::IntegerNumber(integer_value) => ValueCell {
+            cell_payload: integer_value as u64,
+            cell_tag: u64::from(INTEGER_TAG),
+        },
+        NumberValue::FloatNumber(float_value) => ValueCell {
+            cell_payload: float_value.to_bits(),
+            cell_tag: u64::from(FLOAT_TAG),
+        },
+    }
+}
+
+
+/// Keeps what an operation that warns gives, to be put in its cell once
+/// the warnings are shown: an error handler still finds what the cell held.
+#[cold]
+#[inline(never)]
+fn keep_late_value(target_cell: *mut ValueCell, late_cell: ValueCell) {
+    let late_words = [target_cell as u64, late_cell.cell_payload, late_cell.cell_tag];
+    // Safety: the bytes of three words.
+    let late_bytes = unsafe { core::slice::from_raw_parts(late_words.as_ptr().cast::<u8>(), 24) };
+    value_cells::keep_message_bytes(LATE_VALUE_FLAG, late_bytes);
+}
 
 /// Puts a value an array may hold in a cell, letting go of what it held.
 ///
@@ -557,9 +573,14 @@ pub unsafe extern "C" fn nphp_compute_arithmetic(
             &notice_list,
         )
     };
+    let has_warned = notice_list.has_notices();
     keep_notices(&notice_list);
     match computed_result {
         Ok(number_value) => {
+            if has_warned {
+                keep_late_value(target_cell, create_number_cell(number_value));
+                return 0;
+            }
             // Safety: the code gives a cell; the views above are not used
             // any more, so letting go of a string the target held is safe.
             unsafe { write_number(target_cell, number_value) };
@@ -592,6 +613,7 @@ pub unsafe extern "C" fn nphp_step_value(
     let step_outcome =
         // Safety: the code checked that the variable has a value.
         value_rules::step_value(step_direction, unsafe { view_cell(variable_cell) }, &notice_list);
+    let has_warned = notice_list.has_notices();
     keep_notices(&notice_list);
     if core::ptr::eq(old_cell, variable_cell) {
         // `$value = $value++`: the value before is what it ends with.
@@ -606,6 +628,9 @@ pub unsafe extern "C" fn nphp_step_value(
             nphp_copy_value(old_cell, variable_cell);
         }
         match step_outcome {
+            StepOutcome::SteppedNumber(number_value) if has_warned => {
+                keep_late_value(variable_cell, create_number_cell(number_value));
+            }
             StepOutcome::SteppedNumber(number_value) => write_number(variable_cell, number_value),
             StepOutcome::KeptValue => {}
             StepOutcome::RefusedArray => {
@@ -625,11 +650,16 @@ pub unsafe extern "C" fn nphp_step_value(
                 );
                 let next_length = value_rules::increment_text(text_bytes, next_bytes);
                 (*text_block).text_length = next_length as u32;
-                release_value(variable_cell);
-                (*variable_cell) = ValueCell {
+                let next_cell = ValueCell {
                     cell_payload: text_block as u64,
                     cell_tag: u64::from(TEXT_TAG),
                 };
+                if has_warned {
+                    keep_late_value(variable_cell, next_cell);
+                } else {
+                    release_value(variable_cell);
+                    (*variable_cell) = next_cell;
+                }
             }
         }
     }

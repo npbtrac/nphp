@@ -188,6 +188,12 @@ impl SharedSlotMap {
         Some(&self.scope_items[scope_index].1)
     }
 
+    #[cfg(not(nphp_runtime))]
+    pub(crate) fn change_scope(&mut self, scope_key: Option<u32>) -> Option<&mut SharedScope> {
+        let scope_index = self.find_place(scope_key).ok()?;
+        Some(&mut self.scope_items[scope_index].1)
+    }
+
     /// Each scope with its function.
     pub fn list_scopes(&mut self) -> &mut [(Option<u32>, SharedScope)] {
         &mut self.scope_items
@@ -271,9 +277,14 @@ impl SharedScope {
     }
 
     /// Whether these parameters' variables are the only ones, and the
-    /// scope gives none to a call.
-    pub fn is_only_shared(&self, parameter_items: &[FunctionParameter]) -> bool {
-        self.call_items.is_empty()
+    /// scope gives none to a call, or only to calls that are copied
+    /// (`copies_calls`, once [`Self::settle_calls`] has settled them).
+    pub fn is_only_shared(
+        &self,
+        parameter_items: &[FunctionParameter],
+        copies_calls: bool,
+    ) -> bool {
+        (copies_calls || self.call_items.is_empty())
             && self.shared_slots.list_slots().all(|shared_slot| {
                 parameter_items
                     .get(shared_slot)

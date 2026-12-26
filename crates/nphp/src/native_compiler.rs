@@ -6414,10 +6414,6 @@ impl NativeCompiler<'_> {
         assembler.emit_call_address(NPHP_READ_SHARED_ADDRESS);
         assembler.emit_jump(done_label);
         assembler.place_label(unset_label);
-        assembler.emit_load_constant(RAX_REGISTER, 0);
-        self.emit_release_check(target_slot, RAX_REGISTER);
-        let assembler = &mut self.code_assembler;
-        assembler.emit_store_tag(find_tag_field(self.slot_base, target_slot), NULL_TAG);
         if !is_quiet {
             let variable_name = self
                 .script_program
@@ -6434,6 +6430,11 @@ impl NativeCompiler<'_> {
             assembler.emit_load_constant(RDX_REGISTER, error_message.len() as i64);
             self.emit_value_routine(NPHP_GIVE_NOTICE_ADDRESS, block_index);
         }
+        // An error handler still finds what the variable held.
+        self.code_assembler.emit_load_constant(RAX_REGISTER, 0);
+        self.emit_release_check(target_slot, RAX_REGISTER);
+        self.code_assembler
+            .emit_store_tag(find_tag_field(self.slot_base, target_slot), NULL_TAG);
         self.code_assembler.place_label(done_label);
     }
 
@@ -6487,10 +6488,6 @@ impl NativeCompiler<'_> {
         assembler.emit_call_address(NPHP_READ_SHARED_ADDRESS);
         assembler.emit_jump(done_label);
         assembler.place_label(unset_label);
-        assembler.emit_load_constant(RAX_REGISTER, 0);
-        self.emit_release_check(target_slot, RAX_REGISTER);
-        self.code_assembler
-            .emit_store_tag(find_tag_field(self.slot_base, target_slot), NULL_TAG);
         if !is_quiet {
             let mut error_message = String::new();
             let _ = NameFailure::UnsetName(self.find_variable_name(variable_slot).as_bytes())
@@ -6502,6 +6499,11 @@ impl NativeCompiler<'_> {
             assembler.emit_load_constant(RDX_REGISTER, error_message.len() as i64);
             self.emit_value_routine(NPHP_GIVE_NOTICE_ADDRESS, block_index);
         }
+        // An error handler still finds what the variable held.
+        self.code_assembler.emit_load_constant(RAX_REGISTER, 0);
+        self.emit_release_check(target_slot, RAX_REGISTER);
+        self.code_assembler
+            .emit_store_tag(find_tag_field(self.slot_base, target_slot), NULL_TAG);
         let assembler = &mut self.code_assembler;
         if is_taken {
             assembler.place_label(done_label);
@@ -13286,7 +13288,14 @@ impl NativeCompiler<'_> {
         let function_name = self.script_program.function_items[inline_call.function_index as usize]
             .function_name
             .clone();
-        let caller_part = self.site_part_items[self.block_file_items[block_index]].clone();
+        // The file of the call: that of the body it is copied with, if any.
+        let own_site = std::mem::replace(&mut self.inline_site, inline_call.outer_site);
+        let caller_part = self.site_part_items[self.find_place_file(block_index)].clone();
+        self.inline_site = own_site;
+        let outer_offset = match inline_call.outer_site {
+            0 => None,
+            outer_site => Some(self.add_inline_record(block_index, outer_site)),
+        };
         // (kind, value, whether the value is an offset in the constant
         // data, made an address).
         let null_constant = ScriptConstant::NullValue;
@@ -13325,6 +13334,12 @@ impl NativeCompiler<'_> {
             .as_ref()
             .map_or(0, |user_call| user_call.value_items.len() as u64 + 1);
         self.add_constant(&user_count.to_le_bytes());
+        match outer_offset {
+            Some(outer_offset) => self.add_constant_link(outer_offset),
+            None => {
+                self.add_constant(&0u64.to_le_bytes());
+            }
+        }
         for (parameter_kind, parameter_value, is_linked) in parameter_items {
             self.add_constant(&parameter_kind.to_le_bytes());
             if is_linked {

@@ -11234,6 +11234,9 @@ impl<'run> ScriptInterpreter<'run> {
                 step_direction,
             } => {
                 let old_value = self.step_variable(step_direction, variable_slot)?;
+                if target_slot == variable_slot {
+                    self.late_result = None;
+                }
                 self.write_slot(target_slot, old_value);
                 self.check_notices()
             }
@@ -16459,8 +16462,13 @@ impl<'run> ScriptInterpreter<'run> {
             &self.notice_list,
         )
         .map_err(InstructionFailure::OperationFailed)?;
+        if let Err(instruction_failure) = self.check_notices() {
+            // An error handler still finds what the variable held.
+            self.late_result = Some((target_slot, create_number_value(number_value)));
+            return Err(instruction_failure);
+        }
         self.write_number(target_slot, number_value);
-        self.check_notices()
+        Ok(())
     }
 
     /// `target = $left % <divisor>` by the rules of every type.
@@ -16527,6 +16535,11 @@ impl<'run> ScriptInterpreter<'run> {
                 ScriptValue::TextString(text_value)
             }
         };
+        if self.notice_list.has_notices() {
+            // An error handler still finds the value before.
+            self.late_result = Some((variable_slot, new_value));
+            return Ok(self.slot_cells[variable_slot as usize].clone());
+        }
         Ok(core::mem::replace(
             &mut self.slot_cells[variable_slot as usize],
             new_value,
@@ -16714,8 +16727,10 @@ impl<'run> ScriptInterpreter<'run> {
     /// block (or of the function whose body a call copied there).
     fn find_slot_name(&self, block_index: usize, inline_site: u32, slot_index: usize) -> &str {
         let bytecode_program = self.bytecode_program;
-        if inline_site != 0 {
-            let inline_call = &bytecode_program.inline_site_items[inline_site as usize - 1];
+        let mut next_site = inline_site;
+        while next_site != 0 {
+            let inline_call = &bytecode_program.inline_site_items[next_site as usize - 1];
+            next_site = inline_call.outer_site;
             let function_body = self.script_program.function_items
                 [inline_call.function_index as usize]
                 .function_body
@@ -16947,12 +16962,12 @@ impl<'run> ScriptInterpreter<'run> {
             RefusedValue::ReturnedValue
         } else {
             call_place = if inline_site != 0 {
-                let file_index = self.bytecode_program.block_items[block_index].file_index;
+                let inline_call =
+                    &self.bytecode_program.inline_site_items[inline_site as usize - 1];
                 Some((
-                    self.script_program.file_items[file_index]
-                        .canonical_path
-                        .clone(),
-                    self.bytecode_program.inline_site_items[inline_site as usize - 1].call_line,
+                    self.find_place_file(block_index, inline_call.outer_site)
+                        .into(),
+                    inline_call.call_line,
                 ))
             } else {
                 match self.find_call_place() {
@@ -17815,11 +17830,23 @@ impl<'run> ScriptInterpreter<'run> {
         frame_cells: &[ScriptValue],
     ) -> Vec<TraceFrame> {
         let code_block = &self.bytecode_program.block_items[block_index];
-        let inline_site = code_block.place_items[instruction_index].inline_site;
-        if inline_site == 0 {
-            return Vec::new();
+        let mut frame_items = Vec::new();
+        let mut next_site = code_block.place_items[instruction_index].inline_site;
+        while next_site != 0 {
+            let inline_call = &self.bytecode_program.inline_site_items[next_site as usize - 1];
+            frame_items.extend(self.describe_copied_call(block_index, inline_call, frame_cells));
+            next_site = inline_call.outer_site;
         }
-        let inline_call = &self.bytecode_program.inline_site_items[inline_site as usize - 1];
+        frame_items
+    }
+
+    /// [`Self::describe_inline_frame`] of one of the calls copied there.
+    fn describe_copied_call(
+        &self,
+        block_index: usize,
+        inline_call: &InlineSite,
+        frame_cells: &[ScriptValue],
+    ) -> Vec<TraceFrame> {
         let parameter_values: Vec<ScriptValue> = inline_call
             .parameter_operands
             .iter()
@@ -17837,9 +17864,8 @@ impl<'run> ScriptInterpreter<'run> {
             })
             .collect();
         let call_place = Some((
-            self.script_program.file_items[code_block.file_index]
-                .canonical_path
-                .clone(),
+            self.find_place_file(block_index, inline_call.outer_site)
+                .into(),
             inline_call.call_line,
         ));
         let call_text = create_call_frame(
