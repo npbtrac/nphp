@@ -20,13 +20,17 @@ not in a list, or a listed function that is gone, costs only memory.
     cargo build --release
     python3 crates/nphp/write_used_functions.py target/release/nphp --keep-parts
     cargo build --release
+    python3 crates/nphp/write_used_functions.py target/release/nphp --keep-parts
+    cargo build --release
 
 The second part of the list says how a function is compiled, so a new list
 changes which functions the compiler copies into others, and the next
 build has some that no run reached before: a few small ones far from the
 rest held 384 KiB of a program that includes files. `--keep-parts` leaves
-each function of the runtime in its part, and only puts them in order again
-for the build it is given.
+each function of the runtime in its part, only puts them in order again for
+the build it is given, and forgets none: without the ones that build had
+no more, the next one had them again. The first time it still finds some
+that are new, the second time next to none.
 
 runs scripts of comparison/ (the loops of the measured ones cut to a few
 turns) in both modes with a breakpoint at the start of every function,
@@ -184,10 +188,13 @@ def find_piece_functions(binary_path):
     return piece_functions
 
 
-def read_loop_names(list_path):
-    """The names the list has before RARE_LINE."""
-    measured_text, _, _ = list_path.read_text().partition("\n# rare")
-    return [name for name in measured_text.splitlines() if not name.startswith("#")]
+def read_part_names(list_path):
+    """The names the list has before RARE_LINE, and those after it."""
+    measured_text, _, rare_text = list_path.read_text().partition(RARE_LINE)
+    return [
+        [name for name in part_text.splitlines() if name and not name.startswith("#")]
+        for part_text in (measured_text, rare_text)
+    ]
 
 
 def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_parts=False):
@@ -195,7 +202,7 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_p
     first, then what most measured scripts take, what only another takes
     last. When the list `is_in_parts`, those no loop takes come after
     RARE_LINE, and those nothing takes too. When it `keeps_parts`, those
-    before that line are the ones that are there now."""
+    before that line are the ones that are there now, and no name is lost."""
     header_lines = [
         list_line
         for list_line in list_path.read_text().splitlines()
@@ -208,7 +215,7 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_p
         for file_address, script_count in measured_counts.items()
         if script_count > nearest_counts[file_address]
     }
-    kept_names = read_loop_names(list_path) if keeps_parts else []
+    kept_names, rare_names = read_part_names(list_path) if keeps_parts else ([], [])
     if keeps_parts:
         name_items = set(kept_names)
         looped_items = {
@@ -241,6 +248,11 @@ def write_list(list_path, function_items, use_counts, is_in_parts=False, keeps_p
             }
             - set(list_lines)
         )
+        # What the build before had and this one copied into others: with
+        # its name gone, the next build would have it again.
+        gone_names = set(rare_names) - set(list_lines) - set(function_items.values())
+        rare_start = len(header_lines) + len(used_items) + len(left_names)
+        list_lines[rare_start:rare_start] = [name for name in rare_names if name in gone_names]
         list_lines.insert(looped_count + len(left_names), RARE_LINE)
     list_path.write_text("\n".join(list_lines) + "\n")
     print(f"{list_path.name}: {len(used_items)} functions of {len(function_items)}")

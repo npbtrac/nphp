@@ -459,8 +459,22 @@ pub fn pick_extreme(
 
 /// The call of a number function: what it gives, or the error PHP throws.
 /// PHP's warnings go in `notice_list`.
-#[inline(never)]
+#[inline(always)]
 pub fn call_number_function<'value>(
+    number_call: NumberCall,
+    read_argument: impl Fn(u32) -> ValueView<'value>,
+    random_source: &mut RandomSource,
+    notice_list: &NoticeList,
+) -> Result<GivenNumber, FunctionFailure<'static>> {
+    // The runtime with `eval` calls them from the program's code and from
+    // the code of `eval`: it has them once for both.
+    #[cfg(nphp_runtime)]
+    let read_argument: &dyn Fn(u32) -> ValueView<'value> = &read_argument;
+    find_given_number(number_call, read_argument, random_source, notice_list)
+}
+
+#[inline(never)]
+fn find_given_number<'value>(
     number_call: NumberCall,
     read_argument: impl Fn(u32) -> ValueView<'value>,
     random_source: &mut RandomSource,

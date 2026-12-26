@@ -3160,11 +3160,11 @@ nphp refused each of them before.
 
 | Part | PHP | Interpreter mode | Compiler mode |
 |---|---|---|---|
-| `foreach` by reference over lists and tables (`reference-loops.php`) | 46.8 ms, 23,356 KiB | 22.0 ms (46.9%), 2,780 KiB (11.9%) | 11.3 ms (24.2%), 296 KiB (1.3%) |
-| references to elements, and arrays that hold them (`reference-lists.php`) | 80.6 ms, 23,440 KiB | 25.6 ms (31.7%), 2,712 KiB (11.6%) | 9.1 ms (11.2%), 224 KiB (1.0%) |
-| `&` parameters and functions that give a reference (`reference-parameters.php`) | 64.8 ms, 23,196 KiB | 13.6 ms (20.9%), 2,440 KiB (10.5%) | 3.2 ms (5.0%), 184 KiB (0.8%) |
-| two names for one value (`shared-values.php`) | 127.3 ms, 23,264 KiB | 56.1 ms (44.0%), 2,968 KiB (12.8%) | 23.8 ms (18.7%), 288 KiB (1.2%) |
-| the epic's script (`script-epic-19.php`) | 1,227.7 ms, 23,456 KiB | 401.2 ms (32.7%), 3,364 KiB (14.3%) | 176.0 ms (14.3%), 552 KiB (2.4%) |
+| `foreach` by reference over lists and tables (`reference-loops.php`) | 44.3 ms, 23,396 KiB | 20.5 ms (46.1%), 2,852 KiB (12.2%) | 10.7 ms (24.1%), 296 KiB (1.3%) |
+| references to elements, and arrays that hold them (`reference-lists.php`) | 79.5 ms, 23,436 KiB | 24.6 ms (31.0%), 2,784 KiB (11.9%) | 9.3 ms (11.7%), 224 KiB (1.0%) |
+| `&` parameters and functions that give a reference (`reference-parameters.php`) | 61.6 ms, 23,360 KiB | 13.0 ms (21.1%), 2,508 KiB (10.7%) | 3.0 ms (4.8%), 184 KiB (0.8%) |
+| two names for one value (`shared-values.php`) | 122.6 ms, 23,344 KiB | 54.3 ms (44.3%), 3,104 KiB (13.3%) | 23.1 ms (18.8%), 288 KiB (1.2%) |
+| the epic's script (`script-epic-19.php`) | 1,204.9 ms, 23,516 KiB | 407.3 ms (33.8%), 3,436 KiB (14.6%) | 171.9 ms (14.3%), 548 KiB (2.3%) |
 
 `reference-loops.php` compiled is the nearest to its limit: 23.5% to
 25.0% from one run to the next.
@@ -3209,7 +3209,7 @@ references were up to 18% slower for code that has none:
   whole number over another in place.
 - **The parts that read a script are built small** in the runtime of
   compiled `eval` programs, which keeps such a program below its limit
-  of memory (`keep_eval_program`): 1,677,408 bytes mapped to run.
+  of memory (`keep_eval_program`): 1,674,213 bytes mapped to run.
 
 What it still costs: 20 KB of code in every compiled program, of which a
 loop of random numbers holds 16 to 24 KiB (184 KiB in all, 0.8% of
