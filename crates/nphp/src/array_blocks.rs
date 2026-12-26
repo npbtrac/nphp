@@ -37,9 +37,11 @@ mod array_fillers;
 #[path = "row_keys.rs"]
 mod row_keys;
 #[allow(unused_imports)]
-pub use array_fillers::{ListFiller, MOST_COUNTED_ITEMS, TableFiller, TableKey, ValueCounter};
+pub use array_fillers::{
+    ListFiller, MOST_COUNTED_ITEMS, TableFiller, TableKey, ValueCounter, hide_number,
+};
 #[allow(unused_imports)]
-pub use row_keys::RowKey;
+pub use row_keys::{RowKey, find_last_row, find_row_places};
 
 /// The use count of an array that is never freed: the empty one, and
 /// those written in the script of a compiled program.
@@ -99,7 +101,7 @@ const NUMBER_KEYS_MARK: u8 = 1;
 /// keys only, since it was made: no whole number is looked for in it,
 /// and a place that has a key has a string (improvement 18.3). A table
 /// that is not known to is without it, whatever its keys.
-const TEXT_KEYS_MARK: u8 = 2;
+pub const TEXT_KEYS_MARK: u8 = 2;
 /// The most room of an array copied as its bytes are
 /// ([`ArrayValue::copy_block`]): a larger one may have much room with
 /// nothing in it, which is not worth copying.
@@ -5180,6 +5182,26 @@ impl ArrayValue {
         }
         *self = new_array;
         Ok(())
+    }
+
+    /// Notes in a table no other place uses whether its keys are all
+    /// strings, or all whole numbers: for an array written in the script,
+    /// whose copies have what is noted in it.
+    #[allow(dead_code)]
+    pub fn note_key_types(&mut self) {
+        let array_view = self.find_view();
+        if array_view.is_list() || !self.is_unshared() {
+            return;
+        }
+        let mut key_marks = NUMBER_KEYS_MARK | TEXT_KEYS_MARK;
+        for place_index in 0..array_view.count_places() {
+            key_marks &= match array_view.find_place_key(place_index) {
+                ArrayKey::WholeNumber(_) => NUMBER_KEYS_MARK,
+                ArrayKey::TextKey(_) => TEXT_KEYS_MARK,
+            };
+        }
+        // Safety: the header of an array of ours.
+        unsafe { (*self.header_address.as_ptr()).key_marks = key_marks }
     }
 
     unsafe fn copy_header_from(&mut self, old_header: &ArrayHeader) {

@@ -5,7 +5,7 @@ use std::alloc::{Layout, alloc, dealloc, realloc};
 use std::sync::atomic::{AtomicU16, AtomicU64};
 
 use crate::array_blocks::{
-    ARRAY_HEADER_SIZE, ArrayKey, ArrayValue, ArrayView, HeldKey, LastMiss, TABLE_PLACE_SIZE,
+    ARRAY_HEADER_SIZE, ArrayValue, ArrayView, HeldKey, LastMiss, TABLE_PLACE_SIZE,
     fill_table_index, find_block_size,
 };
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
@@ -268,6 +268,18 @@ impl ScriptValue {
         }
     }
 
+    /// [`Self::view_array`] of an array that is no reference's.
+    #[inline(always)]
+    pub fn view_own_array(&self) -> Option<ArrayView<'_>> {
+        self.view_array()
+    }
+
+    /// What tells its type from another one.
+    #[inline(always)]
+    pub fn read_type(&self) -> impl PartialEq + Copy + use<> {
+        core::mem::discriminant(self)
+    }
+
     /// The array it is; the value itself when it is none.
     #[inline(always)]
     pub fn take_array(self) -> Result<ArrayValue, ScriptValue> {
@@ -292,7 +304,7 @@ impl ScriptValue {
     pub fn is_key_of(&self, array_view: ArrayView<'_>) -> Option<bool> {
         let found_item = match self {
             ScriptValue::IntegerNumber(key_number) => {
-                array_view.find_item(ArrayKey::WholeNumber(*key_number))
+                return Some(array_view.has_whole_key(*key_number));
             }
             ScriptValue::TextString(key_text) => match HeldKey::create_key(key_text) {
                 _ if let Some(key_word) = self.read_letter_word() => {
@@ -468,11 +480,17 @@ impl TextStart {
     pub fn find_text_stop(self, place_items: &[ScriptValue]) -> usize {
         place_items
             .iter()
-            .position(|item_value| match item_value {
-                ScriptValue::TextString(text_value) => text_value.read_start_word() == self.0,
-                _ => true,
-            })
+            .position(|item_value| self.may_stop(item_value))
             .unwrap_or(place_items.len())
+    }
+
+    /// Whether the value is no string, or one that starts as this one does.
+    #[inline(always)]
+    pub fn may_stop(self, item_value: &ScriptValue) -> bool {
+        match item_value {
+            ScriptValue::TextString(text_value) => text_value.read_start_word() == self.0,
+            _ => true,
+        }
     }
 }
 

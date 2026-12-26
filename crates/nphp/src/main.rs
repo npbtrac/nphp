@@ -16,6 +16,7 @@ mod array_blocks;
 mod array_functions;
 // As above.
 mod array_items;
+mod array_looks;
 mod array_paths;
 mod direct_lexer;
 mod extension_calls;
@@ -24,6 +25,7 @@ mod extension_pieces;
 mod extension_place;
 mod joined_globals;
 mod linked_variables;
+mod looked_results;
 mod program_walk;
 #[allow(dead_code)]
 mod reference_blocks;

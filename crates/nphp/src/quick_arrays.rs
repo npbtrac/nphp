@@ -17,6 +17,7 @@ use crate::array_functions::{
     create_byte_range, create_float_range, find_next_match, has_list_keys, pick_places,
 };
 use crate::array_items::{ItemValue, TextStart};
+use crate::array_looks::call_array_look;
 use crate::item_scans::{add_numbers, find_number_stop};
 use crate::key_texts::{find_kept_key, is_packed_word, share_kept_key};
 use crate::value_rules::*;
@@ -32,6 +33,9 @@ pub fn call_quick_array<'value>(
     read_item: impl Fn(u32) -> &'value ItemValue,
     pick_index: impl FnMut(usize) -> usize,
 ) -> Option<ItemValue> {
+    if is_array_look(function_number) {
+        return Some(call_array_look(function_number, argument_count, read_item));
+    }
     match (function_number, argument_count) {
         (IN_ARRAY_FUNCTION | NAMED_SEARCH_FUNCTION | SEARCH_FUNCTION, 2 | 3) => {
             let array_view = read_item(1).view_array()?;
@@ -126,7 +130,7 @@ fn read_boolean(item_value: &ItemValue) -> Option<bool> {
 
 /// A key that is a whole number or a string.
 #[inline(always)]
-fn read_plain_key(item_value: &ItemValue) -> Option<ArrayKey<'_>> {
+pub fn read_plain_key(item_value: &ItemValue) -> Option<ArrayKey<'_>> {
     match item_value.view_value() {
         ValueView::IntegerNumber(key_number) => Some(ArrayKey::WholeNumber(key_number)),
         ValueView::TextBytes(key_bytes) => Some(find_text_key(key_bytes)),
@@ -136,7 +140,7 @@ fn read_plain_key(item_value: &ItemValue) -> Option<ArrayKey<'_>> {
 
 /// The key at a place that has an element; `None` past a memory limit.
 #[inline(always)]
-fn create_quick_key(array_view: ArrayView<'_>, place_index: usize) -> Option<ItemValue> {
+pub fn create_quick_key(array_view: ArrayView<'_>, place_index: usize) -> Option<ItemValue> {
     if array_view.is_list() {
         return Some(ItemValue::create_integer(place_index as i64));
     }

@@ -9413,6 +9413,9 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 Some(&ScriptValue::IntegerNumber(source_number)) => {
                     write_whole!(target_slot, source_number);
                 }
+                Some(&ScriptValue::BooleanValue(is_true)) => {
+                    write_whole!(target_slot, i64::from(is_true));
+                }
                 Some(&ScriptValue::FloatNumber(source_float)) if is_integer_range(source_float) => {
                     write_whole!(target_slot, source_float as i64);
                 }

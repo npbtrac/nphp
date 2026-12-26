@@ -32,6 +32,8 @@ mod value_types;
 mod float_functions;
 #[path = "../src/array_functions.rs"]
 mod array_functions;
+#[path = "../src/array_looks.rs"]
+mod array_looks;
 #[path = "../src/quick_arrays.rs"]
 mod quick_arrays;
 #[path = "../src/number_functions.rs"]
@@ -225,6 +227,26 @@ create_array_entries! {
     extern "C" fn nphp_collect_array_column(COLUMN_FUNCTION);
     extern "C" fn nphp_pick_array_keys(PICK_KEYS_FUNCTION);
     extern "C" fn nphp_create_number_range(RANGE_FUNCTION);
+    extern "C" fn nphp_plan_listed_keys(PLAN_KEYS_LOOK);
+    extern "C" fn nphp_plan_listed_values(PLAN_VALUES_LOOK);
+    extern "C" fn nphp_plan_value_counts(PLAN_COUNTS_LOOK);
+    extern "C" fn nphp_count_matching_keys(PLAN_MATCHES_LOOK);
+    extern "C" fn nphp_plan_row_column(PLAN_COLUMN_LOOK);
+    extern "C" fn nphp_plan_indexed_rows(PLAN_ROWS_LOOK);
+    extern "C" fn nphp_plan_number_range(PLAN_RANGE_LOOK);
+    extern "C" fn nphp_plan_float_range(PLAN_FLOATS_LOOK);
+    extern "C" fn nphp_read_listed_key(READ_KEYS_LOOK);
+    extern "C" fn nphp_read_listed_value(READ_VALUES_LOOK);
+    extern "C" fn nphp_read_value_count(READ_COUNTS_LOOK);
+    extern "C" fn nphp_read_row_column(READ_COLUMN_LOOK);
+    extern "C" fn nphp_read_indexed_row(READ_ROWS_LOOK);
+    extern "C" fn nphp_read_range_number(READ_RANGE_LOOK);
+    extern "C" fn nphp_read_range_float(READ_FLOATS_LOOK);
+    extern "C" fn nphp_count_result_items(COUNT_RESULT_LOOK);
+    extern "C" fn nphp_count_range_items(COUNT_RANGE_LOOK);
+    extern "C" fn nphp_add_value_counts(SUM_COUNTS_LOOK);
+    extern "C" fn nphp_keep_made_array(KEEP_ARRAY_LOOK);
+    extern "C" fn nphp_has_joined_key(JOINED_KEY_LOOK);
 }
 
 /// The same function with its values in cells one after the other, however

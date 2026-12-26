@@ -4,6 +4,7 @@
 //! is worked out once, and its header is written last.
 
 use super::*;
+use core::hint::select_unpredictable;
 use core::mem::MaybeUninit;
 
 /// The positions a [`ValueCounter`] has, as a power of two.
@@ -303,6 +304,23 @@ pub struct TableKey {
     key_hash: u32,
 }
 
+/// The number, of which the compiler knows nothing any more: it makes no
+/// jumps on what the number was worked out from. The processor could not
+/// guess them.
+#[inline(always)]
+pub fn hide_number(mut known_number: u32) -> u32 {
+    // Safety: no instruction at all.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!(
+            "/* {0:e} */",
+            inout(reg) known_number,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+    }
+    known_number
+}
+
 impl TableKey {
     #[inline(always)]
     fn hash_number(hash_seed: (u64, u64), key_number: i64) -> TableKey {
@@ -325,9 +343,96 @@ impl<'array> ArrayView<'array> {
     /// Whether the array has the key of this word, that of a packed string
     /// ([`crate::key_texts`]).
     #[allow(dead_code)]
-    #[inline(always)]
+    #[cfg_attr(all(nphp_runtime, not(nphp_takes_spares)), inline(never))]
+    #[cfg_attr(any(not(nphp_runtime), nphp_takes_spares), inline(always))]
     pub fn has_word_key(self, key_word: u64) -> bool {
-        self.find_word_apart(key_word).is_ok()
+        self.has_table_key::<true>(key_word)
+    }
+
+    /// Whether the array has a whole number as a key.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn has_whole_key(self, key_number: i64) -> bool {
+        if self.is_list() {
+            return usize::try_from(key_number).is_ok_and(|place_index| {
+                self.read_place_items()
+                    .get(place_index)
+                    .is_some_and(|place_item| !place_item.is_unset())
+            });
+        }
+        self.has_table_key::<false>(key_number as u64)
+    }
+
+    /// Whether [`Self::find_word_place`] finds the key. The processor can't
+    /// guess whether an array has it: four places of the index are looked
+    /// at together, by the hashes, and nothing jumps on what is in them but
+    /// the end of the search, which is nearly always there.
+    #[inline(always)]
+    fn has_table_key<const IS_TEXT: bool>(self, key_word: u64) -> bool {
+        let array_header = self.find_header();
+        let other_mark = if IS_TEXT {
+            NUMBER_KEYS_MARK
+        } else {
+            TEXT_KEYS_MARK
+        };
+        if self.is_list()
+            || array_header.key_marks & other_mark != 0
+            || array_header.used_count == 0
+        {
+            return false;
+        }
+        let room_count = array_header.room_count;
+        if room_count > MOST_BYTE_ROOM {
+            return self.find_word_place::<IS_TEXT>(key_word).is_ok();
+        }
+        let TableKey { key_hash, .. } = if IS_TEXT {
+            TableKey::hash_word(self.find_seed(), key_word)
+        } else {
+            TableKey::hash_number(self.find_seed(), key_word as i64)
+        };
+        let index_mask = find_index_count(room_count) - 1;
+        let mut index_position = key_hash & index_mask;
+        let index_start = self.find_index();
+        // The hash of the place a number of the index stands for: of 0, the
+        // four bytes before the hashes, which belong to the last key.
+        let hash_start = self.find_hashes().wrapping_sub(1);
+        let mut found_number = 0;
+        loop {
+            // Its highest bit is set by a 0 in the index.
+            let mut end_bits = 0;
+            for _ in 0..4 {
+                // Safety: the mask keeps the position in the index, of a
+                // byte for each; its places are 0 or one more than a place
+                // in use, and there is room for a key at least.
+                unsafe {
+                    let place_number = u32::from(*index_start.add(index_position as usize));
+                    let place_hash = *hash_start.wrapping_add(place_number as usize);
+                    found_number |= select_unpredictable(place_hash == key_hash, place_number, 0);
+                    end_bits |= place_number.wrapping_sub(1);
+                }
+                index_position = (index_position + 1) & index_mask;
+            }
+            if found_number | end_bits >> 31 != 0 {
+                break;
+            }
+        }
+        // Two places with one hash make a number that may be no place.
+        if found_number > array_header.used_count {
+            return self.find_word_place::<IS_TEXT>(key_word).is_ok();
+        }
+        let found_number = hide_number(found_number);
+        let is_found = found_number != 0;
+        // Safety: a place in use: the first one when none is found.
+        let is_other = unsafe {
+            let place_index = found_number as usize - usize::from(is_found);
+            (*self.find_keys().add(place_index) != key_word)
+                | (*self.find_items().add(place_index)).is_unset()
+        };
+        // Two keys of one hash, or an element taken out.
+        if hide_number(u32::from(is_found & is_other)) != 0 {
+            return self.find_word_place::<IS_TEXT>(key_word).is_ok();
+        }
+        is_found
     }
 
     /// [`Self::find_word_place`] of a packed string, in one copy for a
@@ -359,7 +464,7 @@ impl<'array> ArrayView<'array> {
             key_hash: table_key.key_hash,
             index_position: 0,
         };
-        if array_header.block_form == LIST_FORM
+        if self.is_list()
             || array_header.key_marks & other_mark != 0
             || array_header.room_count == 0
         {

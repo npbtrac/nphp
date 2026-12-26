@@ -50,6 +50,12 @@ use crate::value_rules::{
     is_text_operation, measure_text_operation, parse_numeric_text, reads_values_late,
     test_condition,
 };
+#[cfg(not(nphp_runtime))]
+use crate::value_rules::{
+    COUNT_RANGE_LOOK, COUNT_RESULT_LOOK, JOINED_KEY_LOOK, KEEP_ARRAY_LOOK, READ_COLUMN_LOOK,
+    READ_FLOATS_LOOK, READ_KEYS_LOOK, READ_RANGE_LOOK, READ_ROWS_LOOK, READ_VALUES_LOOK,
+    SUM_COUNTS_LOOK, is_array_look,
+};
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use crate::value_types::{StrictRule, TypeSet};
 use alloc::boxed::Box;
@@ -1993,6 +1999,13 @@ fn place_extension_names(
 /// script gives (`define`, `call_user_func`), when it is one that a call
 /// by name finds as it is.
 fn find_own_number(name_value: &ScriptExpression) -> Option<i64> {
+    // One of the looks, which have no name (`looked_results.rs`).
+    #[cfg(not(nphp_runtime))]
+    if let ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(look_number)) = name_value
+        && is_array_look(*look_number)
+    {
+        return Some(*look_number);
+    }
     let ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes)) = name_value else {
         return None;
     };
@@ -14081,6 +14094,7 @@ impl BlockCompiler {
         if !array_value.find_view().is_filled_whole() {
             return None;
         }
+        array_value.note_key_types();
         Some((ScriptConstant::ArrayItems(array_value), written_places))
     }
 
@@ -14237,6 +14251,7 @@ impl BlockCompiler {
                 create_constant_item(&self.fold_array(&array_element.element_value)?)?;
             add_constant_element(&mut array_value, key_constant, element_item)?;
         }
+        array_value.note_key_types();
         Some(ScriptConstant::ArrayItems(array_value))
     }
 
@@ -16503,8 +16518,25 @@ pub fn find_array_types(function_number: i64) -> TypeSet {
         | NAMED_SEARCH_FUNCTION
         | UNSET_SEARCH_FUNCTION
         | IS_LIST_FUNCTION => TypeSet::BOOLEAN_TYPE,
+        #[cfg(not(nphp_runtime))]
+        _ if is_array_look(function_number) => find_look_types(function_number),
         _ => TypeSet::ARRAY_TYPE,
     }
+}
+
+/// [`find_array_types`] of one of the looks (`array_looks.rs`).
+#[cfg(not(nphp_runtime))]
+fn find_look_types(function_number: i64) -> TypeSet {
+    let given_types = match function_number {
+        COUNT_RESULT_LOOK | COUNT_RANGE_LOOK | SUM_COUNTS_LOOK => return TypeSet::INTEGER_TYPE,
+        READ_VALUES_LOOK | READ_COLUMN_LOOK | READ_ROWS_LOOK => return TypeSet::MIXED_TYPE,
+        READ_KEYS_LOOK | READ_RANGE_LOOK => TypeSet::INTEGER_TYPE.join_types(TypeSet::TEXT_TYPE),
+        READ_FLOATS_LOOK => TypeSet::NUMBER_TYPE,
+        JOINED_KEY_LOOK => TypeSet::BOOLEAN_TYPE,
+        KEEP_ARRAY_LOOK => TypeSet::ARRAY_TYPE,
+        _ => TypeSet::INTEGER_TYPE,
+    };
+    TypeSet::NULL_TYPE.join_types(given_types)
 }
 
 /// An instruction's operands, in order.

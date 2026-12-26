@@ -51,6 +51,149 @@ fn has_plain_table(array_header: &ArrayHeader) -> bool {
     array_header.block_form as i8 > LIST_FORM as i8
 }
 
+/// How many places of the first row are looked at before its index is
+/// searched.
+const MOST_LOOKED_KEYS: usize = 8;
+
+/// The places of the keys in the first row, when every row is a table with
+/// as many places and no element taken out that has these keys there too,
+/// nothing in it is a reference, and what each has at the first key is of
+/// one type. The keys of a row are all strings, or all whole numbers, so
+/// that a row takes a few compares, none of which the processor guesses
+/// wrong.
+#[inline(always)]
+pub fn find_row_places<const KEY_COUNT: usize>(
+    place_items: &[ItemValue],
+    row_keys: [ArrayKey<'_>; KEY_COUNT],
+) -> Option<[usize; KEY_COUNT]> {
+    let first_row = place_items.first()?.view_array()?;
+    let array_header = first_row.find_header();
+    if !has_plain_table(array_header)
+        || array_header.element_count != array_header.used_count
+        || !matches!(array_header.key_marks, NUMBER_KEYS_MARK | TEXT_KEYS_MARK)
+    {
+        return None;
+    }
+    let room_count = array_header.room_count;
+    let keys_offset = ARRAY_HEADER_SIZE + ARRAY_ITEM_SIZE * room_count as usize;
+    let mut key_places = [0; KEY_COUNT];
+    // The word of each key, and where it is in a row, in bytes.
+    let mut key_words = [(0, 0); KEY_COUNT];
+    for (key_index, row_key) in row_keys.into_iter().enumerate() {
+        let key_place = find_row_place(first_row, row_key)?;
+        key_places[key_index] = key_place;
+        // Safety: a place in use.
+        let key_word = unsafe { *first_row.find_keys().add(key_place) };
+        key_words[key_index] = (key_word, keys_offset + 8 * key_place);
+    }
+    let first_place = *key_places.first()?;
+    let first_type = first_row.find_place_value(first_place)?.read_type();
+    // Safety: fields of the header, those side by side at once, of each
+    // row; then, in a table with as much room as the first one, the places
+    // of its keys and their values, which are used in both.
+    unsafe {
+        let first_words = read_shape_words(first_row);
+        for row_item in place_items {
+            let row_view = row_item.view_own_array()?;
+            let (form_word, room_word) = read_shape_words(row_view);
+            // One jump for all of them: a row takes few.
+            if (form_word ^ first_words.0) & KEPT_SHAPE_BITS | (room_word ^ first_words.1) != 0 {
+                return None;
+            }
+            let block_start = row_view.header_address.as_ptr() as *const u8;
+            for (key_word, key_offset) in key_words {
+                if *(block_start.add(key_offset) as *const u64) != key_word {
+                    return None;
+                }
+            }
+            if (*row_view.find_items().add(first_place)).read_type() != first_type {
+                return None;
+            }
+        }
+    }
+    Some(key_places)
+}
+
+/// What rows that one line made have alike in the first word of
+/// [`read_shape_words`]: all but the collector's byte, and how a table was
+/// hashed, which changes with the first write to it.
+const KEPT_SHAPE_BITS: u64 = !(0xFF00_0000 | (WRITTEN_BIT as u64) << 8);
+
+/// The header from the block's kind to its room: its form, what is known
+/// of its keys, and how many elements there are; then how many places are
+/// used, and how many there are.
+#[inline(always)]
+fn read_shape_words(row_view: ArrayView<'_>) -> (u64, u64) {
+    const SHAPE_OFFSET: usize = BLOCK_FORM_OFFSET - 1;
+    const _: () = assert!(
+        SHAPE_OFFSET == 4
+            && KEY_MARKS_OFFSET == 6
+            && ELEMENT_COUNT_OFFSET == 8
+            && USED_COUNT_OFFSET == 12
+            && ROOM_COUNT_OFFSET == 16
+    );
+    // Safety: 16 bytes of the block's header.
+    unsafe {
+        let shape_start = (row_view.header_address.as_ptr() as *const u8).add(SHAPE_OFFSET);
+        (
+            (shape_start as *const u64).read_unaligned(),
+            (shape_start.add(8) as *const u64).read_unaligned(),
+        )
+    }
+}
+
+/// The last row whose value at a place is wanted.
+///
+/// # Safety
+/// [`find_row_places`] gave the place for these rows, and nothing changed
+/// them since: each is an array that uses it.
+#[inline(always)]
+pub unsafe fn find_last_row(
+    place_items: &[ItemValue],
+    value_place: usize,
+    is_wanted: impl Fn(&ItemValue) -> bool,
+) -> Option<&ItemValue> {
+    place_items.iter().rev().find(|row_item| {
+        // Safety: the caller's promise.
+        unsafe {
+            let row_view = row_item.view_own_array().unwrap_unchecked();
+            is_wanted(&*row_view.find_items().add(value_place))
+        }
+    })
+}
+
+/// The word of the key at a place of a table, and whether it is a string's.
+///
+/// # Safety
+/// The place is in use.
+#[inline(always)]
+unsafe fn read_table_key(row_view: ArrayView<'_>, key_place: usize) -> (u64, u32) {
+    // Safety: the caller's promise.
+    unsafe {
+        (
+            *row_view.find_keys().add(key_place),
+            *row_view.find_hashes().add(key_place) & TEXT_KEY_FLAG,
+        )
+    }
+}
+
+/// The place of a key in a table with no element taken out: a short string
+/// is looked for among the first ones by its word.
+#[inline(always)]
+fn find_row_place(row_view: ArrayView<'_>, row_key: ArrayKey<'_>) -> Option<usize> {
+    if let ArrayKey::TextKey(key_bytes) = row_key {
+        let searched_key = (pack_key_bytes(key_bytes), TEXT_KEY_FLAG);
+        let looked_count = row_view.count_places().min(MOST_LOOKED_KEYS);
+        // Safety: the places below the count of those used.
+        let found_place = (0..looked_count)
+            .find(|&key_place| unsafe { read_table_key(row_view, key_place) } == searched_key);
+        if found_place.is_some() {
+            return found_place;
+        }
+    }
+    row_view.find_key_place(row_key)
+}
+
 impl<'key> RowKey<'key> {
     #[inline(always)]
     pub fn create_key(array_key: ArrayKey<'key>) -> RowKey<'key> {

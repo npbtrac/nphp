@@ -3397,7 +3397,40 @@ pub const UNSET_SEARCH_FUNCTION: i64 = -147;
 /// [`NAMED_KEY_FUNCTION`] when the variable given as the key has no value:
 /// PHP warns of that, and not that the key is `null` too.
 pub const UNSET_KEY_FUNCTION: i64 = -148;
-pub const LAST_ARRAY_FUNCTION: i64 = UNSET_KEY_FUNCTION;
+const LAST_NAMED_FUNCTION: i64 = UNSET_KEY_FUNCTION;
+/// The looks (`array_looks.rs`): what the script asks of an array a
+/// function would make is worked out from what the function was given, and
+/// the array is not made. Each gives `null` when it can't tell; the
+/// function is then called. No name finds them. These make the result: a
+/// number that stands for the array.
+pub const PLAN_KEYS_LOOK: i64 = -149;
+pub const PLAN_VALUES_LOOK: i64 = -150;
+pub const PLAN_COUNTS_LOOK: i64 = -151;
+pub const PLAN_MATCHES_LOOK: i64 = -152;
+pub const PLAN_COLUMN_LOOK: i64 = -153;
+pub const PLAN_ROWS_LOOK: i64 = -154;
+pub const PLAN_RANGE_LOOK: i64 = -155;
+pub const PLAN_FLOATS_LOOK: i64 = -156;
+/// These read an element of a result.
+pub const READ_KEYS_LOOK: i64 = -157;
+pub const READ_VALUES_LOOK: i64 = -158;
+pub const READ_COUNTS_LOOK: i64 = -159;
+pub const READ_COLUMN_LOOK: i64 = -160;
+pub const READ_ROWS_LOOK: i64 = -161;
+pub const READ_RANGE_LOOK: i64 = -162;
+pub const READ_FLOATS_LOOK: i64 = -163;
+/// `count` of a result, of one of [`PLAN_RANGE_LOOK`] or
+/// [`PLAN_FLOATS_LOOK`], and `array_sum` of one of [`PLAN_COUNTS_LOOK`].
+pub const COUNT_RESULT_LOOK: i64 = -164;
+pub const COUNT_RANGE_LOOK: i64 = -165;
+pub const SUM_COUNTS_LOOK: i64 = -166;
+/// The result itself, when it is the array.
+pub const KEEP_ARRAY_LOOK: i64 = -167;
+/// `array_key_exists('<text>' . $number, $array)`, from the text, the
+/// number and the array, with no string made; `null` when the number is
+/// none.
+pub const JOINED_KEY_LOOK: i64 = -168;
+const LAST_ARRAY_FUNCTION: i64 = JOINED_KEY_LOOK;
 pub const CURRENT_FUNCTION: i64 = -36;
 /// `pos`, the same as `current`.
 pub const POSITION_FUNCTION: i64 = -37;
@@ -4207,7 +4240,7 @@ static OWN_NAME_TEXT: [u8; join_own_names().0] = {
 static OWN_NAME_STARTS: [u16; OWN_START_COUNT] = join_own_names().2;
 /// One start for each number down to the last one with a name, for 0, and
 /// for where the last name ends.
-const OWN_START_COUNT: usize = (2 - LAST_ARRAY_FUNCTION) as usize;
+const OWN_START_COUNT: usize = (2 - LAST_NAMED_FUNCTION) as usize;
 
 /// Whether a function is one of `number_functions.rs`, which checks how
 /// many values it gets itself: they are all after the first one, and
@@ -4223,6 +4256,12 @@ pub fn is_number_function(function_number: i64, argument_count: u32) -> bool {
 #[inline]
 pub fn is_array_function(function_number: i64) -> bool {
     (LAST_ARRAY_FUNCTION..=FIRST_ARRAY_FUNCTION).contains(&function_number)
+}
+
+/// Whether a function on arrays is one of the looks (`array_looks.rs`).
+#[inline(always)]
+pub const fn is_array_look(function_number: i64) -> bool {
+    matches!(function_number, LAST_ARRAY_FUNCTION..=PLAN_KEYS_LOOK)
 }
 
 /// Whether a function on arrays gives a new array, which may take the block

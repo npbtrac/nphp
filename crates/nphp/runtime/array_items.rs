@@ -5,7 +5,7 @@
 use core::arch::x86_64::*;
 use core::sync::atomic::{AtomicU16, AtomicU64};
 
-use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, LastMiss};
+use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, LastMiss, hide_number};
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, STATIC_COUNT, NULL_TAG,
     KEPT_BLOCKS_ADDRESS, KEPT_KEYS_ADDRESS, KEPT_KEYS_SIZE, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
@@ -238,6 +238,22 @@ impl ItemValue {
         }
     }
 
+    /// [`Self::view_array`] of an array that is no reference's.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn view_own_array(&self) -> Option<ArrayView<'_>> {
+        // Safety: the tag says the payload is an array's block.
+        (read_tag(&self.0) == ARRAY_TAG)
+            .then(|| unsafe { ArrayView::from_address(self.0.cell_payload) })
+    }
+
+    /// What tells its type from another one.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn read_type(&self) -> impl PartialEq + Copy + use<> {
+        read_tag(&self.0)
+    }
+
     /// The array it is; the value itself when it is none.
     pub fn take_array(self) -> Result<ArrayValue, ItemValue> {
         if read_tag(&self.0) != ARRAY_TAG {
@@ -307,7 +323,9 @@ impl ItemValue {
             return Some(array_view.has_word_key(key_word));
         }
         let array_key = match self.view_value() {
-            ValueView::IntegerNumber(key_number) => ArrayKey::WholeNumber(key_number),
+            ValueView::IntegerNumber(key_number) => {
+                return Some(array_view.has_whole_key(key_number));
+            }
             ValueView::TextBytes(key_bytes) => find_text_key(key_bytes),
             _ => return None,
         };
@@ -432,7 +450,7 @@ impl ItemValue {
     pub fn create_boolean(boolean_value: bool) -> ItemValue {
         ItemValue(ValueCell {
             cell_payload: 0,
-            cell_tag: u64::from(FALSE_TAG + u8::from(boolean_value)),
+            cell_tag: u64::from(u32::from(FALSE_TAG) + hide_number(u32::from(boolean_value))),
         })
     }
 
@@ -740,7 +758,7 @@ impl TextStart {
     /// Whether the value is no string, or one of the same length that
     /// starts as this one does.
     #[inline(always)]
-    fn may_stop(self, item_value: &ItemValue) -> bool {
+    pub fn may_stop(self, item_value: &ItemValue) -> bool {
         if read_tag(&item_value.0) != TEXT_TAG {
             return true;
         }

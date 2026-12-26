@@ -2012,7 +2012,7 @@ unsafe fn find_text_item_slowly(block_address: u64, text_block: *mut TextBlock) 
     }
 }
 
-/// Whether the table at `block_address` has the whole number as a key: 1 or
+/// Whether the array at `block_address` has the whole number as a key: 1 or
 /// 0 (`array_key_exists`).
 ///
 /// # Safety
@@ -2021,7 +2021,7 @@ unsafe fn find_text_item_slowly(block_address: u64, text_block: *mut TextBlock) 
 pub unsafe extern "C" fn nphp_has_number_key(block_address: u64, key_number: i64) -> u64 {
     // Safety: the caller's promise.
     let array_view = unsafe { ArrayView::from_address(block_address) };
-    u64::from(array_view.find_word_place::<false>(key_number as u64).is_ok())
+    u64::from(array_view.has_whole_key(key_number))
 }
 
 /// Whether the array at `block_address` has the string as a key: 1 or 0.

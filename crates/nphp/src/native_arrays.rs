@@ -12,7 +12,8 @@ use super::*;
 use crate::array_blocks::{
     ARRAY_HEADER_SIZE, ARRAY_ITEM_SIZE, ArrayValue, BLOCK_FORM_OFFSET, ELEMENT_COUNT_OFFSET,
     KEY_MARKS_OFFSET, MOST_HINTED_PLACES, MOST_KEPT_ROOM, NEXT_KEY_BITS, NEXT_KEY_OFFSET,
-    NO_NEXT_KEY, POINTER_PLACE_OFFSET, ROOM_COUNT_OFFSET, SHARED_FORM, USED_COUNT_OFFSET,
+    NO_NEXT_KEY, POINTER_PLACE_OFFSET, ROOM_COUNT_OFFSET, SHARED_FORM, TEXT_KEYS_MARK,
+    USED_COUNT_OFFSET,
 };
 use crate::array_paths::PathAction;
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
@@ -619,6 +620,9 @@ impl NativeCompiler<'_> {
         assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
         assembler.begin_cold_code();
         assembler.place_label(table_label);
+        // Only strings are its keys: no call to find that out.
+        assembler.emit_bytes(&[0xF6, 0x40, KEY_MARKS_OFFSET as u8, TEXT_KEYS_MARK]); // test byte [rax+6], imm8
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, missing_label);
         emit_table_test(assembler, NPHP_HAS_NUMBER_KEY_ADDRESS);
         assembler.place_label(text_label);
         if !is_whole {

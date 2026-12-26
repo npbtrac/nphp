@@ -355,6 +355,10 @@ struct ProgramReader {
     /// [`ScriptProgram::static_count`].
     links_variables: bool,
     static_count: usize,
+    /// Whether it calls a function whose array may be left out
+    /// (`looked_results.rs`).
+    #[cfg(not(nphp_runtime))]
+    may_leave_results: bool,
     /// Whether an element of a variable found by name is written, in the
     /// array that is in the variable.
     changes_named_items: bool,
@@ -397,6 +401,8 @@ impl ProgramReader {
         if !keeps_files {
             self.mark_checked_files();
         }
+        #[cfg(not(nphp_runtime))]
+        let may_leave_results = self.may_leave_results && !self.is_eval_code;
         let uses_eval = self.uses_eval || self.is_eval_code;
         for script_function in &mut self.function_items {
             script_function.is_contested = script_function.is_contested
@@ -480,6 +486,10 @@ impl ProgramReader {
         crate::linked_variables::link_variables(&mut script_program);
         if script_program.uses_globals {
             settle_global_names(&mut script_program);
+        }
+        #[cfg(not(nphp_runtime))]
+        if may_leave_results {
+            crate::looked_results::leave_out_results(&mut script_program);
         }
         Ok(script_program)
     }
@@ -5412,6 +5422,11 @@ impl<'reader> FileParser<'reader> {
         let mut argument_list = self.parse_argument_list()?;
         let has_names = !argument_list.name_items.is_empty();
         argument_list.drop_own_names(lower_name);
+        #[cfg(not(nphp_runtime))]
+        {
+            self.program_reader.may_leave_results |=
+                crate::looked_results::is_looked_function(lower_name);
+        }
         // Moving an array's own pointer changes the array.
         if matches!(lower_name, "next" | "prev" | "reset" | "end") {
             self.program_reader.find_unset_scope().changes_in_place = true;

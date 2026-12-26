@@ -132,10 +132,11 @@ pub fn call_array_function<'value>(
 /// for any other function.
 #[allow(dead_code)]
 pub fn takes_count(function_number: i64, argument_count: u32) -> bool {
-    is_array_function(function_number)
-        && find_function_item(function_number)
-            .check_count(argument_count)
-            .is_ok()
+    is_array_look(function_number)
+        || is_array_function(function_number)
+            && find_function_item(function_number)
+                .check_count(argument_count)
+                .is_ok()
 }
 
 /// How a function's name, its parameters and how many values it takes are
@@ -1087,12 +1088,15 @@ pub fn create_float_range(start_float: f64, last_float: f64, float_step: f64) ->
     let mut number_index = 0;
     ArrayValue::fill_list(number_count, || {
         let step_distance = f64::from(number_index) * float_step;
-        number_index += 1;
-        let range_float = if start_float > last_float {
+        // The first is the start as it is, `-0.0` too.
+        let range_float = if number_index == 0 {
+            start_float
+        } else if start_float > last_float {
             start_float - step_distance
         } else {
             start_float + step_distance
         };
+        number_index += 1;
         (low_float..=high_float)
             .contains(&range_float)
             .then(|| ItemValue::create_number(NumberValue::FloatNumber(range_float)))
