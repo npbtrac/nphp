@@ -2466,7 +2466,23 @@ pub(super) fn run_item_quickly(
                 element_count,
                 has_keys,
             } => {
-                let array_value = ArrayValue::create_with_room(has_keys, element_count as usize)?;
+                let array_shape = (has_keys, element_count as usize);
+                #[cfg(not(nphp_runtime))]
+                let remade_array = has_keys
+                    .then(|| {
+                        remake_array(
+                            slot_cells,
+                            target_slot,
+                            (step_items, next_index),
+                            array_shape,
+                        )
+                    })
+                    .flatten();
+                // The piece for `eval` holds its values otherwise.
+                #[cfg(nphp_runtime)]
+                let remade_array = None;
+                let array_value = remade_array
+                    .or_else(|| ArrayValue::create_with_room(has_keys, element_count as usize))?;
                 return Some(make_array(
                     slot_cells,
                     constant_values,
@@ -2682,6 +2698,58 @@ fn spread_items(
     array_value
         .add_spread(source_array.find_view(), later_count as usize)
         .is_ok()
+}
+
+/// An array with no element for the steps from `next_index` that make one
+/// in `target_slot`, in the block of the array the variable it goes to
+/// holds: when they add the elements with no message, and none reads that
+/// variable.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn remake_array(
+    slot_cells: &mut [ScriptValue],
+    target_slot: u32,
+    (step_items, next_index): (&[RunInstruction], usize),
+    array_shape: (bool, usize),
+) -> Option<ArrayValue> {
+    let step_items = step_items.get(next_index..)?;
+    let is_plain_key = |key_operand: ValueOperand| match key_operand {
+        ValueOperand::SlotValue(key_slot) => matches!(
+            slot_cells[key_slot as usize],
+            ScriptValue::IntegerNumber(_) | ScriptValue::TextString(_)
+        ),
+        _ => true,
+    };
+    let mut step_index = 0;
+    let kept_slot = loop {
+        match *step_items.get(step_index)? {
+            RunInstruction::ItemStep(CodeInstruction::AddElement {
+                target_slot: element_target,
+                source_operand,
+                key_operand,
+                ..
+            }) if element_target == target_slot
+                && key_operand.is_none_or(is_plain_key)
+                && !matches!(source_operand, ValueOperand::SlotValue(source_slot)
+                    if matches!(slot_cells[source_slot as usize], ScriptValue::NoValue)) => {}
+            RunInstruction::ItemStep(CodeInstruction::MoveValue {
+                target_slot: kept_slot,
+                source_slot,
+            }) if source_slot == target_slot => break kept_slot,
+            _ => return None,
+        }
+        step_index += 1;
+    };
+    let reads_kept = step_items[..step_index].iter().any(|add_step| {
+        matches!(*add_step, RunInstruction::ItemStep(CodeInstruction::AddElement {
+            source_operand, key_operand, ..
+        }) if source_operand == ValueOperand::SlotValue(kept_slot)
+            || key_operand == Some(ValueOperand::SlotValue(kept_slot)))
+    });
+    if reads_kept {
+        return None;
+    }
+    ArrayValue::create_over(&mut slot_cells[kept_slot as usize], array_shape)
 }
 
 /// Adds the elements of the steps that follow [`CodeInstruction::StartArray`]

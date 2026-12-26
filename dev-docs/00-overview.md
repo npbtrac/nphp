@@ -457,7 +457,10 @@ can call one, by its name or by a name worked out while it runs.
   Interpreter mode moves the old array out of the variable for the call
   (`call_with_spare` in `crates/nphp/src/array_items.rs`); a compiled
   program writes the variable's address in a field of its memory
-  (`SPARE_CELL_FIELD`). A call that leaves the quick way does so with the
+  (`SPARE_CELL_FIELD`). An array written with keys
+  (`$pair = [$name => 1, 'last' => $size];`) takes the block of the one
+  its variable held in the same way, when its elements are added with no
+  message. A call that leaves the quick way does so with the
   old array still whole. Nothing is kept from one call to the next, so
   this is no cache and takes no memory.
 - **In interpreter mode's loop of numbers** these calls have a routine
@@ -1949,7 +1952,8 @@ functions and an error handler write through `$GLOBALS` meanwhile),
 the functions that look into an array (epic 21, story 1:
 `array_lookups.php`; `array_lookup_rows.php` for rows, counts and keys of
 many shapes; `array_lookup_targets.php` for results put where another
-array was; and `array_lookup_calls.php` with arrays made at
+array was; `array_remakes.php` for arrays written with keys over the ones
+their variables held; and `array_lookup_calls.php` with arrays made at
 random once),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must

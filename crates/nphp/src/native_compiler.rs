@@ -59,9 +59,9 @@ use crate::script_bytecode::{
     GLOBAL_FRAME, InlineSite, InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT,
     PartOperand, PlaceItem, SHORT_ARGUMENT_COUNT, STRICT_CALL_BIT, SetVariableMap, StoredOperand,
     ValueOperand, WholeCast, compile_bytecode, find_array_refill, find_changed_copy,
-    find_character_jump, find_jump_target, find_once_read_texts, find_set_variables,
-    find_whole_cast, find_written_slot, list_operands, list_shown_slots, replace_operand,
-    view_constant,
+    find_character_jump, find_jump_target, find_once_read_texts, find_remade_array,
+    find_set_variables, find_whole_cast, find_written_slot, list_operands, list_shown_slots,
+    replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{NameMap, ScriptConstant, ScriptProgram};
@@ -5044,6 +5044,7 @@ impl NativeCompiler<'_> {
                 );
                 assembler.emit_load_constant(RSI_REGISTER, i64::from(element_count));
                 assembler.emit_load_constant(RDX_REGISTER, i64::from(has_keys));
+                self.emit_remade_address(bytecode_program, block_index, target_slot, has_keys);
                 self.emit_offset_call(NPHP_START_ARRAY_ADDRESS, block_index, instruction_line);
             }
             CodeInstruction::AddElement {
@@ -10220,6 +10221,66 @@ impl NativeCompiler<'_> {
                 assembler.place_label(done_label);
             }
         }
+    }
+
+    /// The address in rcx of the variable an array with keys, made in
+    /// `target_slot`, goes to, when its elements are added with no message
+    /// and none is read from that variable ([`find_remade_array`]): the new
+    /// array may then take the block of the one there. 0 otherwise.
+    fn emit_remade_address(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        block_index: usize,
+        target_slot: u32,
+        has_keys: bool,
+    ) {
+        self.code_assembler.emit_load_constant(RCX_REGISTER, 0);
+        let Some(start_index) = self.instruction_index.filter(|_| has_keys) else {
+            return;
+        };
+        let instruction_items = &bytecode_program.block_items[block_index].instruction_items;
+        let Some((kept_slot, add_count)) =
+            find_remade_array(&instruction_items[start_index + 1..], target_slot)
+        else {
+            return;
+        };
+        // A jump into the steps would find the variable with no value.
+        let add_range = start_index + 1..start_index + 1 + add_count;
+        if !(add_range.start..=add_range.end)
+            .all(|inner_index| self.unjumped_items.get(inner_index) == Some(&true))
+        {
+            return;
+        }
+        let none_label = self.code_assembler.create_label();
+        for add_step in &instruction_items[add_range] {
+            let CodeInstruction::AddElement {
+                source_operand,
+                key_operand,
+                ..
+            } = *add_step
+            else {
+                return;
+            };
+            if let ValueOperand::SlotValue(source_slot) = source_operand {
+                let source_tag = find_tag_field(self.slot_base, source_slot);
+                self.code_assembler.emit_compare_byte(source_tag, UNSET_TAG);
+                self.code_assembler
+                    .emit_jump_if(EQUAL_CONDITION, none_label);
+            }
+            if let Some(ValueOperand::SlotValue(key_slot)) = key_operand {
+                let key_tag = find_tag_field(self.slot_base, key_slot);
+                let plain_label = self.code_assembler.create_label();
+                let assembler = &mut self.code_assembler;
+                assembler.emit_compare_byte(key_tag, INTEGER_TAG);
+                assembler.emit_jump_if(EQUAL_CONDITION, plain_label);
+                assembler.emit_compare_byte(key_tag, TEXT_TAG);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, none_label);
+                assembler.place_label(plain_label);
+            }
+        }
+        self.code_assembler
+            .emit_load_effective(RCX_REGISTER, find_cell_field(self.slot_base, kept_slot));
+        self.code_assembler.place_label(none_label);
     }
 
     /// Before the copy of an array written in the script (rax its block,

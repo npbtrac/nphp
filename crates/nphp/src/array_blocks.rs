@@ -2553,8 +2553,20 @@ impl ArrayValue {
     /// one and it has the same room; a table's may be a little more.
     #[inline(always)]
     pub fn create_given(is_table: bool, room_count: usize) -> Option<ArrayValue> {
-        if let Some(spare_item) = ItemValue::take_spare_item()
-            && let Some(spare_array) = spare_item.find_array_mut()
+        ItemValue::take_spare_item()
+            .and_then(|spare_item| ArrayValue::create_over(spare_item, (is_table, room_count)))
+            .or_else(|| ArrayValue::create_with_room(is_table, room_count))
+    }
+
+    /// An array with no element in the block of the one a value is, which
+    /// is then no value; `None`, with nothing done, when something else
+    /// uses that one, it holds an array, or its form or room is another.
+    #[inline(always)]
+    pub fn create_over(
+        spare_item: &mut ItemValue,
+        (is_table, room_count): (bool, usize),
+    ) -> Option<ArrayValue> {
+        if let Some(spare_array) = spare_item.find_array_mut()
             && let spare_room = spare_array.find_view().find_header().room_count
             && (spare_room as usize == room_count
                 || is_table
@@ -2568,7 +2580,7 @@ impl ArrayValue {
                 ArrayValue::start_block(spare_array.ok()?.into_block(), (is_table, spare_room))
             });
         }
-        ArrayValue::create_with_room(is_table, room_count)
+        None
     }
 
     /// Lets go of all an array of this form has, of whole numbers, strings

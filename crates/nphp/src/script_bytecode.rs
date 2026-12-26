@@ -13508,6 +13508,36 @@ pub struct ArrayRefill {
 /// The most places [`ArrayRefill::filled_places`] has a bit for.
 pub const MOST_REFILLED_PLACES: u32 = 64;
 
+/// The variable the array made in `target_slot` goes to, and how many of
+/// the instructions, from the one after [`CodeInstruction::StartArray`],
+/// add its elements before; `None` when one does anything else or reads
+/// that variable.
+pub fn find_remade_array(
+    instruction_items: &[CodeInstruction],
+    target_slot: u32,
+) -> Option<(u32, usize)> {
+    let mut add_count = 0;
+    let kept_slot = loop {
+        match *instruction_items.get(add_count)? {
+            CodeInstruction::AddElement {
+                target_slot: element_target,
+                ..
+            } if element_target == target_slot => add_count += 1,
+            CodeInstruction::MoveValue {
+                target_slot: kept_slot,
+                source_slot,
+            } if source_slot == target_slot => break kept_slot,
+            _ => return None,
+        }
+    };
+    let kept_operand = ValueOperand::SlotValue(kept_slot);
+    let reads_kept = instruction_items[..add_count].iter().any(|add_step| {
+        matches!(*add_step, CodeInstruction::AddElement { source_operand, key_operand, .. }
+            if source_operand == kept_operand || key_operand == Some(kept_operand))
+    });
+    (!reads_kept).then_some((kept_slot, add_count))
+}
+
 /// The [`ArrayRefill`] of the instructions after the copy at `copy_index`:
 /// each a value of a slot in a place of the copy, up to the one that
 /// moves the array to a variable none of them reads. A compiled program

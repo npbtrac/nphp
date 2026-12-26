@@ -1140,17 +1140,25 @@ pub unsafe extern "C" fn nphp_read_path(
 
 /// `target = [...]`: an empty array, with room for as many elements as
 /// are written in it (`has_keys`: a table, for a key that is a string). 0,
-/// or the length of the message of why it fails.
+/// or the length of the message of why it fails. `kept_cell`: the variable
+/// the array goes to, whose own array's block it may take, or null.
 ///
 /// # Safety
-/// `target_cell` is a cell of the program's memory.
+/// `target_cell` is a cell of the program's memory, as `kept_cell` is.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nphp_start_array(
     target_cell: *mut ValueCell,
     element_count: u64,
     has_keys: u64,
+    kept_cell: *mut ValueCell,
 ) -> u64 {
-    match ArrayValue::create_with_room(has_keys != 0, element_count as usize) {
+    let array_shape = (has_keys != 0, element_count as usize);
+    // Safety: the caller's promise; a cell is an item's.
+    let kept_item = unsafe { (kept_cell as *mut ItemValue).as_mut() };
+    let new_array = kept_item
+        .and_then(|kept_item| ArrayValue::create_over(kept_item, array_shape))
+        .or_else(|| ArrayValue::create_with_room(array_shape.0, array_shape.1));
+    match new_array {
         Some(array_value) => {
             // Safety: the caller's promise.
             unsafe { write_item(target_cell, ItemValue::create_array(array_value)) };
