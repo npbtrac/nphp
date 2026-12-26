@@ -885,7 +885,12 @@ one variable in a `switch`). Each kind of step makes the loop a little
 slower for those that have none of it, by 7 to 18%, so the loop is
 compiled twice (`turn_number_steps`): a plain one, with the steps it had
 before, and a wide one with all of them. Which one runs a script's steps
-is chosen once, when they are made (`choose_loop`).
+is chosen once, when they are made (`choose_loop`). Since epic 19, story 5
+there is a third, the wide one with the steps on closures: with those in
+the wide loop itself, scripts without a closure took up to a tenth longer.
+It runs the loops where one step in 64 or more is on a closure; in a
+longer loop with few of them the wide one runs, and they are done outside
+it (`run_closure_aside`).
 
 Improvement 17.1 (#127) makes the steps of that loop cheaper. Each step
 ends by reading the step after it and going there, where all of them went
@@ -1907,14 +1912,14 @@ A script added to the folder is checked from then on.
 ## PHP's own tests
 
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
-tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
-the core's folders, PHP 8.5.13 passes **12,967** here, and nphp passes
-**271** of them in both modes (60 after epic 17, story 1; 131 at its end;
+tag of 8.5.13) say how much of PHP nphp matches. Of the 14,078 tests of
+the core's folders and of `ctype`, PHP 8.5.13 passes **13,015** here, and
+nphp passes **296** of them in both modes (60 after epic 17, story 1; 131 at its end;
 146 after epic 18, stories 2 and 3; 150 after epic 19, stories 1 and 6;
 214 after its story 2 and epic 18's story 4; 217 after epic 18's story
 5; 229 after epic 20's story 6; 262 after epic 19's story 3, 271 after
-its story 4). Most of the others it refuses (`not supported`): they use
-classes or functions nphp doesn't have yet. Every later epic makes the 271
+its story 4, 296 after its story 5). Most of the others it refuses (`not supported`): they use
+classes or functions nphp doesn't have yet. Every later epic makes the 296
 more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of

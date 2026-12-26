@@ -103,6 +103,18 @@ fn stop_with_the_messages_of_php() {
             "\nFatal error: Cannot use variable $a twice in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
         ),
         (
+            "static-taken",
+            "<?php\n$f = function () use ($a) { static $b; static $a = 5; };\n",
+            255,
+            "\nFatal error: Duplicate declaration of static variable $a in ROOT/main.php on line 2\nStack trace:\n#0 {main}\n",
+        ),
+        (
+            "arrow-piped",
+            "<?php\n$a = (\n4 + 5)\n|> fn($x) => $x\n|> fn($y) => $y;\n",
+            255,
+            "\nFatal error: Arrow functions on the right hand side of |> must be parenthesized in ROOT/main.php on line 3\nStack trace:\n#0 {main}\n",
+        ),
+        (
             "this-taken",
             "<?php\n$f = function () use ($this) { };\n",
             255,
@@ -269,5 +281,36 @@ fn stop_with_the_messages_of_php() {
             },
             "{test_name}"
         );
+    }
+}
+
+/// What needs classes, or `exit` as a function, says so: it runs into no
+/// error of PHP's that a script would not get there.
+#[test]
+fn refuse_what_is_missing() {
+    for (test_name, script_text, missing_text) in [
+        (
+            "closure-method",
+            "<?php\n$f = fn() => 1;\necho call_user_func([$f, '__invoke']);\n",
+            "a closure's method as a function ([$closure, 'method']) is not supported by nphp yet",
+        ),
+        (
+            "closure-method-checked",
+            "<?php\n$f = fn() => 1;\necho is_callable([$f, '__invoke']);\n",
+            "a closure's method as a function ([$closure, 'method']) is not supported by nphp yet",
+        ),
+        (
+            "exit-as-value",
+            "<?php\n$f = exit(...);\n",
+            "not supported: exit(...) as a value",
+        ),
+    ] {
+        let run_answer = run_both_modes(test_name, &[("main.php", script_text)]);
+        assert!(
+            run_answer.error_text.contains(missing_text)
+                || run_answer.output_text.contains(missing_text),
+            "{test_name}: {run_answer:?}"
+        );
+        assert_ne!(run_answer.exit_code, Some(0), "{test_name}");
     }
 }

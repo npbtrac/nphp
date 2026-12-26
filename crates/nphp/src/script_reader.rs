@@ -3185,12 +3185,13 @@ impl<'reader> FileParser<'reader> {
     fn parse_expression(&mut self) -> Result<ScriptExpression, ScriptError> {
         let line_number = self.peek_token().line_number;
         self.enter_nesting(line_number)?;
+        let start_offset = self.token_offset;
         let first_value = self.parse_unary()?;
         // Most values end there, and the others look for what goes on.
         let script_expression = if self.ends_value_next() {
             first_value
         } else {
-            let left_value = self.continue_binary(first_value, OR_LEVEL)?;
+            let left_value = self.continue_binary((first_value, start_offset), OR_LEVEL)?;
             let left_value = self.continue_fallback(left_value)?;
             let left_value = self.continue_choice(left_value, line_number)?;
             self.continue_word_logic(left_value, WORD_OR_LEVEL)?
@@ -3378,17 +3379,19 @@ impl<'reader> FileParser<'reader> {
     /// Values joined by operators of `min_level` or higher, each binding
     /// as in PHP 8 (`*` before `+`), left to right.
     fn parse_binary(&mut self, min_level: u8) -> Result<ScriptExpression, ScriptError> {
+        let start_offset = self.token_offset;
         let left_value = self.parse_unary()?;
         if self.ends_value_next() {
             return Ok(left_value);
         }
-        self.continue_binary(left_value, min_level)
+        self.continue_binary((left_value, start_offset), min_level)
     }
 
-    /// The same, after its first value.
+    /// The same, after its first value, which starts at the token
+    /// `start_offset`.
     fn continue_binary(
         &mut self,
-        mut left_value: ScriptExpression,
+        (mut left_value, start_offset): (ScriptExpression, usize),
         min_level: u8,
     ) -> Result<ScriptExpression, ScriptError> {
         let start_depth = self.nesting_depth;
@@ -3402,9 +3405,28 @@ impl<'reader> FileParser<'reader> {
                 self.nesting_depth = start_depth;
                 return Err(nesting_error);
             }
-            let right_line = self.peek_token().line_number;
-            let is_arrow_next = self.is_arrow_next();
-            let right_value = self.parse_binary(operator_level + 1)?;
+            let is_arrow_piped =
+                matches!(binary_operator, BinaryOperator::PipeMark) && self.is_arrow_next();
+            let right_result = self.parse_binary(operator_level + 1);
+            // PHP refuses it once the whole file is read: the first of
+            // several, at the line of the pipe's first value, whatever `(`
+            // comes before it.
+            if is_arrow_piped
+                && !matches!(&right_result, Err(script_error)
+                    if script_error.error_kind == ErrorKind::SyntaxMistake)
+            {
+                let start_line = self.token_items[start_offset..]
+                    .iter()
+                    .find(|source_token| !source_token.is_mark(mark!("(")))
+                    .map_or(0, |source_token| source_token.line_number);
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    "Arrow functions on the right hand side of |> must be parenthesized"
+                        .to_string(),
+                    start_line,
+                ));
+            }
+            let right_value = right_result?;
             // PHP places the operation where its right side ends.
             let operator_line = self.find_value_end_line().max(operator_line);
             // `a < b < c` and `a == b == c` are syntax errors in PHP.
@@ -3434,14 +3456,6 @@ impl<'reader> FileParser<'reader> {
                 }
                 BinaryOperator::JoinMark => join_place_text(left_value, right_value, operator_line),
                 BinaryOperator::PipeMark => {
-                    if is_arrow_next {
-                        return Err(self.create_error(
-                            ErrorKind::DeclarationMistake,
-                            "Arrow functions on the right hand side of |> must be parenthesized"
-                                .to_string(),
-                            right_line,
-                        ));
-                    }
                     self.create_pipe(left_value, right_value, operator_line)?
                 }
                 BinaryOperator::ComparisonOperation(comparison_operator) => {
@@ -4253,6 +4267,13 @@ impl<'reader> FileParser<'reader> {
                 })
             }
             TokenKind::NameWord(_) if word_kind == word!("exit") || word_kind == word!("die") => {
+                if self.is_function_value_next() {
+                    return Err(self.create_error(
+                        ErrorKind::NotSupported,
+                        "exit(...) as a value".to_string(),
+                        line_number,
+                    ));
+                }
                 let mut argument_list = if self.is_mark_next(mark!("(")) {
                     self.parse_argument_list()?
                 } else {
@@ -4943,6 +4964,14 @@ impl<'reader> FileParser<'reader> {
                 is_set: true,
             })
             .collect();
+        // A `static` of a name after `use` is one too many, as a second
+        // `static` is.
+        #[cfg(not(nphp_runtime))]
+        function_scope.static_slot_items.extend(
+            captured_items
+                .iter()
+                .map(|captured_variable| captured_variable.variable_slot),
+        );
         if parameter_items
             .iter()
             .any(|function_parameter| function_parameter.is_reference)

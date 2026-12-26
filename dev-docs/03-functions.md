@@ -382,13 +382,24 @@ A body that calls values is copied too, so in
 `apply_twice(fn($x) => $x + 1, 5)` all three calls are copies. A stack
 trace shows the calls as PHP does.
 
-A script without closures has the same instructions as before.
+A script without closures has the same instructions as before. Interpreter
+mode runs the copies in its loop of numbers, which has a form with the
+steps on closures; when a call elsewhere in the turn left that loop, the
+look at the closure goes back into it (`LookThenTurn`).
+
+**What nphp keeps between calls** for closures is nothing of its own: a
+closure's values and its `static` variables are in the closure, and go
+with it. The function the last call of a worked-out name found is kept as
+before, for names only: a closure says itself which function it is of.
 
 Still missing: a closure's methods (`bind`, `call`, `fromCallable`) and
 `instanceof`, which come with classes (epic 22); `==` and the other
 comparisons of a closure with a number give what PHP gives, without PHP's
 notice; `foo(...)` made in the script and one made in code from `eval` are
-not `==`.
+not `==`. An arrow function in an arrow function: PHP's outer one also
+takes the inner one's parameters along when the outer scope has variables
+of those names, which only shows in what it keeps alive. A stack trace
+leaves out the values of a call past the function's parameters.
 
 ### Functions that are declared only in some runs
 

@@ -151,9 +151,9 @@ have yet: their messages are PHP's.
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 161 | 185 | 4941 | 140 |
+| `Zend/tests` | 5427 | 5287 | 181 | 198 | 4908 | 140 |
 | `tests` | 895 | 757 | 82 | 14 | 661 | 138 |
-| `ext/standard/tests` | 3900 | 3208 | 8 | 9 | 3191 | 692 |
+| `ext/standard/tests` | 3900 | 3208 | 9 | 9 | 3190 | 692 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
 | `ext/reflection/tests` | 540 | 534 | 0 | 0 | 534 | 6 |
 | `ext/pcre/tests` | 174 | 166 | 0 | 0 | 166 | 8 |
@@ -162,8 +162,9 @@ have yet: their messages are PHP's.
 | `ext/hash/tests` | 85 | 82 | 0 | 0 | 82 | 3 |
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
-| `ext/opcache/tests` | 998 | 952 | 20 | 1 | 931 | 46 |
-| **All** | 14029 | 12967 | 271 | 211 | 12485 | 1062 |
+| `ext/opcache/tests` | 998 | 952 | 24 | 4 | 924 | 46 |
+| `ext/ctype/tests` | 49 | 48 | 0 | 0 | 48 | 1 |
+| **All** | 14078 | 13015 | 296 | 227 | 12492 | 1063 |
 
 `ext/ctype/tests` (epic 34, story 3; not in the table's sum): 49 tests,
 PHP passes 48, 1 left out (it needs a German locale). nphp has all of

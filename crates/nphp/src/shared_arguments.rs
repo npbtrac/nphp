@@ -174,7 +174,16 @@ fn settle_part_result(tree_part: TreePart<'_>, giving_items: &[bool]) {
         ScriptExpression::ShareResult { shared_value, .. } => Some(&mut **shared_value),
         _ => None,
     };
-    if let Some(held_call) = held_call {
+    if let Some(mut held_call) = held_call {
+        // What a pipe gives is what its call gives.
+        while let ScriptExpression::PipeValue {
+            left_value,
+            piped_call,
+        } = held_call
+        {
+            settle_part_result(TreePart::ValueExpression(left_value), giving_items);
+            held_call = piped_call;
+        }
         settle_inner_results(held_call, giving_items);
         return;
     }

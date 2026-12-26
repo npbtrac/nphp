@@ -5192,6 +5192,11 @@ pub fn find_named_function<'name>(
         (ValueView::ClosureItem(closure_view), _) if find_kind != FindKind::ExistsCheck => {
             return Ok(Some(number_closure(closure_view)));
         }
+        (ValueView::ArrayItems(callback_view), _) if names_closure_method(callback_view) => {
+            return Err(FunctionFailure::MissingForm(
+                "a closure's method as a function ([$closure, 'method'])",
+            ));
+        }
         // `is_callable` finds no method either: nphp has no classes yet.
         (ValueView::ArrayItems(callback_view), _) if find_kind != FindKind::CallableCheck => {
             return Err(fail_array_callback(callback_view, find_kind));
@@ -5279,6 +5284,19 @@ pub fn find_named_function<'name>(
         }
         (Some(function_number), _) => Ok(Some(function_number)),
     }
+}
+
+/// Whether an array names a method of a closure: `[$closure, '__invoke']`.
+#[cold]
+fn names_closure_method(callback_view: ArrayView<'_>) -> bool {
+    let find_member = |key_number| {
+        callback_view
+            .find_item(ArrayKey::WholeNumber(key_number))
+            .map(|item_value| item_value.view_value())
+    };
+    callback_view.count_elements() == 2
+        && matches!(find_member(0), Some(ValueView::ClosureItem(_)))
+        && matches!(find_member(1), Some(ValueView::TextBytes(_)))
 }
 
 /// Why an array can't be called: `['Name', 'method']` names a class, which
