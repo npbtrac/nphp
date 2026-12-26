@@ -3309,7 +3309,7 @@ const JOINED_STEP_SHARE: usize = 8;
 /// the faster one: in a longer loop with few of them they run out of the
 /// loop ([`run_closure_aside`]), and the other steps take no longer.
 #[cfg(not(nphp_runtime))]
-const CLOSURE_STEP_SHARE: usize = 32;
+const CLOSURE_STEP_SHARE: usize = 64;
 
 /// The loop of numbers is there three times. The one with few steps keeps
 /// all it needs in the processor's registers; the wide one has the steps on

@@ -14,6 +14,15 @@
 # the jump settings of .cargo/config.toml (improvement 18.3) it is the
 # other way round: script-overall.php takes 7% less time with it.
 #
+# The three loops of numbers (turn_number_steps) keep the counts they had
+# before epic 19, story 5 let a long loop with few closures stay in the wide
+# one: with the counts written after it, the compiler kept the address of the
+# wide loop's steps in memory, and script-overall.php took 3% longer with the
+# same code. After writing the profile, look at the code from one step to the
+# next in that loop: when it reads the stack, keep those counts again, with
+# `llvm-profdata merge --function=turn_number_steps` of the file before and
+# `--no-function=turn_number_steps` of the new one, merged into one.
+#
 # It needs llvm-profdata of the Rust the project is built with:
 #   rustup component add llvm-tools
 set -eu
