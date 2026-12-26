@@ -2982,6 +2982,16 @@ impl ArrayValue {
     /// other. The same string kept twice counts as two keys.
     #[inline(always)]
     pub fn find_refilled_items(&mut self, other_view: ArrayView<'_>) -> Option<&mut [ItemValue]> {
+        if self.find_view().find_header().used_count > other_view.find_header().used_count {
+            // Safety: the count is that of the places used, each of which
+            // has its value after the array was cut to them.
+            return self.cut_to_places(other_view).then(|| unsafe {
+                core::slice::from_raw_parts_mut(
+                    self.find_view().find_items(),
+                    other_view.count_places(),
+                )
+            });
+        }
         let own_view = self.find_view();
         let (own_header, other_header) = (own_view.find_header(), other_view.find_header());
         let used_count = own_header.used_count as usize;
@@ -3026,6 +3036,72 @@ impl ArrayValue {
                 used_count,
             ))
         }
+    }
+
+    /// Takes out what was added after the keys of `other_view`, as in
+    /// `$row = ['a' => 1]; $row['b'] = 2;` in a loop, when nothing else
+    /// uses the array and its first keys are those of `other_view` at the
+    /// same places, none of them taken out: it is then a copy of that
+    /// array but for its values, in a block with room for what the script
+    /// adds next. `false`, with nothing done, for any other array.
+    #[inline(never)]
+    fn cut_to_places(&mut self, other_view: ArrayView<'_>) -> bool {
+        let own_view = self.find_view();
+        let (own_header, other_header) = (own_view.find_header(), other_view.find_header());
+        let is_table = !own_view.is_list();
+        let (used_count, kept_count) = (own_view.count_places(), other_view.count_places());
+        if own_header.use_count != 1
+            || own_header.room_count > MOST_KEPT_ROOM
+            || own_header.element_count != own_header.used_count
+            || own_header.collector_marks & WALKED_MARK != 0
+            || own_header.block_form != if is_table { TABLE_FORM } else { LIST_FORM }
+            || is_table == other_view.is_list()
+            || other_view.has_references()
+            || other_header.element_count != other_header.used_count
+            || other_header.pointer_place != 0
+            || kept_count == 0
+        {
+            return false;
+        }
+        // Safety: both arrays have more places than `kept_count`, or as
+        // many; a table has a key of 8 bytes and a hash of 4 for each. The
+        // array is the caller's own: each place above is taken out of the
+        // index before its key and its value are let go of, once.
+        unsafe {
+            if is_table {
+                let (own_keys, other_keys) = (own_view.find_keys(), other_view.find_keys());
+                let (own_hashes, other_hashes) = (own_view.find_hashes(), other_view.find_hashes());
+                for place_index in 0..kept_count {
+                    // The hashes of an array written in the script start
+                    // from another number.
+                    if *own_keys.add(place_index) != *other_keys.add(place_index)
+                        || is_text_hash(*own_hashes.add(place_index))
+                            != is_text_hash(*other_hashes.add(place_index))
+                    {
+                        return false;
+                    }
+                }
+            }
+            for place_index in kept_count..used_count {
+                if is_table {
+                    clear_index_position(own_view, find_index_position(own_view, place_index));
+                    release_key(own_view, place_index);
+                }
+                drop(
+                    own_view
+                        .find_items()
+                        .add(place_index)
+                        .replace(ItemValue::NO_VALUE),
+                );
+            }
+            let array_header = self.header_address.as_ptr();
+            (*array_header).used_count = kept_count as u32;
+            (*array_header).element_count = kept_count as u32;
+            (*array_header).pointer_place = 0;
+            (*array_header).next_key = other_header.next_key;
+            (*array_header).key_marks = other_header.key_marks;
+        }
+        true
     }
 
     /// The element of a string that is no whole number, to change, in a

@@ -49,3 +49,40 @@ function work($n) {
 work(1); work(4);
 $ga = [1, 2]; $gb = &$ga; $ga = array_keys($ga); show($gb); $GLOBALS['ga'] = array_values(['p' => 5]); show($gb); show(array_sum($GLOBALS['gb']));
 function st() { static $s = [3, 4]; $s = array_values(['q' => array_sum($s), 'z' => 1]); global $ga; $ga = array_keys($s); return $s; } show(st()); show(st()); show($ga); show($gb);
+
+// One element is a reference, at each place of lists that are looked at
+// many places at a time.
+function show_first(array $list, $held, $needle, int $place): void
+{
+    $list[$place] = &$held;
+    $first = array_search($needle, $list);
+    $exact = array_search($needle, $list, true);
+    $keys = array_keys($list, $needle);
+    $counts = array_count_values($list);
+    if ($first !== $place || $exact !== $place || $keys !== [$place] || $counts[$needle] !== 1
+        || !in_array($needle, $list) || !in_array($needle, $list, true)
+        || in_array('none', $list, true) || count(array_keys($list, $needle, true)) !== 1
+        || array_keys($list) !== array_keys(array_values($list)) || array_values($list)[$place] !== $needle) {
+        echo "wrong at $place\n";
+    }
+    if ($needle === 700) {
+        echo array_sum($list), ' ', max($list), ' ', min($list), ' ', array_product([$list[$place], 2]), ' ';
+    }
+    $held = 'changed';
+    echo in_array($needle, $list) ? 'yes' : 'no', ' ', in_array('changed', $list) ? 'yes' : 'no', "\n";
+}
+
+for ($place = 0; $place < 40; $place++) {
+    show_first(range(1, 40), 700, 700, $place);
+    show_first(array_fill_texts(40, 'word'), 'found', 'found', $place);
+    show_first(array_fill_texts(40, 'a longer word of number '), 'a longer word of all', 'a longer word of all', $place);
+}
+
+function array_fill_texts(int $count, string $start): array
+{
+    $texts = [];
+    for ($index = 0; $index < $count; $index++) {
+        $texts[] = $start . $index;
+    }
+    return $texts;
+}

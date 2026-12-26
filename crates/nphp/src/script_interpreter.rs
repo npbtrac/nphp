@@ -17762,7 +17762,11 @@ impl<'run> ScriptInterpreter<'run> {
             let user_frame = self
                 .describe_user_call(code_instruction, &self.slot_cells)
                 .filter(|user_text| {
-                    let own_start = user_text.split_inclusive('(').next().unwrap_or_default();
+                    let own_length = user_text
+                        .bytes()
+                        .position(|text_byte| text_byte == b'(')
+                        .map_or(user_text.len(), |byte_index| byte_index + 1);
+                    let own_start = &user_text[..own_length];
                     !call_text.starts_with(own_start)
                 });
             match user_frame {

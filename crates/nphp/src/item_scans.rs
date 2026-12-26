@@ -16,8 +16,8 @@ const FEWEST_WIDE_PLACES: usize = 12;
 /// How many places are searched for a number in one step.
 const SEARCHED_PLACES: usize = 16;
 /// Whether the type of a whole number has all of its low bits set, which
-/// only that of an array has too; it is one bit otherwise, which only no
-/// value at all has no other than.
+/// only that of a reference has too; it is one bit otherwise, which only
+/// no value at all has no other than.
 const IS_TOP_MARK: bool = INTEGER_MARK == 3;
 const _: () = assert!(if IS_TOP_MARK {
     FIRST_BLOCK_MARK == 5
@@ -49,6 +49,7 @@ fn read_number(place_items: &[ItemValue], place_index: usize) -> Option<i64> {
 
 /// The first place that has the whole number, or that has no whole number
 /// at all; how many places there are when none does.
+/// In interpreter mode no place may have a reference.
 #[inline(always)]
 pub fn find_number_stop(place_items: &[ItemValue], wanted_number: i64) -> usize {
     if place_items.len() >= FEWEST_WIDE_PLACES && has_fused_path() {
@@ -70,62 +71,75 @@ fn find_number_singly(place_items: &[ItemValue], wanted_number: i64, first_place
     place_index
 }
 
-/// [`SEARCHED_PLACES`] places a step. A place that can't be equal to a
-/// number is passed over where that takes no test of its own: an array in
-/// interpreter mode, a place with no element in a compiled program.
+/// [`SEARCHED_PLACES`] places a step, the last ones once more when fewer
+/// are left. A place with no element is passed over in a compiled program,
+/// where that takes no test of its own.
 ///
 /// # Safety
 /// The processor has AVX2.
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 unsafe fn find_number_widely(place_items: &[ItemValue], wanted_number: i64) -> usize {
+    let Some(last_start) = place_items.len().checked_sub(SEARCHED_PLACES) else {
+        return find_number_singly(place_items, wanted_number, 0);
+    };
     // Safety: each step reads places of the slice. The bytes of a place
     // that are neither its type nor its number are masked.
     unsafe {
         let load_lanes = |lane_items: [i64; 4]| _mm256_loadu_si256(lane_items.as_ptr().cast());
         let type_bits = load_lanes(join_lanes(0xFF, 0));
         let number_types = load_lanes(join_lanes(i64::from(INTEGER_MARK), 0));
+        let number_lanes = load_lanes(join_lanes(0, -1));
         let wanted_lanes = _mm256_set1_epi64x(wanted_number);
-        // Which bits of the mask of a pair are of the numbers.
-        let number_bits = if MARK_OFFSET == 0 { 0b1010 } else { 0b0101 };
-        let mut place_start = place_items.as_ptr().cast::<__m256i>();
         let mut place_index = 0;
-        while place_index + SEARCHED_PLACES <= place_items.len() {
-            let read_pair = |pair_index: usize| _mm256_loadu_si256(place_start.add(pair_index));
+        loop {
+            let block_index = place_index.min(last_start);
+            let block_start = place_items.as_ptr().add(block_index).cast::<__m256i>();
+            let read_pair = |pair_index: usize| _mm256_loadu_si256(block_start.add(pair_index));
+            let compare_pair =
+                |pair_index: usize| _mm256_cmpeq_epi64(read_pair(pair_index), wanted_lanes);
             let mut joined_types = read_pair(0);
-            let mut found_lanes = _mm256_cmpeq_epi64(read_pair(0), wanted_lanes);
+            let mut found_lanes = compare_pair(0);
             // Written out by the compiler: a step has no inner loop.
             for pair_index in 1..SEARCHED_PLACES / 2 {
                 joined_types = join_types(joined_types, read_pair(pair_index));
-                found_lanes = _mm256_or_si256(
-                    found_lanes,
-                    _mm256_cmpeq_epi64(read_pair(pair_index), wanted_lanes),
-                );
+                found_lanes = _mm256_or_si256(found_lanes, compare_pair(pair_index));
             }
-            // Every type is that of a whole number, and no number is the
-            // wanted one.
+            // Nothing is left when every type is that of a whole number
+            // and no number is the wanted one: one test for both.
             let other_types =
                 _mm256_xor_si256(_mm256_and_si256(joined_types, type_bits), number_types);
-            let found_bits = _mm256_movemask_pd(_mm256_castsi256_pd(found_lanes)) & number_bits;
-            if _mm256_testz_si256(other_types, other_types) == 0 {
-                break;
-            }
-            if found_bits != 0 {
-                // Which of them, with no jump for each.
-                let mut place_bits = 0;
-                for pair_index in 0..SEARCHED_PLACES / 2 {
-                    let pair_lanes = _mm256_cmpeq_epi64(read_pair(pair_index), wanted_lanes);
-                    let pair_bits =
-                        _mm256_movemask_pd(_mm256_castsi256_pd(pair_lanes)) & number_bits;
-                    place_bits |= (pair_bits as u32) << (4 * pair_index);
+            let stop_lanes =
+                _mm256_or_si256(other_types, _mm256_and_si256(found_lanes, number_lanes));
+            if _mm256_testz_si256(stop_lanes, stop_lanes) == 0 {
+                if _mm256_testz_si256(other_types, other_types) == 0 {
+                    return find_number_singly(place_items, wanted_number, place_index);
                 }
-                place_index += place_bits.trailing_zeros() as usize / 2;
-                break;
+                // Which of them, with no jump for each: two bits a number.
+                // The two places of a pair stand in the two halves.
+                let join_pairs = |first_pair: usize| {
+                    _mm256_packs_epi32(compare_pair(first_pair), compare_pair(first_pair + 1))
+                };
+                let find_bits = |first_pair: usize| {
+                    let pair_bytes =
+                        _mm256_packs_epi16(join_pairs(first_pair), join_pairs(first_pair + 2));
+                    let half_bits = _mm256_movemask_epi8(pair_bytes) as u32;
+                    // The lower two of each four are of what comes first.
+                    let number_bits = if MARK_OFFSET == 0 {
+                        half_bits >> 2
+                    } else {
+                        half_bits
+                    } & 0x3333_3333;
+                    (number_bits & 0xFFFF) | (number_bits >> 16 << 2)
+                };
+                let place_bits = find_bits(0) | (find_bits(4) << 16);
+                return block_index + place_bits.trailing_zeros() as usize / 2;
             }
             place_index += SEARCHED_PLACES;
-            place_start = place_start.add(SEARCHED_PLACES / 2);
+            if place_index >= place_items.len() {
+                return place_items.len();
+            }
         }
-        find_number_singly(place_items, wanted_number, place_index)
     }
 }
 

@@ -244,6 +244,7 @@ pub fn add_to_array(
 
 /// Walks along `key_count` keys (1 at least) from a variable's value, and
 /// does what is asked where they end.
+#[cfg_attr(nphp_borrows_lists, inline(never))]
 pub fn change_path<'value, Reader: PathReader<'value>>(
     root_item: &mut ItemValue,
     key_count: usize,

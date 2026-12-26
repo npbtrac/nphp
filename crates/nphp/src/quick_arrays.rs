@@ -165,31 +165,21 @@ pub fn find_quick_match(
     first_place: usize,
 ) -> Option<usize> {
     let place_items = array_view.read_place_items();
+    if let Some(needle_number) = needle_item.view_integer() {
+        if cfg!(not(nphp_runtime)) && array_view.has_references() {
+            // `find_number_stop` takes a reference for a whole number.
+            return find_next_match(place_items, needle_item.view_value(), is_exact, first_place);
+        }
+        let later_items = place_items.get(first_place..)?;
+        let place_index = first_place + find_number_stop(later_items, needle_number);
+        let stop_item = place_items.get(place_index)?;
+        if stop_item.view_integer().is_some() {
+            return Some(place_index);
+        }
+        return find_past_other(place_items, needle_number, is_exact, place_index);
+    }
     let needle_view = needle_item.view_value();
     let mut place_index = first_place;
-    if let Some(needle_number) = needle_item.view_integer() {
-        while place_index < place_items.len() {
-            place_index += find_number_stop(&place_items[place_index..], needle_number);
-            let stop_item = place_items.get(place_index)?;
-            if stop_item.view_integer().is_some() {
-                return Some(place_index);
-            }
-            // A value of another type: the next few are looked at one
-            // after the other.
-            let last_place = place_items.len().min(place_index + 8);
-            let few_match = find_next_match(
-                &place_items[..last_place],
-                needle_view,
-                is_exact,
-                place_index,
-            );
-            if few_match.is_some() {
-                return few_match;
-            }
-            place_index = last_place;
-        }
-        return None;
-    }
     if let Some(needle_bytes) = needle_item.view_text()
         && (is_exact || is_word_text(needle_bytes))
         && let Some(needle_start) = TextStart::read_start(needle_item)
@@ -215,6 +205,36 @@ pub fn find_quick_match(
         return None;
     }
     find_next_match(place_items, needle_view, is_exact, first_place)
+}
+
+/// [`find_quick_match`] of a whole number, from a place on whose element is
+/// a value of another type.
+#[inline(never)]
+fn find_past_other(
+    place_items: &[ItemValue],
+    needle_number: i64,
+    is_exact: bool,
+    other_place: usize,
+) -> Option<usize> {
+    let mut place_index = other_place;
+    while place_index < place_items.len() {
+        // The next few are looked at one after the other.
+        let last_place = place_items.len().min(place_index + 8);
+        let few_match = find_next_match(
+            &place_items[..last_place],
+            ValueView::IntegerNumber(needle_number),
+            is_exact,
+            place_index,
+        );
+        if few_match.is_some() {
+            return few_match;
+        }
+        place_index = last_place + find_number_stop(&place_items[last_place..], needle_number);
+        if place_items.get(place_index)?.view_integer().is_some() {
+            return Some(place_index);
+        }
+    }
+    None
 }
 
 /// `array_keys($array)`.
