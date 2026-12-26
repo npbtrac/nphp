@@ -6870,11 +6870,14 @@ impl NativeCompiler<'_> {
                     (argument_slot, argument_count),
                 );
                 self.emit_result_checks(block_index, line_number);
-                // `min($list)`: as after a call by name.
-                self.emit_array_release(
-                    (argument_slot, argument_count),
-                    (RAX_REGISTER, RDX_REGISTER),
-                );
+                // `min($list)`: as after a call by name. (More values are
+                // numbers nearly always, and need no look at each.)
+                if argument_count == 1 {
+                    self.emit_array_release(
+                        (argument_slot, argument_count),
+                        (RAX_REGISTER, RDX_REGISTER),
+                    );
+                }
                 return self.emit_pair_store(target_slot);
             }
             if is_exact {

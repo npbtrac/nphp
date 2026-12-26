@@ -112,17 +112,17 @@ use crate::value_rules::{
     SPREAD_ARRAY_CALL, SPREAD_CALL, STACK_LIMIT_MESSAGE, ScopeUse, StepDirection, StepOutcome,
     TIME_LIMIT_FUNCTION, TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION,
     ValueBuffer, ValueView, cast_value, check_argument_position, check_own_count,
-    check_special_name, combine_text_bytes, compare_float_pair, compare_loosely,
-    compare_number_text, compare_values, compute_arithmetic, compute_number_pair,
-    compute_plain_numbers, convert_error_level, convert_exit_argument, convert_time_limit,
-    convert_to_integer_argument, convert_to_text_argument, count_items, find_array_key,
-    find_given_name, find_log_target, find_named_constant, find_named_function, find_own_default,
-    find_own_name, find_own_place, find_rest_failure, find_text_offset, find_usage_value,
-    find_user_level, format_float, format_integer, format_value, increment_text, is_array_function,
-    is_number_function, is_text_operation, is_unshown_call, measure_text_operation,
-    raise_whole_number, read_digit_text, read_plain_number, refuse_call_values,
-    refuse_own_argument, step_value, test_condition, warn_other_container, warn_other_source,
-    write_missing_argument, write_walk_warning,
+    check_special_name, combine_text_bytes, compare_loosely, compare_number_text, compare_values,
+    compute_arithmetic, compute_number_pair, compute_plain_numbers, convert_error_level,
+    convert_exit_argument, convert_time_limit, convert_to_integer_argument,
+    convert_to_text_argument, count_items, find_array_key, find_given_name, find_log_target,
+    find_named_constant, find_named_function, find_own_default, find_own_name, find_own_place,
+    find_rest_failure, find_text_offset, find_usage_value, find_user_level, format_float,
+    format_integer, format_value, increment_text, is_array_function, is_number_function,
+    is_text_operation, is_unshown_call, measure_text_operation, raise_whole_number,
+    read_digit_text, read_plain_number, refuse_call_values, refuse_own_argument, step_value,
+    test_condition, warn_other_container, warn_other_source, write_missing_argument,
+    write_walk_warning,
 };
 #[cfg(not(nphp_runtime))]
 use crate::value_rules::{
@@ -169,8 +169,8 @@ use direct_calls::{MOST_OPERANDS, NumberPlace, NumberRoutine, PackedOperand};
 use number_steps::{NumberProgramList, WholeCastPlace, mark_number_loops, run_number_steps};
 #[cfg(not(nphp_runtime))]
 use quick_shared::{
-    change_shared_number, compute_shared_numbers, join_shared_changes, read_shared_number,
-    take_shared_element, turn_plain_walk, write_shared_number,
+    add_to_total, change_shared_number, compute_shared_numbers, join_shared_changes,
+    read_shared_number, take_shared_element, turn_plain_walk, write_shared_number,
 };
 
 /// Why a run stopped early.
@@ -3693,16 +3693,24 @@ enum RunInstruction {
         container_slot: u32,
         key_slot: u32,
         key_number: i64,
+        /// Whether the key's value ends right after, by a step this one
+        /// does too.
+        ends_key: bool,
     },
     /// `target = $left <operator> $right` of two variables used with `&`,
     /// both whole numbers, in place of the step that reads the first: it
-    /// and the two after it stay, for other values.
+    /// and the two after it stay, for other values. With `total_slot` (not
+    /// [`NO_RESULT_SLOT`]) the result is added to it too, as the step
+    /// after them does. On to `after_index`, past the steps that end what
+    /// was read, when these come next.
     #[cfg(not(nphp_runtime))]
     ComputeShared {
         arithmetic_operator: ArithmeticOperator,
         target_slot: u32,
         left_slot: u32,
         right_slot: u32,
+        total_slot: u32,
+        after_index: u32,
     },
     /// `$shared = $shared <operator> $right` of a variable used with `&`
     /// ([`join_shared_changes`]), in place of the step that reads it into
@@ -4973,7 +4981,7 @@ fn compare_present_cells(
             ));
         }
     };
-    Some(compare_float_pair(
+    Some(compare_any_floats(
         comparison_operator,
         left_float,
         right_float,
@@ -9824,14 +9832,16 @@ impl<'run> ScriptInterpreter<'run> {
                     container_slot,
                     key_slot,
                     key_number,
+                    ends_key,
                 } => {
                     let next_index = find_next_index!();
                     if take_shared_element(
                         &mut self.slot_cells,
                         [result_slot, container_slot, key_slot],
                         key_number,
+                        ends_key,
                     ) {
-                        go_to!(next_index + 1)
+                        go_to!(next_index + 1 + usize::from(ends_key))
                     }
                     go_to_found!(self.run_replaced_step(next_index))
                 }
@@ -9841,6 +9851,8 @@ impl<'run> ScriptInterpreter<'run> {
                     target_slot,
                     left_slot,
                     right_slot,
+                    total_slot,
+                    after_index,
                 } => {
                     let next_index = find_next_index!();
                     if let Some(whole_number) = compute_shared_numbers(
@@ -9849,6 +9861,11 @@ impl<'run> ScriptInterpreter<'run> {
                         [left_slot, right_slot],
                     ) {
                         self.write_integer(target_slot, whole_number);
+                        if total_slot == NO_RESULT_SLOT
+                            || add_to_total(&mut self.slot_cells, total_slot, whole_number)
+                        {
+                            go_to!(after_index)
+                        }
                         go_to!(next_index + 2)
                     }
                     go_to_found!(self.run_replaced_step(next_index))
@@ -20649,6 +20666,33 @@ fn is_jump_taken(jump_mask: u8, left_number: i64, right_number: i64) -> bool {
     (jump_mask >> order_bit) & 1 != 0
 }
 
+/// [`compare_float_pair`] with no branch on the operator, which is as good
+/// as random where one function does every comparison of a script.
+#[inline(always)]
+fn compare_any_floats(
+    comparison_operator: ComparisonOperator,
+    left_float: f64,
+    right_float: f64,
+    is_same_type: bool,
+) -> bool {
+    /// By the operator's number, for floats of one type and of two: the
+    /// bits of [`create_jump_mask`], and bit 3 for NAN, which has no order.
+    static ORDER_MASKS: [[u8; 8]; 2] = [
+        [
+            0b0010, 0b1101, 0b0000, 0b1111, 0b0001, 0b0011, 0b0100, 0b0110,
+        ],
+        [
+            0b0010, 0b1101, 0b0010, 0b1101, 0b0001, 0b0011, 0b0100, 0b0110,
+        ],
+    ];
+    let order_mask = ORDER_MASKS[usize::from(is_same_type)][comparison_operator as usize & 7];
+    let order_bit = 3
+        - 3 * u32::from(left_float < right_float)
+        - 2 * u32::from(left_float == right_float)
+        - u32::from(left_float > right_float);
+    (order_mask >> order_bit) & 1 != 0
+}
+
 /// `+`, `-`, `*` or `/` when one side is a float and the other a float
 /// or a whole number: what PHP gives, worked out here. `None` for any
 /// other case (`%`, another type, division by zero), which goes the
@@ -25797,15 +25841,62 @@ fn find_step_slot(code_instruction: CodeInstruction) -> usize {
 mod script_interpreter_tests {
     use super::{
         ComparedValue, LoopLimit, RunInstruction, RunStop, ScriptValue, SmallStep,
-        create_jump_mask, create_run_block, divide_into, divide_number, is_jump_taken,
-        run_script_program, take_remainder,
+        compare_any_floats, create_jump_mask, create_run_block, divide_into, divide_number,
+        is_jump_taken, run_script_program, take_remainder,
     };
     use crate::random_source::RandomSource;
     use crate::script_bytecode::{CodeInstruction, ValueOperand, compile_bytecode};
     use crate::script_reader::read_script_source;
     use crate::value_rules::{
-        ComparisonOperator, NumberValue, StepDirection, ValueView, compare_values,
+        ComparisonOperator, NumberValue, StepDirection, ValueView, compare_float_pair,
+        compare_values,
     };
+
+    #[test]
+    fn compares_floats_with_no_branch() {
+        let float_items = [
+            0.0,
+            -0.0,
+            1.0,
+            1.5,
+            -2.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ];
+        for comparison_operator in [
+            ComparisonOperator::IsEqual,
+            ComparisonOperator::NotEqual,
+            ComparisonOperator::IsIdentical,
+            ComparisonOperator::NotIdentical,
+            ComparisonOperator::IsLess,
+            ComparisonOperator::IsLessOrEqual,
+            ComparisonOperator::IsGreater,
+            ComparisonOperator::IsGreaterOrEqual,
+        ] {
+            for left_float in float_items {
+                for right_float in float_items {
+                    for is_same_type in [false, true] {
+                        assert_eq!(
+                            compare_any_floats(
+                                comparison_operator,
+                                left_float,
+                                right_float,
+                                is_same_type
+                            ),
+                            compare_float_pair(
+                                comparison_operator,
+                                left_float,
+                                right_float,
+                                is_same_type
+                            ),
+                            "{left_float} {comparison_operator:?} {right_float} {is_same_type}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn run_source_text(source_text: &str) -> Result<String, String> {
         let script_program = read_script_source(source_text.as_bytes(), "t.php")

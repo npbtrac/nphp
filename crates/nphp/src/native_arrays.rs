@@ -2074,7 +2074,13 @@ impl NativeCompiler<'_> {
         let room_offset = ROOM_COUNT_OFFSET as u8;
         assembler.emit_base_operation(LOAD_HALF, RCX_REGISTER, RAX_REGISTER, room_offset);
         assembler.emit_bytes(&[0x83, 0xE9, written_count as u8]); // sub ecx, imm8
-        assembler.emit_bytes(&[0x83, 0xF9, (MOST_KEPT_ROOM - written_count) as u8]); // cmp ecx, imm8
+        let most_left = MOST_KEPT_ROOM - written_count;
+        if most_left <= i8::MAX as u32 {
+            assembler.emit_bytes(&[0x83, 0xF9, most_left as u8]); // cmp ecx, imm8
+        } else {
+            assembler.emit_bytes(&[0x81, 0xF9]); // cmp ecx, imm32
+            assembler.emit_bytes(&most_left.to_le_bytes());
+        }
         assembler.emit_jump_if(ABOVE_CONDITION, call_label);
         if written_count == 0 {
             // The values it has are let go of: plain ones need nothing.

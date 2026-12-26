@@ -13,9 +13,9 @@ use super::{
     SmallStep, StepDirection, StoredOperand, ValueOperand, add_list_turns, add_path_number,
     add_slot_numbers, add_to_slot, append_known_part, append_number, append_number_turns,
     call_number_cells, call_number_operands, cast_to_list, change_keyed_number, change_path_at,
-    change_path_quickly, compare_joined_parts, compare_joined_text, compare_present_cells,
-    compare_text_values, compute_all_integers, compute_floats, convert_slot_value,
-    copy_constant_into, count_slot_items, create_jump_mask, create_number_item,
+    change_path_quickly, compare_any_floats, compare_joined_parts, compare_joined_text,
+    compare_present_cells, compare_text_values, compute_all_integers, compute_floats,
+    convert_slot_value, copy_constant_into, count_slot_items, create_jump_mask, create_number_item,
     create_number_value, divide_into, find_copied_value, find_kind_bit, find_plain_key,
     find_slot_append, format_integer, give_written_item, is_jump_taken, is_whole_made_float,
     join_known_parts, join_number_into, read_character_into, read_character_of, read_digit_text,
@@ -6956,6 +6956,24 @@ fn compare_any_cells(
             0,
             0,
         )),
+        (ScriptValue::IntegerNumber(left_integer), ScriptValue::FloatNumber(right_float)) => {
+            let left_float = convert_whole(*left_integer);
+            Some(compare_any_floats(
+                comparison_operator,
+                left_float,
+                *right_float,
+                false,
+            ))
+        }
+        (ScriptValue::FloatNumber(left_float), ScriptValue::IntegerNumber(right_integer)) => {
+            let right_float = convert_whole(*right_integer);
+            Some(compare_any_floats(
+                comparison_operator,
+                *left_float,
+                right_float,
+                false,
+            ))
+        }
         _ => compare_present_cells(comparison_operator, left_cell, right_cell),
     }
 }
@@ -6972,7 +6990,17 @@ fn jump_any_equal(
     } else {
         ComparisonOperator::IsEqual
     };
-    if compare_any_cells(comparison_operator, left_cell, right_cell)? {
+    let is_equal = match (left_cell, right_cell) {
+        // A whole number and a string of digits (`5 == '5'`).
+        (ScriptValue::IntegerNumber(whole_value), ScriptValue::TextString(digit_text))
+        | (ScriptValue::TextString(digit_text), ScriptValue::IntegerNumber(whole_value))
+            if let Some(text_value) = read_digit_text(digit_text.find_bytes()) =>
+        {
+            !is_identical && *whole_value == text_value
+        }
+        _ => compare_any_cells(comparison_operator, left_cell, right_cell)?,
+    };
+    if is_equal {
         return Some(equal_index as usize);
     }
     core::hint::cold_path();
@@ -7030,6 +7058,11 @@ fn jump_equal_step(
             is_left == is_right
         }
         (ScriptValue::NullValue, ScriptValue::NullValue) => true,
+        // Equal as floats, and of two types.
+        (&ScriptValue::FloatNumber(float_value), &ScriptValue::IntegerNumber(whole_value))
+        | (&ScriptValue::IntegerNumber(whole_value), &ScriptValue::FloatNumber(float_value)) => {
+            !is_identical && float_value == convert_whole(whole_value)
+        }
         _ => {
             return jump_any_equal(
                 is_identical,

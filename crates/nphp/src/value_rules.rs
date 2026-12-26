@@ -214,7 +214,8 @@ pub fn compare_number_text(
 
 /// `left <operator> right` on two floats, or a whole number and a float
 /// (`is_same_type` false), as PHP compares them: as floats, and NAN equal
-/// to nothing.
+/// to nothing. (Interpreter mode has `compare_any_floats` instead.)
+#[cfg_attr(not(nphp_runtime), allow(dead_code))]
 #[inline(always)]
 pub fn compare_float_pair(
     comparison_operator: ComparisonOperator,

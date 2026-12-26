@@ -24,7 +24,7 @@ use crate::array_items::{
     release_bytes, resize_bytes, swap_kept_block, write_miss_numbers,
 };
 use crate::item_scans::{copy_item_bytes, find_most_mark, has_block_items, write_number_run};
-use crate::key_texts::{are_packed_words, pack_key_bytes};
+use crate::key_texts::{are_packed_words, is_packed_word, pack_key_bytes};
 use crate::name_hasher::NameHasher;
 use crate::reference_blocks::{ReferenceValue, SpreadSharing};
 #[cfg(not(nphp_runtime))]
@@ -153,9 +153,9 @@ const FIRST_PHP_ROOM: u64 = 8;
 /// element: the keys below it have a place in PHP's smallest array.
 const FIRST_PHP_KEY: i64 = FIRST_PHP_ROOM as i64;
 
-/// The most room of a list that [`ArrayValue::empty_list`] keeps: 1,056
+/// The most room of a list that [`ArrayValue::empty_list`] keeps: 2,080
 /// bytes with its header.
-pub const MOST_KEPT_ROOM: u32 = 64;
+pub const MOST_KEPT_ROOM: u32 = 128;
 /// The most values [`ArrayValue::refill_list`] copies: past them, sharing
 /// the array until it is changed costs less.
 pub const MOST_REFILLED_VALUES: u32 = 8;
@@ -2204,15 +2204,17 @@ unsafe fn release_block_chain(first_header: *mut ArrayHeader) {
             };
             let used_count = array_view.count_places();
             let item_start = array_view.find_items();
-            // Of numbers alone, as many a list is, nothing is let go of.
-            let block_count = if has_block_items(array_view.read_place_items()) {
-                used_count
-            } else {
-                0
-            };
+            // Of numbers alone, as many a list is, nothing is let go of. A
+            // reference is a block: no need to look for one.
+            let block_count =
+                if array_view.has_references() || has_block_items(array_view.read_place_items()) {
+                    used_count
+                } else {
+                    0
+                };
             for place_index in 0..block_count {
                 let item_address = item_start.add(place_index);
-                if (*item_address).release_shared_text() || !(*item_address).is_block() {
+                if !(*item_address).is_block() || (*item_address).release_shared_text() {
                     continue;
                 }
                 // With the array of a reference only this one used.
@@ -2274,16 +2276,25 @@ unsafe fn release_table_keys(array_view: ArrayView<'_>) {
 ///
 /// # Safety
 /// As [`release_table_keys`]'s.
-#[cfg_attr(all(nphp_runtime, not(nphp_takes_spares)), inline(never))]
-#[cfg_attr(any(not(nphp_runtime), nphp_takes_spares), inline(always))]
+#[cfg_attr(nphp_borrows_lists, inline(never))]
+#[cfg_attr(not(nphp_borrows_lists), inline(always))]
 unsafe fn release_text_keys(array_view: ArrayView<'_>, has_texts_alone: bool) {
-    // Safety: the caller's promise; every place in use has a key.
+    // Safety: the caller's promise; every place in use has a key, whose
+    // word is 0 once it was let go of.
     unsafe {
-        let key_words =
-            core::slice::from_raw_parts(array_view.find_keys(), array_view.count_places());
-        if !(has_texts_alone && are_packed_words(key_words)) {
-            for place_index in 0..array_view.count_places() {
-                release_key(array_view, place_index);
+        let place_count = array_view.count_places();
+        let (key_start, hash_start) = (array_view.find_keys(), array_view.find_hashes());
+        let key_words = core::slice::from_raw_parts(key_start, place_count);
+        if has_texts_alone && place_count >= FIRST_ROOM as usize && are_packed_words(key_words) {
+            return;
+        }
+        for place_index in 0..place_count {
+            let key_word = *key_start.add(place_index);
+            if !is_packed_word(key_word)
+                && key_word != 0
+                && (has_texts_alone || is_text_hash(*hash_start.add(place_index)))
+            {
+                core::ptr::drop_in_place(key_start.add(place_index) as *mut KeyText);
             }
         }
     }
@@ -2824,8 +2835,9 @@ impl ArrayValue {
 
     /// `$list = []` for a list nothing else uses, with room for
     /// [`MOST_KEPT_ROOM`] values at most: its values are let go of and its
-    /// room stays, for the values the script gives it next. `false`, with
-    /// nothing done, for any other array.
+    /// room stays, for the values the script gives it next. A list that
+    /// has references is a plain one again after, unless a `foreach` walks
+    /// it. `false`, with nothing done, for any other array.
     #[inline(always)]
     pub fn empty_list(&mut self) -> bool {
         // Safety: the header and the used places of an array of the
@@ -2834,12 +2846,16 @@ impl ArrayValue {
         unsafe {
             let array_header = self.header_address.as_ptr();
             if (*array_header).use_count != 1
-                || (*array_header).block_form != LIST_FORM
+                || ((*array_header).block_form != LIST_FORM
+                    && ((*array_header).block_form != LIST_FORM | SHARED_FORM
+                        || (*array_header).collector_marks & WALKED_MARK != 0))
                 || (*array_header).room_count > MOST_KEPT_ROOM
             {
                 return false;
             }
             let used_count = (*array_header).used_count as usize;
+            (*array_header).block_form = LIST_FORM;
+            (*array_header).collector_marks &= !SOLE_MARK;
             (*array_header).element_count = 0;
             (*array_header).used_count = 0;
             (*array_header).pointer_place = 0;
@@ -4309,6 +4325,7 @@ impl ArrayValue {
                 *array_view.find_keys() = key_number as u64;
                 *array_view.find_hashes() = key_hash;
                 *array_view.find_index().add((key_hash & 7) as usize) = 1;
+                forget_last_miss();
                 // Its only key is this whole number.
                 (*array_header).key_marks = NUMBER_KEYS_MARK;
                 (*array_header).used_count = 1;
@@ -4417,6 +4434,8 @@ impl ArrayValue {
                     (*array_header).used_count = 0;
                     (*array_header).pointer_place = 0;
                     (array_view.find_index() as *mut u64).write_unaligned(0);
+                    // The key missed last may have stood after this one.
+                    forget_last_miss();
                     drop(array_view.find_items().replace(ItemValue::NO_VALUE));
                 }
                 return true;
