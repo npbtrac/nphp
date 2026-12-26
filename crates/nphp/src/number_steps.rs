@@ -3305,6 +3305,12 @@ const FOLLOWED_JUMPS: usize = 4;
 /// loop that has the joined steps the faster one.
 const JOINED_STEP_SHARE: usize = 8;
 
+/// One step on a closure in this many makes the loop that has code for them
+/// the faster one: in a longer loop with few of them they run out of the
+/// loop ([`run_closure_aside`]), and the other steps take no longer.
+#[cfg(not(nphp_runtime))]
+const CLOSURE_STEP_SHARE: usize = 32;
+
 /// The loop of numbers is there three times. The one with few steps keeps
 /// all it needs in the processor's registers; the wide one has the steps on
 /// other values too, and those that join two ([`join_number_steps`]), at a
@@ -3318,7 +3324,12 @@ fn choose_loop(
     constant_values: &[ScriptValue],
 ) -> (StepLoop, Box<[NumberStep]>) {
     #[cfg(not(nphp_runtime))]
-    if number_steps.iter().any(is_closure_step) {
+    let closure_count = number_steps
+        .iter()
+        .filter(|number_step| is_closure_step(number_step))
+        .count();
+    #[cfg(not(nphp_runtime))]
+    if closure_count != 0 && CLOSURE_STEP_SHARE * closure_count >= number_steps.len() {
         let mut joined_steps = join_number_steps(number_steps, constant_values);
         // From the first on: the step after one is still as it was made.
         for step_index in 0..joined_steps.len() {
@@ -3331,7 +3342,12 @@ fn choose_loop(
         return (StepLoop::ClosureLoop, joined_steps);
     }
     #[cfg(not(nphp_runtime))]
-    number_steps.iter_mut().for_each(replace_shared_steps);
+    for number_step in &mut number_steps {
+        if closure_count != 0 && is_closure_step(number_step) {
+            *number_step = NumberStep::RunAside;
+        }
+        replace_shared_steps(number_step);
+    }
     let joined_steps = join_number_steps(number_steps.clone(), constant_values);
     let joined_count = joined_steps
         .iter()
@@ -6406,11 +6422,108 @@ fn run_aside_step(
                 },
             )
         }
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::LookThenTurn { .. }
+        | RunInstruction::GeneralStep(
+            CodeInstruction::JumpUnlessClosure { .. } | CodeInstruction::UseClosure { .. },
+        ) => return run_closure_aside(slot_cells, aside_source, own_index),
         _ => return None,
     };
     let found_index = if is_taken { taken_index } else { other_index };
     // Going back is for the loops' ends, which look at the time.
     (found_index > own_index).then(|| found_index - aside_source.first_index)
+}
+
+/// [`run_aside_step`] of a step on a closure, whose instruction is at
+/// `own_index`: in a long loop with few of them ([`choose_loop`]).
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn run_closure_aside(
+    slot_cells: &mut [ScriptValue],
+    aside_source: &AsideSource<'_>,
+    mut own_index: usize,
+) -> Option<usize> {
+    use super::closure_steps;
+
+    if let RunInstruction::GeneralStep(CodeInstruction::JumpUnlessClosure {
+        checked_slot,
+        function_index,
+        is_named,
+        target_index,
+    })
+    | RunInstruction::LookThenTurn {
+        checked_slot,
+        function_index,
+        is_named,
+        target_index,
+    } = *aside_source.step_items.get(own_index)?
+    {
+        let checked_value = slot_cells.get(checked_slot as usize)?;
+        if !closure_steps::calls_function(checked_value, (function_index, is_named)) {
+            return (target_index as usize > own_index)
+                .then(|| target_index as usize - aside_source.first_index);
+        }
+        own_index += 1;
+        // With the first value the closure has, most often read next.
+        if !matches!(
+            aside_source.step_items.get(own_index),
+            Some(RunInstruction::GeneralStep(CodeInstruction::UseClosure {
+                closure_step: ClosureStep::CopyTaken { .. },
+                ..
+            }))
+        ) {
+            return Some(own_index - aside_source.first_index);
+        }
+    }
+    let RunInstruction::GeneralStep(CodeInstruction::UseClosure {
+        target_slot,
+        closure_step,
+    }) = *aside_source.step_items.get(own_index)?
+    else {
+        return None;
+    };
+    let is_done = match closure_step {
+        ClosureStep::CopyTaken {
+            closure_slot,
+            value_index,
+        } => {
+            let value_index = value_index as usize;
+            match closure_steps::find_taken_number(slot_cells, closure_slot, value_index) {
+                Some(taken_number) => {
+                    slot_cells
+                        .get_mut(target_slot as usize)?
+                        .write_over(ScriptValue::IntegerNumber(taken_number));
+                    true
+                }
+                None => {
+                    let used_slots = [target_slot, closure_slot];
+                    closure_steps::share_taken_reference(slot_cells, used_slots, value_index)
+                        || closure_steps::copy_taken_value(slot_cells, used_slots, value_index)
+                }
+            }
+        }
+        ClosureStep::CreateClosure {
+            function_index,
+            first_slot,
+            value_count,
+            is_arriving: false,
+        } => closure_steps::create_own_closure(
+            slot_cells,
+            [target_slot, first_slot],
+            (function_index, value_count as usize),
+        ),
+        ClosureStep::NameFunction { function_index } => closure_steps::name_own_function(
+            slot_cells,
+            u16::try_from(target_slot).ok()?,
+            function_index,
+        ),
+        ClosureStep::CopyIfSet { source_slot } => {
+            closure_steps::copy_set_value(slot_cells, [target_slot, source_slot])
+        }
+        _ => false,
+    };
+    // A look that was done is no change: it is done again.
+    is_done.then(|| own_index + 1 - aside_source.first_index)
 }
 
 /// Runs the interpreter's own call of a function on numbers at

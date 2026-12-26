@@ -6276,6 +6276,7 @@ impl BlockCompiler {
             inline_body,
             (&copied_items, Some(return_operand)),
             slot_offset,
+            &mut released_slots,
         );
         #[cfg(not(nphp_runtime))]
         crate::settled_paths::move_kept_values(
@@ -8553,14 +8554,23 @@ impl BlockCompiler {
         inline_body: &InlineBody,
         (copied_items, return_operand): (&[CopiedStep], Option<ValueOperand>),
         slot_offset: u32,
+        released_slots: &mut Vec<u32>,
     ) {
         if let Some(closure_slot) = self.waiting_closure.take() {
-            self.copy_taken_values(inline_body, closure_slot, slot_offset, |taken_value| {
+            let is_wanted = |taken_value: &TakenValue| {
                 let own_slot = slot_offset + taken_value.variable_slot;
                 taken_value.is_reference
                     || return_operand == Some(ValueOperand::SlotValue(own_slot))
                     || crate::settled_paths::may_use_slot(copied_items, own_slot)
-            });
+            };
+            self.copy_taken_values(inline_body, closure_slot, slot_offset, is_wanted);
+            // The slot of one that is left there holds nothing.
+            for taken_value in &inline_body.taken_items {
+                if !is_wanted(taken_value) {
+                    let own_slot = slot_offset + taken_value.variable_slot;
+                    released_slots.retain(|&released_slot| released_slot != own_slot);
+                }
+            }
         }
     }
 
@@ -9093,7 +9103,12 @@ impl BlockCompiler {
         #[cfg(not(nphp_runtime))]
         {
             step_items = crate::settled_paths::settle_steps(step_items, &self.constant_items);
-            self.take_waiting_values(inline_body, (&step_items, None), copied_call.slot_offset);
+            self.take_waiting_values(
+                inline_body,
+                (&step_items, None),
+                copied_call.slot_offset,
+                &mut released_slots,
+            );
         }
         // Whether a path comes to the body's end, past its last `return`.
         let is_end_reached = !matches!(
