@@ -617,6 +617,25 @@ impl PreparedProgram {
         }
         self.number_program_list.clear_programs();
         self.free_spare_room();
+        self.free_list_room();
+    }
+
+    /// Frees the room for more that its lists of large items have: a list
+    /// takes room for four with its first item, and code that declares one
+    /// function has one of most.
+    fn free_list_room(&mut self) {
+        self.bytecode_program.block_items.shrink_to_fit();
+        self.bytecode_program.frame_items.shrink_to_fit();
+        // Not when other code shares it.
+        if let Some(script_program) = Rc::get_mut(&mut self.script_program) {
+            script_program.file_items.shrink_to_fit();
+            script_program.function_items.shrink_to_fit();
+            for script_function in &mut script_program.function_items {
+                if let Some(function_body) = &mut script_function.function_body {
+                    function_body.parameter_items.shrink_to_fit();
+                }
+            }
+        }
     }
 
     /// About how many bytes it holds, kept: without what describes the
@@ -19039,6 +19058,7 @@ fn free_declared_steps(
             ))
         })
         .collect();
+    drop(script_program);
     if let Some(prepared_program) = Rc::get_mut(&mut prepared_program) {
         prepared_program.free_file_steps();
     }
