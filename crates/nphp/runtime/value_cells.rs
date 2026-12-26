@@ -545,7 +545,9 @@ pub fn keep_message(
 }
 
 /// [`keep_message`] of a message already written (the script's string of
-/// `trigger_error`): copied once, into the block.
+/// `trigger_error`): copied once, into the block. One routine for all that
+/// warn, as each copy of it is in every program.
+#[inline(never)]
 pub fn keep_message_bytes(error_level: i64, message_bytes: &[u8]) {
     let message_length = message_bytes.len();
     // Safety: the block at PENDING_ADDRESS, when there is one, holds its
