@@ -144,14 +144,15 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 20, story 6 (2026-12-25), which made 6 more pass, all on
-numbers:
+After epic 21, story 1 (2026-12-26), which made 2 more pass, both on
+`range` (most tests of these functions print with `var_dump` or
+`print_r`, which nphp has not yet):
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 127 | 177 | 4983 | 140 |
+| `Zend/tests` | 5427 | 5287 | 127 | 178 | 4982 | 140 |
 | `tests` | 895 | 758 | 75 | 13 | 670 | 137 |
-| `ext/standard/tests` | 3900 | 3215 | 8 | 9 | 3198 | 685 |
+| `ext/standard/tests` | 3900 | 3215 | 10 | 9 | 3196 | 685 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
 | `ext/reflection/tests` | 540 | 534 | 0 | 0 | 534 | 6 |
 | `ext/pcre/tests` | 174 | 166 | 0 | 0 | 166 | 8 |
@@ -161,7 +162,13 @@ numbers:
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
 | `ext/opcache/tests` | 998 | 952 | 19 | 1 | 932 | 46 |
-| **All** | 14029 | 12975 | 229 | 202 | 12544 | 1054 |
+| **All** | 14029 | 12975 | 231 | 203 | 12541 | 1054 |
+
+With `var_dump` and `print_r` swapped for a function of the script's own,
+89 of PHP's tests that call one of epic 21's functions of story 1 print in
+both modes what PHP prints for the same files. The others: 5 print keys
+taken at random, 1 has its `declare` out of place then, and nphp refuses
+75 for something else in them (`try`, `class`, references and the like).
 
 `ext/ctype/tests` (epic 34, story 3; not in the table's sum): 49 tests,
 PHP passes 48, 1 left out (it needs a German locale). nphp has all of

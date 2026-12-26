@@ -1,4 +1,4 @@
-Missing in nphp: 459 functions, 53 classes, 179 constants, 2 settings
+Missing in nphp: 447 functions, 53 classes, 179 constants, 2 settings
 Core:
   function class_alias: 36 files, first wp-includes/Requests/src/Autoload.php:181
   function class_exists: 173 files, first wp-admin/includes/ajax-actions.php:1611
@@ -62,9 +62,7 @@ standard:
   function addslashes: 10 files, first wp-admin/includes/upgrade.php:1060
   function array_change_key_case: 3 files, first wp-includes/class-wpdb.php:966
   function array_chunk: 1 file, first wp-admin/includes/export.php:415
-  function array_column: 5 files, first wp-includes/block-supports/layout.php:23
   function array_combine: 7 files, first wp-includes/blocks/template-part.php:235
-  function array_count_values: 1 file, first wp-includes/class-wp-xmlrpc-server.php:1681
   function array_diff: 43 files, first wp-admin/includes/ajax-actions.php:1846
   function array_diff_assoc: 1 file, first wp-admin/includes/upgrade.php:2017
   function array_diff_key: 13 files, first wp-admin/includes/ajax-actions.php:4878
@@ -75,28 +73,20 @@ standard:
   function array_intersect: 42 files, first wp-admin/includes/ajax-actions.php:5659
   function array_intersect_assoc: 1 file, first wp-signup.php:932
   function array_intersect_key: 24 files, first wp-admin/includes/ajax-actions.php:3090
-  function array_key_exists: 124 files, first wp-admin/includes/ajax-actions.php:3748
-  function array_key_first: 1 file, first wp-includes/formatting.php:765
-  function array_key_last: 2 files, first wp-includes/class-wp-block-parser.php:345
-  function array_keys: 165 files, first wp-admin/import.php:121
   function array_map: 127 files, first wp-admin/customize.php:90
   function array_merge: 187 files, first wp-admin/admin-ajax.php:158
   function array_merge_recursive: 4 files, first wp-admin/includes/media.php:1489
   function array_pop: 51 files, first wp-admin/includes/ajax-actions.php:2531
   function array_push: 22 files, first wp-admin/includes/class-ftp.php:899
-  function array_rand: 2 files, first wp-admin/includes/deprecated.php:1353
   function array_reduce: 11 files, first wp-includes/block-editor.php:738
   function array_replace: 4 files, first wp-admin/edit-form-blocks.php:219
   function array_replace_recursive: 8 files, first wp-admin/includes/nav-menu.php:1569
   function array_reverse: 28 files, first wp-admin/edit-form-comment.php:240
-  function array_search: 39 files, first wp-admin/includes/class-wp-filesystem-base.php:449
   function array_shift: 48 files, first wp-admin/includes/class-ftp.php:507
   function array_slice: 48 files, first wp-admin/includes/class-core-upgrader.php:282
   function array_splice: 18 files, first wp-admin/includes/export.php:155
-  function array_sum: 8 files, first wp-admin/includes/class-wp-posts-list-table.php:192
   function array_unique: 86 files, first wp-admin/includes/ajax-actions.php:5655
   function array_unshift: 24 files, first wp-admin/includes/dashboard.php:1219
-  function array_values: 97 files, first wp-admin/includes/class-wp-community-events.php:487
   function array_walk: 9 files, first wp-admin/includes/credits.php:135
   function array_walk_recursive: 1 file, first wp-includes/class-wp-query.php:5087
   function arsort: 2 files, first wp-includes/ms-deprecated.php:235
@@ -175,7 +165,6 @@ standard:
   function ignore_user_abort: 2 files, first wp-cron.php:19
   function image_type_to_mime_type: 4 files, first wp-includes/ID3/module.audio-video.asf.php:2220
   function implode: 263 files, first wp-admin/authorize-application.php:87
-  function in_array: 319 files, first wp-activate.php:60
   function intval: 18 files, first wp-admin/includes/class-wp-filesystem-base.php:374
   function ip2long: 2 files, first wp-admin/includes/class-ftp.php:292
   function iptcparse: 1 file, first wp-admin/includes/image.php:874
@@ -238,7 +227,6 @@ standard:
   function printf: 246 files, first wp-activate.php:149
   function quoted_printable_decode: 1 file, first wp-mail.php:204
   function quoted_printable_encode: 1 file, first wp-includes/PHPMailer/PHPMailer.php:3930
-  function range: 6 files, first wp-includes/Requests/src/Iri.php:1030
   function rawurldecode: 3 files, first wp-includes/PHPMailer/PHPMailer.php:4743
   function rawurlencode: 34 files, first wp-admin/includes/dashboard.php:2141
   function readdir: 9 files, first wp-admin/includes/class-ftp.php:669
@@ -723,15 +711,12 @@ zlib:
   function gzuncompress: 5 files, first wp-includes/ID3/module.audio-video.quicktime.php:690
   function gzwrite: 1 file, first wp-admin/includes/class-pclzip.php:5622
 
-Missing in nphp, and the files have another way: 143 functions, 4 classes, 21 constants
+Missing in nphp, and the files have another way: 140 functions, 4 classes, 21 constants
 Core:
   class ValueError: 1 file, first wp-includes/compat.php:721 (only behind a check)
 standard:
   function array_all: 3 files, first wp-includes/class-wp-user.php:833 (the files declare it)
   function array_any: 9 files, first wp-admin/includes/class-wp-site-health.php:3828 (the files declare it)
-  function array_first: 3 files, first wp-includes/class-wp-walker.php:237 (the files declare it)
-  function array_is_list: 11 files, first wp-includes/class-wp-view-config-data.php:274 (the files declare it)
-  function array_last: 6 files, first wp-admin/includes/ajax-actions.php:131 (the files declare it)
   function disk_free_space: 3 files, first wp-admin/includes/class-wp-site-health.php:1855 (only behind a check)
   function dl: 1 file, first wp-admin/includes/class-ftp.php:912 (only behind a check)
   function gethostname: 1 file, first wp-includes/PHPMailer/PHPMailer.php:4516 (only behind a check)

@@ -330,9 +330,11 @@ impl<'array> ArrayView<'array> {
         self.find_word_apart(key_word).is_ok()
     }
 
-    /// [`Self::find_word_place`] of a packed string, in one copy.
+    /// [`Self::find_word_place`] of a packed string, in one copy for a
+    /// compiled program.
     #[allow(dead_code)]
-    #[inline(never)]
+    #[cfg_attr(all(nphp_runtime, not(nphp_takes_spares)), inline(never))]
+    #[cfg_attr(any(not(nphp_runtime), nphp_takes_spares), inline(always))]
     fn find_word_apart(self, key_word: u64) -> Result<usize, MissedKey> {
         self.find_word_place::<true>(key_word)
     }

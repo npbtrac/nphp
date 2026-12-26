@@ -1,4 +1,4 @@
-Missing in nphp: 606 functions, 173 classes, 547 constants, 11 settings
+Missing in nphp: 593 functions, 173 classes, 547 constants, 11 settings
 Core:
   function class_alias: 23 files, first vendor/laravel/framework/src/Illuminate/Foundation/AliasLoader.php:74
   function class_exists: 230 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:249
@@ -107,7 +107,6 @@ standard:
   function array_any: 28 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:636
   function array_change_key_case: 6 files, first vendor/laravel/framework/src/Illuminate/Database/Query/Builder.php:3836
   function array_chunk: 8 files, first vendor/laravel/framework/src/Illuminate/Cache/DatabaseStore.php:299
-  function array_column: 28 files, first vendor/laravel/framework/src/Illuminate/Database/Eloquent/Relations/Concerns/InteractsWithPivotTable.php:609
   function array_combine: 30 files, first vendor/laravel/framework/src/Illuminate/Cache/MemcachedStore.php:90
   function array_diff: 51 files, first vendor/guzzlehttp/guzzle/src/Cookie/SetCookie.php:164
   function array_diff_assoc: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:327
@@ -118,19 +117,12 @@ standard:
   function array_fill_keys: 11 files, first vendor/laravel/framework/src/Illuminate/Cache/DatabaseStore.php:88
   function array_filter: 254 files, first config/app.php:103
   function array_find_key: 2 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:338
-  function array_first: 15 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:316
   function array_flip: 41 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:788
   function array_intersect: 20 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:691
   function array_intersect_assoc: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:714
   function array_intersect_key: 23 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:788
   function array_intersect_uassoc: 1 file, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:726
   function array_intersect_ukey: 1 file, first vendor/symfony/process/Process.php:1812
-  function array_is_list: 39 files, first vendor/brick/math/src/BigNumber.php:173
-  function array_key_exists: 193 files, first vendor/dflydev/dot-access-data/src/Data.php:127
-  function array_key_first: 14 files, first vendor/laravel/framework/src/Illuminate/Collections/helpers.php:115
-  function array_key_last: 22 files, first vendor/laravel/framework/src/Illuminate/Collections/helpers.php:117
-  function array_keys: 214 files, first vendor/dflydev/dot-access-data/src/Util.php:32
-  function array_last: 10 files, first vendor/laravel/framework/src/Illuminate/Collections/Arr.php:364
   function array_map: 334 files, first vendor/brick/math/src/BigInteger.php:388
   function array_merge: 360 files, first vendor/dflydev/dot-access-data/src/Util.php:49
   function array_merge_recursive: 12 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:930
@@ -141,17 +133,14 @@ standard:
   function array_replace: 24 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:332
   function array_replace_recursive: 381 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1056
   function array_reverse: 50 files, first vendor/dragonmantank/cron-expression/src/Cron/CronExpression.php:524
-  function array_search: 44 files, first vendor/dragonmantank/cron-expression/src/Cron/AbstractField.php:245
   function array_shift: 79 files, first vendor/guzzlehttp/guzzle/src/AuthMiddleware.php:488
   function array_slice: 110 files, first vendor/guzzlehttp/guzzle/src/Handler/HeaderProcessor.php:362
   function array_splice: 32 files, first vendor/guzzlehttp/guzzle/src/HandlerStack.php:265
-  function array_sum: 11 files, first vendor/laravel/framework/src/Illuminate/Database/Query/Processors/SQLiteProcessor.php:12
   function array_udiff: 4 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:316
   function array_udiff_assoc: 1 file, first vendor/symfony/routing/Generator/UrlGenerator.php:332
   function array_uintersect: 2 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:703
   function array_unique: 114 files, first vendor/laravel/framework/src/Illuminate/Broadcasting/Broadcasters/MercureBroadcaster.php:97
   function array_unshift: 53 files, first vendor/doctrine/inflector/src/GenericLanguageInflectorFactory.php:44
-  function array_values: 258 files, first vendor/dflydev/dot-access-data/src/Util.php:76
   function array_walk: 6 files, first vendor/laravel/framework/src/Illuminate/Cache/TagSet.php:39
   function array_walk_recursive: 9 files, first vendor/laravel/framework/src/Illuminate/Routing/RouteUrlGenerator.php:291
   function arsort: 4 files, first vendor/laravel/framework/src/Illuminate/Collections/Collection.php:1608
@@ -244,7 +233,6 @@ standard:
   function http_response_code: 3 files, first vendor/laravel/framework/src/Illuminate/Foundation/Bootstrap/LoadEnvironmentVariables.php:104
   function ignore_user_abort: 1 file, first vendor/symfony/http-foundation/BinaryFileResponse.php:334
   function implode: 476 files, first vendor/dflydev/dot-access-data/src/Data.php:284
-  function in_array: 415 files, first vendor/brick/math/src/BigDecimal.php:688
   function inet_ntop: 4 files, first vendor/guzzlehttp/guzzle/src/Handler/StreamHandler.php:1512
   function inet_pton: 5 files, first vendor/guzzlehttp/guzzle/src/ProxyOptions.php:595
   function ini_get_all: 1 file, first vendor/symfony/process/PhpSubprocess.php:128
@@ -323,7 +311,6 @@ standard:
   function putenv: 8 files, first vendor/laravel/framework/src/Illuminate/Concurrency/Console/InvokeSerializedClosureCommand.php:96
   function quoted_printable_decode: 1 file, first vendor/laravel/framework/src/Illuminate/Mail/Transport/LogTransport.php:72
   function quoted_printable_encode: 1 file, first vendor/symfony/mime/Encoder/QpContentEncoder.php:36
-  function range: 19 files, first vendor/dragonmantank/cron-expression/src/Cron/AbstractField.php:47
   function rawurldecode: 30 files, first vendor/guzzlehttp/guzzle/src/Handler/CurlFactory.php:1776
   function rawurlencode: 25 files, first vendor/guzzlehttp/psr7/src/Query.php:94
   function readdir: 1 file, first vendor/psy/psysh/src/Readline/Hoa/ProtocolWrapper.php:334

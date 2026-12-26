@@ -3297,6 +3297,120 @@ about 110 KiB more where its whole file is read into memory, as in CI
 (`script-epic-15.php`: 2,316 KiB for main's 2,208, 9.8% of the Xeon's PHP;
 2,280 KiB, 9.2%, in CI).
 
+### Epic 21, story 1: functions that look into an array (`comparison/parts-epic-21/`)
+
+Measured on Dec 26, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,
+in turn. **Bold misses its goal.** `main` refuses these functions, so
+there is nothing to compare them with. Memory meets its goals in every
+part and script.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `array_sum`, `array_product`, `min` and `max` of an array (`number-totals.php`) | 922 ms, 24,266 KiB | 156 ms (16.9%), 2,348 KiB (9.7%) | 107 ms (11.6%), 484 KiB (2.0%) |
+| `in_array`, `array_search` of whole numbers (`value-searches.php`) | 286 ms, 24,304 KiB | 103 ms (36.0%), 2,280 KiB (9.4%) | 69.0 ms (24.2%), 346 KiB (1.4%) |
+| `in_array`, `array_search` of strings (`text-searches.php`) | 429 ms, 24,296 KiB | 136 ms (31.7%), 2,344 KiB (9.6%) | 96.9 ms (22.6%), 278 KiB (1.1%) |
+| `array_rand` (`random-keys.php`) | 322 ms, 24,320 KiB | 104 ms (32.5%), 2,362 KiB (9.7%) | 52.2 ms (16.2%), 500 KiB (2.1%) |
+| `array_column` (`column-values.php`) | 471 ms, 24,354 KiB | 219 ms (46.6%), 2,420 KiB (9.9%) | 196 ms (**41.7%**), 436 KiB (1.8%) |
+| `array_keys`, `array_values` (`key-lists.php`) | 488 ms, 24,330 KiB | 223 ms (45.7%), 2,420 KiB (9.9%) | 196 ms (**40.2%**), 446 KiB (1.8%) |
+| `array_count_values` (`value-counts.php`) | 1,035 ms, 24,392 KiB | 389 ms (37.6%), 2,488 KiB (10.2%) | 358 ms (**34.6%**), 436 KiB (1.8%) |
+| `range` (`number-ranges.php`) | 262 ms, 24,368 KiB | 139 ms (**53.3%**), 2,360 KiB (9.7%) | 85.3 ms (**32.6%**), 408 KiB (1.7%) |
+| `array_first`, `array_last`, `array_key_first`, `array_key_last`, `array_is_list` (`end-values.php`) | 178 ms, 24,316 KiB | 100 ms (**56.6%**), 2,364 KiB (9.7%) | 45.7 ms (**25.7%**), 374 KiB (1.5%) |
+| `array_key_exists`, `key_exists` (`key-lookups.php`) | 134 ms, 24,320 KiB | 85.5 ms (**63.9%**), 2,370 KiB (9.7%) | 45.1 ms (**33.7%**), 280 KiB (1.2%) |
+
+**Six of the ten parts miss the time goal in compiler mode, and three of
+these in interpreter mode too.** What is left in each:
+
+- `value-counts.php`, `column-values.php`, `key-lists.php`: PHP runs these
+  as loops in C over the array's places, as nphp does, so there is no
+  interpreting to save. A turn counts 100 values into two new arrays (3.6
+  ns a value, the arrays included), reads 40 rows, or writes 140 keys and
+  values and looks at 100. The processor already runs more than five
+  instructions in each of its cycles there, so shorter code is not
+  enough: it takes another way to keep an array.
+- `number-ranges.php`: four arrays a turn, 15 to 30 ns each compiled, the
+  one of 50 whole numbers (22 ns) no more than that of ten letters
+  (29 ns): what costs is the array, not its values.
+- `end-values.php`: an array of three values and one with two keys are
+  made in each turn; the eight calls themselves are a few steps each.
+- `key-lookups.php`: three lookups and a joined string a turn; in
+  interpreter mode each is a step of its own in the loop of numbers.
+
+The whole scripts on the same machine, 4 rounds (the one that includes
+files is measured in CI):
+
+| Script | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `script-epic-12.php` | 918 ms, 24,336 KiB | 289 ms (31.5%), 2,264 KiB (9.3%) | 91.6 ms (10.0%), 248 KiB (1.0%) |
+| `script-epic-13.php` | 2,604 ms, 24,458 KiB | 656 ms (25.2%), 2,714 KiB (11.1%) | 343 ms (13.2%), 368 KiB (1.5%) |
+| `script-epic-14.php` | 1,373 ms, 24,450 KiB | 362 ms (26.4%), 2,792 KiB (11.4%) | 139 ms (10.1%), 298 KiB (1.2%) |
+| `script-epic-15.php` | 3,167 ms, 24,388 KiB | 813 ms (25.7%), 2,890 KiB (11.9%) | 739 ms (23.3%), 1,202 KiB (4.9%) |
+| `script-epic-16.php` | 3,308 ms, 24,358 KiB | 1,021 ms (30.9%), 2,884 KiB (11.8%) | 644 ms (19.5%), 528 KiB (2.2%) |
+| `script-epic-17.php` | 1,979 ms, 24,536 KiB | 734 ms (37.1%), 2,984 KiB (12.2%) | 283 ms (14.3%), 624 KiB (2.5%) |
+| `script-epic-18.php` | 1,633 ms, 24,492 KiB | 713 ms (43.6%), 3,044 KiB (12.4%) | 335 ms (20.5%), 584 KiB (2.4%) |
+| `script-epic-19.php` | 774 ms, 24,386 KiB | 258 ms (33.3%), 2,888 KiB (11.8%) | 120 ms (15.5%), 460 KiB (1.9%) |
+| `script-epic-20.php` | 1,000 ms, 24,634 KiB | 391 ms (39.1%), 2,702 KiB (11.0%) | 182 ms (18.2%), 392 KiB (1.6%) |
+| `script-epic-21.php` | 5,267 ms, 24,422 KiB | 2,085 ms (39.6%), 2,804 KiB (11.5%) | 1,545 ms (**29.3%**), 804 KiB (3.3%) |
+| `script-epic-34.php` | 1,122 ms, 24,350 KiB | 476 ms (42.5%), 2,442 KiB (10.0%) | 221 ms (19.7%), 320 KiB (1.3%) |
+| `script-overall.php` | 3,389 ms, 24,496 KiB | 1,676 ms (49.5%), 3,064 KiB (12.5%) | 870 ms (**25.7%**), 1,054 KiB (4.3%) |
+
+`script-epic-21.php` and `script-overall.php` miss the compiled goal.
+`script-epic-21.php` makes every call in every turn, where the ticket
+asks for four of them once in each 100 turns: more than half of its time
+is the parts above that miss. `script-overall.php` missed it before
+(25.6% in epic 20's run): on this machine PHP takes a third of the time
+for it that it takes in CI.
+
+**Against `main`** (`1f32c10`), in turn, 5 rounds, the middle run: every
+script of an older epic takes what it took, within 3% in both modes, but
+for those of this table.
+
+| | `main` | this story |
+|---|---|---|
+| `script-overall.php` as on `main`, compiled | 877 ms | 834 ms |
+| `script-epic-16.php`, interpreted | 1,061 ms | 1,027 ms (31% of PHP's) |
+| `echo-values.php` (epic 16), interpreted | 58 ms | 54 ms |
+| `own-warnings.php`, interpreted | 161 ms | 152 ms |
+| `script-messages.php`, interpreted | 246 ms | 234 ms |
+| `calls-by-name.php`, compiled | 61 ms | 57 ms |
+| **Slower:** `eval-code.php`, interpreted | 321 ms | 356 ms (27%, goal 70%) |
+| `extract-values.php`, compiled | 59 ms | 62 ms (24%, goal 25%) |
+| `setting-calls.php`, compiled | 168 ms | 174 ms |
+
+`eval` runs the same number of instructions as on `main`; its time
+moves by up to a tenth from one build to the next (323 to 357 ms
+interpreted, 376 to 396 ms compiled in this story's builds) with where the
+linker puts the many functions it goes through. So does that of
+`extract-values.php`, compiled, with where its loop stands: 56 to 65 ms,
+with `main` too.
+
+What brought the parts there, with no new cache but the strings `range`
+gives for letters (see the overview's "What nphp keeps"):
+
+- **One look at a call.** The quick way (`quick_arrays.rs`) does a call
+  with ordinary values and nothing to convert; interpreter mode's loop of
+  numbers calls it with no function to find.
+- **Many places at once.** With AVX2 up to 16 places of an array are
+  searched, compared or added in one step.
+- **Results written over what they replace.** `$keys = array_keys(...)`
+  takes the block of the array `$keys` held; so does an array written
+  with keys. No block is given back and asked for again.
+- **A short key is one word**, hashed in one multiplication, in these
+  functions and in every other lookup by a string.
+
+**Where the runtime's pieces stand in a compiled program.** The piece of
+an extension stood a multiple of 4 MiB after the runtime's own code. The
+processor keeps what it learned of a jump by the low bits of its address,
+so where a function of each had the same ones it took one's jumps for the
+other's: `space-strings.php` took 15 ms in one build and 32 ms in the
+next, with the same instructions, and `script-epic-34.php` 223 ms or 269
+ms. Each piece now has its own place in those 4 MiB
+(`native_layout.rs`), and the time no longer depends on the build.
+
+**A mistake found on the way.** A block of exactly 1 MiB went 8 bytes past
+its piece of the heap in this story's builds, and later blocks then lay
+over it; a test with 1 MiB of code in `eval` showed it. It never was on
+`main`. `keeps_blocks_in_their_piece` checks it.
+
 ### Epic 34: `ctype` (`comparison/parts-epic-34/`)
 
 Each part asks one function about a string made in that turn from two
@@ -3355,6 +3469,14 @@ before `ctype` and 2,384 with it before this.
 Ordered by how far each part is from its goal, or by how much it would
 bring to every script.
 
+0. **Epic 21's functions that look into an array.** Compiled
+   `column-values`, `key-lists`, `value-counts`, `key-lookups`,
+   `number-ranges` and `end-values` miss their goal, and with them
+   `script-epic-21.php`; interpreted `key-lookups`, `end-values` and
+   `number-ranges`. The first three need another way to keep an array (a
+   list of whole numbers that has 8 bytes for each and not 16, rows that
+   share their keys), the others fewer steps for a short array made and
+   let go of in one turn.
 0. **Epic 20's functions on numbers.** All goals are met. The nearest
    are compiled `least-greatest` (22.4%), `number-bases` (22.3%)
    and `float-functions` (21.8%; the functions themselves, which

@@ -7,6 +7,16 @@
 //! script, then the script's constant data. Its memory (the variables,
 //! the output buffer, the strings' heap state) starts at
 //! [`DATA_ADDRESS`] and is pointed to by rbx while the program runs.
+//!
+//! The runtime's other pieces are far from the program's code, and no two
+//! that a loop runs in turn are a multiple of 4 MiB apart: a processor
+//! that keeps what it learned of a jump by the low 22 bits of its address
+//! takes one for the other then, and guesses wrong (`space-strings.php`,
+//! epic 34, took 15 ms or 32 ms by where the linker had put a function).
+//! So each has its own place in those 4 MiB: the runtime every program
+//! has and the program's code are at 0, the piece for arrays at 1 MiB,
+//! those of extensions from 1.25 MiB on, then those for numbers, for names
+//! and for types at 2, 3 and 3.75 MiB, and the one for `eval` from 2 MiB on.
 
 /// Where the program's file is loaded.
 pub const CODE_ADDRESS: u64 = 0x0040_0000;
@@ -35,7 +45,7 @@ pub const STRICT_CALL_FACT: u64 = 1 << 8;
 pub const TYPES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x4_0000;
 /// Where the runtime's piece for `eval` (`runtime/eval_runtime.rs`: nphp's
 /// reader and interpreter) is loaded, in a program that uses `eval`.
-pub const EVAL_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x1000_0000;
+pub const EVAL_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x1000_0000 + 0x20_0000;
 /// Where the program's own code and constant data may end.
 pub const CODE_END_ADDRESS: u64 = EVAL_RUNTIME_ADDRESS;
 
@@ -466,9 +476,10 @@ pub const MAX_TEXT_TOTAL: u64 = 1 << 30;
 /// Where the runtime's pieces for extensions (`runtime/extension_runtime.rs`,
 /// epic 34, story 1) are loaded, one after the other, in a program that
 /// carries some: between the piece for `eval` and the one for names.
-pub const EXTENSION_PIECES_ADDRESS: u64 = EVAL_RUNTIME_ADDRESS + 0x0800_0000;
-/// The room each has.
-pub const EXTENSION_PIECE_SIZE: u64 = 0x0040_0000;
+pub const EXTENSION_PIECES_ADDRESS: u64 = DATA_ADDRESS - 0x0800_0000 + 0x14_0000;
+/// The room each has: 4 MiB, and 128 KiB so that they too are at places
+/// of their own in those.
+pub const EXTENSION_PIECE_SIZE: u64 = 0x0042_0000;
 /// What each has in the program's memory (`runtime/extension_place.rs`).
 pub const EXTENSION_PLACE_SIZE: u32 = 16;
 /// What the program's code leaves on the stack around a call of a function

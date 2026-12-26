@@ -1637,8 +1637,8 @@ impl<'array> ArrayView<'array> {
     /// runtime calls it, but where [`Self::find_text_quickly`] is used:
     /// the search in every caller's own code made each program 7 KB
     /// larger.
-    #[cfg_attr(nphp_runtime, inline(never))]
-    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(all(nphp_runtime, not(nphp_takes_spares)), inline(never))]
+    #[cfg_attr(any(not(nphp_runtime), nphp_takes_spares), inline(always))]
     fn find_text_place(self, key_bytes: &[u8]) -> Option<usize> {
         self.find_quick_text(ByteKey::create_key(key_bytes))
     }
@@ -2179,7 +2179,8 @@ unsafe fn release_table_keys(array_view: ArrayView<'_>) {
 ///
 /// # Safety
 /// As [`release_table_keys`]'s.
-#[inline(never)]
+#[cfg_attr(all(nphp_runtime, not(nphp_takes_spares)), inline(never))]
+#[cfg_attr(any(not(nphp_runtime), nphp_takes_spares), inline(always))]
 unsafe fn release_text_keys(array_view: ArrayView<'_>, has_texts_alone: bool) {
     // Safety: the caller's promise; every place in use has a key.
     unsafe {
@@ -2198,7 +2199,8 @@ unsafe fn release_text_keys(array_view: ArrayView<'_>, has_texts_alone: bool) {
 /// # Safety
 /// The block is the caller's, and its values are not read after.
 #[allow(dead_code)]
-#[inline(never)]
+#[cfg_attr(all(nphp_runtime, not(nphp_takes_spares)), inline(never))]
+#[cfg_attr(any(not(nphp_runtime), nphp_takes_spares), inline(always))]
 unsafe fn release_text_items(array_view: ArrayView<'_>) {
     for place_index in 0..array_view.count_places() {
         // Safety: the caller's promise; each is let go of once.
