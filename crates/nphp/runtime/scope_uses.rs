@@ -13,7 +13,7 @@ use crate::scope_rules::{
     extract_checked, extract_named_places, extract_variables,
 };
 use crate::value_cells::{
-    ValueCell, copy_cell, keep_message, keep_notices, read_tag, release_value, view_cell,
+    ValueCell, copy_cell, find_held_cell, keep_message, keep_notices, read_tag, release_value, view_cell,
     write_failure, read_cell_words,
 };
 use crate::array_blocks::ArrayView;
@@ -85,7 +85,7 @@ impl ScopeVariables for FrameScope {
             return Ok(None);
         }
         // Safety: a variable's cell, with a value.
-        Ok(Some(unsafe { ItemValue::copy_from(variable_cell) }))
+        Ok(Some(unsafe { ItemValue::copy_from(find_held_cell(variable_cell)) }))
     }
 
     fn write_value(
@@ -114,7 +114,7 @@ impl ScopeVariables for FrameScope {
             })?;
         }
         // Safety: both are cells, the source with a value.
-        unsafe { copy_cell(variable_cell, item_value.find_cell()) };
+        unsafe { copy_cell(find_held_cell(variable_cell), item_value.find_cell()) };
         Ok(())
     }
 
@@ -156,7 +156,7 @@ impl ScopeVariables for FrameScope {
             if read_tag(variable_cell) < TEXT_TAG && read_tag(source_cell) < TEXT_TAG {
                 variable_cell.write(read_cell_words(source_cell));
             } else {
-                copy_cell(variable_cell, source_cell);
+                copy_cell(find_held_cell(variable_cell), source_cell);
             }
         }
         Ok(())
@@ -449,11 +449,16 @@ pub unsafe extern "C" fn nphp_list_globals(
     // Safety: the caller's promises.
     unsafe {
         match list_scope(frame_base, name_table, |globals_array, name_bytes, item_value| {
+            let is_reference = item_value.is_reference();
             globals_array.set_item(
                 find_text_key(name_bytes),
                 || create_text_key(name_bytes),
                 item_value,
-            )
+            )?;
+            if is_reference {
+                globals_array.mark_references();
+            }
+            Ok(())
         }) {
             Ok(globals_array) => {
                 release_value(target_cell);
@@ -492,7 +497,7 @@ pub unsafe extern "C" fn nphp_compact_slot(
     unsafe {
         let mut result_array = ArrayValue::from_address((*target_cell).cell_payload);
         let add_result =
-            add_named_item(&mut result_array, name_bytes, ItemValue::copy_from(variable_cell));
+            add_named_item(&mut result_array, name_bytes, (*(variable_cell as *const ItemValue)).see_through().clone());
         (*target_cell).cell_payload = result_array.into_address();
         match add_result {
             Ok(()) => 0,
@@ -552,7 +557,7 @@ unsafe fn extract_by_site(
                 if read_tag(variable_cell) < TEXT_TAG && read_tag(source_cell) < TEXT_TAG {
                     variable_cell.write(read_cell_words(source_cell));
                 } else {
-                    copy_cell(variable_cell, source_cell);
+                    copy_cell(find_held_cell(variable_cell), source_cell);
                 }
                 variable_count += 1;
             }
@@ -644,9 +649,13 @@ unsafe fn fill_name_template(
             let item_value = if read_tag(variable_cell) < TEXT_TAG {
                 ItemValue::take_cell(read_cell_words(variable_cell))
             } else {
-                ItemValue::copy_from(variable_cell)
+                (*(variable_cell as *const ItemValue)).copy_item()
             };
+            let is_reference = item_value.is_reference();
             listed_array.replace_item(variable_slot, item_value).ok()?;
+            if is_reference {
+                listed_array.mark_references();
+            }
         }
         Some(listed_item.into_cell())
     }
@@ -718,7 +727,7 @@ unsafe fn list_scope(
                 add_result = add_variable(
                     &mut variables_array,
                     name_bytes,
-                    ItemValue::copy_from(variable_cell),
+                    (*(variable_cell as *const ItemValue)).copy_item(),
                 );
             }
         })

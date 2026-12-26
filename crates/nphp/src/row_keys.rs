@@ -44,6 +44,13 @@ fn read_size_word(row_view: ArrayView<'_>) -> u64 {
     }
 }
 
+/// Whether it is a table no element of which may be a reference: forms
+/// below [`SHARED_FORM`] but [`LIST_FORM`].
+#[inline(always)]
+fn has_plain_table(array_header: &ArrayHeader) -> bool {
+    array_header.block_form as i8 > LIST_FORM as i8
+}
+
 impl<'key> RowKey<'key> {
     #[inline(always)]
     pub fn create_key(array_key: ArrayKey<'key>) -> RowKey<'key> {
@@ -74,7 +81,7 @@ impl<'key> RowKey<'key> {
         let array_header = row_view.find_header();
         // No place of a larger row is kept, so that 4 bytes hold each
         // offset.
-        if array_header.block_form != LIST_FORM && array_header.room_count <= u32::from(u16::MAX) {
+        if has_plain_table(array_header) && array_header.room_count <= u32::from(u16::MAX) {
             let room_count = array_header.room_count as usize;
             let find_offset = |place_offset: usize| (ARRAY_HEADER_SIZE + place_offset) as u32;
             // Safety: a place of the table that has a key.
@@ -123,8 +130,7 @@ impl RowPlace {
     #[inline(always)]
     fn view_same(self, row_item: &ItemValue) -> Option<ArrayView<'_>> {
         let row_view = row_item.view_array()?;
-        (read_size_word(row_view) == self.size_word
-            && row_view.find_header().block_form != LIST_FORM)
+        (read_size_word(row_view) == self.size_word && has_plain_table(row_view.find_header()))
             .then_some(row_view)
     }
 

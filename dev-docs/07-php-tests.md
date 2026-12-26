@@ -144,15 +144,16 @@ skips and one that never ends.
 
 ## The counts
 
-After epic 21, story 1 (2026-12-26), which made 2 more pass, both on
-`range` (most tests of these functions print with `var_dump` or
-`print_r`, which nphp has not yet):
+After epic 19, story 4 (2026-12-26), which made 9 more pass, all with
+`global` or `static`. Five more now run and count as different, only as
+PHP's runner turns `fatal_error_backtraces` off, a setting nphp doesn't
+have yet: their messages are PHP's.
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 127 | 178 | 4982 | 140 |
-| `tests` | 895 | 758 | 75 | 13 | 670 | 137 |
-| `ext/standard/tests` | 3900 | 3215 | 10 | 9 | 3196 | 685 |
+| `Zend/tests` | 5427 | 5287 | 161 | 185 | 4941 | 140 |
+| `tests` | 895 | 757 | 82 | 14 | 661 | 138 |
+| `ext/standard/tests` | 3900 | 3208 | 8 | 9 | 3191 | 692 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
 | `ext/reflection/tests` | 540 | 534 | 0 | 0 | 534 | 6 |
 | `ext/pcre/tests` | 174 | 166 | 0 | 0 | 166 | 8 |
@@ -161,8 +162,8 @@ After epic 21, story 1 (2026-12-26), which made 2 more pass, both on
 | `ext/hash/tests` | 85 | 82 | 0 | 0 | 82 | 3 |
 | `ext/random/tests` | 70 | 69 | 0 | 0 | 69 | 1 |
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
-| `ext/opcache/tests` | 998 | 952 | 19 | 1 | 932 | 46 |
-| **All** | 14029 | 12975 | 231 | 203 | 12541 | 1054 |
+| `ext/opcache/tests` | 998 | 952 | 20 | 1 | 931 | 46 |
+| **All** | 14029 | 12967 | 271 | 211 | 12485 | 1062 |
 
 With `var_dump` and `print_r` swapped for a function of the script's own,
 89 of PHP's tests that call one of epic 21's functions of story 1 print in

@@ -15,7 +15,7 @@
 //! `runtime/call_places.rs`.
 
 use crate::error_handlers::{
-    DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_NONE, HANDLER_TAKEN, find_handler_state,
+    DECLINED_LEVEL_FLAG, HANDLER_ANSWER_MASK, HANDLER_FAILED, HANDLER_NONE, HANDLER_TAKEN, LATE_VALUE_FLAG, find_handler_state,
 };
 use crate::native_layout::{
     DATA_ADDRESS, ERROR_LEVEL_ADDRESS, EXIT_STATUS_ADDRESS, INCLUDE_TOP_FIELD, 
@@ -35,7 +35,7 @@ use crate::site_places::visit_site_path;
 use crate::text_heap::{self, TextBlock, find_text_bytes};
 use crate::value_cells::{
     BEGUN_REPORT_KIND, EXIT_KIND, FATAL_KIND, FEW_ARGUMENTS_KIND, OWN_LIMIT_KIND, STOP_PLACE_MARK, USER_CALL_MARK, ValueCell,
-    read_tag, release_uncounted, view_cell, write_failure, write_stop,
+    read_tag, release_uncounted, release_value, view_cell, write_failure, write_stop,
 };
 use crate::value_rules::{CallFailure, OperationFailure, ValueView, check_exhausted_message};
 use core::fmt::Write;
@@ -718,6 +718,20 @@ unsafe fn write_notices(output_writer: &mut OutputWriter, place_record: *const u
         let notice_bytes =
             unsafe { core::slice::from_raw_parts(block_bytes.add(entry_offset + 16), notice_length) };
         entry_offset += (16 + notice_length).next_multiple_of(8);
+        if notice_level == LATE_VALUE_FLAG {
+            // Safety: the entry is three words: the address of a cell of
+            // the program's and the value that goes there.
+            unsafe {
+                let late_words = notice_bytes.as_ptr().cast::<u64>();
+                let target_cell = *late_words as *mut ValueCell;
+                release_value(target_cell);
+                *target_cell = ValueCell {
+                    cell_payload: *late_words.add(1),
+                    cell_tag: *late_words.add(2),
+                };
+            }
+            continue;
+        }
         let is_declined = notice_level & DECLINED_LEVEL_FLAG != 0;
         let notice_level = notice_level & !DECLINED_LEVEL_FLAG;
         let handler_answer = if is_declined {
@@ -774,21 +788,43 @@ fn write_call_text(output_writer: &mut OutputWriter, function_name: &[u8], param
 }
 
 /// The frame of a call whose function's body was copied into its caller,
-/// which runs in the frame at `frame_pointer`, then that of the call of
-/// `call_user_func` that made it, if one did; at most `frame_limit`
-/// frames in all. Gives the count of frames after them.
+/// which runs in the frame at `frame_pointer`, then those of the copied
+/// calls it was made in; at most `frame_limit` frames in all. Gives the
+/// count of frames after them.
 ///
 /// # Safety
 /// `inline_record` is a record of a copied call nphp wrote, whose
 /// values are cells of the frame at `frame_pointer` that hold values.
 unsafe fn write_inline_frame(
     output_writer: &mut OutputWriter,
+    (mut frame_count, frame_limit): (u32, u32),
+    mut inline_record: *const u8,
+    frame_pointer: u64,
+) -> u32 {
+    while !inline_record.is_null() && frame_count < frame_limit {
+        // Safety: as this function's contract; the record of the call it
+        // was made in is one too, with values in the same frame.
+        unsafe {
+            frame_count = write_copied_call(output_writer, (frame_count, frame_limit), inline_record, frame_pointer);
+            inline_record = *(inline_record.add(24) as *const u64) as *const u8;
+        }
+    }
+    frame_count
+}
+
+/// The frame of one copied call, then that of the call of
+/// `call_user_func` that made it, if one did.
+///
+/// # Safety
+/// As [`write_inline_frame`].
+unsafe fn write_copied_call(
+    output_writer: &mut OutputWriter,
     (frame_count, frame_limit): (u32, u32),
     inline_record: *const u8,
     frame_pointer: u64,
 ) -> u32 {
-    // Safety: a record of a copied call nphp wrote has the four numbers and
-    // the count of call_user_func's values, a kind and a value for each
+    // Safety: a record of a copied call nphp wrote has the four numbers,
+    // the count of call_user_func's values and an address, a kind and a value for each
     // parameter, then the name's and the path's bytes, and what
     // call_user_func's frame shows; each value is a cell of the frame
     // running that code or a cell at a fixed address.

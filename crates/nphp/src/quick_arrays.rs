@@ -2,7 +2,8 @@
 //! no conversion, no warning and no message, as nearly every call: an
 //! array where the function wants one, a whole number or a string where it
 //! wants a key. Written once for both modes. A call that isn't such a one
-//! gives `None`, with nothing done, and [`call_array_function`] does it.
+//! gives `None`, with nothing done, and [`call_array_function`] does it: also
+//! one that gives or reads elements of an array that may have references.
 //!
 //! [`call_array_function`]: crate::array_functions::call_array_function
 
@@ -66,6 +67,9 @@ pub fn call_quick_array<'value>(
             1,
         ) => {
             let array_view = read_item(0).view_array()?;
+            if array_view.has_references() {
+                return None;
+            }
             let place_items = array_view.read_place_items();
             let place_index =
                 if matches!(function_number, FIRST_KEY_FUNCTION | FIRST_VALUE_FUNCTION) {
@@ -87,7 +91,7 @@ pub fn call_quick_array<'value>(
         ))),
         (COUNT_VALUES_FUNCTION, 1) => count_quick_values(read_item(0).view_array()?),
         (SUM_FUNCTION | PRODUCT_FUNCTION, 1) => join_quick_numbers(
-            read_item(0).view_array()?.read_place_items(),
+            read_item(0).view_array()?,
             function_number == PRODUCT_FUNCTION,
         ),
         (COLUMN_FUNCTION, 2) => collect_quick_column(read_item(0).view_array()?, read_item(1)),
@@ -266,7 +270,7 @@ fn list_quick_matches(
 #[inline(always)]
 fn list_quick_values(array_view: ArrayView<'_>) -> Option<ItemValue> {
     let element_count = array_view.count_elements();
-    if element_count == 0 || !array_view.is_filled_whole() {
+    if element_count == 0 || !array_view.is_filled_whole() || array_view.has_references() {
         return None;
     }
     if array_view.is_list() {
@@ -367,7 +371,8 @@ fn add_word_count<const IS_TEXT: bool>(
 
 /// `array_sum` or `array_product` of whole numbers and floats.
 #[inline(always)]
-fn join_quick_numbers(place_items: &[ItemValue], is_product: bool) -> Option<ItemValue> {
+fn join_quick_numbers(array_view: ArrayView<'_>, is_product: bool) -> Option<ItemValue> {
+    let place_items = array_view.read_place_items();
     let (mut place_index, mut whole_total) = (0, 1);
     if is_product {
         while let Some(item_number) = place_items
@@ -383,8 +388,9 @@ fn join_quick_numbers(place_items: &[ItemValue], is_product: bool) -> Option<Ite
     let Some(stop_item) = place_items.get(place_index) else {
         return Some(ItemValue::create_integer(whole_total));
     };
-    // A whole number that takes the total past them.
-    if stop_item.view_integer().is_some() {
+    // A whole number that takes the total past them, or maybe a reference
+    // to one.
+    if stop_item.view_integer().is_some() || array_view.has_references() {
         return None;
     }
     let mut float_total = whole_total as f64;
@@ -409,6 +415,9 @@ fn join_quick_numbers(place_items: &[ItemValue], is_product: bool) -> Option<Ite
 /// a string.
 #[inline(always)]
 fn collect_quick_column(array_view: ArrayView<'_>, column_item: &ItemValue) -> Option<ItemValue> {
+    if array_view.has_references() {
+        return None;
+    }
     let mut row_key = RowKey::create_key(read_plain_key(column_item)?);
     let mut list_filler = ListFiller::create_filler(array_view.count_elements())?;
     let mut row_items = array_view.read_place_items().iter();
@@ -534,6 +543,9 @@ fn index_quick_column(
     column_item: &ItemValue,
     index_item: &ItemValue,
 ) -> Option<ItemValue> {
+    if array_view.has_references() {
+        return None;
+    }
     let mut row_column = RowKey::create_key(read_plain_key(column_item)?);
     let mut index_column = RowKey::create_key(read_plain_key(index_item)?);
     let mut table_filler = None;

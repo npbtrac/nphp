@@ -64,7 +64,9 @@ use crate::script_bytecode::{
     replace_operand, view_constant,
 };
 use crate::script_error::{ErrorKind, ScriptError};
-use crate::script_program::{NameMap, ScriptConstant, ScriptProgram};
+use crate::script_program::{
+    NameMap, ScriptConstant, ScriptProgram, describe_shared_argument, find_unbuilt_text,
+};
 use crate::script_reader::is_php_function;
 use crate::seeded_source::{NEXT_INDEX_OFFSET, READY_WORD_COUNT, READY_WORDS_OFFSET};
 use crate::slot_types::{SlotFact, SlotKinds, SlotTypes};
@@ -138,8 +140,8 @@ mod native_runtime_symbols {
 }
 use native_runtime_symbols::{
     NPHP_ADD_ARRAY_VALUES_ADDRESS, NPHP_ADD_BY_JOINED_NAME_ADDRESS, NPHP_ADD_ELEMENT_ADDRESS,
-    NPHP_ADD_TURNS_ADDRESS, NPHP_APPEND_TURNS_ADDRESS, NPHP_CALL_ARRAY_ADDRESS,
-    NPHP_CALL_ARRAY_LIST_ADDRESS, NPHP_CALL_CONVERT_BASE_ADDRESS,
+    NPHP_ADD_TURNS_ADDRESS, NPHP_APPEND_TURNS_ADDRESS, NPHP_BIND_RESULT_ADDRESS,
+    NPHP_CALL_ARRAY_ADDRESS, NPHP_CALL_ARRAY_LIST_ADDRESS, NPHP_CALL_CONVERT_BASE_ADDRESS,
     NPHP_CALL_ERROR_REPORTING_ADDRESS, NPHP_CALL_EVAL_ARRAY_ADDRESS, NPHP_CALL_EVAL_NUMBER_ADDRESS,
     NPHP_CALL_GET_HANDLER_ADDRESS, NPHP_CALL_GET_SETTING_ADDRESS, NPHP_CALL_GREATEST_ADDRESS,
     NPHP_CALL_GREATEST_LIST_ADDRESS, NPHP_CALL_KNOWN_ADDRESS, NPHP_CALL_LEAST_ADDRESS,
@@ -158,41 +160,44 @@ use native_runtime_symbols::{
     NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS,
     NPHP_COUNT_ARRAY_VALUES_ADDRESS, NPHP_COUNT_VARIABLES_ADDRESS,
     NPHP_CREATE_NUMBER_RANGE_ADDRESS, NPHP_DECLARE_FUNCTION_ADDRESS, NPHP_EMPTY_LIST_ADDRESS,
-    NPHP_EXTRACT_SLOT_ADDRESS, NPHP_FIND_ARRAY_KEY_ADDRESS, NPHP_FIND_COMMON_LOG_ADDRESS,
-    NPHP_FIND_EXPONENTIAL_ADDRESS, NPHP_FIND_FIRST_KEY_ADDRESS, NPHP_FIND_FIRST_VALUE_ADDRESS,
-    NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_HYPOTENUSE_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS,
-    NPHP_FIND_JOINED_ITEM_ADDRESS, NPHP_FIND_LAST_KEY_ADDRESS, NPHP_FIND_LAST_VALUE_ADDRESS,
-    NPHP_FIND_NATURAL_LOG_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_REMAINDER_ADDRESS,
-    NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS,
-    NPHP_GIVE_NOTICE_ADDRESS, NPHP_HAS_ARRAY_KEY_ADDRESS, NPHP_HAS_NAMED_KEY_ADDRESS,
-    NPHP_HAS_NUMBER_KEY_ADDRESS, NPHP_HAS_TEXT_KEY_ADDRESS, NPHP_IS_EQUAL_ADDRESS,
-    NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS,
-    NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_LIST_ARGUMENTS_ADDRESS,
-    NPHP_LIST_ARRAY_KEYS_ADDRESS, NPHP_LIST_ARRAY_VALUES_ADDRESS, NPHP_LIST_GLOBALS_ADDRESS,
-    NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_MARK_USER_CALL_ADDRESS,
-    NPHP_MULTIPLY_ARRAY_VALUES_ADDRESS, NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS,
-    NPHP_PICK_ARRAY_KEYS_ADDRESS, NPHP_PICK_EVAL_SEEDED_ADDRESS, NPHP_PICK_SEEDED_ADDRESS,
-    NPHP_PLACE_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
-    NPHP_RAISE_FLOAT_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
-    NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
-    NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS,
+    NPHP_END_PLAIN_WALK_ADDRESS, NPHP_END_SHARED_WALK_ADDRESS, NPHP_EXTRACT_SLOT_ADDRESS,
+    NPHP_FIND_ARRAY_KEY_ADDRESS, NPHP_FIND_COMMON_LOG_ADDRESS, NPHP_FIND_EXPONENTIAL_ADDRESS,
+    NPHP_FIND_FIRST_KEY_ADDRESS, NPHP_FIND_FIRST_VALUE_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
+    NPHP_FIND_HYPOTENUSE_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_JOINED_ITEM_ADDRESS,
+    NPHP_FIND_LAST_KEY_ADDRESS, NPHP_FIND_LAST_VALUE_ADDRESS, NPHP_FIND_NATURAL_LOG_ADDRESS,
+    NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_REMAINDER_ADDRESS, NPHP_FIND_SITE_ROOT_ADDRESS,
+    NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS,
+    NPHP_HAS_ARRAY_KEY_ADDRESS, NPHP_HAS_NAMED_KEY_ADDRESS, NPHP_HAS_NUMBER_KEY_ADDRESS,
+    NPHP_HAS_TEXT_KEY_ADDRESS, NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS,
+    NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
+    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_LIST_ARGUMENTS_ADDRESS, NPHP_LIST_ARRAY_KEYS_ADDRESS,
+    NPHP_LIST_ARRAY_VALUES_ADDRESS, NPHP_LIST_GLOBALS_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS,
+    NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_MARK_USER_CALL_ADDRESS, NPHP_MULTIPLY_ARRAY_VALUES_ADDRESS,
+    NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PICK_ARRAY_KEYS_ADDRESS,
+    NPHP_PICK_EVAL_SEEDED_ADDRESS, NPHP_PICK_SEEDED_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS,
+    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_RAISE_FLOAT_ADDRESS,
+    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS,
+    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS,
+    NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS, NPHP_READ_SHARED_ADDRESS,
     NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS,
     NPHP_REFUSE_FEW_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
     NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
     NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
     NPHP_RESOLVE_CALL_ADDRESS, NPHP_ROUND_DOWN_ADDRESS, NPHP_ROUND_FLOAT_ADDRESS,
     NPHP_ROUND_UP_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
-    NPHP_SEARCH_ARRAY_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS,
-    NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS,
-    NPHP_STEP_VALUE_ADDRESS, NPHP_TAKE_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
+    NPHP_SEARCH_ARRAY_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_SHARE_SPREAD_ADDRESS,
+    NPHP_SHARE_VALUE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS, NPHP_START_ARRAY_ADDRESS,
+    NPHP_START_PLAIN_WALK_ADDRESS, NPHP_START_SHARED_WALK_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
+    NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
     NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS, NPHP_USE_SCOPE_ADDRESS,
     NPHP_VALUES_END_ARRAYS_RUNTIME, NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME,
     NPHP_VALUES_END_NATIVE_RUNTIME, NPHP_VALUES_END_NUMBERS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME,
-    NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_TURNS_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
-    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_SHARED_ADDRESS, NPHP_WALK_TURNS_ADDRESS,
+    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
     NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
     NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
-    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
+    NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The bits of an infinite float shifted left by one, which loses its
@@ -1368,6 +1373,7 @@ pub fn compile_native_program(
         code_assembler,
         constant_bytes: Vec::new(),
         script_program,
+        makes_references: bytecode_program.makes_references(),
         slot_base: SLOTS_FIELD,
         frame_variable_count: 0,
         variable_names: &script_program.variable_names,
@@ -1809,6 +1815,10 @@ struct NativeCompiler<'program> {
     /// Texts and messages, after the code in the file.
     constant_bytes: Vec<u8>,
     script_program: &'program ScriptProgram,
+    /// Whether an element may be a reference: with none made
+    /// ([`BytecodeProgram::makes_references`]), the quick ways to read an
+    /// array don't ask.
+    makes_references: bool,
     /// Where the slots of the block being written are:
     /// [`SLOTS_FIELD`] for the script's own, [`FRAME_OFFSET_FLAG`] for a
     /// function's frame.
@@ -3292,8 +3302,7 @@ impl NativeCompiler<'_> {
         self.allows_handing = false;
         self.held_value = None;
         self.held_float = None;
-        self.code_assembler
-            .place_label(instruction_labels[instruction_items.len()]);
+        let past_label = instruction_labels[instruction_items.len()];
         if bytecode_program.block_items[block_index]
             .body_function
             .is_some()
@@ -3311,6 +3320,7 @@ impl NativeCompiler<'_> {
             if ends_returning {
                 assembler.begin_cold_code();
             }
+            assembler.place_label(past_label);
             assembler.emit_store_tag(RETURN_CELL_FIELD + CELL_TAG_OFFSET, NULL_TAG);
             if ends_returning {
                 assembler.emit_jump(function_end_label);
@@ -3320,6 +3330,7 @@ impl NativeCompiler<'_> {
             self.emit_function_end(&bytecode_program.frame_items[frame_index]);
         } else {
             // A file's `return` ends its block.
+            self.code_assembler.place_label(past_label);
             self.code_assembler.place_label(self.function_end_label);
         }
         self.code_assembler.emit_return();
@@ -5224,6 +5235,32 @@ impl NativeCompiler<'_> {
                     .emit_load_constant(RDI_REGISTER, pointer_use as i64);
                 self.emit_offset_call(NPHP_REFUSE_REFERENCE_ADDRESS, block_index, instruction_line);
             }
+            CodeInstruction::RefuseUnbuilt { is_call } => {
+                let stub_label = self.add_static_stub(
+                    (block_index, instruction_line),
+                    (OWN_LIMIT_KIND, 0),
+                    find_unbuilt_text(is_call),
+                    "",
+                );
+                self.code_assembler.emit_jump(stub_label);
+            }
+            CodeInstruction::RefuseArgument {
+                function_index,
+                parameter_index,
+            } => {
+                let error_message = describe_shared_argument(
+                    self.script_program,
+                    function_index as usize,
+                    parameter_index as usize,
+                );
+                let stub_label = self.add_static_stub(
+                    (block_index, instruction_line),
+                    (ThrownClass::Error as u8, 0),
+                    &error_message,
+                    "",
+                );
+                self.code_assembler.emit_jump(stub_label);
+            }
             CodeInstruction::StartWalk {
                 list_slot,
                 source_operand,
@@ -5544,7 +5581,8 @@ impl NativeCompiler<'_> {
                 );
                 let assembler = &mut self.code_assembler;
                 assembler.emit_load_effective(RDI_REGISTER, global_field);
-                assembler.emit_call_address(NPHP_COPY_VALUE_ADDRESS);
+                // It may be a variable used with `&`.
+                assembler.emit_call_address(NPHP_WRITE_SHARED_ADDRESS);
                 assembler.place_label(done_label);
             }
             CodeInstruction::UnsetGlobal { global_slot } => {
@@ -5552,6 +5590,263 @@ impl NativeCompiler<'_> {
                 assembler
                     .emit_load_effective(RDI_REGISTER, find_cell_field(SLOTS_FIELD, global_slot));
                 assembler.emit_call_address(NPHP_RELEASE_CELL_ADDRESS);
+            }
+            CodeInstruction::FillGlobal { global_slot } => {
+                const _: () = assert!(UNSET_TAG == 0);
+                let tag_field = find_tag_field(SLOTS_FIELD, global_slot);
+                let assembler = &mut self.code_assembler;
+                let done_label = assembler.create_label();
+                assembler.emit_compare_byte_zero(tag_field);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
+                assembler.emit_store_tag(tag_field, NULL_TAG);
+                assembler.place_label(done_label);
+            }
+            CodeInstruction::ShareGlobal {
+                target_slot,
+                global_slot,
+            } => {
+                let target_field = find_cell_field(self.slot_base, target_slot);
+                let assembler = &mut self.code_assembler;
+                assembler
+                    .emit_load_effective(RSI_REGISTER, find_cell_field(SLOTS_FIELD, global_slot));
+                assembler.emit_load_effective(RDI_REGISTER, target_field);
+                self.emit_offset_call(NPHP_SHARE_VALUE_ADDRESS, block_index, instruction_line);
+            }
+            CodeInstruction::ReadShared {
+                target_slot,
+                variable_slot,
+                is_quiet,
+                is_taken,
+                ..
+            } => self.emit_read_shared(
+                block_index,
+                (target_slot, variable_slot),
+                (is_quiet, is_taken),
+            ),
+            CodeInstruction::WriteShared {
+                variable_slot,
+                source_operand,
+            } => {
+                self.emit_write_shared(
+                    bytecode_program,
+                    (block_index, operand_lines[0]),
+                    variable_slot,
+                    source_operand,
+                );
+            }
+            CodeInstruction::ShareSlot {
+                target_slot,
+                source_slot,
+            } => {
+                let target_field = find_cell_field(self.slot_base, target_slot);
+                let source_field = find_cell_field(self.slot_base, source_slot);
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(RSI_REGISTER, source_field);
+                assembler.emit_load_effective(RDI_REGISTER, target_field);
+                self.emit_offset_call(NPHP_SHARE_VALUE_ADDRESS, block_index, instruction_line);
+            }
+            CodeInstruction::BindResult {
+                target_slot,
+                source_slot,
+                text_index,
+            } => {
+                let notice_text = text_index.map(|text_index| {
+                    let text_bytes = &bytecode_program.text_items[text_index as usize];
+                    (self.add_constant(text_bytes), text_bytes.len() as i64)
+                });
+                let slot_base = self.slot_base;
+                let assembler = &mut self.code_assembler;
+                if target_slot == NO_RESULT_SLOT {
+                    assembler.emit_load_constant(RDI_REGISTER, 0);
+                } else {
+                    assembler
+                        .emit_load_effective(RDI_REGISTER, find_cell_field(slot_base, target_slot));
+                }
+                assembler
+                    .emit_load_effective(RSI_REGISTER, find_cell_field(slot_base, source_slot));
+                if let Some((text_offset, _)) = notice_text {
+                    assembler.emit_load_address(RDX_REGISTER, text_offset);
+                }
+                let text_length = notice_text.map_or(0, |(_, text_length)| text_length);
+                assembler.emit_load_constant(RCX_REGISTER, text_length);
+                self.emit_value_routine(NPHP_BIND_RESULT_ADDRESS, block_index);
+            }
+            CodeInstruction::ShareSpread {
+                array_slot,
+                source_slot,
+                text_index,
+            } => {
+                let sharing_bytes = &bytecode_program.text_items[text_index as usize];
+                let text_offset = self.add_constant(sharing_bytes);
+                let slot_base = self.slot_base;
+                let assembler = &mut self.code_assembler;
+                for (address_register, value_slot) in
+                    [(RDI_REGISTER, array_slot), (RSI_REGISTER, source_slot)]
+                {
+                    if value_slot == NO_RESULT_SLOT {
+                        assembler.emit_load_constant(address_register, 0);
+                    } else {
+                        assembler.emit_load_effective(
+                            address_register,
+                            find_cell_field(slot_base, value_slot),
+                        );
+                    }
+                }
+                assembler.emit_load_address(RDX_REGISTER, text_offset);
+                assembler.emit_load_constant(RCX_REGISTER, sharing_bytes.len() as i64);
+                self.emit_offset_call(NPHP_SHARE_SPREAD_ADDRESS, block_index, instruction_line);
+            }
+            CodeInstruction::StartSharedWalk {
+                list_slot,
+                walked_slot,
+            } => {
+                self.code_assembler
+                    .emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
+                self.code_assembler.emit_load_effective(
+                    RSI_REGISTER,
+                    find_cell_field(self.slot_base, walked_slot),
+                );
+                self.emit_offset_call(
+                    NPHP_START_SHARED_WALK_ADDRESS,
+                    block_index,
+                    instruction_line,
+                );
+            }
+            CodeInstruction::WalkShared {
+                list_slot,
+                walked_slot,
+                value_slot,
+                key_slot,
+                target_index,
+            } => {
+                let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(
+                    RCX_REGISTER,
+                    find_cell_field(self.slot_base, walked_slot),
+                );
+                assembler
+                    .emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
+                assembler
+                    .emit_load_effective(RSI_REGISTER, find_cell_field(self.slot_base, value_slot));
+                if key_slot == NO_RESULT_SLOT {
+                    assembler.emit_load_constant(RDX_REGISTER, 0);
+                } else {
+                    assembler.emit_load_effective(
+                        RDX_REGISTER,
+                        find_cell_field(self.slot_base, key_slot),
+                    );
+                }
+                self.emit_offset_call(NPHP_WALK_SHARED_ADDRESS, block_index, instruction_line);
+                // The record's cell has no value once there is no turn.
+                let assembler = &mut self.code_assembler;
+                assembler
+                    .emit_compare_byte(find_tag_field(self.slot_base, list_slot + 1), INTEGER_TAG);
+                assembler.emit_jump_if(EQUAL_CONDITION, instruction_labels[target_index as usize]);
+            }
+            CodeInstruction::StartPlainWalk {
+                list_slot,
+                walked_slot,
+                plain_slot,
+                read_slots,
+                target_index,
+            } => {
+                let slot_base = self.slot_base;
+                let assembler = &mut self.code_assembler;
+                let walk_label = instruction_labels[target_index as usize];
+                for read_slot in read_slots
+                    .into_iter()
+                    .take_while(|&slot| slot != NO_RESULT_SLOT)
+                {
+                    assembler.emit_load_byte(RAX_REGISTER, find_tag_field(slot_base, read_slot));
+                    assembler.emit_bytes(&[0x83, 0xE8, INTEGER_TAG]); // sub eax, imm8
+                    assembler
+                        .emit_compare_constant(RAX_REGISTER, i32::from(FLOAT_TAG - INTEGER_TAG));
+                    assembler.emit_jump_if(ABOVE_CONDITION, walk_label);
+                }
+                for (address_register, cell_slot) in [
+                    (RDI_REGISTER, list_slot),
+                    (RSI_REGISTER, walked_slot),
+                    (RDX_REGISTER, plain_slot),
+                ] {
+                    assembler.emit_load_effective(
+                        address_register,
+                        find_cell_field(slot_base, cell_slot),
+                    );
+                }
+                assembler.emit_call_address(NPHP_START_PLAIN_WALK_ADDRESS);
+                assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                assembler.emit_jump_if(EQUAL_CONDITION, walk_label);
+            }
+            CodeInstruction::TurnPlainWalk {
+                list_slot,
+                walked_slot,
+                value_slot,
+                plain_slot,
+                target_index,
+            } => {
+                let slot_base = self.slot_base;
+                let plain_field = find_cell_field(slot_base, plain_slot);
+                let plain_tag = find_tag_field(slot_base, plain_slot);
+                let list_field = find_cell_field(slot_base, list_slot);
+                let assembler = &mut self.code_assembler;
+                // The number to the element at the place in `list_slot`.
+                assembler.emit_load_memory(RSI_REGISTER, list_field);
+                assembler.emit_load_memory(RAX_REGISTER, find_cell_field(slot_base, walked_slot));
+                assembler.emit_load_memory(RCX_REGISTER, plain_field);
+                assembler.emit_load_byte(RDI_REGISTER, plain_tag);
+                native_arrays::emit_walked_place(assembler);
+                assembler.emit_base_operation(
+                    native_arrays::STORE_WORD,
+                    RCX_REGISTER,
+                    RDX_REGISTER,
+                    0,
+                );
+                assembler.emit_base_operation(
+                    native_arrays::STORE_WORD,
+                    RDI_REGISTER,
+                    RDX_REGISTER,
+                    CELL_TAG_OFFSET as u8,
+                );
+                // On to the next one, when there is one and it is a number.
+                let end_label = assembler.create_label();
+                native_arrays::emit_next_place(assembler, end_label);
+                assembler.emit_base_operation(
+                    native_arrays::LOAD_WORD,
+                    RDI_REGISTER,
+                    RDX_REGISTER,
+                    NEXT_TAG_PLACE,
+                );
+                assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDI_REGISTER);
+                assembler.emit_add_constant(RAX_REGISTER, i32::from(INTEGER_TAG), true);
+                assembler.emit_compare_constant(RAX_REGISTER, i32::from(FLOAT_TAG - INTEGER_TAG));
+                assembler.emit_jump_if(ABOVE_CONDITION, end_label);
+                assembler.emit_base_operation(
+                    native_arrays::LOAD_WORD,
+                    RCX_REGISTER,
+                    RDX_REGISTER,
+                    CELL_SIZE as u8,
+                );
+                assembler.emit_store_memory(list_field, RSI_REGISTER);
+                assembler.emit_store_memory(plain_field, RCX_REGISTER);
+                assembler.emit_store_memory(plain_tag, RDI_REGISTER);
+                assembler.emit_jump(instruction_labels[target_index as usize]);
+                assembler.place_label(end_label);
+                for (address_register, cell_slot) in [
+                    (RDI_REGISTER, list_slot),
+                    (RSI_REGISTER, walked_slot),
+                    (RDX_REGISTER, value_slot),
+                ] {
+                    assembler.emit_load_effective(
+                        address_register,
+                        find_cell_field(slot_base, cell_slot),
+                    );
+                }
+                self.emit_offset_call(NPHP_END_PLAIN_WALK_ADDRESS, block_index, instruction_line);
+            }
+            CodeInstruction::EndSharedWalk { list_slot } => {
+                self.code_assembler
+                    .emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
+                self.emit_value_routine(NPHP_END_SHARED_WALK_ADDRESS, block_index);
             }
             CodeInstruction::ListGlobals { target_slot } => {
                 self.code_assembler.emit_load_effective(
@@ -5967,6 +6262,7 @@ impl NativeCompiler<'_> {
                 target_slot,
                 frame_index,
                 first_position,
+                keeps_references,
             } => {
                 let frame_layout = &bytecode_program.frame_items[frame_index as usize];
                 let (Some(count_slot), Some(function_index)) =
@@ -5984,7 +6280,10 @@ impl NativeCompiler<'_> {
                 );
                 assembler.emit_load_constant(RSI_REGISTER, i64::from(first_position));
                 assembler.emit_load_effective(RDX_REGISTER, find_cell_field(self.slot_base, 0));
-                assembler.emit_load_constant(RCX_REGISTER, i64::from(parameter_count));
+                assembler.emit_load_constant(
+                    RCX_REGISTER,
+                    i64::from(parameter_count) | i64::from(keeps_references) << 32,
+                );
                 assembler.emit_load_extended_constant(0, count_slot);
                 self.emit_names_routine(NPHP_LIST_ARGUMENTS_ADDRESS);
                 self.emit_names_check(block_index, instruction_line);
@@ -6175,17 +6474,11 @@ impl NativeCompiler<'_> {
         assembler.emit_jump_if(EQUAL_CONDITION, unset_label);
         assembler.emit_load_effective(RSI_REGISTER, global_field);
         assembler.emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, target_slot));
-        assembler.emit_call_address(if is_taken {
-            NPHP_TAKE_VALUE_ADDRESS
-        } else {
-            NPHP_COPY_VALUE_ADDRESS
-        });
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(is_taken));
+        // It may be a variable used with `&`.
+        assembler.emit_call_address(NPHP_READ_SHARED_ADDRESS);
         assembler.emit_jump(done_label);
         assembler.place_label(unset_label);
-        assembler.emit_load_constant(RAX_REGISTER, 0);
-        self.emit_release_check(target_slot, RAX_REGISTER);
-        let assembler = &mut self.code_assembler;
-        assembler.emit_store_tag(find_tag_field(self.slot_base, target_slot), NULL_TAG);
         if !is_quiet {
             let variable_name = self
                 .script_program
@@ -6202,7 +6495,159 @@ impl NativeCompiler<'_> {
             assembler.emit_load_constant(RDX_REGISTER, error_message.len() as i64);
             self.emit_value_routine(NPHP_GIVE_NOTICE_ADDRESS, block_index);
         }
+        // An error handler still finds what the variable held.
+        self.code_assembler.emit_load_constant(RAX_REGISTER, 0);
+        self.emit_release_check(target_slot, RAX_REGISTER);
+        self.code_assembler
+            .emit_store_tag(find_tag_field(self.slot_base, target_slot), NULL_TAG);
         self.code_assembler.place_label(done_label);
+    }
+
+    /// `$name` of a variable used with `&`: what its reference holds, when
+    /// it has one.
+    fn emit_read_shared(
+        &mut self,
+        block_index: usize,
+        (target_slot, variable_slot): (u32, u32),
+        (is_quiet, is_taken): (bool, bool),
+    ) {
+        let variable_field = find_cell_field(self.slot_base, variable_slot);
+        let tag_field = find_tag_field(self.slot_base, variable_slot);
+        let target_field = find_cell_field(self.slot_base, target_slot);
+        let assembler = &mut self.code_assembler;
+        let unset_label = assembler.create_label();
+        let done_label = assembler.create_label();
+        if !is_taken {
+            // A reference's value that is no string or array: copied here.
+            let general_label = assembler.create_label();
+            let target_tag = find_tag_field(self.slot_base, target_slot);
+            assembler.emit_compare_byte(tag_field, crate::native_layout::REFERENCE_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_load_memory(RDX_REGISTER, variable_field);
+            assembler.emit_base_operation(
+                native_arrays::LOAD_WORD,
+                RCX_REGISTER,
+                RDX_REGISTER,
+                HELD_TAG_PLACE,
+            );
+            assembler.emit_compare_constant(RCX_REGISTER, i32::from(FLOAT_TAG));
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            assembler.emit_compare_byte(target_tag, FLOAT_TAG);
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            assembler.emit_base_operation(
+                native_arrays::LOAD_WORD,
+                RAX_REGISTER,
+                RDX_REGISTER,
+                HELD_VALUE_PLACE,
+            );
+            assembler.emit_store_memory(target_field, RAX_REGISTER);
+            assembler.emit_store_memory(target_tag, RCX_REGISTER);
+            assembler.begin_cold_code();
+            assembler.place_label(general_label);
+        }
+        assembler.emit_compare_byte(tag_field, UNSET_TAG);
+        assembler.emit_jump_if(EQUAL_CONDITION, unset_label);
+        assembler.emit_load_effective(RSI_REGISTER, variable_field);
+        assembler.emit_load_effective(RDI_REGISTER, target_field);
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(is_taken));
+        assembler.emit_call_address(NPHP_READ_SHARED_ADDRESS);
+        assembler.emit_jump(done_label);
+        assembler.place_label(unset_label);
+        if !is_quiet {
+            let mut error_message = String::new();
+            let _ = NameFailure::UnsetName(self.find_variable_name(variable_slot).as_bytes())
+                .write_message(&mut error_message);
+            let text_offset = self.add_constant(error_message.as_bytes());
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_constant(RDI_REGISTER, E_WARNING);
+            assembler.emit_load_address(RSI_REGISTER, text_offset);
+            assembler.emit_load_constant(RDX_REGISTER, error_message.len() as i64);
+            self.emit_value_routine(NPHP_GIVE_NOTICE_ADDRESS, block_index);
+        }
+        // An error handler still finds what the variable held.
+        self.code_assembler.emit_load_constant(RAX_REGISTER, 0);
+        self.emit_release_check(target_slot, RAX_REGISTER);
+        self.code_assembler
+            .emit_store_tag(find_tag_field(self.slot_base, target_slot), NULL_TAG);
+        let assembler = &mut self.code_assembler;
+        if is_taken {
+            assembler.place_label(done_label);
+        } else {
+            assembler.emit_jump(done_label);
+            assembler.end_cold_code();
+            assembler.place_label(done_label);
+        }
+    }
+
+    /// `$name = source`, a variable used with `&`.
+    fn emit_write_shared(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        (block_index, line_number): (usize, u32),
+        variable_slot: u32,
+        source_operand: ValueOperand,
+    ) {
+        let variable_field = find_cell_field(self.slot_base, variable_slot);
+        let done_label = self.code_assembler.create_label();
+        let source_slot = match source_operand {
+            ValueOperand::SlotValue(source_slot) => Some(source_slot),
+            _ => None,
+        };
+        if let Some(source_slot) = source_slot {
+            // Over a value that is no string or array, another that is
+            // none: copied here.
+            let tag_field = find_tag_field(self.slot_base, variable_slot);
+            let source_field = find_cell_field(self.slot_base, source_slot);
+            let assembler = &mut self.code_assembler;
+            let general_label = assembler.create_label();
+            assembler.emit_compare_byte(tag_field, crate::native_layout::REFERENCE_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_load_memory(RDX_REGISTER, variable_field);
+            assembler.emit_load_byte(RCX_REGISTER, find_tag_field(self.slot_base, source_slot));
+            assembler.emit_base_operation(
+                native_arrays::LOAD_WORD,
+                RAX_REGISTER,
+                RDX_REGISTER,
+                HELD_TAG_PLACE,
+            );
+            assembler.emit_compare_constant(RAX_REGISTER, i32::from(FLOAT_TAG));
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            // No value is a warning's; it goes the long way too.
+            assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RCX_REGISTER);
+            assembler.emit_add_constant(RAX_REGISTER, 1, true);
+            assembler.emit_compare_constant(RAX_REGISTER, i32::from(FLOAT_TAG) - 1);
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            assembler.emit_load_memory(RAX_REGISTER, source_field);
+            assembler.emit_base_operation(
+                native_arrays::STORE_WORD,
+                RAX_REGISTER,
+                RDX_REGISTER,
+                HELD_VALUE_PLACE,
+            );
+            assembler.emit_base_operation(
+                native_arrays::STORE_WORD,
+                RCX_REGISTER,
+                RDX_REGISTER,
+                HELD_TAG_PLACE,
+            );
+            assembler.begin_cold_code();
+            assembler.place_label(general_label);
+        }
+        self.emit_operand_address(
+            bytecode_program,
+            RSI_REGISTER,
+            source_operand,
+            block_index,
+            line_number,
+        );
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_effective(RDI_REGISTER, variable_field);
+        assembler.emit_call_address(NPHP_WRITE_SHARED_ADDRESS);
+        if source_slot.is_some() {
+            assembler.emit_jump(done_label);
+            assembler.end_cold_code();
+        }
+        assembler.place_label(done_label);
     }
 
     /// Calls a routine of the runtime's piece for names, which the program
@@ -9783,7 +10228,7 @@ impl NativeCompiler<'_> {
             let assembler = &mut self.code_assembler;
             let call_label = assembler.create_label();
             const _: () =
-                assert!(UNSET_TAG == 0 && crate::native_layout::FIRST_OTHER_TAG == ARRAY_TAG + 1);
+                assert!(UNSET_TAG == 0 && crate::native_layout::REFERENCE_TAG == ARRAY_TAG + 1);
             assembler.emit_compare_byte_zero(tag_field);
             assembler.emit_jump_if(EQUAL_CONDITION, call_label);
             assembler.emit_compare_byte(tag_field, ARRAY_TAG);
@@ -12469,6 +12914,15 @@ impl NativeCompiler<'_> {
                 .is_whole()
     }
 
+    /// Whether a slot surely holds a number, whole or not, when the
+    /// instruction being written starts.
+    pub(crate) fn is_surely_number(&self, slot_index: u32) -> bool {
+        self.instruction_index.is_some()
+            && self
+                .find_operand_fact(ValueOperand::SlotValue(slot_index))
+                .is_number()
+    }
+
     /// Whether a slot of the block being written never holds a string:
     /// writing it lets go of nothing.
     fn is_text_free(&self, slot_index: u32) -> bool {
@@ -13062,7 +13516,14 @@ impl NativeCompiler<'_> {
         let function_name = self.script_program.function_items[inline_call.function_index as usize]
             .function_name
             .clone();
-        let caller_part = self.site_part_items[self.block_file_items[block_index]].clone();
+        // The file of the call: that of the body it is copied with, if any.
+        let own_site = std::mem::replace(&mut self.inline_site, inline_call.outer_site);
+        let caller_part = self.site_part_items[self.find_place_file(block_index)].clone();
+        self.inline_site = own_site;
+        let outer_offset = match inline_call.outer_site {
+            0 => None,
+            outer_site => Some(self.add_inline_record(block_index, outer_site)),
+        };
         // (kind, value, whether the value is an offset in the constant
         // data, made an address).
         let null_constant = ScriptConstant::NullValue;
@@ -13101,6 +13562,12 @@ impl NativeCompiler<'_> {
             .as_ref()
             .map_or(0, |user_call| user_call.value_items.len() as u64 + 1);
         self.add_constant(&user_count.to_le_bytes());
+        match outer_offset {
+            Some(outer_offset) => self.add_constant_link(outer_offset),
+            None => {
+                self.add_constant(&0u64.to_le_bytes());
+            }
+        }
         for (parameter_kind, parameter_value, is_linked) in parameter_items {
             self.add_constant(&parameter_kind.to_le_bytes());
             if is_linked {
@@ -13983,11 +14450,60 @@ pub(crate) fn list_read_slots(
         | CodeInstruction::SilenceStart { .. }
         | CodeInstruction::LoadPlacePath { .. }
         | CodeInstruction::RefuseReference { .. }
+        | CodeInstruction::RefuseArgument { .. }
+        | CodeInstruction::RefuseUnbuilt { .. }
         | CodeInstruction::ListArguments { .. }
         | CodeInstruction::CountArguments { .. } => (None, None, None),
         // The array a `foreach` goes over, and the place it is at.
-        CodeInstruction::WalkNext { list_slot, .. } => {
+        CodeInstruction::WalkNext { list_slot, .. }
+        | CodeInstruction::EndSharedWalk { list_slot } => {
             (Some(list_slot), list_slot.checked_add(1), None)
+        }
+        CodeInstruction::StartSharedWalk {
+            list_slot,
+            walked_slot,
+        } => (Some(list_slot), list_slot.checked_add(1), Some(walked_slot)),
+        CodeInstruction::StartPlainWalk {
+            list_slot,
+            walked_slot,
+            read_slots,
+            ..
+        } => {
+            let mut slot_items = vec![list_slot + 1, walked_slot];
+            slot_items.extend(
+                read_slots
+                    .into_iter()
+                    .filter(|&slot| slot != NO_RESULT_SLOT),
+            );
+            return slot_items;
+        }
+        CodeInstruction::TurnPlainWalk {
+            list_slot,
+            walked_slot,
+            value_slot,
+            plain_slot,
+            ..
+        } => {
+            return vec![
+                list_slot,
+                list_slot + 1,
+                walked_slot,
+                value_slot,
+                plain_slot,
+            ];
+        }
+        CodeInstruction::WalkShared {
+            list_slot,
+            walked_slot,
+            value_slot,
+            key_slot,
+            ..
+        } => {
+            let mut slot_items = vec![list_slot, list_slot + 1, value_slot, walked_slot];
+            if key_slot != NO_RESULT_SLOT {
+                slot_items.push(key_slot);
+            }
+            return slot_items;
         }
         CodeInstruction::EchoValue {
             echo_operand: source_operand,
@@ -14158,8 +14674,40 @@ pub(crate) fn list_read_slots(
             global_slot,
             source_operand,
         } => (find_slot(source_operand), Some(global_slot), None),
+        CodeInstruction::WriteShared {
+            variable_slot,
+            source_operand,
+        } => (find_slot(source_operand), Some(variable_slot), None),
+        CodeInstruction::ReadShared { variable_slot, .. } => (Some(variable_slot), None, None),
+        CodeInstruction::ShareSlot {
+            target_slot,
+            source_slot,
+        } => (Some(target_slot), Some(source_slot), None),
+        CodeInstruction::BindResult {
+            target_slot,
+            source_slot,
+            ..
+        } => (
+            Some(source_slot),
+            Some(target_slot).filter(|&target_slot| target_slot != NO_RESULT_SLOT),
+            None,
+        ),
+        CodeInstruction::ShareSpread {
+            array_slot,
+            source_slot,
+            ..
+        } => (
+            Some(array_slot).filter(|&array_slot| array_slot != NO_RESULT_SLOT),
+            Some(source_slot).filter(|&source_slot| source_slot != NO_RESULT_SLOT),
+            None,
+        ),
         CodeInstruction::ReadGlobal { global_slot, .. }
-        | CodeInstruction::UnsetGlobal { global_slot } => (Some(global_slot), None, None),
+        | CodeInstruction::UnsetGlobal { global_slot }
+        | CodeInstruction::FillGlobal { global_slot } => (Some(global_slot), None, None),
+        CodeInstruction::ShareGlobal {
+            target_slot,
+            global_slot,
+        } => (Some(target_slot), Some(global_slot), None),
         CodeInstruction::ListGlobals { .. } => (None, None, None),
         CodeInstruction::UnsetSlot { variable_slot, .. }
         | CodeInstruction::StepSlot { variable_slot, .. }
@@ -14281,6 +14829,13 @@ fn emit_unset_frame(assembler: &mut CodeAssembler, frame_size: u32) {
 fn find_cell_field(slot_base: u32, slot_index: u32) -> u32 {
     slot_base + CELL_SIZE * slot_index
 }
+
+/// Where the value of a reference, and its type, are in the block that a
+/// variable's cell points to.
+const HELD_VALUE_PLACE: u8 = crate::reference_blocks::HELD_VALUE_OFFSET as u8;
+/// Where the type of the next element is, from an element.
+const NEXT_TAG_PLACE: u8 = (CELL_SIZE + CELL_TAG_OFFSET) as u8;
+const HELD_TAG_PLACE: u8 = HELD_VALUE_PLACE + CELL_TAG_OFFSET as u8;
 
 /// Where a slot's type byte is.
 fn find_tag_field(slot_base: u32, slot_index: u32) -> u32 {

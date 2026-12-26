@@ -39,6 +39,11 @@ pub const HANDLER_ANSWER_MASK: u64 = 3;
 /// `false`, so it is only printed.
 pub const DECLINED_LEVEL_FLAG: i64 = 1 << 40;
 
+/// The level of an entry that is no message, but what the operation that
+/// gave the ones before it gives: its cell's address, then the value, a
+/// cell. It is put there once they are shown.
+pub const LATE_VALUE_FLAG: i64 = 1 << 41;
+
 /// The routine that calls the handler (`error_level`, the bytes and the
 /// length of the entry the runtime kept, the record of the error's
 /// place, the frame there), in the piece of the runtime that made the

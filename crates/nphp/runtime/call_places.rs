@@ -11,8 +11,9 @@
 //! - a call copied into its caller: the call's line (4), the length of
 //!   the function's name (4), how many parameters (4), the length of the
 //!   caller's file's path (4), one more than how many values
-//!   `call_user_func` gave when it made the call (8, 0 for none:
-//!   [`INLINE_HEADER_SIZE`] bytes in all), for each parameter where its
+//!   `call_user_func` gave when it made the call (8, 0 for none), the
+//!   address of the record of the copied call whose body makes this one
+//!   (8, 0 for none: [`INLINE_HEADER_SIZE`] bytes in all), for each parameter where its
 //!   value is (16: a kind, then a value; see [`read_parameter_view`]),
 //!   then the name's bytes and the path's, and what the frame of
 //!   `call_user_func` shows: its function's name, then for each value its
@@ -43,7 +44,7 @@ use crate::value_rules::{
 };
 
 /// The bytes of a copied call's record before its parameters.
-pub const INLINE_HEADER_SIZE: usize = 24;
+pub const INLINE_HEADER_SIZE: usize = 32;
 
 /// Marks the start and the end of a path below the site's root in a text
 /// nphp wrote when it compiled.

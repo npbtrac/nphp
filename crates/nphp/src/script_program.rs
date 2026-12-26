@@ -8,6 +8,7 @@
 //! variables of the file that includes it), or a function's.
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -525,6 +526,8 @@ pub struct ScriptProgram {
     /// functions (`eval`), so a call to a function no file declares is
     /// a call by its name, which finds such a function.
     pub uses_eval: bool,
+    /// Whether a call is given a new element of an array: `add($list[])`.
+    pub gives_new_elements: bool,
     /// For code that arrives while the script runs: the variables of the
     /// scope that runs it which the code can read or change, by slot;
     /// `None` for all of them (it finds variables by name).
@@ -533,6 +536,19 @@ pub struct ScriptProgram {
     /// `$GLOBALS['name']` names in the script, by the index
     /// [`ScriptExpression::GlobalName`] gives.
     pub global_slot_items: Vec<u32>,
+    /// Whether the files it includes have to be the ones that were read:
+    /// with `&`, `global` or `static`, one that changed since stops the
+    /// run (interpreter mode).
+    pub keeps_files: bool,
+    /// Whether the program has a `global` or a `static` variable.
+    pub links_variables: bool,
+    /// The script's own variables that share a reference with one of a
+    /// function, by slot: `global` made it.
+    pub linked_global_slots: Vec<u32>,
+    /// How many slots after the script's variables its `static` variables
+    /// have.
+    pub static_count: usize,
+    pub static_start_items: Vec<StaticStart>,
     /// Whether the program has `$GLOBALS`: a call to one of its functions
     /// may then read or change the script's own variables.
     pub uses_globals: bool,
@@ -626,6 +642,11 @@ pub struct FunctionBody {
     /// The line of `...$rest`, when the variable after its parameters is
     /// that: the list of the values past them.
     pub rest_line: Option<u32>,
+    /// Whether that is `&...$rest`.
+    pub is_rest_reference: bool,
+    /// Whether it is `function &name()`: what it gives is always a
+    /// reference.
+    pub gives_reference: bool,
 }
 
 impl FunctionBody {
@@ -637,6 +658,15 @@ impl FunctionBody {
             .iter()
             .filter(|function_parameter| function_parameter.default_value.is_none())
             .count()
+    }
+
+    /// Whether a call gives it a variable, not its value (`&$name`).
+    pub fn has_references(&self) -> bool {
+        self.is_rest_reference
+            || self
+                .parameter_items
+                .iter()
+                .any(|function_parameter| function_parameter.is_reference)
     }
 
     /// Whether it says the type of a parameter, or of what it returns.
@@ -687,9 +717,57 @@ pub struct FunctionParameter {
     pub default_value: Option<ScriptExpression>,
     /// The types its value may have; `None` when it says none.
     pub declared_type: Option<TypeSet>,
+    /// Whether it is `&$name`: the variable a call gives it, not its value.
+    pub is_reference: bool,
     /// Its line in the declaration (its type's, when it has one), where PHP
     /// names what goes wrong with it.
     pub line_number: u32,
+}
+
+/// What nphp says of a [`FoundArgument::is_unbuilt`], or (`is_call`) of a
+/// function of PHP's that calls another, itself found by a name.
+pub const fn find_unbuilt_text(is_call: bool) -> &'static str {
+    if is_call {
+        "nphp can't call a function that calls another by a name worked out while the script runs, \
+         in a script with a parameter by reference (\"&\"), yet"
+    } else {
+        "nphp can't give a variable by its name, or an element of what a call gives, to a \
+         parameter by reference (\"&\") yet"
+    }
+}
+
+/// PHP's error for a value that is no variable given to a parameter
+/// `&$name`.
+pub fn describe_shared_argument(
+    script_program: &ScriptProgram,
+    function_index: usize,
+    parameter_index: usize,
+) -> String {
+    let script_function = &script_program.function_items[function_index];
+    let parameter_name = script_function
+        .function_body
+        .as_ref()
+        .and_then(|function_body| function_body.list_parameter_names().nth(parameter_index));
+    format!(
+        "{}(): Argument #{}{} could not be passed by reference",
+        script_function.function_name,
+        parameter_index + 1,
+        // PHP has no name for one of `&...$rest`.
+        parameter_name
+            .map(|parameter_name| format!(" (${parameter_name})"))
+            .unwrap_or_default()
+    )
+}
+
+impl FunctionParameter {
+    /// Whether its type is checked on a copy of its value: it is by
+    /// reference, and some value is not of the type.
+    pub fn is_checked_apart(&self) -> bool {
+        self.is_reference
+            && self
+                .declared_type
+                .is_some_and(|type_set| !type_set.has_types(TypeSet::MIXED_TYPE))
+    }
 }
 
 /// One file of the program, as one scope includes it: a file included
@@ -943,7 +1021,8 @@ impl UnsetScope {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(nphp_runtime), derive(PartialEq))]
 pub enum ScriptStatement {
     /// Text outside the tags.
     PrintText(Vec<u8>),
@@ -1040,6 +1119,119 @@ pub enum ScriptStatement {
         return_value: Option<ScriptExpression>,
         line_number: u32,
     },
+    /// `global $name;` or `static $name = <value>;` (`linked_variables.rs`).
+    LinkVariable(LinkedBox),
+}
+
+#[cfg(not(nphp_runtime))]
+type LinkedBox = Box<LinkedVariable>;
+/// Code that arrives while the script runs has none.
+#[cfg(nphp_runtime)]
+type LinkedBox = LinkedVariable;
+
+/// None, so that the program's runtime is built without what links one.
+#[cfg(nphp_runtime)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedPlace {}
+
+/// What a variable of a scope is linked with, in the script's own frame.
+#[cfg(not(nphp_runtime))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedPlace {
+    /// The script's variable of that name, by its place in
+    /// [`ScriptProgram::global_slot_items`].
+    GlobalVariable(usize),
+    /// The slot of that number after the script's variables, which keeps
+    /// what a `static` variable has. One whose first value is worked out
+    /// when its declaration first runs has the slot after it too, which
+    /// says whether that happened.
+    StaticVariable(usize),
+}
+
+/// One variable of a `global` or `static` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkedVariable {
+    pub variable_slot: usize,
+    pub linked_place: LinkedPlace,
+    /// The value a `static` variable starts with; none for a `global`, and
+    /// for one that has it from the start ([`StaticStart`]).
+    pub initial_value: Option<ScriptExpression>,
+    /// The variable, when the declaration makes it and the linked one
+    /// share a reference; none when each use is one of the linked slot, or
+    /// the variable is the script's own.
+    pub shared_target: Option<AssignTarget>,
+}
+
+/// What a `static` variable has when the file `file_index` starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticStart {
+    pub file_index: usize,
+    /// Its slot, as [`LinkedPlace::StaticVariable`] has it.
+    pub static_index: usize,
+    /// The value written for it; none when it is worked out later.
+    pub start_value: Option<ScriptExpression>,
+    /// Whether it is one of a file's own code, which is new each time the
+    /// file runs.
+    pub is_fresh: bool,
+}
+
+#[cfg(not(nphp_runtime))]
+impl ScriptStatement {
+    /// The lists of statements inside it, in the order they are written:
+    /// they are not there until [`Self::give_inner_lists`] has them back.
+    pub fn take_inner_lists(&mut self) -> Vec<Vec<ScriptStatement>> {
+        self.list_inner_lists()
+            .into_iter()
+            .map(core::mem::take)
+            .collect()
+    }
+
+    pub fn give_inner_lists(&mut self, inner_lists: Vec<Vec<ScriptStatement>>) {
+        for (own_list, inner_list) in self.list_inner_lists().into_iter().zip(inner_lists) {
+            *own_list = inner_list;
+        }
+    }
+
+    fn list_inner_lists(&mut self) -> Vec<&mut Vec<ScriptStatement>> {
+        match self {
+            ScriptStatement::IfBranch {
+                branch_items,
+                else_list,
+            } => branch_items
+                .iter_mut()
+                .map(|condition_branch| &mut condition_branch.body_list)
+                .chain([else_list])
+                .collect(),
+            ScriptStatement::WhileLoop { body_list, .. }
+            | ScriptStatement::DoLoop { body_list, .. }
+            | ScriptStatement::ForLoop { body_list, .. }
+            | ScriptStatement::WalkArray { body_list, .. } => vec![body_list],
+            ScriptStatement::SwitchBranch { case_items, .. } => case_items
+                .iter_mut()
+                .map(|switch_case| &mut switch_case.body_list)
+                .collect(),
+            ScriptStatement::PrintText(_)
+            | ScriptStatement::EchoValue { .. }
+            | ScriptStatement::UnsetVariable { .. }
+            | ScriptStatement::EvaluateExpression(_)
+            | ScriptStatement::LeaveLoop { .. }
+            | ScriptStatement::ContinueLoop { .. }
+            | ScriptStatement::DeclareFunction { .. }
+            | ScriptStatement::PlaceLabel(_)
+            | ScriptStatement::JumpToLabel { .. }
+            | ScriptStatement::ReturnValue { .. }
+            | ScriptStatement::LinkVariable(_) => Vec::new(),
+        }
+    }
+}
+
+/// The program's runtime compares prepared code only, whose statements are
+/// thrown away: two lists that have some are not the same.
+#[cfg(nphp_runtime)]
+impl PartialEq for ScriptStatement {
+    fn eq(&self, _: &ScriptStatement) -> bool {
+        false
+    }
 }
 
 /// A value written in the script.
@@ -1120,6 +1312,41 @@ pub enum AssignTarget {
     ElementList {
         pattern_items: Vec<Option<PatternElement>>,
     },
+    /// `&$name` or `&$list[...]`, only as what a `foreach` gives its value
+    /// to and in a [`AssignTarget::ElementList`]: it becomes the element
+    /// itself.
+    SharedTarget(Box<AssignTarget>),
+}
+
+impl ScriptExpression {
+    /// Whether it gives a reference, not a value: `&$name` in an array.
+    pub fn is_shared_element(&self) -> bool {
+        matches!(
+            self,
+            ScriptExpression::ShareVariable { .. } | ScriptExpression::ShareElement { .. }
+        ) || matches!(self, ScriptExpression::SharedCall(shared_call)
+            if shared_call.shared_use != SharedUse::ReadValue)
+    }
+}
+
+impl AssignTarget {
+    /// Whether it takes an element itself, not its value: `&$name`, or a
+    /// list with one in it.
+    pub fn has_shared_target(&self) -> bool {
+        match self {
+            AssignTarget::SharedTarget(_) => true,
+            AssignTarget::ElementList { pattern_items } => has_shared_pattern(pattern_items),
+            _ => false,
+        }
+    }
+}
+
+/// [`AssignTarget::has_shared_target`] of a list.
+pub fn has_shared_pattern(pattern_items: &[Option<PatternElement>]) -> bool {
+    pattern_items
+        .iter()
+        .flatten()
+        .any(|pattern_element| pattern_element.element_target.has_shared_target())
 }
 
 /// `<key> => <target>` or `<target>` in a list that takes an array apart.
@@ -1147,7 +1374,8 @@ pub enum CombineOperator {
     JoinText,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
+#[cfg_attr(not(nphp_runtime), derive(PartialEq))]
 pub enum ScriptExpression {
     ConstantValue(ScriptConstant),
     /// `[<value>, <key> => <value>]` or `array(...)`.
@@ -1218,6 +1446,8 @@ pub enum ScriptExpression {
     CallByName {
         name_value: Box<ScriptExpression>,
         argument_items: Vec<ScriptExpression>,
+        /// The line each value ends on, when one is not on the call's.
+        argument_lines: Box<[u32]>,
         find_kind: FindKind,
         /// Whether it is a call of one of nphp's own functions as any
         /// other's, `min(1, 2)`
@@ -1298,6 +1528,57 @@ pub enum ScriptExpression {
         assign_target: AssignTarget,
         assigned_value: Box<ScriptExpression>,
     },
+    /// `$name = &$other`: both have one value from now on, which is the
+    /// expression's.
+    AssignReference {
+        assign_target: AssignTarget,
+        source_target: AssignTarget,
+        line_number: u32,
+    },
+    /// The name of a variable that is a slot of the script's own frame for
+    /// the whole function, as `global` and `static` make it: only where
+    /// [`ScriptExpression::SharedName`] can be.
+    LinkedName {
+        linked_place: LinkedPlace,
+    },
+    /// The name of a variable of the scope that is used with `&`, by its
+    /// slot: only as the name of a [`ScriptExpression::VariableByName`] or
+    /// an [`AssignTarget::NamedVariable`], which every use of such a
+    /// variable becomes (`shared_variables.rs`).
+    SharedName {
+        variable_slot: usize,
+    },
+    /// `&$list[...]` in an array, as what a list with `&` or a `foreach` by
+    /// reference takes apart, or given to a parameter `&$name`: the
+    /// element's reference.
+    ShareElement {
+        element_target: AssignTarget,
+        /// `$list[]` given to a function, which nothing has said takes it
+        /// by reference yet.
+        is_argument: bool,
+    },
+    /// The variable a `foreach` by reference goes over: it needs no
+    /// reference for that where nothing unsets it.
+    WalkVariable {
+        variable_slot: usize,
+    },
+    /// A variable given to a parameter `&$name`: the two have one value from
+    /// then on. Also where [`Self::ShareElement`] is.
+    ShareVariable {
+        variable_slot: usize,
+    },
+    /// Any other value given to the parameter `&$name` with this index of
+    /// this function: PHP's notice when a call gives it, its error when
+    /// not.
+    ShareResult {
+        shared_value: Box<ScriptExpression>,
+        function_index: usize,
+        parameter_index: usize,
+        line_number: u32,
+    },
+    /// A value of a call that finds its function while the script runs,
+    /// where one it may find has a parameter `&$name`.
+    ShareFound(Box<FoundArgument>),
     /// `<checked> ?? <other>`: the first value, or, when it is `null` or a
     /// variable with no value (no warning), the other one, worked out only
     /// then.
@@ -1436,11 +1717,37 @@ pub enum ScriptExpression {
         /// exist as its call does.
         written_name: Option<Box<str>>,
         argument_items: Vec<ScriptExpression>,
+        /// The line each value ends on, when one is not on the call's.
+        argument_lines: Box<[u32]>,
         /// The line of the call's start, where PHP names a failed call.
         line_number: u32,
     },
     /// A call that gives its last values by name: `name(1, size: 2)`.
     NamedCall(Box<NamedCall>),
+    /// A call with the values of an array, which may call a function with
+    /// parameters by reference.
+    SpreadCall(Box<SpreadCall>),
+    /// What a call gives, where it may be a reference.
+    SharedCall(Box<SharedCall>),
+    /// `$name = &call()`: a reference becomes the variable's, any other
+    /// value goes to it, with a notice.
+    AssignShared(Box<AssignShared>),
+}
+
+/// Of prepared code, the default values of parameters are left: here only
+/// constants are ever the same. Any other two make the runtime prepare the
+/// code again, in place of using what it kept.
+#[cfg(nphp_runtime)]
+impl PartialEq for ScriptExpression {
+    fn eq(&self, other_expression: &ScriptExpression) -> bool {
+        match (self, other_expression) {
+            (
+                ScriptExpression::ConstantValue(left_constant),
+                ScriptExpression::ConstantValue(right_constant),
+            ) => left_constant == right_constant,
+            _ => false,
+        }
+    }
 }
 
 /// A call whose last values each name their parameter.
@@ -1452,6 +1759,109 @@ pub struct NamedCall {
     pub call_expression: ScriptExpression,
     /// The names of its last values, in order.
     pub name_items: Vec<ArgumentName>,
+}
+
+/// A call that may give a reference, or, for [`SharedUse::GivenReference`],
+/// any other value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharedCall {
+    pub call_expression: ScriptExpression,
+    pub shared_use: SharedUse,
+    pub line_number: u32,
+}
+
+/// What is done with what a call gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedUse {
+    /// Its value is read.
+    ReadValue,
+    /// Its reference is taken, if it is one.
+    TakenReference,
+    /// `$name = &call()`.
+    AssignedReference,
+    /// `return` in a function that gives a reference.
+    GivenReference,
+}
+
+impl SharedUse {
+    /// PHP's notice for what is no reference.
+    pub fn find_notice(self) -> Option<&'static str> {
+        match self {
+            SharedUse::ReadValue | SharedUse::TakenReference => None,
+            SharedUse::AssignedReference => Some("Only variables should be assigned by reference"),
+            SharedUse::GivenReference => {
+                Some("Only variable references should be returned by reference")
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignShared {
+    pub assign_target: AssignTarget,
+    /// A [`ScriptExpression::SharedCall`].
+    pub source_value: ScriptExpression,
+    pub line_number: u32,
+}
+
+/// `name(...$values)` or `call_user_func_array`, with the functions that
+/// take some of its values by reference.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpreadCall {
+    pub call_expression: ScriptExpression,
+    /// What each of the functions takes so: its index, and the bytes
+    /// [`crate::reference_blocks::SpreadSharing`] reads.
+    pub sharing_items: Vec<(usize, Vec<u8>)>,
+    /// Whether the call may be one of another function.
+    pub is_found: bool,
+}
+
+/// A value for a function a call finds while the script runs.
+#[derive(Debug, PartialEq)]
+pub struct FoundArgument {
+    pub argument_value: ScriptExpression,
+    /// The functions that take it by reference.
+    pub sharing_items: Vec<SharingFunction>,
+    /// Whether it is a variable nphp can't give by reference yet: one
+    /// found by its name, or an element of what a call gives. The script
+    /// stops when the call finds one of those functions.
+    pub is_unbuilt: bool,
+    pub line_number: u32,
+}
+
+impl Clone for FoundArgument {
+    /// Its own code, which few scripts run: the copy of an expression is
+    /// four times as long with this one's in it.
+    #[cold]
+    #[inline(never)]
+    fn clone(&self) -> FoundArgument {
+        FoundArgument {
+            argument_value: self.argument_value.clone(),
+            sharing_items: self.sharing_items.clone(),
+            is_unbuilt: self.is_unbuilt,
+            line_number: self.line_number,
+        }
+    }
+}
+
+impl FoundArgument {
+    /// Whether `call_user_func` gives it.
+    pub fn is_user_call(&self) -> bool {
+        self.sharing_items
+            .iter()
+            .any(|sharing_function| sharing_function.user_warning.is_some())
+    }
+}
+
+/// A function with a parameter `&$name` a call may find.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SharingFunction {
+    pub function_index: usize,
+    /// The parameter the value is for.
+    pub parameter_index: usize,
+    /// PHP's warning when `call_user_func` calls it, which always gives
+    /// values.
+    pub user_warning: Option<String>,
 }
 
 /// The name of a value of a call: `size` in `name(size: 2)`.
@@ -1470,6 +1880,8 @@ impl ScriptExpression {
         match self {
             ScriptExpression::CallFunction { .. }
             | ScriptExpression::NamedCall(_)
+            | ScriptExpression::SpreadCall(_)
+            | ScriptExpression::SharedCall(_)
             | ScriptExpression::CheckFunction { .. }
             | ScriptExpression::ReadArgument { .. }
             | ScriptExpression::RandomNumber { .. }
@@ -1486,7 +1898,8 @@ impl ScriptExpression {
             {
                 !matches!(
                     (name_bytes.as_slice(), argument_items.as_slice()),
-                    (b"count" | b"sizeof", [_])
+                    (b"count" | b"sizeof" | b"dechex", [_])
+                        | (b"min" | b"max", [_, _])
                         | (b"defined", [ScriptExpression::ConstantValue(_)])
                 )
             }

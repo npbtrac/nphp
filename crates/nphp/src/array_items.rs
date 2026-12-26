@@ -9,8 +9,10 @@ use crate::array_blocks::{
     fill_table_index, find_block_size,
 };
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
+use crate::reference_blocks::ReferenceValue;
 use crate::script_value::{ScriptValue, TextValue, release_block_bytes, reserve_block_bytes};
 use crate::value_rules::{NumberValue, find_text_key};
+use crate::walk_records::WalkRecord;
 
 pub type ItemValue = ScriptValue;
 /// A string as the interpreter has it, whose block a longer key uses.
@@ -40,6 +42,10 @@ thread_local! {
     /// blocks' addresses: 0 for one not made yet.
     static BYTE_TEXTS: [core::cell::Cell<u64>; 256] =
         const { [const { core::cell::Cell::new(0) }; 256] };
+    /// The loops by reference that run (`walk_records.rs`): the last one
+    /// started.
+    static WALK_RECORD: core::cell::Cell<*mut WalkRecord> =
+        const { core::cell::Cell::new(core::ptr::null_mut()) };
     /// The last key a large table was found not to have.
     static LAST_MISS: [core::cell::Cell<u64>; 4] = const { [const { core::cell::Cell::new(0) }; 4] };
     /// The value the array being made takes the place of, for one call
@@ -76,6 +82,15 @@ pub fn call_with_spare(
         slot_cells[target_index] = spare_item;
     }
     given_value
+}
+
+/// The last loop by reference started of those that run; null for none.
+pub fn read_walk_record() -> *mut WalkRecord {
+    WALK_RECORD.with(core::cell::Cell::get)
+}
+
+pub fn write_walk_record(walk_record: *mut WalkRecord) {
+    WALK_RECORD.with(|kept_record| kept_record.set(walk_record));
 }
 
 /// What is kept of the short keys read last, at a place.
@@ -188,13 +203,53 @@ impl ScriptValue {
         matches!(self, ScriptValue::TextString(text_value) if text_value.release_shared())
     }
 
-    /// Whether it is a string or an array.
+    /// Whether it is a string, an array or a reference: what is counted.
     #[inline(always)]
     pub fn is_block(&self) -> bool {
         matches!(
             self,
-            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_)
+            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) | ScriptValue::SharedValue(_)
         )
+    }
+
+    #[inline(always)]
+    pub fn is_reference(&self) -> bool {
+        matches!(self, ScriptValue::SharedValue(_))
+    }
+
+    /// Whether it is a whole number or a float.
+    #[inline(always)]
+    pub fn is_number(&self) -> bool {
+        matches!(
+            self,
+            ScriptValue::IntegerNumber(_) | ScriptValue::FloatNumber(_)
+        )
+    }
+
+    /// The value as an array's element, which it is in this program.
+    #[inline(always)]
+    pub fn find_item_mut(&mut self) -> Option<&mut ItemValue> {
+        Some(self)
+    }
+
+    #[inline(always)]
+    pub fn view_reference(&self) -> Option<&ReferenceValue> {
+        match self {
+            ScriptValue::SharedValue(shared_value) => Some(shared_value),
+            _ => None,
+        }
+    }
+
+    /// The reference it is; the value itself when it is none.
+    pub fn take_reference(self) -> Result<ReferenceValue, ScriptValue> {
+        match self {
+            ScriptValue::SharedValue(shared_value) => Ok(shared_value),
+            other_value => Err(other_value),
+        }
+    }
+
+    pub fn create_shared(shared_value: ReferenceValue) -> ScriptValue {
+        ScriptValue::SharedValue(shared_value)
     }
 
     /// Its whole number, when it is one.
@@ -309,19 +364,6 @@ impl ScriptValue {
             NumberValue::IntegerNumber(integer_value) => ScriptValue::IntegerNumber(integer_value),
             NumberValue::FloatNumber(float_value) => ScriptValue::FloatNumber(float_value),
         }
-    }
-
-    /// Takes another value's place; a whole number over another at once.
-    #[inline(always)]
-    pub fn write_over(&mut self, new_value: ScriptValue) {
-        if let (ScriptValue::IntegerNumber(held_number), ScriptValue::IntegerNumber(new_number)) =
-            (&mut *self, &new_value)
-        {
-            *held_number = *new_number;
-            return;
-        }
-        let old_value = core::mem::replace(self, new_value);
-        drop(old_value);
     }
 
     /// A string of the mode.
@@ -452,6 +494,14 @@ pub fn take_item(item_value: ItemValue) -> Option<ScriptValue> {
 #[inline(always)]
 pub fn read_item(item_value: &ItemValue) -> Option<ScriptValue> {
     Some(item_value.clone())
+}
+
+/// Puts a copy of an array's element in a slot; `false`, with nothing
+/// done, past a memory limit.
+#[inline(always)]
+pub fn put_item(slot_cell: &mut ScriptValue, item_value: &ItemValue) -> bool {
+    slot_cell.put_copy(item_value);
+    true
 }
 
 /// The key a string of the interpreter's is.

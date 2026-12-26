@@ -294,11 +294,16 @@ pub fn add_named_item(
     name_bytes: &[u8],
     item_value: ItemValue,
 ) -> Result<(), ArrayFailure> {
+    let is_reference = item_value.is_reference();
     result_array.set_item(
         ArrayKey::TextKey(name_bytes),
         || create_text_key(name_bytes),
         item_value,
-    )
+    )?;
+    if is_reference {
+        result_array.mark_references();
+    }
+    Ok(())
 }
 
 /// What `extract` does with a name, by the number of its flag (`EXTR_*`).

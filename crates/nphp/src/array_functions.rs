@@ -206,7 +206,9 @@ fn run_array_function<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
             match find_end_place(array_view, is_first) {
                 None => ItemValue::NULL_VALUE,
                 Some(place_index) if is_key => create_key_item(array_view, place_index)?,
-                Some(place_index) => array_view.read_place_items()[place_index].clone(),
+                Some(place_index) => array_view.read_place_items()[place_index]
+                    .see_through()
+                    .clone(),
             }
         }
         IS_LIST_FUNCTION => ItemValue::create_boolean(has_list_keys(reader.find_array(0)?)),
@@ -274,7 +276,7 @@ pub fn find_next_match(
                 .iter()
                 .position(|item_value| match item_value.view_integer() {
                     Some(item_number) => item_number == needle_number,
-                    None => !is_exact && is_same_loosely(item_value, needle_view),
+                    None => is_same_other(item_value, needle_view, is_exact),
                 })
         }
         // A string that can't be a number is only the same bytes.
@@ -282,27 +284,29 @@ pub fn find_next_match(
             .iter()
             .position(|item_value| match item_value.view_text() {
                 Some(item_bytes) => is_same_bytes(item_bytes, needle_bytes),
-                None => !is_exact && is_same_loosely(item_value, needle_view),
+                None => is_same_other(item_value, needle_view, is_exact),
             }),
-        _ if is_exact => later_items.iter().position(|item_value| {
-            !item_value.is_unset() && is_identical(item_value.view_value(), needle_view)
-        }),
         _ => later_items
             .iter()
-            .position(|item_value| is_same_loosely(item_value, needle_view)),
+            .position(|item_value| is_same_other(item_value, needle_view, is_exact)),
     }
     .map(|item_index| first_place + item_index)
 }
 
-/// Whether a place has an element that is `==` the value.
+/// Whether a place has an element, of any type or a reference, that is
+/// `===` the value, or `==` it.
 #[inline(never)]
-fn is_same_loosely(item_value: &ItemValue, needle_view: ValueView<'_>) -> bool {
+fn is_same_other(item_value: &ItemValue, needle_view: ValueView<'_>, is_exact: bool) -> bool {
     !item_value.is_unset()
-        && compare_values(
-            ComparisonOperator::IsEqual,
-            needle_view,
-            item_value.view_value(),
-        )
+        && if is_exact {
+            is_identical(item_value.view_value(), needle_view)
+        } else {
+            compare_values(
+                ComparisonOperator::IsEqual,
+                needle_view,
+                item_value.view_value(),
+            )
+        }
 }
 
 /// The place of the first element, or of the last one.
@@ -390,9 +394,20 @@ fn list_values(array_view: ArrayView<'_>) -> GivenItem {
     {
         return Ok(ItemValue::create_array(array_view.share_array()));
     }
-    collect_places(array_view, element_count, |_, item_value| {
-        Ok(Some(item_value.clone()))
-    })
+    let value_item = collect_places(array_view, element_count, |_, item_value| {
+        Ok(Some(item_value.copy_item()))
+    })?;
+    if !array_view.has_references() {
+        return Ok(value_item);
+    }
+    // An element that is a reference stays one, as in a copy of the array.
+    value_item
+        .take_array()
+        .map(|mut value_list| {
+            value_list.note_references();
+            ItemValue::create_array(value_list)
+        })
+        .map_err(|_| fail_memory())
 }
 
 /// A list of what `give_value` gives for each element, in their order,
@@ -607,7 +622,7 @@ fn collect_column<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
     };
     // A row's value: the row itself with no column.
     let find_value = |row_value: &'value ItemValue| match (column_key, row_value.view_value()) {
-        (None, _) => Some(row_value),
+        (None, _) => Some(row_value.see_through()),
         (Some(column_key), ValueView::ArrayItems(row_view)) => row_view.find_item(column_key),
         _ => None,
     };

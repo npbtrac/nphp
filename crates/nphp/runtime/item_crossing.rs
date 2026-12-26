@@ -23,6 +23,7 @@ pub fn create_item(script_value: ScriptValue) -> Option<ItemValue> {
             return Some(unsafe { ItemValue::take_cell(item_text.into_cell()) });
         }
         ScriptValue::ArrayItems(array_value) => return Some(ItemValue::create_array(array_value)),
+        ScriptValue::SharedValue(shared_value) => return Some(ItemValue::create_shared(shared_value)),
     };
     // Safety: a cell with no block.
     Some(unsafe {
@@ -42,10 +43,23 @@ pub fn take_item(item_value: ItemValue) -> Option<ScriptValue> {
     }
 }
 
+/// Puts an array's value in a slot of the interpreter's; `false`, with
+/// nothing done, past a memory limit.
+pub fn put_item(slot_cell: &mut ScriptValue, item_value: &ItemValue) -> bool {
+    let Some(new_value) = read_item(item_value) else {
+        return false;
+    };
+    slot_cell.write_over(new_value);
+    true
+}
+
 /// An array's value as the interpreter's own; `None` past a memory limit.
 pub fn read_item(item_value: &ItemValue) -> Option<ScriptValue> {
     if item_value.is_unset() {
         return Some(ScriptValue::NoValue);
+    }
+    if let Some(shared_value) = item_value.view_reference() {
+        return Some(ScriptValue::SharedValue(shared_value.clone()));
     }
     Some(match item_value.view_value() {
         ValueView::NullValue => ScriptValue::NullValue,

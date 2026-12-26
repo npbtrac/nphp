@@ -1124,14 +1124,6 @@ fn take_apart_with_warnings() {
 #[test]
 fn refuse_other_walks() {
     for (line_index, (script_line, expected_error)) in [
-        (
-            "foreach ([1] as &$item_value) { }",
-            "not supported: foreach by reference",
-        ),
-        (
-            "foreach ([[1]] as [&$item_value]) { }",
-            "not supported: taking an array apart by reference",
-        ),
         ("foreach ([1] as $this) { }", "Cannot re-assign $this"),
         (
             "foreach ([1] as give_name()) { }",

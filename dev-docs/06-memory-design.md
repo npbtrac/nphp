@@ -351,6 +351,17 @@ shares it, so a write through one array is seen in the other: PHP's
 behaviour. A reference used by one place only is taken apart where the
 array is copied, also as PHP does.
 
+A bit of the array's form says that it may hold references. The quick
+ways to an element compare the form first, so an array with none pays
+nothing for it.
+
+A `foreach` by reference keeps a record of 40 bytes while it runs
+(`walk_records.rs`): the array, the place it goes to next and the last
+element it made a reference. Where an array's elements are moved (a key
+taken out, more room), the records of the loops over it are told. The
+loop moves its one reference on from element to element when nothing else
+has it: a loop over a million elements makes one block, not a million.
+
 ## An object (epic 22)
 
 A block: the header (8 bytes), its class (8), its number (4,

@@ -20,13 +20,18 @@ use crate::array_functions::takes_count;
 use crate::array_items::ItemValue;
 use crate::array_paths::{PathAction, cast_to_array};
 use crate::extension_registry::FunctionIndex;
-use crate::php_messages::{E_NOTICE, NoticeList};
+use crate::php_messages::{E_NOTICE, E_WARNING, NoticeList};
+use crate::reference_blocks::SpreadSharing;
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
-    ArgumentName, ArrayElement, AssignTarget, CombineOperator, FixedKind, FunctionBody,
-    FunctionParameter, IncludeKind, LogicOperator, MatchArm, NameMap, NamedCall, PatternElement,
-    ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement,
+    ArgumentName, ArrayElement, AssignShared, AssignTarget, CombineOperator, FixedKind,
+    FoundArgument, FunctionBody, FunctionParameter, IncludeKind, LinkedPlace, LinkedVariable,
+    LogicOperator, MatchArm, NameMap, NamedCall, PatternElement, ScriptConstant, ScriptExpression,
+    ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement, SharedCall, SharedUse, StaticStart,
     SwitchCase, TemplatePart, UnsetScope,
+};
+use crate::shared_variables::{
+    SharedScope, SharedSlotMap, list_given_slots, list_shared_variables, mark_shared_variables,
 };
 use crate::value_rules::{
     ARRAY_CALL_FUNCTION, ArithmeticOperator, COUNT_ARGUMENTS_FUNCTION, COUNT_FUNCTION, CastKind,
@@ -35,14 +40,15 @@ use crate::value_rules::{
     INI_SET_FUNCTION, IS_LIST_FUNCTION, KEY_EXISTS_FUNCTION, KeyUse, LAST_KEY_FUNCTION,
     LAST_VALUE_FUNCTION, LIST_ARGUMENTS_FUNCTION, MERSENNE_RAND_FUNCTION, NAMED_KEY_FUNCTION,
     NAMED_SEARCH_FUNCTION, NumberValue, OWN_FUNCTION_ITEMS, OffsetReadKind, PICK_KEYS_FUNCTION,
-    PRODUCT_FUNCTION, ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION, SEARCH_FUNCTION,
-    SIZE_FUNCTION, SPREAD_ARRAY_CALL, SPREAD_CALL, SUM_FUNCTION, ScopeUse, StepDirection,
-    TIME_LIMIT_FUNCTION, TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION,
-    ValueBuffer, ValueView, cast_value, check_own_count, combine_text_bytes, compare_values,
-    compute_arithmetic, find_array_key, find_given_name, find_named_number, find_own_default,
-    find_own_name, find_own_place, format_value, is_array_function, is_integer_range,
-    is_number_function, is_text_operation, measure_text_operation, parse_numeric_text,
-    reads_values_late, test_condition,
+    PRODUCT_FUNCTION, ParameterPlace, PointerUse, READ_ARGUMENT_FUNCTION,
+    REGISTER_SHUTDOWN_FUNCTION, SEARCH_FUNCTION, SET_HANDLER_FUNCTION, SIZE_FUNCTION,
+    SPREAD_ARRAY_CALL, SPREAD_CALL, SUM_FUNCTION, ScopeUse, StepDirection, TIME_LIMIT_FUNCTION,
+    TextNumber, UNSET_KEY_FUNCTION, UNSET_SEARCH_FUNCTION, USER_CALL_FUNCTION, ValueBuffer,
+    ValueView, cast_value, check_own_count, combine_text_bytes, compare_values, compute_arithmetic,
+    find_array_key, find_given_name, find_named_number, find_own_default, find_own_name,
+    find_own_place, format_value, is_array_function, is_integer_range, is_number_function,
+    is_text_operation, measure_text_operation, parse_numeric_text, reads_values_late,
+    test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use crate::value_types::{StrictRule, TypeSet};
@@ -276,9 +282,14 @@ fn find_global_name(name_operand: ValueOperand) -> Option<usize> {
     }
 }
 
+/// The frame of an include whose file has to be the one that was read
+/// ([`ScriptProgram::keeps_files`]).
+pub const NO_CHANGED_FRAME: u32 = u32::MAX;
+
 /// Where an include whose file may be read again is
 /// ([`CodeInstruction::IncludeFile`]): its name as written (a constant of
-/// the program), its frame, its file and its line.
+/// the program), its frame ([`NO_CHANGED_FRAME`] when another file stops
+/// the run), its file and its line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckedPlace {
     pub name_index: u32,
@@ -639,6 +650,17 @@ pub enum CodeInstruction {
     RefuseReference {
         pointer_use: PointerUse,
     },
+    /// `name(<value>)` of a value that is no variable, for a parameter
+    /// `&$name`: PHP's error.
+    RefuseArgument {
+        function_index: u32,
+        parameter_index: u32,
+    },
+    /// The same of a variable nphp can't give so yet, or (`is_call`) of a
+    /// function that calls another.
+    RefuseUnbuilt {
+        is_call: bool,
+    },
     /// The start of a `foreach` over `source`: the array, or `[]` with
     /// PHP's warning for any other value, goes into `list_slot`, and the
     /// first place to look at into the slot after it.
@@ -711,6 +733,103 @@ pub enum CodeInstruction {
     /// `unset($GLOBALS['name'])`.
     UnsetGlobal {
         global_slot: u32,
+    },
+    /// `global $name`, of a variable that is the script's own for the whole
+    /// function: `null` when it has no value.
+    FillGlobal {
+        global_slot: u32,
+    },
+    /// `global $name` or `static $name`: [`Self::ShareSlot`], with the
+    /// source in the script's own frame.
+    ShareGlobal {
+        target_slot: u32,
+        global_slot: u32,
+    },
+    /// `target = $name`, a variable of the frame used with `&`, which may
+    /// have a reference: as [`Self::ReadByName`].
+    ReadShared {
+        target_slot: u32,
+        variable_slot: u32,
+        frame_index: u32,
+        is_quiet: bool,
+        is_taken: bool,
+    },
+    /// `$name = source`, a variable used with `&`: its reference's value
+    /// changes, when it has one.
+    WriteShared {
+        variable_slot: u32,
+        source_operand: ValueOperand,
+    },
+    /// The start of a `foreach` by reference: over the array of the
+    /// variable in `walked_slot`, or, when that is `list_slot`, of the
+    /// variable whose reference is there, or a value with no variable. The
+    /// slot after `list_slot` is the loop's record (`walk_records.rs`).
+    StartSharedWalk {
+        list_slot: u32,
+        walked_slot: u32,
+    },
+    /// The next turn of a `foreach` by reference: as [`Self::WalkNext`],
+    /// but `value_slot` becomes the element itself.
+    WalkShared {
+        list_slot: u32,
+        walked_slot: u32,
+        value_slot: u32,
+        key_slot: u32,
+        target_index: u32,
+    },
+    /// Before the turns of a `foreach` by reference that only calculate
+    /// with numbers, which change the elements where they are and need no
+    /// reference: `plain_slot` gets the first element. On to
+    /// `target_index`, the [`Self::WalkShared`], when it is no number, or
+    /// one of the slots the turns read has none.
+    StartPlainWalk {
+        list_slot: u32,
+        walked_slot: u32,
+        plain_slot: u32,
+        read_slots: [u32; MAX_PLAIN_READS],
+        target_index: u32,
+    },
+    /// The end of such a turn: `plain_slot` goes to its element, and gets
+    /// the next one, whose turn starts at `target_index`. When that is no
+    /// number, or there is none, the element of this turn becomes the
+    /// reference `value_slot` has, and the [`Self::WalkShared`] after this
+    /// goes on.
+    TurnPlainWalk {
+        list_slot: u32,
+        walked_slot: u32,
+        value_slot: u32,
+        plain_slot: u32,
+        target_index: u32,
+    },
+    /// The end of a `foreach` by reference, by any way out of it.
+    EndSharedWalk {
+        list_slot: u32,
+    },
+    /// Before `...$name` is read, with `source_slot` (or
+    /// [`NO_RESULT_SLOT`]): the variable's elements that the call takes by
+    /// reference become references; the call's values before them are in
+    /// `array_slot`, if any. Before the call, with none: the array of its
+    /// values in `array_slot` gets them as the function takes them.
+    /// `text_index`: what [`crate::reference_blocks::SpreadSharing`] reads.
+    ShareSpread {
+        array_slot: u32,
+        source_slot: u32,
+        text_index: u32,
+    },
+    /// What a call gave, in `source_slot`: a reference becomes that of
+    /// `target_slot`, any other value goes to that variable; with
+    /// [`NO_RESULT_SLOT`] for it, it stays where it is. Any other value
+    /// gives the notice, when `text_index` says one.
+    BindResult {
+        target_slot: u32,
+        source_slot: u32,
+        text_index: Option<u32>,
+    },
+    /// `$target = &$source`: the source's value becomes that of a
+    /// reference (`null` when it has none), which both have from now on.
+    ShareSlot {
+        target_slot: u32,
+        source_slot: u32,
     },
     /// `target = $GLOBALS`: a new array of the script's own variables.
     ListGlobals {
@@ -893,6 +1012,8 @@ pub enum CodeInstruction {
         target_slot: u32,
         frame_index: u32,
         first_position: u32,
+        /// `&...$rest`: references stay so.
+        keeps_references: bool,
     },
     /// `target = func_get_arg(<position>)`, in a frame of the layout
     /// `frame_index`; stops the script outside a function, or for a
@@ -915,6 +1036,7 @@ impl CodeInstruction {
             | CodeInstruction::CheckType { source_operand, .. }
             | CodeInstruction::NotValue { source_operand, .. }
             | CodeInstruction::WriteGlobal { source_operand, .. }
+            | CodeInstruction::WriteShared { source_operand, .. }
             | CodeInstruction::SetPlace { source_operand, .. }
             | CodeInstruction::SpreadArray { source_operand, .. }
             | CodeInstruction::StartWalk { source_operand, .. }
@@ -995,6 +1117,7 @@ impl CodeInstruction {
             | CodeInstruction::IncludePath { target_slot, .. }
             | CodeInstruction::ReadByName { target_slot, .. }
             | CodeInstruction::ReadGlobal { target_slot, .. }
+            | CodeInstruction::ReadShared { target_slot, .. }
             | CodeInstruction::ListGlobals { target_slot }
             | CodeInstruction::UseScope { target_slot, .. }
             | CodeInstruction::CallFound { target_slot, .. }
@@ -1065,6 +1188,9 @@ pub struct InlineSite {
     /// The call of `call_user_func` that makes this one, when it gives
     /// values by name: a trace shows it too.
     pub user_call: Option<Box<UserCall>>,
+    /// The copied call whose body makes this one, by its index plus 1; 0
+    /// for none.
+    pub outer_site: u32,
 }
 
 /// A call of `call_user_func` that names its function in the script and
@@ -1222,6 +1348,25 @@ pub struct BytecodeProgram {
 }
 
 impl BytecodeProgram {
+    /// Whether one of its steps makes a reference (`&`): an element of an
+    /// array can be one only then.
+    #[allow(dead_code)]
+    pub(crate) fn makes_references(&self) -> bool {
+        self.block_items.iter().any(|code_block| {
+            code_block.instruction_items.iter().any(|instruction| {
+                matches!(
+                    instruction,
+                    CodeInstruction::ShareSlot { .. }
+                        | CodeInstruction::ShareGlobal { .. }
+                        | CodeInstruction::ShareSpread { .. }
+                        | CodeInstruction::BindResult { .. }
+                        | CodeInstruction::StartSharedWalk { .. }
+                ) || matches!(instruction, CodeInstruction::ChangePath { path_action, .. }
+                    if path_action.is_sharing())
+            })
+        })
+    }
+
     /// Whether it is `other_program` but for the steps of its blocks.
     pub(crate) fn is_same_beside_steps(&self, other_program: &BytecodeProgram) -> bool {
         self.block_items.len() == other_program.block_items.len()
@@ -1307,8 +1452,11 @@ impl BytecodeProgram {
 /// Turns `script_program` into instructions. The statements of its files
 /// go as they are read, so that both are never there whole.
 pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
+    let mut shared_slot_map = list_shared_variables(script_program);
     let variable_count = script_program.variable_names.count_names() as u32;
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
+    block_compiler.static_start = variable_count;
+    block_compiler.outside_end = variable_count + script_program.static_count as u32;
     block_compiler.unset_scope = script_program.unset_scope.clone();
     block_compiler.strict_file_items = script_program
         .file_items
@@ -1316,13 +1464,20 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         .map(|script_file| script_file.is_strict)
         .collect();
     block_compiler.uses_eval = script_program.uses_eval;
-    block_compiler.changes_outside =
-        script_program.uses_globals || script_program.uses_eval || script_program.is_arriving_code;
+    block_compiler.keeps_files = script_program.keeps_files;
+    block_compiler.changes_outside = script_program.uses_eval
+        || script_program.is_arriving_code
+        || script_program.uses_globals && script_program.finds_variables_by_name;
     block_compiler.known_types.is_watching = script_program
         .function_items
         .iter()
         .filter_map(|script_function| script_function.function_body.as_ref())
         .any(FunctionBody::has_types);
+    block_compiler.has_references = script_program
+        .function_items
+        .iter()
+        .filter_map(|script_function| script_function.function_body.as_ref())
+        .any(FunctionBody::has_references);
     let mut looked_items = list_looked_bodies(script_program);
     block_compiler.call_target_items = script_program
         .function_items
@@ -1383,12 +1538,43 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         })
         .collect();
     block_compiler.global_slot_items = script_program.global_slot_items.clone();
+    if let Some(shared_scope) = shared_slot_map.find_scope(None) {
+        block_compiler.shared_global_slots = script_program
+            .global_slot_items
+            .iter()
+            .copied()
+            .filter(|&global_slot| shared_scope.may_share(global_slot as usize))
+            .collect();
+    }
     block_compiler.named_read_slots = script_program.changes_named_items.then(Vec::new);
     // The bodies are not the script's frame, though they have its index.
     block_compiler.is_arriving_code = true;
-    block_compiler.inline_body_items = find_inline_bodies(script_program, &mut block_compiler);
+    block_compiler.inline_body_items =
+        find_inline_bodies(script_program, &mut shared_slot_map, &mut block_compiler);
+    for (scope_function, shared_scope) in shared_slot_map.list_scopes() {
+        let copies_calls = shared_scope.settle_calls(|function_index, argument_count| {
+            block_compiler.copies_sharing_call(function_index, argument_count)
+        });
+        // A copy changes the variables where they are.
+        if copies_calls {
+            let unset_scope = match *scope_function {
+                Some(function_index) => script_program.function_items[function_index as usize]
+                    .function_body
+                    .as_mut()
+                    .map(|function_body| &mut function_body.unset_scope),
+                None => Some(&mut script_program.unset_scope),
+            };
+            if let Some(unset_scope) = unset_scope {
+                unset_scope.changes_in_place = true;
+            }
+        }
+    }
+    mark_shared_variables(script_program, &shared_slot_map);
+    block_compiler.shared_slot_map = shared_slot_map;
+    block_compiler.named_read_slots = script_program.changes_named_items.then(Vec::new);
     block_compiler.is_arriving_code = script_program.is_arriving_code;
-    block_compiler.slot_count = variable_count;
+    block_compiler.slot_count = block_compiler.outside_end;
+    block_compiler.static_start_items = core::mem::take(&mut script_program.static_start_items);
     block_compiler.variable_count = variable_count;
     block_compiler.unset_scope = script_program.unset_scope.clone();
     block_compiler.written_names =
@@ -1403,9 +1589,9 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         0,
         &mut file_block_items,
     );
-    let name_store_slot = script_program
-        .finds_variables_by_name
-        .then(|| block_compiler.allocate_temporary());
+    let name_store_slot = (script_program.finds_variables_by_name
+        || !block_compiler.shared_global_slots.is_empty())
+    .then(|| block_compiler.allocate_temporary());
     let mut frame_items = vec![FrameLayout {
         variable_count,
         slot_count: block_compiler.slot_count,
@@ -1489,10 +1675,29 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         )
     };
     let reaches_globals = script_program.uses_globals
+        || script_program.static_count != 0
         || block_items
             .iter()
             .filter(|code_block| code_block.frame_index != 0)
             .any(|code_block| code_block.instruction_items.iter().any(is_arriving));
+    #[cfg(not(nphp_runtime))]
+    if std::env::var("DS").is_ok() {
+        for (block_index, code_block) in block_items.iter().enumerate() {
+            eprintln!("== block {block_index} frame {}", code_block.frame_index);
+            for (i, code_instruction) in code_block.instruction_items.iter().enumerate() {
+                eprintln!("{i} {code_instruction:?}");
+            }
+        }
+    }
+    #[cfg(not(nphp_runtime))]
+    if std::env::var("DS").is_ok() {
+        for (block_index, code_block) in block_items.iter().enumerate() {
+            eprintln!("== block {block_index} frame {}", code_block.frame_index);
+            for (i, code_instruction) in code_block.instruction_items.iter().enumerate() {
+                eprintln!("{i} {code_instruction:?}");
+            }
+        }
+    }
     BytecodeProgram {
         reaches_globals,
         outside_slot_items,
@@ -1511,6 +1716,36 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         may_limit_time: block_compiler.may_limit_time || script_program.uses_eval,
         #[cfg(not(nphp_runtime))]
         extension_needs: block_compiler.extension_needs,
+    }
+}
+
+/// A step on a variable found by its name, on the variable of the frame in
+/// `variable_slot`, which is used with `&`. `unset` ends its use of the
+/// reference: the others keep it.
+fn create_shared_step(code_instruction: CodeInstruction, variable_slot: u32) -> CodeInstruction {
+    match code_instruction {
+        CodeInstruction::ReadByName {
+            target_slot,
+            frame_index,
+            is_quiet,
+            is_taken,
+            ..
+        } => CodeInstruction::ReadShared {
+            target_slot,
+            variable_slot,
+            frame_index,
+            is_quiet,
+            is_taken,
+        },
+        CodeInstruction::WriteByName { source_operand, .. } => CodeInstruction::WriteShared {
+            variable_slot,
+            source_operand,
+        },
+        CodeInstruction::UnsetByName { .. } => CodeInstruction::UnsetSlot {
+            variable_slot,
+            keeps_room: false,
+        },
+        other_instruction => other_instruction,
     }
 }
 
@@ -1540,7 +1775,7 @@ fn find_outside_slots(
         return None;
     }
     let mut outside_slots = Vec::new();
-    if !script_program.uses_globals {
+    if !script_program.uses_globals && script_program.static_count == 0 {
         return Some(outside_slots);
     }
     for code_instruction in block_items
@@ -1551,6 +1786,8 @@ fn find_outside_slots(
         match *code_instruction {
             CodeInstruction::WriteGlobal { global_slot, .. }
             | CodeInstruction::UnsetGlobal { global_slot }
+            | CodeInstruction::FillGlobal { global_slot }
+            | CodeInstruction::ShareGlobal { global_slot, .. }
             | CodeInstruction::ReadGlobal {
                 global_slot,
                 is_taken: true,
@@ -1639,8 +1876,20 @@ fn add_few_blocks(
         }) else {
             continue;
         };
+        let temporary_end = frame_layout
+            .name_store_slot
+            .or(frame_layout.argument_list_slot)
+            .unwrap_or(frame_layout.slot_count);
         frame_layout.name_store_slot = None;
-        block_compiler.slot_count = frame_layout.slot_count;
+        // Its checks of parameters by reference use the last temporary
+        // values of the function's own block, before what its frame keeps of
+        // the call. There are as many at least: that block has those checks.
+        let checked_count = function_body
+            .parameter_items
+            .iter()
+            .filter(|function_parameter| function_parameter.is_checked_apart())
+            .count() as u32;
+        block_compiler.slot_count = temporary_end - checked_count;
         block_compiler.variable_count = frame_layout.variable_count;
         block_compiler.current_file_index = function_body.file_index;
         block_compiler.current_frame_index = frame_items.len() as u32;
@@ -1796,7 +2045,7 @@ struct CheckedType {
 
 /// The variable, or the element of one, a value is read from, as what a
 /// function that takes it by reference changes; `None` for any other value.
-fn find_changed_target(script_expression: &ScriptExpression) -> Option<AssignTarget> {
+pub fn find_changed_target(script_expression: &ScriptExpression) -> Option<AssignTarget> {
     let mut key_items = Vec::new();
     let mut offset_line = 0;
     let mut current_value = script_expression;
@@ -1871,6 +2120,17 @@ impl CompiledValue {
     }
 }
 
+/// A variable a step names in another way than by a slot of its own.
+#[derive(Debug, Clone, Copy)]
+enum KnownPlace {
+    /// One of the script's own, by its slot there (`$GLOBALS['name']`).
+    ScriptGlobal(u32),
+    /// One that has a value, and may have a reference (`global`, `static`).
+    LinkedVariable(u32),
+    /// One of the frame's that is used with `&`.
+    OwnShared(u32),
+}
+
 struct BlockCompiler {
     text_items: Vec<Vec<u8>>,
     constant_items: Vec<ScriptConstant>,
@@ -1923,6 +2183,8 @@ struct BlockCompiler {
     /// own, copies that variable, and the variable's slot
     /// ([`Self::find_given_slot`]).
     given_variable: Option<(usize, u32)>,
+    /// Where a call's value goes that nothing reads.
+    unused_slot: Option<u32>,
     /// [`BytecodeProgram::may_limit_time`], so far.
     may_limit_time: bool,
     #[cfg(not(nphp_runtime))]
@@ -1944,21 +2206,37 @@ struct BlockCompiler {
     /// wait to be made strings: the temporary value each will be in, and
     /// the value it is made from ([`BlockCompiler::compile_steady_name`]).
     waiting_name_items: Vec<(u32, ValueOperand)>,
+    /// The reads of variables used with `&` that wait for the step that
+    /// uses them ([`BlockCompiler::compile_late`]), each with the temporary
+    /// value it is for.
+    late_read_items: Vec<(u32, CodeInstruction, InstructionPlace)>,
     /// Which variables of the scope being compiled can lose their values.
     unset_scope: UnsetScope,
     /// The names of the variables of the scope whose code is compiled,
     /// each with its slot; `None` for code that arrived, whose scope has
     /// more than its own.
     written_names: Option<Rc<ScopeNames>>,
+    /// The variables used with `&`, in every scope.
+    shared_slot_map: SharedSlotMap,
     /// The names of the script's own variables that `$GLOBALS[<name>]`
     /// gives, by the index their operand has ([`GLOBAL_NAME_BASE`]), and
     /// the slot of one written in the script.
-    global_name_items: Vec<(CompiledValue, Option<u32>)>,
+    global_name_items: Vec<(CompiledValue, Option<KnownPlace>)>,
     /// [`ScriptProgram::global_slot_items`].
     global_slot_items: Vec<u32>,
-    /// Whether code of another scope may change the variables of the frame
-    /// 0: by `$GLOBALS`, or in code that arrives.
+    /// Those of them that are used with `&`, or may be.
+    shared_global_slots: Vec<u32>,
+    /// Whether code of another scope may change any variable of the frame
+    /// 0: by a name that is worked out, or in code that arrives. If not,
+    /// it changes only those of `global_slot_items` and `static` ones.
     changes_outside: bool,
+    /// [`ScriptProgram::keeps_files`].
+    keeps_files: bool,
+    /// The slots of the script's own frame that functions reach: from here
+    /// on are those of `static` variables, up to `outside_end`.
+    static_start: u32,
+    outside_end: u32,
+    static_start_items: Vec<StaticStart>,
     /// Whether the frame 0 isn't the script's own scope, for sure: it is
     /// that of whatever runs the code that arrived.
     is_arriving_code: bool,
@@ -1971,6 +2249,11 @@ struct BlockCompiler {
     /// Whether code that arrives while the script runs can call its
     /// functions.
     uses_eval: bool,
+    /// Whether some function has a parameter by reference.
+    has_references: bool,
+    /// What a call with `...` that is compiled next takes by reference
+    /// ([`SpreadCall`](crate::script_program::SpreadCall)).
+    spread_sharing: Option<(SharingTexts, bool)>,
     /// The function whose body is compiled, by index, and the type of what
     /// it returns; the body for calls to copy when the last is `true`.
     returned_check: Option<(u32, TypeSet, bool)>,
@@ -2067,6 +2350,220 @@ impl KnownTypes {
     }
 }
 
+/// How many slots the turns of a [`CodeInstruction::StartPlainWalk`] read
+/// at most, and how many instructions each has.
+pub const MAX_PLAIN_READS: usize = 5;
+#[cfg(not(nphp_runtime))]
+const MAX_PLAIN_LENGTH: usize = 32;
+
+/// What [`copy_plain_body`] makes of a loop's body.
+#[cfg(not(nphp_runtime))]
+struct PlainBody {
+    /// Each with the place in the body it comes from; a jump goes to the
+    /// place in this list.
+    instruction_items: Vec<(CodeInstruction, usize)>,
+    /// The variables that need a number first; [`NO_RESULT_SLOT`] for none.
+    read_slots: [u32; MAX_PLAIN_READS],
+}
+
+/// The body of a `foreach` by reference with its variable, the reference
+/// in `value_slot`, in `plain_slot` as any other variable: `None` for a body
+/// that does more than add, subtract, multiply, step, copy and compare
+/// numbers. With numbers to start with, nothing it does can give a warning
+/// or run other code, so nothing sees that the variable is no reference.
+/// Its jumps go forward, to its own instructions or its end.
+#[cfg(not(nphp_runtime))]
+#[cold]
+#[inline(never)]
+fn copy_plain_body(
+    body_items: &[CodeInstruction],
+    body_index: u32,
+    ([list_slot, walked_slot, value_slot, plain_slot], variable_count): ([u32; 4], u32),
+    is_float_constant: impl Fn(u32) -> bool,
+) -> Option<PlainBody> {
+    if body_items.is_empty() || body_items.len() > MAX_PLAIN_LENGTH {
+        return None;
+    }
+    let mut read_slots = [NO_RESULT_SLOT; MAX_PLAIN_READS];
+    let mut read_count = 0;
+    let mut instruction_items: Vec<(CodeInstruction, usize)> = Vec::new();
+    // Where each of the body's own comes in the copy, and its end.
+    let mut moved_items = Vec::with_capacity(body_items.len() + 1);
+    let is_target = |item_index: usize| {
+        body_items.iter().any(|&code_instruction| {
+            find_jump_target(code_instruction) == Some(body_index + item_index as u32)
+        })
+    };
+    for (item_index, &code_instruction) in body_items.iter().enumerate() {
+        moved_items.push(instruction_items.len() as u32);
+        let copied_instruction = match code_instruction {
+            CodeInstruction::ReadShared {
+                target_slot,
+                variable_slot,
+                is_taken: false,
+                ..
+            } if variable_slot == value_slot => CodeInstruction::CopyValue {
+                target_slot,
+                source_operand: ValueOperand::SlotValue(plain_slot),
+            },
+            CodeInstruction::WriteShared {
+                variable_slot,
+                source_operand,
+            } if variable_slot == value_slot => CodeInstruction::CopyValue {
+                target_slot: plain_slot,
+                source_operand,
+            },
+            CodeInstruction::ArithmeticValue {
+                arithmetic_operator:
+                    ArithmeticOperator::AddOperator
+                    | ArithmeticOperator::SubtractOperator
+                    | ArithmeticOperator::MultiplyOperator,
+                ..
+            }
+            | CodeInstruction::CopyValue { .. }
+            | CodeInstruction::StepSlot { .. }
+            | CodeInstruction::StepInto { .. }
+            | CodeInstruction::JumpTo { .. }
+            | CodeInstruction::JumpIfLess { .. }
+            | CodeInstruction::JumpIfCompare { .. } => code_instruction,
+            // The end of a temporary number has nothing to end.
+            CodeInstruction::UnsetSlot { variable_slot, .. } if variable_slot >= variable_count => {
+                continue;
+            }
+            _ => return None,
+        };
+        if let Some(target_index) = find_jump_target(copied_instruction)
+            && !(body_index + item_index as u32 + 1..=body_index + body_items.len() as u32)
+                .contains(&target_index)
+        {
+            return None;
+        }
+        // `$value += $step`: read, changed and written, as one.
+        if let CodeInstruction::CopyValue {
+            target_slot: written_slot,
+            source_operand: ValueOperand::SlotValue(sum_slot),
+        } = copied_instruction
+            && written_slot == plain_slot
+            && let [
+                ..,
+                (
+                    CodeInstruction::CopyValue {
+                        target_slot: copy_slot,
+                        source_operand: ValueOperand::SlotValue(copied_slot),
+                    },
+                    read_index,
+                ),
+                (
+                    CodeInstruction::ArithmeticValue {
+                        arithmetic_operator,
+                        target_slot,
+                        left_operand: ValueOperand::SlotValue(left_slot),
+                        right_operand,
+                    },
+                    change_index,
+                ),
+            ] = instruction_items[..]
+            && [copy_slot, target_slot, left_slot] == [sum_slot; 3]
+            && copied_slot == plain_slot
+            && right_operand != ValueOperand::SlotValue(sum_slot)
+            && matches!(
+                body_items.get(item_index + 1),
+                Some(&CodeInstruction::UnsetSlot { variable_slot, .. }) if variable_slot == sum_slot
+            )
+            && !(read_index + 1..=item_index + 1).any(is_target)
+        {
+            let joined_length = instruction_items.len() - 2;
+            instruction_items.truncate(joined_length);
+            instruction_items.push((
+                CodeInstruction::ArithmeticValue {
+                    arithmetic_operator,
+                    target_slot: plain_slot,
+                    left_operand: ValueOperand::SlotValue(plain_slot),
+                    right_operand,
+                },
+                change_index,
+            ));
+            continue;
+        }
+        instruction_items.push((copied_instruction, item_index));
+    }
+    moved_items.push(instruction_items.len() as u32);
+    for (copied_instruction, _) in &mut instruction_items {
+        for read_operand in list_plain_operands(*copied_instruction)
+            .into_iter()
+            .flatten()
+        {
+            match read_operand {
+                ValueOperand::ConstantValue(_) => {}
+                ValueOperand::ConstantItem(constant_index) if is_float_constant(constant_index) => {
+                }
+                ValueOperand::ConstantItem(_) => return None,
+                ValueOperand::SlotValue(read_slot) if read_slot == plain_slot => {}
+                // A temporary value is one the body made, of numbers.
+                ValueOperand::SlotValue(read_slot) if read_slot >= variable_count => {}
+                ValueOperand::SlotValue(read_slot) => {
+                    if read_slots[..read_count].contains(&read_slot) {
+                        continue;
+                    }
+                    *read_slots.get_mut(read_count)? = read_slot;
+                    read_count += 1;
+                }
+            }
+        }
+        let written_slots = [
+            find_written_slot(*copied_instruction),
+            match *copied_instruction {
+                CodeInstruction::StepSlot { variable_slot, .. }
+                | CodeInstruction::StepInto { variable_slot, .. } => Some(variable_slot),
+                _ => None,
+            },
+        ];
+        if written_slots.into_iter().flatten().any(|written_slot| {
+            [list_slot, list_slot + 1, walked_slot, value_slot].contains(&written_slot)
+        }) {
+            return None;
+        }
+        if let CodeInstruction::JumpTo { target_index }
+        | CodeInstruction::JumpIfLess { target_index, .. }
+        | CodeInstruction::JumpIfCompare { target_index, .. } = copied_instruction
+        {
+            *target_index = moved_items[(*target_index - body_index) as usize];
+        }
+    }
+    Some(PlainBody {
+        instruction_items,
+        read_slots,
+    })
+}
+
+/// The values an instruction of a [`PlainBody`] reads.
+#[cfg(not(nphp_runtime))]
+fn list_plain_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2] {
+    match code_instruction {
+        CodeInstruction::ArithmeticValue {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JumpIfLess {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JumpIfCompare {
+            left_operand,
+            right_operand,
+            ..
+        } => [Some(left_operand), Some(right_operand)],
+        CodeInstruction::CopyValue { source_operand, .. } => [Some(source_operand), None],
+        CodeInstruction::StepSlot { variable_slot, .. }
+        | CodeInstruction::StepInto { variable_slot, .. } => {
+            [Some(ValueOperand::SlotValue(variable_slot)), None]
+        }
+        _ => [None, None],
+    }
+}
+
 /// How far back the making of an array that is taken apart at once is
 /// looked for, in instructions.
 const MAX_BUILT_DISTANCE: usize = 32;
@@ -2143,6 +2640,17 @@ fn list_changed_slots(code_instruction: CodeInstruction) -> Option<[Option<u32>;
         CodeInstruction::ReadGlobal { .. }
         | CodeInstruction::WriteGlobal { .. }
         | CodeInstruction::UnsetGlobal { .. }
+        | CodeInstruction::FillGlobal { .. }
+        | CodeInstruction::ShareGlobal { .. }
+        | CodeInstruction::WriteShared { .. }
+        | CodeInstruction::ShareSlot { .. }
+        | CodeInstruction::ShareSpread { .. }
+        | CodeInstruction::BindResult { .. }
+        | CodeInstruction::StartSharedWalk { .. }
+        | CodeInstruction::WalkShared { .. }
+        | CodeInstruction::StartPlainWalk { .. }
+        | CodeInstruction::TurnPlainWalk { .. }
+        | CodeInstruction::EndSharedWalk { .. }
         | CodeInstruction::ListGlobals { .. }
         | CodeInstruction::UseScope { .. }
         | CodeInstruction::CompactSlot { .. } => None,
@@ -2291,6 +2799,18 @@ struct InlineBody {
     /// `$GLOBALS`: a variable the call passes may be that one, so each is
     /// copied when it is passed.
     changes_globals: bool,
+    /// Those variables, by slot; `None` when one is found by its name.
+    changed_slots: Option<Vec<u32>>,
+    /// The slot of the script's own frame that says whether the function's
+    /// `static` variables have the first values it works out: the body is
+    /// what comes after them, and a call before they are there is made.
+    first_value_slot: Option<u32>,
+    /// The parameters `&$name`, by index: the copy uses the variables the
+    /// call gives, with no reference.
+    shared_parameters: Vec<u32>,
+    /// Whether it gives an element of one of those itself
+    /// ([`trim_giving_body`]), by its last [`CodeInstruction::ChangePath`].
+    gives_element: bool,
 }
 
 /// `...$rest` or `func_get_args()` in a body that a call copies, which
@@ -2390,29 +2910,28 @@ fn find_listed_arguments(
 impl InlineBody {
     /// Whether each instruction is a `return` of the temporary value that
     /// the one before it writes, which no jump leads past.
-    fn list_given_values(&self) -> Vec<bool> {
-        let mut given_items: Vec<bool> = (0..self.instruction_items.len())
+    fn list_given_values(step_items: &[CopiedStep], temporary_start: u32) -> Vec<bool> {
+        let mut given_items: Vec<bool> = (0..step_items.len())
             .map(|body_index| {
                 let CodeInstruction::ReturnValue {
                     return_operand: ValueOperand::SlotValue(return_slot),
-                } = self.instruction_items[body_index]
+                } = step_items[body_index].0
                 else {
                     return false;
                 };
-                return_slot >= self.variable_count
+                return_slot >= temporary_start
                     && body_index
                         .checked_sub(1)
-                        .map(|before_index| self.instruction_items[before_index])
+                        .map(|before_index| step_items[before_index].0)
                         .is_some_and(|before_instruction| {
                             find_written_slot(before_instruction) == Some(return_slot)
                                 && change_target(before_instruction, return_slot).is_some()
                         })
             })
             .collect();
-        for target_index in self
-            .instruction_items
+        for target_index in step_items
             .iter()
-            .filter_map(|&code_instruction| find_jump_target(code_instruction))
+            .filter_map(|&(code_instruction, _)| find_jump_target(code_instruction))
         {
             if let Some(is_given) = given_items.get_mut(target_index as usize) {
                 *is_given = false;
@@ -2542,10 +3061,17 @@ struct LevelJumps {
     continue_jumps: Vec<usize>,
     /// The array a `foreach` goes over, which a way out of it lets go of.
     walked_slot: Option<u32>,
+    /// Whether that loop is one by reference
+    /// ([`CodeInstruction::WalkShared`]).
+    is_shared_walk: bool,
 }
 
 /// A `foreach` whose body is being compiled.
 struct ArrayWalk {
+    is_shared_walk: bool,
+    /// The slot that has the array of one by reference
+    /// ([`CodeInstruction::StartSharedWalk`]).
+    walked_slot: u32,
     list_slot: u32,
     value_slot: u32,
     key_slot: u32,
@@ -2649,6 +3175,7 @@ fn list_parameter_functions(
 /// The body a call copies, for each function by index.
 fn find_inline_bodies(
     script_program: &ScriptProgram,
+    #[cfg_attr(nphp_runtime, allow(unused_mut))] shared_slot_map: &mut SharedSlotMap,
     block_compiler: &mut BlockCompiler,
 ) -> Vec<Option<InlineBody>> {
     let may_change_in_place = script_program.unset_scope.may_change_in_place()
@@ -2664,271 +3191,576 @@ fn find_inline_bodies(
             looked_body_items[body_index as usize] = true;
         }
     }
-    script_program
-        .function_items
-        .iter()
+    #[cfg_attr(nphp_runtime, allow(unused_mut))]
+    let mut nesting_items = vec![false; script_program.function_items.len()];
+    #[cfg_attr(nphp_runtime, allow(unused_mut))]
+    let mut inline_body_items: Vec<Option<InlineBody>> = nesting_items
+        .iter_mut()
         .enumerate()
-        .map(|(function_index, script_function)| {
-            let function_body = script_function.function_body.as_ref()?;
-            let is_called = if script_function.is_on_from_start() {
-                script_function.is_called
-            } else {
-                function_body.file_index == 0 && looked_body_items[function_index]
-            };
-            if !is_called {
-                return None;
+        .map(|(function_index, is_nesting)| {
+            create_inline_body(
+                script_program,
+                (function_index, looked_body_items[function_index]),
+                shared_slot_map.find_scope(Some(function_index as u32)),
+                (may_change_in_place, is_nesting),
+                block_compiler,
+            )
+        })
+        .collect();
+    // Then those that call a function whose body is copied, with that body
+    // in theirs.
+    #[cfg(not(nphp_runtime))]
+    if nesting_items.contains(&true) && inline_body_items.iter().any(Option::is_some) {
+        block_compiler.inline_body_items = inline_body_items.clone();
+        for (function_index, is_nesting) in nesting_items.iter_mut().enumerate() {
+            if !*is_nesting {
+                continue;
             }
-            let variable_count = function_body.variable_names.count_names() as u32;
-            block_compiler.slot_count = variable_count;
-            block_compiler.variable_count = variable_count;
-            block_compiler.unset_scope = function_body.unset_scope.clone();
-            block_compiler.written_names = Some(Rc::clone(&function_body.variable_names));
-            // The body runs in its callers' scopes too.
-            block_compiler.unset_scope.changes_in_place = may_change_in_place;
-            block_compiler.compile_body((function_index as u32, function_body), true);
-            let code_block = block_compiler.take_block(0, 0);
-            let instruction_count = code_block.instruction_items.len();
-            let instruction_items = &code_block.instruction_items;
-            // A step on `$GLOBALS['name']` and the end of its temporary
-            // value are one step with the one they are for, where the
-            // copy runs in the script's own scope.
-            let global_count = instruction_items
-                .iter()
-                .filter(|code_instruction| {
-                    matches!(
-                        code_instruction,
-                        CodeInstruction::ReadGlobal { .. }
-                            | CodeInstruction::WriteGlobal { .. }
-                            | CodeInstruction::UnsetSlot { .. }
-                    )
-                })
-                .count();
-            if instruction_count - global_count > MAX_INLINE_SIZE
-                || instruction_count > 2 * MAX_INLINE_SIZE
-            {
-                return None;
-            }
-            let is_simple = |code_instruction: CodeInstruction| match code_instruction {
-                CodeInstruction::ReturnValue { .. } => true,
-                // An `isset` or `??` of a variable, which a copy could
-                // find set from an earlier turn, isn't copied.
-                CodeInstruction::JumpIfPresent { .. }
-                | CodeInstruction::JumpUnlessDeclared { .. }
-                | CodeInstruction::JumpUnlessArray { .. }
-                | CodeInstruction::WalkNext { .. } => false,
-                // Functions of the script it calls have the frame of its
-                // call in their stack traces, which a copy hasn't.
-                #[cfg(not(nphp_runtime))]
-                CodeInstruction::CallExtensionSlots { function_index, .. } => {
-                    !crate::extension_registry::find_entry(function_index)
-                        .function_facts
-                        .calls_script
-                }
-                // They ask for the variables of a frame, or for whether
-                // one has a value.
-                CodeInstruction::UseScope { .. } | CodeInstruction::CompactSlot { .. } => false,
-                // The script's own variables are the same ones wherever
-                // the copy runs.
-                CodeInstruction::ReadGlobal { .. } | CodeInstruction::WriteGlobal { .. } => true,
-                CodeInstruction::ReadByName { frame_index, .. }
-                | CodeInstruction::WriteByName { frame_index, .. } => frame_index == GLOBAL_FRAME,
-                // The end of a temporary value; a variable of the body may
-                // be the caller's own.
-                CodeInstruction::UnsetSlot { variable_slot, .. } => variable_slot >= variable_count,
-                _ if let Some(target_index) = find_jump_target(code_instruction) => {
-                    target_index as usize <= instruction_count
-                }
-                _ => {
-                    find_written_slot(code_instruction).is_some()
-                        || matches!(
-                            code_instruction,
-                            CodeInstruction::PrintText { .. }
-                                | CodeInstruction::EchoValue { .. }
-                                | CodeInstruction::StopReturn { .. }
-                                | CodeInstruction::PathKey { .. }
-                                | CodeInstruction::CountArguments { .. }
-                                | CodeInstruction::ListArguments { .. }
-                                | CodeInstruction::SetPlace { .. }
-                                | CodeInstruction::MoveValue { .. }
-                                | CodeInstruction::WriteOffset { .. }
-                                | CodeInstruction::ChangePath {
-                                    result_slot: NO_RESULT_SLOT,
-                                    ..
-                                }
-                        )
-                }
-            };
-            if !instruction_items
-                .iter()
-                .all(|&code_instruction| is_simple(code_instruction))
-            {
-                return None;
-            }
-            let set_variable_map = find_set_variables(
-                instruction_items,
-                (variable_count, function_body.parameter_items.len() as u32),
-                &function_body.unset_scope,
-            );
-            // Each variable read has a value whichever way the body went
-            // there: a copy finds a variable of an earlier turn set, where
-            // PHP warns of one with no value.
-            for (instruction_index, &code_instruction) in instruction_items.iter().enumerate() {
-                for read_slot in list_read_slots(code_instruction).into_iter().flatten() {
-                    if read_slot < variable_count
-                        && !set_variable_map.is_set_before(instruction_index, read_slot)
-                    {
-                        return None;
-                    }
-                }
-            }
-            let parameter_count = function_body.parameter_items.len();
-            let has_paths = instruction_items.iter().enumerate().any(
-                |(instruction_index, &code_instruction)| {
-                    find_jump_target(code_instruction).is_some()
-                        || (matches!(code_instruction, CodeInstruction::ReturnValue { .. })
-                            && instruction_index + 1 != instruction_count)
-                },
-            );
-            let mut written_parameter_items = vec![false; parameter_count];
-            let mut released_slots = Vec::new();
-            let mut copied_slots = Vec::new();
-            for &code_instruction in &code_block.instruction_items {
-                // An element, and a cast that gives the array itself, may
-                // be an array others hold too.
-                let shared_slot = match code_instruction {
-                    CodeInstruction::CopyValue {
-                        target_slot,
-                        source_operand: ValueOperand::SlotValue(_),
-                    }
-                    | CodeInstruction::ReadOffset { target_slot, .. }
-                    | CodeInstruction::ReadPath { target_slot, .. }
-                    | CodeInstruction::CallExtension { target_slot, .. }
-                    | CodeInstruction::CallArray { target_slot, .. }
-                    | CodeInstruction::CallExtensionSlots { target_slot, .. }
-                        if target_slot < variable_count =>
-                    {
-                        Some(target_slot)
-                    }
-                    CodeInstruction::CastValue {
-                        cast_kind: CastKind::ArrayItems,
-                        target_slot,
-                        ..
-                    } => Some(target_slot),
-                    _ => None,
-                };
-                if let Some(target_slot) = shared_slot
-                    && !copied_slots.contains(&target_slot)
-                {
-                    copied_slots.push(target_slot);
-                }
-                let (step_slot, result_slot) = match code_instruction {
-                    CodeInstruction::StepInto { variable_slot, .. } => (Some(variable_slot), None),
-                    CodeInstruction::WriteOffset {
-                        result_slot,
-                        container_slot,
-                        ..
-                    } => {
-                        if !released_slots.contains(&container_slot) {
-                            released_slots.push(container_slot);
-                        }
-                        (Some(container_slot), Some(result_slot))
-                    }
-                    CodeInstruction::ChangePath { container_slot, .. } => {
-                        if !released_slots.contains(&container_slot) {
-                            released_slots.push(container_slot);
-                        }
-                        (Some(container_slot), None)
-                    }
-                    CodeInstruction::MoveValue { target_slot, .. }
-                    | CodeInstruction::ReadGlobal { target_slot, .. }
-                    | CodeInstruction::ReadByName { target_slot, .. } => (Some(target_slot), None),
-                    _ => (None, None),
-                };
-                for written_slot in [find_written_slot(code_instruction), step_slot, result_slot]
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(written_item) =
-                        written_parameter_items.get_mut(written_slot as usize)
-                    {
-                        *written_item = true;
-                    }
-                }
-            }
-            // A temporary value the body lets go of itself needs no more.
-            if !has_paths {
-                released_slots.retain(|&released_slot| {
-                    released_slot < variable_count
-                        || !instruction_items.contains(&CodeInstruction::UnsetSlot {
-                            variable_slot: released_slot,
-                            keeps_room: false,
-                        })
+            let scope_key = Some(function_index as u32);
+            if let Some(shared_scope) = shared_slot_map.change_scope(scope_key) {
+                shared_scope.settle_calls(|called_index, argument_count| {
+                    block_compiler.copies_sharing_call(called_index, argument_count)
                 });
             }
-            // A list of the call's values: only one the copy reads from
-            // where the values are, in a body with one way through, that
-            // leaves the parameters in it as the call gave them.
-            let listed_arguments = find_listed_arguments(instruction_items).ok()?;
-            if let Some(listed_arguments) = listed_arguments
-                && (has_paths
-                    || written_parameter_items
-                        .iter()
-                        .skip(listed_arguments.first_position as usize)
-                        .any(|&is_written| is_written))
+            inline_body_items[function_index] = create_inline_body(
+                script_program,
+                (function_index, looked_body_items[function_index]),
+                shared_slot_map.find_scope(scope_key),
+                (may_change_in_place, is_nesting),
+                block_compiler,
+            );
+        }
+    }
+    inline_body_items
+}
+
+/// The body a call of one function copies. `is_looked_for`: a call looks
+/// for the function by its name. `is_nesting` says whether the bodies its
+/// own calls copy are known; if not, it is set when one of them may be
+/// what keeps this one from being copied.
+fn create_inline_body(
+    script_program: &ScriptProgram,
+    (function_index, is_looked_for): (usize, bool),
+    shared_scope: Option<&SharedScope>,
+    (may_change_in_place, is_nesting): (bool, &mut bool),
+    block_compiler: &mut BlockCompiler,
+) -> Option<InlineBody> {
+    let script_function = &script_program.function_items[function_index];
+    let function_body = script_function.function_body.as_ref()?;
+    // Its variables that are its caller's are changed where they
+    // are. Not one whose value has a type, which is checked apart,
+    // and no others used with `&`.
+    let parameter_items = &function_body.parameter_items;
+    let has_others = shared_scope
+        .is_some_and(|shared_scope| !shared_scope.is_only_shared(parameter_items, *is_nesting));
+    if function_body.is_rest_reference
+        || (function_body.gives_reference && !gives_returned_value(function_body))
+        || parameter_items.iter().any(|function_parameter| {
+            function_parameter.is_reference && function_parameter.declared_type.is_some()
+        })
+    {
+        return None;
+    }
+    if has_others {
+        *is_nesting = true;
+        return None;
+    }
+    let shared_parameters: Vec<u32> = (0..)
+        .zip(parameter_items)
+        .filter(|(_, function_parameter)| function_parameter.is_reference)
+        .map(|(parameter_index, _)| parameter_index)
+        .collect();
+    let is_called = if script_function.is_on_from_start() {
+        script_function.is_called
+    } else {
+        function_body.file_index == 0 && is_looked_for
+    };
+    if !is_called {
+        return None;
+    }
+    let variable_count = function_body.variable_names.count_names() as u32;
+    block_compiler.slot_count = variable_count;
+    block_compiler.variable_count = variable_count;
+    block_compiler.unset_scope = function_body.unset_scope.clone();
+    block_compiler.written_names = Some(Rc::clone(&function_body.variable_names));
+    // The body runs in its callers' scopes too.
+    block_compiler.unset_scope.changes_in_place = may_change_in_place || *is_nesting;
+    block_compiler.compile_body((function_index as u32, function_body), true);
+    block_compiler.given_variable = None;
+    let mut code_block = block_compiler.take_block(0, 0);
+    if function_body.gives_reference
+        && !trim_giving_body(&mut code_block, variable_count, &shared_parameters)
+    {
+        return None;
+    }
+    let first_value_slot = if shared_parameters.is_empty() {
+        skip_first_values(&mut code_block, variable_count, block_compiler.static_start)
+    } else {
+        None
+    };
+    let instruction_count = code_block.instruction_items.len();
+    let instruction_items = &code_block.instruction_items;
+    // A step on `$GLOBALS['name']` and the end of its temporary
+    // value are one step with the one they are for, where the
+    // copy runs in the script's own scope.
+    let global_count = instruction_items
+        .iter()
+        .filter(|code_instruction| {
+            matches!(
+                code_instruction,
+                CodeInstruction::ReadGlobal { .. }
+                    | CodeInstruction::WriteGlobal { .. }
+                    | CodeInstruction::FillGlobal { .. }
+                    | CodeInstruction::UnsetSlot { .. }
+            )
+        })
+        .count();
+    if instruction_count - global_count > MAX_INLINE_SIZE || instruction_count > 2 * MAX_INLINE_SIZE
+    {
+        return None;
+    }
+    let is_simple = |code_instruction: CodeInstruction| match code_instruction {
+        CodeInstruction::ReturnValue { .. } => true,
+        // Whether a `static` variable has its first value yet.
+        CodeInstruction::JumpIfPresent { checked_slot, .. }
+            if instruction_items.iter().any(|read_step| {
+                matches!(read_step, CodeInstruction::ReadGlobal { target_slot, global_slot, .. }
+                    if *target_slot == checked_slot
+                        && *global_slot >= block_compiler.static_start)
+            }) =>
+        {
+            true
+        }
+        // An `isset` or `??` of a variable, which a copy could
+        // find set from an earlier turn, isn't copied.
+        CodeInstruction::JumpIfPresent { .. }
+        | CodeInstruction::JumpUnlessDeclared { .. }
+        | CodeInstruction::JumpUnlessArray { .. }
+        | CodeInstruction::WalkNext { .. } => false,
+        // Functions of the script it calls have the frame of its
+        // call in their stack traces, which a copy hasn't.
+        #[cfg(not(nphp_runtime))]
+        CodeInstruction::CallExtensionSlots { function_index, .. } => {
+            !crate::extension_registry::find_entry(function_index)
+                .function_facts
+                .calls_script
+        }
+        // They ask for the variables of a frame, or for whether
+        // one has a value.
+        CodeInstruction::UseScope { .. } | CodeInstruction::CompactSlot { .. } => false,
+        // The copy's variables would keep their references for the
+        // next turn of a loop around the call.
+        CodeInstruction::ReadShared { .. }
+        | CodeInstruction::WriteShared { .. }
+        | CodeInstruction::ShareSlot { .. }
+        | CodeInstruction::ShareGlobal { .. }
+        | CodeInstruction::ShareSpread { .. }
+        | CodeInstruction::BindResult { .. }
+        | CodeInstruction::StartSharedWalk { .. }
+        | CodeInstruction::WalkShared { .. }
+        | CodeInstruction::StartPlainWalk { .. }
+        | CodeInstruction::TurnPlainWalk { .. }
+        | CodeInstruction::EndSharedWalk { .. } => false,
+        CodeInstruction::ChangePath { path_action, .. } if path_action.is_sharing() => {
+            function_body.gives_reference
+        }
+        // The script's own variables are the same ones wherever
+        // the copy runs; where that is the script's own scope, its
+        // steps look for no reference.
+        CodeInstruction::ReadGlobal { global_slot, .. }
+        | CodeInstruction::WriteGlobal { global_slot, .. }
+        | CodeInstruction::FillGlobal { global_slot } => {
+            !block_compiler.shared_global_slots.contains(&global_slot)
+        }
+        CodeInstruction::ReadByName { frame_index, .. }
+        | CodeInstruction::WriteByName { frame_index, .. } => frame_index == GLOBAL_FRAME,
+        // The end of a temporary value; a variable of the body may
+        // be the caller's own.
+        CodeInstruction::UnsetSlot { variable_slot, .. } => variable_slot >= variable_count,
+        _ if let Some(target_index) = find_jump_target(code_instruction) => {
+            target_index as usize <= instruction_count
+        }
+        _ => {
+            find_written_slot(code_instruction).is_some()
+                || matches!(
+                    code_instruction,
+                    CodeInstruction::PrintText { .. }
+                        | CodeInstruction::EchoValue { .. }
+                        | CodeInstruction::StopReturn { .. }
+                        | CodeInstruction::PathKey { .. }
+                        | CodeInstruction::CountArguments { .. }
+                        | CodeInstruction::ListArguments { .. }
+                        | CodeInstruction::SetPlace { .. }
+                        | CodeInstruction::MoveValue { .. }
+                        | CodeInstruction::WriteOffset { .. }
+                        | CodeInstruction::ChangePath {
+                            result_slot: NO_RESULT_SLOT,
+                            ..
+                        }
+                )
+        }
+    };
+    if !instruction_items
+        .iter()
+        .all(|&code_instruction| is_simple(code_instruction))
+    {
+        // Its calls may be copied themselves.
+        *is_nesting = instruction_items.iter().all(|&code_instruction| {
+            matches!(
+                code_instruction,
+                CodeInstruction::StartCall { .. }
+                    | CodeInstruction::PassArgument { .. }
+                    | CodeInstruction::FinishCall { .. }
+            ) || is_simple(code_instruction)
+        });
+        return None;
+    }
+    let set_variable_map = find_set_variables(
+        instruction_items,
+        (variable_count, function_body.parameter_items.len() as u32),
+        &function_body.unset_scope,
+    );
+    // Each variable read has a value whichever way the body went
+    // there: a copy finds a variable of an earlier turn set, where
+    // PHP warns of one with no value.
+    for (instruction_index, &code_instruction) in instruction_items.iter().enumerate() {
+        for read_slot in list_read_slots(code_instruction).into_iter().flatten() {
+            if read_slot < variable_count
+                && !set_variable_map.is_set_before(instruction_index, read_slot)
             {
                 return None;
             }
-            let changes_globals = instruction_items.iter().any(|code_instruction| {
-                matches!(
-                    code_instruction,
-                    CodeInstruction::WriteGlobal { .. }
-                        | CodeInstruction::WriteByName { .. }
-                        | CodeInstruction::ReadGlobal { is_taken: true, .. }
-                        | CodeInstruction::ReadByName { is_taken: true, .. }
-                )
+        }
+    }
+    let parameter_count = function_body.parameter_items.len();
+    let has_paths =
+        instruction_items
+            .iter()
+            .enumerate()
+            .any(|(instruction_index, &code_instruction)| {
+                find_jump_target(code_instruction).is_some()
+                    || (matches!(code_instruction, CodeInstruction::ReturnValue { .. })
+                        && instruction_index + 1 != instruction_count)
             });
-            let default_items = function_body
-                .parameter_items
-                .iter()
-                .map(|function_parameter| {
-                    let default_value = function_parameter.default_value.as_ref();
-                    default_value.map_or(InlineDefault::NoValue, |default_value| {
-                        block_compiler.find_inline_default(default_value)
-                    })
+    let mut written_parameter_items = vec![false; parameter_count];
+    let mut released_slots = Vec::new();
+    let mut copied_slots = Vec::new();
+    for &code_instruction in &code_block.instruction_items {
+        // An element, and a cast that gives the array itself, may
+        // be an array others hold too.
+        let shared_slot = match code_instruction {
+            CodeInstruction::CopyValue {
+                target_slot,
+                source_operand: ValueOperand::SlotValue(_),
+            }
+            | CodeInstruction::ReadOffset { target_slot, .. }
+            | CodeInstruction::ReadPath { target_slot, .. }
+            | CodeInstruction::CallExtension { target_slot, .. }
+            | CodeInstruction::CallArray { target_slot, .. }
+            | CodeInstruction::CallExtensionSlots { target_slot, .. }
+                if target_slot < variable_count =>
+            {
+                Some(target_slot)
+            }
+            CodeInstruction::CastValue {
+                cast_kind: CastKind::ArrayItems,
+                target_slot,
+                ..
+            } => Some(target_slot),
+            _ => None,
+        };
+        if let Some(target_slot) = shared_slot
+            && !copied_slots.contains(&target_slot)
+        {
+            copied_slots.push(target_slot);
+        }
+        let (step_slot, result_slot) = match code_instruction {
+            CodeInstruction::StepInto { variable_slot, .. } => (Some(variable_slot), None),
+            CodeInstruction::WriteOffset {
+                result_slot,
+                container_slot,
+                ..
+            } => {
+                if !released_slots.contains(&container_slot) {
+                    released_slots.push(container_slot);
+                }
+                (Some(container_slot), Some(result_slot))
+            }
+            CodeInstruction::ChangePath { container_slot, .. } => {
+                if !released_slots.contains(&container_slot) {
+                    released_slots.push(container_slot);
+                }
+                (Some(container_slot), None)
+            }
+            CodeInstruction::MoveValue { target_slot, .. }
+            | CodeInstruction::ReadGlobal { target_slot, .. }
+            | CodeInstruction::ReadByName { target_slot, .. } => (Some(target_slot), None),
+            _ => (None, None),
+        };
+        for written_slot in [find_written_slot(code_instruction), step_slot, result_slot]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(written_item) = written_parameter_items.get_mut(written_slot as usize) {
+                *written_item = true;
+            }
+        }
+    }
+    // A temporary value the body lets go of itself needs no more.
+    if !has_paths {
+        released_slots.retain(|&released_slot| {
+            released_slot < variable_count
+                || !instruction_items.contains(&CodeInstruction::UnsetSlot {
+                    variable_slot: released_slot,
+                    keeps_room: false,
                 })
-                .collect();
-            let follows_rule = code_block.instruction_items.iter().any(|code_instruction| {
+        });
+    }
+    // A list of the call's values: only one the copy reads from
+    // where the values are, in a body with one way through, that
+    // leaves the parameters in it as the call gave them.
+    let listed_arguments = find_listed_arguments(instruction_items).ok()?;
+    if let Some(listed_arguments) = listed_arguments
+        && (has_paths
+            || written_parameter_items
+                .iter()
+                .skip(listed_arguments.first_position as usize)
+                .any(|&is_written| is_written))
+    {
+        return None;
+    }
+    let changes_globals = instruction_items.iter().any(|code_instruction| {
+        matches!(
+            code_instruction,
+            CodeInstruction::WriteGlobal { .. }
+                | CodeInstruction::FillGlobal { .. }
+                | CodeInstruction::WriteByName { .. }
+                | CodeInstruction::ReadGlobal { is_taken: true, .. }
+                | CodeInstruction::ReadByName { is_taken: true, .. }
+        )
+    });
+    let changed_slots = (!instruction_items.iter().any(|code_instruction| {
+        matches!(
+            code_instruction,
+            CodeInstruction::WriteByName { .. }
+                | CodeInstruction::ReadByName { is_taken: true, .. }
+        )
+    }))
+    .then(|| {
+        instruction_items
+            .iter()
+            .filter_map(|code_instruction| match *code_instruction {
+                CodeInstruction::WriteGlobal { global_slot, .. }
+                | CodeInstruction::FillGlobal { global_slot }
+                | CodeInstruction::ReadGlobal {
+                    global_slot,
+                    is_taken: true,
+                    ..
+                } => Some(global_slot),
+                _ => None,
+            })
+            .collect()
+    });
+    // The caller's variable may be the one `$GLOBALS` names.
+    if !shared_parameters.is_empty()
+        && (listed_arguments.is_some()
+            || instruction_items.iter().any(|code_instruction| {
                 matches!(
                     code_instruction,
-                    CodeInstruction::CallFound { .. }
-                        | CodeInstruction::CallNamed { .. }
-                        | CodeInstruction::CheckFunction { .. }
-                        | CodeInstruction::ReadArgument { .. }
-                        | CodeInstruction::RandomInto { .. }
-                        | CodeInstruction::CallExtension { .. }
-                        | CodeInstruction::CallArray { .. }
-                        | CodeInstruction::CallExtensionSlots { .. }
+                    CodeInstruction::ReadGlobal { .. }
+                        | CodeInstruction::WriteGlobal { .. }
+                        | CodeInstruction::FillGlobal { .. }
+                        | CodeInstruction::ReadByName { .. }
+                        | CodeInstruction::WriteByName { .. }
                 )
-            });
-            Some(InlineBody {
-                rule_file_index: follows_rule.then_some(function_body.file_index),
-                function_index: function_index as u32,
-                function_name: script_function.function_name.as_str().into(),
-                instruction_items: code_block.instruction_items,
-                place_items: code_block.place_items,
-                slot_count: block_compiler.slot_count,
-                variable_count,
-                parameter_count: parameter_count as u32,
-                default_items,
-                written_parameter_items,
-                released_slots,
-                copied_slots,
-                has_paths,
-                listed_arguments,
-                changes_globals,
+            }))
+    {
+        return None;
+    }
+    released_slots.retain(|released_slot| !shared_parameters.contains(released_slot));
+    copied_slots.retain(|copied_slot| !shared_parameters.contains(copied_slot));
+    let default_items = function_body
+        .parameter_items
+        .iter()
+        .map(|function_parameter| {
+            let default_value = function_parameter.default_value.as_ref();
+            default_value.map_or(InlineDefault::NoValue, |default_value| {
+                block_compiler.find_inline_default(default_value)
             })
         })
-        .collect()
+        .collect();
+    let follows_rule = code_block.instruction_items.iter().any(|code_instruction| {
+        matches!(
+            code_instruction,
+            CodeInstruction::CallFound { .. }
+                | CodeInstruction::CallNamed { .. }
+                | CodeInstruction::CheckFunction { .. }
+                | CodeInstruction::ReadArgument { .. }
+                | CodeInstruction::RandomInto { .. }
+                | CodeInstruction::CallExtension { .. }
+                | CodeInstruction::CallArray { .. }
+                | CodeInstruction::CallExtensionSlots { .. }
+        )
+    });
+    Some(InlineBody {
+        rule_file_index: follows_rule.then_some(function_body.file_index),
+        function_index: function_index as u32,
+        function_name: script_function.function_name.as_str().into(),
+        instruction_items: code_block.instruction_items,
+        place_items: code_block.place_items,
+        slot_count: block_compiler.slot_count,
+        variable_count,
+        parameter_count: parameter_count as u32,
+        default_items,
+        written_parameter_items,
+        released_slots,
+        copied_slots,
+        has_paths,
+        listed_arguments,
+        changes_globals,
+        changed_slots,
+        first_value_slot,
+        shared_parameters,
+        gives_element: function_body.gives_reference,
+    })
+}
+
+/// Takes away the steps a body starts with that give its `static` variables
+/// the first values it works out. Gives the slot that says whether the last
+/// of them has its value.
+fn skip_first_values(
+    code_block: &mut CodeBlock,
+    variable_count: u32,
+    static_start: u32,
+) -> Option<u32> {
+    let instruction_items = &code_block.instruction_items;
+    let mut first_value_slot = None;
+    let mut start_index = 0;
+    while let Some(
+        &[
+            CodeInstruction::ReadGlobal {
+                target_slot,
+                global_slot,
+                is_quiet: true,
+                is_taken: false,
+            },
+            CodeInstruction::JumpIfPresent {
+                checked_slot,
+                jump_when: true,
+                target_index,
+            },
+            ..,
+        ],
+    ) = instruction_items.get(start_index..)
+        && target_slot == checked_slot
+        && target_slot >= variable_count
+        && global_slot > static_start
+        && instruction_items.get((target_index as usize).wrapping_sub(1))
+            == Some(&CodeInstruction::WriteGlobal {
+                global_slot,
+                source_operand: ValueOperand::ConstantValue(1),
+            })
+    {
+        first_value_slot = Some(global_slot);
+        start_index = target_index as usize;
+        // The ends of what those steps used.
+        while let Some(&CodeInstruction::UnsetSlot { variable_slot, .. }) =
+            instruction_items.get(start_index)
+            && variable_slot >= variable_count
+        {
+            start_index += 1;
+        }
+    }
+    first_value_slot?;
+    let mut later_items = instruction_items[start_index..].to_vec();
+    for code_instruction in &mut later_items {
+        if let Some(target_index) = find_jump_target(*code_instruction) {
+            let new_index = (target_index as usize).checked_sub(start_index)?;
+            change_jump_target(code_instruction, new_index as u32);
+        }
+    }
+    code_block.instruction_items = later_items;
+    code_block.place_items.drain(..start_index);
+    first_value_slot
+}
+
+/// Whether a `function &name()` ends in a `return` of its own, before the
+/// one the reader puts at the end of each.
+fn gives_returned_value(function_body: &FunctionBody) -> bool {
+    matches!(
+        *function_body.statement_list,
+        [
+            ..,
+            ScriptStatement::ReturnValue { .. },
+            ScriptStatement::ReturnValue { .. }
+        ]
+    ) && function_body.returned_type.is_none()
+}
+
+/// Whether the body of a `function &name()` gives an element of one of its
+/// parameters `&$name` itself, by its last step, and shares nothing else:
+/// that step is its last then. The ends of temporary values it never had
+/// go.
+fn trim_giving_body(
+    code_block: &mut CodeBlock,
+    variable_count: u32,
+    shared_parameters: &[u32],
+) -> bool {
+    let instruction_items = &code_block.instruction_items;
+    let mut sharing_places = (0..)
+        .zip(instruction_items)
+        .filter(|(_, code_instruction)| {
+            matches!(
+                code_instruction,
+                CodeInstruction::ChangePath { path_action, .. } if path_action.is_sharing()
+            )
+        });
+    let (
+        Some((
+            share_index,
+            &CodeInstruction::ChangePath {
+                result_slot,
+                container_slot,
+                path_action: PathAction::TakeReference,
+                key_count,
+                ..
+            },
+        )),
+        None,
+    ) = (sharing_places.next(), sharing_places.next())
+    else {
+        return false;
+    };
+    let end_index = share_index + 1 + key_count as usize;
+    let Some(
+        [
+            ended_items @ ..,
+            CodeInstruction::ReturnValue { return_operand },
+        ],
+    ) = instruction_items.get(end_index..)
+    else {
+        return false;
+    };
+    let written_slots: Vec<u32> = instruction_items[..end_index]
+        .iter()
+        .filter_map(|&code_instruction| find_written_slot(code_instruction))
+        .collect();
+    if *return_operand != ValueOperand::SlotValue(result_slot)
+        || result_slot < variable_count
+        || !shared_parameters.contains(&container_slot)
+        || !ended_items.iter().all(|code_instruction| {
+            matches!(
+                code_instruction,
+                CodeInstruction::UnsetSlot { variable_slot, .. }
+                    if *variable_slot >= variable_count && !written_slots.contains(variable_slot)
+            )
+        })
+    {
+        return false;
+    }
+    code_block.instruction_items.truncate(end_index);
+    code_block.place_items.truncate(end_index);
+    true
 }
 
 /// Adds the blocks for calls that leave out parameters before their last
@@ -3002,7 +3834,9 @@ fn add_skipped_blocks(
 
 /// The slots an instruction of a body a call may copy reads, in the
 /// order of its operands.
-fn list_read_slots(code_instruction: CodeInstruction) -> [Option<u32>; JOINED_PART_COUNT] {
+pub(crate) fn list_read_slots(
+    code_instruction: CodeInstruction,
+) -> [Option<u32>; JOINED_PART_COUNT] {
     let read_slot = |value_operand: ValueOperand| match value_operand {
         ValueOperand::SlotValue(slot_index) => Some(slot_index),
         _ => None,
@@ -3057,6 +3891,7 @@ fn list_read_slots(code_instruction: CodeInstruction) -> [Option<u32>; JOINED_PA
         CodeInstruction::CountItems { source_operand, .. }
         | CodeInstruction::SetPlace { source_operand, .. }
         | CodeInstruction::WriteGlobal { source_operand, .. }
+        | CodeInstruction::WriteShared { source_operand, .. }
         | CodeInstruction::ReadByName {
             name_operand: source_operand,
             ..
@@ -3187,6 +4022,7 @@ pub fn find_set_variables(
             match code_instruction {
                 CodeInstruction::StepInto { variable_slot, .. } => Some(variable_slot),
                 CodeInstruction::MoveValue { target_slot, .. }
+                | CodeInstruction::ReadGlobal { target_slot, .. }
                 | CodeInstruction::ListArguments { target_slot, .. } => Some(target_slot),
                 CodeInstruction::FillParameter { parameter_slot, .. }
                 | CodeInstruction::KeepDefault { parameter_slot, .. }
@@ -3394,6 +4230,60 @@ pub fn find_character_jump(
     ))
 }
 
+/// Has a jump go to `target_index` instead.
+pub(crate) fn change_jump_target(code_instruction: &mut CodeInstruction, target_index: u32) {
+    match code_instruction {
+        CodeInstruction::JumpTo {
+            target_index: jump_target,
+        }
+        | CodeInstruction::JumpIfLess {
+            target_index: jump_target,
+            ..
+        }
+        | CodeInstruction::JumpIfCompare {
+            target_index: jump_target,
+            ..
+        }
+        | CodeInstruction::JumpIfPresent {
+            target_index: jump_target,
+            ..
+        }
+        | CodeInstruction::WalkNext {
+            target_index: jump_target,
+            ..
+        }
+        | CodeInstruction::WalkShared {
+            target_index: jump_target,
+            ..
+        }
+        | CodeInstruction::StartPlainWalk {
+            target_index: jump_target,
+            ..
+        }
+        | CodeInstruction::TurnPlainWalk {
+            target_index: jump_target,
+            ..
+        }
+        | CodeInstruction::StartDefault {
+            target_index: jump_target,
+            ..
+        }
+        | CodeInstruction::JumpUnlessDeclared {
+            target_index: jump_target,
+            ..
+        }
+        | CodeInstruction::JumpUnlessArray {
+            target_index: jump_target,
+            ..
+        }
+        | CodeInstruction::JumpIfValue {
+            target_index: jump_target,
+            ..
+        } => *jump_target = target_index,
+        _ => unreachable!("the instruction is not a jump"),
+    }
+}
+
 /// Where a jump goes; `None` for an instruction that isn't one.
 #[inline]
 pub fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
@@ -3403,6 +4293,9 @@ pub fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::JumpIfCompare { target_index, .. }
         | CodeInstruction::JumpIfPresent { target_index, .. }
         | CodeInstruction::WalkNext { target_index, .. }
+        | CodeInstruction::WalkShared { target_index, .. }
+        | CodeInstruction::StartPlainWalk { target_index, .. }
+        | CodeInstruction::TurnPlainWalk { target_index, .. }
         | CodeInstruction::JumpUnlessDeclared { target_index, .. }
         | CodeInstruction::JumpUnlessArray { target_index, .. }
         | CodeInstruction::StartDefault { target_index, .. }
@@ -3445,7 +4338,10 @@ fn cast_constant(cast_kind: CastKind, script_constant: &ScriptConstant) -> Optio
 
 /// A simple instruction that writes `target_slot` instead of its own
 /// target.
-fn change_target(code_instruction: CodeInstruction, target_slot: u32) -> Option<CodeInstruction> {
+pub(crate) fn change_target(
+    code_instruction: CodeInstruction,
+    target_slot: u32,
+) -> Option<CodeInstruction> {
     let mut changed_instruction = code_instruction;
     match &mut changed_instruction {
         CodeInstruction::CopyValue {
@@ -3531,9 +4427,19 @@ struct CopiedCall {
     parameter_operands: Vec<ValueOperand>,
     /// The same, with whole numbers as constant items.
     stored_operands: Vec<ValueOperand>,
+    /// The parameters `&$name` with the slots of the variables given.
+    shared_slots: Vec<(u32, u32)>,
 }
 
 impl CopiedCall {
+    /// Where the body's slot is that an instruction writes.
+    fn move_slot(&self, slot_index: u32) -> u32 {
+        self.shared_slots
+            .iter()
+            .find(|(parameter_slot, _)| *parameter_slot == slot_index)
+            .map_or(slot_index + self.slot_offset, |(_, given_slot)| *given_slot)
+    }
+
     fn move_operand(&self, value_operand: ValueOperand) -> ValueOperand {
         self.move_from(value_operand, &self.parameter_operands)
     }
@@ -3575,13 +4481,21 @@ impl CopiedCall {
 /// An instruction of a copied body, with its slots moved
 /// ([`CopiedCall`]); `func_num_args()` is a number known here.
 fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> CodeInstruction {
-    let slot_offset = copied_call.slot_offset;
     let move_operand = |value_operand| copied_call.move_operand(value_operand);
     let move_stored = |stored_operand| copied_call.move_stored(stored_operand);
     // A whole number given to the call is a constant of the program here.
     let move_named =
         |value_operand| copied_call.move_from(value_operand, &copied_call.stored_operands);
     match code_instruction {
+        CodeInstruction::JumpIfPresent {
+            checked_slot,
+            jump_when,
+            target_index,
+        } => CodeInstruction::JumpIfPresent {
+            checked_slot: copied_call.move_slot(checked_slot),
+            jump_when,
+            target_index,
+        },
         CodeInstruction::EchoValue { echo_operand } => CodeInstruction::EchoValue {
             echo_operand: move_operand(echo_operand),
         },
@@ -3589,7 +4503,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             target_slot,
             source_operand,
         } => CodeInstruction::CopyValue {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             source_operand: move_operand(source_operand),
         },
         CodeInstruction::CheckType {
@@ -3601,7 +4515,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             function_index,
             parameter_index,
         } => CodeInstruction::CheckType {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             source_operand: move_operand(source_operand),
             type_set,
             strict_rule,
@@ -3613,7 +4527,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             target_slot,
             source_operand,
         } => CodeInstruction::NotValue {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             source_operand: move_operand(source_operand),
         },
         CodeInstruction::CastValue {
@@ -3622,7 +4536,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             source_operand,
         } => CodeInstruction::CastValue {
             cast_kind,
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             source_operand: move_operand(source_operand),
         },
         CodeInstruction::ArithmeticValue {
@@ -3632,7 +4546,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             right_operand,
         } => CodeInstruction::ArithmeticValue {
             arithmetic_operator,
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             left_operand: move_operand(left_operand),
             right_operand: move_operand(right_operand),
         },
@@ -3641,7 +4555,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             left_operand,
             right_operand,
         } => CodeInstruction::JoinValues {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             left_operand: move_operand(left_operand),
             right_operand: move_operand(right_operand),
         },
@@ -3649,7 +4563,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             target_slot,
             part_items,
         } => CodeInstruction::JoinParts {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             part_items: part_items.map(|part_operand| copied_call.move_part(part_operand)),
         },
         CodeInstruction::CallExtension {
@@ -3659,7 +4573,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             call_bits,
             argument_items,
         } => CodeInstruction::CallExtension {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             function_index,
             argument_count,
             call_bits,
@@ -3673,7 +4587,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             call_bits,
             argument_items,
         } => CodeInstruction::CallArray {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             function_place,
             argument_count,
             call_bits,
@@ -3687,10 +4601,10 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             argument_slot,
             argument_count,
         } => CodeInstruction::CallExtensionSlots {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             function_index,
             is_strict,
-            argument_slot: argument_slot + slot_offset,
+            argument_slot: copied_call.move_slot(argument_slot),
             argument_count,
         },
         CodeInstruction::ReadOffset {
@@ -3700,7 +4614,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             read_kind,
             is_compared,
         } => CodeInstruction::ReadOffset {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             container_operand: move_operand(container_operand),
             key_operand: move_operand(key_operand),
             read_kind,
@@ -3712,7 +4626,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             read_kind,
             key_count,
         } => CodeInstruction::ReadPath {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             container_operand: move_operand(container_operand),
             read_kind,
             key_count,
@@ -3726,7 +4640,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             pointer_use,
             is_moved,
         } => CodeInstruction::UsePointer {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             source_operand: move_operand(source_operand),
             pointer_use,
             is_moved,
@@ -3737,7 +4651,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             is_size_name,
             is_moved,
         } => CodeInstruction::CountItems {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             source_operand: move_operand(source_operand),
             is_size_name,
             is_moved,
@@ -3749,7 +4663,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             right_operand,
         } => CodeInstruction::CompareValues {
             comparison_operator,
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             left_operand: move_operand(left_operand),
             right_operand: move_operand(right_operand),
         },
@@ -3758,7 +4672,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             minimum_operand,
             maximum_operand,
         } => CodeInstruction::RandomInto {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             minimum_operand: move_operand(minimum_operand),
             maximum_operand: move_operand(maximum_operand),
         },
@@ -3766,7 +4680,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             variable_slot,
             step_direction,
         } => CodeInstruction::StepSlot {
-            variable_slot: variable_slot + slot_offset,
+            variable_slot: copied_call.move_slot(variable_slot),
             step_direction,
         },
         CodeInstruction::StepInto {
@@ -3774,8 +4688,8 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             variable_slot,
             step_direction,
         } => CodeInstruction::StepInto {
-            target_slot: target_slot + slot_offset,
-            variable_slot: variable_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
+            variable_slot: copied_call.move_slot(variable_slot),
             step_direction,
         },
         CodeInstruction::ReturnValue { return_operand } => CodeInstruction::ReturnValue {
@@ -3788,7 +4702,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             name_operand,
             cache_index,
         } => CodeInstruction::ReadConstant {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             name_operand,
             cache_index,
         },
@@ -3796,7 +4710,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             target_slot,
             place_index,
         } => CodeInstruction::LoadPlacePath {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             place_index,
         },
         CodeInstruction::JumpIfCompare {
@@ -3831,7 +4745,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             target_index,
         },
         CodeInstruction::CountArguments { target_slot, .. } => CodeInstruction::CopyValue {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             source_operand: ValueOperand::ConstantValue(i64::from(copied_call.argument_count)),
         },
         CodeInstruction::WriteOffset {
@@ -3846,9 +4760,9 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             result_slot: if result_slot == NO_RESULT_SLOT {
                 NO_RESULT_SLOT
             } else {
-                result_slot + slot_offset
+                copied_call.move_slot(result_slot)
             },
-            container_slot: container_slot + slot_offset,
+            container_slot: copied_call.move_slot(container_slot),
             key_operand: move_operand(key_operand),
             stored_operand: move_stored(stored_operand),
             is_moved,
@@ -3862,7 +4776,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             is_moved,
         } => CodeInstruction::ChangePath {
             result_slot,
-            container_slot: container_slot + slot_offset,
+            container_slot: copied_call.move_slot(container_slot),
             stored_operand: move_stored(stored_operand),
             path_action,
             key_count,
@@ -3874,7 +4788,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             place_index,
             is_moved,
         } => CodeInstruction::SetPlace {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             source_operand: move_operand(source_operand),
             place_index,
             is_moved,
@@ -3883,8 +4797,8 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             target_slot,
             source_slot,
         } => CodeInstruction::MoveValue {
-            target_slot: target_slot + slot_offset,
-            source_slot: source_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
+            source_slot: copied_call.move_slot(source_slot),
         },
         CodeInstruction::ReadGlobal {
             target_slot,
@@ -3892,7 +4806,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             is_quiet,
             is_taken,
         } => CodeInstruction::ReadGlobal {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             global_slot,
             is_quiet,
             is_taken,
@@ -3904,6 +4818,20 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             global_slot,
             source_operand: move_named(source_operand),
         },
+        CodeInstruction::FillGlobal { .. } => code_instruction,
+        CodeInstruction::ReadShared { .. }
+        | CodeInstruction::WriteShared { .. }
+        | CodeInstruction::ShareSlot { .. }
+        | CodeInstruction::ShareGlobal { .. }
+        | CodeInstruction::ShareSpread { .. }
+        | CodeInstruction::BindResult { .. }
+        | CodeInstruction::StartSharedWalk { .. }
+        | CodeInstruction::WalkShared { .. }
+        | CodeInstruction::StartPlainWalk { .. }
+        | CodeInstruction::TurnPlainWalk { .. }
+        | CodeInstruction::EndSharedWalk { .. } => {
+            unreachable!("a body with a variable used with `&` is not copied")
+        }
         CodeInstruction::ReadByName {
             target_slot,
             name_operand,
@@ -3911,7 +4839,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             is_quiet,
             is_taken,
         } => CodeInstruction::ReadByName {
-            target_slot: target_slot + slot_offset,
+            target_slot: copied_call.move_slot(target_slot),
             name_operand: move_named(name_operand),
             frame_index,
             is_quiet,
@@ -3930,7 +4858,7 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             variable_slot,
             keeps_room,
         } => CodeInstruction::UnsetSlot {
-            variable_slot: variable_slot + slot_offset,
+            variable_slot: copied_call.move_slot(variable_slot),
             keeps_room,
         },
         other_instruction => other_instruction,
@@ -3942,7 +4870,7 @@ type CopiedStep = (CodeInstruction, InstructionPlace);
 
 /// A step that reads its operands and writes one slot, nothing more: the
 /// ones [`change_read_slot`] knows every operand of.
-fn is_plain_step(code_instruction: CodeInstruction) -> bool {
+pub(crate) fn is_plain_step(code_instruction: CodeInstruction) -> bool {
     matches!(
         code_instruction,
         CodeInstruction::CopyValue { .. }
@@ -3962,7 +4890,7 @@ fn is_plain_step(code_instruction: CodeInstruction) -> bool {
 
 /// A plain step ([`is_plain_step`]) that reads `new_slot` where it read
 /// `old_slot`.
-fn change_read_slot(
+pub(crate) fn change_read_slot(
     code_instruction: CodeInstruction,
     old_slot: u32,
     new_slot: u32,
@@ -4054,6 +4982,10 @@ fn join_global_steps(
             continue;
         }
         match code_instruction {
+            CodeInstruction::FillGlobal { global_slot } if is_surely_set(global_slot) => {
+                step_index += 1;
+                continue;
+            }
             CodeInstruction::WriteGlobal {
                 global_slot,
                 source_operand,
@@ -4217,12 +5149,40 @@ fn join_global_steps(
     joined_items
 }
 
+/// Whether it is a step on a variable of the script's own scope that the
+/// script names.
+fn is_global_step(code_instruction: CodeInstruction) -> bool {
+    matches!(
+        code_instruction,
+        CodeInstruction::ReadGlobal { .. }
+            | CodeInstruction::WriteGlobal { .. }
+            | CodeInstruction::FillGlobal { .. }
+    )
+}
+
 /// Whether the last of a call's values is `...<value>`, as it is when any
 /// is.
 fn has_spread(argument_items: &[ScriptExpression]) -> bool {
     argument_items
         .iter()
         .any(|argument_value| matches!(argument_value, ScriptExpression::SpreadValue { .. }))
+}
+
+/// Whether it is a variable used with `&`, alone.
+fn is_shared_read(script_expression: &ScriptExpression) -> bool {
+    matches!(script_expression, ScriptExpression::VariableByName { name_value, .. }
+        if matches!(**name_value, ScriptExpression::SharedName { .. }))
+}
+
+/// The slot of a variable used with `&`.
+fn find_shared_slot(shared_target: &AssignTarget) -> Option<u32> {
+    match shared_target {
+        AssignTarget::NamedVariable { name_value, .. } => match **name_value {
+            ScriptExpression::SharedName { variable_slot } => Some(variable_slot as u32),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// Whether what takes an array apart may change the variable in
@@ -4241,8 +5201,8 @@ fn is_pattern_changing(pattern_items: &[Option<PatternElement>], source_slot: u3
 fn is_target_changing(element_target: &AssignTarget, source_slot: u32) -> bool {
     match element_target {
         AssignTarget::VariableSlot(variable_slot) => *variable_slot as u32 == source_slot,
-        // It may name any variable.
-        AssignTarget::NamedVariable { .. } => true,
+        // It may name any variable, or be it.
+        AssignTarget::NamedVariable { .. } | AssignTarget::SharedTarget(_) => true,
         AssignTarget::TextOffset {
             base_target,
             key_items,
@@ -4265,9 +5225,11 @@ fn is_passing_elements(
     element_items: &[ArrayElement],
 ) -> bool {
     pattern_items.len() <= element_items.len()
-        && !element_items
-            .iter()
-            .any(|array_element| array_element.is_spread || array_element.key_value.is_some())
+        && !element_items.iter().any(|array_element| {
+            array_element.is_spread
+                || array_element.key_value.is_some()
+                || array_element.element_value.is_shared_element()
+        })
         && !pattern_items
             .iter()
             .flatten()
@@ -4307,6 +5269,16 @@ fn flatten_pattern(
         flat_elements.push(array_element.clone());
     }
     is_flattened
+}
+
+/// Whether the value has to be worked out: a variable before it that is
+/// used with `&` is read after, as what works it out may change that
+/// variable, or warn.
+fn has_own_steps(script_expression: &ScriptExpression) -> bool {
+    !matches!(
+        script_expression,
+        ScriptExpression::ConstantValue(_) | ScriptExpression::VariableRead { .. }
+    ) && !is_shared_read(script_expression)
 }
 
 /// Whether working out `script_expression` may change a variable: an
@@ -4432,12 +5404,29 @@ impl BlockCompiler {
         let mut extra_operands: Vec<ValueOperand> = Vec::new();
         // The slots made for this call that hold a value it gives.
         let mut held_slots: Vec<u32> = Vec::new();
+        let shared_slots: Vec<(u32, u32)> = argument_places
+            .position_items
+            .iter()
+            .zip(argument_items)
+            .filter_map(|(&argument_index, argument_value)| match argument_value {
+                ScriptExpression::ShareVariable { variable_slot } => {
+                    Some((argument_index, *variable_slot as u32))
+                }
+                _ => None,
+            })
+            .collect();
         for (written_index, (argument_value, &argument_index)) in argument_items
             .iter()
             .zip(&argument_places.position_items)
             .enumerate()
         {
             let argument_index = argument_index as usize;
+            if let ScriptExpression::ShareVariable { variable_slot } = argument_value {
+                let given_slot = *variable_slot as u32;
+                self.fill_given_variable(given_slot);
+                given_operands[argument_index] = Some(ValueOperand::SlotValue(given_slot));
+                continue;
+            }
             let temporary_start = self.slot_count;
             let compiled_value = self.compile_value(argument_value);
             // A variable is copied, as a call passes it: one with no value
@@ -4450,7 +5439,10 @@ impl BlockCompiler {
                         || (compiled_value.read_line == 0 && slot_index >= slot_offset)
                         || (compiled_value.read_line > 0
                             && !later_write_items[written_index]
-                            && !inline_body.changes_globals
+                            && !self.may_body_change(inline_body, slot_index)
+                            && !shared_slots
+                                .iter()
+                                .any(|(_, given_slot)| *given_slot == slot_index)
                             && self.surely_set_slots.contains(&slot_index))
                 }
                 _ => true,
@@ -4545,6 +5537,7 @@ impl BlockCompiler {
             slot_offset,
             parameter_operands: Vec::new(),
             user_call,
+            outer_site: 0,
         });
         // A stack trace shows the values up to the last one given.
         let shown_count = parameter_count.min(argument_places.argument_count as usize);
@@ -4599,6 +5592,7 @@ impl BlockCompiler {
                     parameter_operands: shown_operands,
                     // Its values are never checked in a copy.
                     user_call: None,
+                    outer_site: 0,
                 });
                 let check_site = self.inline_site_items.len() as u32;
                 self.check_copied_type(
@@ -4720,25 +5714,37 @@ impl BlockCompiler {
             argument_count: argument_places.argument_count,
             parameter_operands,
             stored_operands,
+            shared_slots,
         };
         // What the call's own slots hold goes too when the call ends: the
         // caller's variable is then the only one to hold its array or its
         // string, which it writes with no copy.
-        let released_slots = self.list_released_slots(inline_body, slot_offset, held_slots);
+        #[cfg_attr(nphp_runtime, allow(unused_mut))]
+        let mut released_slots = self.list_released_slots(inline_body, slot_offset, held_slots);
         if inline_body.has_paths {
-            self.copy_body_paths(inline_body, &copied_call, inline_site, target_slot);
+            let released_slots = self.copy_body_paths(
+                inline_body,
+                &copied_call,
+                (inline_site, target_slot),
+                released_slots,
+            );
             self.release_body_values(&released_slots, None);
             return;
         }
         let mut copied_items: Vec<CopiedStep> =
             Vec::with_capacity(inline_body.instruction_items.len());
+        let mut nested_sites = Vec::new();
         for (&code_instruction, &instruction_place) in inline_body
             .instruction_items
             .iter()
             .zip(&inline_body.place_items)
         {
             let copied_place = InstructionPlace {
-                inline_site,
+                inline_site: self.nest_site(
+                    instruction_place.inline_site,
+                    (&copied_call, inline_site),
+                    &mut nested_sites,
+                ),
                 ..instruction_place
             };
             if let Some(listed_arguments) = inline_body.listed_arguments {
@@ -4777,23 +5783,57 @@ impl BlockCompiler {
                 CodeInstruction::ReturnValue {
                     return_operand: given_operand,
                 } => return_operand = given_operand,
+                CodeInstruction::ChangePath {
+                    container_slot,
+                    stored_operand,
+                    path_action: path_action @ PathAction::TakeReference,
+                    key_count,
+                    is_moved,
+                    ..
+                } => copied_items.push((
+                    CodeInstruction::ChangePath {
+                        result_slot: target_slot,
+                        container_slot,
+                        stored_operand,
+                        path_action,
+                        key_count,
+                        is_moved,
+                    },
+                    copied_place,
+                )),
                 moved_instruction => copied_items.push((moved_instruction, copied_place)),
             }
         }
         // In the script's own scope, `$GLOBALS['name']` is the variable.
-        if self.current_frame_index == 0
-            && !self.is_arriving_code
-            && copied_items.iter().any(|copied_step| {
-                matches!(
-                    copied_step.0,
-                    CodeInstruction::ReadGlobal { .. } | CodeInstruction::WriteGlobal { .. }
-                )
-            })
-        {
+        if self.is_script_scope() && copied_items.iter().any(|step| is_global_step(step.0)) {
+            #[cfg(not(nphp_runtime))]
+            {
+                let temporary_start = slot_offset + inline_body.variable_count;
+                let mut followed_slots = Vec::new();
+                let mut joined_items = crate::joined_globals::join_steps(
+                    &copied_items,
+                    0..copied_items.len(),
+                    (temporary_start, slot_offset + inline_body.parameter_count),
+                    &crate::joined_globals::OutsideUse {
+                        return_operand: Some(return_operand),
+                        other_items: &[],
+                    },
+                    |global_slot| self.has_surely_value(global_slot),
+                    &mut followed_slots,
+                );
+                self.show_followed(inline_site, &followed_slots);
+                crate::joined_globals::drop_unused_ends(
+                    &mut joined_items,
+                    temporary_start,
+                    Some(return_operand),
+                    &mut released_slots,
+                );
+                copied_items = joined_items.into_iter().flatten().collect();
+            }
             copied_items = join_global_steps(
                 &copied_items,
                 slot_offset + inline_body.variable_count,
-                |global_slot| self.surely_set_slots.contains(&global_slot),
+                |global_slot| self.has_surely_value(global_slot),
             );
         }
         // The body lets go of what it read by a name itself.
@@ -4807,6 +5847,10 @@ impl BlockCompiler {
                 .map(|written_slot| (instruction_index, written_slot));
         }
         self.named_read_slots = caller_read_slots;
+        if inline_body.gives_element {
+            self.release_body_values(&released_slots, None);
+            return;
+        }
         // The body's last value, given back: written where the call's
         // value goes, when it is one of the body's temporary values.
         if let (ValueOperand::SlotValue(return_slot), Some((last_index, written_slot))) =
@@ -4875,6 +5919,12 @@ impl BlockCompiler {
                 InstructionPlace::default(),
             );
             self.release_body_values(&released_slots, Some(return_slot));
+            return;
+        }
+        if self.unused_slot == Some(target_slot)
+            && !matches!(return_operand, ValueOperand::SlotValue(_))
+        {
+            self.release_body_values(&released_slots, None);
             return;
         }
         let copy_index = self.emit_instruction(
@@ -4967,6 +6017,54 @@ impl BlockCompiler {
                 ..create_place(parameter_line, [0, 0])
             },
         });
+    }
+
+    /// Has the copied calls from `inline_site` on show the variable itself
+    /// where they showed a value that was read from it into a slot.
+    #[cfg(not(nphp_runtime))]
+    fn show_followed(&mut self, inline_site: u32, followed_slots: &[(u32, u32)]) {
+        for inline_call in &mut self.inline_site_items[inline_site as usize - 1..] {
+            for parameter_operand in &mut inline_call.parameter_operands {
+                if let ValueOperand::SlotValue(shown_slot) = *parameter_operand
+                    && let Some(&(_, global_slot)) = followed_slots
+                        .iter()
+                        .find(|(read_slot, _)| *read_slot == shown_slot)
+                {
+                    *parameter_operand = ValueOperand::SlotValue(global_slot);
+                }
+            }
+        }
+    }
+
+    /// The site of a step of a copied body in the copy: `inline_site`, or
+    /// that of a call the body has a copy of itself, `body_site`, made
+    /// there. `nested_sites` are those made so far, with what they are in
+    /// the body.
+    fn nest_site(
+        &mut self,
+        body_site: u32,
+        (copied_call, inline_site): (&CopiedCall, u32),
+        nested_sites: &mut Vec<(u32, u32)>,
+    ) -> u32 {
+        if body_site == 0 {
+            return inline_site;
+        }
+        if let Some(&(_, nested_site)) = nested_sites
+            .iter()
+            .find(|(known_site, _)| *known_site == body_site)
+        {
+            return nested_site;
+        }
+        let mut nested_call = self.inline_site_items[body_site as usize - 1].clone();
+        nested_call.slot_offset += copied_call.slot_offset;
+        nested_call.outer_site = inline_site;
+        for parameter_operand in &mut nested_call.parameter_operands {
+            *parameter_operand = copied_call.move_operand(*parameter_operand);
+        }
+        self.inline_site_items.push(nested_call);
+        let nested_site = self.inline_site_items.len() as u32;
+        nested_sites.push((body_site, nested_site));
+        nested_site
     }
 
     /// What a stack trace shows of the values of a call that is copied: the
@@ -5134,16 +6232,63 @@ impl BlockCompiler {
         for (parameter_index, function_parameter) in parameter_items.iter().enumerate() {
             let parameter_slot = parameter_index as u32;
             self.fill_parameter(function_index, (parameter_index, function_parameter));
-            if let Some(type_set) = function_parameter.declared_type {
-                self.check_type(CheckedType {
-                    source_operand: ValueOperand::SlotValue(parameter_slot),
-                    target_slot: parameter_slot,
-                    type_set,
-                    strict_rule: self.find_caller_rule(),
-                    checked_place: (function_index, parameter_slot),
-                    instruction_place: create_place(function_parameter.line_number, [0, 0]),
-                });
-            }
+            self.check_parameter((function_index, parameter_slot), function_parameter);
+        }
+    }
+
+    /// The check of a parameter's type, when it has one. The value of one by
+    /// reference is checked apart, then is the variable's too when the
+    /// check made it another.
+    fn check_parameter(
+        &mut self,
+        (function_index, parameter_slot): (u32, u32),
+        function_parameter: &FunctionParameter,
+    ) {
+        let Some(type_set) = function_parameter.declared_type else {
+            return;
+        };
+        let is_apart = function_parameter.is_checked_apart();
+        let checked_slot = match is_apart {
+            true => self.allocate_temporary(),
+            false if function_parameter.is_reference => return,
+            false => parameter_slot,
+        };
+        if is_apart {
+            self.emit_instruction(
+                CodeInstruction::ReadShared {
+                    target_slot: checked_slot,
+                    variable_slot: parameter_slot,
+                    frame_index: 0,
+                    is_quiet: true,
+                    is_taken: false,
+                },
+                InstructionPlace::default(),
+            );
+        }
+        self.check_type(CheckedType {
+            source_operand: ValueOperand::SlotValue(checked_slot),
+            target_slot: checked_slot,
+            type_set,
+            strict_rule: self.find_caller_rule(),
+            checked_place: (function_index, parameter_slot),
+            instruction_place: create_place(function_parameter.line_number, [0, 0]),
+        });
+        if is_apart {
+            self.emit_instruction(
+                CodeInstruction::WriteShared {
+                    variable_slot: parameter_slot,
+                    source_operand: ValueOperand::SlotValue(checked_slot),
+                },
+                InstructionPlace::default(),
+            );
+            // An array it kept would be copied when it is changed.
+            self.emit_instruction(
+                CodeInstruction::UnsetSlot {
+                    variable_slot: checked_slot,
+                    keeps_room: false,
+                },
+                InstructionPlace::default(),
+            );
         }
     }
 
@@ -5243,24 +6388,14 @@ impl BlockCompiler {
         let parameter_items = &function_body.parameter_items[..function_body.count_required()];
         for (parameter_index, function_parameter) in parameter_items.iter().enumerate() {
             let parameter_slot = parameter_index as u32;
-            let instruction_place = create_place(function_parameter.line_number, [0, 0]);
             self.emit_instruction(
                 CodeInstruction::CheckGiven {
                     function_index,
                     parameter_index: parameter_slot,
                 },
-                instruction_place,
+                create_place(function_parameter.line_number, [0, 0]),
             );
-            if let Some(type_set) = function_parameter.declared_type {
-                self.check_type(CheckedType {
-                    source_operand: ValueOperand::SlotValue(parameter_slot),
-                    target_slot: parameter_slot,
-                    type_set,
-                    strict_rule: self.find_caller_rule(),
-                    checked_place: (function_index, parameter_slot),
-                    instruction_place,
-                });
-            }
+            self.check_parameter((function_index, parameter_slot), function_parameter);
         }
         // One had none: this never runs.
         let null_index = self.find_constant_index(ScriptConstant::NullValue);
@@ -5413,6 +6548,8 @@ impl BlockCompiler {
             | CodeInstruction::CheckGiven { .. }
             | CodeInstruction::EnterBody { .. }
             | CodeInstruction::RefuseReference { .. }
+            | CodeInstruction::RefuseArgument { .. }
+            | CodeInstruction::RefuseUnbuilt { .. }
             // What was worked out stays in the parameter.
             | CodeInstruction::KeepDefault { .. } => None,
             CodeInstruction::CopyValue {
@@ -5487,14 +6624,57 @@ impl BlockCompiler {
             | CodeInstruction::ListGlobals { target_slot } => {
                 known_slot(target_slot, TypeSet::ARRAY_TYPE)
             }
-            CodeInstruction::ReadGlobal { target_slot, .. } => unknown_slot(target_slot),
+            CodeInstruction::ReadGlobal { target_slot, .. }
+            | CodeInstruction::ReadShared { target_slot, .. } => unknown_slot(target_slot),
+            // No step but these reads a variable used with `&`.
+            CodeInstruction::WriteShared { .. }
+            | CodeInstruction::ShareSlot { .. }
+            | CodeInstruction::ShareGlobal { .. }
+            | CodeInstruction::BindResult { .. } => None,
+            CodeInstruction::ShareSpread {
+                array_slot,
+                source_slot,
+                ..
+            } => (source_slot == NO_RESULT_SLOT)
+                .then(|| unknown_slot(array_slot))
+                .flatten(),
+            CodeInstruction::StartSharedWalk { list_slot, .. }
+            | CodeInstruction::EndSharedWalk { list_slot } => {
+                second_write = unknown_slot(list_slot + 1);
+                unknown_slot(list_slot)
+            }
+            CodeInstruction::StartPlainWalk {
+                list_slot,
+                plain_slot,
+                ..
+            }
+            | CodeInstruction::TurnPlainWalk {
+                list_slot,
+                plain_slot,
+                ..
+            } => {
+                second_write = unknown_slot(list_slot);
+                unknown_slot(plain_slot)
+            }
+            CodeInstruction::WalkShared {
+                value_slot,
+                key_slot,
+                ..
+            } => {
+                second_write =
+                    (key_slot != NO_RESULT_SLOT).then_some((key_slot, TypeSet::MIXED_TYPE));
+                unknown_slot(value_slot)
+            }
             // One of the script's own variables, which only the script's own
             // code has in a slot.
-            CodeInstruction::WriteGlobal { .. } | CodeInstruction::UnsetGlobal { .. }
+            CodeInstruction::WriteGlobal { .. }
+            | CodeInstruction::UnsetGlobal { .. }
+            | CodeInstruction::FillGlobal { .. }
                 if self.is_compiling_body || self.current_frame_index != 0 =>
             {
                 None
             }
+            CodeInstruction::FillGlobal { global_slot } => unknown_slot(global_slot),
             CodeInstruction::MoveValue {
                 target_slot,
                 source_slot,
@@ -5626,12 +6806,11 @@ impl BlockCompiler {
             }
         };
         // Any function the script calls, and its error handler, may change
-        // the script's own variables by `$GLOBALS`.
-        let is_shared_scope =
-            self.changes_outside && !self.is_compiling_body && self.current_frame_index == 0;
+        // the variables of the script's own that it reaches.
+        let is_script_scope = !self.is_compiling_body && self.current_frame_index == 0;
         let instruction_index = self.instruction_items.len();
         for (written_slot, slot_types) in [first_write, second_write].into_iter().flatten() {
-            let slot_types = if is_shared_scope && written_slot < self.variable_count {
+            let slot_types = if is_script_scope && self.may_change_outside(written_slot) {
                 TypeSet::MIXED_TYPE
             } else {
                 slot_types
@@ -5639,6 +6818,37 @@ impl BlockCompiler {
             self.known_types
                 .note_slot(instruction_index, written_slot, slot_types);
         }
+    }
+
+    /// Whether a copied body may change this variable of the scope it is
+    /// copied into, by naming one of the script's own.
+    fn may_body_change(&self, inline_body: &InlineBody, variable_slot: u32) -> bool {
+        inline_body.changes_globals
+            && (self.is_arriving_code
+                || self.current_frame_index == 0
+                    && inline_body
+                        .changed_slots
+                        .as_ref()
+                        .is_none_or(|changed_slots| changed_slots.contains(&variable_slot)))
+    }
+
+    /// Whether the code being compiled runs in the script's own scope.
+    fn is_script_scope(&self) -> bool {
+        self.current_frame_index == 0 && !self.is_arriving_code
+    }
+
+    /// Whether a variable of the script's own scope has a value, in code
+    /// of that scope. What a `static` variable keeps is never taken away.
+    fn has_surely_value(&self, global_slot: u32) -> bool {
+        self.surely_set_slots.contains(&global_slot) || global_slot >= self.static_start
+    }
+
+    /// Whether code of another scope may change this slot of the frame 0.
+    fn may_change_outside(&self, written_slot: u32) -> bool {
+        written_slot < self.outside_end
+            && (self.changes_outside
+                || written_slot >= self.static_start
+                || self.global_slot_items.contains(&written_slot))
     }
 
     /// A function's own statements, and what stops the script when it ends
@@ -5666,9 +6876,18 @@ impl BlockCompiler {
             }
         }
         if let Some(rest_line) = function_body.rest_line {
-            self.collect_rest(function_body.parameter_items.len() as u32, rest_line);
+            self.collect_rest(
+                function_body.parameter_items.len() as u32,
+                rest_line,
+                function_body.is_rest_reference,
+            );
         }
-        self.compile_statement_list(&function_body.statement_list);
+        let mut statement_list = &*function_body.statement_list;
+        if is_copied && function_body.gives_reference {
+            // Never reached ([`gives_returned_value`]).
+            statement_list = &statement_list[..statement_list.len() - 1];
+        }
+        self.compile_statement_list(statement_list);
         self.is_compiling_body = false;
         self.returned_check = None;
         if let Some(returned_type) = function_body.returned_type
@@ -6002,6 +7221,7 @@ impl BlockCompiler {
             let call_expression = ScriptExpression::CallByName {
                 name_value: Box::new(name_value),
                 argument_items: argument_items.to_vec(),
+                argument_lines: Box::default(),
                 find_kind: FindKind::VariableCall,
                 is_named: false,
                 line_number,
@@ -6047,8 +7267,21 @@ impl BlockCompiler {
                 self.strict_file_items.get(file_index) == self.strict_file_items.first()
             })
             && self.count_checked_parameters(function_index) <= MAX_COPIED_CHECKS
+            && (inline_body.first_value_slot.is_none()
+                || !argument_items.iter().any(is_changing_variables))
+            && (inline_body.shared_parameters.is_empty() || self.gives_plain_slots(argument_items))
         {
             let inline_body = inline_body.clone();
+            #[cfg(not(nphp_runtime))]
+            if let Some(first_value_slot) = inline_body.first_value_slot {
+                self.compile_later_call(
+                    (&inline_body, first_value_slot),
+                    (argument_items, &argument_places, name_items),
+                    line_number,
+                    target_slot,
+                );
+                return;
+            }
             self.compile_inline_call(
                 &inline_body,
                 (argument_items, &argument_places),
@@ -6066,6 +7299,112 @@ impl BlockCompiler {
         );
     }
 
+    /// A call of a function whose `static` variables get first values that
+    /// are worked out: made until they have them, then copied.
+    #[cfg(not(nphp_runtime))]
+    fn compile_later_call(
+        &mut self,
+        (inline_body, first_value_slot): (&InlineBody, u32),
+        (argument_items, argument_places, name_items): (
+            &[ScriptExpression],
+            &ArgumentPlaces,
+            &[ArgumentName],
+        ),
+        line_number: u32,
+        target_slot: u32,
+    ) {
+        let known_jump = if self.is_script_scope() {
+            self.emit_instruction(
+                CodeInstruction::JumpIfPresent {
+                    checked_slot: first_value_slot,
+                    jump_when: true,
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            )
+        } else {
+            self.emit_known_jump(first_value_slot)
+        };
+        let mut branch_start = self.enter_branch();
+        self.compile_call(
+            inline_body.function_index,
+            (argument_items, argument_places, name_items),
+            line_number,
+            target_slot,
+        );
+        self.leave_branch(&mut branch_start);
+        let end_jump = self.emit_instruction(
+            CodeInstruction::JumpTo { target_index: 0 },
+            InstructionPlace::default(),
+        );
+        self.patch_jump_here(known_jump);
+        self.compile_inline_call(
+            inline_body,
+            (argument_items, argument_places),
+            line_number,
+            target_slot,
+            None,
+        );
+        self.leave_branch(&mut branch_start);
+        self.given_variable = None;
+        self.patch_jump_here(end_jump);
+    }
+
+    /// Whether a call of the function at `function_index` is copied when it
+    /// gives this many values, none by name, and its variables by reference
+    /// have none.
+    fn copies_sharing_call(&self, function_index: usize, argument_count: usize) -> bool {
+        let call_target = &self.call_target_items[function_index];
+        let inline_body = self
+            .inline_body_items
+            .get(call_target.function_index as usize)
+            .and_then(Option::as_ref);
+        call_target.is_on_from_start
+            && inline_body.is_some_and(|inline_body| {
+                inline_body.has_defaults_for(&ArgumentPlaces::list_in_order(argument_count))
+                    && inline_body.rule_file_index.is_none_or(|file_index| {
+                        self.strict_file_items.get(file_index) == self.strict_file_items.first()
+                    })
+            })
+            && self.count_checked_parameters(call_target.function_index) <= MAX_COPIED_CHECKS
+    }
+
+    /// Whether each variable a call gives by reference needs none
+    /// ([`crate::shared_variables::SharedScope::settle_calls`]).
+    fn gives_plain_slots(&self, argument_items: &[ScriptExpression]) -> bool {
+        list_given_slots(argument_items).is_some_and(|given_slots| {
+            !given_slots
+                .into_iter()
+                .any(|given_slot| self.is_shared_slot(given_slot))
+        })
+    }
+
+    /// A variable a copied call uses by reference: `null` when it has no
+    /// value, with no warning.
+    fn fill_given_variable(&mut self, variable_slot: u32) {
+        if self.surely_set_slots.contains(&variable_slot) {
+            return;
+        }
+        let present_jump = self.emit_instruction(
+            CodeInstruction::JumpIfPresent {
+                checked_slot: variable_slot,
+                jump_when: true,
+                target_index: 0,
+            },
+            InstructionPlace::default(),
+        );
+        let null_operand = self.add_constant(ScriptConstant::NullValue);
+        self.emit_instruction(
+            CodeInstruction::CopyValue {
+                target_slot: variable_slot,
+                source_operand: null_operand,
+            },
+            InstructionPlace::default(),
+        );
+        self.patch_jump_here(present_jump);
+        self.mark_slot_set(variable_slot);
+    }
+
     /// A call whose last values have names. The parameters of the program's
     /// own function are known now; those of a function found when the call
     /// runs, or that code from `eval` may declare, then.
@@ -6080,6 +7419,7 @@ impl BlockCompiler {
                 written_name,
                 argument_items,
                 line_number,
+                ..
             } => self.compile_program_call(
                 (*function_index, written_name.as_deref()),
                 (argument_items, name_items),
@@ -6166,7 +7506,10 @@ impl BlockCompiler {
             self.allocate_temporary();
         }
         for (argument_index, argument_value) in argument_items.iter().enumerate() {
-            self.compile_into(argument_value, argument_slot + argument_index as u32);
+            self.compile_found_value(
+                argument_value,
+                (argument_slot + argument_index as u32, callee_slot),
+            );
             if let Some(name_index) = argument_index.checked_sub(positional_count)
                 && !own_number.is_some_and(|own_number| {
                     is_own_name_right(own_number, positional_count, name_items, name_index)
@@ -6422,6 +7765,7 @@ impl BlockCompiler {
                 self.inline_body_items
                     .get(function_index as usize)?
                     .as_ref()
+                    .filter(|inline_body| inline_body.first_value_slot.is_none())
             })
             .find(|inline_body| {
                 inline_body
@@ -6892,8 +8236,51 @@ impl BlockCompiler {
                 },
                 create_place(line_number, [name_compiled.read_line, 0]),
             );
+            self.refuse_found_callers(callee_slot, line_number);
         }
         callee_slot
+    }
+
+    /// Stops where the function found in `callee_slot` is one of PHP's that
+    /// call another, in a script with parameters by reference: PHP warns
+    /// of each value such a one gives a function by them.
+    fn refuse_found_callers(&mut self, callee_slot: u32, line_number: u32) {
+        if !self.has_references {
+            return;
+        }
+        // PHP's own functions are below the others.
+        let mut emit_jump = |comparison_operator, compared_number| {
+            self.emit_instruction(
+                CodeInstruction::JumpIfCompare {
+                    comparison_operator,
+                    jump_when: true,
+                    left_operand: ValueOperand::SlotValue(callee_slot),
+                    right_operand: ValueOperand::ConstantValue(compared_number),
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            )
+        };
+        let own_jump = emit_jump(ComparisonOperator::IsGreater, -1);
+        let refuse_jumps = [
+            USER_CALL_FUNCTION,
+            ARRAY_CALL_FUNCTION,
+            SET_HANDLER_FUNCTION,
+            REGISTER_SHUTDOWN_FUNCTION,
+        ]
+        .map(|own_number| emit_jump(ComparisonOperator::IsIdentical, own_number));
+        let other_jump = self.emit_jump();
+        let refuse_index = self.find_next_index();
+        for refuse_jump in refuse_jumps {
+            self.patch_jump(refuse_jump, refuse_index);
+        }
+        self.emit_instruction(
+            CodeInstruction::RefuseUnbuilt { is_call: true },
+            create_place(line_number, [0, 0]),
+        );
+        let next_index = self.find_next_index();
+        self.patch_jump(own_jump, next_index);
+        self.patch_jump(other_jump, next_index);
     }
 
     /// The instructions of a body with jumps, or a `return` before its
@@ -6905,16 +8292,51 @@ impl BlockCompiler {
         &mut self,
         inline_body: &InlineBody,
         copied_call: &CopiedCall,
-        inline_site: u32,
-        target_slot: u32,
-    ) {
+        (inline_site, target_slot): (u32, u32),
+        #[cfg_attr(nphp_runtime, allow(unused_mut))] mut released_slots: Vec<u32>,
+    ) -> Vec<u32> {
         let start_index = self.instruction_items.len();
-        let given_items = inline_body.list_given_values();
+        let temporary_start = copied_call.slot_offset + inline_body.variable_count;
+        let mut nested_sites = Vec::new();
+        #[cfg_attr(nphp_runtime, allow(unused_mut))]
+        let mut step_items: Vec<CopiedStep> = inline_body
+            .instruction_items
+            .iter()
+            .zip(&inline_body.place_items)
+            .map(|(&code_instruction, &instruction_place)| {
+                let copy_place = InstructionPlace {
+                    inline_site: self.nest_site(
+                        instruction_place.inline_site,
+                        (copied_call, inline_site),
+                        &mut nested_sites,
+                    ),
+                    ..instruction_place
+                };
+                (move_slots(code_instruction, copied_call), copy_place)
+            })
+            .collect();
+        // In the script's own scope, `$GLOBALS['name']` is the variable.
+        #[cfg(not(nphp_runtime))]
+        if self.is_script_scope() && step_items.iter().any(|step| is_global_step(step.0)) {
+            let mut followed_slots = Vec::new();
+            step_items = crate::joined_globals::join_paths(
+                &step_items,
+                (
+                    temporary_start,
+                    copied_call.slot_offset + inline_body.parameter_count,
+                ),
+                &mut released_slots,
+                |global_slot| self.has_surely_value(global_slot),
+                &mut followed_slots,
+            );
+            self.show_followed(inline_site, &followed_slots);
+        }
+        let given_items = InlineBody::list_given_values(&step_items, temporary_start);
         // Where each instruction's copy starts: a `return` takes two, or
         // only its jump when the value is written where the call's goes.
         let mut copy_index = self.instruction_items.len() as u32;
-        let mut copy_items = Vec::with_capacity(inline_body.instruction_items.len() + 1);
-        for (body_index, code_instruction) in inline_body.instruction_items.iter().enumerate() {
+        let mut copy_items = Vec::with_capacity(step_items.len() + 1);
+        for (body_index, (code_instruction, _)) in step_items.iter().enumerate() {
             copy_items.push(copy_index);
             copy_index += match code_instruction {
                 CodeInstruction::ReturnValue { .. } if !given_items[body_index] => 2,
@@ -6929,19 +8351,10 @@ impl BlockCompiler {
             inline_site,
             ..InstructionPlace::default()
         };
-        for (body_index, (&code_instruction, &instruction_place)) in inline_body
-            .instruction_items
-            .iter()
-            .zip(&inline_body.place_items)
-            .enumerate()
-        {
+        for (body_index, &(moved_step, copy_place)) in step_items.iter().enumerate() {
             let is_given = given_items.get(body_index + 1) == Some(&true);
-            let copy_place = InstructionPlace {
-                inline_site,
-                ..instruction_place
-            };
             end_place = copy_place;
-            match move_slots(code_instruction, copied_call) {
+            match moved_step {
                 CodeInstruction::ReturnValue { return_operand } => {
                     if !given_items[body_index] {
                         self.emit_instruction(
@@ -7002,6 +8415,7 @@ impl BlockCompiler {
                 leaves_gap: false,
             });
         }
+        released_slots
     }
 
     /// The block compiled so far, which ends there.
@@ -7030,11 +8444,15 @@ impl BlockCompiler {
             level_items: Vec::new(),
             label_place_map: NameMap::default(),
             waiting_name_items: Vec::new(),
+            late_read_items: Vec::new(),
             surely_set_slots: Vec::new(),
             unset_scope: UnsetScope::default(),
             written_names: None,
+            shared_slot_map: SharedSlotMap::create_empty(),
             strict_file_items: Vec::new(),
             uses_eval: false,
+            has_references: false,
+            spread_sharing: None,
             returned_check: None,
             known_types: KnownTypes::default(),
             call_target_items: Vec::new(),
@@ -7042,12 +8460,18 @@ impl BlockCompiler {
             is_compiling_body: false,
             kept_array_slot: None,
             given_variable: None,
+            unused_slot: None,
             may_limit_time: false,
             #[cfg(not(nphp_runtime))]
             extension_needs: crate::extension_needs::ExtensionNeeds::default(),
             global_name_items: Vec::new(),
             global_slot_items: Vec::new(),
+            shared_global_slots: Vec::new(),
             changes_outside: false,
+            keeps_files: false,
+            static_start: 0,
+            outside_end: 0,
+            static_start_items: Vec::new(),
             is_arriving_code: false,
             named_read_slots: None,
             known_array_items: Vec::new(),
@@ -7107,6 +8531,8 @@ impl BlockCompiler {
                     create_place(source_notice.line_number, [0, 0]),
                 );
             }
+            #[cfg(not(nphp_runtime))]
+            self.start_static_variables(file_index);
             if file_index != 0 {
                 for &(function_index, line_number) in &script_file.declared_function_items {
                     self.emit_instruction(
@@ -7235,6 +8661,7 @@ impl BlockCompiler {
         };
         if let Some(read_slots) = &mut self.named_read_slots
             && let CodeInstruction::ReadByName { target_slot, .. }
+            | CodeInstruction::ReadShared { target_slot, .. }
             | CodeInstruction::ReadGlobal { target_slot, .. } = code_instruction
             && target_slot >= self.variable_count
         {
@@ -7274,7 +8701,20 @@ impl BlockCompiler {
         let Some(name_index) = find_global_name(name_operand) else {
             return (code_instruction, instruction_place);
         };
-        let (inner_name, known_slot) = self.global_name_items[name_index];
+        let (inner_name, known_place) = self.global_name_items[name_index];
+        let known_slot = match known_place {
+            Some(KnownPlace::OwnShared(variable_slot)) => {
+                return (
+                    create_shared_step(code_instruction, variable_slot),
+                    instruction_place,
+                );
+            }
+            Some(
+                KnownPlace::ScriptGlobal(global_slot) | KnownPlace::LinkedVariable(global_slot),
+            ) => Some(global_slot),
+            None => None,
+        };
+        let is_linked = matches!(known_place, Some(KnownPlace::LinkedVariable(_)));
         let is_script_frame = self.current_frame_index == 0 && !self.is_arriving_code;
         if known_slot.is_none() {
             instruction_place.operand_lines[0] = inner_name.read_line;
@@ -7291,7 +8731,7 @@ impl BlockCompiler {
             ) => CodeInstruction::ReadGlobal {
                 target_slot,
                 global_slot,
-                is_quiet,
+                is_quiet: is_quiet || is_linked,
                 is_taken,
             },
             (CodeInstruction::WriteByName { source_operand, .. }, Some(target_slot))
@@ -7349,7 +8789,11 @@ impl BlockCompiler {
         name_value: &ScriptExpression,
         global_index: Option<usize>,
     ) -> CompiledValue {
-        let known_slot = global_index.map(|global_index| self.global_slot_items[global_index]);
+        // One used with `&` is found by its name, which leaves what shares
+        // its value as it is.
+        let known_slot = global_index
+            .map(|global_index| self.global_slot_items[global_index])
+            .filter(|global_slot| !self.shared_global_slots.contains(global_slot));
         let inner_name = match known_slot {
             Some(_) => CompiledValue {
                 value_operand: ValueOperand::ConstantValue(0),
@@ -7357,7 +8801,16 @@ impl BlockCompiler {
             },
             None => self.compile_value(name_value),
         };
-        self.global_name_items.push((inner_name, known_slot));
+        self.push_known_name(inner_name, known_slot.map(KnownPlace::ScriptGlobal))
+    }
+
+    /// The operand for a name [`Self::create_global_step`] looks up.
+    fn push_known_name(
+        &mut self,
+        inner_name: CompiledValue,
+        known_place: Option<KnownPlace>,
+    ) -> CompiledValue {
+        self.global_name_items.push((inner_name, known_place));
         CompiledValue {
             value_operand: ValueOperand::ConstantItem(
                 GLOBAL_NAME_BASE + self.global_name_items.len() as u32 - 1,
@@ -7715,8 +9168,8 @@ impl BlockCompiler {
                 right_value,
                 line_number,
             } if !is_constant_expression(condition_value) => {
-                let left_compiled = self.compile_value(left_value);
-                let right_compiled = self.compile_value(right_value);
+                let (left_compiled, right_compiled) =
+                    self.compile_sides(left_value, right_value, *line_number);
                 vec![self.emit_compare_jump(
                     (*comparison_operator, jump_when),
                     (left_compiled, right_compiled),
@@ -7909,44 +9362,7 @@ impl BlockCompiler {
     }
 
     fn aim_jump(&mut self, jump_index: usize, target_index: u32) {
-        match &mut self.instruction_items[jump_index] {
-            CodeInstruction::JumpTo {
-                target_index: jump_target,
-            }
-            | CodeInstruction::JumpIfLess {
-                target_index: jump_target,
-                ..
-            }
-            | CodeInstruction::JumpIfCompare {
-                target_index: jump_target,
-                ..
-            }
-            | CodeInstruction::JumpIfPresent {
-                target_index: jump_target,
-                ..
-            }
-            | CodeInstruction::WalkNext {
-                target_index: jump_target,
-                ..
-            }
-            | CodeInstruction::StartDefault {
-                target_index: jump_target,
-                ..
-            }
-            | CodeInstruction::JumpUnlessDeclared {
-                target_index: jump_target,
-                ..
-            }
-            | CodeInstruction::JumpUnlessArray {
-                target_index: jump_target,
-                ..
-            }
-            | CodeInstruction::JumpIfValue {
-                target_index: jump_target,
-                ..
-            } => *jump_target = target_index,
-            _ => unreachable!("the instruction is not a jump"),
-        }
+        change_jump_target(&mut self.instruction_items[jump_index], target_index);
     }
 
     fn compile_statement_list(&mut self, statement_list: &[ScriptStatement]) {
@@ -8270,13 +9686,17 @@ impl BlockCompiler {
                 function_index,
                 written_name,
                 argument_items,
+                argument_lines,
                 line_number,
-            } if has_spread(argument_items) => Some(ScriptExpression::CallFunction {
-                function_index: *function_index,
-                written_name: written_name.clone(),
-                argument_items: self.flatten_call_spreads(argument_items)?,
-                line_number: *line_number,
-            }),
+            } if has_spread(argument_items) && self.spread_sharing.is_none() => {
+                Some(ScriptExpression::CallFunction {
+                    function_index: *function_index,
+                    written_name: written_name.clone(),
+                    argument_items: self.flatten_call_spreads(argument_items)?,
+                    argument_lines: argument_lines.clone(),
+                    line_number: *line_number,
+                })
+            }
             _ => None,
         }
     }
@@ -8307,6 +9727,7 @@ impl BlockCompiler {
     fn compile_statement(&mut self, script_statement: &ScriptStatement) {
         let read_count = self.named_read_slots.as_ref().map_or(0, Vec::len);
         self.compile_plain_statement(script_statement);
+        debug_assert!(self.late_read_items.is_empty(), "a read nothing waits for");
         self.release_named_reads(read_count, None);
     }
 
@@ -8470,13 +9891,22 @@ impl BlockCompiler {
                 body_list,
                 line_number,
             } => {
-                let walked_compiled = self.compile_value(walked_value);
-                let array_walk = self.start_walk(
-                    walked_compiled,
-                    value_target,
-                    key_target.as_ref(),
-                    *line_number,
-                );
+                let array_walk = if value_target.has_shared_target() {
+                    self.start_shared_walk(
+                        walked_value,
+                        value_target,
+                        key_target.as_ref(),
+                        *line_number,
+                    )
+                } else {
+                    let walked_compiled = self.compile_value(walked_value);
+                    self.start_walk(
+                        walked_compiled,
+                        value_target,
+                        key_target.as_ref(),
+                        *line_number,
+                    )
+                };
                 self.compile_statement_list(body_list);
                 self.finish_walk(array_walk);
             }
@@ -8502,6 +9932,9 @@ impl BlockCompiler {
                     },
                     create_place(*line_number, [0, 0]),
                 );
+            }
+            ScriptStatement::LinkVariable(linked_variable) => {
+                self.compile_link(linked_variable);
             }
             ScriptStatement::PlaceLabel(label_index) => {
                 // A `goto` may come from where no variable has a value.
@@ -8540,12 +9973,20 @@ impl BlockCompiler {
                         read_line: 0,
                     },
                 };
-                let compiled_value = self.check_returned(compiled_value, *line_number);
+                let compiled_value = if return_value
+                    .as_ref()
+                    .is_some_and(ScriptExpression::is_shared_element)
+                {
+                    self.check_given_reference(compiled_value, *line_number)
+                } else {
+                    self.check_returned(compiled_value, *line_number)
+                };
                 let return_operand = compiled_value.value_operand;
                 // A function's frame ends with it, and a file's goes on.
                 if !self.is_compiling_body {
                     self.release_walks(self.level_items.len());
                 } else {
+                    self.end_shared_walks();
                     // It may be copied into the frame that calls it.
                     self.release_named_reads(0, Some(return_operand));
                 }
@@ -8559,6 +10000,195 @@ impl BlockCompiler {
                 );
             }
         }
+    }
+
+    /// [`Self::check_returned`] in a function that gives a reference, whose
+    /// value is what the type is checked of.
+    #[cold]
+    #[inline(never)]
+    fn check_given_reference(
+        &mut self,
+        compiled_value: CompiledValue,
+        line_number: u32,
+    ) -> CompiledValue {
+        let ValueOperand::SlotValue(reference_slot) = compiled_value.value_operand else {
+            unreachable!("a reference is in a slot")
+        };
+        let held_slot = self.read_reference(reference_slot);
+        let instruction_count = self.instruction_items.len();
+        let checked_value = self.check_returned(
+            CompiledValue {
+                value_operand: ValueOperand::SlotValue(held_slot),
+                read_line: 0,
+            },
+            line_number,
+        );
+        if self.instruction_items.len() == instruction_count {
+            // It says no type: nothing was checked.
+            self.instruction_items.pop();
+            self.place_items.pop();
+        } else {
+            self.emit_instruction(
+                CodeInstruction::WriteShared {
+                    variable_slot: reference_slot,
+                    source_operand: checked_value.value_operand,
+                },
+                InstructionPlace::default(),
+            );
+        }
+        self.release_temporary(held_slot);
+        compiled_value
+    }
+
+    /// [`CodeInstruction::BindResult`].
+    fn bind_result(
+        &mut self,
+        target_slot: u32,
+        source_slot: u32,
+        (notice_text, line_number): (Option<&str>, u32),
+    ) {
+        let text_index = notice_text.map(|notice_text| {
+            self.text_items.push(notice_text.as_bytes().to_vec());
+            self.text_items.len() as u32 - 1
+        });
+        self.emit_instruction(
+            CodeInstruction::BindResult {
+                target_slot,
+                source_slot,
+                text_index,
+            },
+            create_place(line_number, [0, 0]),
+        );
+    }
+
+    /// What a call gives, as what is done with it needs it.
+    #[cold]
+    #[inline(never)]
+    fn compile_shared_call(&mut self, shared_call: &SharedCall, target_slot: u32) {
+        let result_slot = self.allocate_temporary();
+        self.compile_into(&shared_call.call_expression, result_slot);
+        let notice_text = shared_call.shared_use.find_notice();
+        if notice_text.is_some() {
+            self.bind_result(
+                NO_RESULT_SLOT,
+                result_slot,
+                (notice_text, shared_call.line_number),
+            );
+        }
+        self.emit_instruction(
+            match shared_call.shared_use {
+                SharedUse::ReadValue => CodeInstruction::ReadShared {
+                    target_slot,
+                    variable_slot: result_slot,
+                    frame_index: self.current_frame_index,
+                    is_quiet: true,
+                    is_taken: false,
+                },
+                _ => CodeInstruction::ShareSlot {
+                    target_slot,
+                    source_slot: result_slot,
+                },
+            },
+            InstructionPlace::default(),
+        );
+        // A reference kept there would count as one of the script's.
+        self.release_reference(result_slot);
+        self.release_temporary(result_slot);
+    }
+
+    /// Lets go of a reference in a temporary value.
+    fn release_reference(&mut self, reference_slot: u32) {
+        self.emit_instruction(
+            CodeInstruction::UnsetSlot {
+                variable_slot: reference_slot,
+                keeps_room: false,
+            },
+            InstructionPlace::default(),
+        );
+    }
+
+    /// `<target> = &<call>`; the slot of its value, if `gives_value`.
+    #[cold]
+    #[inline(never)]
+    fn compile_shared_result(&mut self, assign_shared: &AssignShared, gives_value: bool) -> u32 {
+        let AssignShared {
+            assign_target,
+            source_value: ScriptExpression::SharedCall(shared_call),
+            line_number,
+        } = assign_shared
+        else {
+            unreachable!("only a call is assigned so")
+        };
+        let place_items = match assign_target {
+            AssignTarget::TextOffset {
+                base_target,
+                key_items,
+                ..
+            } => Some((base_target, self.compile_key_list(base_target, key_items))),
+            _ => None,
+        };
+        let result_slot = self.allocate_temporary();
+        self.compile_into(&shared_call.call_expression, result_slot);
+        let target_slot = find_shared_slot(assign_target).unwrap_or(NO_RESULT_SLOT);
+        if target_slot == NO_RESULT_SLOT || !self.retarget_reference(result_slot, target_slot) {
+            self.bind_result(
+                target_slot,
+                result_slot,
+                (shared_call.shared_use.find_notice(), *line_number),
+            );
+        }
+        let value_slot = match gives_value {
+            true => self.read_reference(match target_slot {
+                NO_RESULT_SLOT => result_slot,
+                _ => target_slot,
+            }),
+            false => NO_RESULT_SLOT,
+        };
+        if let Some((base_target, (name_operand, compiled_items))) = place_items {
+            self.emit_reference_store(
+                (base_target, name_operand),
+                &compiled_items,
+                (result_slot, *line_number),
+            );
+            self.release_reference(result_slot);
+        }
+        value_slot
+    }
+
+    /// Whether the last instruction took an element's reference for
+    /// `result_slot`: it gives it to the variable in `target_slot` itself
+    /// then, as `$target = &$list[$key]` does.
+    fn retarget_reference(&mut self, result_slot: u32, target_slot: u32) -> bool {
+        let Some(share_index) = self.instruction_items.iter().rposition(|code_instruction| {
+            // A copied call lets go of its temporary values after it.
+            match *code_instruction {
+                CodeInstruction::PathKey { .. } => false,
+                CodeInstruction::UnsetSlot { variable_slot, .. } => {
+                    variable_slot < self.variable_count
+                        || [result_slot, target_slot].contains(&variable_slot)
+                }
+                _ => true,
+            }
+        }) else {
+            return false;
+        };
+        let CodeInstruction::ChangePath {
+            result_slot: taken_slot,
+            container_slot,
+            path_action: PathAction::TakeReference,
+            ..
+        } = &mut self.instruction_items[share_index]
+        else {
+            return false;
+        };
+        if *taken_slot != result_slot || *container_slot == target_slot {
+            return false;
+        }
+        *taken_slot = target_slot;
+        if self.known_types.is_watching {
+            self.note_types(self.instruction_items[share_index]);
+        }
+        true
     }
 
     /// A jump to aim later.
@@ -8639,6 +10269,8 @@ impl BlockCompiler {
             }
         }
         ArrayWalk {
+            is_shared_walk: false,
+            walked_slot: list_slot,
             list_slot,
             value_slot,
             key_slot,
@@ -8647,6 +10279,417 @@ impl BlockCompiler {
             branch_start,
             line_number,
         }
+    }
+
+    /// [`Self::start_walk`] by reference.
+    #[cold]
+    #[inline(never)]
+    fn start_shared_walk(
+        &mut self,
+        walked_value: &ScriptExpression,
+        value_target: &AssignTarget,
+        key_target: Option<&AssignTarget>,
+        line_number: u32,
+    ) -> ArrayWalk {
+        let list_slot = self.allocate_temporary();
+        self.allocate_temporary();
+        let mut walked_slot = list_slot;
+        if let ScriptExpression::WalkVariable { variable_slot } = walked_value {
+            walked_slot = *variable_slot as u32;
+            // PHP warns of a variable with no value first.
+            if !self.surely_set_slots.contains(&walked_slot) {
+                let present_jump = self.emit_instruction(
+                    CodeInstruction::JumpIfPresent {
+                        checked_slot: walked_slot,
+                        jump_when: true,
+                        target_index: 0,
+                    },
+                    InstructionPlace::default(),
+                );
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot: list_slot,
+                        source_operand: ValueOperand::SlotValue(walked_slot),
+                    },
+                    create_place(line_number, [line_number, 0]),
+                );
+                self.patch_jump_here(present_jump);
+            }
+        } else if let ScriptExpression::ShareVariable { variable_slot } = walked_value {
+            // PHP warns of a variable with no value first.
+            // One with no value stays so.
+            self.emit_instruction(
+                CodeInstruction::ReadShared {
+                    target_slot: list_slot,
+                    variable_slot: *variable_slot as u32,
+                    frame_index: self.current_frame_index,
+                    is_quiet: false,
+                    is_taken: false,
+                },
+                create_place(line_number, [0, 0]),
+            );
+            let null_operand = self.add_constant(ScriptConstant::NullValue);
+            let empty_jump = self.emit_instruction(
+                CodeInstruction::JumpIfCompare {
+                    comparison_operator: ComparisonOperator::IsIdentical,
+                    jump_when: true,
+                    left_operand: ValueOperand::SlotValue(list_slot),
+                    right_operand: null_operand,
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            );
+            self.compile_into(walked_value, list_slot);
+            let start_index = self.find_next_index();
+            self.patch_jump(empty_jump, start_index);
+        } else {
+            self.compile_into(walked_value, list_slot);
+        }
+        self.emit_instruction(
+            CodeInstruction::StartSharedWalk {
+                list_slot,
+                walked_slot,
+            },
+            create_place(line_number, [line_number, 0]),
+        );
+        let start_jump = self.emit_jump();
+        let body_index = self.find_next_index();
+        self.known_types.forget_all();
+        self.forget_reached(None);
+        let branch_start = self.enter_branch();
+        self.level_items.push(LevelJumps {
+            walked_slot: Some(list_slot),
+            is_shared_walk: true,
+            ..LevelJumps::default()
+        });
+        let value_slot = match value_target {
+            AssignTarget::SharedTarget(inner_target)
+                if let Some(variable_slot) = find_shared_slot(inner_target) =>
+            {
+                variable_slot
+            }
+            _ => self.allocate_temporary(),
+        };
+        let key_slot = key_target.map_or(NO_RESULT_SLOT, |_| self.allocate_temporary());
+        match value_target {
+            AssignTarget::SharedTarget(inner_target) => {
+                if find_shared_slot(inner_target).is_none() {
+                    self.store_reference(inner_target, value_slot);
+                }
+            }
+            AssignTarget::ElementList { pattern_items } => {
+                self.take_shared_elements(pattern_items, value_slot);
+                self.release_temporary(value_slot);
+            }
+            _ => unreachable!("a loop by reference has one"),
+        }
+        if let Some(key_target) = key_target {
+            self.emit_target_store(key_target, key_slot, line_number);
+        }
+        ArrayWalk {
+            is_shared_walk: true,
+            walked_slot,
+            list_slot,
+            value_slot,
+            key_slot,
+            start_jump,
+            body_index,
+            branch_start,
+            line_number,
+        }
+    }
+
+    /// Makes `assign_target` the reference that is in the temporary value
+    /// `reference_slot`, which goes.
+    fn store_reference(&mut self, assign_target: &AssignTarget, reference_slot: u32) {
+        if let Some(variable_slot) = find_shared_slot(assign_target) {
+            self.emit_instruction(
+                CodeInstruction::MoveValue {
+                    target_slot: variable_slot,
+                    source_slot: reference_slot,
+                },
+                InstructionPlace::default(),
+            );
+            return;
+        }
+        let AssignTarget::TextOffset {
+            base_target,
+            key_items,
+            line_number,
+        } = assign_target
+        else {
+            unreachable!("the reader refuses `&` of anything else")
+        };
+        let (name_operand, compiled_items) = self.compile_key_list(base_target, key_items);
+        self.emit_reference_store(
+            (base_target, name_operand),
+            &compiled_items,
+            (reference_slot, *line_number),
+        );
+    }
+
+    /// [`Self::store_reference`] in an element, once its keys are worked
+    /// out.
+    fn emit_reference_store(
+        &mut self,
+        (base_target, name_operand): (&AssignTarget, Option<ValueOperand>),
+        compiled_items: &[Option<CompiledValue>],
+        (reference_slot, line_number): (u32, u32),
+    ) {
+        let source_compiled = CompiledValue {
+            value_operand: ValueOperand::SlotValue(reference_slot),
+            read_line: 0,
+        };
+        self.emit_path_change(
+            (base_target, name_operand),
+            compiled_items,
+            (
+                PathAction::StoreReference,
+                Some(source_compiled),
+                line_number,
+            ),
+            NO_RESULT_SLOT,
+        );
+    }
+
+    /// The slot in the script's own frame of what `global` or `static`
+    /// links a variable with.
+    #[cfg(not(nphp_runtime))]
+    fn find_linked_slot(&self, linked_place: LinkedPlace) -> u32 {
+        match linked_place {
+            LinkedPlace::GlobalVariable(global_index) => self.global_slot_items[global_index],
+            LinkedPlace::StaticVariable(static_index) => self.static_start + static_index as u32,
+        }
+    }
+
+    /// `global $name;` or `static $name = <value>;`.
+    #[cfg(not(nphp_runtime))]
+    fn compile_link(&mut self, linked_variable: &LinkedVariable) {
+        let global_slot = self.find_linked_slot(linked_variable.linked_place);
+        if let Some(initial_value) = &linked_variable.initial_value {
+            self.compile_first_value(initial_value, global_slot);
+        }
+        let shared_slot = match &linked_variable.shared_target {
+            Some(AssignTarget::SharedTarget(shared_target)) => find_shared_slot(shared_target),
+            _ => None,
+        };
+        let link_instruction = match (shared_slot, linked_variable.linked_place) {
+            (Some(target_slot), _) if self.current_frame_index == 0 => CodeInstruction::ShareSlot {
+                target_slot,
+                source_slot: global_slot,
+            },
+            (Some(target_slot), _) => CodeInstruction::ShareGlobal {
+                target_slot,
+                global_slot,
+            },
+            (None, LinkedPlace::GlobalVariable(_)) => CodeInstruction::FillGlobal { global_slot },
+            (None, LinkedPlace::StaticVariable(_)) => return,
+        };
+        self.emit_instruction(link_instruction, InstructionPlace::default());
+    }
+
+    /// The value a `static` variable starts with, worked out when its
+    /// declaration first runs: the slot after its own says whether it did.
+    #[cfg(not(nphp_runtime))]
+    fn compile_first_value(&mut self, initial_value: &ScriptExpression, global_slot: u32) {
+        let known_jump = self.emit_known_jump(global_slot + 1);
+        let mut branch_start = self.enter_branch();
+        let value_compiled = self.compile_value(initial_value);
+        // A call in it may have run the declaration too: the value that
+        // one worked out stays.
+        let again_jump = self.emit_known_jump(global_slot + 1);
+        for (written_slot, source_compiled) in [
+            (global_slot, value_compiled),
+            (
+                global_slot + 1,
+                CompiledValue {
+                    value_operand: ValueOperand::ConstantValue(1),
+                    read_line: 0,
+                },
+            ),
+        ] {
+            self.emit_instruction(
+                CodeInstruction::WriteGlobal {
+                    global_slot: written_slot,
+                    source_operand: source_compiled.value_operand,
+                },
+                create_place(source_compiled.read_line, [source_compiled.read_line, 0]),
+            );
+        }
+        self.leave_branch(&mut branch_start);
+        self.patch_jump_here(again_jump);
+        self.patch_jump_here(known_jump);
+    }
+
+    /// Jumps when a slot of the script's own frame has a value.
+    #[cfg(not(nphp_runtime))]
+    fn emit_known_jump(&mut self, global_slot: u32) -> usize {
+        let checked_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::ReadGlobal {
+                target_slot: checked_slot,
+                global_slot,
+                is_quiet: true,
+                is_taken: false,
+            },
+            InstructionPlace::default(),
+        );
+        self.emit_instruction(
+            CodeInstruction::JumpIfPresent {
+                checked_slot,
+                jump_when: true,
+                target_index: 0,
+            },
+            InstructionPlace::default(),
+        )
+    }
+
+    /// What `static` variables have when a file starts: the first file
+    /// gives those of every function their written values, and each file
+    /// makes those of its own code new.
+    #[cfg(not(nphp_runtime))]
+    fn start_static_variables(&mut self, file_index: usize) {
+        let start_items = core::mem::take(&mut self.static_start_items);
+        for static_start in &start_items {
+            if static_start.file_index != file_index {
+                continue;
+            }
+            let global_slot =
+                self.find_linked_slot(LinkedPlace::StaticVariable(static_start.static_index));
+            if static_start.is_fresh && file_index != 0 {
+                for unset_slot in [global_slot, global_slot + 1] {
+                    self.emit_instruction(
+                        CodeInstruction::UnsetGlobal {
+                            global_slot: unset_slot,
+                        },
+                        InstructionPlace::default(),
+                    );
+                }
+            }
+            if let Some(start_value) = &static_start.start_value {
+                let value_compiled = self.compile_value(start_value);
+                self.emit_instruction(
+                    CodeInstruction::WriteGlobal {
+                        global_slot,
+                        source_operand: value_compiled.value_operand,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+        }
+        self.static_start_items = start_items;
+    }
+
+    #[cfg(nphp_runtime)]
+    fn find_linked_slot(&self, linked_place: LinkedPlace) -> u32 {
+        match linked_place {}
+    }
+
+    #[cfg(nphp_runtime)]
+    fn compile_link(&mut self, linked_variable: &LinkedVariable) {
+        match linked_variable.linked_place {}
+    }
+
+    /// `&<target>`: its reference into `target_slot`.
+    fn compile_share(&mut self, shared_target: &AssignTarget, target_slot: u32) {
+        if let Some(source_slot) = find_shared_slot(shared_target) {
+            self.emit_instruction(
+                CodeInstruction::ShareSlot {
+                    target_slot,
+                    source_slot,
+                },
+                InstructionPlace::default(),
+            );
+            return;
+        }
+        let AssignTarget::TextOffset {
+            base_target,
+            key_items,
+            line_number,
+        } = shared_target
+        else {
+            unreachable!("the reader refuses `&` of anything else")
+        };
+        let (name_operand, compiled_items) = self.compile_key_list(base_target, key_items);
+        self.emit_path_change(
+            (base_target, name_operand),
+            &compiled_items,
+            (PathAction::TakeReference, None, *line_number),
+            target_slot,
+        );
+    }
+
+    /// [`Self::take_elements`] of a list with `&` in it, from the variable
+    /// or the element whose reference is in `source_slot`.
+    #[cold]
+    #[inline(never)]
+    fn take_shared_elements(&mut self, pattern_items: &[Option<PatternElement>], source_slot: u32) {
+        for (element_index, pattern_element) in pattern_items.iter().enumerate() {
+            let Some(pattern_element) = pattern_element else {
+                continue;
+            };
+            let line_number = pattern_element.line_number;
+            let index_value = ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(
+                element_index as i64,
+            ));
+            let key_value = pattern_element.key_value.as_ref().unwrap_or(&index_value);
+            if !pattern_element.element_target.has_shared_target() {
+                let held_slot = self.read_reference(source_slot);
+                self.take_elements(
+                    &[Some(PatternElement {
+                        key_value: Some(key_value.clone()),
+                        element_target: pattern_element.element_target.clone(),
+                        line_number,
+                    })],
+                    CompiledValue {
+                        value_operand: ValueOperand::SlotValue(held_slot),
+                        read_line: 0,
+                    },
+                );
+                self.release_temporary(held_slot);
+                continue;
+            }
+            let element_slot = self.allocate_temporary();
+            self.compile_share(
+                &AssignTarget::TextOffset {
+                    base_target: Box::new(AssignTarget::NamedVariable {
+                        name_value: Box::new(ScriptExpression::SharedName {
+                            variable_slot: source_slot as usize,
+                        }),
+                        line_number,
+                    }),
+                    key_items: vec![Some(key_value.clone())],
+                    line_number,
+                },
+                element_slot,
+            );
+            match &pattern_element.element_target {
+                AssignTarget::SharedTarget(inner_target) => {
+                    self.store_reference(inner_target, element_slot);
+                }
+                AssignTarget::ElementList { pattern_items } => {
+                    self.take_shared_elements(pattern_items, element_slot);
+                    self.release_temporary(element_slot);
+                }
+                _ => unreachable!("it was looked for just above"),
+            }
+        }
+    }
+
+    /// The value of the reference in `reference_slot`, in a temporary value.
+    fn read_reference(&mut self, reference_slot: u32) -> u32 {
+        let target_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::ReadShared {
+                target_slot,
+                variable_slot: reference_slot,
+                frame_index: self.current_frame_index,
+                is_quiet: true,
+                is_taken: false,
+            },
+            InstructionPlace::default(),
+        );
+        target_slot
     }
 
     /// Where a `foreach` puts a value or a key: the variable itself, or a
@@ -8711,6 +10754,9 @@ impl BlockCompiler {
                 self.take_elements(pattern_items, source_compiled);
                 self.release_temporary(source_slot);
             }
+            AssignTarget::SharedTarget(_) => {
+                unreachable!("what has one takes references")
+            }
         }
     }
 
@@ -8733,6 +10779,17 @@ impl BlockCompiler {
         source_value: &ScriptExpression,
         target_slot: Option<u32>,
     ) {
+        if source_value.is_shared_element() {
+            let source_slot = self.allocate_temporary();
+            self.compile_into(source_value, source_slot);
+            self.take_shared_elements(pattern_items, source_slot);
+            if let Some(target_slot) = target_slot {
+                let held_slot = self.read_reference(source_slot);
+                self.give_result(target_slot, held_slot);
+            }
+            self.release_temporary(source_slot);
+            return;
+        }
         if target_slot.is_none()
             && let ScriptExpression::ArrayLiteral { element_items, .. } = source_value
             && self.pass_elements(pattern_items, element_items, false)
@@ -9160,12 +11217,13 @@ impl BlockCompiler {
 
     /// `...$rest`: the values of the call past the parameters, at the start
     /// of a function's body.
-    fn collect_rest(&mut self, parameter_count: u32, line_number: u32) {
+    fn collect_rest(&mut self, parameter_count: u32, line_number: u32, is_reference: bool) {
         self.emit_instruction(
             CodeInstruction::ListArguments {
                 target_slot: parameter_count,
                 frame_index: self.current_frame_index,
                 first_position: parameter_count,
+                keeps_references: is_reference,
             },
             create_place(line_number, [0, 0]),
         );
@@ -9221,6 +11279,76 @@ impl BlockCompiler {
         }
     }
 
+    /// [`CodeInstruction::ShareSpread`] for each function the call may be
+    /// one of: before `spread_value` is read, when it is a variable, or
+    /// before the call.
+    #[cold]
+    #[inline(never)]
+    fn share_spread(
+        &mut self,
+        spread_sharing: &Option<(SharingTexts, bool)>,
+        callee_slot: u32,
+        (array_slot, line_number): (u32, u32),
+        spread_value: Option<&ScriptExpression>,
+    ) {
+        let Some((sharing_items, is_found)) = spread_sharing else {
+            return;
+        };
+        let source_slot = match spread_value {
+            Some(spread_value) => {
+                let source_slot = find_changed_target(spread_value)
+                    .as_ref()
+                    .and_then(find_shared_slot);
+                let Some(source_slot) = source_slot else {
+                    return;
+                };
+                source_slot
+            }
+            None => NO_RESULT_SLOT,
+        };
+        for (function_index, sharing_bytes) in sharing_items {
+            if spread_value.is_some() && SpreadSharing::read_bytes(sharing_bytes).gives_warnings() {
+                continue;
+            }
+            let next_jump =
+                is_found.then(|| self.emit_function_look(callee_slot, *function_index, false));
+            let text_index = self.text_items.len() as u32;
+            self.text_items.push(sharing_bytes.clone());
+            self.emit_instruction(
+                CodeInstruction::ShareSpread {
+                    array_slot,
+                    source_slot,
+                    text_index,
+                },
+                create_place(line_number, [0, 0]),
+            );
+            if let Some(next_jump) = next_jump {
+                let next_index = self.instruction_items.len() as u32;
+                self.patch_jump(next_jump, next_index);
+            }
+        }
+    }
+
+    /// Goes on elsewhere when the function whose number is in
+    /// `callee_slot` is `function_index` (`jump_when`), or when it isn't.
+    fn emit_function_look(
+        &mut self,
+        callee_slot: u32,
+        function_index: usize,
+        jump_when: bool,
+    ) -> usize {
+        self.emit_instruction(
+            CodeInstruction::JumpIfCompare {
+                comparison_operator: ComparisonOperator::IsIdentical,
+                jump_when,
+                left_operand: ValueOperand::SlotValue(callee_slot),
+                right_operand: ValueOperand::ConstantValue(function_index as i64),
+                target_index: 0,
+            },
+            InstructionPlace::default(),
+        )
+    }
+
     /// A call whose values are the elements of an array: `name(...$values)`
     /// or `call_user_func_array(name, $values)`. The function is found first
     /// (`found_name`: by a name and a kind; its number otherwise), then the
@@ -9232,6 +11360,7 @@ impl BlockCompiler {
         argument_items: &[ScriptExpression],
         (line_number, target_slot): (u32, u32),
     ) {
+        let spread_sharing = self.spread_sharing.take();
         let number_slot = self.allocate_temporary();
         // The function's number, then the array.
         let callee_slot = self.allocate_temporary();
@@ -9249,6 +11378,7 @@ impl BlockCompiler {
                     },
                     create_place(line_number, [name_compiled.read_line, 0]),
                 );
+                self.refuse_found_callers(callee_slot, line_number);
             }
             None => {
                 self.emit_instruction(
@@ -9262,6 +11392,12 @@ impl BlockCompiler {
         }
         match argument_items {
             [ScriptExpression::SpreadValue { spread_value, .. }] => {
+                self.share_spread(
+                    &spread_sharing,
+                    callee_slot,
+                    (NO_RESULT_SLOT, line_number),
+                    Some(spread_value),
+                );
                 self.compile_into(spread_value, array_slot);
             }
             [values_value] if is_array_call => self.compile_into(values_value, array_slot),
@@ -9278,12 +11414,35 @@ impl BlockCompiler {
                         line_number: spread_line,
                     } = argument_value
                     {
+                        self.share_spread(
+                            &spread_sharing,
+                            callee_slot,
+                            (array_slot, line_number),
+                            Some(spread_value),
+                        );
                         let source_compiled = self.compile_value(spread_value);
                         self.emit_spread(
                             array_slot,
                             source_compiled,
                             (argument_items.len() - 1 - argument_index, true),
                             *spread_line,
+                        );
+                        continue;
+                    }
+                    if spread_sharing.is_some() {
+                        let reference_slot = self.allocate_temporary();
+                        match argument_value {
+                            ScriptExpression::ShareFound(found_argument) => self
+                                .compile_found_argument(
+                                    found_argument,
+                                    (reference_slot, callee_slot),
+                                ),
+                            _ => self.compile_into(argument_value, reference_slot),
+                        }
+                        self.emit_reference_store(
+                            (&AssignTarget::VariableSlot(array_slot as usize), None),
+                            &[None],
+                            (reference_slot, line_number),
                         );
                         continue;
                     }
@@ -9300,6 +11459,12 @@ impl BlockCompiler {
                 }
             }
         }
+        self.share_spread(
+            &spread_sharing,
+            callee_slot,
+            (array_slot, line_number),
+            None,
+        );
         self.emit_instruction(
             CodeInstruction::CopyValue {
                 target_slot: number_slot,
@@ -9325,6 +11490,8 @@ impl BlockCompiler {
     /// The end of a `foreach`, after its body.
     fn finish_walk(&mut self, array_walk: ArrayWalk) {
         let ArrayWalk {
+            is_shared_walk,
+            walked_slot,
             list_slot,
             value_slot,
             key_slot,
@@ -9336,27 +11503,145 @@ impl BlockCompiler {
         self.leave_branch(&mut branch_start);
         self.patch_jump_here(start_jump);
         let leave_jumps = self.end_loop_body();
-        let next_jump = self.emit_instruction(
-            CodeInstruction::WalkNext {
+        let (next_instruction, next_place) = if is_shared_walk {
+            (
+                CodeInstruction::WalkShared {
+                    list_slot,
+                    walked_slot,
+                    value_slot,
+                    key_slot,
+                    target_index: 0,
+                },
+                create_place(line_number, [0, 0]),
+            )
+        } else {
+            (
+                CodeInstruction::WalkNext {
+                    list_slot,
+                    value_slot,
+                    key_slot,
+                    target_index: 0,
+                },
+                InstructionPlace::default(),
+            )
+        };
+        let next_jump = self.emit_instruction(next_instruction, next_place);
+        self.aim_back_jumps([next_jump], body_index, line_number);
+        // Code from `eval` in a compiled program keeps to the ordinary turns.
+        #[cfg(not(nphp_runtime))]
+        if is_shared_walk && key_slot == NO_RESULT_SLOT && walked_slot != list_slot {
+            self.add_plain_walk(
+                [list_slot, walked_slot, value_slot],
+                (start_jump, body_index as usize, next_jump),
+                line_number,
+            );
+        }
+        self.land_jumps(leave_jumps);
+        self.emit_walk_release((list_slot, is_shared_walk));
+    }
+
+    /// The turns of a `foreach` by reference once more, after it, for a
+    /// body that only calculates with numbers ([`copy_plain_body`]): the
+    /// loop starts there, and goes on in the ordinary turns, from its
+    /// [`CodeInstruction::WalkShared`] at `walk_index`, at the first
+    /// element that is no number.
+    #[cfg(not(nphp_runtime))]
+    #[cold]
+    #[inline(never)]
+    fn add_plain_walk(
+        &mut self,
+        [list_slot, walked_slot, value_slot]: [u32; 3],
+        (start_jump, body_index, walk_index): (usize, usize, usize),
+        line_number: u32,
+    ) {
+        if self.unset_scope.has_labels {
+            return;
+        }
+        let plain_slot = self.allocate_temporary();
+        let Some(plain_body) = copy_plain_body(
+            &self.instruction_items[body_index..walk_index],
+            body_index as u32,
+            (
+                [list_slot, walked_slot, value_slot, plain_slot],
+                self.variable_count,
+            ),
+            |constant_index| {
+                matches!(
+                    self.constant_items[constant_index as usize],
+                    ScriptConstant::FloatNumber(_)
+                )
+            },
+        ) else {
+            self.release_temporary(plain_slot);
+            return;
+        };
+        let end_jump = self.emit_jump();
+        self.patch_jump_here(start_jump);
+        self.known_types.forget_all();
+        self.emit_instruction(
+            CodeInstruction::StartPlainWalk {
                 list_slot,
-                value_slot,
-                key_slot,
-                target_index: 0,
+                walked_slot,
+                plain_slot,
+                read_slots: plain_body.read_slots,
+                target_index: walk_index as u32,
             },
             InstructionPlace::default(),
         );
-        self.aim_back_jumps([next_jump], body_index, line_number);
-        self.land_jumps(leave_jumps);
-        self.emit_walk_release(list_slot);
+        let plain_start = self.find_next_index();
+        for (code_instruction, source_index) in plain_body.instruction_items {
+            let copied_index = self.emit_instruction(
+                code_instruction,
+                self.place_items[body_index + source_index],
+            );
+            if let Some(target_index) = find_jump_target(code_instruction) {
+                self.patch_jump(copied_index, plain_start + target_index);
+            }
+        }
+        let turn_index = self.emit_instruction(
+            CodeInstruction::TurnPlainWalk {
+                list_slot,
+                walked_slot,
+                value_slot,
+                plain_slot,
+                target_index: 0,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        self.aim_back_jumps([turn_index], plain_start, line_number);
+        let walk_jump = self.emit_jump();
+        self.aim_back_jumps([walk_jump], walk_index as u32, line_number);
+        self.known_types.forget_all();
+        self.patch_jump_here(end_jump);
+        self.release_temporary(plain_slot);
+    }
+
+    /// Ends the loops by reference around a `return`: their records aren't
+    /// the frame's to let go of.
+    fn end_shared_walks(&mut self) {
+        let walked_slots: Vec<u32> = self
+            .level_items
+            .iter()
+            .rev()
+            .filter(|level_jumps| level_jumps.is_shared_walk)
+            .filter_map(|level_jumps| level_jumps.walked_slot)
+            .collect();
+        for walked_slot in walked_slots {
+            self.emit_walk_release((walked_slot, true));
+        }
     }
 
     /// Lets go of the array a `foreach` went over: one kept would make the
     /// next write to the variable it came from copy it.
-    fn emit_walk_release(&mut self, list_slot: u32) {
+    fn emit_walk_release(&mut self, (list_slot, is_shared_walk): (u32, bool)) {
         self.emit_instruction(
-            CodeInstruction::UnsetSlot {
-                variable_slot: list_slot,
-                keeps_room: false,
+            if is_shared_walk {
+                CodeInstruction::EndSharedWalk { list_slot }
+            } else {
+                CodeInstruction::UnsetSlot {
+                    variable_slot: list_slot,
+                    keeps_room: false,
+                }
             },
             InstructionPlace::default(),
         );
@@ -9365,12 +11650,12 @@ impl BlockCompiler {
     /// Lets go of the arrays of the `level_count` innermost loops, which a
     /// jump leaves.
     fn release_walks(&mut self, level_count: usize) {
-        let walked_slots: Vec<u32> = self
+        let walked_slots: Vec<(u32, bool)> = self
             .level_items
             .iter()
             .rev()
             .take(level_count)
-            .filter_map(|level_jumps| level_jumps.walked_slot)
+            .filter_map(|level_jumps| Some((level_jumps.walked_slot?, level_jumps.is_shared_walk)))
             .collect();
         for walked_slot in walked_slots {
             self.emit_walk_release(walked_slot);
@@ -9442,16 +11727,19 @@ impl BlockCompiler {
         case_items: &[SwitchCase],
         line_number: u32,
     ) {
-        let subject_compiled = self.compile_value(subject_value);
+        let mut subject_compiled = self.compile_value(subject_value);
         let mut branch_start = self.enter_branch();
         let mut case_jumps = Vec::with_capacity(case_items.len());
         for switch_case in case_items {
             case_jumps.push(match &switch_case.case_value {
-                Some(case_value) => self.compile_case(
-                    ComparisonOperator::IsEqual,
-                    (subject_compiled, line_number),
-                    (case_value, switch_case.line_number),
-                ),
+                Some(case_value) => {
+                    self.read_subject_again(subject_value, case_value, &mut subject_compiled);
+                    self.compile_case(
+                        ComparisonOperator::IsEqual,
+                        (subject_compiled, line_number),
+                        (case_value, switch_case.line_number),
+                    )
+                }
                 None => Vec::new(),
             });
         }
@@ -9479,6 +11767,22 @@ impl BlockCompiler {
         self.land_jumps(leave_jumps);
     }
 
+    /// The subject of a `switch` or a `match` that is a variable used with
+    /// `&` is read again once `case_value`, which may change it, is worked
+    /// out; the values after it are compared with what was read then.
+    fn read_subject_again(
+        &mut self,
+        subject_value: &ScriptExpression,
+        case_value: &ScriptExpression,
+        subject_compiled: &mut CompiledValue,
+    ) {
+        if is_changing_variables(case_value)
+            && let Some(late_compiled) = self.compile_late(subject_value, false)
+        {
+            *subject_compiled = late_compiled;
+        }
+    }
+
     /// The jumps taken when `case_value` is equal to the subject of a
     /// `switch` (`==`) or of a `match` (`===`), which is read again for
     /// each, as PHP does.
@@ -9504,6 +11808,7 @@ impl BlockCompiler {
             return jump_items;
         }
         let case_compiled = self.compile_value(case_value);
+        self.settle_late_reads(&[Some(subject_compiled)]);
         self.emit_case_jump(
             comparison_operator,
             subject_compiled,
@@ -9592,6 +11897,7 @@ impl BlockCompiler {
         for match_arm in arm_items {
             let mut jump_items = Vec::new();
             for (condition_value, condition_line) in &match_arm.condition_items {
+                self.read_subject_again(subject_value, condition_value, &mut subject_compiled);
                 jump_items.extend(self.compile_case(
                     ComparisonOperator::IsIdentical,
                     (subject_compiled, subject_line),
@@ -9685,10 +11991,51 @@ impl BlockCompiler {
                 key_items,
                 line_number,
             } => self.compile_unset_offset(base_target, key_items, *line_number),
-            AssignTarget::ElementList { .. } => {
+            AssignTarget::ElementList { .. } | AssignTarget::SharedTarget(_) => {
                 unreachable!("only `=` and `foreach` take an array apart")
             }
         }
+    }
+
+    /// `$name = &$other`, `$list[<key>] = &$other`; the slot of the
+    /// value, when `gives_value`.
+    fn compile_reference(
+        &mut self,
+        assign_target: &AssignTarget,
+        source_target: &AssignTarget,
+        gives_value: bool,
+    ) -> u32 {
+        if let Some(target_slot) = find_shared_slot(assign_target) {
+            self.compile_share(source_target, target_slot);
+            return if gives_value {
+                self.read_reference(target_slot)
+            } else {
+                NO_RESULT_SLOT
+            };
+        }
+        let AssignTarget::TextOffset {
+            base_target,
+            key_items,
+            line_number,
+        } = assign_target
+        else {
+            unreachable!("the reader refuses `&` of anything else")
+        };
+        // The keys come first, as they are written.
+        let (name_operand, compiled_items) = self.compile_key_list(base_target, key_items);
+        let reference_slot = self.allocate_temporary();
+        self.compile_share(source_target, reference_slot);
+        let value_slot = if gives_value {
+            self.read_reference(reference_slot)
+        } else {
+            NO_RESULT_SLOT
+        };
+        self.emit_reference_store(
+            (base_target, name_operand),
+            &compiled_items,
+            (reference_slot, *line_number),
+        );
+        value_slot
     }
 
     /// `unset($name[<key>])`: the element goes, if it is there.
@@ -9802,8 +12149,30 @@ impl BlockCompiler {
                 source_value,
                 ..
             } => self.compile_take_apart(pattern_items, source_value, None),
+            ScriptExpression::AssignReference {
+                assign_target,
+                source_target,
+                ..
+            } => {
+                self.compile_reference(assign_target, source_target, false);
+            }
+            ScriptExpression::AssignShared(assign_shared) => {
+                self.compile_shared_result(assign_shared, false);
+            }
             // `$name;` alone reads nothing in PHP: no warning.
             ScriptExpression::VariableRead { .. } => {}
+            ScriptExpression::VariableByName { name_value, .. }
+                if matches!(
+                    **name_value,
+                    ScriptExpression::SharedName { .. } | ScriptExpression::LinkedName { .. }
+                ) => {}
+            // What the call gives isn't used.
+            ScriptExpression::CallFunction { .. } => {
+                let unused_slot = self.allocate_temporary();
+                let outer_slot = self.unused_slot.replace(unused_slot);
+                self.compile_into(script_expression, unused_slot);
+                self.unused_slot = outer_slot;
+            }
             _ => {
                 // A value alone still runs: its reads can warn or fail, and
                 // an include or rand() has effects.
@@ -9964,8 +12333,8 @@ impl BlockCompiler {
             | ScriptExpression::CompareValues { .. } => {
                 let (pair_operation, left_value, right_value, line_number) =
                     find_pair_parts(script_expression).expect("a pair");
-                let left_compiled = self.compile_value(left_value);
-                let right_compiled = self.compile_value(right_value);
+                let (left_compiled, right_compiled) =
+                    self.compile_sides(left_value, right_value, line_number);
                 if let Some(folded_operand) = self.fold_pair(
                     pair_operation,
                     left_compiled.value_operand,
@@ -10060,6 +12429,7 @@ impl BlockCompiler {
                 written_name,
                 argument_items,
                 line_number,
+                ..
             } if has_spread(argument_items) => {
                 // Found by its name when it runs, before its values are
                 // worked out, unless it exists from the script's start.
@@ -10125,7 +12495,60 @@ impl BlockCompiler {
                 source_value,
                 ..
             } => self.compile_take_apart(pattern_items, source_value, Some(target_slot)),
-            ScriptExpression::GlobalName { .. } => {
+            ScriptExpression::AssignReference { .. } | ScriptExpression::AssignShared(_) => {
+                let compiled_value = self.compile_value(script_expression);
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot,
+                        source_operand: compiled_value.value_operand,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+            &ScriptExpression::ShareVariable { variable_slot }
+            | &ScriptExpression::WalkVariable { variable_slot } => {
+                self.emit_instruction(
+                    CodeInstruction::ShareSlot {
+                        target_slot,
+                        source_slot: variable_slot as u32,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+            ScriptExpression::ShareElement { element_target, .. } => {
+                self.compile_share(element_target, target_slot);
+            }
+            ScriptExpression::ShareResult {
+                shared_value,
+                function_index,
+                parameter_index,
+                line_number,
+            } => {
+                self.compile_into(shared_value, target_slot);
+                if !shared_value.is_call_result() {
+                    self.emit_instruction(
+                        CodeInstruction::RefuseArgument {
+                            function_index: *function_index as u32,
+                            parameter_index: *parameter_index as u32,
+                        },
+                        create_place(*line_number, [0, 0]),
+                    );
+                    return;
+                }
+                // The parameter is the only variable with the value: it has
+                // no need of a reference.
+                self.bind_result(
+                    NO_RESULT_SLOT,
+                    target_slot,
+                    (Some(PASSED_NOTICE), *line_number),
+                );
+            }
+            ScriptExpression::ShareFound(_) => {
+                unreachable!("only a call by name has such a value")
+            }
+            ScriptExpression::GlobalName { .. }
+            | ScriptExpression::SharedName { .. }
+            | ScriptExpression::LinkedName { .. } => {
                 unreachable!("only a variable found by its name has it as its name")
             }
             ScriptExpression::ListGlobals { line_number } => {
@@ -10182,6 +12605,7 @@ impl BlockCompiler {
             ScriptExpression::ListArguments { line_number } => {
                 self.emit_instruction(
                     CodeInstruction::ListArguments {
+                        keeps_references: false,
                         target_slot,
                         frame_index: self.current_frame_index,
                         first_position: 0,
@@ -10194,6 +12618,7 @@ impl BlockCompiler {
                 written_name,
                 argument_items,
                 line_number,
+                ..
             } => self.compile_program_call(
                 (*function_index, written_name.as_deref()),
                 (argument_items, &[]),
@@ -10202,6 +12627,14 @@ impl BlockCompiler {
             ),
             ScriptExpression::NamedCall(named_call) => {
                 self.compile_named_call(named_call, target_slot);
+            }
+            ScriptExpression::SharedCall(shared_call) => {
+                self.compile_shared_call(shared_call, target_slot);
+            }
+            ScriptExpression::SpreadCall(spread_call) => {
+                self.spread_sharing =
+                    Some((spread_call.sharing_items.clone(), spread_call.is_found));
+                self.compile_into(&spread_call.call_expression, target_slot);
             }
             // `count(get_defined_vars())`: the variables are counted
             // where they are, with no array made of them. The step is
@@ -10299,6 +12732,7 @@ impl BlockCompiler {
                 find_kind: FindKind::VariableCall,
                 is_named: true,
                 line_number,
+                ..
             } if let Some(function_number) = find_own_number(name_value)
                 && takes_count(function_number, argument_items.len() as u32) =>
             {
@@ -10315,6 +12749,7 @@ impl BlockCompiler {
                 find_kind,
                 is_named,
                 line_number,
+                ..
             } => {
                 let own_number = find_own_number(name_value);
                 if *is_named
@@ -10371,7 +12806,10 @@ impl BlockCompiler {
                     self.compile_into(&argument_items[0], argument_slot);
                 } else {
                     for (argument_index, argument_value) in argument_items.iter().enumerate() {
-                        self.compile_into(argument_value, argument_slot + argument_index as u32);
+                        self.compile_found_value(
+                            argument_value,
+                            (argument_slot + argument_index as u32, callee_slot),
+                        );
                     }
                 }
                 if let Some(own_number) = late_number {
@@ -10442,7 +12880,10 @@ impl BlockCompiler {
                     name_index: self.find_constant_index(ScriptConstant::TextBytes(
                         include_name.as_bytes().to_vec(),
                     )),
-                    frame_index: self.current_frame_index,
+                    frame_index: match self.keeps_files {
+                        true => NO_CHANGED_FRAME,
+                        false => self.current_frame_index,
+                    },
                     file_index: self.current_file_index as u32,
                     line_number: *line_number,
                 });
@@ -10614,6 +13055,40 @@ impl BlockCompiler {
                 name_value,
                 global_index,
             } => self.add_global_name(name_value, *global_index),
+            ScriptExpression::LinkedName { linked_place } => self.push_known_name(
+                CompiledValue {
+                    value_operand: ValueOperand::ConstantValue(0),
+                    read_line: 0,
+                },
+                Some(KnownPlace::LinkedVariable(
+                    self.find_linked_slot(*linked_place),
+                )),
+            ),
+            ScriptExpression::SharedName { variable_slot } => self.push_known_name(
+                CompiledValue {
+                    value_operand: ValueOperand::ConstantValue(0),
+                    read_line: 0,
+                },
+                Some(KnownPlace::OwnShared(*variable_slot as u32)),
+            ),
+            ScriptExpression::AssignReference {
+                assign_target,
+                source_target,
+                ..
+            } => CompiledValue {
+                value_operand: ValueOperand::SlotValue(self.compile_reference(
+                    assign_target,
+                    source_target,
+                    true,
+                )),
+                read_line: 0,
+            },
+            ScriptExpression::AssignShared(assign_shared) => CompiledValue {
+                value_operand: ValueOperand::SlotValue(
+                    self.compile_shared_result(assign_shared, true),
+                ),
+                read_line: 0,
+            },
             ScriptExpression::ListGlobals { .. }
             | ScriptExpression::UseScope { .. }
             | ScriptExpression::CompactNames { .. } => {
@@ -10768,8 +13243,15 @@ impl BlockCompiler {
             | ScriptExpression::EvalCode { .. }
             | ScriptExpression::IncludeFile { .. }
             | ScriptExpression::IncludePath { .. }
+            | ScriptExpression::ShareVariable { .. }
+            | ScriptExpression::WalkVariable { .. }
+            | ScriptExpression::ShareElement { .. }
+            | ScriptExpression::ShareResult { .. }
+            | ScriptExpression::ShareFound(_)
             | ScriptExpression::CallFunction { .. }
-            | ScriptExpression::NamedCall(_) => {
+            | ScriptExpression::NamedCall(_)
+            | ScriptExpression::SpreadCall(_)
+            | ScriptExpression::SharedCall(_) => {
                 let target_slot = self.allocate_temporary();
                 self.compile_into(script_expression, target_slot);
                 CompiledValue {
@@ -11096,17 +13578,31 @@ impl BlockCompiler {
             container_value = inner_container;
         }
         key_values.reverse();
-        let container_compiled = if read_kind.is_quiet() {
-            CompiledValue {
+        let is_steady = !key_values
+            .iter()
+            .any(|key_value| is_changing_variables(key_value));
+        let late_compiled = match is_steady {
+            true => None,
+            false => self.compile_late(container_value, read_kind.is_quiet()),
+        };
+        let container_compiled = match late_compiled {
+            Some(late_compiled) => late_compiled,
+            None if read_kind.is_quiet() => CompiledValue {
                 value_operand: self.compile_quiet(container_value),
                 read_line: 0,
-            }
-        } else {
-            self.compile_value(container_value)
+            },
+            None => self.compile_value(container_value),
         };
+        let has_shared_key = key_values.iter().any(|key_value| is_shared_read(key_value));
+        let container_compiled = self.settle_warning(container_compiled, has_shared_key, read_line);
         let compiled_items: Vec<Option<CompiledValue>> = key_values
             .into_iter()
-            .map(|key_value| Some(self.compile_value(key_value)))
+            .map(|key_value| {
+                Some(match is_steady {
+                    true => self.compile_value(key_value),
+                    false => self.compile_key(key_value),
+                })
+            })
             .collect();
         self.emit_offset_read(
             container_compiled,
@@ -11124,6 +13620,8 @@ impl BlockCompiler {
         (read_kind, line_number): (OffsetReadKind, u32),
         target_slot: u32,
     ) {
+        self.settle_late_reads(&[Some(container_compiled)]);
+        self.settle_late_reads(compiled_items);
         if let [Some(key_compiled)] = compiled_items {
             self.emit_instruction(
                 CodeInstruction::ReadOffset {
@@ -11209,9 +13707,19 @@ impl BlockCompiler {
             let key_compiled = array_element
                 .key_value
                 .as_ref()
-                .map(|key_value| self.compile_value(key_value));
-            let source_compiled = self.compile_value(&array_element.element_value);
+                .map(|key_value| self.compile_key(key_value));
             let element_line = array_element.line_number;
+            if array_element.element_value.is_shared_element() {
+                let reference_slot = self.allocate_temporary();
+                self.compile_into(&array_element.element_value, reference_slot);
+                self.emit_reference_store(
+                    (&AssignTarget::VariableSlot(array_slot as usize), None),
+                    &[key_compiled],
+                    (reference_slot, element_line),
+                );
+                continue;
+            }
+            let source_compiled = self.compile_value(&array_element.element_value);
             if array_element.is_spread {
                 self.emit_spread(
                     array_slot,
@@ -11221,6 +13729,7 @@ impl BlockCompiler {
                 );
                 continue;
             }
+            self.settle_late_reads(&[key_compiled]);
             self.emit_instruction(
                 CodeInstruction::AddElement {
                     target_slot: array_slot,
@@ -11410,6 +13919,13 @@ impl BlockCompiler {
         Some(())
     }
 
+    /// Whether the variable of the scope being compiled is used with `&`.
+    fn is_shared_slot(&self, variable_slot: usize) -> bool {
+        self.shared_slot_map
+            .find_scope(self.current_function)
+            .is_some_and(|shared_scope| shared_scope.is_shared(variable_slot))
+    }
+
     /// `compact('first', 'second')`, its names written in the script: an
     /// array made as a literal is, with nothing looked for by its name.
     fn compile_compact(
@@ -11425,6 +13941,7 @@ impl BlockCompiler {
                 .enumerate()
                 .all(|(name_index, (variable_name, variable_slot))| {
                     self.surely_set_slots.contains(&(*variable_slot as u32))
+                        && !self.is_shared_slot(*variable_slot)
                         && name_items[..name_index]
                             .iter()
                             .all(|(earlier_name, _)| earlier_name != variable_name)
@@ -11480,15 +13997,35 @@ impl BlockCompiler {
                 end_jump = Some(self.emit_jump());
                 self.patch_jump_here(present_jump);
             }
+            // The element is the value, never the reference.
+            let value_slot = if self.is_shared_slot(variable_slot as usize) {
+                let value_slot = self.allocate_temporary();
+                self.emit_instruction(
+                    CodeInstruction::ReadShared {
+                        target_slot: value_slot,
+                        variable_slot,
+                        frame_index: self.current_frame_index,
+                        is_quiet: true,
+                        is_taken: false,
+                    },
+                    create_place(line_number, [0, 0]),
+                );
+                value_slot
+            } else {
+                variable_slot
+            };
             self.emit_instruction(
                 CodeInstruction::AddElement {
                     target_slot: array_slot,
-                    source_operand: ValueOperand::SlotValue(variable_slot),
+                    source_operand: ValueOperand::SlotValue(value_slot),
                     key_operand: Some(name_operand),
                     is_moved: false,
                 },
                 create_place(line_number, [line_number, line_number]),
             );
+            if value_slot != variable_slot {
+                self.release_temporary(value_slot);
+            }
             if let Some(end_jump) = end_jump {
                 self.patch_jump_here(end_jump);
             }
@@ -11512,6 +14049,7 @@ impl BlockCompiler {
         if element_items.len() > MOST_TEMPLATE_ELEMENTS
             || element_items.iter().any(|array_element| {
                 array_element.is_spread
+                    || array_element.element_value.is_shared_element()
                     || array_element
                         .key_value
                         .as_ref()
@@ -11757,7 +14295,20 @@ impl BlockCompiler {
             // A part is read as it is written: what comes after looks at
             // how the script writes it, for the warning of an array.
             let was_keeping = core::mem::replace(&mut self.keeps_known_arrays, false);
-            waiting_items.push(self.compile_value(part_value));
+            // PHP joins two parts once it has both.
+            let late_compiled = match part_items {
+                [_, other_part]
+                    if waiting_items.is_empty() && has_own_steps(&other_part.part_value) =>
+                {
+                    self.compile_late(part_value, false)
+                }
+                _ => None,
+            };
+            let part_compiled = match late_compiled {
+                Some(late_compiled) => late_compiled,
+                None => self.compile_value(part_value),
+            };
+            waiting_items.push(part_compiled);
             self.keeps_known_arrays = was_keeping;
             if is_variable || matches!(part_value, ScriptExpression::ReadOffset { .. }) {
                 unsettled_items.push((waiting_items.len() - 1, template_part.line_number));
@@ -11797,6 +14348,7 @@ impl BlockCompiler {
 
     /// Has a waiting part give its warning now, when it is an array.
     fn settle_joined_part(&mut self, part_compiled: &mut CompiledValue, line_number: u32) {
+        self.settle_late_reads(&[Some(*part_compiled)]);
         let settled_slot = self.allocate_temporary();
         self.emit_instruction(
             CodeInstruction::CastValue {
@@ -11830,7 +14382,10 @@ impl BlockCompiler {
         let mut joined_slot = None;
         let mut is_array_first = false;
         let mut waiting_items: Vec<CompiledValue> = Vec::new();
-        for part_value in part_values {
+        let is_second_worked_out = part_values
+            .get(1)
+            .is_some_and(|second_value| has_own_steps(second_value));
+        for (part_index, part_value) in part_values.into_iter().enumerate() {
             let is_variable = matches!(part_value, ScriptExpression::VariableRead { .. });
             let is_waiting_variable = waiting_items.iter().any(|waiting_compiled| {
                 matches!(waiting_compiled.value_operand, ValueOperand::SlotValue(_))
@@ -11843,7 +14398,18 @@ impl BlockCompiler {
             {
                 self.flush_join_parts(&mut joined_slot, &mut waiting_items, line_number);
             }
-            let mut part_compiled = self.compile_value(part_value);
+            for waiting_compiled in &mut waiting_items {
+                *waiting_compiled =
+                    self.settle_warning(*waiting_compiled, is_shared_read(part_value), line_number);
+            }
+            let late_compiled = match part_index == 0 && is_second_worked_out {
+                true => self.compile_late(part_value, false),
+                false => None,
+            };
+            let mut part_compiled = match late_compiled {
+                Some(late_compiled) => late_compiled,
+                None => self.compile_value(part_value),
+            };
             // An array written in the script warns before any variable, once
             // PHP has both sides.
             if is_array_first {
@@ -11966,6 +14532,9 @@ impl BlockCompiler {
         waiting_line: Option<u32>,
         is_growing: bool,
     ) -> (CodeInstruction, InstructionPlace) {
+        for &waiting_compiled in waiting_items {
+            self.settle_late_reads(&[Some(waiting_compiled)]);
+        }
         let joined_value = joined_slot.map(|joined_slot| CompiledValue {
             value_operand: ValueOperand::SlotValue(joined_slot),
             read_line: 0,
@@ -12056,6 +14625,17 @@ impl BlockCompiler {
         }
     }
 
+    /// The variable used with `&` that `name_operand` names, if it is one.
+    /// A path changes its value where it is
+    /// ([`crate::array_paths::change_path`]).
+    fn find_shared_container(&self, name_operand: Option<ValueOperand>) -> Option<u32> {
+        let name_index = find_global_name(name_operand?)?;
+        match self.global_name_items[name_index].1 {
+            Some(KnownPlace::OwnShared(variable_slot)) => Some(variable_slot),
+            _ => None,
+        }
+    }
+
     /// The value a write puts in the array `name_operand` names, and
     /// whether the array may be taken out of its variable meanwhile
     /// ([`CodeInstruction::ReadByName`]'s `is_taken`). A value that is a
@@ -12130,7 +14710,7 @@ impl BlockCompiler {
             return;
         }
         match &find_changed_target(pointed_value) {
-            Some(AssignTarget::ElementList { .. }) => {
+            Some(AssignTarget::ElementList { .. } | AssignTarget::SharedTarget(_)) => {
                 unreachable!("only `=` and `foreach` take an array apart")
             }
             Some(AssignTarget::VariableSlot(variable_slot)) => emit_use(
@@ -12185,16 +14765,7 @@ impl BlockCompiler {
                     );
                     return;
                 }
-                let text_index = self.text_items.len() as u32;
-                self.text_items
-                    .push(b"Only variables should be passed by reference".to_vec());
-                self.emit_instruction(
-                    CodeInstruction::GiveNotice {
-                        error_level: E_NOTICE as u32,
-                        text_index,
-                    },
-                    create_place(line_number, [0, 0]),
-                );
+                self.give_notice(E_NOTICE, PASSED_NOTICE, line_number);
                 emit_use(
                     self,
                     CompiledValue {
@@ -12204,6 +14775,136 @@ impl BlockCompiler {
                 );
             }
         }
+    }
+
+    /// A value of a call of the function found in `callee_slot`.
+    fn compile_found_value(
+        &mut self,
+        argument_value: &ScriptExpression,
+        (target_slot, callee_slot): (u32, u32),
+    ) {
+        if let ScriptExpression::ShareFound(found_argument) = argument_value {
+            self.compile_found_argument(found_argument, (target_slot, callee_slot));
+        } else {
+            self.compile_into(argument_value, target_slot);
+        }
+    }
+
+    /// A value for the function found in `callee_slot`, by reference when
+    /// that is one that takes it so.
+    #[cold]
+    #[inline(never)]
+    fn compile_found_argument(
+        &mut self,
+        found_argument: &FoundArgument,
+        (target_slot, callee_slot): (u32, u32),
+    ) {
+        let FoundArgument {
+            argument_value,
+            sharing_items,
+            is_unbuilt,
+            line_number,
+        } = found_argument;
+        // Only one of the two ways runs, each with its own keys.
+        let shared_target = match found_argument.is_user_call() || *is_unbuilt {
+            true => None,
+            false => find_changed_target(argument_value),
+        };
+        if let Some(shared_target) = shared_target {
+            let share_jumps: Vec<usize> = sharing_items
+                .iter()
+                .map(|sharing_function| {
+                    self.emit_function_look(callee_slot, sharing_function.function_index, true)
+                })
+                .collect();
+            let mut branch_start = self.enter_branch();
+            self.compile_into(argument_value, target_slot);
+            self.leave_branch(&mut branch_start);
+            let end_jump = self.emit_instruction(
+                CodeInstruction::JumpTo { target_index: 0 },
+                InstructionPlace::default(),
+            );
+            let share_index = self.instruction_items.len() as u32;
+            for share_jump in share_jumps {
+                self.patch_jump(share_jump, share_index);
+            }
+            let mut branch_start = self.enter_branch();
+            self.compile_share(&shared_target, target_slot);
+            self.leave_branch(&mut branch_start);
+            let end_index = self.instruction_items.len() as u32;
+            self.patch_jump(end_jump, end_index);
+            return;
+        }
+        // A function that takes it by reference gets the call's reference.
+        if let ScriptExpression::SharedCall(shared_call) = argument_value
+            && !found_argument.is_user_call()
+        {
+            let mut end_jumps = Vec::new();
+            for sharing_function in sharing_items {
+                let next_jump =
+                    self.emit_function_look(callee_slot, sharing_function.function_index, false);
+                let mut branch_start = self.enter_branch();
+                self.compile_into(&shared_call.call_expression, target_slot);
+                self.bind_result(
+                    NO_RESULT_SLOT,
+                    target_slot,
+                    (Some(PASSED_NOTICE), *line_number),
+                );
+                self.leave_branch(&mut branch_start);
+                end_jumps.push(self.emit_jump());
+                let next_index = self.find_next_index();
+                self.patch_jump(next_jump, next_index);
+            }
+            self.compile_into(argument_value, target_slot);
+            let end_index = self.find_next_index();
+            for end_jump in end_jumps {
+                self.patch_jump(end_jump, end_index);
+            }
+            return;
+        }
+        self.compile_into(argument_value, target_slot);
+        for sharing_function in sharing_items {
+            let next_jump =
+                self.emit_function_look(callee_slot, sharing_function.function_index, false);
+            if *is_unbuilt {
+                self.emit_instruction(
+                    CodeInstruction::RefuseUnbuilt { is_call: false },
+                    create_place(*line_number, [0, 0]),
+                );
+            } else if let Some(user_warning) = &sharing_function.user_warning {
+                self.give_notice(E_WARNING, user_warning, *line_number);
+            } else if argument_value.is_call_result() {
+                self.bind_result(
+                    NO_RESULT_SLOT,
+                    target_slot,
+                    (Some(PASSED_NOTICE), *line_number),
+                );
+            } else {
+                self.emit_instruction(
+                    CodeInstruction::RefuseArgument {
+                        function_index: sharing_function.function_index as u32,
+                        parameter_index: sharing_function.parameter_index as u32,
+                    },
+                    create_place(*line_number, [0, 0]),
+                );
+            }
+            let next_index = self.instruction_items.len() as u32;
+            self.patch_jump(next_jump, next_index);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn give_notice(&mut self, error_level: i64, notice_text: &str, line_number: u32) {
+        let text_index = self.text_items.len() as u32;
+        self.text_items.push(notice_text.as_bytes().to_vec());
+        self.emit_instruction(
+            CodeInstruction::GiveNotice {
+                error_level: error_level as u32,
+                text_index,
+            },
+            create_place(line_number, [0, 0]),
+        );
     }
 
     /// The name of the variable an offset is written in, when it is found
@@ -12224,7 +14925,7 @@ impl BlockCompiler {
             .map(|key_value| {
                 key_value
                     .as_ref()
-                    .map(|key_value| self.compile_value(key_value))
+                    .map(|key_value| self.compile_key(key_value))
             })
             .collect();
         (name_operand, compiled_items)
@@ -12265,7 +14966,10 @@ impl BlockCompiler {
         (value_compiled, line_number): (CompiledValue, u32),
         result_slot: u32,
     ) {
-        let [Some(key_compiled)] = compiled_items else {
+        self.settle_late_reads(compiled_items);
+        let ([Some(key_compiled)], None) =
+            (compiled_items, self.find_shared_container(name_operand))
+        else {
             self.emit_path_change(
                 (base_target, name_operand),
                 compiled_items,
@@ -12444,6 +15148,14 @@ impl BlockCompiler {
         (path_action, source_compiled, line_number): (PathAction, Option<CompiledValue>, u32),
         result_slot: u32,
     ) {
+        self.settle_late_reads(compiled_items);
+        let shared_target = self
+            .find_shared_container(name_operand)
+            .map(|variable_slot| AssignTarget::VariableSlot(variable_slot as usize));
+        let (base_target, name_operand) = match &shared_target {
+            Some(shared_target) => (shared_target, None),
+            None => (base_target, name_operand),
+        };
         // One found by its name warns here when it has no value: then it is
         // `null`, of which `ChangePath` says nothing.
         let (source_compiled, is_taken) = self.settle_named_source(name_operand, source_compiled);
@@ -12454,7 +15166,11 @@ impl BlockCompiler {
                 line_number,
                 matches!(
                     path_action,
-                    PathAction::StoreValue | PathAction::RemoveItem | PathAction::MovePointer(_)
+                    PathAction::StoreValue
+                        | PathAction::RemoveItem
+                        | PathAction::MovePointer(_)
+                        | PathAction::TakeReference
+                        | PathAction::StoreReference
                 ),
             ),
             is_taken,
@@ -12541,9 +15257,20 @@ impl BlockCompiler {
             InstructionPlace::default(),
         );
         let value_compiled = self.compile_value(filling_value);
+        // PHP reads a key that is a variable again for the write.
+        let written_items: Vec<Option<CompiledValue>> = key_items
+            .iter()
+            .zip(&compiled_items)
+            .map(|(key_value, &key_compiled)| {
+                key_value
+                    .as_ref()
+                    .and_then(|key_value| self.compile_late(key_value, false))
+                    .or(key_compiled)
+            })
+            .collect();
         self.emit_offset_write(
             (base_target, name_operand),
-            &compiled_items,
+            &written_items,
             (value_compiled, line_number),
             target_slot.unwrap_or(NO_RESULT_SLOT),
         );
@@ -12593,7 +15320,7 @@ impl BlockCompiler {
         line_number: u32,
     ) -> u32 {
         match assign_target {
-            AssignTarget::ElementList { .. } => {
+            AssignTarget::ElementList { .. } | AssignTarget::SharedTarget(_) => {
                 unreachable!("only `=` and `foreach` take an array apart")
             }
             AssignTarget::VariableSlot(variable_slot) => {
@@ -12647,7 +15374,7 @@ impl BlockCompiler {
         line_number: u32,
     ) -> u32 {
         let (value_slot, right_compiled, name_operand) = match assign_target {
-            AssignTarget::ElementList { .. } => {
+            AssignTarget::ElementList { .. } | AssignTarget::SharedTarget(_) => {
                 unreachable!("only `=` and `foreach` take an array apart")
             }
             AssignTarget::VariableSlot(variable_slot) => {
@@ -12668,7 +15395,12 @@ impl BlockCompiler {
                 let name_compiled = self.compile_value(name_value);
                 let right_compiled = self.compile_value(right_value);
                 let name_operand = self.compile_steady_name(name_value, Some(name_compiled));
-                let value_slot = self.emit_read_by_name(name_operand, *name_line);
+                // A name the reader made for a variable has no line.
+                let read_line = match *name_line {
+                    0 => line_number,
+                    name_line => name_line,
+                };
+                let value_slot = self.emit_read_by_name(name_operand, read_line);
                 (value_slot, right_compiled, name_operand)
             }
             AssignTarget::TextOffset { .. } => {
@@ -12778,7 +15510,7 @@ impl BlockCompiler {
     ) {
         let mut branch_start = self.enter_branch();
         match assign_target {
-            AssignTarget::ElementList { .. } => {
+            AssignTarget::ElementList { .. } | AssignTarget::SharedTarget(_) => {
                 unreachable!("only `=` and `foreach` take an array apart")
             }
             AssignTarget::VariableSlot(variable_slot) => {
@@ -12902,6 +15634,132 @@ impl BlockCompiler {
                 self.copy_read_value(name_compiled, name_compiled.read_line)
             }
             _ => name_compiled,
+        }
+    }
+
+    /// The two sides of an operator. PHP reads a variable alone when it
+    /// has both, so the right side may change the left one.
+    fn compile_sides(
+        &mut self,
+        left_value: &ScriptExpression,
+        right_value: &ScriptExpression,
+        line_number: u32,
+    ) -> (CompiledValue, CompiledValue) {
+        let late_compiled = match has_own_steps(right_value) {
+            true => self.compile_late(left_value, false),
+            false => None,
+        };
+        let mut left_compiled = match late_compiled {
+            Some(late_compiled) => late_compiled,
+            None => self.compile_value(left_value),
+        };
+        left_compiled =
+            self.settle_warning(left_compiled, is_shared_read(right_value), line_number);
+        let right_compiled = self.compile_value(right_value);
+        self.settle_late_reads(&[Some(left_compiled)]);
+        (left_compiled, right_compiled)
+    }
+
+    /// Reads a variable that may have no value now when what comes next
+    /// (`is_shared_next`) is one used with `&`, which warns where it is
+    /// read: the first of the two warns first.
+    fn settle_warning(
+        &mut self,
+        compiled_value: CompiledValue,
+        is_shared_next: bool,
+        line_number: u32,
+    ) -> CompiledValue {
+        let ValueOperand::SlotValue(value_slot) = compiled_value.value_operand else {
+            return compiled_value;
+        };
+        if !is_shared_next
+            || compiled_value.read_line == 0
+            || self.surely_set_slots.contains(&value_slot)
+        {
+            return compiled_value;
+        }
+        let copied_value = self.copy_read_value(compiled_value, line_number);
+        if let (Some(read_slots), ValueOperand::SlotValue(copy_slot)) =
+            (&mut self.named_read_slots, copied_value.value_operand)
+        {
+            read_slots.push(copy_slot);
+        }
+        copied_value
+    }
+
+    /// The key of an element: a variable alone is read by the step that
+    /// uses the key ([`Self::settle_late_reads`]).
+    fn compile_key(&mut self, key_value: &ScriptExpression) -> CompiledValue {
+        match self.compile_late(key_value, false) {
+            Some(late_compiled) => late_compiled,
+            None => self.compile_value(key_value),
+        }
+    }
+
+    /// A variable used with `&`, or one that `global` or `static` links,
+    /// that PHP reads only once it has worked out
+    /// what comes after it: a temporary value, which has the variable's once
+    /// [`Self::settle_late_reads`] is told of it. `None` for any other
+    /// expression.
+    fn compile_late(
+        &mut self,
+        script_expression: &ScriptExpression,
+        is_quiet: bool,
+    ) -> Option<CompiledValue> {
+        let ScriptExpression::VariableByName {
+            name_value,
+            line_number,
+        } = script_expression
+        else {
+            return None;
+        };
+        let known_place = match **name_value {
+            ScriptExpression::SharedName { variable_slot } => Ok(variable_slot as u32),
+            ScriptExpression::LinkedName { linked_place } => {
+                Err(self.find_linked_slot(linked_place))
+            }
+            _ => return None,
+        };
+        let target_slot = self.allocate_temporary();
+        self.late_read_items.push((
+            target_slot,
+            match known_place {
+                Ok(variable_slot) => CodeInstruction::ReadShared {
+                    target_slot,
+                    variable_slot,
+                    frame_index: self.current_frame_index,
+                    is_quiet,
+                    is_taken: false,
+                },
+                Err(global_slot) => CodeInstruction::ReadGlobal {
+                    target_slot,
+                    global_slot,
+                    is_quiet: true,
+                    is_taken: false,
+                },
+            },
+            create_place(*line_number, [0, 0]),
+        ));
+        Some(CompiledValue {
+            value_operand: ValueOperand::SlotValue(target_slot),
+            read_line: 0,
+        })
+    }
+
+    /// Reads the variables among `compiled_items` that wait for the step
+    /// that comes now, in their order.
+    fn settle_late_reads(&mut self, compiled_items: &[Option<CompiledValue>]) {
+        if self.late_read_items.is_empty() {
+            return;
+        }
+        for late_compiled in compiled_items.iter().flatten() {
+            let late_place = self.late_read_items.iter().position(|&(late_slot, ..)| {
+                late_compiled.value_operand == ValueOperand::SlotValue(late_slot)
+            });
+            if let Some(late_place) = late_place {
+                let (_, read_instruction, read_place) = self.late_read_items.remove(late_place);
+                self.emit_instruction(read_instruction, read_place);
+            }
         }
     }
 
@@ -13327,6 +16185,13 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         ScriptExpression::NamedCall(named_call) => {
             find_expression_line(&named_call.call_expression)
         }
+        ScriptExpression::SpreadCall(spread_call) => {
+            find_expression_line(&spread_call.call_expression)
+        }
+        ScriptExpression::SharedCall(shared_call) => {
+            find_expression_line(&shared_call.call_expression)
+        }
+        ScriptExpression::AssignShared(assign_shared) => assign_shared.line_number,
         ScriptExpression::VariableRead { line_number, .. }
         | ScriptExpression::VariableByName { line_number, .. }
         | ScriptExpression::CallByName { line_number, .. }
@@ -13354,7 +16219,9 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         ScriptExpression::AssignOffset { assign_target, .. } => match assign_target {
             AssignTarget::TextOffset { line_number, .. }
             | AssignTarget::NamedVariable { line_number, .. } => *line_number,
-            AssignTarget::VariableSlot(_) | AssignTarget::ElementList { .. } => 0,
+            AssignTarget::VariableSlot(_)
+            | AssignTarget::ElementList { .. }
+            | AssignTarget::SharedTarget(_) => 0,
         },
         ScriptExpression::JoinParts { part_items } => part_items
             .last()
@@ -13367,6 +16234,14 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::SilencedValue(inner_value)
         | ScriptExpression::CheckEmpty(inner_value) => find_expression_line(inner_value),
         ScriptExpression::GlobalName { name_value, .. } => find_expression_line(name_value),
+        ScriptExpression::SharedName { .. }
+        | ScriptExpression::LinkedName { .. }
+        | ScriptExpression::ShareVariable { .. }
+        | ScriptExpression::WalkVariable { .. }
+        | ScriptExpression::ShareElement { .. } => 0,
+        ScriptExpression::ShareFound(found_argument) => found_argument.line_number,
+        ScriptExpression::AssignReference { line_number, .. }
+        | ScriptExpression::ShareResult { line_number, .. } => *line_number,
         ScriptExpression::CastValue { line_number, .. } => *line_number,
         ScriptExpression::CheckPresent { checked_items } => checked_items
             .iter()
@@ -13411,6 +16286,13 @@ impl From<CombineOperator> for PathAction {
         }
     }
 }
+
+/// For each function a call with `...` may be of, by index, what it takes
+/// by reference.
+type SharingTexts = Vec<(usize, Vec<u8>)>;
+
+/// PHP's notice for what a call gives where a variable should be.
+const PASSED_NOTICE: &str = "Only variables should be passed by reference";
 
 /// An operation on two values.
 #[derive(Debug, Clone, Copy)]
@@ -13713,6 +16595,7 @@ pub fn list_operands(
         | CodeInstruction::CheckType { source_operand, .. }
         | CodeInstruction::CastValue { source_operand, .. }
         | CodeInstruction::WriteGlobal { source_operand, .. }
+        | CodeInstruction::WriteShared { source_operand, .. }
         | CodeInstruction::NotValue { source_operand, .. } => (Some(source_operand), None),
         CodeInstruction::JumpIfValue {
             condition_operand, ..
@@ -13855,6 +16738,7 @@ pub fn replace_operand(
             | CodeInstruction::CheckType { source_operand, .. }
             | CodeInstruction::CastValue { source_operand, .. }
             | CodeInstruction::WriteGlobal { source_operand, .. }
+            | CodeInstruction::WriteShared { source_operand, .. }
             | CodeInstruction::NotValue { source_operand, .. },
             0,
         ) => Some(source_operand),
@@ -14172,13 +17056,15 @@ pub fn list_shown_slots<'site>(
         .filter(|_| can_fail)
         .and_then(|instruction_place| instruction_place.inline_site.checked_sub(1))
         .and_then(|site_index| inline_site_items.get(site_index as usize));
-    inline_site
-        .into_iter()
-        .flat_map(|inline_site| &inline_site.parameter_operands)
-        .filter_map(move |&value_operand| match value_operand {
-            ValueOperand::SlotValue(slot_index) if Some(slot_index) != own_slot => Some(slot_index),
-            _ => None,
-        })
+    core::iter::successors(inline_site, |inline_site| {
+        let site_index = inline_site.outer_site.checked_sub(1)?;
+        inline_site_items.get(site_index as usize)
+    })
+    .flat_map(|inline_site| &inline_site.parameter_operands)
+    .filter_map(move |&value_operand| match value_operand {
+        ValueOperand::SlotValue(slot_index) if Some(slot_index) != own_slot => Some(slot_index),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
@@ -14359,8 +17245,8 @@ echo call_user_func('change_size', size: 2);
 
     /// A call is copied only where that gives what the call gives: a
     /// variable a later value changes is copied when it is passed, and a
-    /// function that reads a variable before giving it a value, calls
-    /// another or loops, runs as a call.
+    /// function that reads a variable before giving it a value runs as a
+    /// call. One that calls another, or loops, is copied.
     #[test]
     fn inline_calls_with_care() {
         let mut script_program = read_script_source(
@@ -14378,15 +17264,27 @@ echo call_user_func('change_size', size: 2);
                 source_operand: ValueOperand::SlotValue(0),
             }
         );
-        // read_unset() reads a variable with no value, and call_other()
-        // makes a call: both stay calls. count_up()'s loop is copied.
+        // read_unset() reads a variable with no value: it stays a call.
+        // call_other() is copied with its own call of join_pair() in it,
+        // and count_up() with its loop.
         let call_count = instruction_items
             .iter()
             .filter(|code_instruction| {
                 matches!(code_instruction, CodeInstruction::StartCall { .. })
             })
             .count();
-        assert_eq!(call_count, 2, "{instruction_items:?}");
+        assert_eq!(call_count, 1, "{instruction_items:?}");
+        assert!(
+            instruction_items.iter().any(|code_instruction| matches!(
+                code_instruction,
+                CodeInstruction::JoinValues {
+                    left_operand: ValueOperand::ConstantValue(1),
+                    right_operand: ValueOperand::ConstantValue(2),
+                    ..
+                }
+            )),
+            "{instruction_items:?}"
+        );
         // Each jump of the copied loop goes to an instruction of the copy,
         // and its `return` jumps past the copy's `null`.
         let copy_start = instruction_items

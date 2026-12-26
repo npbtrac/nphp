@@ -420,6 +420,20 @@ pub fn call_number_function<'value>(
     random_source: &mut RandomSource,
     notice_list: &NoticeList,
 ) -> Result<GivenNumber, FunctionFailure<'static>> {
+    // The runtime with `eval` calls them from the program's code and from
+    // the code of `eval`: it has them once for both.
+    #[cfg(nphp_runtime)]
+    let read_argument: &dyn Fn(u32) -> ValueView<'value> = &read_argument;
+    find_given_number(number_call, read_argument, random_source, notice_list)
+}
+
+#[inline(never)]
+fn find_given_number<'value>(
+    number_call: NumberCall,
+    read_argument: impl Fn(u32) -> ValueView<'value>,
+    random_source: &mut RandomSource,
+    notice_list: &NoticeList,
+) -> Result<GivenNumber, FunctionFailure<'static>> {
     use NumberValue::{FloatNumber, IntegerNumber};
     let NumberCall {
         function_number,

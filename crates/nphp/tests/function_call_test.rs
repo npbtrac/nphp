@@ -413,30 +413,12 @@ fn refuse_before_running() {
             ),
         ),
         (
-            "reference",
-            "<?php function add_two(&$a) {}",
+            "reference-parameter",
+            "<?php function add_two(&$a) {}\neval('$a = 1;');",
             (
                 FAILURE_EXIT_CODE,
                 "",
-                "nphp: not supported: a parameter by reference (\"&\") in main.php on line 1\n",
-            ),
-        ),
-        (
-            "reference-result",
-            "<?php function &add_two($a) {}",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a function that gives a reference (\"&\") in main.php on line 1\n",
-            ),
-        ),
-        (
-            "variadic",
-            "<?php function add_two(&...$a) {}",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: a parameter by reference (\"&\") in main.php on line 1\n",
+                "nphp: not supported: a function with \"&\" beside eval, or a file whose name is worked out in main.php on line 1\n",
             ),
         ),
         (
@@ -446,24 +428,6 @@ fn refuse_before_running() {
                 FAILURE_EXIT_CODE,
                 "",
                 "nphp: not supported: a function as a value (\"...\") in main.php on line 3\n",
-            ),
-        ),
-        (
-            "static",
-            "<?php function add_two() { static $a; }",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: the keyword \"static\" in main.php on line 1\n",
-            ),
-        ),
-        (
-            "global",
-            "<?php function add_two() { global $a; }",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: the keyword \"global\" in main.php on line 1\n",
             ),
         ),
         (

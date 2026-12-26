@@ -224,6 +224,103 @@ its temporary values among the function's. A function a file declares
 is the same function in every reading, so the second `include` of that
 file stops, whichever scope runs it.
 
+### References
+
+Epic 19 (#129), story 3. `&` works as in PHP: two names for one value
+([how it is kept](06-memory-design.md#a-reference-epic-19-story-3)).
+Before the script runs, nphp finds the variables used with `&` anywhere
+in their scope (`shared_variables.rs`): those bound with `= &`, given to
+a parameter by reference or gone over by a `foreach` by reference. Only
+they are read and written through a look for a reference; a function
+that uses no `&` has the same instructions as before.
+
+What needs no reference has none:
+
+- a call of a small function with `&` parameters is copied into its
+  caller, and the parameter is the caller's own variable there; so is
+  the element a small `function &name()` gives;
+- the array a `foreach` by reference goes over stays in its variable,
+  unless something in the loop may unset that;
+- a `foreach` by reference whose turns only calculate with numbers
+  changes the elements where they are; only its last one becomes a
+  reference, which the variable still has after the loop. Its first
+  element that is no number goes on in the ordinary turns.
+
+A value where a variable should be gives what PHP gives: the fatal error
+before the script runs (`f(1)`), the error `could not be passed by
+reference`, or the notice `Only variables should be passed by reference`
+for what a call gives; `call_user_func` warns and gives the function a
+copy.
+
+Refused, with a message that names it:
+
+- `&` in a script with `eval`, or with an `include` whose name is worked
+  out, and in the code of those. In interpreter mode, which looks at a
+  file again when its `include` runs, a script with `&`, `global` or
+  `static` stops when a file changed since it was read;
+- `&$$name`, `&$GLOBALS['name']` and `$$name = &$value`, and a function
+  given `$$name` by reference; `EXTR_REFS`;
+- an element of what a call gives (`f(g()[0])`) for a parameter by
+  reference; `[&$name] = f()`;
+- `set_error_handler` and `register_shutdown_function` for a function
+  with such parameters, and `call_user_func(...$list)`; in a script that
+  has such a function, those and `call_user_func_array` found by a name in
+  a variable stop when they are called, whatever they would call.
+
+The differences from PHP that are left:
+
+- an element a `foreach` by reference has passed is a plain value again
+  at once. PHP keeps a reference used once there, which only shows when
+  `call_user_func_array` gives that array to a parameter by reference:
+  nphp warns, PHP does not;
+- two arrays that hold themselves, compared, are not equal; PHP stops
+  with `Nesting level too deep`;
+- a circle of arrays is freed when the script ends, until epic 22 brings
+  PHP's collector.
+
+### `global` and `static` variables
+
+Epic 19 (#129), story 4. Both give a function a variable that lives
+outside the call, in the script's own frame: `global $name` the script's
+`$name`, which is `null` from then on if it wasn't there; `static $name`
+a slot after the script's variables, which no name finds and which keeps
+its value until the script ends. `linked_variables.rs` settles, before
+the script runs, how the function reaches it:
+
+- **The variable is that slot.** When the declaration comes before every
+  other use of the variable, in the same list of statements, each use
+  reads or writes the slot (`ReadGlobal`, `WriteGlobal`), as
+  `$GLOBALS['name']` does. Nothing makes a reference, `global` only puts
+  `null` in a variable that isn't there (`FillGlobal`), and a small
+  function is copied into its caller as any other.
+- **The two share a reference**, as in PHP, when that may show: the
+  variable is a parameter, is used before, in another branch or with `&`,
+  is taken out with `unset`, or is found by a name. The declaration then
+  binds it (`ShareGlobal`).
+- **It is lent to a small function**, when all that uses it with `&` is
+  a statement that calls one like `function add_into(&$total, $size)
+  { $total += $size; }`, which changes a number in one step and does
+  nothing else. The call then gets a variable of its own with the value,
+  written back after it (`lend_values`), and is copied into its caller
+  with no reference made. PHP can't tell: when the function stops with
+  an error, the variable hasn't changed there either, and an error
+  handler finds the value from before the step.
+
+A `static` value written in the script is there from the start. One that
+is worked out is worked out when its declaration first runs, and a second
+slot says that this happened; when a call in it runs the declaration too,
+the value of that inner call stays. The `static` variables of a file's
+own code are new each time the file runs. At the top of the script,
+`global $name` is `$name ??= null`.
+
+A function without `global`, `static` or `&` has the same instructions as
+before.
+
+Refused, with a message that names it: `global $$name`, `static
+$GLOBALS`; and both in the code of `eval` and of a file whose name is
+worked out. `global` is refused anywhere in a script that has one of
+those, `static` only in the function that runs them.
+
 ### Functions that are declared only in some runs
 
 A function declared inside `if`, a loop, `switch` or another function
