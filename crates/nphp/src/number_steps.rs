@@ -27,7 +27,7 @@ use super::{
     write_known_item, write_nearby_keyed, write_nearby_known,
 };
 #[cfg(not(nphp_runtime))]
-use super::{call_quick_operands, find_array_number, release_call_operands};
+use super::{call_quick_target, find_array_number, release_call_operands};
 #[cfg(not(nphp_runtime))]
 use crate::array_functions::ArrayCall;
 use crate::php_messages::NoticeList;
@@ -5732,9 +5732,9 @@ fn run_aside_step(
             };
             // Never read: `array_rand` is no step of this loop.
             let mut unused_source = RandomSource::create_from_seed(0);
-            let given_value = call_quick_operands(
+            let given_value = call_quick_target(
                 array_call,
-                slot_cells,
+                (&mut *slot_cells, target_slot),
                 constant_values,
                 argument_items,
                 &mut unused_source,

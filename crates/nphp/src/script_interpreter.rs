@@ -25,7 +25,9 @@ use crate::array_functions::{ArrayCall, call_array_function, convert_shown_numbe
 #[cfg(nphp_runtime)]
 use crate::array_items::ItemValue;
 #[cfg(not(nphp_runtime))]
-use crate::array_items::{ItemValue, create_item, create_key_text, read_item, take_item};
+use crate::array_items::{
+    ItemValue, call_with_spare, create_item, create_key_text, read_item, take_item,
+};
 use crate::array_items::{KeyText, create_text_key};
 use crate::array_paths::{PathAction, add_arrays, add_to_array, cast_to_array, find_read_item};
 use crate::eval_code_store::{EvalCodeStore, EvalSpot, KeptCode, StepNumbers};
@@ -121,7 +123,7 @@ use crate::value_rules::{
     HAS_KEY_FUNCTION, IN_ARRAY_FUNCTION, IS_LIST_FUNCTION, KEY_EXISTS_FUNCTION, LAST_KEY_FUNCTION,
     LAST_VALUE_FUNCTION, LIST_KEYS_FUNCTION, LIST_VALUES_FUNCTION, NAMED_KEY_FUNCTION,
     NAMED_SEARCH_FUNCTION, PICK_KEYS_FUNCTION, PRODUCT_FUNCTION, RANGE_FUNCTION, SEARCH_FUNCTION,
-    SUM_FUNCTION,
+    SUM_FUNCTION, gives_new_array,
 };
 use crate::value_rules::{GREATEST_FUNCTION, LEAST_FUNCTION};
 use crate::value_types::{
@@ -14458,9 +14460,9 @@ impl<'run> ScriptInterpreter<'run> {
             is_strict: call_bits & STRICT_CALL_BIT != 0,
         };
         #[cfg(not(nphp_runtime))]
-        if let Some(given_value) = call_quick_operands(
+        if let Some(given_value) = call_quick_target(
             array_call,
-            &self.slot_cells,
+            (&mut self.slot_cells, target_slot),
             self.constant_values,
             argument_items,
             self.random_source,
@@ -19193,6 +19195,37 @@ fn release_call_operands(
         {
             release_given_value(&mut slot_cells[slot_index as usize]);
         }
+    }
+}
+
+/// [`call_quick_operands`], with the block of the target's array for a new
+/// one ([`call_with_spare`]).
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn call_quick_target(
+    array_call: ArrayCall,
+    (slot_cells, target_slot): (&mut [ScriptValue], u32),
+    constant_values: &[ScriptValue],
+    argument_items: &[PartOperand],
+    random_source: &mut RandomSource,
+) -> Option<ScriptValue> {
+    let mut give_value = |slot_cells: &[ScriptValue]| {
+        call_quick_operands(
+            array_call,
+            slot_cells,
+            constant_values,
+            argument_items,
+            random_source,
+        )
+    };
+    if gives_new_array(array_call.function_number)
+        && !argument_items
+            .iter()
+            .any(|argument_operand| argument_operand.find_slot() == Some(target_slot))
+    {
+        call_with_spare(slot_cells, target_slot as usize, give_value)
+    } else {
+        give_value(slot_cells)
     }
 }
 

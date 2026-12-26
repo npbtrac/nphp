@@ -42,10 +42,40 @@ thread_local! {
         const { [const { core::cell::Cell::new(0) }; 256] };
     /// The last key a large table was found not to have.
     static LAST_MISS: [core::cell::Cell<u64>; 4] = const { [const { core::cell::Cell::new(0) }; 4] };
+    /// The value the array being made takes the place of, for one call
+    /// ([`call_with_spare`]): null for none.
+    static SPARE_ITEM: core::cell::Cell<*mut ScriptValue> =
+        const { core::cell::Cell::new(core::ptr::null_mut()) };
     /// The strings of the short keys read last, as their blocks' addresses
     /// (`key_texts.rs`): lost with their thread as the blocks above are.
     static KEPT_KEYS: [core::cell::Cell<KeptKey>; KEPT_KEY_COUNT] =
         const { [const { core::cell::Cell::new([0; 2]) }; KEPT_KEY_COUNT] };
+}
+
+/// What a function that makes a new array gives, whose value takes the
+/// place of the target's and which doesn't read that one: the array may
+/// take the block of the one there. The target is empty after a call that
+/// gave a value, and as it was after one that gave none.
+#[inline(always)]
+pub fn call_with_spare(
+    slot_cells: &mut [ScriptValue],
+    target_index: usize,
+    give_value: impl FnOnce(&[ScriptValue]) -> Option<ScriptValue>,
+) -> Option<ScriptValue> {
+    if !matches!(
+        slot_cells.get(target_index),
+        Some(ScriptValue::ArrayItems(_))
+    ) {
+        return give_value(slot_cells);
+    }
+    let mut spare_item = core::mem::replace(&mut slot_cells[target_index], ScriptValue::NoValue);
+    SPARE_ITEM.set(&mut spare_item);
+    let given_value = give_value(slot_cells);
+    SPARE_ITEM.set(core::ptr::null_mut());
+    if given_value.is_none() {
+        slot_cells[target_index] = spare_item;
+    }
+    given_value
 }
 
 /// What is kept of the short keys read last, at a place.
@@ -258,11 +288,13 @@ impl ScriptValue {
         true
     }
 
-    /// The value the array being made takes the place of: known in compiled
-    /// programs alone.
+    /// The value the array being made takes the place of, asked once for
+    /// each call ([`call_with_spare`]).
     #[inline(always)]
-    pub fn take_spare_item() -> Option<&'static mut ScriptValue> {
-        None
+    pub fn take_spare_item<'value>() -> Option<&'value mut ScriptValue> {
+        // Safety: set while the value is borrowed for this alone, and given
+        // once: it is emptied here.
+        unsafe { SPARE_ITEM.replace(core::ptr::null_mut()).as_mut() }
     }
 
     /// Its whole number, or anything for another value.

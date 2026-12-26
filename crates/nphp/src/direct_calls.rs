@@ -10,6 +10,8 @@ use super::number_steps::replace_value;
 use super::release_given_value;
 use super::{ScriptValue, ValueOperand, write_known_number};
 use crate::array_blocks::ArrayView;
+#[cfg(not(nphp_runtime))]
+use crate::array_items::call_with_spare;
 use crate::number_functions::{
     GivenNumber, NumberCall, call_quick_function, find_usual_float, has_usual_form,
 };
@@ -324,17 +326,28 @@ fn call_array_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
     constant_values: &[ScriptValue],
     call_place: &NumberPlace,
 ) -> bool {
-    let given_value = call_quick_array(
-        FUNCTION_NUMBER,
-        ARGUMENT_COUNT,
-        #[inline(always)]
-        |argument_index| {
-            call_place.operand_items[argument_index as usize]
-                .find_value(slot_cells, constant_values)
-        },
-        // Never called: no function here takes a random number.
-        |last_number| last_number,
-    );
+    let give_value = |slot_cells: &[ScriptValue]| {
+        call_quick_array(
+            FUNCTION_NUMBER,
+            ARGUMENT_COUNT,
+            #[inline(always)]
+            |argument_index| {
+                call_place.operand_items[argument_index as usize]
+                    .find_value(slot_cells, constant_values)
+            },
+            // Never called: no function here takes a random number.
+            |last_number| last_number,
+        )
+    };
+    let given_value = if const { gives_new_array(FUNCTION_NUMBER) }
+        && !call_place.operand_items[..ARGUMENT_COUNT as usize]
+            .iter()
+            .any(|packed_operand| packed_operand.0 & !MOVED_MARK == call_place.target_slot)
+    {
+        call_with_spare(slot_cells, usize::from(call_place.target_slot), give_value)
+    } else {
+        give_value(slot_cells)
+    };
     let Some(given_value) = given_value else {
         return false;
     };
