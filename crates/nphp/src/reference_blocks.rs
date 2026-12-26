@@ -82,6 +82,8 @@ impl<'text> SpreadSharing<'text> {
 
 const REFERENCE_SIZE: usize = size_of::<ReferenceBlock>();
 const _: () = assert!(REFERENCE_SIZE == 24);
+// Compiled code counts a reference's uses there.
+const _: () = assert!(core::mem::offset_of!(ReferenceBlock, use_count) == 0);
 
 /// One use of a reference. The value it holds is never a reference.
 #[repr(transparent)]

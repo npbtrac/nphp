@@ -82,6 +82,57 @@ impl ScriptInterpreter<'_> {
                     self.check_messages()
                 }
             }
+            CodeInstruction::StartPlainWalk {
+                list_slot,
+                walked_slot,
+                plain_slot,
+                read_slots,
+                target_index,
+            } => {
+                let has_numbers = read_slots
+                    .into_iter()
+                    .take_while(|&read_slot| read_slot != NO_RESULT_SLOT)
+                    .all(|read_slot| self.slot_cells[read_slot as usize].is_number());
+                let is_started = has_numbers
+                    && matches!(
+                        self.slot_cells[list_slot as usize + 1],
+                        ScriptValue::IntegerNumber(_)
+                    );
+                match is_started
+                    .then(|| &mut self.slot_cells[walked_slot as usize])
+                    .and_then(crate::walk_records::start_plain_walk)
+                {
+                    Some(first_number) => {
+                        self.write_slot(plain_slot, first_number);
+                        self.write_slot(list_slot, ScriptValue::IntegerNumber(0));
+                        let instruction_items = &self.bytecode_program.block_items
+                            [self.running_block]
+                            .instruction_items;
+                        if let Some(whole_body) = WholeBody::read_body(
+                            &instruction_items[*instruction_index..],
+                            plain_slot,
+                        ) {
+                            whole_body
+                                .turn_elements(&mut self.slot_cells, [list_slot, walked_slot]);
+                        }
+                    }
+                    None => *instruction_index = target_index as usize,
+                }
+                Ok(())
+            }
+            CodeInstruction::TurnPlainWalk {
+                list_slot,
+                walked_slot,
+                value_slot,
+                plain_slot,
+                target_index,
+            } => {
+                if turn_plain_walk(&mut self.slot_cells, [list_slot, walked_slot, plain_slot]) {
+                    *instruction_index = target_index as usize;
+                    return Ok(());
+                }
+                self.end_plain_walk([list_slot, walked_slot, value_slot])
+            }
             CodeInstruction::EndSharedWalk { list_slot } => {
                 if let ScriptValue::IntegerNumber(record_address) = self.take_slot(list_slot + 1) {
                     // Safety: the slot is the loop's, which ends once.
@@ -282,6 +333,45 @@ impl ScriptInterpreter<'_> {
         share_result.map_err(|array_failure| OperationFailure::from(array_failure).into())
     }
 
+    /// The step before `next_index`, as it was before one took its place.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn run_replaced_step(
+        &mut self,
+        next_index: usize,
+    ) -> Result<usize, InstructionFailure> {
+        let code_instruction =
+            self.bytecode_program.block_items[self.running_block].instruction_items[next_index - 1];
+        self.run_general_step(code_instruction, next_index)
+    }
+
+    /// After the last turn with no reference
+    /// ([`CodeInstruction::TurnPlainWalk`]).
+    #[inline(never)]
+    pub(super) fn end_plain_walk(
+        &mut self,
+        [list_slot, walked_slot, value_slot]: [u32; 3],
+    ) -> Result<(), InstructionFailure> {
+        let [
+            ScriptValue::IntegerNumber(place_number),
+            ScriptValue::IntegerNumber(record_number),
+        ] = self.slot_cells[list_slot as usize..][..2]
+        else {
+            unreachable!("such a loop has a place and a record");
+        };
+        // Safety: the slot has the record of the loop, which goes on.
+        let shared_value = unsafe {
+            crate::walk_records::end_plain_walk(
+                record_number as u64,
+                &mut self.slot_cells[walked_slot as usize],
+                place_number as usize,
+            )
+        }
+        .ok_or_else(create_text_failure)?;
+        self.write_slot(value_slot, ScriptValue::SharedValue(shared_value));
+        Ok(())
+    }
+
     /// The next turn of a `foreach` by reference: whether there is one.
     #[inline(never)]
     pub(super) fn walk_shared(
@@ -383,6 +473,340 @@ impl ScriptInterpreter<'_> {
     }
 }
 
+/// How many slots and numbers written in the script a [`WholeBody`] has at
+/// most, and how many steps.
+const MOST_WHOLE_VALUES: usize = 8;
+const MOST_WHOLE_STEPS: usize = 8;
+
+/// A step of a [`WholeBody`]: `target = left <operator> right`, each a
+/// place in its values.
+#[derive(Clone, Copy)]
+struct WholeStep {
+    whole_operator: WholeOperator,
+    target_place: u8,
+    left_place: u8,
+    right_place: u8,
+}
+
+#[derive(Clone, Copy)]
+enum WholeOperator {
+    AddWhole,
+    SubtractWhole,
+    MultiplyWhole,
+    CopyWhole,
+}
+
+/// Where a [`WholeBody`]'s value comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WholeSource {
+    WrittenNumber(i64),
+    /// A slot; whether its number is read before the turn gives it one.
+    ReadSlot(u32),
+    MadeSlot(u32),
+}
+
+/// The turns of a [`CodeInstruction::StartPlainWalk`] with no jump in
+/// them, for whole numbers: the loop over the elements runs here, and not
+/// a step at a time.
+struct WholeBody {
+    /// The first is the element.
+    source_items: [WholeSource; MOST_WHOLE_VALUES],
+    source_count: usize,
+    step_items: [WholeStep; MOST_WHOLE_STEPS],
+    step_count: usize,
+}
+
+impl WholeBody {
+    /// The steps up to the [`CodeInstruction::TurnPlainWalk`]; `None` when
+    /// they are others, or more than fit.
+    fn read_body(body_items: &[CodeInstruction], plain_slot: u32) -> Option<WholeBody> {
+        let mut whole_body = WholeBody {
+            source_items: [WholeSource::ReadSlot(plain_slot); MOST_WHOLE_VALUES],
+            source_count: 1,
+            step_items: [WholeStep {
+                whole_operator: WholeOperator::CopyWhole,
+                target_place: 0,
+                left_place: 0,
+                right_place: 0,
+            }; MOST_WHOLE_STEPS],
+            step_count: 0,
+        };
+        for &code_instruction in body_items {
+            let (whole_operator, target_slot, left_operand, right_operand) = match code_instruction
+            {
+                CodeInstruction::TurnPlainWalk { .. } => return Some(whole_body),
+                CodeInstruction::ArithmeticValue {
+                    arithmetic_operator,
+                    target_slot,
+                    left_operand,
+                    right_operand,
+                } => {
+                    let whole_operator = match arithmetic_operator {
+                        ArithmeticOperator::AddOperator => WholeOperator::AddWhole,
+                        ArithmeticOperator::SubtractOperator => WholeOperator::SubtractWhole,
+                        ArithmeticOperator::MultiplyOperator => WholeOperator::MultiplyWhole,
+                        _ => return None,
+                    };
+                    (whole_operator, target_slot, left_operand, right_operand)
+                }
+                CodeInstruction::StepSlot {
+                    variable_slot,
+                    step_direction,
+                } => (
+                    match step_direction {
+                        StepDirection::StepUp => WholeOperator::AddWhole,
+                        StepDirection::StepDown => WholeOperator::SubtractWhole,
+                    },
+                    variable_slot,
+                    ValueOperand::SlotValue(variable_slot),
+                    ValueOperand::ConstantValue(1),
+                ),
+                CodeInstruction::CopyValue {
+                    target_slot,
+                    source_operand,
+                } => (
+                    WholeOperator::CopyWhole,
+                    target_slot,
+                    source_operand,
+                    source_operand,
+                ),
+                _ => return None,
+            };
+            let whole_step = WholeStep {
+                whole_operator,
+                left_place: whole_body.find_operand(left_operand)?,
+                right_place: whole_body.find_operand(right_operand)?,
+                target_place: whole_body.find_place(WholeSource::MadeSlot(target_slot))?,
+            };
+            *whole_body.step_items.get_mut(whole_body.step_count)? = whole_step;
+            whole_body.step_count += 1;
+        }
+        None
+    }
+
+    fn find_operand(&mut self, value_operand: ValueOperand) -> Option<u8> {
+        self.find_place(match value_operand {
+            ValueOperand::SlotValue(slot_index) => WholeSource::ReadSlot(slot_index),
+            ValueOperand::ConstantValue(whole_number) => {
+                WholeSource::WrittenNumber(i64::from(whole_number))
+            }
+            ValueOperand::ConstantItem(_) => return None,
+        })
+    }
+
+    /// The place of a value, a new one for one that has none.
+    fn find_place(&mut self, whole_source: WholeSource) -> Option<u8> {
+        let is_same = |known_source: &WholeSource| match (*known_source, whole_source) {
+            (
+                WholeSource::ReadSlot(known_slot) | WholeSource::MadeSlot(known_slot),
+                WholeSource::ReadSlot(slot_index) | WholeSource::MadeSlot(slot_index),
+            ) => known_slot == slot_index,
+            (known_source, whole_source) => known_source == whole_source,
+        };
+        let known_items = &self.source_items[..self.source_count];
+        let source_place = match known_items.iter().position(is_same) {
+            Some(source_place) => source_place,
+            None => {
+                *self.source_items.get_mut(self.source_count)? = whole_source;
+                self.source_count += 1;
+                self.source_count - 1
+            }
+        };
+        Some(source_place as u8)
+    }
+
+    /// Runs turns, from the first element on, while they have whole numbers
+    /// only and there is another element after them, one whole number too:
+    /// the loop goes on with the turn of that one.
+    #[inline(never)]
+    fn turn_elements(&self, slot_cells: &mut [ScriptValue], [list_slot, walked_slot]: [u32; 2]) {
+        let mut whole_values = [0; MOST_WHOLE_VALUES];
+        for (whole_value, &whole_source) in whole_values.iter_mut().zip(self.find_sources()) {
+            *whole_value = match whole_source {
+                WholeSource::WrittenNumber(whole_number) => whole_number,
+                WholeSource::MadeSlot(_) => 0,
+                WholeSource::ReadSlot(slot_index) => match slot_cells[slot_index as usize] {
+                    ScriptValue::IntegerNumber(slot_number) => slot_number,
+                    _ => return,
+                },
+            };
+        }
+        let ScriptValue::ArrayItems(walked_array) = &mut slot_cells[walked_slot as usize] else {
+            return;
+        };
+        let Some(place_items) = walked_array.find_unshared_items() else {
+            return;
+        };
+        // The counters wait for the end; the other steps run each turn.
+        let mut turned_steps = self.step_items;
+        let mut turned_step_count = 0;
+        let mut counter_steps = self.step_items;
+        let mut counter_count = 0;
+        for &whole_step in &self.step_items[..self.step_count] {
+            if self.is_counter(whole_step)
+                && count_turns(&whole_values, whole_step, place_items.len()).is_some()
+            {
+                counter_steps[counter_count] = whole_step;
+                counter_count += 1;
+            } else {
+                turned_steps[turned_step_count] = whole_step;
+                turned_step_count += 1;
+            }
+        }
+        let step_items = &turned_steps[..turned_step_count];
+        // What each step takes the place of, for a turn that ends early.
+        let mut replaced_values = [0; MOST_WHOLE_STEPS];
+        let turned_count = turn_whole_numbers(place_items, |element_number, next_number| {
+            whole_values[0] = element_number;
+            for (step_place, whole_step) in step_items.iter().enumerate() {
+                let [left_number, right_number] = [whole_step.left_place, whole_step.right_place]
+                    .map(|value_place| whole_values[usize::from(value_place) % MOST_WHOLE_VALUES]);
+                let made_number = match whole_step.whole_operator {
+                    WholeOperator::AddWhole => left_number.checked_add(right_number),
+                    WholeOperator::SubtractWhole => left_number.checked_sub(right_number),
+                    WholeOperator::MultiplyWhole => left_number.checked_mul(right_number),
+                    WholeOperator::CopyWhole => Some(left_number),
+                };
+                let whole_value =
+                    &mut whole_values[usize::from(whole_step.target_place) % MOST_WHOLE_VALUES];
+                let Some(made_number) = made_number else {
+                    for (whole_step, &replaced_value) in
+                        step_items[..step_place].iter().zip(&replaced_values).rev()
+                    {
+                        whole_values[usize::from(whole_step.target_place)] = replaced_value;
+                    }
+                    whole_values[0] = element_number;
+                    return None;
+                };
+                replaced_values[step_place % MOST_WHOLE_STEPS] = *whole_value;
+                *whole_value = made_number;
+            }
+            let turned_number = whole_values[0];
+            whole_values[0] = next_number;
+            Some(turned_number)
+        });
+        if turned_count == 0 {
+            return;
+        }
+        for &counter_step in &counter_steps[..counter_count] {
+            if let Some(counted_number) = count_turns(&whole_values, counter_step, turned_count) {
+                whole_values[usize::from(counter_step.target_place)] = counted_number;
+            }
+        }
+        for (&whole_value, &whole_source) in whole_values.iter().zip(self.find_sources()) {
+            if let WholeSource::ReadSlot(slot_index) | WholeSource::MadeSlot(slot_index) =
+                whole_source
+            {
+                slot_cells[slot_index as usize] = ScriptValue::IntegerNumber(whole_value);
+            }
+        }
+        slot_cells[list_slot as usize] = ScriptValue::IntegerNumber(turned_count as i64);
+    }
+
+    /// Whether the step adds the same number to a variable in each turn,
+    /// and no other step has to do with that variable: `$count++`.
+    fn is_counter(&self, whole_step: WholeStep) -> bool {
+        let WholeStep {
+            whole_operator: WholeOperator::AddWhole | WholeOperator::SubtractWhole,
+            target_place,
+            left_place,
+            right_place,
+        } = whole_step
+        else {
+            return false;
+        };
+        let step_items = &self.step_items[..self.step_count];
+        let count_steps = |is_counted: &dyn Fn(&WholeStep) -> bool| {
+            step_items.iter().filter(|&step| is_counted(step)).count()
+        };
+        target_place == left_place
+            && target_place != right_place
+            // The first is the element, another one in each turn.
+            && target_place != 0
+            && right_place != 0
+            && count_steps(&|step| step.target_place == right_place) == 0
+            && count_steps(&|step| {
+                [step.target_place, step.left_place, step.right_place].contains(&target_place)
+            }) == 1
+    }
+
+    fn find_sources(&self) -> &[WholeSource] {
+        &self.source_items[..self.source_count]
+    }
+}
+
+/// What a counter ([`WholeBody::is_counter`]) is after so many turns; `None`
+/// when one of them gives no whole number: they go one way, so that the last
+/// one would too.
+fn count_turns(
+    whole_values: &[i64; MOST_WHOLE_VALUES],
+    counter_step: WholeStep,
+    turn_count: usize,
+) -> Option<i64> {
+    let [first_number, added_number] = [counter_step.left_place, counter_step.right_place]
+        .map(|value_place| whole_values[usize::from(value_place)]);
+    let changed_number = added_number.checked_mul(turn_count as i64)?;
+    match counter_step.whole_operator {
+        WholeOperator::SubtractWhole => first_number.checked_sub(changed_number),
+        _ => first_number.checked_add(changed_number),
+    }
+}
+
+/// Gives each of `place_items`, from the first on, what `turn_element` makes
+/// of it and the next one, while both are whole numbers, it gives one (it
+/// changes nothing otherwise) and there is time: how many it gave.
+#[inline(always)]
+fn turn_whole_numbers(
+    place_items: &mut [ScriptValue],
+    mut turn_element: impl FnMut(i64, i64) -> Option<i64>,
+) -> usize {
+    let Some(&ScriptValue::IntegerNumber(mut element_number)) = place_items.first() else {
+        return 0;
+    };
+    let mut turned_count = 0;
+    while let Some(&ScriptValue::IntegerNumber(next_number)) = place_items.get(turned_count + 1)
+        && !crate::script_clock::is_time_pending()
+        && let Some(turned_number) = turn_element(element_number, next_number)
+    {
+        element_number = next_number;
+        place_items[turned_count] = ScriptValue::IntegerNumber(turned_number);
+        turned_count += 1;
+    }
+    turned_count
+}
+
+/// The end of a turn with no reference
+/// ([`CodeInstruction::TurnPlainWalk`]): whether there is another.
+#[inline(always)]
+pub(super) fn turn_plain_walk(
+    slot_cells: &mut [ScriptValue],
+    [list_slot, walked_slot, plain_slot]: [u32; 3],
+) -> bool {
+    let Ok([list_cell, walked_cell, plain_cell]) = slot_cells.get_disjoint_mut([
+        list_slot as usize,
+        walked_slot as usize,
+        plain_slot as usize,
+    ]) else {
+        return false;
+    };
+    let (ScriptValue::IntegerNumber(place_number), ScriptValue::ArrayItems(walked_array)) =
+        (list_cell, walked_cell)
+    else {
+        return false;
+    };
+    let place_index = *place_number as usize;
+    let next_number = walked_array.read_place_number(place_index + 1);
+    let Some(next_number) = next_number else {
+        // Once more does no harm, from the interpreter's own loop.
+        walked_array.write_place_number(place_index, plain_cell.clone());
+        return false;
+    };
+    // Both are numbers: nothing to let go of.
+    walked_array.write_place_number(place_index, core::mem::replace(plain_cell, next_number));
+    *place_number += 1;
+    true
+}
+
 /// Puts what `find_number` makes of the whole number in a reference in its
 /// place; `false`, with nothing done, for another value or no result.
 #[inline(always)]
@@ -481,6 +905,172 @@ pub(super) fn change_shared_number(
     })
 }
 
+/// `$result = &$container[<key>]` of an element that is a reference:
+/// `false`, with nothing done, for any other.
+#[inline(always)]
+pub(super) fn take_shared_element(
+    slot_cells: &mut [ScriptValue],
+    [result_slot, container_slot, key_slot]: [u32; 3],
+    key_number: i64,
+) -> bool {
+    let key_number = if key_slot == NO_RESULT_SLOT {
+        key_number
+    } else {
+        match slot_cells.get(key_slot as usize) {
+            Some(&ScriptValue::IntegerNumber(key_number)) => key_number,
+            _ => return false,
+        }
+    };
+    let Some(ScriptValue::ArrayItems(container_array)) = slot_cells.get(container_slot as usize)
+    else {
+        return false;
+    };
+    let Some(shared_value) = container_array.find_shared_element(key_number) else {
+        return false;
+    };
+    slot_cells[result_slot as usize] = ScriptValue::SharedValue(shared_value);
+    true
+}
+
+/// What two whole numbers in references give.
+#[inline(always)]
+pub(super) fn compute_shared_numbers(
+    slot_cells: &[ScriptValue],
+    arithmetic_operator: ArithmeticOperator,
+    [left_slot, right_slot]: [u32; 2],
+) -> Option<i64> {
+    let left_number = read_shared_number(slot_cells, left_slot)?;
+    let right_number = read_shared_number(slot_cells, right_slot)?;
+    match arithmetic_operator {
+        ArithmeticOperator::AddOperator => left_number.checked_add(right_number),
+        ArithmeticOperator::SubtractOperator => left_number.checked_sub(right_number),
+        ArithmeticOperator::MultiplyOperator => left_number.checked_mul(right_number),
+        _ => None,
+    }
+}
+
+/// Makes the steps for elements and variables that are references already:
+/// [`RunInstruction::TakeElement`] and [`RunInstruction::ComputeShared`].
+fn choose_shared_steps(run_instruction_items: &mut [RunInstruction], joined_range: &Range<usize>) {
+    for step_index in joined_range.clone() {
+        let chosen_step = match run_instruction_items[step_index..] {
+            [
+                RunInstruction::ItemStep(CodeInstruction::ChangePath {
+                    result_slot,
+                    container_slot,
+                    path_action: PathAction::TakeReference,
+                    key_count: 1,
+                    ..
+                }),
+                RunInstruction::GeneralStep(CodeInstruction::PathKey {
+                    key_operand: Some(key_operand),
+                }),
+                ..,
+            ] if result_slot != NO_RESULT_SLOT => {
+                let (key_slot, key_number) = match key_operand {
+                    ValueOperand::SlotValue(key_slot) => (key_slot, 0),
+                    ValueOperand::ConstantValue(key_number) => {
+                        (NO_RESULT_SLOT, i64::from(key_number))
+                    }
+                    ValueOperand::ConstantItem(_) => continue,
+                };
+                RunInstruction::TakeElement {
+                    result_slot,
+                    container_slot,
+                    key_slot,
+                    key_number,
+                }
+            }
+            [
+                RunInstruction::GeneralStep(CodeInstruction::ReadShared {
+                    target_slot: first_target,
+                    variable_slot: left_slot,
+                    is_quiet: false,
+                    is_taken: false,
+                    ..
+                }),
+                RunInstruction::GeneralStep(CodeInstruction::ReadShared {
+                    target_slot: second_target,
+                    variable_slot: right_slot,
+                    is_quiet: false,
+                    is_taken: false,
+                    ..
+                }),
+                ref later_steps @ ..,
+            ] => {
+                let Some(&first_step) = later_steps.first() else {
+                    continue;
+                };
+                let Some((arithmetic_operator, target_slot, operand_slots)) =
+                    read_slot_sum(first_step)
+                else {
+                    continue;
+                };
+                if operand_slots != [first_target, second_target]
+                    || first_target == second_target
+                    || !ends_values(&later_steps[1..], [first_target, second_target])
+                {
+                    continue;
+                }
+                RunInstruction::ComputeShared {
+                    arithmetic_operator,
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                }
+            }
+            _ => continue,
+        };
+        run_instruction_items[step_index] = chosen_step;
+    }
+}
+
+/// `target = $left <operator> $right`.
+fn read_slot_sum(run_instruction: RunInstruction) -> Option<(ArithmeticOperator, u32, [u32; 2])> {
+    match run_instruction {
+        RunInstruction::AddSlots {
+            target_slot,
+            left_slot,
+            right_slot,
+        } => Some((
+            ArithmeticOperator::AddOperator,
+            target_slot,
+            [left_slot, right_slot],
+        )),
+        RunInstruction::ArithmeticSlots {
+            arithmetic_operator,
+            target_slot,
+            left_slot,
+            right_slot,
+        } => Some((arithmetic_operator, target_slot, [left_slot, right_slot])),
+        _ => None,
+    }
+}
+
+/// Whether both temporary values end soon, with sums of others only before
+/// that: nothing reads them.
+fn ends_values(later_steps: &[RunInstruction], value_slots: [u32; 2]) -> bool {
+    let mut ended_count = 0;
+    for &later_step in later_steps {
+        if let RunInstruction::GeneralStep(CodeInstruction::UnsetSlot { variable_slot, .. }) =
+            later_step
+        {
+            ended_count += usize::from(value_slots.contains(&variable_slot));
+        } else if !read_slot_sum(later_step).is_some_and(|(_, target_slot, operand_slots)| {
+            !value_slots.contains(&target_slot)
+                && !operand_slots
+                    .iter()
+                    .any(|operand_slot| value_slots.contains(operand_slot))
+        }) {
+            return false;
+        }
+        if ended_count == value_slots.len() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Joins `$shared <operator>= $right` of a variable used with `&` in one
 /// [`RunInstruction::ChangeShared`]: where the end of the temporary value
 /// comes right after, nothing else reads it.
@@ -488,6 +1078,7 @@ pub(super) fn join_shared_changes(
     run_instruction_items: &mut [RunInstruction],
     joined_range: &Range<usize>,
 ) {
+    choose_shared_steps(run_instruction_items, joined_range);
     for read_index in joined_range.start..joined_range.end.saturating_sub(3) {
         let RunInstruction::GeneralStep(CodeInstruction::ReadShared {
             target_slot,

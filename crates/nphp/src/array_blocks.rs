@@ -3039,6 +3039,65 @@ impl ArrayValue {
         }
     }
 
+    /// The number at a place of the array, whole or not; `None` for any
+    /// other value and past the last place.
+    #[inline(always)]
+    pub fn read_place_number(&self, place_index: usize) -> Option<ItemValue> {
+        let array_view = self.find_view();
+        if place_index >= array_view.count_places() {
+            return None;
+        }
+        // Safety: the place is one of the array's.
+        let held_item = unsafe { &*array_view.find_items().add(place_index) };
+        held_item.is_number().then(|| held_item.clone())
+    }
+
+    /// The element at a whole number of a list of the caller's own, when it
+    /// is a reference: one use of it more.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn find_shared_element(&self, key_number: i64) -> Option<ReferenceValue> {
+        let array_view = self.find_view();
+        let array_header = array_view.find_header();
+        if array_header.use_count != 1
+            || array_header.block_form != LIST_FORM | SHARED_FORM
+            || key_number as u64 >= u64::from(array_header.used_count)
+        {
+            return None;
+        }
+        // Safety: the place is one of the list's.
+        unsafe { &*array_view.find_items().add(key_number as usize) }
+            .view_reference()
+            .cloned()
+    }
+
+    /// The places of an array of the caller's own, to change plain values
+    /// in; `None` for one others use.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn find_unshared_items(&mut self) -> Option<&mut [ItemValue]> {
+        let array_view = self.find_view();
+        // Safety: nothing else uses the array, which stays borrowed.
+        (array_view.find_header().use_count == 1).then(|| unsafe {
+            core::slice::from_raw_parts_mut(array_view.find_items(), array_view.count_places())
+        })
+    }
+
+    /// Puts `new_number` over the number at a place of an array of the
+    /// caller's own.
+    #[inline(always)]
+    pub fn write_place_number(&mut self, place_index: usize, new_number: ItemValue) {
+        let array_view = self.find_view();
+        assert!(array_view.find_header().use_count == 1 && place_index < array_view.count_places());
+        // Safety: the array is the caller's own, and the place is one of
+        // its places; a number has nothing to let go of.
+        unsafe {
+            let item_address = array_view.find_items().add(place_index);
+            debug_assert!((*item_address).is_number());
+            item_address.write(new_number);
+        }
+    }
+
     /// `name(...$list)`: makes those elements references that parameters
     /// `&$name` take (`shared_parameters`, [`SpreadSharing`]), the first at
     /// the call's place `first_position`.

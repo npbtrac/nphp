@@ -98,6 +98,12 @@ impl ItemValue {
         read_tag(&self.0) == REFERENCE_TAG
     }
 
+    /// Whether it is a whole number or a float.
+    #[inline(always)]
+    pub fn is_number(&self) -> bool {
+        matches!(read_tag(&self.0), INTEGER_TAG | FLOAT_TAG)
+    }
+
     pub fn view_reference(&self) -> Option<&ReferenceValue> {
         // Safety: the tag says the payload is a reference's address, which
         // a [`ReferenceValue`] is and nothing else.

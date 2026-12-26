@@ -717,6 +717,30 @@ pub enum CodeInstruction {
         key_slot: u32,
         target_index: u32,
     },
+    /// Before the turns of a `foreach` by reference that only calculate
+    /// with numbers, which change the elements where they are and need no
+    /// reference: `plain_slot` gets the first element. On to
+    /// `target_index`, the [`Self::WalkShared`], when it is no number, or
+    /// one of the slots the turns read has none.
+    StartPlainWalk {
+        list_slot: u32,
+        walked_slot: u32,
+        plain_slot: u32,
+        read_slots: [u32; MAX_PLAIN_READS],
+        target_index: u32,
+    },
+    /// The end of such a turn: `plain_slot` goes to its element, and gets
+    /// the next one, whose turn starts at `target_index`. When that is no
+    /// number, or there is none, the element of this turn becomes the
+    /// reference `value_slot` has, and the [`Self::WalkShared`] after this
+    /// goes on.
+    TurnPlainWalk {
+        list_slot: u32,
+        walked_slot: u32,
+        value_slot: u32,
+        plain_slot: u32,
+        target_index: u32,
+    },
     /// The end of a `foreach` by reference, by any way out of it.
     EndSharedWalk {
         list_slot: u32,
@@ -2184,6 +2208,216 @@ impl KnownTypes {
     }
 }
 
+/// How many slots the turns of a [`CodeInstruction::StartPlainWalk`] read
+/// at most, and how many instructions each has.
+pub const MAX_PLAIN_READS: usize = 5;
+const MAX_PLAIN_LENGTH: usize = 32;
+
+/// What [`copy_plain_body`] makes of a loop's body.
+struct PlainBody {
+    /// Each with the place in the body it comes from; a jump goes to the
+    /// place in this list.
+    instruction_items: Vec<(CodeInstruction, usize)>,
+    /// The variables that need a number first; [`NO_RESULT_SLOT`] for none.
+    read_slots: [u32; MAX_PLAIN_READS],
+}
+
+/// The body of a `foreach` by reference with its variable, the reference
+/// in `value_slot`, in `plain_slot` as any other variable: `None` for a body
+/// that does more than add, subtract, multiply, step, copy and compare
+/// numbers. With numbers to start with, nothing it does can give a warning
+/// or run other code, so nothing sees that the variable is no reference.
+/// Its jumps go forward, to its own instructions or its end.
+#[cold]
+#[inline(never)]
+fn copy_plain_body(
+    body_items: &[CodeInstruction],
+    body_index: u32,
+    ([list_slot, walked_slot, value_slot, plain_slot], variable_count): ([u32; 4], u32),
+    is_float_constant: impl Fn(u32) -> bool,
+) -> Option<PlainBody> {
+    if body_items.is_empty() || body_items.len() > MAX_PLAIN_LENGTH {
+        return None;
+    }
+    let mut read_slots = [NO_RESULT_SLOT; MAX_PLAIN_READS];
+    let mut read_count = 0;
+    let mut instruction_items: Vec<(CodeInstruction, usize)> = Vec::new();
+    // Where each of the body's own comes in the copy, and its end.
+    let mut moved_items = Vec::with_capacity(body_items.len() + 1);
+    let is_target = |item_index: usize| {
+        body_items.iter().any(|&code_instruction| {
+            find_jump_target(code_instruction) == Some(body_index + item_index as u32)
+        })
+    };
+    for (item_index, &code_instruction) in body_items.iter().enumerate() {
+        moved_items.push(instruction_items.len() as u32);
+        let copied_instruction = match code_instruction {
+            CodeInstruction::ReadShared {
+                target_slot,
+                variable_slot,
+                is_taken: false,
+                ..
+            } if variable_slot == value_slot => CodeInstruction::CopyValue {
+                target_slot,
+                source_operand: ValueOperand::SlotValue(plain_slot),
+            },
+            CodeInstruction::WriteShared {
+                variable_slot,
+                source_operand,
+            } if variable_slot == value_slot => CodeInstruction::CopyValue {
+                target_slot: plain_slot,
+                source_operand,
+            },
+            CodeInstruction::ArithmeticValue {
+                arithmetic_operator:
+                    ArithmeticOperator::AddOperator
+                    | ArithmeticOperator::SubtractOperator
+                    | ArithmeticOperator::MultiplyOperator,
+                ..
+            }
+            | CodeInstruction::CopyValue { .. }
+            | CodeInstruction::StepSlot { .. }
+            | CodeInstruction::StepInto { .. }
+            | CodeInstruction::JumpTo { .. }
+            | CodeInstruction::JumpIfLess { .. }
+            | CodeInstruction::JumpIfCompare { .. } => code_instruction,
+            // The end of a temporary number has nothing to end.
+            CodeInstruction::UnsetSlot { variable_slot, .. } if variable_slot >= variable_count => {
+                continue;
+            }
+            _ => return None,
+        };
+        if let Some(target_index) = find_jump_target(copied_instruction)
+            && !(body_index + item_index as u32 + 1..=body_index + body_items.len() as u32)
+                .contains(&target_index)
+        {
+            return None;
+        }
+        // `$value += $step`: read, changed and written, as one.
+        if let CodeInstruction::CopyValue {
+            target_slot: written_slot,
+            source_operand: ValueOperand::SlotValue(sum_slot),
+        } = copied_instruction
+            && written_slot == plain_slot
+            && let [
+                ..,
+                (
+                    CodeInstruction::CopyValue {
+                        target_slot: copy_slot,
+                        source_operand: ValueOperand::SlotValue(copied_slot),
+                    },
+                    read_index,
+                ),
+                (
+                    CodeInstruction::ArithmeticValue {
+                        arithmetic_operator,
+                        target_slot,
+                        left_operand: ValueOperand::SlotValue(left_slot),
+                        right_operand,
+                    },
+                    change_index,
+                ),
+            ] = instruction_items[..]
+            && [copy_slot, target_slot, left_slot] == [sum_slot; 3]
+            && copied_slot == plain_slot
+            && right_operand != ValueOperand::SlotValue(sum_slot)
+            && matches!(
+                body_items.get(item_index + 1),
+                Some(&CodeInstruction::UnsetSlot { variable_slot, .. }) if variable_slot == sum_slot
+            )
+            && !(read_index + 1..=item_index + 1).any(is_target)
+        {
+            let joined_length = instruction_items.len() - 2;
+            instruction_items.truncate(joined_length);
+            instruction_items.push((
+                CodeInstruction::ArithmeticValue {
+                    arithmetic_operator,
+                    target_slot: plain_slot,
+                    left_operand: ValueOperand::SlotValue(plain_slot),
+                    right_operand,
+                },
+                change_index,
+            ));
+            continue;
+        }
+        instruction_items.push((copied_instruction, item_index));
+    }
+    moved_items.push(instruction_items.len() as u32);
+    for (copied_instruction, _) in &mut instruction_items {
+        for read_operand in list_plain_operands(*copied_instruction)
+            .into_iter()
+            .flatten()
+        {
+            match read_operand {
+                ValueOperand::ConstantValue(_) => {}
+                ValueOperand::ConstantItem(constant_index) if is_float_constant(constant_index) => {
+                }
+                ValueOperand::ConstantItem(_) => return None,
+                ValueOperand::SlotValue(read_slot) if read_slot == plain_slot => {}
+                // A temporary value is one the body made, of numbers.
+                ValueOperand::SlotValue(read_slot) if read_slot >= variable_count => {}
+                ValueOperand::SlotValue(read_slot) => {
+                    if read_slots[..read_count].contains(&read_slot) {
+                        continue;
+                    }
+                    *read_slots.get_mut(read_count)? = read_slot;
+                    read_count += 1;
+                }
+            }
+        }
+        let written_slots = [
+            find_written_slot(*copied_instruction),
+            match *copied_instruction {
+                CodeInstruction::StepSlot { variable_slot, .. }
+                | CodeInstruction::StepInto { variable_slot, .. } => Some(variable_slot),
+                _ => None,
+            },
+        ];
+        if written_slots.into_iter().flatten().any(|written_slot| {
+            [list_slot, list_slot + 1, walked_slot, value_slot].contains(&written_slot)
+        }) {
+            return None;
+        }
+        if let CodeInstruction::JumpTo { target_index }
+        | CodeInstruction::JumpIfLess { target_index, .. }
+        | CodeInstruction::JumpIfCompare { target_index, .. } = copied_instruction
+        {
+            *target_index = moved_items[(*target_index - body_index) as usize];
+        }
+    }
+    Some(PlainBody {
+        instruction_items,
+        read_slots,
+    })
+}
+
+/// The values an instruction of a [`PlainBody`] reads.
+fn list_plain_operands(code_instruction: CodeInstruction) -> [Option<ValueOperand>; 2] {
+    match code_instruction {
+        CodeInstruction::ArithmeticValue {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JumpIfLess {
+            left_operand,
+            right_operand,
+            ..
+        }
+        | CodeInstruction::JumpIfCompare {
+            left_operand,
+            right_operand,
+            ..
+        } => [Some(left_operand), Some(right_operand)],
+        CodeInstruction::CopyValue { source_operand, .. } => [Some(source_operand), None],
+        CodeInstruction::StepSlot { variable_slot, .. }
+        | CodeInstruction::StepInto { variable_slot, .. } => {
+            [Some(ValueOperand::SlotValue(variable_slot)), None]
+        }
+        _ => [None, None],
+    }
+}
+
 /// How far back the making of an array that is taken apart at once is
 /// looked for, in instructions.
 const MAX_BUILT_DISTANCE: usize = 32;
@@ -2266,6 +2500,8 @@ fn list_changed_slots(code_instruction: CodeInstruction) -> Option<[Option<u32>;
         | CodeInstruction::BindResult { .. }
         | CodeInstruction::StartSharedWalk { .. }
         | CodeInstruction::WalkShared { .. }
+        | CodeInstruction::StartPlainWalk { .. }
+        | CodeInstruction::TurnPlainWalk { .. }
         | CodeInstruction::EndSharedWalk { .. }
         | CodeInstruction::ListGlobals { .. }
         | CodeInstruction::UseScope { .. }
@@ -2900,6 +3136,8 @@ fn find_inline_bodies(
                 | CodeInstruction::BindResult { .. }
                 | CodeInstruction::StartSharedWalk { .. }
                 | CodeInstruction::WalkShared { .. }
+                | CodeInstruction::StartPlainWalk { .. }
+                | CodeInstruction::TurnPlainWalk { .. }
                 | CodeInstruction::EndSharedWalk { .. } => false,
                 CodeInstruction::ChangePath { path_action, .. } if path_action.is_sharing() => {
                     function_body.gives_reference
@@ -3677,6 +3915,8 @@ pub fn find_jump_target(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::JumpIfPresent { target_index, .. }
         | CodeInstruction::WalkNext { target_index, .. }
         | CodeInstruction::WalkShared { target_index, .. }
+        | CodeInstruction::StartPlainWalk { target_index, .. }
+        | CodeInstruction::TurnPlainWalk { target_index, .. }
         | CodeInstruction::JumpUnlessDeclared { target_index, .. }
         | CodeInstruction::JumpUnlessArray { target_index, .. }
         | CodeInstruction::StartDefault { target_index, .. }
@@ -4177,6 +4417,8 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
         | CodeInstruction::BindResult { .. }
         | CodeInstruction::StartSharedWalk { .. }
         | CodeInstruction::WalkShared { .. }
+        | CodeInstruction::StartPlainWalk { .. }
+        | CodeInstruction::TurnPlainWalk { .. }
         | CodeInstruction::EndSharedWalk { .. } => {
             unreachable!("a body with a variable used with `&` is not copied")
         }
@@ -5857,6 +6099,19 @@ impl BlockCompiler {
             | CodeInstruction::EndSharedWalk { list_slot } => {
                 second_write = unknown_slot(list_slot + 1);
                 unknown_slot(list_slot)
+            }
+            CodeInstruction::StartPlainWalk {
+                list_slot,
+                plain_slot,
+                ..
+            }
+            | CodeInstruction::TurnPlainWalk {
+                list_slot,
+                plain_slot,
+                ..
+            } => {
+                second_write = unknown_slot(list_slot);
+                unknown_slot(plain_slot)
             }
             CodeInstruction::WalkShared {
                 value_slot,
@@ -8302,6 +8557,14 @@ impl BlockCompiler {
                 target_index: jump_target,
                 ..
             }
+            | CodeInstruction::StartPlainWalk {
+                target_index: jump_target,
+                ..
+            }
+            | CodeInstruction::TurnPlainWalk {
+                target_index: jump_target,
+                ..
+            }
             | CodeInstruction::StartDefault {
                 target_index: jump_target,
                 ..
@@ -9113,7 +9376,15 @@ impl BlockCompiler {
     /// then, as `$target = &$list[$key]` does.
     fn retarget_reference(&mut self, result_slot: u32, target_slot: u32) -> bool {
         let Some(share_index) = self.instruction_items.iter().rposition(|code_instruction| {
-            !matches!(code_instruction, CodeInstruction::PathKey { .. })
+            // A copied call lets go of its temporary values after it.
+            match *code_instruction {
+                CodeInstruction::PathKey { .. } => false,
+                CodeInstruction::UnsetSlot { variable_slot, .. } => {
+                    variable_slot < self.variable_count
+                        || [result_slot, target_slot].contains(&variable_slot)
+                }
+                _ => true,
+            }
         }) else {
             return false;
         };
@@ -10333,8 +10604,90 @@ impl BlockCompiler {
         };
         let next_jump = self.emit_instruction(next_instruction, next_place);
         self.aim_back_jumps([next_jump], body_index, line_number);
+        if is_shared_walk && key_slot == NO_RESULT_SLOT && walked_slot != list_slot {
+            self.add_plain_walk(
+                [list_slot, walked_slot, value_slot],
+                (start_jump, body_index as usize, next_jump),
+                line_number,
+            );
+        }
         self.land_jumps(leave_jumps);
         self.emit_walk_release((list_slot, is_shared_walk));
+    }
+
+    /// The turns of a `foreach` by reference once more, after it, for a
+    /// body that only calculates with numbers ([`copy_plain_body`]): the
+    /// loop starts there, and goes on in the ordinary turns, from its
+    /// [`CodeInstruction::WalkShared`] at `walk_index`, at the first
+    /// element that is no number.
+    #[cold]
+    #[inline(never)]
+    fn add_plain_walk(
+        &mut self,
+        [list_slot, walked_slot, value_slot]: [u32; 3],
+        (start_jump, body_index, walk_index): (usize, usize, usize),
+        line_number: u32,
+    ) {
+        if self.unset_scope.has_labels {
+            return;
+        }
+        let plain_slot = self.allocate_temporary();
+        let Some(plain_body) = copy_plain_body(
+            &self.instruction_items[body_index..walk_index],
+            body_index as u32,
+            (
+                [list_slot, walked_slot, value_slot, plain_slot],
+                self.variable_count,
+            ),
+            |constant_index| {
+                matches!(
+                    self.constant_items[constant_index as usize],
+                    ScriptConstant::FloatNumber(_)
+                )
+            },
+        ) else {
+            self.release_temporary(plain_slot);
+            return;
+        };
+        let end_jump = self.emit_jump();
+        self.patch_jump_here(start_jump);
+        self.known_types.forget_all();
+        self.emit_instruction(
+            CodeInstruction::StartPlainWalk {
+                list_slot,
+                walked_slot,
+                plain_slot,
+                read_slots: plain_body.read_slots,
+                target_index: walk_index as u32,
+            },
+            InstructionPlace::default(),
+        );
+        let plain_start = self.find_next_index();
+        for (code_instruction, source_index) in plain_body.instruction_items {
+            let copied_index = self.emit_instruction(
+                code_instruction,
+                self.place_items[body_index + source_index].clone(),
+            );
+            if let Some(target_index) = find_jump_target(code_instruction) {
+                self.patch_jump(copied_index, plain_start + target_index);
+            }
+        }
+        let turn_index = self.emit_instruction(
+            CodeInstruction::TurnPlainWalk {
+                list_slot,
+                walked_slot,
+                value_slot,
+                plain_slot,
+                target_index: 0,
+            },
+            create_place(line_number, [0, 0]),
+        );
+        self.aim_back_jumps([turn_index], plain_start, line_number);
+        let walk_jump = self.emit_jump();
+        self.aim_back_jumps([walk_jump], walk_index as u32, line_number);
+        self.known_types.forget_all();
+        self.patch_jump_here(end_jump);
+        self.release_temporary(plain_slot);
     }
 
     /// Ends the loops by reference around a `return`: their records aren't

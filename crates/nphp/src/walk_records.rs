@@ -116,6 +116,42 @@ pub unsafe fn turn_quickly(
     Some(next_place)
 }
 
+/// The start of a loop whose turns only calculate with numbers: the
+/// first element, when it is a number, in an array made the variable's
+/// own; `None` for [`find_next`]. Such turns change the elements where they
+/// are, with no reference: nothing can look at them meanwhile.
+pub fn start_plain_walk(held_value: &mut ItemValue) -> Option<ItemValue> {
+    let walked_array = held_value.find_array_mut()?;
+    walked_array.make_own().ok()?;
+    walked_array.settle_references();
+    walked_array.read_place_number(0)
+}
+
+/// After the last of those turns, at `place_index`: that element is a
+/// reference, a use of which it gives for the loop's variable, and
+/// [`find_next`] goes on after it. `None` past a memory limit.
+///
+/// # Safety
+/// The address is of [`start_walk`], for a loop that did not end.
+#[cold]
+#[inline(never)]
+pub unsafe fn end_plain_walk(
+    record_address: u64,
+    held_value: &mut ItemValue,
+    place_index: usize,
+) -> Option<ReferenceValue> {
+    // Safety: the caller's promise.
+    let walk_record = unsafe { &mut *(record_address as *mut WalkRecord) };
+    let walked_array = held_value.find_array_mut()?;
+    let shared_value = walked_array.share_place(place_index)?;
+    walked_array.mark_walked(true);
+    walk_record.array_address = walked_array.find_view().find_address();
+    walk_record.copy_address = 0;
+    walk_record.next_place = place_index + 1;
+    walk_record.last_place = place_index;
+    Some(shared_value)
+}
+
 /// The next element of the array `held_value`, the walked variable's: a use of
 /// the reference it is made, and its place. The caller gives it to the
 /// loop's variable, then calls [`settle_last`].

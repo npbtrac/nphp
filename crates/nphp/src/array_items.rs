@@ -158,6 +158,15 @@ impl ScriptValue {
         matches!(self, ScriptValue::SharedValue(_))
     }
 
+    /// Whether it is a whole number or a float.
+    #[inline(always)]
+    pub fn is_number(&self) -> bool {
+        matches!(
+            self,
+            ScriptValue::IntegerNumber(_) | ScriptValue::FloatNumber(_)
+        )
+    }
+
     /// The value as an array's element, which it is in this program.
     #[inline(always)]
     pub fn find_item_mut(&mut self) -> Option<&mut ItemValue> {

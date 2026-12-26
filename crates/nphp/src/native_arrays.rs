@@ -802,10 +802,8 @@ impl NativeCompiler<'_> {
                 ArithmeticOperator::AddOperator | ArithmeticOperator::SubtractOperator
             ),
             PathAction::RemoveItem => !gives_result,
-            PathAction::JoinText
-            | PathAction::MovePointer(_)
-            | PathAction::TakeReference
-            | PathAction::StoreReference => false,
+            PathAction::TakeReference => gives_result,
+            PathAction::JoinText | PathAction::MovePointer(_) | PathAction::StoreReference => false,
         };
         let (last_key, outer_keys) = key_items.split_last()?;
         if !is_known || (last_key.is_none() && path_action != PathAction::StoreValue) {
@@ -816,6 +814,11 @@ impl NativeCompiler<'_> {
             Some(_) => Some(self.find_item_keys(bytecode_program, &[*last_key])?[0]),
             None => None,
         };
+        if path_action == PathAction::TakeReference
+            && matches!(last_item, Some(ItemKey::WrittenText(_)))
+        {
+            return None;
+        }
         let general_label = self.code_assembler.create_label();
         // Only a value that is written makes what isn't there.
         let is_opening = path_action == PathAction::StoreValue;
@@ -855,6 +858,10 @@ impl NativeCompiler<'_> {
                 self.emit_item_removal(item_key, general_label);
             }
             (_, None) => unreachable!("no value is read at []"),
+            (PathAction::TakeReference, Some(item_key)) => {
+                self.emit_reference_search(item_key, general_label);
+                self.emit_reference_take(result_slot, general_label);
+            }
             (PathAction::StoreValue, Some(item_key)) => {
                 let source_operand = source_operand.unwrap_or(ValueOperand::ConstantValue(0));
                 let checked_slot = match source_operand {
@@ -888,6 +895,81 @@ impl NativeCompiler<'_> {
             }
         }
         Some(general_label)
+    }
+
+    /// rdx = the element at a whole number of the list rax points at, one
+    /// with references: itself, where [`Self::emit_item_search`] gives the
+    /// value of one. On to `general_label` for anything else.
+    fn emit_reference_search(&mut self, item_key: ItemKey, general_label: CodeLabel) {
+        let slot_base = self.slot_base;
+        match item_key {
+            ItemKey::WholeNumber(key_number) => {
+                self.code_assembler
+                    .emit_load_constant(RSI_REGISTER, key_number);
+            }
+            ItemKey::SlotValue(key_slot) => {
+                self.emit_integer_check(ValueOperand::SlotValue(key_slot), general_label);
+                self.code_assembler
+                    .emit_load_memory(RSI_REGISTER, find_cell_field(slot_base, key_slot));
+            }
+            ItemKey::WrittenText(_) => unreachable!("such a key is the general way's"),
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_base_operation(
+            CONSTANT_BYTE,
+            COMPARE_NUMBER,
+            RAX_REGISTER,
+            BLOCK_FORM_OFFSET as u8,
+        );
+        assembler.emit_bytes(&[LIST_FORM | SHARED_FORM]);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_base_operation(
+            LOAD_HALF,
+            RCX_REGISTER,
+            RAX_REGISTER,
+            USED_COUNT_OFFSET as u8,
+        );
+        assembler.emit_register_operation(CMP_OPCODE, RSI_REGISTER, RCX_REGISTER);
+        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, general_label);
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE6, 0x04]); // shl rsi, 4
+        assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x30, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rsi+32]
+    }
+
+    /// The variable in `result_slot` becomes the reference the element at
+    /// rdx is, when it is one, and the variable has no value or is a
+    /// reference others have too: nothing is freed.
+    fn emit_reference_take(&mut self, result_slot: u32, general_label: CodeLabel) {
+        let slot_base = self.slot_base;
+        let result_tag = find_tag_field(slot_base, result_slot);
+        let result_field = find_cell_field(slot_base, result_slot);
+        let assembler = &mut self.code_assembler;
+        let [taken_label, filled_label, next_label] =
+            core::array::from_fn(|_| assembler.create_label());
+        emit_tag_compare(assembler, RDX_REGISTER, REFERENCE_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_base_operation(LOAD_WORD, RCX_REGISTER, RDX_REGISTER, 0);
+        const _: () = assert!(UNSET_TAG == 0);
+        assembler.emit_compare_byte_zero(result_tag);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, filled_label);
+        assembler.place_label(taken_label);
+        // A reference's count is the first half of its block.
+        assembler.emit_bytes(&[0xFF, 0x01]); // inc dword [rcx]
+        assembler.emit_store_memory(result_field, RCX_REGISTER);
+        assembler.emit_load_constant(RSI_REGISTER, i64::from(REFERENCE_TAG));
+        assembler.emit_store_memory(result_tag, RSI_REGISTER);
+        assembler.begin_cold_code();
+        assembler.place_label(filled_label);
+        assembler.emit_compare_byte(result_tag, REFERENCE_TAG);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+        assembler.emit_load_memory(RSI_REGISTER, result_field);
+        assembler.emit_register_operation(CMP_OPCODE, RSI_REGISTER, RCX_REGISTER);
+        assembler.emit_jump_if(EQUAL_CONDITION, next_label);
+        assembler.emit_bytes(&[0x83, 0x3E, 1]); // cmp dword [rsi], 1
+        assembler.emit_jump_if(EQUAL_CONDITION, general_label);
+        assembler.emit_bytes(&[0xFF, 0x0E]); // dec dword [rsi]
+        assembler.emit_jump(taken_label);
+        assembler.end_cold_code();
+        assembler.place_label(next_label);
     }
 
     /// The next element of an array being made in a temporary value, as
@@ -2400,4 +2482,25 @@ fn emit_search_end(
     assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
     assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
     assembler.emit_jump(found_label);
+}
+
+/// rdx = the element at the place rsi says of the array at rax.
+pub(super) fn emit_walked_place(assembler: &mut CodeAssembler) {
+    const _: () = assert!(ARRAY_HEADER_SIZE == 32 && ARRAY_ITEM_SIZE == 16);
+    assembler.emit_register_operation(MOV_OPCODE, RDX_REGISTER, RSI_REGISTER);
+    assembler.emit_bytes(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
+    assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x10, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rdx+32]
+}
+
+/// Steps the place in rsi, on to `end_label` past the last one of the array
+/// at rax.
+pub(super) fn emit_next_place(assembler: &mut CodeAssembler, end_label: CodeLabel) {
+    assembler.emit_add_constant(RSI_REGISTER, 1, false);
+    assembler.emit_base_operation(
+        COMPARE_HALF,
+        RSI_REGISTER,
+        RAX_REGISTER,
+        USED_COUNT_OFFSET as u8,
+    );
+    assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, end_label);
 }

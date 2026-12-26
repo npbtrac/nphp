@@ -146,9 +146,9 @@ use native_runtime_symbols::{
     NPHP_COMPARE_NUMBER_JOIN_ADDRESS, NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS,
     NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS,
     NPHP_COUNT_VARIABLES_ADDRESS, NPHP_DECLARE_FUNCTION_ADDRESS, NPHP_EMPTY_LIST_ADDRESS,
-    NPHP_END_SHARED_WALK_ADDRESS, NPHP_EXTRACT_SLOT_ADDRESS, NPHP_FIND_COMMON_LOG_ADDRESS,
-    NPHP_FIND_EXPONENTIAL_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_HYPOTENUSE_ADDRESS,
-    NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_JOINED_ITEM_ADDRESS,
+    NPHP_END_PLAIN_WALK_ADDRESS, NPHP_END_SHARED_WALK_ADDRESS, NPHP_EXTRACT_SLOT_ADDRESS,
+    NPHP_FIND_COMMON_LOG_ADDRESS, NPHP_FIND_EXPONENTIAL_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
+    NPHP_FIND_HYPOTENUSE_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_JOINED_ITEM_ADDRESS,
     NPHP_FIND_NATURAL_LOG_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_REMAINDER_ADDRESS,
     NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS,
     NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS,
@@ -168,8 +168,8 @@ use native_runtime_symbols::{
     NPHP_ROUND_DOWN_ADDRESS, NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS,
     NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS,
     NPHP_SHARE_SPREAD_ADDRESS, NPHP_SHARE_VALUE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS,
-    NPHP_START_ARRAY_ADDRESS, NPHP_START_SHARED_WALK_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
-    NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TAKE_VALUE_ADDRESS,
+    NPHP_START_ARRAY_ADDRESS, NPHP_START_PLAIN_WALK_ADDRESS, NPHP_START_SHARED_WALK_ADDRESS,
+    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
     NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS,
     NPHP_USE_SCOPE_ADDRESS, NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME,
     NPHP_VALUES_END_NATIVE_RUNTIME, NPHP_VALUES_END_NUMBERS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME,
@@ -5654,6 +5654,106 @@ impl NativeCompiler<'_> {
                 assembler
                     .emit_compare_byte(find_tag_field(self.slot_base, list_slot + 1), INTEGER_TAG);
                 assembler.emit_jump_if(EQUAL_CONDITION, instruction_labels[target_index as usize]);
+            }
+            CodeInstruction::StartPlainWalk {
+                list_slot,
+                walked_slot,
+                plain_slot,
+                read_slots,
+                target_index,
+            } => {
+                let slot_base = self.slot_base;
+                let assembler = &mut self.code_assembler;
+                let walk_label = instruction_labels[target_index as usize];
+                for read_slot in read_slots
+                    .into_iter()
+                    .take_while(|&slot| slot != NO_RESULT_SLOT)
+                {
+                    assembler.emit_load_byte(RAX_REGISTER, find_tag_field(slot_base, read_slot));
+                    assembler.emit_bytes(&[0x83, 0xE8, INTEGER_TAG]); // sub eax, imm8
+                    assembler
+                        .emit_compare_constant(RAX_REGISTER, i32::from(FLOAT_TAG - INTEGER_TAG));
+                    assembler.emit_jump_if(ABOVE_CONDITION, walk_label);
+                }
+                for (address_register, cell_slot) in [
+                    (RDI_REGISTER, list_slot),
+                    (RSI_REGISTER, walked_slot),
+                    (RDX_REGISTER, plain_slot),
+                ] {
+                    assembler.emit_load_effective(
+                        address_register,
+                        find_cell_field(slot_base, cell_slot),
+                    );
+                }
+                assembler.emit_call_address(NPHP_START_PLAIN_WALK_ADDRESS);
+                assembler.emit_register_operation(TEST_OPCODE, RAX_REGISTER, RAX_REGISTER);
+                assembler.emit_jump_if(EQUAL_CONDITION, walk_label);
+            }
+            CodeInstruction::TurnPlainWalk {
+                list_slot,
+                walked_slot,
+                value_slot,
+                plain_slot,
+                target_index,
+            } => {
+                let slot_base = self.slot_base;
+                let plain_field = find_cell_field(slot_base, plain_slot);
+                let plain_tag = find_tag_field(slot_base, plain_slot);
+                let list_field = find_cell_field(slot_base, list_slot);
+                let assembler = &mut self.code_assembler;
+                // The number to the element at the place in `list_slot`.
+                assembler.emit_load_memory(RSI_REGISTER, list_field);
+                assembler.emit_load_memory(RAX_REGISTER, find_cell_field(slot_base, walked_slot));
+                assembler.emit_load_memory(RCX_REGISTER, plain_field);
+                assembler.emit_load_byte(RDI_REGISTER, plain_tag);
+                native_arrays::emit_walked_place(assembler);
+                assembler.emit_base_operation(
+                    native_arrays::STORE_WORD,
+                    RCX_REGISTER,
+                    RDX_REGISTER,
+                    0,
+                );
+                assembler.emit_base_operation(
+                    native_arrays::STORE_WORD,
+                    RDI_REGISTER,
+                    RDX_REGISTER,
+                    CELL_TAG_OFFSET as u8,
+                );
+                // On to the next one, when there is one and it is a number.
+                let end_label = assembler.create_label();
+                native_arrays::emit_next_place(assembler, end_label);
+                assembler.emit_base_operation(
+                    native_arrays::LOAD_WORD,
+                    RDI_REGISTER,
+                    RDX_REGISTER,
+                    NEXT_TAG_PLACE,
+                );
+                assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RDI_REGISTER);
+                assembler.emit_add_constant(RAX_REGISTER, i32::from(INTEGER_TAG), true);
+                assembler.emit_compare_constant(RAX_REGISTER, i32::from(FLOAT_TAG - INTEGER_TAG));
+                assembler.emit_jump_if(ABOVE_CONDITION, end_label);
+                assembler.emit_base_operation(
+                    native_arrays::LOAD_WORD,
+                    RCX_REGISTER,
+                    RDX_REGISTER,
+                    CELL_SIZE as u8,
+                );
+                assembler.emit_store_memory(list_field, RSI_REGISTER);
+                assembler.emit_store_memory(plain_field, RCX_REGISTER);
+                assembler.emit_store_memory(plain_tag, RDI_REGISTER);
+                assembler.emit_jump(instruction_labels[target_index as usize]);
+                assembler.place_label(end_label);
+                for (address_register, cell_slot) in [
+                    (RDI_REGISTER, list_slot),
+                    (RSI_REGISTER, walked_slot),
+                    (RDX_REGISTER, value_slot),
+                ] {
+                    assembler.emit_load_effective(
+                        address_register,
+                        find_cell_field(slot_base, cell_slot),
+                    );
+                }
+                self.emit_offset_call(NPHP_END_PLAIN_WALK_ADDRESS, block_index, instruction_line);
             }
             CodeInstruction::EndSharedWalk { list_slot } => {
                 self.code_assembler
@@ -14084,6 +14184,35 @@ pub(crate) fn list_read_slots(
             list_slot,
             walked_slot,
         } => (Some(list_slot), list_slot.checked_add(1), Some(walked_slot)),
+        CodeInstruction::StartPlainWalk {
+            list_slot,
+            walked_slot,
+            read_slots,
+            ..
+        } => {
+            let mut slot_items = vec![list_slot + 1, walked_slot];
+            slot_items.extend(
+                read_slots
+                    .into_iter()
+                    .filter(|&slot| slot != NO_RESULT_SLOT),
+            );
+            return slot_items;
+        }
+        CodeInstruction::TurnPlainWalk {
+            list_slot,
+            walked_slot,
+            value_slot,
+            plain_slot,
+            ..
+        } => {
+            return vec![
+                list_slot,
+                list_slot + 1,
+                walked_slot,
+                value_slot,
+                plain_slot,
+            ];
+        }
         CodeInstruction::WalkShared {
             list_slot,
             walked_slot,
@@ -14420,6 +14549,8 @@ fn find_cell_field(slot_base: u32, slot_index: u32) -> u32 {
 /// Where the value of a reference, and its type, are in the block that a
 /// variable's cell points to.
 const HELD_VALUE_PLACE: u8 = crate::reference_blocks::HELD_VALUE_OFFSET as u8;
+/// Where the type of the next element is, from an element.
+const NEXT_TAG_PLACE: u8 = (CELL_SIZE + CELL_TAG_OFFSET) as u8;
 const HELD_TAG_PLACE: u8 = HELD_VALUE_PLACE + CELL_TAG_OFFSET as u8;
 
 /// Where a slot's type byte is.

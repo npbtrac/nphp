@@ -144,7 +144,8 @@ use direct_calls::{MOST_OPERANDS, NumberPlace, NumberRoutine, PackedOperand};
 use number_steps::{NumberProgramList, WholeCastPlace, mark_number_loops, run_number_steps};
 #[cfg(not(nphp_runtime))]
 use shared_steps::{
-    change_shared_number, join_shared_changes, read_shared_number, write_shared_number,
+    change_shared_number, compute_shared_numbers, join_shared_changes, read_shared_number,
+    take_shared_element, turn_plain_walk, write_shared_number,
 };
 
 /// Why a run stopped early.
@@ -3645,6 +3646,39 @@ enum RunInstruction {
         target_index: u32,
         /// As [`Self::WalkNext`]'s.
         turns_numbers: bool,
+    },
+    /// The end of a turn that changes the element where it is
+    /// ([`CodeInstruction::TurnPlainWalk`]).
+    #[cfg(not(nphp_runtime))]
+    TurnPlainWalk {
+        list_slot: u32,
+        walked_slot: u32,
+        value_slot: u32,
+        plain_slot: u32,
+        target_index: u32,
+        /// As [`Self::WalkNext`]'s.
+        turns_numbers: bool,
+    },
+    /// `$result = &$container[$key]` or with a whole number written in the
+    /// script (`key_slot` [`NO_RESULT_SLOT`]), for an element that is a
+    /// reference: any other goes the way of the step it is in place of
+    /// ([`join_shared_changes`]).
+    #[cfg(not(nphp_runtime))]
+    TakeElement {
+        result_slot: u32,
+        container_slot: u32,
+        key_slot: u32,
+        key_number: i64,
+    },
+    /// `target = $left <operator> $right` of two variables used with `&`,
+    /// both whole numbers, in place of the step that reads the first: it
+    /// and the two after it stay, for other values.
+    #[cfg(not(nphp_runtime))]
+    ComputeShared {
+        arithmetic_operator: ArithmeticOperator,
+        target_slot: u32,
+        left_slot: u32,
+        right_slot: u32,
     },
     /// `$shared = $shared <operator> $right` of a variable used with `&`
     /// ([`join_shared_changes`]), in place of the step that reads it into
@@ -9725,6 +9759,55 @@ impl<'run> ScriptInterpreter<'run> {
                     }
                 }
                 #[cfg(not(nphp_runtime))]
+                RunInstruction::TurnPlainWalk {
+                    list_slot,
+                    walked_slot,
+                    value_slot,
+                    plain_slot,
+                    target_index,
+                    turns_numbers,
+                } => {
+                    if turn_plain_walk(&mut self.slot_cells, [list_slot, walked_slot, plain_slot]) {
+                        turn_loop!(target_index, turns_numbers)
+                    }
+                    self.end_plain_walk([list_slot, walked_slot, value_slot])
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::TakeElement {
+                    result_slot,
+                    container_slot,
+                    key_slot,
+                    key_number,
+                } => {
+                    let next_index = find_next_index!();
+                    if take_shared_element(
+                        &mut self.slot_cells,
+                        [result_slot, container_slot, key_slot],
+                        key_number,
+                    ) {
+                        go_to!(next_index + 1)
+                    }
+                    go_to_found!(self.run_replaced_step(next_index))
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::ComputeShared {
+                    arithmetic_operator,
+                    target_slot,
+                    left_slot,
+                    right_slot,
+                } => {
+                    let next_index = find_next_index!();
+                    if let Some(whole_number) = compute_shared_numbers(
+                        &self.slot_cells,
+                        arithmetic_operator,
+                        [left_slot, right_slot],
+                    ) {
+                        self.write_slot(target_slot, ScriptValue::IntegerNumber(whole_number));
+                        go_to!(next_index + 2)
+                    }
+                    go_to_found!(self.run_replaced_step(next_index))
+                }
+                #[cfg(not(nphp_runtime))]
                 RunInstruction::ChangeShared {
                     arithmetic_operator,
                     shared_slot,
@@ -11326,6 +11409,8 @@ impl<'run> ScriptInterpreter<'run> {
             | CodeInstruction::BindResult { .. }
             | CodeInstruction::StartSharedWalk { .. }
             | CodeInstruction::WalkShared { .. }
+            | CodeInstruction::StartPlainWalk { .. }
+            | CodeInstruction::TurnPlainWalk { .. }
             | CodeInstruction::EndSharedWalk { .. } => {
                 #[cfg(nphp_runtime)]
                 unreachable!("code from eval has no reference");
@@ -25187,6 +25272,21 @@ fn create_run_instruction(code_instruction: CodeInstruction) -> RunInstruction {
             list_slot,
             value_slot,
             key_slot,
+            target_index,
+            turns_numbers: false,
+        },
+        #[cfg(not(nphp_runtime))]
+        CodeInstruction::TurnPlainWalk {
+            list_slot,
+            walked_slot,
+            value_slot,
+            plain_slot,
+            target_index,
+        } => RunInstruction::TurnPlainWalk {
+            list_slot,
+            walked_slot,
+            value_slot,
+            plain_slot,
             target_index,
             turns_numbers: false,
         },

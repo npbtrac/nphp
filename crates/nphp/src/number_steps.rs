@@ -66,6 +66,16 @@ enum NumberStep {
         value_slot: u16,
         body_index: u32,
     },
+    /// [`RunInstruction::TurnPlainWalk`]: the next turn, or out of the
+    /// loop, at the step that does nothing but end them: the last
+    /// element has its number.
+    #[cfg(not(nphp_runtime))]
+    TurnPlainWalk {
+        list_slot: u16,
+        walked_slot: u16,
+        plain_slot: u16,
+        body_index: u32,
+    },
     /// [`RunInstruction::ChangeShared`], or out of the loop.
     #[cfg(not(nphp_runtime))]
     ChangeShared {
@@ -1388,6 +1398,11 @@ fn read_loop_end(run_instruction: &RunInstruction, step_index: usize) -> Option<
         // A `foreach` ends where it looks for its next element.
         #[cfg(not(nphp_runtime))]
         RunInstruction::WalkShared {
+            target_index,
+            turns_numbers,
+            ..
+        }
+        | RunInstruction::TurnPlainWalk {
             target_index,
             turns_numbers,
             ..
@@ -2933,6 +2948,23 @@ fn find_number_step(
             }
         }
         #[cfg(not(nphp_runtime))]
+        RunInstruction::TurnPlainWalk {
+            list_slot,
+            walked_slot,
+            plain_slot,
+            target_index,
+            ..
+        } => {
+            let [list_slot, walked_slot, plain_slot] =
+                find_slots([list_slot, walked_slot, plain_slot])?;
+            NumberStep::TurnPlainWalk {
+                list_slot,
+                walked_slot,
+                plain_slot,
+                body_index: find_index(target_index),
+            }
+        }
+        #[cfg(not(nphp_runtime))]
         RunInstruction::ChangeShared {
             arithmetic_operator,
             shared_slot,
@@ -3253,6 +3285,7 @@ fn read_turn_limit(
 fn is_wide_step(number_step: &NumberStep) -> bool {
     #[cfg(not(nphp_runtime))]
     if let NumberStep::WalkShared { .. }
+    | NumberStep::TurnPlainWalk { .. }
     | NumberStep::ChangeShared { .. }
     | NumberStep::ReadShared { .. }
     | NumberStep::WriteShared { .. } = number_step
@@ -5371,7 +5404,9 @@ fn mark_loop_ends(step_items: &mut [RunInstruction], joined_range: &core::ops::R
                 *turns_numbers = is_long;
             }
             #[cfg(not(nphp_runtime))]
-            if let RunInstruction::WalkShared { turns_numbers, .. } = &mut step_items[step_index] {
+            if let RunInstruction::WalkShared { turns_numbers, .. }
+            | RunInstruction::TurnPlainWalk { turns_numbers, .. } = &mut step_items[step_index]
+            {
                 *turns_numbers = is_long;
             }
             if step_index < loop_start {
@@ -5508,7 +5543,7 @@ fn starts_with_numbers(
                 ..
             } => equal_index.min(other_index) as usize,
             #[cfg(not(nphp_runtime))]
-            NumberStep::WalkShared { .. } => {
+            NumberStep::WalkShared { .. } | NumberStep::TurnPlainWalk { .. } => {
                 return 2 * aside_count < number_count
                     && (least_count == LEAST_NUMBER_STEPS || number_count >= least_count);
             }
@@ -9367,6 +9402,23 @@ fn turn_number_steps<const IS_WIDE: bool>(
                         value_slot.into()
                     ]
                 ));
+                step_index = body_index as usize;
+                go_on!();
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::TurnPlainWalk {
+                list_slot,
+                walked_slot,
+                plain_slot,
+                body_index,
+            } if IS_WIDE => {
+                check_time!();
+                if !super::shared_steps::turn_plain_walk(
+                    slot_cells,
+                    [list_slot.into(), walked_slot.into(), plain_slot.into()],
+                ) {
+                    break 'step_loop;
+                }
                 step_index = body_index as usize;
                 go_on!();
             }

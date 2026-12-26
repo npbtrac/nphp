@@ -263,6 +263,17 @@ fn find_slot_effect(
             }
             written_slots
         }
+        CodeInstruction::StartPlainWalk {
+            list_slot,
+            plain_slot,
+            ..
+        } => vec![list_slot, plain_slot],
+        CodeInstruction::TurnPlainWalk {
+            list_slot,
+            value_slot,
+            plain_slot,
+            ..
+        } => vec![list_slot, value_slot, plain_slot],
         CodeInstruction::StepInto {
             target_slot,
             variable_slot,

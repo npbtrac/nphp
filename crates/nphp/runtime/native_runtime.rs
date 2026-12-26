@@ -1564,6 +1564,65 @@ pub unsafe extern "C" fn nphp_walk_shared(
     0
 }
 
+/// The start of the turns of a `foreach` by reference that only calculate
+/// with numbers: 1, with the first element in `plain_cell` and its place in
+/// `list_cell`, or 0 for a loop whose turns are the ordinary ones.
+///
+/// # Safety
+/// The cells of a loop [`nphp_start_shared_walk`] started, and one of a
+/// temporary number.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_start_plain_walk(
+    list_cell: *mut ValueCell,
+    walked_cell: *mut ValueCell,
+    plain_cell: *mut ValueCell,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        if value_cells::read_tag(list_cell.add(1)) != INTEGER_TAG {
+            return 0;
+        }
+        let Some(first_item) = walk_records::start_plain_walk(&mut *(walked_cell as *mut ItemValue))
+        else {
+            return 0;
+        };
+        write_item(plain_cell, first_item);
+        *list_cell = ValueCell {
+            cell_payload: 0,
+            cell_tag: u64::from(INTEGER_TAG),
+        };
+    }
+    1
+}
+
+/// After the last of those turns, whose place is in `list_cell`: its
+/// element is the reference in `value_cell`. 0, or the length of the
+/// message of why it fails.
+///
+/// # Safety
+/// The cells of a loop [`nphp_start_plain_walk`] started, and its
+/// variable's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_end_plain_walk(
+    list_cell: *mut ValueCell,
+    walked_cell: *mut ValueCell,
+    value_cell: *mut ValueCell,
+) -> u64 {
+    // Safety: the caller's promise; a cell is an item's.
+    unsafe {
+        let shared_value = walk_records::end_plain_walk(
+            (*list_cell.add(1)).cell_payload,
+            &mut *(walked_cell as *mut ItemValue),
+            (*list_cell).cell_payload as usize,
+        );
+        let Some(shared_value) = shared_value else {
+            return write_failure(script_memory::find_text_failure());
+        };
+        write_item(value_cell, ItemValue::create_shared(shared_value));
+    }
+    0
+}
+
 /// The end of a `foreach` by reference, by any way out of it.
 ///
 /// # Safety
