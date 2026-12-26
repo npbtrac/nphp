@@ -3216,6 +3216,55 @@ loop of random numbers holds 16 to 24 KiB (184 KiB in all, 0.8% of
 PHP's), and 200 to 300 KiB in interpreter mode in most parts (from 9% to
 10% of PHP's memory to 10% to 11%).
 
+#### Epic 19, story 4: `global` and `static`
+
+Measured on Dec 26, 2026, on the machine of story 3's table, 5 rounds
+each. The parts are new; nphp refused each of them before.
+
+| Part | PHP | Interpreter mode | Compiler mode |
+|---|---|---|---|
+| `global` variables in small functions (`global-variables.php`) | 216.4 ms, 23,344 KiB | 49.8 ms (23.0%), 2,640 KiB (11.3%) | 14.7 ms (6.8%), 200 KiB (0.9%) |
+| `static` variables, with a value written or worked out (`static-variables.php`) | 141.1 ms, 23,264 KiB | 27.0 ms (19.1%), 2,836 KiB (12.2%) | 8.0 ms (5.7%), 200 KiB (0.9%) |
+| both given to `&` parameters, kept as arrays and strings (`linked-variables.php`) | 140.1 ms, 23,344 KiB | 43.0 ms (30.7%), 2,836 KiB (12.1%) | 11.3 ms (8.1%), 196 KiB (0.8%) |
+| the epic's script, with this story's lines (`script-epic-19.php`) | 1,190.1 ms, 23,304 KiB | 390.1 ms (32.8%), 3,224 KiB (13.8%) | 165.2 ms (13.9%), 556 KiB (2.4%) |
+
+What uses neither takes what it took with story 3's build (time against
+PHP's, interpreted and compiled; each build measured on its own):
+
+| Script | Story 3 | This story |
+|---|---|---|
+| `reference-loops.php` | 46.1%, 24.1% | 43.1%, 22.4% |
+| `reference-lists.php` | 31.0%, 11.7% | 27.6%, 12.0% |
+| `reference-parameters.php` | 21.1%, 4.8% | 16.2%, 4.0% |
+| `shared-values.php` | 44.3%, 18.8% | 44.2%, 18.4% |
+| `strict-types.php` | 46.3%, 23.5% | 46.4%, 22.8% |
+| `typed-returns.php` | 44.0%, 20.1% | 45.8%, 20.2% |
+| `found-names.php` | 34.9%, 16.2% | 35.0%, 16.6% |
+| `script-epic-18.php` | 43.5%, 20.6% | 44.6%, 20.6% |
+| `script-overall.php` | 49.8%, 30.7% | 49.7%, 30.9% |
+
+The limits this machine's processor misses are those named above, by as
+much.
+
+What it took. The first build had `static-variables.php` at 69.4%
+interpreted, `linked-variables.php` at 133.2% and 33.7%, and
+`script-epic-19.php` at 25.3% compiled:
+
+- **One `global` made the type of every variable of the script unknown**,
+  as if any call could change each. Now only the variables that some
+  function links, and the `static` ones, may change outside the code that
+  runs (`may_change_outside`): the script's own loops know their counters
+  again. 25.3% became 13.4%.
+- **A copied body read the variable into a value, worked on that and
+  wrote it back**: three steps where the script itself has one. In the
+  script's own scope they are now that one (`joined_globals.rs`).
+- **A `static` with a worked-out first value kept the function a call**
+  for good; only its first call is one now.
+- **`global $total; add_into($total, $size);`** made two references and
+  two calls each time. A number changed by a small function is now lent to
+  it, and the two bodies are copied one in the other
+  (see [`global` and `static` variables](03-functions.md#global-and-static-variables)).
+
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
 Measured on Dec 25, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,
