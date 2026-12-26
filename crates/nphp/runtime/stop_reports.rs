@@ -1034,6 +1034,9 @@ unsafe fn write_frames(
                             let found_record = &*(found_record as *const FoundRecord);
                             let caller_frame = *((frame_pointer - 8) as *const u64);
                             user_values = found_record.find_user_values(caller_frame);
+                            // A call in a copied body: the copied call is the
+                            // next frame.
+                            handler_inline = read_place(found_record.place_record).2;
                             found_record.place_record
                         }
                     }

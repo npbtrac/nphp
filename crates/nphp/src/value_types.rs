@@ -46,8 +46,8 @@ impl TypeSet {
     pub const WRITTEN_MIXED_TYPE: TypeSet = TypeSet(((1 << 7) - 1) | (1 << 8) | (1 << 13));
 
     /// A bit for each kind of value that surely has one of the types: from
-    /// the lowest `null`, a boolean, a whole number, a float, a string and
-    /// an array.
+    /// the lowest `null`, a boolean, a whole number, a float, a string, an
+    /// array and a closure.
     #[allow(dead_code)]
     pub fn find_kind_mask(self) -> u8 {
         [
@@ -57,6 +57,8 @@ impl TypeSet {
             (TypeSet::FLOAT_TYPE, 1 << 3),
             (TypeSet::TEXT_TYPE, 1 << 4),
             (TypeSet::ARRAY_TYPE, 1 << 5),
+            (TypeSet::CALLABLE_TYPE, 1 << 6),
+            (TypeSet::CLOSURE_TYPE, 1 << 6),
         ]
         .into_iter()
         .filter(|&(kind_types, _)| self.has_types(kind_types))
@@ -65,7 +67,8 @@ impl TypeSet {
 
     /// The types a [`Self::find_kind_mask`] stands for: each bit is that
     /// of a type one lower, but for `null`'s and, as a boolean's has two,
-    /// for that of `false`.
+    /// for that of `false`; a closure's, whose types take other values too,
+    /// stands for none.
     #[allow(dead_code)]
     pub const fn find_mask_types(kind_mask: u8) -> TypeSet {
         let kind_types = kind_mask as u16;

@@ -2,6 +2,7 @@
 //! story 3): each such argument becomes the variable itself
 //! ([`ScriptExpression::ShareVariable`]), not its value.
 
+use crate::known_functions::KnownFunctions;
 use crate::program_walk::{
     TreePart, visit_expression_parts, visit_statement_parts, visit_target_parts,
 };
@@ -40,7 +41,10 @@ const CALLING_NAMES: [&str; 4] = [
 /// function while the script runs, and one that gives anything but a
 /// variable.
 pub fn share_call_arguments(script_program: &mut ScriptProgram) -> Result<(), ScriptError> {
-    let called_items = list_sharing_calls(&script_program.function_items);
+    let mut called_items = list_sharing_calls(&script_program.function_items);
+    if !called_items.sharing_functions.is_empty() {
+        called_items.known_functions = Some(KnownFunctions::read_program(script_program));
+    }
     let file_names: Vec<String> = script_program
         .file_items
         .iter()
@@ -55,14 +59,15 @@ pub fn share_call_arguments(script_program: &mut ScriptProgram) -> Result<(), Sc
         )
     };
     for (file_index, script_file) in script_program.file_items.iter_mut().enumerate() {
+        called_items.calling_scope = script_file.frame_function;
         share_list_arguments(&mut script_file.statement_list, &called_items)
             .map_err(|reference_refusal| create_failure(file_index, reference_refusal))?;
     }
-    for function_body in script_program
-        .function_items
-        .iter_mut()
-        .filter_map(|script_function| script_function.function_body.as_mut())
-    {
+    for (function_index, script_function) in script_program.function_items.iter_mut().enumerate() {
+        let Some(function_body) = &mut script_function.function_body else {
+            continue;
+        };
+        called_items.calling_scope = Some(function_index);
         share_list_arguments(&mut function_body.statement_list, &called_items).map_err(
             |reference_refusal| create_failure(function_body.file_index, reference_refusal),
         )?;
@@ -225,6 +230,10 @@ struct SharingCalls {
     parameter_items: Vec<Option<(usize, SharedParameters)>>,
     /// Those with one: the index, the name and the parameters of each.
     sharing_functions: Vec<(usize, String, SharedParameters)>,
+    /// What a value that is called can be, when there is one of those.
+    known_functions: Option<KnownFunctions>,
+    /// The function whose code is read now; none for the script's own.
+    calling_scope: Option<usize>,
 }
 
 fn list_sharing_calls(function_items: &[ScriptFunction]) -> SharingCalls {
@@ -279,6 +288,8 @@ fn list_sharing_calls(function_items: &[ScriptFunction]) -> SharingCalls {
     SharingCalls {
         parameter_items,
         sharing_functions,
+        known_functions: None,
+        calling_scope: None,
     }
 }
 
@@ -519,8 +530,18 @@ fn share_found_values(
     let found_functions: Vec<_> = sharing_calls
         .sharing_functions
         .iter()
-        .filter(|(_, function_name, _)| {
-            called_name.is_none_or(|name_bytes| is_same_name(name_bytes, function_name))
+        .filter(|(function_index, function_name, _)| match called_name {
+            Some(name_bytes) => is_same_name(name_bytes, function_name),
+            None => sharing_calls
+                .known_functions
+                .as_ref()
+                .is_none_or(|known_functions| {
+                    known_functions.may_call(
+                        sharing_calls.calling_scope,
+                        name_value,
+                        *function_index,
+                    )
+                }),
         })
         .collect();
     let has_spread = argument_items

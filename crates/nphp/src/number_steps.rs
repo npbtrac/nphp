@@ -29,6 +29,8 @@ use super::{
 use crate::php_messages::NoticeList;
 use crate::random_source::measure_range;
 use crate::scope_names::ScopeNames;
+#[cfg(not(nphp_runtime))]
+use crate::script_bytecode::ClosureStep;
 use crate::script_bytecode::WholeCast;
 use crate::value_rules::float_power::convert_whole;
 use crate::value_rules::{
@@ -82,6 +84,7 @@ enum NumberStep {
         arithmetic_operator: ArithmeticOperator,
         shared_slot: u16,
         right_slot: u16,
+        given_slot: u16,
         after_index: u32,
         right_number: i64,
     },
@@ -90,6 +93,67 @@ enum NumberStep {
     ReadShared {
         target_slot: u16,
         shared_slot: u16,
+    },
+    /// On when the slot holds a closure of the program's function
+    /// `function_index` ([`CodeInstruction::JumpUnlessClosure`]), else to
+    /// `other_index`.
+    #[cfg(not(nphp_runtime))]
+    LookClosure {
+        checked_slot: u16,
+        is_named: bool,
+        function_index: u32,
+        other_index: u32,
+    },
+    /// What the closure in `closure_slot` has for a variable of its
+    /// function, in the target ([`ClosureStep::CopyTaken`]).
+    #[cfg(not(nphp_runtime))]
+    CopyTaken {
+        target_slot: u16,
+        closure_slot: u16,
+        value_index: u16,
+    },
+    /// [`ClosureStep::NameFunction`].
+    #[cfg(not(nphp_runtime))]
+    NameFunction {
+        target_slot: u16,
+        function_index: u32,
+    },
+    /// [`ClosureStep::CreateClosure`] of the script's own function.
+    #[cfg(not(nphp_runtime))]
+    CreateClosure {
+        target_slot: u16,
+        first_slot: u16,
+        value_count: u16,
+        function_index: u32,
+    },
+    /// [`NumberStep::CopyTaken`] of two values, one after the other.
+    #[cfg(not(nphp_runtime))]
+    CopyTwoTaken {
+        closure_slot: u16,
+        target_slots: [u16; 2],
+        value_indexes: [u16; 2],
+    },
+    /// [`NumberStep::UnsetSlot`] of several slots, as many as aren't
+    /// [`NO_READ_SLOT`], then on at `next_index`. A bit of `kept_rooms` is
+    /// whether the slot at that place keeps its room.
+    #[cfg(not(nphp_runtime))]
+    UnsetSlots {
+        kept_rooms: u8,
+        variable_slots: [u16; MOST_UNSET_SLOTS],
+        next_index: u32,
+    },
+    /// `target = $source`, which has no value after it
+    /// ([`CodeInstruction::MoveValue`]).
+    #[cfg(not(nphp_runtime))]
+    MoveSlot {
+        target_slot: u16,
+        source_slot: u16,
+    },
+    /// [`ClosureStep::CopyIfSet`].
+    #[cfg(not(nphp_runtime))]
+    CopyIfSet {
+        target_slot: u16,
+        source_slot: u16,
     },
     /// `$shared = source`, both whole numbers, or out of the loop.
     #[cfg(not(nphp_runtime))]
@@ -1131,6 +1195,10 @@ enum NumberStep {
 
 const _: () = assert!(size_of::<NumberStep>() == 24);
 
+/// The most slots one [`NumberStep::UnsetSlots`] ends.
+#[cfg(not(nphp_runtime))]
+const MOST_UNSET_SLOTS: usize = 4;
+
 /// The most steps before a [`RunInstruction::CallNumberSlots`] that copy
 /// its values.
 const MOST_COPIES: usize = MOST_OPERANDS;
@@ -1947,6 +2015,16 @@ fn find_number_step(
         RunInstruction::CallNumberSlots { .. } => NumberStep::CallNumber {
             next_index: next_index.wrapping_add(1),
         },
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::ItemStep(CodeInstruction::MoveValue {
+            target_slot,
+            source_slot,
+        }) if let Some([target_slot, source_slot]) = find_slots([target_slot, source_slot]) => {
+            NumberStep::MoveSlot {
+                target_slot,
+                source_slot,
+            }
+        }
         RunInstruction::ItemStep(_) => {
             if let Some((container_slot, stored_operand, is_moved)) =
                 find_slot_append(step_items, step_index)
@@ -2966,10 +3044,16 @@ fn find_number_step(
             shared_slot,
             right_slot,
             right_number,
+            given_slot,
             after_index,
             ..
         } => NumberStep::ChangeShared {
             arithmetic_operator,
+            given_slot: if given_slot == NO_RESULT_SLOT {
+                NO_READ_SLOT
+            } else {
+                find_slots([given_slot]).filter(|&[given_slot]| given_slot != NO_READ_SLOT)?[0]
+            },
             shared_slot: find_slots([shared_slot])?[0],
             right_slot: if right_slot == NO_RESULT_SLOT {
                 NO_READ_SLOT
@@ -3000,6 +3084,55 @@ fn find_number_step(
             NumberStep::WriteShared {
                 shared_slot,
                 source_slot,
+            }
+        }
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::GeneralStep(CodeInstruction::JumpUnlessClosure {
+            checked_slot,
+            function_index,
+            is_named,
+            target_index,
+        }) if target_index as usize > step_index => NumberStep::LookClosure {
+            checked_slot: find_slots([checked_slot])?[0],
+            is_named,
+            function_index,
+            other_index: find_index(target_index),
+        },
+        #[cfg(not(nphp_runtime))]
+        RunInstruction::GeneralStep(CodeInstruction::UseClosure {
+            target_slot,
+            closure_step,
+        }) => {
+            let target_slot = find_slots([target_slot])?[0];
+            match closure_step {
+                ClosureStep::CopyTaken {
+                    closure_slot,
+                    value_index,
+                } => NumberStep::CopyTaken {
+                    target_slot,
+                    closure_slot: find_slots([closure_slot])?[0],
+                    value_index: u16::try_from(value_index).ok()?,
+                },
+                ClosureStep::CreateClosure {
+                    function_index,
+                    first_slot,
+                    value_count,
+                    is_arriving: false,
+                } => NumberStep::CreateClosure {
+                    target_slot,
+                    first_slot: find_slots([first_slot])?[0],
+                    value_count: u16::try_from(value_count).ok()?,
+                    function_index,
+                },
+                ClosureStep::NameFunction { function_index } => NumberStep::NameFunction {
+                    target_slot,
+                    function_index,
+                },
+                ClosureStep::CopyIfSet { source_slot } => NumberStep::CopyIfSet {
+                    target_slot,
+                    source_slot: find_slots([source_slot])?[0],
+                },
+                _ => return None,
             }
         }
         RunInstruction::SkipStep => NumberStep::GoTo { next_index },
@@ -3284,7 +3417,15 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
     | NumberStep::TurnPlainWalk { .. }
     | NumberStep::ChangeShared { .. }
     | NumberStep::ReadShared { .. }
-    | NumberStep::WriteShared { .. } = number_step
+    | NumberStep::WriteShared { .. }
+    | NumberStep::LookClosure { .. }
+    | NumberStep::CopyTaken { .. }
+    | NumberStep::CreateClosure { .. }
+    | NumberStep::NameFunction { .. }
+    | NumberStep::MoveSlot { .. }
+    | NumberStep::CopyTwoTaken { .. }
+    | NumberStep::UnsetSlots { .. }
+    | NumberStep::CopyIfSet { .. } = number_step
     {
         return true;
     }
@@ -4447,6 +4588,27 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         | NumberStep::WriteNumberItem { .. }
         | NumberStep::ChangePathItem { .. } => join_written_read(number_steps, step_index)?,
         NumberStep::ReadPathItem { .. } => join_read_change(number_steps, step_index)?,
+        #[cfg(not(nphp_runtime))]
+        NumberStep::UnsetSlot { .. } => join_slot_ends(number_steps, step_index)?,
+        #[cfg(not(nphp_runtime))]
+        NumberStep::CopyTaken {
+            target_slot,
+            closure_slot,
+            value_index,
+        } => match *number_steps.get(step_index + 1)? {
+            NumberStep::CopyTaken {
+                target_slot: second_target,
+                closure_slot: second_closure,
+                value_index: second_index,
+            } if second_closure == closure_slot && target_slot != closure_slot => {
+                NumberStep::CopyTwoTaken {
+                    closure_slot,
+                    target_slots: [target_slot, second_target],
+                    value_indexes: [value_index, second_index],
+                }
+            }
+            _ => return None,
+        },
         NumberStep::JumpTrue {
             condition_slot,
             true_index,
@@ -5545,6 +5707,8 @@ fn starts_with_numbers(
             }
             #[cfg(not(nphp_runtime))]
             NumberStep::ChangeShared { after_index, .. } => after_index as usize,
+            #[cfg(not(nphp_runtime))]
+            NumberStep::UnsetSlots { next_index, .. } => next_index as usize,
             _ => step_index + 1,
         };
     }
@@ -6466,10 +6630,90 @@ fn refill_then_append(
     }
 }
 
+/// [`NumberStep::UnsetSlots`].
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn unset_body_slots(
+    slot_cells: &mut [ScriptValue],
+    variable_slots: [u16; MOST_UNSET_SLOTS],
+    kept_rooms: u8,
+) {
+    for (slot_place, variable_slot) in variable_slots.into_iter().enumerate() {
+        match slot_cells.get_mut(usize::from(variable_slot)) {
+            Some(slot_cell) => end_slot_value(slot_cell, kept_rooms >> slot_place & 1 != 0),
+            None => return,
+        }
+    }
+}
+
+/// [`unset_slot_value`], at once for what has nothing to free.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn end_slot_value(slot_cell: &mut ScriptValue, keeps_room: bool) {
+    match slot_cell {
+        ScriptValue::NoValue => {}
+        ScriptValue::IntegerNumber(_) => *slot_cell = ScriptValue::NoValue,
+        ScriptValue::SharedValue(_) => {
+            if let ScriptValue::SharedValue(shared_value) =
+                core::mem::replace(slot_cell, ScriptValue::NoValue)
+            {
+                shared_value.end_quickly();
+            }
+        }
+        ScriptValue::ClosureItem(_) => {
+            if let ScriptValue::ClosureItem(closure_value) =
+                core::mem::replace(slot_cell, ScriptValue::NoValue)
+            {
+                closure_value.end_quickly();
+            }
+        }
+        _ => unset_body_slot(slot_cell, keeps_room),
+    }
+}
+
+/// The ends of several slots that come one after the other, with the jump
+/// after them, as one step; `None` for one slot alone.
+#[cfg(not(nphp_runtime))]
+fn join_slot_ends(number_steps: &[NumberStep], step_index: usize) -> Option<NumberStep> {
+    let mut variable_slots = [NO_READ_SLOT; MOST_UNSET_SLOTS];
+    let mut kept_rooms = 0;
+    let mut slot_count = 0;
+    while let Some(&NumberStep::UnsetSlot {
+        keeps_room,
+        variable_slot,
+    }) = number_steps.get(step_index + slot_count)
+        && slot_count < MOST_UNSET_SLOTS
+        && variable_slot != NO_READ_SLOT
+    {
+        variable_slots[slot_count] = variable_slot;
+        kept_rooms |= u8::from(keeps_room) << slot_count;
+        slot_count += 1;
+    }
+    let after_index = step_index + slot_count;
+    let next_index = match number_steps.get(after_index) {
+        Some(&NumberStep::GoTo { next_index }) if next_index as usize > after_index => next_index,
+        _ if slot_count > 1 => after_index as u32,
+        _ => return None,
+    };
+    Some(NumberStep::UnsetSlots {
+        kept_rooms,
+        variable_slots,
+        next_index,
+    })
+}
+
 /// [`unset_slot_value`], out of the loop.
 #[inline(never)]
 fn unset_body_slot(slot_cell: &mut ScriptValue, keeps_room: bool) {
     unset_slot_value(slot_cell, keeps_room);
+}
+
+/// [`NumberStep::MoveSlot`] of a value that is no whole number.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+fn move_other_value(slot_cells: &mut [ScriptValue], [target_slot, source_slot]: [u16; 2]) {
+    let moved_value = slot_cells[usize::from(source_slot)].take_value();
+    slot_cells[usize::from(target_slot)].write_over(moved_value);
 }
 
 /// [`copy_other_value`] of a [`NumberStep::CopySlot`].
@@ -6768,7 +7012,9 @@ pub(super) fn run_number_steps<'run>(
     };
     let number_program = program_list.find_program(block_index, &aside_source);
     aside_source.first_index = number_program.first_index as usize;
-    let turn_steps = if number_program.is_wide {
+    // Code from `eval` in a compiled program has the one loop for both, for
+    // the program's size.
+    let turn_steps = if number_program.is_wide || cfg!(nphp_runtime) {
         turn_number_steps::<true>
     } else {
         turn_number_steps::<false>
@@ -9421,6 +9667,7 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 arithmetic_operator,
                 shared_slot,
                 right_slot,
+                given_slot,
                 after_index,
                 right_number,
             } if IS_WIDE => {
@@ -9436,6 +9683,13 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     right_number,
                 ) {
                     break 'step_loop;
+                }
+                if given_slot != NO_READ_SLOT {
+                    let given_number = unwrap_number!(super::quick_shared::read_shared_number(
+                        slot_cells,
+                        shared_slot.into()
+                    ));
+                    write_whole!(given_slot, given_number);
                 }
                 step_index = after_index as usize;
                 go_on!();
@@ -9464,11 +9718,138 @@ fn turn_number_steps<const IS_WIDE: bool>(
                     break 'step_loop;
                 }
             }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::LookClosure {
+                checked_slot,
+                is_named,
+                function_index,
+                other_index,
+            } if IS_WIDE => {
+                let checked_value = unwrap_number!(slot_cells.get(usize::from(checked_slot)));
+                if !super::closure_steps::calls_function(checked_value, (function_index, is_named))
+                {
+                    step_index = other_index as usize;
+                    go_on!();
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CopyTaken {
+                target_slot,
+                closure_slot,
+                value_index,
+            } if IS_WIDE => {
+                match super::closure_steps::find_taken_number(
+                    slot_cells,
+                    closure_slot.into(),
+                    value_index.into(),
+                ) {
+                    Some(taken_number) => write_whole!(target_slot, taken_number),
+                    None if super::closure_steps::share_taken_reference(
+                        slot_cells,
+                        [target_slot, closure_slot].map(u32::from),
+                        value_index.into(),
+                    ) => {}
+                    None => {
+                        if !super::closure_steps::copy_taken_value(
+                            slot_cells,
+                            [target_slot, closure_slot].map(u32::from),
+                            value_index.into(),
+                        ) {
+                            break 'step_loop;
+                        }
+                    }
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CopyTwoTaken {
+                closure_slot,
+                target_slots,
+                value_indexes,
+            } if IS_WIDE => {
+                if !super::closure_steps::copy_two_taken(
+                    slot_cells,
+                    closure_slot,
+                    target_slots,
+                    value_indexes,
+                ) {
+                    break 'step_loop;
+                }
+                step_index += 2;
+                go_on!();
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::UnsetSlots {
+                kept_rooms,
+                variable_slots,
+                next_index,
+            } if IS_WIDE => {
+                unset_body_slots(slot_cells, variable_slots, kept_rooms);
+                step_index = next_index as usize;
+                go_on!();
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::NameFunction {
+                target_slot,
+                function_index,
+            } if IS_WIDE => {
+                if !super::closure_steps::name_own_function(slot_cells, target_slot, function_index)
+                {
+                    break 'step_loop;
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CreateClosure {
+                target_slot,
+                first_slot,
+                value_count,
+                function_index,
+            } if IS_WIDE => {
+                if !super::closure_steps::create_own_closure(
+                    slot_cells,
+                    [target_slot, first_slot].map(u32::from),
+                    (function_index, value_count.into()),
+                ) {
+                    break 'step_loop;
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::MoveSlot {
+                target_slot,
+                source_slot,
+            } if IS_WIDE => {
+                let source_cell = unwrap_number!(slot_cells.get_mut(usize::from(source_slot)));
+                if let &mut ScriptValue::IntegerNumber(source_number) = source_cell {
+                    *source_cell = ScriptValue::NoValue;
+                    write_whole!(target_slot, source_number);
+                } else {
+                    move_other_value(slot_cells, [target_slot, source_slot]);
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CopyIfSet {
+                target_slot,
+                source_slot,
+            } if IS_WIDE => match slot_cells.get(usize::from(source_slot)) {
+                Some(&ScriptValue::IntegerNumber(source_number)) => {
+                    write_whole!(target_slot, source_number);
+                }
+                _ => {
+                    if !super::closure_steps::copy_set_value(
+                        slot_cells,
+                        [target_slot, source_slot].map(u32::from),
+                    ) {
+                        break 'step_loop;
+                    }
+                }
+            },
             NumberStep::UnsetSlot {
                 keeps_room,
                 variable_slot,
             } if IS_WIDE => {
                 let slot_cell = unwrap_number!(slot_cells.get_mut(usize::from(variable_slot)));
+                #[cfg(not(nphp_runtime))]
+                end_slot_value(slot_cell, keeps_room);
+                #[cfg(nphp_runtime)]
                 unset_body_slot(slot_cell, keeps_room);
             }
             NumberStep::JumpPresent {
@@ -9555,11 +9936,19 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 second_target,
                 second_source,
             } => {
-                let first_number = read_whole!(first_source);
-                write_whole!(first_target, first_number);
+                match slot_cells.get(usize::from(first_source)) {
+                    Some(&ScriptValue::IntegerNumber(first_number)) => {
+                        write_whole!(first_target, first_number);
+                    }
+                    _ => unwrap_number!(copy_other_value(slot_cells, first_target, first_source)),
+                }
                 // The second step, as it is, for another value.
                 step_index += 1;
-                let second_number = read_whole!(second_source);
+                let Some(&ScriptValue::IntegerNumber(second_number)) =
+                    slot_cells.get(usize::from(second_source))
+                else {
+                    go_on!();
+                };
                 write_whole!(second_target, second_number);
             }
             NumberStep::AddFloat {

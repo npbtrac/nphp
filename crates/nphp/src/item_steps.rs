@@ -1567,6 +1567,11 @@ pub(super) fn read_slot_item(
             ScriptValue::TextString(text_value) => Some(core::ptr::from_ref(text_value)),
             _ => None,
         };
+        #[cfg(not(nphp_runtime))]
+        let found_closure = match list_item {
+            ScriptValue::ClosureItem(closure_value) => Some(closure_value.share_quickly()),
+            _ => None,
+        };
         let target_cell = slot_cells.get_mut(target_slot as usize);
         if let Some(found_number) = found_number {
             if let Some(target_cell) = target_cell
@@ -1579,6 +1584,14 @@ pub(super) fn read_slot_item(
                 return true;
             }
         } else {
+            #[cfg(not(nphp_runtime))]
+            if let Some(found_closure) = found_closure {
+                let Some(target_cell) = target_cell else {
+                    return false;
+                };
+                target_cell.write_over(ScriptValue::ClosureItem(found_closure));
+                return true;
+            }
             #[cfg(not(nphp_runtime))]
             if let Some(found_text) = found_text
                 && let Some(target_cell) = target_cell

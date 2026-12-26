@@ -118,6 +118,7 @@ fn find_slot_effect(
         | CodeInstruction::JumpIfPresent { .. }
         | CodeInstruction::JumpUnlessDeclared { .. }
         | CodeInstruction::JumpUnlessArray { .. }
+        | CodeInstruction::JumpUnlessClosure { .. }
         | CodeInstruction::CheckDeclared { .. }
         | CodeInstruction::JumpIfLess { .. }
         | CodeInstruction::StartCall { .. }

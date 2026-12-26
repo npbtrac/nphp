@@ -34,6 +34,194 @@ pub(crate) fn is_hidden_name(lower_name: &[u8]) -> bool {
         || lower_name.starts_with(HOST_NUMBER_MARK.as_bytes())
 }
 
+/// Whether the value is a closure of the script's own function with every
+/// value it takes along ([`CodeInstruction::JumpUnlessClosure`]).
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+pub(super) fn calls_function(
+    checked_value: &ScriptValue,
+    (function_index, is_named): (u32, bool),
+) -> bool {
+    matches!(checked_value, ScriptValue::ClosureItem(closure_value)
+        if closure_value.find_view().calls_function(function_index, is_named))
+}
+
+/// The whole number a closure has for a variable of its function.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+pub(super) fn find_taken_number(
+    slot_cells: &[ScriptValue],
+    closure_slot: u32,
+    value_index: usize,
+) -> Option<i64> {
+    match slot_cells.get(closure_slot as usize)? {
+        ScriptValue::ClosureItem(closure_value) => closure_value
+            .find_view()
+            .find_value(value_index)
+            .read_whole(),
+        _ => None,
+    }
+}
+
+/// [`ClosureStep::CopyTaken`] of a reference, over a slot with no value;
+/// `false`, with nothing done, for anything else.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+pub(super) fn share_taken_reference(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, closure_slot]: [u32; 2],
+    value_index: usize,
+) -> bool {
+    let shared_value = match slot_cells.get(closure_slot as usize) {
+        Some(ScriptValue::ClosureItem(closure_value)) => {
+            match closure_value
+                .find_view()
+                .find_value(value_index)
+                .view_reference()
+            {
+                Some(shared_value) => shared_value.share_quickly(),
+                None => return false,
+            }
+        }
+        _ => return false,
+    };
+    match slot_cells.get_mut(target_slot as usize) {
+        Some(target_cell) if matches!(target_cell, ScriptValue::NoValue) => {
+            *target_cell = ScriptValue::SharedValue(shared_value);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// [`ClosureStep::CopyTaken`] of any value; `false`, with nothing done, for
+/// one there is no memory for.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn copy_taken_value(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, closure_slot]: [u32; 2],
+    value_index: usize,
+) -> bool {
+    let Some(ScriptValue::ClosureItem(closure_value)) = slot_cells.get(closure_slot as usize)
+    else {
+        return false;
+    };
+    let taken_value = read_item(closure_value.find_view().find_value(value_index));
+    write_known_value(slot_cells, target_slot, taken_value)
+}
+
+/// [`copy_taken_value`] of two values, in their order.
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn copy_two_taken(
+    slot_cells: &mut [ScriptValue],
+    closure_slot: u16,
+    target_slots: [u16; 2],
+    value_indexes: [u16; 2],
+) -> bool {
+    for (target_slot, value_index) in target_slots.into_iter().zip(value_indexes) {
+        let Some(ScriptValue::ClosureItem(closure_value)) =
+            slot_cells.get(usize::from(closure_slot))
+        else {
+            return false;
+        };
+        let taken_value = closure_value
+            .find_view()
+            .find_value(value_index.into())
+            .clone();
+        let Some(target_cell) = slot_cells.get_mut(usize::from(target_slot)) else {
+            return false;
+        };
+        match target_cell {
+            ScriptValue::NoValue => *target_cell = taken_value,
+            _ => target_cell.write_over(taken_value),
+        }
+    }
+    true
+}
+
+/// [`ClosureStep::CopyIfSet`], as [`copy_taken_value`].
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn copy_set_value(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, source_slot]: [u32; 2],
+) -> bool {
+    let source_value = match slot_cells.get(source_slot as usize) {
+        Some(ScriptValue::SharedValue(shared_value)) => read_item(shared_value.find_value()),
+        source_value => source_value.cloned(),
+    };
+    write_known_value(slot_cells, target_slot, source_value)
+}
+
+/// [`ClosureStep::NameFunction`], as [`copy_taken_value`].
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn name_own_function(
+    slot_cells: &mut [ScriptValue],
+    target_slot: u16,
+    function_index: u32,
+) -> bool {
+    ClosureValue::create_closure(i64::from(function_index), 0, true, 0).is_some_and(
+        |closure_value| {
+            write_known_value(
+                slot_cells,
+                target_slot.into(),
+                Some(ScriptValue::ClosureItem(closure_value)),
+            )
+        },
+    )
+}
+
+/// [`ClosureStep::CreateClosure`] of the script's own function, as
+/// [`copy_taken_value`].
+#[cfg(not(nphp_runtime))]
+#[inline(never)]
+pub(super) fn create_own_closure(
+    slot_cells: &mut [ScriptValue],
+    [target_slot, first_slot]: [u32; 2],
+    (function_index, value_count): (u32, usize),
+) -> bool {
+    let Some(value_cells) =
+        slot_cells.get_mut(first_slot as usize..first_slot as usize + value_count)
+    else {
+        return false;
+    };
+    let closure_value = ClosureValue::create_filled(
+        (i64::from(function_index), 0, false),
+        value_count,
+        // The interpreter keeps a value as it is: there always is one.
+        |value_index| {
+            create_item(value_cells[value_index].take_value()).unwrap_or(ItemValue::NO_VALUE)
+        },
+    );
+    let Some(closure_value) = closure_value else {
+        return false;
+    };
+    write_known_value(
+        slot_cells,
+        target_slot,
+        Some(ScriptValue::ClosureItem(closure_value)),
+    )
+}
+
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn write_known_value(
+    slot_cells: &mut [ScriptValue],
+    target_slot: u32,
+    new_value: Option<ScriptValue>,
+) -> bool {
+    match (slot_cells.get_mut(target_slot as usize), new_value) {
+        (Some(target_cell), Some(new_value)) => {
+            target_cell.write_over(new_value);
+            true
+        }
+        _ => false,
+    }
+}
+
 impl ScriptInterpreter<'_> {
     /// One of the steps, whose value goes into `target_slot`.
     #[inline(never)]
@@ -47,6 +235,7 @@ impl ScriptInterpreter<'_> {
                 function_index,
                 first_slot,
                 value_count,
+                ..
             } => {
                 let program_mark = match self.arrived_program {
                     Some(_) => self.mark_arrived_closure(function_index),
@@ -66,6 +255,11 @@ impl ScriptInterpreter<'_> {
                 }
                 ScriptValue::ClosureItem(closure_value)
             }
+            #[cfg(not(nphp_runtime))]
+            ClosureStep::NameFunction { function_index } => ScriptValue::ClosureItem(
+                ClosureValue::create_closure(i64::from(function_index), 0, true, 0)
+                    .ok_or_else(create_text_failure)?,
+            ),
             ClosureStep::GiveFunction { callee_slot } => {
                 let function_number = self.read_callee(callee_slot);
                 match self.view_numbered(function_number) {
@@ -95,6 +289,17 @@ impl ScriptInterpreter<'_> {
                 let function_number = self.read_callee(callee_slot);
                 ScriptValue::IntegerNumber(self.resolve_closure(function_number))
             }
+            #[cfg(not(nphp_runtime))]
+            ClosureStep::CopyTaken {
+                closure_slot,
+                value_index,
+            } => match &self.slot_cells[closure_slot as usize] {
+                ScriptValue::ClosureItem(closure_value) => {
+                    read_item(closure_value.find_view().find_value(value_index as usize))
+                        .ok_or_else(create_text_failure)?
+                }
+                _ => unreachable!("the step before it found the closure"),
+            },
             ClosureStep::TakeValue { value_index, .. } => {
                 // Safety: whoever called the function keeps the closure
                 // until its values are taken.

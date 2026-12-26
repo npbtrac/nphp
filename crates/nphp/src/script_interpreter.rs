@@ -3723,7 +3723,8 @@ enum RunInstruction {
     /// ([`join_shared_changes`]), in place of the step that reads it into
     /// `target_slot`; the steps after it stay, for other values than whole
     /// numbers. The right number is written in the script when
-    /// `right_slot` is [`NO_RESULT_SLOT`].
+    /// `right_slot` is [`NO_RESULT_SLOT`]; what it gives goes into
+    /// `given_slot` too, but for [`NO_RESULT_SLOT`].
     #[cfg(not(nphp_runtime))]
     ChangeShared {
         arithmetic_operator: ArithmeticOperator,
@@ -3732,6 +3733,7 @@ enum RunInstruction {
         right_number: i64,
         target_slot: u32,
         frame_index: u32,
+        given_slot: u32,
         after_index: u32,
     },
     /// `echo $variable`.
@@ -5516,6 +5518,7 @@ impl TurningEnd {
 /// Runs a [`RunInstruction::JumpLoopEnd`], at `own_index`: see
 /// [`TurningEnd::turn_loop`]. Out of the interpreter's loop, so the turns
 /// keep what they read in registers.
+#[cfg(not(nphp_runtime))]
 #[inline(never)]
 fn turn_compare_loop(
     slot_cells: &mut [ScriptValue],
@@ -5588,6 +5591,7 @@ fn turn_compare_loop(
 
 /// Runs a [`RunInstruction::JumpTwiceLoopEnd`], at `own_index`, as
 /// [`turn_compare_loop`].
+#[cfg(not(nphp_runtime))]
 #[inline(never)]
 fn turn_twice_loop(
     slot_cells: &mut [ScriptValue],
@@ -8797,21 +8801,29 @@ impl<'run> ScriptInterpreter<'run> {
                     // The jump as it is; the copy runs next.
                     None => go_to_found!(self.run_first_step(block_index, find_next_index!())),
                 },
+                #[cfg(nphp_runtime)]
+                RunInstruction::JumpLoopEnd { .. }
+                | RunInstruction::JumpTwiceLoopEnd { .. }
+                | RunInstruction::JumpTwice { .. } => {
+                    go_to_found!(self.run_first_step(block_index, find_next_index!()))
+                }
+                #[cfg(not(nphp_runtime))]
                 RunInstruction::JumpLoopEnd {
                     is_turning: true, ..
                 } => {
                     let next_index = find_next_index!();
-                    match turn_compare_loop(
+                    if let Some(found_index) = turn_compare_loop(
                         &mut self.slot_cells,
                         self.constant_values,
                         run_instruction_items,
                         next_index - 1,
                     ) {
-                        Some(found_index) => go_to!(found_index),
-                        // Values of other types: the comparison alone.
-                        None => go_to_found!(self.run_first_step(block_index, next_index)),
+                        go_to!(found_index);
                     }
+                    // Values of other types: the comparison alone.
+                    go_to_found!(self.run_first_step(block_index, next_index))
                 }
+                #[cfg(not(nphp_runtime))]
                 RunInstruction::JumpLoopEnd {
                     compare_test,
                     is_turning: false,
@@ -8866,18 +8878,20 @@ impl<'run> ScriptInterpreter<'run> {
                         go_to!(loop_end_index)
                     }
                 }
+                #[cfg(not(nphp_runtime))]
                 RunInstruction::JumpTwiceLoopEnd { .. } => {
                     let next_index = find_next_index!();
-                    match turn_twice_loop(
+                    if let Some(found_index) = turn_twice_loop(
                         &mut self.slot_cells,
                         self.constant_values,
                         run_instruction_items,
                         next_index - 1,
                     ) {
-                        Some(found_index) => go_to!(found_index),
-                        None => go_to_found!(self.run_first_step(block_index, next_index)),
+                        go_to!(found_index);
                     }
+                    go_to_found!(self.run_first_step(block_index, next_index))
                 }
+                #[cfg(not(nphp_runtime))]
                 RunInstruction::JumpTwice {
                     first_test,
                     second_test,
@@ -9874,6 +9888,7 @@ impl<'run> ScriptInterpreter<'run> {
                     right_number,
                     target_slot,
                     frame_index,
+                    given_slot,
                     after_index,
                 } => {
                     if change_shared_number(
@@ -9882,6 +9897,12 @@ impl<'run> ScriptInterpreter<'run> {
                         [shared_slot, right_slot],
                         right_number,
                     ) {
+                        if given_slot != NO_RESULT_SLOT
+                            && let Some(given_number) =
+                                read_shared_number(&self.slot_cells, shared_slot)
+                        {
+                            self.write_integer(given_slot, given_number);
+                        }
                         go_to!(after_index)
                     }
                     self.read_shared(target_slot, (shared_slot, frame_index), (false, false))
@@ -10818,6 +10839,21 @@ impl<'run> ScriptInterpreter<'run> {
                 if !matches!(
                     self.slot_cells[checked_slot as usize],
                     ScriptValue::ArrayItems(_)
+                ) {
+                    *instruction_index = target_index as usize;
+                }
+                Ok(())
+            }
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::JumpUnlessClosure {
+                checked_slot,
+                function_index,
+                is_named,
+                target_index,
+            } => {
+                if !closure_steps::calls_function(
+                    &self.slot_cells[checked_slot as usize],
+                    (function_index, is_named),
                 ) {
                     *instruction_index = target_index as usize;
                 }
@@ -22848,6 +22884,9 @@ fn create_run_block(
             };
         }
     }
+    // Code from `eval` in a compiled program goes without those steps, for
+    // the program's size.
+    #[cfg(not(nphp_runtime))]
     add_loop_end_steps(&mut run_instruction_items, &joined_range);
     // A comparison whose jump goes to the end of a loop: that end in the
     // same step.

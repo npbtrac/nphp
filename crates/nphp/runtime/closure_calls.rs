@@ -62,21 +62,20 @@ pub unsafe extern "C" fn nphp_create_closure(
     value_count: u64,
     target_cell: *mut ValueCell,
 ) -> u64 {
-    let closure_value =
-        ClosureValue::create_closure(function_index as i64, 0, false, value_count as usize);
-    let Some(closure_value) = closure_value else {
-        return write_failure(crate::script_memory::find_text_failure());
-    };
-    for value_index in 0..value_count as usize {
+    let closure_value = ClosureValue::create_filled(
+        (function_index as i64, 0, false),
+        value_count as usize,
         // Safety: the caller's promise; each value has one owner.
-        let item_value = unsafe {
+        |value_index| unsafe {
             let value_cell = first_cell.add(value_index);
             let item_value = ItemValue::take_cell(read_cell_words(value_cell));
             (*value_cell).cell_tag = u64::from(UNSET_TAG);
             item_value
-        };
-        closure_value.write_value(value_index, item_value);
-    }
+        },
+    );
+    let Some(closure_value) = closure_value else {
+        return write_failure(crate::script_memory::find_text_failure());
+    };
     // Safety: as above.
     unsafe { store_closure(target_cell, closure_value) };
     0

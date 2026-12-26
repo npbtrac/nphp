@@ -1196,7 +1196,7 @@ impl ScriptStatement {
         }
     }
 
-    fn list_inner_lists(&mut self) -> Vec<&mut Vec<ScriptStatement>> {
+    pub(crate) fn list_inner_lists(&mut self) -> Vec<&mut Vec<ScriptStatement>> {
         match self {
             ScriptStatement::IfBranch {
                 branch_items,

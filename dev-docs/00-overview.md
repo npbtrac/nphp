@@ -2004,6 +2004,12 @@ crates/nphp/               the nphp program
   src/closure_blocks.rs    both modes: a closure's block of memory
   src/closure_steps.rs     interpreter mode: closures made, and entered
                            when they are called
+  src/closure_sources.rs   both modes: which functions a value may be
+  src/known_functions.rs   both modes: which functions a value may be at
+                           all, so that a call's arguments become no
+                           references without need
+  src/settled_paths.rs     both modes: shortens the copy of a function that
+                           a value's call runs
   src/walk_records.rs      both modes: where a foreach by reference is
   src/array_blocks.rs      both modes: an array's block of memory: lists,
                            tables, keys, copies

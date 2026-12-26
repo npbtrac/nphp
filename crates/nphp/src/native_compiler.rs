@@ -3267,8 +3267,7 @@ impl NativeCompiler<'_> {
         self.allows_handing = false;
         self.held_value = None;
         self.held_float = None;
-        self.code_assembler
-            .place_label(instruction_labels[instruction_items.len()]);
+        let past_label = instruction_labels[instruction_items.len()];
         if bytecode_program.block_items[block_index]
             .body_function
             .is_some()
@@ -3286,6 +3285,7 @@ impl NativeCompiler<'_> {
             if ends_returning {
                 assembler.begin_cold_code();
             }
+            assembler.place_label(past_label);
             assembler.emit_store_tag(RETURN_CELL_FIELD + CELL_TAG_OFFSET, NULL_TAG);
             if ends_returning {
                 assembler.emit_jump(function_end_label);
@@ -3295,6 +3295,7 @@ impl NativeCompiler<'_> {
             self.emit_function_end(&bytecode_program.frame_items[frame_index]);
         } else {
             // A file's `return` ends its block.
+            self.code_assembler.place_label(past_label);
             self.code_assembler.place_label(self.function_end_label);
         }
         self.code_assembler.emit_return();
@@ -4702,6 +4703,16 @@ impl NativeCompiler<'_> {
                     instruction_labels[target_index as usize],
                 );
             }
+            CodeInstruction::JumpUnlessClosure {
+                checked_slot,
+                function_index,
+                is_named,
+                target_index,
+            } => self.emit_closure_look(
+                checked_slot,
+                (function_index, is_named),
+                instruction_labels[target_index as usize],
+            ),
             CodeInstruction::CheckDeclared { function_index } => self.emit_switch_check(
                 bytecode_program,
                 block_index,
@@ -7626,6 +7637,7 @@ impl NativeCompiler<'_> {
                 function_index,
                 first_slot,
                 value_count,
+                ..
             } => {
                 assembler.emit_load_constant(RDI_REGISTER, i64::from(function_index));
                 if value_count == 0 {
@@ -7637,6 +7649,12 @@ impl NativeCompiler<'_> {
                 assembler.emit_load_constant(RDX_REGISTER, i64::from(value_count));
                 assembler.emit_load_effective(RCX_REGISTER, target_field);
                 self.emit_names_routine(NPHP_CREATE_CLOSURE_ADDRESS);
+                self.emit_names_check(block_index, line_number);
+            }
+            ClosureStep::NameFunction { function_index } => {
+                assembler.emit_load_constant(RDI_REGISTER, i64::from(function_index));
+                assembler.emit_load_effective(RSI_REGISTER, target_field);
+                self.emit_names_routine(NPHP_GIVE_FUNCTION_ADDRESS);
                 self.emit_names_check(block_index, line_number);
             }
             ClosureStep::GiveFunction { callee_slot } => {
@@ -7662,14 +7680,22 @@ impl NativeCompiler<'_> {
                 self.emit_store_slot(target_slot, RAX_REGISTER);
             }
             // The first instruction of a closure's function, whose variable
-            // has no value yet.
-            ClosureStep::TakeValue { value_index, .. } => {
+            // has no value yet; or that of a copy of its body.
+            ClosureStep::TakeValue { value_index, .. }
+            | ClosureStep::CopyTaken { value_index, .. } => {
+                let closure_field = match closure_step {
+                    ClosureStep::CopyTaken { closure_slot, .. } => {
+                        find_cell_field(slot_base, closure_slot)
+                    }
+                    _ => CALLED_CLOSURE_FIELD,
+                };
+                let is_copied = closure_field != CALLED_CLOSURE_FIELD;
                 let counted_label = assembler.create_label();
                 let done_label = assembler.create_label();
                 let value_offset = FIRST_VALUE_OFFSET as u32 + CELL_SIZE * value_index;
                 let is_near = value_offset + CELL_TAG_OFFSET < 0x80;
                 if is_near {
-                    assembler.emit_load_memory(RDX_REGISTER, CALLED_CLOSURE_FIELD);
+                    assembler.emit_load_memory(RDX_REGISTER, closure_field);
                     // mov rcx, [rdx + tag]; mov rax, [rdx + value]
                     for (register_code, field_offset) in [
                         (RCX_REGISTER, value_offset + CELL_TAG_OFFSET),
@@ -7682,19 +7708,79 @@ impl NativeCompiler<'_> {
                             field_offset as u8,
                         );
                     }
+                    let store_label = assembler.create_label();
                     assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, TEXT
-                    assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, counted_label);
+                    if is_copied {
+                        // A reference's use is counted here.
+                        assembler.emit_jump_if(BELOW_CONDITION, store_label);
+                        // cmp cl, REFERENCE
+                        assembler.emit_bytes(&[0x80, 0xF9, crate::native_layout::REFERENCE_TAG]);
+                        assembler.emit_jump_if(NOT_EQUAL_CONDITION, counted_label);
+                        assembler.emit_bytes(&[0xFF, 0x00]); // inc dword [rax]
+                    } else {
+                        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, counted_label);
+                    }
+                    assembler.place_label(store_label);
+                    if is_copied {
+                        self.emit_pair_release(target_slot, (RAX_REGISTER, RCX_REGISTER));
+                    }
+                    let assembler = &mut self.code_assembler;
                     assembler.emit_store_memory(target_field, RAX_REGISTER);
                     assembler.emit_store_memory(target_field + CELL_TAG_OFFSET, RCX_REGISTER);
                     assembler.emit_jump(done_label);
                     assembler.place_label(counted_label);
                 }
+                if is_copied {
+                    // What an earlier turn left there, then the closure
+                    // where the routine finds it.
+                    self.emit_release_check(target_slot, RAX_REGISTER);
+                    self.code_assembler
+                        .emit_store_tag(find_tag_field(slot_base, target_slot), UNSET_TAG);
+                    self.code_assembler
+                        .emit_load_memory(RAX_REGISTER, closure_field);
+                    self.code_assembler
+                        .emit_store_memory(CALLED_CLOSURE_FIELD, RAX_REGISTER);
+                }
+                let assembler = &mut self.code_assembler;
                 assembler.emit_load_constant(RDI_REGISTER, i64::from(value_index));
                 assembler.emit_load_effective(RSI_REGISTER, target_field);
                 self.emit_names_routine(NPHP_TAKE_CAPTURED_ADDRESS);
                 self.code_assembler.place_label(done_label);
             }
         }
+    }
+
+    /// Goes to `other_label` when the slot holds no closure of the program's
+    /// function, with every value it takes along
+    /// ([`crate::closure_blocks::ClosureView::calls_function`]).
+    fn emit_closure_look(
+        &mut self,
+        checked_slot: u32,
+        (function_index, is_named): (u32, bool),
+        other_label: CodeLabel,
+    ) {
+        let checked_field = find_cell_field(self.slot_base, checked_slot);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_compare_byte(
+            find_tag_field(self.slot_base, checked_slot),
+            crate::native_layout::CLOSURE_TAG,
+        );
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+        assembler.emit_load_memory(RDX_REGISTER, checked_field);
+        // cmp qword [rdx + number], function_index
+        assembler.emit_base_operation(&[0x48, 0x81], 7, RDX_REGISTER, FUNCTION_NUMBER_OFFSET as u8);
+        assembler.emit_bytes(&function_index.to_le_bytes());
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
+        // The mark of the script's own program, 0, then whether it is
+        // named and whether it lacks a value.
+        assembler.emit_load_constant(RCX_REGISTER, i64::from(is_named) << 32);
+        assembler.emit_base_operation(
+            &[0x48, 0x3B],
+            RCX_REGISTER,
+            RDX_REGISTER,
+            PROGRAM_MARK_OFFSET as u8,
+        );
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, other_label);
     }
 
     /// `target = $name(value, size: value)`: the runtime puts the values
@@ -14321,7 +14407,8 @@ pub(crate) fn list_read_slots(
                 | ClosureStep::ReadNumber { callee_slot } => vec![callee_slot],
                 ClosureStep::CopyIfSet { source_slot } => vec![source_slot],
                 ClosureStep::WrapValue => vec![target_slot],
-                ClosureStep::TakeValue { .. } => Vec::new(),
+                ClosureStep::TakeValue { .. } | ClosureStep::NameFunction { .. } => Vec::new(),
+                ClosureStep::CopyTaken { closure_slot, .. } => vec![closure_slot],
             };
         }
         CodeInstruction::JoinParts { part_items, .. } => {
@@ -14656,6 +14743,10 @@ pub(crate) fn list_read_slots(
         | CodeInstruction::StepSlot { variable_slot, .. }
         | CodeInstruction::StepInto { variable_slot, .. }
         | CodeInstruction::JumpUnlessArray {
+            checked_slot: variable_slot,
+            ..
+        }
+        | CodeInstruction::JumpUnlessClosure {
             checked_slot: variable_slot,
             ..
         }

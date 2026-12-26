@@ -352,6 +352,36 @@ value (`$name(...)`, `$list['key'](...)`, `(expression)(...)`), the pipe
 - **Code from `eval` and included files** can make closures, call those of
   the script, and hand theirs to it. A closure keeps the code it is from.
 
+**A call of a value runs a copy of the function, when it can.** The
+function `$add(...)` calls is only known when it runs, but it is most
+likely one that the script gave that variable:
+
+1. `closure_sources.rs` reads the program and lists, for each variable and
+   for what each function gives, the functions it may be: up to four, or
+   any. It follows assignments, values of calls, `return`s and the
+   elements of arrays.
+2. The call looks at the value (`JumpUnlessClosure`). When it is a closure
+   of a listed function, a copy of that body runs, as for a
+   [small function called by its name](#fast-calls), and reads what
+   the closure took from it (`CopyTaken`). Any other value goes on to the
+   call that finds a function (`FindFunction`, `CallFound`), so a wrong
+   guess costs time and changes nothing.
+3. `settled_paths.rs` shortens the copy: `===` and `!==` between two
+   values written in the script are settled, a second look at the same
+   closure is dropped, a `return` right after a jump is done at once, and
+   a value read for the last time is moved into the closure that takes it.
+   Only the captured values the copy still reads are taken from the
+   closure.
+
+An argument that is a variable is made a reference before a call only when
+the function may take it by reference. `known_functions.rs` works out which
+functions a called value may be at all; unlike the list above it leaves
+none out, and when it can't tell, it says "any function".
+
+A body that calls values is copied too, so in
+`apply_twice(fn($x) => $x + 1, 5)` all three calls are copies. A stack
+trace shows the calls as PHP does.
+
 A script without closures has the same instructions as before.
 
 Still missing: a closure's methods (`bind`, `call`, `fromCallable`) and
