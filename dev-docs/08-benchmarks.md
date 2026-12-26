@@ -3278,7 +3278,7 @@ each. The parts are new; nphp refused each of them before.
 | closures made in every turn (`made-closures.php`) | 318.8 ms, 23,996 KiB | 157.5 ms (49.4%), 3,184 KiB (13.3%) | 69.6 ms (21.8%), 496 KiB (2.1%) |
 | the epic's script, with this story's lines (`script-epic-19.php`) | 1,338.8 ms, 24,120 KiB | 440.8 ms (32.9%), 3,800 KiB (15.8%) | 193.5 ms (14.5%), 576 KiB (2.4%) |
 
-`made-closures.php` is the closest to its limit: 48.7 to 50.2% in ten
+`made-closures.php` is the closest to its limit: 48.8 to 49.4% in five
 measurements. What uses no closure was run beside story 4's build, the two
 in turn, 65 scripts and parts of epics 13 to 19: 0.1% less time on
 average.

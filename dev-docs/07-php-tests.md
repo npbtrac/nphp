@@ -11,7 +11,7 @@ The core's test folders at the tag `php-8.5.13` (commit
 `46bcb661df53d9ded93fef239e15707bf7cea2e9`): `Zend/tests`, `tests`, and
 the `tests` folders of `ext/standard`, `ext/spl`, `ext/reflection`,
 `ext/pcre`, `ext/date`, `ext/json`, `ext/hash`, `ext/random`, `ext/uri`
-and `ext/opcache`: 14,029 tests.
+and `ext/opcache`: 14,029 tests, and since epic 34 `ext/ctype`: 14,078.
 
 They are not kept in the repository.
 [`comparison/php_tests/fetch_php_tests.sh`](../comparison/php_tests/fetch_php_tests.sh)
@@ -151,7 +151,7 @@ have yet: their messages are PHP's.
 
 | Folder | Tests | PHP passes | nphp passes | Differs | Refused | Left out |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend/tests` | 5427 | 5287 | 181 | 198 | 4908 | 140 |
+| `Zend/tests` | 5427 | 5287 | 182 | 198 | 4907 | 140 |
 | `tests` | 895 | 757 | 82 | 14 | 661 | 138 |
 | `ext/standard/tests` | 3900 | 3208 | 9 | 9 | 3190 | 692 |
 | `ext/spl/tests` | 801 | 796 | 0 | 0 | 796 | 5 |
@@ -164,9 +164,9 @@ have yet: their messages are PHP's.
 | `ext/uri/tests` | 335 | 329 | 0 | 0 | 329 | 6 |
 | `ext/opcache/tests` | 998 | 952 | 24 | 4 | 924 | 46 |
 | `ext/ctype/tests` | 49 | 48 | 0 | 0 | 48 | 1 |
-| **All** | 14078 | 13015 | 296 | 227 | 12492 | 1063 |
+| **All** | 14078 | 13015 | 297 | 227 | 12491 | 1063 |
 
-`ext/ctype/tests` (epic 34, story 3; not in the table's sum): 49 tests,
+`ext/ctype/tests` (epic 34, story 3): 49 tests,
 PHP passes 48, 1 left out (it needs a German locale). nphp has all of
 `ctype` and still refuses the 48, each for a function of PHP's core it
 has not yet: `setlocale` with its constants (46), `chr` and `var_dump`.

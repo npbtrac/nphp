@@ -137,6 +137,7 @@ Zend/tests/optimizer/nan_warning_switch.phpt
 Zend/tests/oss_fuzz_447521098.phpt
 Zend/tests/oss_fuzz_64209.phpt
 Zend/tests/php_tag_only.phpt
+Zend/tests/pipe_operator_reference_context.phpt
 Zend/tests/remove_predecessor_of_pi_node.phpt
 Zend/tests/replace_pred_pi_node.phpt
 Zend/tests/return_ref_none.phpt
