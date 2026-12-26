@@ -75,7 +75,13 @@ def read_function_items(binary_path):
     function_items = {}
     for nm_line in nm_output.splitlines():
         line_parts = nm_line.split()
-        if len(line_parts) == 4 and line_parts[2] in "tTwW":
+        if (
+            len(line_parts) == 4
+            and line_parts[2] in "tTwW"
+            # What functions share is numbered anew in each build, and
+            # build.rs finds it by this name.
+            and not line_parts[3].startswith("OUTLINED_FUNCTION_")
+        ):
             function_items[int(line_parts[0], 16)] = line_parts[3]
     return function_items
 

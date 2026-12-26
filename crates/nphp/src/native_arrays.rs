@@ -1718,6 +1718,12 @@ impl NativeCompiler<'_> {
             assembler.emit_load_constant(RCX_REGISTER, i64::from(INTEGER_TAG));
             return;
         }
+        if self.is_surely_number(source_slot) {
+            let assembler = &mut self.code_assembler;
+            assembler.emit_load_memory(RCX_REGISTER, tag_field);
+            assembler.emit_load_memory(RAX_REGISTER, value_field);
+            return;
+        }
         let assembler = &mut self.code_assembler;
         let ready_label = assembler.create_label();
         assembler.emit_load_memory(RCX_REGISTER, tag_field);
@@ -1865,32 +1871,25 @@ impl NativeCompiler<'_> {
         assembler.emit_bytes(&[0x48, 0x0F, 0xBA, 0xF1, 0x3F]); // btr rcx, 63
         assembler.emit_register_operation(CMP_OPCODE, RCX_REGISTER, RDX_REGISTER);
         assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
-        // The key as a number, for the step below.
-        assembler.emit_base_operation(
-            STORE_WORD,
-            RCX_REGISTER,
-            RAX_REGISTER,
-            NEXT_KEY_OFFSET as u8,
-        );
         assembler.place_label(roomy_label);
+        // The next key is the count of places, here and where the runtime
+        // made the room: both are one more after this. Each is written once
+        // and not read again, or the next turn of a loop would wait for it.
+        assembler.emit_bytes(&[0x4C, 0x8D, 0x4A, 0x01]); // lea r9, [rdx+1]
         assembler.emit_bytes(&[0x48, 0xC1, 0xE2, 0x04]); // shl rdx, 4
         assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x10, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rdx+32]
         assembler.emit_register_operation(MOV_OPCODE, RSI_REGISTER, RAX_REGISTER);
         self.emit_source_load(bytecode_program, source_operand, is_moved, general_label);
         let assembler = &mut self.code_assembler;
         emit_value_store(assembler);
-        for (step_opcode, count_offset) in [
-            (STEP_HALF, ELEMENT_COUNT_OFFSET),
-            (STEP_HALF, USED_COUNT_OFFSET),
-            (STEP_WORD, NEXT_KEY_OFFSET),
-        ] {
-            assembler.emit_base_operation(
-                step_opcode,
-                STEP_NUMBER,
-                RSI_REGISTER,
-                count_offset as u8,
-            );
-        }
+        assembler.emit_base_operation(
+            STEP_HALF,
+            STEP_NUMBER,
+            RSI_REGISTER,
+            ELEMENT_COUNT_OFFSET as u8,
+        );
+        assembler.emit_bytes(&[0x44, 0x89, 0x4E, USED_COUNT_OFFSET as u8]); // mov [rsi+used], r9d
+        assembler.emit_bytes(&[0x4C, 0x89, 0x4E, NEXT_KEY_OFFSET as u8]); // mov [rsi+next], r9
     }
 
     /// An array written in the script copied into a slot, or a slot

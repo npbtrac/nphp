@@ -6015,7 +6015,26 @@ impl<'run> ScriptInterpreter<'run> {
 
     #[inline(always)]
     fn write_number(&mut self, slot_index: u32, number_value: NumberValue) {
-        self.write_slot(slot_index, create_number_value(number_value));
+        match number_value {
+            NumberValue::IntegerNumber(whole_number) => {
+                self.write_integer(slot_index, whole_number);
+            }
+            NumberValue::FloatNumber(float_value) => self.write_float(slot_index, float_value),
+        }
+    }
+
+    /// A whole number, over the one there when the slot holds one already,
+    /// as most do in a loop: only its 8 bytes are written. A whole value
+    /// may wait on the stack, which is read as one after two writes: the
+    /// processor waits for both.
+    #[inline(always)]
+    fn write_integer(&mut self, slot_index: u32, whole_number: i64) {
+        if let ScriptValue::IntegerNumber(target_number) = &mut self.slot_cells[slot_index as usize]
+        {
+            *target_number = whole_number;
+        } else {
+            self.write_slot(slot_index, ScriptValue::IntegerNumber(whole_number));
+        }
     }
 
     /// A float worked out, over the one there when the slot holds a float
@@ -7748,7 +7767,7 @@ impl<'run> ScriptInterpreter<'run> {
                     turns_numbers,
                 } => {
                     let picked_number = self.random_source.pick_random(low_value, range_size);
-                    self.write_slot(target_slot, ScriptValue::IntegerNumber(picked_number));
+                    self.write_integer(target_slot, picked_number);
                     if turns_numbers {
                         turn_loop!(find_next_index!() as u32, true);
                     }
@@ -7766,7 +7785,7 @@ impl<'run> ScriptInterpreter<'run> {
                         ScriptValue::IntegerNumber(left_number),
                         ScriptValue::IntegerNumber(right_number),
                     ) if let Some(sum_number) = left_number.checked_add(*right_number) => {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                        self.write_integer(target_slot, sum_number);
                         go_next!()
                     }
                     // A comparison's `true` or `false` counts as 1 or 0, with
@@ -7781,7 +7800,7 @@ impl<'run> ScriptInterpreter<'run> {
                     ) if let Some(sum_number) =
                         whole_number.checked_add(i64::from(*truth_value)) =>
                     {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                        self.write_integer(target_slot, sum_number);
                         go_next!()
                     }
                     (left_value, right_value)
@@ -8136,7 +8155,7 @@ impl<'run> ScriptInterpreter<'run> {
                     turns_numbers,
                 } => match self.read_integer(variable_slot) {
                     Some(old_number) if old_number < i64::MAX => {
-                        self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
+                        self.write_integer(variable_slot, old_number + 1);
                         // A branch, not a conditional move: the next
                         // step's index must not wait on this value.
                         if old_number + 1 < limit_value {
@@ -8195,10 +8214,7 @@ impl<'run> ScriptInterpreter<'run> {
                             match self.read_integer(loop_slot) {
                                 // `old + 1 < limit`, with no overflow.
                                 Some(old_number) if old_number < limit_value.saturating_sub(1) => {
-                                    self.write_slot(
-                                        loop_slot,
-                                        ScriptValue::IntegerNumber(old_number + 1),
-                                    );
+                                    self.write_integer(loop_slot, old_number + 1);
                                     go_to!(loop_start_index);
                                 }
                                 // The last turn, another type or a float
@@ -8235,7 +8251,7 @@ impl<'run> ScriptInterpreter<'run> {
                         if let Some(remainder_number) =
                             take_remainder(left_number, divisor_number, divisor_magic) =>
                     {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(remainder_number));
+                        self.write_integer(target_slot, remainder_number);
                         go_next!()
                     }
                     _ => self.compute_modulo(target_slot, left_slot, divisor_number),
@@ -8286,7 +8302,7 @@ impl<'run> ScriptInterpreter<'run> {
                             && let Some(second_remainder) =
                                 take_remainder(remainder_number, second_divisor, second_magic) =>
                     {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(remainder_number));
+                        self.write_integer(target_slot, remainder_number);
                         // Past the second step and its jump.
                         go_to_if!(
                             is_jump_taken(jump_mask, second_remainder, right_number),
@@ -8312,10 +8328,7 @@ impl<'run> ScriptInterpreter<'run> {
                             take_remainder(left_number, divisor_number, divisor_magic) =>
                     {
                         if keeps_remainder {
-                            self.write_slot(
-                                target_slot,
-                                ScriptValue::IntegerNumber(remainder_number),
-                            );
+                            self.write_integer(target_slot, remainder_number);
                         }
                         go_to_if!(
                             is_jump_taken(jump_mask, remainder_number, right_number),
@@ -8363,7 +8376,7 @@ impl<'run> ScriptInterpreter<'run> {
                 } => match &self.slot_cells[source_slot as usize] {
                     ScriptValue::IntegerNumber(copied_number) => {
                         let copied_number = *copied_number;
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(copied_number));
+                        self.write_integer(target_slot, copied_number);
                         go_next!()
                     }
                     ScriptValue::NoValue => Err(InstructionFailure::UnsetOperand(0)),
@@ -8378,11 +8391,11 @@ impl<'run> ScriptInterpreter<'run> {
                     variable_slot,
                 } => match (self.read_integer(variable_slot), step_direction) {
                     (Some(old_number), StepDirection::StepUp) if old_number < i64::MAX => {
-                        self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
+                        self.write_integer(variable_slot, old_number + 1);
                         go_next!()
                     }
                     (Some(old_number), StepDirection::StepDown) if old_number > i64::MIN => {
-                        self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number - 1));
+                        self.write_integer(variable_slot, old_number - 1);
                         go_next!()
                     }
                     _ if let ScriptValue::FloatNumber(old_number) =
@@ -8650,7 +8663,7 @@ impl<'run> ScriptInterpreter<'run> {
                     copied_number,
                     next_index,
                 } => {
-                    self.write_slot(target_slot, ScriptValue::IntegerNumber(copied_number));
+                    self.write_integer(target_slot, copied_number);
                     go_to!(next_index)
                 }
                 RunInstruction::CopyConstantTo {
@@ -8734,7 +8747,7 @@ impl<'run> ScriptInterpreter<'run> {
                         go_to!(false_index)
                     }
                     Some(condition_number) => {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(condition_number));
+                        self.write_integer(target_slot, condition_number);
                         go_to!(true_index)
                     }
                     // The jump as it is; the copy runs next.
@@ -8883,7 +8896,7 @@ impl<'run> ScriptInterpreter<'run> {
                     (Some(old_number), Some(limit_number))
                         if old_number < i64::MAX && variable_slot != limit_slot =>
                     {
-                        self.write_slot(variable_slot, ScriptValue::IntegerNumber(old_number + 1));
+                        self.write_integer(variable_slot, old_number + 1);
                         if old_number + 1 < limit_number {
                             turn_loop!(target_index, turns_numbers);
                         }
@@ -8996,7 +9009,7 @@ impl<'run> ScriptInterpreter<'run> {
                 ) {
                     Some((left_number, right_number)) => {
                         let value_order = left_number.cmp(&right_number) as i64;
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(value_order));
+                        self.write_integer(target_slot, value_order);
                         go_next!()
                     }
                     None => self.order_slots(target_slot, left_slot, right_slot),
@@ -9127,7 +9140,7 @@ impl<'run> ScriptInterpreter<'run> {
                 ) {
                     (ScriptValue::BooleanValue(is_left), ScriptValue::BooleanValue(is_right)) => {
                         let xor_number = i64::from(is_left != is_right);
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(xor_number));
+                        self.write_integer(target_slot, xor_number);
                         go_next!()
                     }
                     _ => self.compute_general(
@@ -9175,8 +9188,8 @@ impl<'run> ScriptInterpreter<'run> {
                             && let Some(second_remainder) =
                                 take_remainder(remainder_number, second_divisor, second_magic) =>
                     {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(remainder_number));
-                        self.write_slot(copy_slot, ScriptValue::IntegerNumber(remainder_number));
+                        self.write_integer(target_slot, remainder_number);
+                        self.write_integer(copy_slot, remainder_number);
                         // Past the copy, the second step and its jump.
                         go_to_if!(
                             is_jump_taken(jump_mask, second_remainder, i64::from(right_number)),
@@ -9195,14 +9208,14 @@ impl<'run> ScriptInterpreter<'run> {
                     range_size,
                 } => {
                     let picked_number = self.random_source.pick_random(low_value, range_size);
-                    self.write_slot(random_slot, ScriptValue::IntegerNumber(picked_number));
+                    self.write_integer(random_slot, picked_number);
                     // The number is picked once: another value, or a sum
                     // past the whole numbers, goes on at the addition.
                     match self.slot_cells[left_slot as usize] {
                         ScriptValue::IntegerNumber(left_number)
                             if let Some(sum_number) = left_number.checked_add(picked_number) =>
                         {
-                            self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                            self.write_integer(target_slot, sum_number);
                             skip_steps!(1);
                         }
                         // A float and the whole number: a float, as PHP adds them.
@@ -9250,7 +9263,7 @@ impl<'run> ScriptInterpreter<'run> {
                             compute_integers(arithmetic_operator, left_number, *right_number) =>
                     {
                         let right_number = *right_number;
-                        self.write_slot(cached_slot, ScriptValue::IntegerNumber(right_number));
+                        self.write_integer(cached_slot, right_number);
                         self.write_number(target_slot, number_value);
                         skip_steps!(1);
                     }
@@ -9329,7 +9342,7 @@ impl<'run> ScriptInterpreter<'run> {
                     ScriptValue::IntegerNumber(left_number)
                         if let Some(sum_number) = left_number.checked_add(right_number) =>
                     {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                        self.write_integer(target_slot, sum_number);
                         go_next!()
                     }
                     // A sum past 64 bits: a float, as PHP's
@@ -9382,7 +9395,7 @@ impl<'run> ScriptInterpreter<'run> {
                         {
                             *target_number = sum_number;
                         } else {
-                            self.write_slot(target_slot, ScriptValue::IntegerNumber(sum_number));
+                            self.write_integer(target_slot, sum_number);
                         }
                         // The second step is done too.
                         step_items.next();
@@ -9439,7 +9452,7 @@ impl<'run> ScriptInterpreter<'run> {
                     place_index,
                 } => match self.find_function_at(name_operand, find_kind, place_index) {
                     Ok(function_number) => {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(function_number));
+                        self.write_integer(target_slot, function_number);
                         go_next!()
                     }
                     Err(instruction_failure) => Err(instruction_failure),
@@ -9619,7 +9632,7 @@ impl<'run> ScriptInterpreter<'run> {
                     {
                         go_to_found!(self.check_messages().map(|()| next_index + 2))
                     } else {
-                        self.write_slot(callee_slot, ScriptValue::IntegerNumber(function_number));
+                        self.write_integer(callee_slot, function_number);
                         go_next!()
                     }
                 }
@@ -9804,7 +9817,7 @@ impl<'run> ScriptInterpreter<'run> {
                         arithmetic_operator,
                         [left_slot, right_slot],
                     ) {
-                        self.write_slot(target_slot, ScriptValue::IntegerNumber(whole_number));
+                        self.write_integer(target_slot, whole_number);
                         go_to!(next_index + 2)
                     }
                     go_to_found!(self.run_replaced_step(next_index))
@@ -9837,7 +9850,7 @@ impl<'run> ScriptInterpreter<'run> {
                 }) if let Some(shared_number) =
                     read_shared_number(&self.slot_cells, variable_slot) =>
                 {
-                    self.write_slot(target_slot, ScriptValue::IntegerNumber(shared_number));
+                    self.write_integer(target_slot, shared_number);
                     go_next!()
                 }
                 #[cfg(not(nphp_runtime))]
@@ -9990,10 +10003,7 @@ impl<'run> ScriptInterpreter<'run> {
                             skip_steps!(1)
                         }
                         None => {
-                            self.write_slot(
-                                callee_slot,
-                                ScriptValue::IntegerNumber(function_number),
-                            );
+                            self.write_integer(callee_slot, function_number);
                             go_next!()
                         }
                     }
@@ -10598,7 +10608,7 @@ impl<'run> ScriptInterpreter<'run> {
                 let error_level = shared_world.read_error_level();
                 shared_world.write_error_level(error_level & SILENCE_MASK);
                 drop(shared_world);
-                self.write_slot(saved_slot, ScriptValue::IntegerNumber(error_level));
+                self.write_integer(saved_slot, error_level);
                 Ok(())
             }
             CodeInstruction::SilenceEnd { saved_slot } => {
@@ -11083,7 +11093,7 @@ impl<'run> ScriptInterpreter<'run> {
                     self.release_operand(source_operand);
                 }
                 self.write_slot(list_slot, walked_value);
-                self.write_slot(list_slot + 1, ScriptValue::IntegerNumber(0));
+                self.write_integer(list_slot + 1, 0);
                 self.check_messages()
             }
             CodeInstruction::CountItems {
@@ -11440,7 +11450,7 @@ impl<'run> ScriptInterpreter<'run> {
                 find_kind,
             } => {
                 let function_number = self.find_function(name_operand, find_kind)?;
-                self.write_slot(target_slot, ScriptValue::IntegerNumber(function_number));
+                self.write_integer(target_slot, function_number);
                 Ok(())
             }
             CodeInstruction::CheckFunction {
@@ -12978,7 +12988,7 @@ impl<'run> ScriptInterpreter<'run> {
                     variable_count += 1;
                 }
             }
-            self.write_slot(target_slot, ScriptValue::IntegerNumber(variable_count));
+            self.write_integer(target_slot, variable_count);
             return true;
         }
         self.extract_and_keep(
@@ -13049,7 +13059,7 @@ impl<'run> ScriptInterpreter<'run> {
                 entry_items: found_items,
             };
         }
-        self.write_slot(target_slot, ScriptValue::IntegerNumber(variable_count));
+        self.write_integer(target_slot, variable_count);
         true
     }
 
@@ -13075,10 +13085,7 @@ impl<'run> ScriptInterpreter<'run> {
                 .filter(|(_, named_value)| !matches!(named_value, ScriptValue::NoValue))
                 .count();
         }
-        self.write_slot(
-            target_slot,
-            ScriptValue::IntegerNumber(variable_count as i64),
-        );
+        self.write_integer(target_slot, variable_count as i64);
     }
 
     /// `compact(...)`, `extract(...)` or `get_defined_vars()`, on the
@@ -13111,7 +13118,7 @@ impl<'run> ScriptInterpreter<'run> {
                 variable_count += 1;
                 Ok(())
             })?;
-            self.write_slot(target_slot, ScriptValue::IntegerNumber(variable_count));
+            self.write_integer(target_slot, variable_count);
             return Ok(());
         }
         // `extract` of an array, with a whole number and a string where
@@ -13161,7 +13168,7 @@ impl<'run> ScriptInterpreter<'run> {
                     &plain_values[..argument_count as usize],
                 )
             })?;
-            self.write_slot(target_slot, ScriptValue::IntegerNumber(variable_count));
+            self.write_integer(target_slot, variable_count);
             return Ok(());
         }
         // They are the call's own, read for the last time.
@@ -13412,7 +13419,7 @@ impl<'run> ScriptInterpreter<'run> {
             && let Some(function_number) =
                 kept_places.found_place_items[place_index as usize].find_function(number_key)
         {
-            self.write_slot(target_slot, ScriptValue::IntegerNumber(function_number));
+            self.write_integer(target_slot, function_number);
             return Ok(next_index + 1);
         }
         let next_index = self.run_text_step(
@@ -14044,7 +14051,7 @@ impl<'run> ScriptInterpreter<'run> {
                     return Ok(next_index + 1);
                 }
                 let function_number = -i64::from(function_index);
-                self.write_slot(callee_slot, ScriptValue::IntegerNumber(function_number));
+                self.write_integer(callee_slot, function_number);
                 Ok(next_index)
             }
             // The number's copy, and the call past the step that stays.
@@ -14055,7 +14062,7 @@ impl<'run> ScriptInterpreter<'run> {
                 argument_count,
                 function_number,
             } => {
-                self.write_slot(callee_slot, ScriptValue::IntegerNumber(function_number));
+                self.write_integer(callee_slot, function_number);
                 self.run_own_call(
                     (target_slot, callee_slot, argument_slot, argument_count),
                     next_index + 1,
@@ -16342,7 +16349,7 @@ impl<'run> ScriptInterpreter<'run> {
             ValueOperand::SlotValue(right_slot),
         )?;
         let value_order = compare_loosely(left_view, right_view);
-        self.write_slot(target_slot, ScriptValue::IntegerNumber(value_order.into()));
+        self.write_integer(target_slot, value_order.into());
         Ok(())
     }
 
@@ -16376,7 +16383,7 @@ impl<'run> ScriptInterpreter<'run> {
                 _ => None,
             }
         {
-            self.write_slot(target_slot, ScriptValue::IntegerNumber(whole_result));
+            self.write_integer(target_slot, whole_result);
             return Ok(());
         }
         let (left_view, right_view) = self.view_operand_pair(left_operand, right_operand)?;

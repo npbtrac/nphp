@@ -131,10 +131,10 @@ fn build_runtime_piece(
         .arg(format!("--emit=dep-info={}", source_list_path.display()));
     // The compiler makes the functions no measured script runs small, not
     // fast: more than a third of the code of the piece for `eval` is theirs.
-    // Those that read and compile code run once for each form of code, and
-    // come between the two. Not in
-    // the pieces of extensions: the list is of the runtime's functions, and
-    // one of Rust's library that is rare there may be an extension's hottest.
+    // So does it those that read and compile code, which run once for each
+    // form of code. Not in the pieces of extensions: the list is of the
+    // runtime's functions, and one of Rust's library that is rare there may
+    // be an extension's hottest.
     if source_name != build_extensions::PIECE_SOURCE {
         let size_path = output_folder.join(format!("{piece_name}_small.csv"));
         let (measured_text, rare_text) = split_used_text(&used_text);
@@ -265,10 +265,10 @@ const READING_MODULES: [&str; 7] = [
 
 /// More for the pieces for `eval` and for names, which are most of a
 /// compiled program with `eval`, and in CI all their code is in its
-/// memory: a function isn't copied to where the code seldom runs, and
-/// loops start where they fall, and instructions that several functions
-/// have in common are there once (`machine-outliner`, 70 KiB less with
-/// `eval`, in functions no measured loop runs). In the piece for names only small
+/// memory: a function isn't copied to where the code seldom runs, loops
+/// start where they fall, and instructions that several functions have in
+/// common are there once (`machine-outliner`, 65 KiB less with `eval`), but
+/// for the functions a measured loop runs. In the piece for names only small
 /// functions are copied into their callers, and those marked `#[inline]`:
 /// PHP's messages and settings take about 4% longer with it
 /// (`script-epic-16.php`), and a program with `eval` is 60 KiB smaller.
@@ -317,6 +317,9 @@ const CODE_START_NAME: &str = "nphp_code_start";
 /// The functions the list has after its line `# rare`, which no measured
 /// loop runs, come after those, one right after the other: they are made
 /// small, and a start on 16 bytes took 7 KiB of the piece for `eval`.
+///
+/// What functions have in common ([`SMALL_PIECE_FLAGS`]) is between the
+/// two, one right after the other: most of it is a few instructions.
 fn create_linker_script(
     piece_name: &str,
     entry_name: &str,
@@ -364,6 +367,7 @@ SECTIONS {{
   . = ALIGN(4096);
   {CODE_START_NAME} = .;
   .used_text : SUBALIGN({function_unit}) {{ {used_sections}}}
+  .shared_text : SUBALIGN(1) {{ *(.text.OUTLINED_FUNCTION_*) }}
   .rare_text ALIGN(64) : SUBALIGN(1) {{ {rare_sections}}}
   .text : {{ *(.text .text.*) }}
   /DISCARD/ : {{ *(.data .data.*) *(.bss .bss.*) *(COMMON) *(.eh_frame*) *(.gcc_except_table*) *(.comment) *(.note*) *(.debug*) }}

@@ -12658,6 +12658,15 @@ impl NativeCompiler<'_> {
                 .is_whole()
     }
 
+    /// Whether a slot surely holds a number, whole or not, when the
+    /// instruction being written starts.
+    pub(crate) fn is_surely_number(&self, slot_index: u32) -> bool {
+        self.instruction_index.is_some()
+            && self
+                .find_operand_fact(ValueOperand::SlotValue(slot_index))
+                .is_number()
+    }
+
     /// Whether a slot of the block being written never holds a string:
     /// writing it lets go of nothing.
     fn is_text_free(&self, slot_index: u32) -> bool {
