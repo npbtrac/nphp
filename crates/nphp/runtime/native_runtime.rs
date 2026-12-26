@@ -1568,11 +1568,43 @@ unsafe fn find_text_item_slowly(block_address: u64, text_block: *mut TextBlock) 
             (*text_block).text_length as usize,
         );
         let array_view = ArrayView::from_address(block_address);
+        if let Some(key_word) = ItemValue::read_block_word(text_block) {
+            return array_view
+                .find_packed_text(key_word, key_bytes)
+                .map_or(0, |item_value| item_value.find_cell() as u64);
+        }
         match value_rules::find_text_key(key_bytes) {
             ArrayKey::TextKey(key_bytes) => array_view
                 .find_text_quickly(key_bytes)
                 .map_or(0, |item_value| item_value.find_cell() as u64),
             array_key => find_item_address(array_view, array_key),
+        }
+    }
+}
+
+/// Whether the table at `block_address` has the whole number as a key: 1 or
+/// 0 (`array_key_exists`).
+///
+/// # Safety
+/// The address is that of a live array.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_has_number_key(block_address: u64, key_number: i64) -> u64 {
+    // Safety: the caller's promise.
+    let array_view = unsafe { ArrayView::from_address(block_address) };
+    u64::from(array_view.find_word_place::<false>(key_number as u64).is_ok())
+}
+
+/// Whether the array at `block_address` has the string as a key: 1 or 0.
+///
+/// # Safety
+/// As [`nphp_find_text_item`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nphp_has_text_key(block_address: u64, text_block: *mut TextBlock) -> u64 {
+    // Safety: the caller's promise.
+    unsafe {
+        match ItemValue::read_block_word(text_block) {
+            Some(key_word) => u64::from(ArrayView::from_address(block_address).has_word_key(key_word)),
+            None => u64::from(nphp_find_text_item(block_address, text_block) != 0),
         }
     }
 }

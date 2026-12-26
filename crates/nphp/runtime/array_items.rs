@@ -2,13 +2,14 @@
 //! (`src/array_blocks.rs`): the program's cells, and the blocks of its
 //! heap. Code from `eval` in the program works on the same arrays.
 
+use core::arch::x86_64::*;
 use core::sync::atomic::{AtomicU16, AtomicU64};
 
 use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, LastMiss};
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, STATIC_COUNT, NULL_TAG,
     KEPT_BLOCKS_ADDRESS, KEPT_KEYS_ADDRESS, KEPT_KEYS_SIZE, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
-    RECENT_PLACES_ADDRESS, TEXT_TAG, UNSET_TAG,
+    RECENT_PLACES_ADDRESS, SPARE_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 pub use crate::native_layout::KEPT_BLOCK_COUNT;
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, MOST_PACKED_KEY, pack_key_bytes};
@@ -16,6 +17,7 @@ use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell,
 };
+use crate::value_rules::float_power::has_fused_path;
 use crate::value_rules::{NumberValue, ValueView, find_text_key};
 
 /// A string of one byte as the program's data has a string written in the
@@ -263,12 +265,19 @@ impl ItemValue {
         if read_tag(&self.0) != TEXT_TAG {
             return None;
         }
-        // Safety: the tag says that the payload is a live block: 8 bytes
-        // follow its header when it has one, as its memory is a whole
-        // number of times 8 bytes, and more of the program's data is after
-        // a string written in it.
+        // Safety: the tag says that the payload is a live block.
+        unsafe { ItemValue::read_block_word(self.0.cell_payload as *const TextBlock) }
+    }
+
+    /// [`Self::read_letter_word`] of a string's block.
+    ///
+    /// # Safety
+    /// The block is live.
+    #[inline(always)]
+    pub unsafe fn read_block_word(text_block: *const TextBlock) -> Option<u64> {
+        // Safety: 8 bytes follow the block's header (`text_heap::take_block`,
+        // `add_static_text`).
         unsafe {
-            let text_block = self.0.cell_payload as *const TextBlock;
             let text_length = (*text_block).text_length;
             if text_length.wrapping_sub(1) >= MOST_PACKED_KEY as u32 {
                 return None;
@@ -285,6 +294,43 @@ impl ItemValue {
             debug_assert!(key_word as u8 as u32 / 2 == text_length);
             Some(key_word)
         }
+    }
+
+    /// [`Self::read_letter_word`] of each value; `false` when one has none.
+    /// Four at a time with AVX2: what is in the strings' blocks is read one
+    /// after the other, and made into words together.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn read_letter_words(
+        place_items: &[ItemValue],
+        item_words: &mut [core::mem::MaybeUninit<u64>],
+    ) -> bool {
+        let mut read_count = 0;
+        if place_items.len() >= 8 && has_fused_path() {
+            // Safety: the processor has AVX2.
+            match unsafe { read_words_widely(place_items, item_words) } {
+                Some(wide_count) => read_count = wide_count,
+                None => return false,
+            }
+        }
+        for (item_word, item_value) in item_words.iter_mut().zip(place_items).skip(read_count) {
+            let Some(key_word) = item_value.read_letter_word() else {
+                return false;
+            };
+            item_word.write(key_word);
+        }
+        true
+    }
+
+    /// The value the array being made takes the place of, asked once for
+    /// each call ([`SPARE_CELL_ADDRESS`]).
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn take_spare_item() -> Option<&'static mut ItemValue> {
+        // Safety: the field is the program's own; its cell is one of the
+        // program's that holds a value, which no other code uses while a
+        // function on arrays runs, as it is none of the function's own.
+        unsafe { core::mem::take(&mut *(SPARE_CELL_ADDRESS as *mut Option<&'static mut ItemValue>)) }
     }
 
     /// Its whole number, or anything for another value.
@@ -484,6 +530,90 @@ impl Drop for ItemValue {
 
 pub use crate::key_texts::KeyText;
 
+/// [`ItemValue::read_letter_words`], four at a time: how many are read, or
+/// `None` when one has no word.
+///
+/// # Safety
+/// The processor has AVX2.
+#[allow(dead_code)]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn read_words_widely(
+    place_items: &[ItemValue],
+    item_words: &mut [core::mem::MaybeUninit<u64>],
+) -> Option<usize> {
+    const _: () = assert!(size_of::<TextBlock>() == 16);
+    let most_count = place_items.len().min(item_words.len());
+    // Safety: each step reads and writes places of the slices. A block is
+    // read when all four are known to be strings that aren't empty, which
+    // have 8 bytes after their header (`ItemValue::read_block_word`).
+    unsafe {
+        let set_numbers = |lane_number: i64| _mm256_set1_epi64x(lane_number);
+        let tag_bits = set_numbers(0xFF);
+        let text_tags = set_numbers(i64::from(TEXT_TAG));
+        let most_length = set_numbers(MOST_PACKED_KEY as i64 - 1);
+        let one_lanes = set_numbers(1);
+        let word_size = set_numbers(64);
+        let (byte_lanes, digit_lanes) = (set_numbers(0xFF), set_numbers(i64::from(b'9')));
+        let mut read_count = 0;
+        while read_count + 4 <= most_count {
+            let item_cells = place_items.as_ptr().add(read_count) as *const ValueCell;
+            let read_pair = |pair_index: usize| {
+                _mm256_loadu_si256(item_cells.add(2 * pair_index) as *const __m256i)
+            };
+            // The first, the third, the second and the fourth.
+            let item_tags = _mm256_unpackhi_epi64(read_pair(0), read_pair(1));
+            let other_tags = _mm256_and_si256(_mm256_xor_si256(item_tags, text_tags), tag_bits);
+            if _mm256_testz_si256(other_tags, other_tags) == 0 {
+                return None;
+            }
+            let find_block =
+                |item_index: usize| (*item_cells.add(item_index)).cell_payload as *const TextBlock;
+            let text_blocks = [find_block(0), find_block(1), find_block(2), find_block(3)];
+            let read_length =
+                |block_index: usize| i64::from((*text_blocks[block_index]).text_length);
+            let text_lengths = _mm256_set_epi64x(
+                read_length(3),
+                read_length(2),
+                read_length(1),
+                read_length(0),
+            );
+            // As numbers without a sign: 0 is too long too.
+            let spare_lengths = _mm256_sub_epi64(text_lengths, one_lanes);
+            let long_lanes = _mm256_cmpgt_epi64(spare_lengths, most_length);
+            if _mm256_movemask_pd(_mm256_castsi256_pd(_mm256_or_si256(long_lanes, spare_lengths)))
+                != 0
+            {
+                return None;
+            }
+            let read_word =
+                |block_index: usize| *(text_blocks[block_index].add(1) as *const i64);
+            let first_words =
+                _mm256_set_epi64x(read_word(3), read_word(2), read_word(1), read_word(0));
+            let digit_starts = _mm256_cmpgt_epi64(
+                _mm256_add_epi64(digit_lanes, one_lanes),
+                _mm256_and_si256(first_words, byte_lanes),
+            );
+            if _mm256_testz_si256(digit_starts, digit_starts) == 0 {
+                return None;
+            }
+            // As `read_block_word` does it.
+            let unused_bits = _mm256_sub_epi64(word_size, _mm256_slli_epi64::<3>(text_lengths));
+            let text_bits = _mm256_srlv_epi64(
+                _mm256_sllv_epi64(first_words, unused_bits),
+                _mm256_sub_epi64(unused_bits, set_numbers(8)),
+            );
+            let length_bits = _mm256_add_epi64(_mm256_add_epi64(text_lengths, text_lengths), one_lanes);
+            _mm256_storeu_si256(
+                item_words.as_mut_ptr().add(read_count) as *mut __m256i,
+                _mm256_or_si256(text_bits, length_bits),
+            );
+            read_count += 4;
+        }
+        Some(read_count)
+    }
+}
+
 /// How a string that is looked for starts: its first 8 bytes, those it has.
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
@@ -521,27 +651,41 @@ impl TextStart {
     /// none does.
     #[inline(always)]
     pub fn find_text_stop(self, place_items: &[ItemValue]) -> usize {
-        place_items
-            .iter()
-            .position(|item_value| {
-                if read_tag(&item_value.0) != TEXT_TAG {
-                    return true;
-                }
-                // Safety: as in [`ItemValue::read_letter_word`]. After an
-                // empty string there may be nothing: its own header is
-                // read for it, whose length is not the wanted one.
-                unsafe {
-                    let text_block = item_value.0.cell_payload as *const TextBlock;
-                    let text_length = (*text_block).text_length;
-                    let word_address = text_block.add(usize::from(text_length != 0)) as *const u64;
-                    // One jump for the two tests: which of the lengths the
-                    // next string has can't be guessed.
-                    u64::from(text_length ^ self.text_length)
-                        | (*word_address ^ self.first_word) & self.used_bits
-                        == 0
-                }
-            })
-            .unwrap_or(place_items.len())
+        // Two places a step: the count and its test are done once for both.
+        let mut place_index = 0;
+        while let Some(place_pair) = place_items.get(place_index..place_index + 2) {
+            if self.may_stop(&place_pair[0]) {
+                return place_index;
+            }
+            if self.may_stop(&place_pair[1]) {
+                return place_index + 1;
+            }
+            place_index += 2;
+        }
+        match place_items.get(place_index) {
+            Some(last_item) if !self.may_stop(last_item) => place_index + 1,
+            _ => place_index,
+        }
+    }
+
+    /// Whether the value is no string, or one of the same length that
+    /// starts as this one does.
+    #[inline(always)]
+    fn may_stop(self, item_value: &ItemValue) -> bool {
+        if read_tag(&item_value.0) != TEXT_TAG {
+            return true;
+        }
+        // Safety: as in [`ItemValue::read_letter_word`]; after the header
+        // of an empty string there are 8 bytes too (`text_heap::take_block`,
+        // `add_static_text`).
+        unsafe {
+            let text_block = item_value.0.cell_payload as *const TextBlock;
+            // One jump for the two tests: which of the lengths the next
+            // string has can't be guessed.
+            u64::from((*text_block).text_length ^ self.text_length)
+                | (*(text_block.add(1) as *const u64) ^ self.first_word) & self.used_bits
+                == 0
+        }
     }
 }
 

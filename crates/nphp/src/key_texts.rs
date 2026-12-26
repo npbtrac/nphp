@@ -250,13 +250,25 @@ impl KeyText {
 /// block itself, so nothing writes over its bytes.
 #[inline(always)]
 pub fn share_kept_key(key_place: usize, key_word: u64) -> Option<KeyBlock> {
-    let kept_key = read_kept_key(key_place);
-    if kept_key[0] == key_word && kept_key[1] != 0 {
-        // Safety: the address is that of a block, all a string of the mode
-        // is, which has a use while it is kept.
-        return Some(unsafe { (*(&raw const kept_key[1] as *const KeyBlock)).clone() });
+    match find_kept_key(key_place, key_word) {
+        Some(key_block) => Some(key_block),
+        None => keep_read_key(key_place, key_word),
     }
-    keep_read_key(key_place, key_word)
+}
+
+/// One more use of the string kept for a key, if there is one.
+#[inline(always)]
+pub fn find_kept_key(key_place: usize, key_word: u64) -> Option<KeyBlock> {
+    let kept_key = read_kept_key(key_place);
+    if kept_key[0] != key_word {
+        return None;
+    }
+    if kept_key[1] == 0 {
+        return None;
+    }
+    // Safety: the address is that of a block, all a string of the mode is,
+    // which has a use while it is kept.
+    Some(unsafe { (*(&raw const kept_key[1] as *const KeyBlock)).clone() })
 }
 
 /// The rest of [`share_kept_key`]: the string made for a key read a second

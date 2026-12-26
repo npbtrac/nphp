@@ -243,6 +243,28 @@ impl ScriptValue {
         }
     }
 
+    /// [`Self::read_letter_word`] of each value; `false` when one has none.
+    #[inline(always)]
+    pub fn read_letter_words(
+        place_items: &[ScriptValue],
+        item_words: &mut [core::mem::MaybeUninit<u64>],
+    ) -> bool {
+        for (item_word, item_value) in item_words.iter_mut().zip(place_items) {
+            let Some(key_word) = item_value.read_letter_word() else {
+                return false;
+            };
+            item_word.write(key_word);
+        }
+        true
+    }
+
+    /// The value the array being made takes the place of: known in compiled
+    /// programs alone.
+    #[inline(always)]
+    pub fn take_spare_item() -> Option<&'static mut ScriptValue> {
+        None
+    }
+
     /// Its whole number, or anything for another value.
     #[inline(always)]
     pub fn read_number_bits(&self) -> i64 {

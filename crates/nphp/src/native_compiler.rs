@@ -45,10 +45,10 @@ use crate::native_layout::{
     INCLUDE_TOP_FIELD, INTEGER_TAG, INTERNAL_PLACE_FLAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD,
     NAMES_RUNTIME_ADDRESS, NULL_TAG, NUMBER_CALL_FIELD, NUMBERS_RUNTIME_ADDRESS, OUTPUT_LINK_FIELD,
     PENDING_FIELD, POWER_PATH_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS,
-    SEEDED_STATE_FIELD, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT,
-    STORE_TAG, STRICT_CALL_FACT, STRICT_PLACE_FLAG, STRICT_SCOPE_USE, TEXT_HEADER_SIZE,
-    TEXT_LENGTH_OFFSET, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG,
-    TYPES_RUNTIME_ADDRESS, UNSET_TAG,
+    SEEDED_STATE_FIELD, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, SPARE_CELL_FIELD, STACK_MARGIN_SIZE,
+    STATIC_COUNT, STORE_TAG, STRICT_CALL_FACT, STRICT_PLACE_FLAG, STRICT_SCOPE_USE,
+    TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD,
+    TRUE_TAG, TYPES_RUNTIME_ADDRESS, UNSET_TAG,
 };
 use crate::number_functions::BELOW_HALF_BITS;
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
@@ -91,8 +91,8 @@ use crate::value_rules::{
     SPREAD_CALL, SQUARE_ROOT_FUNCTION, SUM_FUNCTION, ScopeUse, StepDirection, TIME_LIMIT_FUNCTION,
     TRIGGER_ERROR_FUNCTION, USER_CALL_FUNCTION, USER_ERROR_FUNCTION, ValueBuffer, ValueView,
     WRITE_BINARY_FUNCTION, WRITE_HEX_FUNCTION, WRITE_OCTAL_FUNCTION, find_own_name, format_value,
-    is_array_function, is_number_function, is_text_operation, is_unshown_call, read_plain_number,
-    write_missing_argument,
+    gives_new_array, is_array_function, is_number_function, is_text_operation, is_unshown_call,
+    read_plain_number, write_missing_argument,
 };
 use crate::value_types::{CallRule, RefusedValue, StrictRule, TypeSet, write_type_refusal};
 use crate::whole_loops::{
@@ -165,30 +165,31 @@ use native_runtime_symbols::{
     NPHP_FIND_NATURAL_LOG_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_REMAINDER_ADDRESS,
     NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS,
     NPHP_GIVE_NOTICE_ADDRESS, NPHP_HAS_ARRAY_KEY_ADDRESS, NPHP_HAS_NAMED_KEY_ADDRESS,
-    NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS,
-    NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS,
-    NPHP_LIST_ARGUMENTS_ADDRESS, NPHP_LIST_ARRAY_KEYS_ADDRESS, NPHP_LIST_ARRAY_VALUES_ADDRESS,
-    NPHP_LIST_GLOBALS_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
-    NPHP_MARK_USER_CALL_ADDRESS, NPHP_MULTIPLY_ARRAY_VALUES_ADDRESS, NPHP_OPEN_ITEM_ADDRESS,
-    NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PICK_ARRAY_KEYS_ADDRESS, NPHP_PICK_EVAL_SEEDED_ADDRESS,
-    NPHP_PICK_SEEDED_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS,
-    NPHP_PRINT_WARNING_ADDRESS, NPHP_RAISE_FLOAT_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
-    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
-    NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
-    NPHP_READ_PATH_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS,
-    NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS,
-    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS,
-    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
-    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_ROUND_DOWN_ADDRESS,
-    NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
-    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SEARCH_ARRAY_ADDRESS, NPHP_SET_PLACE_ADDRESS,
-    NPHP_SPREAD_ARRAY_ADDRESS, NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
-    NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TAKE_VALUE_ADDRESS,
-    NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS,
-    NPHP_USE_SCOPE_ADDRESS, NPHP_VALUES_END_ARRAYS_RUNTIME, NPHP_VALUES_END_EVAL_RUNTIME,
-    NPHP_VALUES_END_NAMES_RUNTIME, NPHP_VALUES_END_NATIVE_RUNTIME, NPHP_VALUES_END_NUMBERS_RUNTIME,
-    NPHP_VALUES_END_TYPES_RUNTIME, NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_TURNS_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
+    NPHP_HAS_NUMBER_KEY_ADDRESS, NPHP_HAS_TEXT_KEY_ADDRESS, NPHP_IS_EQUAL_ADDRESS,
+    NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS,
+    NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_LIST_ARGUMENTS_ADDRESS,
+    NPHP_LIST_ARRAY_KEYS_ADDRESS, NPHP_LIST_ARRAY_VALUES_ADDRESS, NPHP_LIST_GLOBALS_ADDRESS,
+    NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_MARK_USER_CALL_ADDRESS,
+    NPHP_MULTIPLY_ARRAY_VALUES_ADDRESS, NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS,
+    NPHP_PICK_ARRAY_KEYS_ADDRESS, NPHP_PICK_EVAL_SEEDED_ADDRESS, NPHP_PICK_SEEDED_ADDRESS,
+    NPHP_PLACE_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS,
+    NPHP_RAISE_FLOAT_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS,
+    NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
+    NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS,
+    NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS,
+    NPHP_REFUSE_FEW_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS,
+    NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS,
+    NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS, NPHP_REPORT_STOP_ADDRESS,
+    NPHP_RESOLVE_CALL_ADDRESS, NPHP_ROUND_DOWN_ADDRESS, NPHP_ROUND_FLOAT_ADDRESS,
+    NPHP_ROUND_UP_ADDRESS, NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS,
+    NPHP_SEARCH_ARRAY_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS,
+    NPHP_START_ARRAY_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS,
+    NPHP_STEP_VALUE_ADDRESS, NPHP_TAKE_VALUE_ADDRESS, NPHP_TEST_VALUE_ADDRESS,
+    NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS, NPHP_USE_SCOPE_ADDRESS,
+    NPHP_VALUES_END_ARRAYS_RUNTIME, NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME,
+    NPHP_VALUES_END_NATIVE_RUNTIME, NPHP_VALUES_END_NUMBERS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME,
+    NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_TURNS_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS,
+    NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
     NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
     NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
     NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
@@ -5687,7 +5688,10 @@ impl NativeCompiler<'_> {
                 );
                 self.add_trace_entry(FOUND_KIND, found_record);
                 self.emit_names_check(block_index, instruction_line);
-                self.emit_array_release(argument_slot, argument_count);
+                self.emit_array_release(
+                    (argument_slot, argument_count),
+                    (RAX_REGISTER, RAX_REGISTER),
+                );
                 self.emit_take_return(target_slot);
             }
             CodeInstruction::FillParameter {
@@ -6408,7 +6412,13 @@ impl NativeCompiler<'_> {
                     target_slot,
                     (argument_slot, argument_count),
                 );
-                return self.emit_own_result(block_index, line_number, target_slot);
+                self.emit_result_checks(block_index, line_number);
+                // `min($list)`: as after a call by name.
+                self.emit_array_release(
+                    (argument_slot, argument_count),
+                    (RAX_REGISTER, RDX_REGISTER),
+                );
+                return self.emit_pair_store(target_slot);
             }
             if is_exact {
                 self.code_assembler.place_label(general_label);
@@ -6864,8 +6874,13 @@ impl NativeCompiler<'_> {
 
     /// Lets go of the arrays among the values a call by name was given:
     /// one kept until the place's next call would make the next write to
-    /// the variable it came from copy all of it.
-    fn emit_array_release(&mut self, argument_slot: u32, argument_count: u32) {
+    /// the variable it came from copy all of it. The registers kept may be
+    /// one twice.
+    fn emit_array_release(
+        &mut self,
+        (argument_slot, argument_count): (u32, u32),
+        kept_registers: (RegisterCode, RegisterCode),
+    ) {
         for slot_index in argument_slot..argument_slot + argument_count {
             if self.is_text_free(slot_index) {
                 continue;
@@ -6873,7 +6888,7 @@ impl NativeCompiler<'_> {
             let next_label = self.code_assembler.create_label();
             let release_label = self.add_error_stub(StubKind::ReleaseString {
                 cell_field: find_cell_field(self.slot_base, slot_index),
-                kept_registers: (RAX_REGISTER, RAX_REGISTER),
+                kept_registers,
                 return_label: next_label,
             });
             let assembler = &mut self.code_assembler;
@@ -7672,11 +7687,34 @@ impl NativeCompiler<'_> {
         (argument_items, call_bits): (&[PartOperand], u8),
     ) {
         debug_assert!(self.number_use.calls_array_functions);
+        let key_way = if self.writes_ordinary_form {
+            None
+        } else {
+            self.emit_key_test(bytecode_program, function_number, argument_items)
+        };
+        if let Some((general_label, _)) = key_way {
+            self.code_assembler.begin_cold_code();
+            self.code_assembler.place_label(general_label);
+        }
         let moved_slots =
             self.emit_call_operands(bytecode_program, block_index, (argument_items, call_bits));
         let mut call_facts = argument_items.len() as u64;
         if call_bits & STRICT_CALL_BIT != 0 {
             call_facts |= STRICT_CALL_FACT;
+        }
+        // The new array may take the block of the one in the target, when
+        // the function does not look at that one.
+        if gives_new_array(function_number)
+            && !self.holds_no_text(target_slot)
+            && !argument_items.iter().any(|part_operand| {
+                part_operand.find_operand() == Some(ValueOperand::SlotValue(target_slot))
+            })
+        {
+            let target_field = find_cell_field(self.slot_base, target_slot);
+            self.code_assembler
+                .emit_load_effective(RAX_REGISTER, target_field);
+            self.code_assembler
+                .emit_store_memory(SPARE_CELL_FIELD, RAX_REGISTER);
         }
         let assembler = &mut self.code_assembler;
         assembler.emit_load_constant(RCX_REGISTER, call_facts as i64);
@@ -7688,12 +7726,13 @@ impl NativeCompiler<'_> {
                 assembler.emit_call_address(NPHP_CALL_ARRAY_ADDRESS);
             }
         }
-        self.emit_extension_value(
-            bytecode_program,
-            (block_index, line_number),
-            target_slot,
-            &moved_slots,
-        );
+        self.emit_result_checks(block_index, line_number);
+        if let Some((_, given_label)) = key_way {
+            self.code_assembler.emit_jump(given_label);
+            self.code_assembler.end_cold_code();
+            self.code_assembler.place_label(given_label);
+        }
+        self.emit_given_value(bytecode_program, block_index, target_slot, &moved_slots);
     }
 
     /// A call of an extension's function whose values are looked at where
@@ -7790,11 +7829,19 @@ impl NativeCompiler<'_> {
         target_slot: u32,
         moved_slots: &[u32],
     ) {
-        self.emit_notice_check(block_index);
-        let stub_label = self.add_runtime_stub(block_index, line_number);
-        let assembler = &mut self.code_assembler;
-        assembler.emit_bytes(&[0x83, 0xFA, FAILED_CALL_TAG]); // cmp edx, imm8
-        assembler.emit_jump_if(EQUAL_CONDITION, stub_label);
+        self.emit_result_checks(block_index, line_number);
+        self.emit_given_value(bytecode_program, block_index, target_slot, moved_slots);
+    }
+
+    /// The value in rax, whose type is in rdx, into the target; the
+    /// temporary values the function was given are let go of.
+    fn emit_given_value(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        block_index: usize,
+        target_slot: u32,
+        moved_slots: &[u32],
+    ) {
         let released_slots: Vec<u32> = moved_slots
             .iter()
             .copied()
@@ -7822,7 +7869,7 @@ impl NativeCompiler<'_> {
         assembler.emit_store_memory(find_cell_field(self.slot_base, target_slot), RAX_REGISTER);
         assembler.emit_store_memory(find_tag_field(self.slot_base, target_slot), RDX_REGISTER);
         for released_slot in released_slots {
-            self.emit_array_release(released_slot, 1);
+            self.emit_array_release((released_slot, 1), (RAX_REGISTER, RAX_REGISTER));
         }
     }
 
@@ -12241,6 +12288,8 @@ impl NativeCompiler<'_> {
         // The length in the low 4 bytes, and no size: it is never freed.
         self.add_constant(&(text_bytes.len() as u64).to_le_bytes());
         self.add_constant(text_bytes);
+        // Its first 8 bytes can be read at once, also those it hasn't.
+        self.add_constant(&[0; 8][text_bytes.len().min(8)..]);
         self.static_text_map
             .insert(text_bytes.to_vec(), block_offset);
         block_offset

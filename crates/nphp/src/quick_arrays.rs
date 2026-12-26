@@ -6,6 +6,8 @@
 //!
 //! [`call_array_function`]: crate::array_functions::call_array_function
 
+use core::mem::MaybeUninit;
+
 use crate::array_blocks::{
     ArrayKey, ArrayValue, ArrayView, ListFiller, MOST_COUNTED_ITEMS, RowKey, TableFiller,
     ValueCounter, is_text_hash,
@@ -15,7 +17,7 @@ use crate::array_functions::{
 };
 use crate::array_items::{ItemValue, TextStart};
 use crate::item_scans::{add_numbers, find_number_stop};
-use crate::key_texts::{is_packed_word, share_kept_key};
+use crate::key_texts::{find_kept_key, is_packed_word, share_kept_key};
 use crate::value_rules::*;
 
 /// A call of the function `function_number`, which its caller knows when it
@@ -223,10 +225,13 @@ fn list_quick_keys(array_view: ArrayView<'_>) -> Option<ItemValue> {
     let (key_words, key_hashes) = array_view.read_key_rows()?;
     let mut list_filler = ListFiller::create_filler(element_count)?;
     for (place_index, (&key_word, &key_hash)) in key_words.iter().zip(key_hashes).enumerate() {
+        // As both modes count places: from 1. What is kept is known by the
+        // word, as only that of a packed string is.
         let key_item = if !is_text_hash(key_hash) {
             ItemValue::create_integer(key_word as i64)
+        } else if let Some(key_text) = find_kept_key(place_index + 1, key_word) {
+            ItemValue::create_text(key_text)
         } else if is_packed_word(key_word)
-            // As both modes count places: from 1.
             && let Some(key_text) = share_kept_key(place_index + 1, key_word)
         {
             ItemValue::create_text(key_text)
@@ -285,54 +290,49 @@ fn count_quick_values(array_view: ArrayView<'_>) -> Option<ItemValue> {
         return None;
     }
     let counts_table = if has_numbers {
-        count_quick_words::<false>(place_items, |item_value| {
-            item_value
-                .view_integer()
-                .map(|item_number| item_number as u64)
-        })
+        count_quick_words::<false>(place_items)
     } else {
-        count_quick_words::<true>(place_items, ItemValue::read_letter_word)
+        count_quick_words::<true>(place_items)
     };
     counts_table.map(ItemValue::create_array)
 }
 
 /// The counts of the words the values have; `None` when one has none.
-/// `IS_TEXT` is [`ValueCounter::count_words`]'s.
+/// `IS_TEXT` is [`ValueCounter::count_items`]'s.
 #[inline(always)]
-fn count_quick_words<const IS_TEXT: bool>(
-    place_items: &[ItemValue],
-    read_word: impl Fn(&ItemValue) -> Option<u64>,
-) -> Option<ArrayValue> {
+fn count_quick_words<const IS_TEXT: bool>(place_items: &[ItemValue]) -> Option<ArrayValue> {
     let mut value_counter = ValueCounter::create_counter();
     let mut counts_table: Option<TableFiller> = None;
     // How many of the values are the same nobody knows yet, but for a list
     // that is counted at once.
     let has_more = place_items.len() > MOST_COUNTED_ITEMS;
+    if has_more {
+        // A value past the first may leave them to the ordinary way: the
+        // value the call's target has stays until then.
+        ItemValue::take_spare_item();
+    }
     for counted_items in place_items.chunks(MOST_COUNTED_ITEMS) {
-        if !value_counter.take_items(counted_items, &read_word) {
-            return None;
-        }
-        let mut used_positions = 0;
-        let is_counted =
-            value_counter.count_words::<IS_TEXT>(|key_word, word_count, key_count| {
-                if has_more {
-                    return add_word_count::<IS_TEXT>(&mut counts_table, key_word, word_count);
+        match value_counter.count_items::<IS_TEXT>(counted_items) {
+            Some(key_count) if !has_more => {
+                counts_table = Some(value_counter.create_table::<IS_TEXT>(key_count)?);
+            }
+            Some(key_count) => {
+                for key_index in 0..key_count {
+                    // Safety: below what it gave.
+                    let (key_word, word_count) =
+                        unsafe { value_counter.read_count::<IS_TEXT>(key_index) };
+                    add_word_count::<IS_TEXT>(&mut counts_table, key_word, word_count)?;
                 }
-                if counts_table.is_none() {
-                    counts_table = Some(TableFiller::create_filler(key_count)?);
+            }
+            None => {
+                for item_value in counted_items {
+                    let key_word = if IS_TEXT {
+                        item_value.read_letter_word()?
+                    } else {
+                        item_value.view_integer()? as u64
+                    };
+                    add_word_count::<IS_TEXT>(&mut counts_table, key_word, 1)?;
                 }
-                let table_filler = counts_table.as_mut()?;
-                table_filler
-                    .add_new_item(
-                        table_filler.hash_key::<IS_TEXT>(key_word),
-                        ItemValue::create_integer(word_count),
-                        &mut used_positions,
-                    )
-                    .then_some(())
-            })?;
-        if !is_counted {
-            for &key_word in value_counter.read_words() {
-                add_word_count::<IS_TEXT>(&mut counts_table, key_word, 1)?;
             }
         }
     }
@@ -405,20 +405,124 @@ fn join_quick_numbers(place_items: &[ItemValue], is_product: bool) -> Option<Ite
     )))
 }
 
-/// `array_column($array, $column_key)` of rows that are arrays.
+/// `array_column($array, $column_key)`, with a key that is a whole number or
+/// a string.
 #[inline(always)]
 fn collect_quick_column(array_view: ArrayView<'_>, column_item: &ItemValue) -> Option<ItemValue> {
     let mut row_key = RowKey::create_key(read_plain_key(column_item)?);
     let mut list_filler = ListFiller::create_filler(array_view.count_elements())?;
-    for row_item in array_view.read_place_items() {
-        if let Some(row_view) = row_item.view_array()
+    let mut row_items = array_view.read_place_items().iter();
+    loop {
+        // The rows like the last one, then one that isn't.
+        let row_place = row_key.read_place();
+        let other_item = loop {
+            let row_item = row_items.next();
+            let Some(column_value) = row_item.and_then(|row_item| row_place.find_same(row_item))
+            else {
+                break row_item;
+            };
+            // Safety: at most one for each element.
+            unsafe { list_filler.add_item(column_value.clone()) };
+        };
+        let Some(other_item) = other_item else {
+            break;
+        };
+        if let Some(row_view) = other_item.view_array()
             && let Some(column_value) = row_key.find_value(row_view)
         {
-            // Safety: at most one for each element.
+            // Safety: as above.
             unsafe { list_filler.add_item(column_value.clone()) };
         }
     }
     Some(ItemValue::create_array(list_filler.finish_list()))
+}
+
+/// How many rows are read before their values are put in the table.
+const GATHERED_ROWS: usize = 64;
+
+/// The keys and the values of some rows, all whole numbers or all packed
+/// strings: they are read in one loop and written in another, each with
+/// few enough numbers for the processor's registers. 1 KiB on the stack
+/// while a function runs, of which only the rows there are is written.
+struct GatheredRows {
+    keyed_items: [MaybeUninit<(u64, *const ItemValue)>; GATHERED_ROWS],
+    row_count: usize,
+    has_texts: bool,
+    /// How many rows there are in all.
+    most_count: usize,
+}
+
+impl GatheredRows {
+    /// Takes the value of a row whose key is `key_item`; `None` past a
+    /// memory limit, and for a key that is neither a whole number but 0,
+    /// which a list may start with, nor a string
+    /// [`ItemValue::read_letter_word`] takes.
+    ///
+    /// # Safety
+    /// The values stay where they are until the last are written. At most
+    /// [`GATHERED_ROWS`] are taken before [`Self::write_rows`].
+    #[inline(always)]
+    unsafe fn take_row(
+        &mut self,
+        table_filler: &mut Option<TableFiller>,
+        (column_value, key_item): (&ItemValue, &ItemValue),
+    ) -> Option<()> {
+        let (key_word, is_text) = match key_item.read_letter_word() {
+            Some(key_word) => (key_word, true),
+            None => match key_item.view_integer()? {
+                0 => return None,
+                key_number => (key_number as u64, false),
+            },
+        };
+        // Safety: the caller's promise.
+        unsafe {
+            if self.has_texts != is_text {
+                self.write_rows(table_filler, false)?;
+                self.has_texts = is_text;
+            }
+            self.keyed_items
+                .get_unchecked_mut(self.row_count)
+                .write((key_word, column_value));
+        }
+        self.row_count += 1;
+        Some(())
+    }
+
+    /// Puts the values of the rows in the table, which is made with the
+    /// first of them. `is_last` says that these are all the rows: nothing
+    /// is then left that could leave the array to the ordinary way.
+    ///
+    /// # Safety
+    /// As [`Self::take_row`].
+    #[inline(always)]
+    unsafe fn write_rows(
+        &mut self,
+        table_filler: &mut Option<TableFiller>,
+        is_last: bool,
+    ) -> Option<()> {
+        if self.row_count == 0 {
+            return Some(());
+        }
+        if table_filler.is_none() {
+            if !is_last {
+                // The value the call's target has stays until then.
+                ItemValue::take_spare_item();
+            }
+            *table_filler = Some(TableFiller::create_filler(self.most_count)?);
+        }
+        let table_filler = table_filler.as_mut()?;
+        // Safety: that many were written, and the caller's promise.
+        unsafe {
+            let keyed_items =
+                core::slice::from_raw_parts(self.keyed_items.as_ptr().cast(), self.row_count);
+            self.row_count = 0;
+            if self.has_texts {
+                table_filler.set_items::<true>(keyed_items)
+            } else {
+                table_filler.set_items::<false>(keyed_items)
+            }
+        }
+    }
 }
 
 /// `array_column($array, $column_key, $index_key)` of rows that are arrays
@@ -432,33 +536,52 @@ fn index_quick_column(
 ) -> Option<ItemValue> {
     let mut row_column = RowKey::create_key(read_plain_key(column_item)?);
     let mut index_column = RowKey::create_key(read_plain_key(index_item)?);
-    let mut table_filler = TableFiller::create_filler(array_view.count_elements())?;
-    for row_item in array_view.read_place_items() {
-        let Some(row_view) = row_item.view_array() else {
-            continue;
-        };
-        let Some(column_value) = row_column.find_value(row_view) else {
-            continue;
-        };
-        let key_item = index_column.find_value(row_view)?;
-        let table_key = match key_item.read_letter_word() {
-            Some(key_word) => table_filler.hash_word(key_word),
-            None => match key_item.view_integer()? {
-                // Such a table may be a list.
-                0 => return None,
-                key_number => table_filler.hash_number(key_number),
-            },
-        };
-        match table_filler.find_item(table_key) {
-            Ok(held_item) => held_item.write_over(column_value.clone()),
-            Err(index_position) => {
-                if !table_filler.add_item(table_key, index_position, column_value.clone()) {
-                    return None;
-                }
-            }
+    let mut table_filler = None;
+    let mut gathered_rows = GatheredRows {
+        keyed_items: [const { MaybeUninit::uninit() }; GATHERED_ROWS],
+        row_count: 0,
+        has_texts: true,
+        most_count: array_view.count_elements(),
+    };
+    let place_items = array_view.read_place_items();
+    let is_last = place_items.len() <= GATHERED_ROWS;
+    for some_items in place_items.chunks(GATHERED_ROWS) {
+        let mut row_items = some_items.iter();
+        loop {
+            // The rows like the last one, then one that isn't.
+            let (column_place, index_place) = (row_column.read_place(), index_column.read_place());
+            let other_item = loop {
+                let row_item = row_items.next();
+                let Some((column_value, key_item)) = row_item
+                    .and_then(|row_item| column_place.find_same_pair(index_place, row_item))
+                else {
+                    break row_item;
+                };
+                // Safety: the values are the array's, which stays; one for
+                // each of the chunk's.
+                unsafe { gathered_rows.take_row(&mut table_filler, (column_value, key_item))? };
+            };
+            let Some(other_item) = other_item else {
+                break;
+            };
+            let Some(row_view) = other_item.view_array() else {
+                continue;
+            };
+            let Some(column_value) = row_column.find_value(row_view) else {
+                continue;
+            };
+            let key_item = index_column.find_value(row_view)?;
+            // Safety: as above.
+            unsafe { gathered_rows.take_row(&mut table_filler, (column_value, key_item))? };
         }
+        // Safety: as above.
+        unsafe { gathered_rows.write_rows(&mut table_filler, is_last)? };
     }
-    table_filler.finish_table().map(ItemValue::create_array)
+    let given_array = match table_filler {
+        Some(table_filler) => table_filler.finish_table()?,
+        None => ArrayValue::create_empty(),
+    };
+    Some(ItemValue::create_array(given_array))
 }
 
 /// `array_rand` of an array with no empty place.

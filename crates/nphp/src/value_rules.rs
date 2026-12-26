@@ -4211,6 +4211,21 @@ pub fn is_array_function(function_number: i64) -> bool {
     (LAST_ARRAY_FUNCTION..=FIRST_ARRAY_FUNCTION).contains(&function_number)
 }
 
+/// Whether a function on arrays gives a new array, which may take the block
+/// of the one its value takes the place of.
+#[inline(always)]
+pub const fn gives_new_array(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        LIST_KEYS_FUNCTION
+            | LIST_VALUES_FUNCTION
+            | COUNT_VALUES_FUNCTION
+            | COLUMN_FUNCTION
+            | PICK_KEYS_FUNCTION
+            | RANGE_FUNCTION
+    )
+}
+
 /// The number of a function the script names itself where it calls it
 /// with `argument_count` values.
 #[inline]

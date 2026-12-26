@@ -19,11 +19,11 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
 use crate::array_items::{
-    ItemValue, KEPT_BLOCK_COUNT, KeyText, allocate_bytes, find_hash_seed, find_number_hints,
-    find_recent_places, forget_last_miss, read_kept_block, read_miss_numbers, release_bytes,
-    resize_bytes, swap_kept_block, write_miss_numbers,
+    FIRST_BLOCK_MARK, ItemValue, KEPT_BLOCK_COUNT, KeyText, allocate_bytes, find_hash_seed,
+    find_number_hints, find_recent_places, forget_last_miss, read_kept_block, read_miss_numbers,
+    release_bytes, resize_bytes, swap_kept_block, write_miss_numbers,
 };
-use crate::item_scans::{copy_item_bytes, has_block_items, write_number_run};
+use crate::item_scans::{copy_item_bytes, find_most_mark, has_block_items, write_number_run};
 use crate::key_texts::{are_packed_words, pack_key_bytes};
 use crate::name_hasher::NameHasher;
 #[cfg(not(nphp_runtime))]
@@ -568,8 +568,32 @@ pub fn hash_array_key(hash_seed: (u64, u64), array_key: ArrayKey<'_>) -> u32 {
 /// two, always more than the room, so a search always ends.
 #[inline(always)]
 pub const fn find_index_count(room_count: u32) -> u32 {
+    if (room_count as usize) < SMALL_INDEX_COUNTS.len() {
+        return SMALL_INDEX_COUNTS[room_count as usize] as u32;
+    }
+    measure_index_count(room_count)
+}
+
+const fn measure_index_count(room_count: u32) -> u32 {
     (room_count + room_count / 2 + 1).next_power_of_two()
 }
+
+/// [`find_index_count`] of the first rooms, those whose index has at most
+/// 128 places: read in fewer steps than it is worked out, as each table
+/// that is made, searched or let go of asks it.
+static SMALL_INDEX_COUNTS: [u8; 86] = {
+    let mut index_counts = [0; 86];
+    let mut room_count = 0;
+    while room_count < index_counts.len() {
+        index_counts[room_count] = measure_index_count(room_count as u32) as u8;
+        room_count += 1;
+    }
+    index_counts
+};
+const _: () = assert!(
+    measure_index_count(SMALL_INDEX_COUNTS.len() as u32 - 1) == 128
+        && SMALL_INDEX_COUNTS.len() as u32 <= MOST_BYTE_ROOM
+);
 
 /// How many bytes a block with this room takes.
 #[inline(always)]
@@ -584,8 +608,11 @@ pub const fn find_block_size(is_table: bool, room_count: u32) -> usize {
 
 #[inline(always)]
 const fn find_index_size(room_count: u32) -> usize {
+    if (room_count as usize) < SMALL_INDEX_COUNTS.len() {
+        return SMALL_INDEX_COUNTS[room_count as usize] as usize;
+    }
     let place_size = if room_count <= MOST_BYTE_ROOM { 1 } else { 4 };
-    find_index_count(room_count) as usize * place_size
+    measure_index_count(room_count) as usize * place_size
 }
 
 /// Fills the index of a table, all zeros, from the hashes of its places.
@@ -2124,11 +2151,26 @@ unsafe fn release_emptied_block(array_view: ArrayView<'_>) {
     // Safety: the caller's promise.
     unsafe {
         let array_header = array_view.header_address.as_ptr();
-        // Keys of whole numbers, and strings that are in the table itself,
-        // have nothing to let go of.
-        let key_marks = (*array_header).key_marks;
-        if !array_view.is_list()
-            && key_marks & NUMBER_KEYS_MARK == 0
+        if !array_view.is_list() {
+            release_table_keys(array_view);
+        }
+        let block_size = find_block_size(!array_view.is_list(), (*array_header).room_count);
+        forget_last_miss();
+        release_bytes(array_header as *mut u8, block_size);
+    }
+}
+
+/// Lets go of the keys of a table. Those of whole numbers, and strings
+/// that are in the table itself, have nothing to let go of.
+///
+/// # Safety
+/// The block is the caller's, and its keys are not read after.
+#[inline(always)]
+unsafe fn release_table_keys(array_view: ArrayView<'_>) {
+    let key_marks = array_view.find_header().key_marks;
+    // Safety: the caller's promise; every place in use has a key.
+    unsafe {
+        if key_marks & NUMBER_KEYS_MARK == 0
             && !(key_marks & TEXT_KEYS_MARK != 0
                 && are_packed_words(core::slice::from_raw_parts(
                     array_view.find_keys(),
@@ -2139,9 +2181,24 @@ unsafe fn release_emptied_block(array_view: ArrayView<'_>) {
                 release_key(array_view, place_index);
             }
         }
-        let block_size = find_block_size(!array_view.is_list(), (*array_header).room_count);
-        forget_last_miss();
-        release_bytes(array_header as *mut u8, block_size);
+    }
+}
+
+/// Lets go of the strings among the values of an array that has no array.
+///
+/// # Safety
+/// The block is the caller's, and its values are not read after.
+#[allow(dead_code)]
+#[inline(always)]
+unsafe fn release_text_items(array_view: ArrayView<'_>) {
+    for place_index in 0..array_view.count_places() {
+        // Safety: the caller's promise; each is let go of once.
+        unsafe {
+            let item_address = array_view.find_items().add(place_index);
+            if !(*item_address).release_shared_text() {
+                core::ptr::drop_in_place(item_address);
+            }
+        }
     }
 }
 
@@ -2487,6 +2544,77 @@ impl ArrayValue {
         let room_count = room_count as u32;
         let block_size = find_block_size(is_table, room_count);
         let header_address = NonNull::new(allocate_bytes(block_size) as *mut ArrayHeader)?;
+        // Safety: the block is ours, and as large as asked.
+        Some(unsafe { ArrayValue::start_block(header_address, (is_table, room_count)) })
+    }
+
+    /// [`Self::create_with_room`] for the array a function gives: in the
+    /// block of the one whose place it takes, when nothing else uses that
+    /// one and it has the same room; a table's may be a little more.
+    #[inline(always)]
+    pub fn create_given(is_table: bool, room_count: usize) -> Option<ArrayValue> {
+        if let Some(spare_item) = ItemValue::take_spare_item()
+            && let Some(spare_array) = spare_item.find_array_mut()
+            && let spare_room = spare_array.find_view().find_header().room_count
+            && (spare_room as usize == room_count
+                || is_table
+                    && room_count < spare_room as usize
+                    && find_index_count(room_count as u32) == find_index_count(spare_room))
+            && spare_array.release_contents(is_table)
+        {
+            let spare_array = core::mem::replace(spare_item, ItemValue::NO_VALUE).take_array();
+            // Safety: a block of ours of that room, which holds nothing.
+            return Some(unsafe {
+                ArrayValue::start_block(spare_array.ok()?.into_block(), (is_table, spare_room))
+            });
+        }
+        ArrayValue::create_with_room(is_table, room_count)
+    }
+
+    /// Lets go of all an array of this form has, of whole numbers, strings
+    /// and the like alone, when nothing else uses it: the block is then to
+    /// be written anew. `false`, with nothing done, for another one.
+    #[inline(always)]
+    fn release_contents(&mut self, is_table: bool) -> bool {
+        let array_view = self.find_view();
+        let array_header = array_view.find_header();
+        let block_form = if is_table { TABLE_FORM } else { LIST_FORM };
+        if array_header.use_count != 1 || array_header.block_form != block_form {
+            return false;
+        }
+        let most_mark = find_most_mark(array_view.read_place_items());
+        if most_mark > FIRST_BLOCK_MARK {
+            return false;
+        }
+        // Safety: the block is ours alone, so what is in it is let go of
+        // once, and nothing reads it after.
+        unsafe {
+            if most_mark == FIRST_BLOCK_MARK {
+                release_text_items(array_view);
+            }
+            if is_table {
+                release_table_keys(array_view);
+            }
+        }
+        forget_last_miss();
+        true
+    }
+
+    /// The address of the block, with the use this had of it.
+    #[inline(always)]
+    fn into_block(self) -> NonNull<ArrayHeader> {
+        core::mem::ManuallyDrop::new(self).header_address
+    }
+
+    /// The array with no element and this form and room.
+    ///
+    /// # Safety
+    /// The block is large enough, and the caller's.
+    #[inline(always)]
+    unsafe fn start_block(
+        header_address: NonNull<ArrayHeader>,
+        (is_table, room_count): (bool, u32),
+    ) -> ArrayValue {
         // PHP's array for a list written with this many elements has
         // room for them from the start ([`find_php_room`]).
         let key_marks = if is_table || u64::from(room_count) <= FIRST_PHP_ROOM {
@@ -2512,7 +2640,7 @@ impl ArrayValue {
             if is_table {
                 array_value.clear_index();
             }
-            Some(array_value)
+            array_value
         }
     }
 
@@ -3219,7 +3347,7 @@ impl ArrayValue {
         let array_value = if room_count == 0 {
             ArrayValue::create_first_room(false)?
         } else {
-            ArrayValue::create_with_room(false, room_count)?
+            ArrayValue::create_given(false, room_count)?
         };
         let mut used_count = 0;
         // Safety: a list of ours, with room for as many places; it has them
@@ -3247,11 +3375,14 @@ impl ArrayValue {
     #[inline(always)]
     pub fn copy_items(place_items: &[ItemValue]) -> Option<ArrayValue> {
         if has_block_items(place_items) {
-            return ArrayValue::create_list(place_items.len(), |place_index| {
-                place_items[place_index].clone()
-            });
+            let mut list_filler = ListFiller::create_filler(place_items.len())?;
+            for item_value in place_items {
+                // Safety: as many as the list was made for.
+                unsafe { list_filler.add_item(item_value.clone()) };
+            }
+            return Some(list_filler.finish_list());
         }
-        let array_value = ArrayValue::create_with_room(false, place_items.len())?;
+        let array_value = ArrayValue::create_given(false, place_items.len())?;
         // Safety: a list of ours with room for them; a value with no block
         // of its own is its bytes.
         unsafe {
@@ -3273,7 +3404,7 @@ impl ArrayValue {
         number_count: usize,
         number_step: i64,
     ) -> Option<ArrayValue> {
-        let array_value = ArrayValue::create_with_room(false, number_count)?;
+        let array_value = ArrayValue::create_given(false, number_count)?;
         // Safety: a list of ours, with room for them.
         unsafe {
             write_number_run(
@@ -4672,7 +4803,15 @@ impl ArrayValue {
         let array_view = self.find_view();
         let index_size = find_index_size(array_view.find_header().room_count);
         // Safety: the caller's array is a table of its own.
-        unsafe { array_view.find_index().write_bytes(0, index_size) };
+        // The smallest ones are cleared with no call.
+        unsafe {
+            let index_start = array_view.find_index();
+            match index_size {
+                4 => index_start.cast::<u32>().write_unaligned(0),
+                8 => index_start.cast::<u64>().write_unaligned(0),
+                _ => index_start.write_bytes(0, index_size),
+            }
+        }
     }
 
     /// Fills the index, all zeros, of those of the first `used_count`

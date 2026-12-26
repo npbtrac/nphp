@@ -13,6 +13,17 @@ use crate::value_rules::float_power::has_fused_path;
 
 /// The fewest places worth the wider steps.
 const FEWEST_WIDE_PLACES: usize = 12;
+/// How many places are searched for a number in one step.
+const SEARCHED_PLACES: usize = 16;
+/// Whether the type of a whole number has all of its low bits set, which
+/// only that of an array has too; it is one bit otherwise, which only no
+/// value at all has no other than.
+const IS_TOP_MARK: bool = INTEGER_MARK == 3;
+const _: () = assert!(if IS_TOP_MARK {
+    FIRST_BLOCK_MARK == 5
+} else {
+    INTEGER_MARK == 4
+});
 /// How many places of whole numbers are added before the total is looked
 /// at: with each number below 2^54 the total stays far below 2^63.
 const TOTAL_PLACES: usize = 256;
@@ -59,6 +70,10 @@ fn find_number_singly(place_items: &[ItemValue], wanted_number: i64, first_place
     place_index
 }
 
+/// [`SEARCHED_PLACES`] places a step. A place that can't be equal to a
+/// number is passed over where that takes no test of its own: an array in
+/// interpreter mode, a place with no element in a compiled program.
+///
 /// # Safety
 /// The processor has AVX2.
 #[target_feature(enable = "avx2")]
@@ -68,40 +83,65 @@ unsafe fn find_number_widely(place_items: &[ItemValue], wanted_number: i64) -> u
     // that are neither its type nor its number are masked.
     unsafe {
         let load_lanes = |lane_items: [i64; 4]| _mm256_loadu_si256(lane_items.as_ptr().cast());
-        let used_bits = load_lanes(join_lanes(0xFF, -1));
-        let wanted_lanes = load_lanes(join_lanes(i64::from(INTEGER_MARK), wanted_number));
-        // Which bits of the mask below are of the numbers.
+        let type_bits = load_lanes(join_lanes(0xFF, 0));
+        let number_types = load_lanes(join_lanes(i64::from(INTEGER_MARK), 0));
+        let wanted_lanes = _mm256_set1_epi64x(wanted_number);
+        // Which bits of the mask of a pair are of the numbers.
         let number_bits = if MARK_OFFSET == 0 { 0b1010 } else { 0b0101 };
         let mut place_start = place_items.as_ptr().cast::<__m256i>();
         let mut place_index = 0;
-        while place_index + 8 <= place_items.len() {
-            let compare_pair = |pair_index: usize| {
-                _mm256_cmpeq_epi64(
-                    _mm256_and_si256(_mm256_loadu_si256(place_start.add(pair_index)), used_bits),
-                    wanted_lanes,
-                )
-            };
-            let (first_pair, second_pair) = (compare_pair(0), compare_pair(1));
-            let (third_pair, last_pair) = (compare_pair(2), compare_pair(3));
+        while place_index + SEARCHED_PLACES <= place_items.len() {
+            let read_pair = |pair_index: usize| _mm256_loadu_si256(place_start.add(pair_index));
+            let mut joined_types = read_pair(0);
+            let mut found_lanes = _mm256_cmpeq_epi64(read_pair(0), wanted_lanes);
+            // Written out by the compiler: a step has no inner loop.
+            for pair_index in 1..SEARCHED_PLACES / 2 {
+                joined_types = join_types(joined_types, read_pair(pair_index));
+                found_lanes = _mm256_or_si256(
+                    found_lanes,
+                    _mm256_cmpeq_epi64(read_pair(pair_index), wanted_lanes),
+                );
+            }
             // Every type is that of a whole number, and no number is the
             // wanted one.
-            let all_lanes = _mm256_and_si256(
-                _mm256_and_si256(first_pair, second_pair),
-                _mm256_and_si256(third_pair, last_pair),
-            );
-            let any_lanes = _mm256_or_si256(
-                _mm256_or_si256(first_pair, second_pair),
-                _mm256_or_si256(third_pair, last_pair),
-            );
-            let all_bits = _mm256_movemask_pd(_mm256_castsi256_pd(all_lanes));
-            let any_bits = _mm256_movemask_pd(_mm256_castsi256_pd(any_lanes));
-            if (all_bits | number_bits) & !(any_bits & number_bits) != 0b1111 {
+            let other_types =
+                _mm256_xor_si256(_mm256_and_si256(joined_types, type_bits), number_types);
+            let found_bits = _mm256_movemask_pd(_mm256_castsi256_pd(found_lanes)) & number_bits;
+            if _mm256_testz_si256(other_types, other_types) == 0 {
                 break;
             }
-            place_index += 8;
-            place_start = place_start.add(4);
+            if found_bits != 0 {
+                // Which of them, with no jump for each.
+                let mut place_bits = 0;
+                for pair_index in 0..SEARCHED_PLACES / 2 {
+                    let pair_lanes = _mm256_cmpeq_epi64(read_pair(pair_index), wanted_lanes);
+                    let pair_bits =
+                        _mm256_movemask_pd(_mm256_castsi256_pd(pair_lanes)) & number_bits;
+                    place_bits |= (pair_bits as u32) << (4 * pair_index);
+                }
+                place_index += place_bits.trailing_zeros() as usize / 2;
+                break;
+            }
+            place_index += SEARCHED_PLACES;
+            place_start = place_start.add(SEARCHED_PLACES / 2);
         }
         find_number_singly(place_items, wanted_number, place_index)
+    }
+}
+
+/// What the types of two places have in common, or together, so that only
+/// that of whole numbers, and one that is equal to no number, gives the
+/// type of whole numbers for many.
+///
+/// # Safety
+/// The processor has AVX2.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn join_types(first_types: __m256i, other_types: __m256i) -> __m256i {
+    if IS_TOP_MARK {
+        _mm256_and_si256(first_types, other_types)
+    } else {
+        _mm256_or_si256(first_types, other_types)
     }
 }
 
@@ -196,6 +236,81 @@ unsafe fn add_numbers_widely(place_items: &[ItemValue]) -> (usize, i64) {
 /// no place, or one with no whole number.
 #[inline(always)]
 pub fn find_end_number(place_items: &[ItemValue], takes_least: bool) -> Option<i64> {
+    if place_items.len() >= FEWEST_WIDE_PLACES && has_fused_path() {
+        // Safety: the processor has AVX2.
+        return unsafe {
+            if takes_least {
+                find_end_widely::<true>(place_items)
+            } else {
+                find_end_widely::<false>(place_items)
+            }
+        };
+    }
+    find_end_singly(place_items, takes_least)
+}
+
+/// [`find_end_number`], eight places a step.
+///
+/// # Safety
+/// The processor has AVX2.
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn find_end_widely<const TAKES_LEAST: bool>(place_items: &[ItemValue]) -> Option<i64> {
+    let (place_eights, last_places) = place_items.as_chunks::<8>();
+    // Safety: each step reads places of the slice. The bytes of a place
+    // that are neither its type nor its number are masked; a type is
+    // compared as a number is, and what comes of that is not read.
+    unsafe {
+        let load_lanes = |lane_items: [i64; 4]| _mm256_loadu_si256(lane_items.as_ptr().cast());
+        let type_bits = load_lanes(join_lanes(0xFF, 0));
+        let number_types = load_lanes(join_lanes(i64::from(INTEGER_MARK), 0));
+        let pick_end = |end_lanes, pair_lanes| {
+            let greater_lanes = _mm256_cmpgt_epi64(end_lanes, pair_lanes);
+            if TAKES_LEAST {
+                _mm256_blendv_epi8(end_lanes, pair_lanes, greater_lanes)
+            } else {
+                _mm256_blendv_epi8(pair_lanes, end_lanes, greater_lanes)
+            }
+        };
+        let first_pair = _mm256_loadu_si256(place_items.as_ptr().cast());
+        let mut end_lanes = [first_pair; 4];
+        let mut other_types = _mm256_setzero_si256();
+        for place_eight in place_eights {
+            let pair_start = place_eight.as_ptr().cast::<__m256i>();
+            for (pair_index, end_pair) in end_lanes.iter_mut().enumerate() {
+                let pair_lanes = _mm256_loadu_si256(pair_start.add(pair_index));
+                *end_pair = pick_end(*end_pair, pair_lanes);
+                other_types =
+                    _mm256_or_si256(other_types, _mm256_xor_si256(pair_lanes, number_types));
+            }
+        }
+        if _mm256_testz_si256(other_types, type_bits) == 0 {
+            return None;
+        }
+        let joined_lanes = pick_end(
+            pick_end(end_lanes[0], end_lanes[1]),
+            pick_end(end_lanes[2], end_lanes[3]),
+        );
+        let mut end_numbers = [0_i64; 4];
+        _mm256_storeu_si256(end_numbers.as_mut_ptr().cast(), joined_lanes);
+        let first_lane = usize::from(MARK_OFFSET == 0);
+        let pick_number = |first_number: i64, other_number: i64| {
+            if TAKES_LEAST {
+                first_number.min(other_number)
+            } else {
+                first_number.max(other_number)
+            }
+        };
+        let mut end_number = pick_number(end_numbers[first_lane], end_numbers[first_lane + 2]);
+        for item_value in last_places {
+            end_number = pick_number(end_number, item_value.view_integer()?);
+        }
+        Some(end_number)
+    }
+}
+
+#[inline(always)]
+fn find_end_singly(place_items: &[ItemValue], takes_least: bool) -> Option<i64> {
     let first_number = place_items.first()?.view_integer()?;
     // A number and its opposite less one are in the other order.
     let order_bits = if takes_least { 0 } else { -1 };
@@ -229,16 +344,37 @@ pub fn find_end_number(place_items: &[ItemValue], takes_least: bool) -> Option<i
 pub fn has_block_items(place_items: &[ItemValue]) -> bool {
     if place_items.len() >= FEWEST_WIDE_PLACES && has_fused_path() {
         // Safety: the processor has AVX2.
-        return unsafe { has_blocks_widely(place_items) };
+        return unsafe { find_mark_widely(place_items) } >= FIRST_BLOCK_MARK;
     }
     place_items.iter().any(ItemValue::is_block)
+}
+
+/// The greatest of the places' types: [`FIRST_BLOCK_MARK`] when one is a
+/// string and none is an array, less when there is neither.
+#[inline(always)]
+pub fn find_most_mark(place_items: &[ItemValue]) -> u8 {
+    if place_items.len() >= FEWEST_WIDE_PLACES && has_fused_path() {
+        // Safety: the processor has AVX2.
+        return unsafe { find_mark_widely(place_items) };
+    }
+    join_marks(0, place_items)
+}
+
+#[inline(always)]
+fn join_marks(first_mark: u8, place_items: &[ItemValue]) -> u8 {
+    place_items
+        .iter()
+        .fold(first_mark, |most_mark, item_value| {
+            // Safety: the byte that is the place's type.
+            most_mark.max(unsafe { *(&raw const *item_value as *const u8).add(MARK_OFFSET) })
+        })
 }
 
 /// # Safety
 /// The processor has AVX2.
 #[target_feature(enable = "avx2")]
 #[inline(never)]
-unsafe fn has_blocks_widely(place_items: &[ItemValue]) -> bool {
+unsafe fn find_mark_widely(place_items: &[ItemValue]) -> u8 {
     let (place_eights, last_places) = place_items.as_chunks::<8>();
     // Safety: each step reads places of the slice; only the bytes of the
     // types are looked at.
@@ -253,9 +389,8 @@ unsafe fn has_blocks_widely(place_items: &[ItemValue]) -> bool {
         }
         let mut mark_lanes = [0_u8; 32];
         _mm256_storeu_si256(mark_lanes.as_mut_ptr().cast(), most_marks);
-        mark_lanes[MARK_OFFSET] >= FIRST_BLOCK_MARK
-            || mark_lanes[MARK_OFFSET + ARRAY_ITEM_SIZE] >= FIRST_BLOCK_MARK
-            || last_places.iter().any(ItemValue::is_block)
+        let most_mark = mark_lanes[MARK_OFFSET].max(mark_lanes[MARK_OFFSET + ARRAY_ITEM_SIZE]);
+        join_marks(most_mark, last_places)
     }
 }
 
@@ -363,7 +498,7 @@ mod item_scan_tests {
     /// count of places and wherever the number or another value is.
     #[test]
     fn scans_like_one_place_at_a_time() {
-        for place_count in 0..40 {
+        for place_count in 0..56 {
             let number_items = create_items((0..place_count as i64).map(|number| number * 3 - 20));
             assert_eq!(find_number_stop(&number_items, 1), place_count.min(7));
             assert_eq!(find_number_stop(&number_items, 2), place_count);
@@ -384,8 +519,12 @@ mod item_scan_tests {
             }
             for other_place in 0..place_count {
                 let mut mixed_items = number_items.clone();
-                mixed_items[other_place] = ItemValue::create_filled(3, |_| 3).expect("room");
+                mixed_items[other_place] = ItemValue::create_boolean(true);
                 assert_eq!(find_number_stop(&mixed_items, 2), other_place);
+                // An array is equal to no number: it may be passed over.
+                mixed_items[other_place] = ItemValue::create_filled(3, |_| 3).expect("room");
+                let array_stop = find_number_stop(&mixed_items, 2);
+                assert!(array_stop == other_place || array_stop == place_count);
                 assert!(add_numbers(&mixed_items).0 <= other_place);
                 assert_eq!(find_end_number(&mixed_items, true), None);
                 assert!(has_block_items(&mixed_items));

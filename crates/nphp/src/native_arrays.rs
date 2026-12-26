@@ -509,12 +509,126 @@ pub(super) fn count_place_hints(bytecode_program: &BytecodeProgram) -> u32 {
             CodeInstruction::ReadOffset { key_operand, .. }
             | CodeInstruction::WriteOffset { key_operand, .. } => is_text_key(key_operand),
             CodeInstruction::PathKey { key_operand } => key_operand.is_some_and(is_text_key),
+            CodeInstruction::CallArray {
+                function_place,
+                argument_items,
+                ..
+            } => {
+                is_key_test(FIRST_ARRAY_FUNCTION - i64::from(function_place))
+                    && argument_items[0].find_operand().is_some_and(is_text_key)
+            }
             _ => false,
         })
         .count() as u32
 }
 
+/// Whether the function only says whether an array has a key.
+fn is_key_test(function_number: i64) -> bool {
+    matches!(function_number, NAMED_KEY_FUNCTION | KEY_EXISTS_FUNCTION)
+}
+
 impl NativeCompiler<'_> {
+    /// `array_key_exists($key, $array)` of an array and a whole number or a
+    /// string: looked for as an element that is read, with no call of the
+    /// function. Gives the label of the general way, where nothing was
+    /// done yet, and the one where rax and rdx have the value and its
+    /// type, which is placed after it.
+    pub(super) fn emit_key_test(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        function_number: i64,
+        argument_items: &[PartOperand],
+    ) -> Option<(CodeLabel, CodeLabel)> {
+        let [key_operand, array_operand] = argument_items else {
+            return None;
+        };
+        let Some(ValueOperand::SlotValue(array_slot)) = array_operand.find_operand() else {
+            return None;
+        };
+        if !is_key_test(function_number) {
+            return None;
+        }
+        let item_keys = self.find_item_keys(bytecode_program, &[key_operand.find_operand()])?;
+        let general_label = self.code_assembler.create_label();
+        let given_label = self.code_assembler.create_label();
+        let missing_label = self.code_assembler.create_label();
+        self.emit_array_load(array_slot, general_label);
+        match item_keys[0] {
+            ItemKey::SlotValue(key_slot) => {
+                self.emit_slot_test(key_slot, (given_label, missing_label), general_label)
+            }
+            item_key => self.emit_item_search(
+                item_key,
+                SearchEnd::PlainSearch(missing_label),
+                general_label,
+            ),
+        }
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_constant(RAX_REGISTER, 0);
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(TRUE_TAG));
+        assembler.begin_cold_code();
+        assembler.place_label(missing_label);
+        assembler.emit_load_constant(RAX_REGISTER, 0);
+        assembler.emit_load_constant(RDX_REGISTER, i64::from(FALSE_TAG));
+        assembler.emit_jump(given_label);
+        assembler.end_cold_code();
+        Some((general_label, given_label))
+    }
+
+    /// Whether the array rax points at has the key of a slot: on to
+    /// `given_label` with the answer in rax and rdx, to `missing_label` with
+    /// none, or past it when a list has it. In a table, whose keys are as
+    /// often not there as they are, nothing is looked at where the last
+    /// key was found.
+    fn emit_slot_test(
+        &mut self,
+        key_slot: u32,
+        (given_label, missing_label): (CodeLabel, CodeLabel),
+        general_label: CodeLabel,
+    ) {
+        const _: () = assert!(TRUE_TAG == FALSE_TAG + 1);
+        let emit_table_test = |assembler: &mut CodeAssembler, routine_address: u64| {
+            assembler.emit_register_operation(MOV_OPCODE, RDI_REGISTER, RAX_REGISTER);
+            assembler.emit_call_address(routine_address);
+            assembler.emit_bytes(&[0x8D, 0x50, FALSE_TAG]); // lea edx, [rax+imm8]
+            assembler.emit_load_constant(RAX_REGISTER, 0);
+            assembler.emit_jump(given_label);
+        };
+        let key_field = find_cell_field(self.slot_base, key_slot);
+        let tag_field = find_tag_field(self.slot_base, key_slot);
+        let is_whole = self.is_surely_whole(key_slot);
+        let text_label = self.code_assembler.create_label();
+        let table_label = self.code_assembler.create_label();
+        self.emit_integer_check(ValueOperand::SlotValue(key_slot), text_label);
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_memory(RSI_REGISTER, key_field);
+        emit_form_compare(assembler);
+        assembler.emit_jump_if(NOT_EQUAL_CONDITION, table_label);
+        assembler.emit_base_operation(
+            LOAD_HALF,
+            RCX_REGISTER,
+            RAX_REGISTER,
+            USED_COUNT_OFFSET as u8,
+        );
+        assembler.emit_register_operation(CMP_OPCODE, RSI_REGISTER, RCX_REGISTER);
+        assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, missing_label);
+        assembler.emit_bytes(&[0x48, 0xC1, 0xE6, 0x04]); // shl rsi, 4
+        assembler.emit_bytes(&[0x48, 0x8D, 0x54, 0x30, ARRAY_HEADER_SIZE as u8]); // lea rdx, [rax+rsi+32]
+        emit_tag_compare(assembler, RDX_REGISTER, UNSET_TAG);
+        assembler.emit_jump_if(EQUAL_CONDITION, missing_label);
+        assembler.begin_cold_code();
+        assembler.place_label(table_label);
+        emit_table_test(assembler, NPHP_HAS_NUMBER_KEY_ADDRESS);
+        assembler.place_label(text_label);
+        if !is_whole {
+            assembler.emit_compare_byte(tag_field, TEXT_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_load_memory(RSI_REGISTER, key_field);
+            emit_table_test(assembler, NPHP_HAS_TEXT_KEY_ADDRESS);
+        }
+        assembler.end_cold_code();
+    }
+
     /// `target = container[key]...`, when every key is there. Gives the
     /// label of the general way, where nothing was done yet; `None` when
     /// there is no other.

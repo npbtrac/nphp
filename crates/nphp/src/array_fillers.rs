@@ -10,8 +10,29 @@ use core::mem::MaybeUninit;
 const COUNTER_BITS: u32 = 8;
 const COUNTER_SIZE: usize = 1 << COUNTER_BITS;
 /// How many values a [`ValueCounter`] takes at most: one byte holds a
-/// count, and which value it is.
+/// count.
 pub const MOST_COUNTED_ITEMS: usize = 255;
+
+/// The most room a table has whose index has one bit of 64 for each of its
+/// positions: which are free is then known with no loop, whose end no
+/// processor can guess.
+const MOST_MAPPED_ROOM: usize = 42;
+const _: () = assert!(
+    find_index_count(MOST_MAPPED_ROOM as u32) == 64
+        && MOST_MAPPED_ROOM as u32 <= MOST_BYTE_ROOM
+        && FIRST_ROOM as usize <= MOST_MAPPED_ROOM
+);
+/// The lowest bit, with all the copies of it 64 bits have room for, by the
+/// logarithm of the index's size.
+const COPIED_BITS: [u64; 7] = [
+    u64::MAX,
+    u64::MAX / 0x3,
+    u64::MAX / 0xF,
+    u64::MAX / 0xFF,
+    u64::MAX / 0xFFFF,
+    u64::MAX / 0xFFFF_FFFF,
+    1,
+];
 
 /// A list being filled. Dropped before [`ListFiller::finish_list`], it
 /// lets go of what it holds.
@@ -28,7 +49,7 @@ impl ListFiller {
         let array_value = if most_count == 0 {
             ArrayValue::create_first_room(false)?
         } else {
-            ArrayValue::create_with_room(false, most_count)?
+            ArrayValue::create_given(false, most_count)?
         };
         let next_item = array_value.find_view().find_items();
         Some(ListFiller {
@@ -81,13 +102,18 @@ impl Drop for ListFiller {
 }
 
 /// Counts up to [`MOST_COUNTED_ITEMS`] values with nothing for the
-/// processor to guess, as it can't know which of them it has seen: it
-/// takes the words in one loop, counts them in another, and sees in a
-/// third that no two that differ share a position. About 4.6 KiB on the
-/// stack while a function runs.
+/// processor to guess, as it can't know which of them it has seen: all that
+/// is known of the next one is worked out whether it is new or not. About
+/// 4.3 KiB on the stack while a function runs.
 pub struct ValueCounter {
+    /// The words of the values; then those that differ, in the order they
+    /// come, `key_count` of them.
     item_words: [MaybeUninit<u64>; MOST_COUNTED_ITEMS],
-    item_count: usize,
+    /// How many values have their word at each position.
+    key_counts: [u8; COUNTER_SIZE],
+    /// The word each position in use counts.
+    position_words: [MaybeUninit<u64>; COUNTER_SIZE],
+    key_count: usize,
 }
 
 impl ValueCounter {
@@ -95,91 +121,176 @@ impl ValueCounter {
     pub fn create_counter() -> ValueCounter {
         ValueCounter {
             item_words: [MaybeUninit::uninit(); MOST_COUNTED_ITEMS],
-            item_count: 0,
+            key_counts: [0; COUNTER_SIZE],
+            position_words: [MaybeUninit::uninit(); COUNTER_SIZE],
+            key_count: 0,
         }
     }
 
-    /// Takes the next values, no more than there is room for, in place of
-    /// those it has; `false` when one has no word.
+    /// Counts the values, no more than [`MOST_COUNTED_ITEMS`], in place of
+    /// those before: how many differ, or `None` when one has no word or
+    /// two words that differ share a position. `IS_TEXT` says whether the
+    /// words are those of packed strings
+    /// ([`ItemValue::read_letter_word`]) or whole numbers.
     #[inline(always)]
-    pub fn take_items(
-        &mut self,
-        place_items: &[ItemValue],
-        read_word: impl Fn(&ItemValue) -> Option<u64>,
-    ) -> bool {
-        self.item_count = 0;
-        for (item_word, item_value) in self.item_words.iter_mut().zip(place_items) {
-            let Some(key_word) = read_word(item_value) else {
-                return false;
-            };
-            item_word.write(key_word);
+    pub fn count_items<const IS_TEXT: bool>(&mut self, place_items: &[ItemValue]) -> Option<usize> {
+        if self.key_count != 0 {
+            self.key_counts = [0; COUNTER_SIZE];
         }
-        self.item_count = place_items.len().min(MOST_COUNTED_ITEMS);
-        true
-    }
-
-    #[inline(always)]
-    pub fn read_words(&self) -> &[u64] {
-        // Safety: that many are written.
-        unsafe {
-            core::slice::from_raw_parts(self.item_words.as_ptr().cast::<u64>(), self.item_count)
+        let item_count = place_items.len().min(MOST_COUNTED_ITEMS);
+        if IS_TEXT {
+            // No text is counted unless all of them have a word.
+            ItemValue::read_letter_words(place_items, &mut self.item_words).then_some(())?;
         }
-    }
-
-    /// Gives `add_count` each value that differs, in the order they come,
-    /// and how many there are of it, until it gives `None`. `Some(false)`,
-    /// with nothing given, when two share a position. `IS_TEXT` says
-    /// whether the words are those of packed strings or whole numbers.
-    #[inline(always)]
-    pub fn count_words<const IS_TEXT: bool>(
-        &self,
-        mut add_count: impl FnMut(u64, i64, usize) -> Option<()>,
-    ) -> Option<bool> {
-        let find_position = |key_word: u64| {
-            if IS_TEXT {
-                (key_word.wrapping_mul(KEPT_PLACE_FACTOR) >> (64 - COUNTER_BITS)) as usize
-            } else {
-                key_word as usize % COUNTER_SIZE
+        let (mut key_count, mut differing_bits) = (0, 0);
+        for (item_index, item_value) in place_items[..item_count].iter().enumerate() {
+            // Safety: below the count, as no more keys than values came
+            // before this one; and the words of all were read.
+            unsafe {
+                let key_word = if IS_TEXT {
+                    self.item_words.get_unchecked(item_index).assume_init()
+                } else {
+                    let Some(item_number) = item_value.view_integer() else {
+                        // Something may be counted.
+                        self.key_count = usize::MAX;
+                        return None;
+                    };
+                    item_number as u64
+                };
+                let key_position = Self::find_position::<IS_TEXT>(key_word);
+                let position_count = self.key_counts[key_position];
+                self.item_words.get_unchecked_mut(key_count).write(key_word);
+                key_count += usize::from(position_count == 0);
+                self.key_counts[key_position] = position_count + 1;
+                if IS_TEXT {
+                    let position_word = core::hint::select_unpredictable(
+                        position_count == 0,
+                        MaybeUninit::new(key_word),
+                        self.position_words[key_position],
+                    );
+                    self.position_words[key_position] = position_word;
+                    // Safety: the first one there wrote it.
+                    differing_bits |= position_word.assume_init() ^ key_word;
+                } else {
+                    // Each number below the size has its own position.
+                    differing_bits |= key_word / COUNTER_SIZE as u64;
+                }
             }
-        };
-        let item_words = self.read_words();
-        let mut key_counts = [0_u8; COUNTER_SIZE];
-        // Which value was the first at a position; one more is written over.
-        let mut first_items = [MaybeUninit::<u8>::uninit(); COUNTER_SIZE];
-        let mut key_count = 0;
-        for (item_index, &key_word) in item_words.iter().enumerate() {
-            let position_count = &mut key_counts[find_position(key_word)];
-            // No more keys than items came before this one.
-            first_items[key_count % COUNTER_SIZE].write(item_index as u8);
-            key_count += usize::from(*position_count == 0);
-            *position_count += 1;
         }
-        let mut position_words = [MaybeUninit::<u64>::uninit(); COUNTER_SIZE];
-        // Safety: the first `key_count` are written, each with the index of
-        // a value.
-        let read_key = |key_index: usize| unsafe {
-            *item_words.get_unchecked(usize::from(
-                first_items.get_unchecked(key_index).assume_init(),
-            ))
-        };
-        for key_index in 0..key_count {
-            let key_word = read_key(key_index);
-            position_words[find_position(key_word)].write(key_word);
+        self.key_count = key_count;
+        if IS_TEXT || differing_bits == 0 {
+            return (differing_bits == 0).then_some(key_count);
         }
-        let differing_bits = item_words.iter().fold(0, |differing_bits, &key_word| {
+        self.has_own_positions(&place_items[..item_count])
+            .then_some(key_count)
+    }
+
+    /// Whether no two numbers that differ share a position.
+    #[inline(never)]
+    fn has_own_positions(&mut self, place_items: &[ItemValue]) -> bool {
+        for key_index in 0..self.key_count {
+            // Safety: below the count.
+            let key_word = unsafe { self.read_key(key_index) };
+            self.position_words[Self::find_position::<false>(key_word)].write(key_word);
+        }
+        let differing_bits = place_items.iter().fold(0, |differing_bits, item_value| {
+            let key_word = item_value.read_number_bits() as u64;
+            let position_word = &self.position_words[Self::find_position::<false>(key_word)];
             // Safety: the first value at each position wrote its word.
-            let position_word = unsafe { position_words[find_position(key_word)].assume_init() };
-            differing_bits | (position_word ^ key_word)
+            differing_bits | (unsafe { position_word.assume_init() } ^ key_word)
         });
-        if differing_bits != 0 {
-            return Some(false);
+        differing_bits == 0
+    }
+
+    /// Where a word is counted.
+    #[inline(always)]
+    fn find_position<const IS_TEXT: bool>(key_word: u64) -> usize {
+        if IS_TEXT {
+            (key_word.wrapping_mul(KEPT_PLACE_FACTOR) >> (64 - COUNTER_BITS)) as usize
+        } else {
+            key_word as usize % COUNTER_SIZE
         }
+    }
+
+    /// The word of a key [`Self::count_items`] found.
+    ///
+    /// # Safety
+    /// `key_index` is below what it gave.
+    #[inline(always)]
+    unsafe fn read_key(&self, key_index: usize) -> u64 {
+        // Safety: the first `key_count` are written.
+        unsafe { self.item_words.get_unchecked(key_index).assume_init() }
+    }
+
+    /// Such a key with how many values have it.
+    ///
+    /// # Safety
+    /// As [`Self::read_key`]'s.
+    #[inline(always)]
+    pub unsafe fn read_count<const IS_TEXT: bool>(&self, key_index: usize) -> (u64, i64) {
+        // Safety: the caller's promise.
+        let key_word = unsafe { self.read_key(key_index) };
+        let word_count = self.key_counts[Self::find_position::<IS_TEXT>(key_word)];
+        (key_word, i64::from(word_count))
+    }
+
+    /// The table of the counts, when [`Self::count_items`] found
+    /// `key_count` keys in all the values; `None` past a memory limit.
+    #[inline(never)]
+    pub fn create_table<const IS_TEXT: bool>(&self, key_count: usize) -> Option<TableFiller> {
+        let mut table_filler = TableFiller::create_filler(key_count)?;
+        if key_count > MOST_MAPPED_ROOM {
+            for key_index in 0..key_count {
+                // Safety: below the count.
+                let (key_word, word_count) = unsafe { self.read_count::<IS_TEXT>(key_index) };
+                let table_key = table_filler.hash_key::<IS_TEXT>(key_word);
+                let index_position = table_filler.find_place(table_key).err()?;
+                let count_item = ItemValue::create_integer(word_count);
+                table_filler
+                    .add_item(table_key, index_position, count_item)
+                    .then_some(())?;
+            }
+            return Some(table_filler);
+        }
+        let index_mask = table_filler.index_mask;
+        let copied_bit = COPIED_BITS[(index_mask + 1).trailing_zeros() as usize];
+        let hash_seed = table_filler.hash_seed;
+        let mut used_positions = 0_u64;
+        let mut most_number = i64::MIN;
         for key_index in 0..key_count {
-            let key_word = read_key(key_index);
-            let word_count = i64::from(key_counts[find_position(key_word)]);
-            add_count(key_word, word_count, key_count)?;
+            // Safety: below the count, for which the table has room; its
+            // index has at most 64 positions of one byte, and a free one.
+            unsafe {
+                let (key_word, word_count) = self.read_count::<IS_TEXT>(key_index);
+                let key_hash = hash_table_word::<IS_TEXT>(hash_seed, key_word);
+                let first_position = key_hash & index_mask;
+                let free_positions = (!used_positions).rotate_right(first_position);
+                let index_position =
+                    (first_position + free_positions.trailing_zeros()) & index_mask;
+                used_positions |= copied_bit << index_position;
+                table_filler
+                    .item_start
+                    .add(key_index)
+                    .write(ItemValue::create_integer(word_count));
+                *table_filler.key_start.add(key_index) = key_word;
+                *table_filler.hash_start.add(key_index) = key_hash;
+                *table_filler.index_start.add(index_position as usize) = key_index as u8 + 1;
+                most_number = most_number.max(key_word as i64);
+            }
         }
-        Some(true)
+        table_filler.used_count = key_count as u32;
+        table_filler.keep_kind::<IS_TEXT>(most_number);
+        Some(table_filler)
+    }
+}
+
+/// The hash of a key that is a whole number, or a packed string's word.
+#[inline(always)]
+fn hash_table_word<const IS_TEXT: bool>(hash_seed: (u64, u64), key_word: u64) -> u32 {
+    if IS_TEXT {
+        TableKey::hash_word(hash_seed, key_word).key_hash
+    } else {
+        TableKey::hash_number(hash_seed, key_word as i64).key_hash
     }
 }
 
@@ -210,23 +321,44 @@ impl TableKey {
     }
 }
 
-impl ArrayView<'_> {
+impl<'array> ArrayView<'array> {
     /// Whether the array has the key of this word, that of a packed string
     /// ([`crate::key_texts`]).
     #[allow(dead_code)]
     #[inline(always)]
     pub fn has_word_key(self, key_word: u64) -> bool {
+        self.find_word_place::<true>(key_word).is_ok()
+    }
+
+    /// The place of a table's element whose key is a whole number, or the
+    /// packed string of this word when `IS_TEXT`: by its hash, with nothing
+    /// looked at that was found before. A list has none.
+    #[inline(always)]
+    pub fn find_word_place<const IS_TEXT: bool>(self, key_word: u64) -> Result<usize, MissedKey> {
         let array_header = self.find_header();
+        let other_mark = if IS_TEXT {
+            NUMBER_KEYS_MARK
+        } else {
+            TEXT_KEYS_MARK
+        };
+        let table_key = if IS_TEXT {
+            TableKey::hash_word(self.find_seed(), key_word)
+        } else {
+            TableKey::hash_number(self.find_seed(), key_word as i64)
+        };
+        let mut missed_key = MissedKey {
+            key_hash: table_key.key_hash,
+            index_position: 0,
+        };
         if array_header.block_form == LIST_FORM
-            || array_header.key_marks & NUMBER_KEYS_MARK != 0
+            || array_header.key_marks & other_mark != 0
             || array_header.room_count == 0
         {
-            return false;
+            return Err(missed_key);
         }
-        let key_hash = TableKey::hash_word(find_hash_seed(), key_word).key_hash;
         let room_count = array_header.room_count;
         let index_mask = find_index_count(room_count) - 1;
-        let mut index_position = key_hash & index_mask;
+        let mut index_position = table_key.key_hash & index_mask;
         loop {
             // Safety: the mask keeps the position in the index, whose
             // places are 0 or one more than a place in use.
@@ -234,15 +366,38 @@ impl ArrayView<'_> {
                 let place_number =
                     read_index_place(self.find_index(), room_count, index_position) as usize;
                 if place_number == 0 {
-                    return false;
+                    missed_key.index_position = index_position;
+                    return Err(missed_key);
                 }
-                if *self.find_keys().add(place_number - 1) == key_word
-                    && *self.find_hashes().add(place_number - 1) == key_hash
+                let place_index = place_number - 1;
+                if *self.find_keys().add(place_index) == key_word
+                    && *self.find_hashes().add(place_index) == table_key.key_hash
+                    && !(*self.find_items().add(place_index)).is_unset()
                 {
-                    return !(*self.find_items().add(place_number - 1)).is_unset();
+                    return Ok(place_index);
                 }
             }
             index_position = (index_position + 1) & index_mask;
+        }
+    }
+
+    /// The element of a string that is packed as a key into `key_word`,
+    /// kept as the last one found or missed as other searches do.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn find_packed_text(self, key_word: u64, key_bytes: &[u8]) -> Option<&'array ItemValue> {
+        let searched_key = ByteKey::create_key(key_bytes);
+        match self.find_word_place::<true>(key_word) {
+            Ok(place_index) => {
+                self.write_text_hint(searched_key, place_index);
+                self.find_place_value(place_index)
+            }
+            Err(missed_key) => {
+                if !self.lacks_text_keys() {
+                    self.keep_last_miss(searched_key, missed_key);
+                }
+                None
+            }
         }
     }
 }
@@ -356,7 +511,7 @@ impl TableFiller {
     #[inline(always)]
     pub fn create_filler(first_count: usize) -> Option<TableFiller> {
         let first_room = first_count.max(FIRST_ROOM as usize);
-        let array_value = ArrayValue::create_with_room(true, first_room)?;
+        let array_value = ArrayValue::create_given(true, first_room)?;
         let mut table_filler = TableFiller {
             array_value,
             item_start: core::ptr::null_mut(),
@@ -442,49 +597,6 @@ impl TableFiller {
         }
     }
 
-    /// Adds a key the table does not have; `false`, with nothing done, with
-    /// no room for it. `used_positions` has a bit for each position of a
-    /// small index that has a place, all the copies of it that 64 bits have
-    /// room for: 0 at first. So the free position is found with no loop,
-    /// whose end no processor can guess.
-    #[inline(always)]
-    pub fn add_new_item(
-        &mut self,
-        table_key: TableKey,
-        item_value: ItemValue,
-        used_positions: &mut u64,
-    ) -> bool {
-        /// The lowest bit's copies, by the logarithm of the index's size.
-        const COPIED_BITS: [u64; 7] = [
-            u64::MAX,
-            u64::MAX / 0x3,
-            u64::MAX / 0xF,
-            u64::MAX / 0xFF,
-            u64::MAX / 0xFFFF,
-            u64::MAX / 0xFFFF_FFFF,
-            1,
-        ];
-        if self.used_count >= self.room_count {
-            return false;
-        }
-        let index_mask = self.index_mask;
-        let mut index_position = table_key.key_hash & index_mask;
-        if let Some(copied_bit) = COPIED_BITS.get(index_mask.count_ones() as usize) {
-            let free_positions = (!*used_positions).rotate_right(index_position);
-            index_position = (index_position + free_positions.trailing_zeros()) & index_mask;
-            *used_positions |= copied_bit << index_position;
-        } else {
-            // Safety: the mask keeps the position in the index, which has
-            // a free one.
-            unsafe {
-                while read_index_place(self.index_start, self.room_count, index_position) != 0 {
-                    index_position = (index_position + 1) & index_mask;
-                }
-            }
-        }
-        self.add_item(table_key, index_position, item_value)
-    }
-
     /// Adds the key [`Self::find_item`] did not find, at the position it
     /// gave; `false` past a memory limit.
     #[inline(always)]
@@ -526,6 +638,88 @@ impl TableFiller {
             }
         }
         true
+    }
+
+    /// Gives each key a use of its value, as writing one after the other
+    /// does; `None` past a memory limit. All are whole numbers, or packed
+    /// strings when `IS_TEXT`.
+    ///
+    /// # Safety
+    /// There is a value for each key, at an address that stays.
+    #[inline(never)]
+    pub unsafe fn set_items<const IS_TEXT: bool>(
+        &mut self,
+        keyed_items: &[(u64, *const ItemValue)],
+    ) -> Option<()> {
+        // Nothing is written, so the table's marks stay as they are.
+        if keyed_items.is_empty() {
+            return Some(());
+        }
+        if self.room_count > MOST_BYTE_ROOM
+            || self.used_count as usize + keyed_items.len() > self.room_count as usize
+        {
+            for &(key_word, item_address) in keyed_items {
+                // Safety: the caller's promise.
+                let item_value = unsafe { (*item_address).clone() };
+                let table_key = self.hash_key::<IS_TEXT>(key_word);
+                match self.find_item(table_key) {
+                    Ok(held_item) => held_item.write_over(item_value),
+                    Err(index_position) => self
+                        .add_item(table_key, index_position, item_value)
+                        .then_some(())?,
+                }
+            }
+            return Some(());
+        }
+        let (item_start, key_start, hash_start) =
+            (self.item_start, self.key_start, self.hash_start);
+        let (index_start, index_mask) = (self.index_start, self.index_mask);
+        let hash_seed = self.hash_seed;
+        let mut used_count = self.used_count as usize;
+        let mut most_number = i64::MIN;
+        for &(key_word, item_address) in keyed_items {
+            let key_hash = hash_table_word::<IS_TEXT>(hash_seed, key_word);
+            let mut index_position = key_hash & index_mask;
+            // Safety: the caller's promise; there is room for each key, the
+            // index has one byte for each position, and is never full.
+            unsafe {
+                let item_value = (*item_address).clone();
+                loop {
+                    let index_place = index_start.add(index_position as usize);
+                    let place_number = usize::from(*index_place);
+                    if place_number == 0 {
+                        item_start.add(used_count).write(item_value);
+                        *key_start.add(used_count) = key_word;
+                        *hash_start.add(used_count) = key_hash;
+                        used_count += 1;
+                        *index_place = used_count as u8;
+                        break;
+                    }
+                    if *key_start.add(place_number - 1) == key_word
+                        && *hash_start.add(place_number - 1) == key_hash
+                    {
+                        (*item_start.add(place_number - 1)).write_over(item_value);
+                        break;
+                    }
+                    index_position = (index_position + 1) & index_mask;
+                }
+            }
+            most_number = most_number.max(key_word as i64);
+        }
+        self.used_count = used_count as u32;
+        self.keep_kind::<IS_TEXT>(most_number);
+        Some(())
+    }
+
+    /// Keeps that the table has keys of a kind, with the greatest of them.
+    #[inline(always)]
+    fn keep_kind<const IS_TEXT: bool>(&mut self, most_number: i64) {
+        if IS_TEXT {
+            self.key_marks &= !NUMBER_KEYS_MARK;
+        } else {
+            self.key_marks &= !TEXT_KEYS_MARK;
+            self.next_key = self.next_key.max(most_number.saturating_add(1));
+        }
     }
 
     /// Makes the room larger: where the index has a place for the key then;

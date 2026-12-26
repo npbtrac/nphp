@@ -175,6 +175,11 @@ macro_rules! create_array_entries {
                         }
                     },
                 );
+                if value_rules::gives_new_array(value_rules::$function_number) {
+                    // The target's value, if it is still there, is let go of
+                    // by the program's code.
+                    ItemValue::take_spare_item();
+                }
                 match given_item {
                     Some(given_item) => {
                         let given_cell = given_item.into_cell();

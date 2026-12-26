@@ -172,7 +172,9 @@ pub unsafe fn take_block(heap_state: &mut HeapState, needed_size: u64) -> *mut u
             return core::ptr::null_mut();
         }
         heap_state.piece_next = piece_address;
-        heap_state.piece_end = piece_address + PIECE_SIZE;
+        // The first 8 bytes of a string can be read at once, also those of
+        // an empty one, whose block is its header.
+        heap_state.piece_end = piece_address + PIECE_SIZE - 8;
     }
     let block_address = heap_state.piece_next;
     heap_state.piece_next += block_size;
