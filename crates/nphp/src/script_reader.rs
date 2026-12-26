@@ -1667,7 +1667,11 @@ impl<'reader> FileParser<'reader> {
     fn add_closure_static(&mut self, start_value: ScriptExpression) -> usize {
         let function_scope = self.program_reader.find_scope();
         let closure_statics = function_scope.closure_statics.get_or_insert_default();
-        let static_name = format!("\0static {}", closure_statics.len());
+        let static_name = format!(
+            "{}{}",
+            crate::value_rules::CLOSURE_STATIC_MARK,
+            closure_statics.len()
+        );
         let static_slot = function_scope.variable_names.add_name(&static_name);
         closure_statics.push((static_slot, start_value));
         static_slot

@@ -12945,7 +12945,9 @@ impl<'run> ScriptInterpreter<'run> {
         mut visit_value: impl FnMut(&[u8], &ScriptValue) -> Result<(), InstructionFailure>,
     ) -> Result<(), InstructionFailure> {
         for (variable_name, slot_value) in variable_names.list_names().zip(frame_cells) {
-            if !matches!(slot_value, ScriptValue::NoValue) {
+            if !matches!(slot_value, ScriptValue::NoValue)
+                && crate::value_rules::is_listed_name(variable_name.as_bytes())
+            {
                 visit_value(variable_name.as_bytes(), slot_value)?;
             }
         }
@@ -19136,10 +19138,14 @@ impl EvalHost for ScriptInterpreter<'_> {
             return eval_host.list_host_functions(add_name);
         }
         for function_index in self.script_program.list_declared_order() {
-            if self.function_switch_items[function_index] {
-                let function_name =
-                    &self.script_program.function_items[function_index].function_name;
-                add_name(function_name.to_ascii_lowercase().as_bytes());
+            let script_function = &self.script_program.function_items[function_index];
+            if self.function_switch_items[function_index] && !script_function.is_unnamed {
+                add_name(
+                    script_function
+                        .function_name
+                        .to_ascii_lowercase()
+                        .as_bytes(),
+                );
             }
         }
     }

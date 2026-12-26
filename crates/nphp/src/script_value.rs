@@ -239,7 +239,10 @@ impl ScriptValue {
     fn put_halves(&mut self, new_halves: ValueHalves) {
         let is_counted = matches!(
             self,
-            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) | ScriptValue::SharedValue(_)
+            ScriptValue::TextString(_)
+                | ScriptValue::ArrayItems(_)
+                | ScriptValue::SharedValue(_)
+                | ScriptValue::ClosureItem(_)
         );
         let old_halves = is_counted.then(|| self.read_halves());
         // Safety: the place is this value's, whose own bytes are let go of

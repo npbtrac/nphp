@@ -6,7 +6,8 @@
 // in each branch, most with types of parameters and of the returned value,
 // a function that adds into a total it gets by reference, in every
 // hundredth turn a foreach by reference over a list of 100 values, a
-// counter in a static variable and a total reached with global.
+// counter in a static variable, a total reached with global, a closure
+// that uses a variable from outside and an arrow function.
 // Every value comes from rand(), so no turn can use what another worked
 // out. Totals that must be the same are counted in two ways and printed in
 // pairs.
@@ -45,6 +46,12 @@ $changed_list = [];
 $counted_calls = 0;
 $global_total = 0;
 $global_check = 0;
+$closure_total = 0;
+$closure_check = 0;
+$add_chosen = function (int $given_number) use ($chosen_step): int {
+    return $given_number + $chosen_step;
+};
+$scale_chosen = fn(int $given_number): int => $given_number * $chosen_step;
 $turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $turn_count++;
@@ -73,9 +80,10 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $chosen_check += $given_number + $chosen_step + 1;
     if (join_step($given_number) === $chosen_word . $given_number) { $chosen_total++; }
 
-    // By name through $name() and call_user_func, func_num_args with
-    // default values, and one of nphp's own functions.
-    $found_name = rand(0, 1) ? 'count_values' : 'COUNT_VALUES';
+    // Through $name(), which holds the function itself or its name, and
+    // call_user_func, func_num_args with default values, and one of nphp's
+    // own functions.
+    $found_name = rand(0, 1) ? count_values(...) : 'COUNT_VALUES';
     $found_number = rand(1, 1000);
     $found_total += $found_name(second_value: $found_number);
     $found_total += call_user_func('add_step', step_number: 1, some_number: $found_number);
@@ -108,6 +116,10 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $counted_calls = count_calls();
     add_global($shared_number);
     $global_check += $shared_number;
+
+    // A closure and an arrow function, with a variable from outside.
+    $closure_total += $add_chosen($shared_number) + $scale_chosen($given_number);
+    $closure_check += $shared_number + $chosen_step + $given_number * $chosen_step;
 }
 
 function add_step(int $some_number, int $step_number = 3): int {
@@ -145,4 +157,5 @@ echo $shared_total, ' ', $shared_check, "\n";
 echo $changed_total, ' ', $changed_check, "\n";
 echo $counted_calls, ' ', $turn_index, "\n";
 echo $global_total, ' ', $global_check, "\n";
+echo $closure_total, ' ', $closure_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";

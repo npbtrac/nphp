@@ -144,6 +144,28 @@ for ($turn = 0; $turn < 300; $turn++) {
 }
 echo $total_loop, "\n";
 
+// Lists of variables and functions, and memory: a closure that is let go
+// of takes what it holds with it.
+$lister = function ($given) use ($held) {
+    static $kept = 5, $empty;
+    $local = 2;
+    foreach (get_defined_vars() as $name => $value) {
+        echo $name, ',';
+    }
+    return count(get_defined_vars());
+};
+echo $lister(1), ' ';
+foreach (get_defined_functions()['user'] as $name) {
+    echo $name, ',';
+}
+$memory = memory_get_usage();
+for ($turn = 0; $turn < 3000; $turn++) {
+    $short_lived = function () use ($turn, &$shared_place) { static $list = [1, 2]; return $turn; };
+    $short_lived();
+}
+unset($short_lived);
+echo memory_get_usage() - $memory < 5000 ? ' kept none' : ' kept some', "\n";
+
 // Error and shutdown handlers.
 set_error_handler(function ($level, $message) use ($held) { echo "[$held $level $message]"; return true; });
 echo $not_there, "\n";

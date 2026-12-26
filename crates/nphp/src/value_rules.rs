@@ -6142,6 +6142,15 @@ fn write_shown_name(name_bytes: &[u8], message_writer: &mut impl Write) -> core:
     Ok(())
 }
 
+/// The start of the names of the variables that hold a closure's `static`
+/// ones, which no list of variables shows.
+pub const CLOSURE_STATIC_MARK: &str = "\0static ";
+
+/// Whether a list of a scope's variables has this one.
+pub fn is_listed_name(name_bytes: &[u8]) -> bool {
+    !name_bytes.starts_with(CLOSURE_STATIC_MARK.as_bytes())
+}
+
 #[cfg(test)]
 mod value_rules_tests {
     use super::*;

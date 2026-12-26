@@ -41,8 +41,8 @@ use crate::value_rules::{
     TIME_LIMIT_FUNCTION, USER_CALL_FUNCTION, ValueBuffer, ValueView, cast_value, check_own_count,
     combine_text_bytes, compare_values, compute_arithmetic, find_array_key, find_given_name,
     find_named_number, find_own_default, find_own_name, find_own_place, format_value,
-    is_integer_range, is_number_function, is_text_operation, measure_text_operation,
-    reads_values_late, test_condition,
+    is_integer_range, is_listed_name, is_number_function, is_text_operation,
+    measure_text_operation, reads_values_late, test_condition,
 };
 pub use crate::value_rules::{CallFailure, FRAME_MEMORY_SIZE, MAX_CALL_DEPTH};
 use crate::value_types::{StrictRule, TypeSet};
@@ -12250,6 +12250,7 @@ impl BlockCompiler {
             ] = &argument_items[..]
                 && listed_items.is_empty()
                 && *find_kind == FindKind::VariableCall
+                && !self.has_unlisted_names()
                 && let Some(COUNT_FUNCTION | SIZE_FUNCTION) = find_own_number(name_value) =>
             {
                 let mark_slot = self.allocate_temporary();
@@ -13436,6 +13437,15 @@ impl BlockCompiler {
         }
     }
 
+    /// Whether the function has variables no list of them shows.
+    fn has_unlisted_names(&self) -> bool {
+        self.written_names.as_ref().is_some_and(|written_names| {
+            written_names
+                .list_names()
+                .any(|variable_name| !is_listed_name(variable_name.as_bytes()))
+        })
+    }
+
     /// For `get_defined_vars()` in a function: an array with each of the
     /// function's variables as a key, in the order of their slots, and
     /// `null` at each. What runs the call fills a copy of it when every
@@ -13456,6 +13466,7 @@ impl BlockCompiler {
         // Every slot has its name when as many names are listed.
         for variable_name in written_names.list_names() {
             if variable_name == "this"
+                || !is_listed_name(variable_name.as_bytes())
                 || !matches!(
                     crate::value_rules::find_text_key(variable_name.as_bytes()),
                     ArrayKey::TextKey(_)

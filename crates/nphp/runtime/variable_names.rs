@@ -939,6 +939,11 @@ pub(crate) unsafe fn visit_scope_variables(
     name_table: *const u8,
     mut visit_variable: impl FnMut(&[u8], *mut ValueCell),
 ) -> bool {
+    let mut visit_variable = |name_bytes: &[u8], variable_cell: *mut ValueCell| {
+        if crate::value_rules::is_listed_name(name_bytes) {
+            visit_variable(name_bytes, variable_cell);
+        }
+    };
     let variable_count = read_table_number(name_table, 0) as usize;
     let find_entry_slot = |entry_index: usize| {
         read_table_number(
