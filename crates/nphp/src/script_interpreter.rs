@@ -3238,7 +3238,7 @@ fn convert_random_bounds(
         refuse_own_argument(
             RAND_FUNCTION,
             2,
-            |argument_index| [minimum_view, maximum_view][argument_index],
+            &|argument_index| [minimum_view, maximum_view][argument_index],
             is_strict,
             notice_list,
         )
@@ -15475,7 +15475,7 @@ impl<'run> ScriptInterpreter<'run> {
             && let Err(operation_failure) = refuse_own_argument(
                 function_number,
                 argument_values.len(),
-                |argument_index| view_argument(&argument_values[argument_index]),
+                &|argument_index| view_argument(&argument_values[argument_index]),
                 is_strict,
                 &self.notice_list,
             )

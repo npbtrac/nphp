@@ -57,6 +57,11 @@ impl PlannedRange {
             .view_integer()
             .filter(|&key_number| (0..i64::from(self.element_count)).contains(&key_number))
     }
+
+    /// The number at a place the range has.
+    fn find_number(self, place_number: i64) -> i64 {
+        i64::from(self.start_number) + i64::from(self.signed_step) * place_number
+    }
 }
 
 /// A call of the look `function_number`, which its caller knows when it is
@@ -86,14 +91,17 @@ pub fn call_array_look<'value>(
             read_item(1),
             (argument_count == 3).then(|| read_item(2)),
         ),
-        PLAN_FLOATS_LOOK => plan_floats(read_item(0), read_item(1), read_item(2)),
+        PLAN_FLOATS_LOOK => plan_float_numbers(read_item(0), read_item(1), read_item(2))
+            .map(ItemValue::create_integer),
         COUNT_RESULT_LOOK => count_result(read_item(0), u32::MAX),
         COUNT_RANGE_LOOK => count_result(read_item(0), u32::from(u16::MAX)),
         SUM_COUNTS_LOOK => sum_counts(read_item(0)),
         KEEP_ARRAY_LOOK => read_item(0)
             .view_array()
             .map(|array_view| ItemValue::create_array(array_view.share_array())),
-        JOINED_KEY_LOOK => has_joined_key(read_item(0), read_item(1), read_item(2)),
+        JOINED_KEY_LOOK => {
+            has_joined_key(read_item(0), read_item(1), read_item(2)).map(ItemValue::create_boolean)
+        }
         READ_KEYS_LOOK | READ_VALUES_LOOK | READ_COUNTS_LOOK | READ_COLUMN_LOOK
         | READ_ROWS_LOOK => {
             let (result_item, source_item, key_item) = (read_item(0), read_item(1), read_item(2));
@@ -132,6 +140,7 @@ pub fn call_array_look<'value>(
                     planned_range.find_place(key_item).and_then(|place_number| {
                         if function_number == READ_FLOATS_LOOK {
                             read_float(planned_range, read_item(1), place_number)
+                                .map(ItemValue::create_number)
                         } else {
                             read_range(planned_range, place_number)
                         }
@@ -143,6 +152,57 @@ pub fn call_array_look<'value>(
         _ => None,
     };
     given_item.unwrap_or(ItemValue::NULL_VALUE)
+}
+
+/// [`call_array_look`] of the looks at ranges, when all it is given and
+/// all it gives is numbers: in a few instructions, with nothing to let go
+/// of. `None` for anything else.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+pub fn look_at_numbers<'value>(
+    function_number: i64,
+    argument_count: u32,
+    read_item: impl Fn(u32) -> &'value ItemValue,
+) -> Option<NumberValue> {
+    let first_number = read_item(0).view_integer()?;
+    let planned_range = PlannedRange::read_number(first_number);
+    let whole_number = match function_number {
+        PLAN_RANGE_LOOK => {
+            let number_step = if argument_count == 3 {
+                read_item(2).view_integer()?
+            } else {
+                1
+            };
+            plan_numbers(
+                [first_number, read_item(1).view_integer()?],
+                number_step,
+                false,
+            )?
+        }
+        PLAN_FLOATS_LOOK => plan_float_numbers(read_item(0), read_item(1), read_item(2))?,
+        COUNT_RANGE_LOOK => i64::from(planned_range.element_count),
+        READ_RANGE_LOOK if !planned_range.is_letters => {
+            planned_range.find_number(planned_range.find_place(read_item(1))?)
+        }
+        READ_FLOATS_LOOK => {
+            return read_float(
+                planned_range,
+                read_item(1),
+                planned_range.find_place(read_item(2))?,
+            );
+        }
+        _ => return None,
+    };
+    Some(NumberValue::IntegerNumber(whole_number))
+}
+
+/// Whether [`look_at_numbers`] knows a look.
+#[cfg(not(nphp_runtime))]
+pub const fn is_number_look(function_number: i64) -> bool {
+    matches!(
+        function_number,
+        PLAN_RANGE_LOOK | PLAN_FLOATS_LOOK | COUNT_RANGE_LOOK | READ_RANGE_LOOK | READ_FLOATS_LOOK
+    )
 }
 
 /// An element of a result that is the array: its call could not be left
@@ -347,6 +407,17 @@ fn plan_range(
             _ if number_step == 1 => (read_letter(start_item)?, read_letter(end_item)?, true),
             _ => return None,
         };
+    plan_numbers([start_number, last_number], number_step, is_letters)
+        .map(ItemValue::create_integer)
+}
+
+/// The [`PlannedRange`] between two numbers, in one.
+#[inline(always)]
+fn plan_numbers(
+    [start_number, last_number]: [i64; 2],
+    number_step: i64,
+    is_letters: bool,
+) -> Option<i64> {
     let number_distance = start_number.abs_diff(last_number);
     if !(1..=MOST_PLANNED_STEP).contains(&number_step) {
         return None;
@@ -366,14 +437,13 @@ fn plan_range(
         is_letters,
         start_number: i32::try_from(start_number).ok()?,
     };
-    Some(ItemValue::create_integer(planned_range.pack_number()))
+    Some(planned_range.pack_number())
 }
 
 /// The element at a place the range has.
 #[inline(always)]
 fn read_range(planned_range: PlannedRange, place_number: i64) -> Option<ItemValue> {
-    let range_number =
-        i64::from(planned_range.start_number) + i64::from(planned_range.signed_step) * place_number;
+    let range_number = planned_range.find_number(place_number);
     if planned_range.is_letters {
         return ItemValue::create_character(range_number as u8);
     }
@@ -383,11 +453,11 @@ fn read_range(planned_range: PlannedRange, place_number: i64) -> Option<ItemValu
 /// `range` of whole numbers with a step that is a float with something
 /// after its point, as `create_float_range` makes it.
 #[inline(always)]
-fn plan_floats(
+fn plan_float_numbers(
     start_item: &ItemValue,
     end_item: &ItemValue,
     step_item: &ItemValue,
-) -> Option<ItemValue> {
+) -> Option<i64> {
     let (start_number, last_number) = (start_item.view_integer()?, end_item.view_integer()?);
     let ValueView::FloatNumber(float_step) = step_item.view_value() else {
         return None;
@@ -415,7 +485,7 @@ fn plan_floats(
         is_letters: false,
         start_number,
     };
-    Some(ItemValue::create_integer(planned_range.pack_number()))
+    Some(planned_range.pack_number())
 }
 
 #[inline(always)]
@@ -423,19 +493,17 @@ fn read_float(
     planned_range: PlannedRange,
     step_item: &ItemValue,
     place_number: i64,
-) -> Option<ItemValue> {
+) -> Option<NumberValue> {
     let ValueView::FloatNumber(float_step) = step_item.view_value() else {
         return None;
     };
     let step_distance = place_number as f64 * float_step;
     let start_float = f64::from(planned_range.start_number);
-    Some(ItemValue::create_number(NumberValue::FloatNumber(
-        if planned_range.signed_step < 0 {
-            start_float - step_distance
-        } else {
-            start_float + step_distance
-        },
-    )))
+    Some(NumberValue::FloatNumber(if planned_range.signed_step < 0 {
+        start_float - step_distance
+    } else {
+        start_float + step_distance
+    }))
 }
 
 /// How many elements a result has: in the lowest bits of a number that
@@ -473,11 +541,11 @@ pub const MOST_JOINED_LOOK: usize = 24;
 /// The text begins with a letter or any other byte past the digits, so the
 /// key is never a whole number.
 #[inline(always)]
-fn has_joined_key(
+pub fn has_joined_key(
     text_item: &ItemValue,
     number_item: &ItemValue,
     array_item: &ItemValue,
-) -> Option<ItemValue> {
+) -> Option<bool> {
     let array_view = array_item.view_array()?;
     let right_number = number_item.view_integer()?;
     let text_word = text_item.read_letter_word().unwrap_or(0);
@@ -485,7 +553,7 @@ fn has_joined_key(
     // Four digits at once, and no jump on how many there are, which the
     // processor could not guess.
     if (0..10_000).contains(&right_number) && (1..=MOST_PACKED_KEY - 4).contains(&text_length) {
-        let digit_pairs = right_number as u64 / 100 | (right_number as u64 % 100) << 16;
+        let digit_pairs = (right_number as u64 / 100) | ((right_number as u64 % 100) << 16);
         let high_digits = (digit_pairs * 103) >> 10 & 0x000F_000F;
         let four_digits = (high_digits | (digit_pairs - high_digits * 10) << 8) | 0x3030_3030;
         let left_out = usize::from(right_number < 10)
@@ -496,7 +564,7 @@ fn has_joined_key(
             text_word >> 8 | digit_word << (8 * text_length),
             text_length + 4 - left_out,
         );
-        return Some(ItemValue::create_boolean(array_view.has_word_key(key_word)));
+        return Some(array_view.has_word_key(key_word));
     }
     has_long_key(text_item, right_number, array_view)
 }
@@ -507,7 +575,7 @@ fn has_long_key(
     text_item: &ItemValue,
     right_number: i64,
     array_view: ArrayView<'_>,
-) -> Option<ItemValue> {
+) -> Option<bool> {
     // The text has 24 bytes at most, a number 20.
     let mut key_bytes = [0; 44];
     let mut key_start = key_bytes.len();
@@ -528,5 +596,5 @@ fn has_long_key(
     let text_start = key_start.checked_sub(text_bytes.len())?;
     key_bytes[text_start..key_start].copy_from_slice(text_bytes);
     let found_item = array_view.find_text_quickly(&key_bytes[text_start..]);
-    Some(ItemValue::create_boolean(found_item.is_some()))
+    Some(found_item.is_some())
 }

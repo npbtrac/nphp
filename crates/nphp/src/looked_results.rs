@@ -125,6 +125,8 @@ struct LookedResult {
     look_count: u32,
     /// How many of [`KnownVariables::set_slots`] were known there.
     set_count: usize,
+    /// The variables that hold a whole number from there to the last look.
+    whole_slots: Vec<usize>,
 }
 
 /// What is known of a scope's variables where a list of statements is.
@@ -264,6 +266,13 @@ fn find_result(script_expression: &ScriptExpression) -> Option<ResultKind> {
         (RANGE_FUNCTION, [_, _] | [_, _, _]) => ResultKind::NumberRange,
         _ => return None,
     })
+}
+
+/// Whether what is left out is this call's result, not something found out
+/// about it: its variable is only looked into, so that nothing reads it
+/// when the call fails.
+pub fn gives_looked(script_expression: &ScriptExpression) -> bool {
+    find_result(script_expression).is_some()
 }
 
 /// Whether a value is written in the script, and is no array.
@@ -914,6 +923,7 @@ impl ScopeLooks<'_> {
             look_count: 0,
         };
         let mut last_index = given_index;
+        let mut whole_slots = known_variables.whole_slots.clone();
         for (statement_index, script_statement) in statement_list
             .iter()
             .enumerate()
@@ -928,6 +938,7 @@ impl ScopeLooks<'_> {
             if look_search.look_count != look_count {
                 last_index = statement_index;
             }
+            whole_slots.retain(|&whole_slot| Some(whole_slot) != changed_slot);
             if let Some(changed_slot) = changed_slot
                 && (changed_slot == variable_slot
                     || read_slots.contains(&changed_slot)
@@ -959,6 +970,7 @@ impl ScopeLooks<'_> {
             last_index,
             look_count: look_search.look_count,
             set_count: known_variables.set_slots.len(),
+            whole_slots,
         })
     }
 
@@ -1048,7 +1060,7 @@ impl ScopeLooks<'_> {
     /// Changes the call that gives a result, and the looks into it.
     fn change_result(
         &mut self,
-        statement_list: &mut Vec<ScriptStatement>,
+        statement_list: &mut [ScriptStatement],
         looked_result: &LookedResult,
         set_slots: &[usize],
     ) {
@@ -1058,6 +1070,7 @@ impl ScopeLooks<'_> {
             given_index,
             last_index,
             set_count,
+            ref whole_slots,
             ..
         } = *looked_result;
         let set_slots = &set_slots[..set_count];
@@ -1086,11 +1099,13 @@ impl ScopeLooks<'_> {
         let ScriptExpression::CallByName { argument_items, .. } = &mut **assigned_value else {
             unreachable!("a call gives the result");
         };
-        // What is no variable and not written in the script is worked out
-        // once, and held.
+        // What is no variable, not written in the script and no sum of whole
+        // numbers is worked out once, and held.
         let mut held_items = Vec::new();
         for argument_value in argument_items.iter_mut() {
-            if !self.is_simple_value(argument_value, set_slots, &mut Vec::new()) {
+            if !self.is_simple_value(argument_value, set_slots, &mut Vec::new())
+                && !is_whole_sum(argument_value, whole_slots)
+            {
                 let held_slot = self.next_slot;
                 self.next_slot += 1;
                 let held_value = core::mem::replace(
@@ -1135,6 +1150,7 @@ impl ScopeLooks<'_> {
             call_expression: &call_expression,
             scope_looks: self,
             set_slots,
+            whole_slots,
         };
         for script_statement in &mut statement_list[given_index + 1..=last_index] {
             visit_statement_parts(core::slice::from_mut(script_statement), &mut |tree_part| {
@@ -1257,6 +1273,7 @@ struct LookChange<'change, 'scope> {
     call_expression: &'change ScriptExpression,
     scope_looks: &'change mut ScopeLooks<'scope>,
     set_slots: &'change [usize],
+    whole_slots: &'change [usize],
 }
 
 impl LookChange<'_, '_> {
@@ -1302,7 +1319,8 @@ impl LookChange<'_, '_> {
         // The key is worked out once.
         let is_simple =
             self.scope_looks
-                .is_simple_value(key_value, self.set_slots, &mut Vec::new());
+                .is_simple_value(key_value, self.set_slots, &mut Vec::new())
+                || is_whole_sum(key_value, self.whole_slots);
         let look_key = if is_simple {
             (**key_value).clone()
         } else {
@@ -1358,6 +1376,38 @@ fn is_plain_value(script_expression: &ScriptExpression) -> bool {
         look_count: 0,
     }
     .check_value(script_expression)
+}
+
+/// Whether a value is one step of arithmetic on whole numbers, which says
+/// nothing however often it is worked out: of variables among `whole_slots`
+/// and numbers written in the script.
+fn is_whole_sum(script_expression: &ScriptExpression, whole_slots: &[usize]) -> bool {
+    let ScriptExpression::ArithmeticValue {
+        arithmetic_operator,
+        left_value,
+        right_value,
+        ..
+    } = script_expression
+    else {
+        return false;
+    };
+    let is_whole = |side_value: &ScriptExpression| match side_value {
+        ScriptExpression::VariableRead { variable_slot, .. } => whole_slots.contains(variable_slot),
+        ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(_)) => true,
+        _ => false,
+    };
+    let is_quiet = match arithmetic_operator {
+        ArithmeticOperator::AddOperator
+        | ArithmeticOperator::SubtractOperator
+        | ArithmeticOperator::MultiplyOperator => true,
+        ArithmeticOperator::ModuloOperator => matches!(
+            **right_value,
+            ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(right_number))
+                if right_number != 0
+        ),
+        _ => false,
+    };
+    is_quiet && is_whole(left_value) && is_whole(right_value)
 }
 
 /// The value a statement that [`LookSearch::check_statement`] knows works

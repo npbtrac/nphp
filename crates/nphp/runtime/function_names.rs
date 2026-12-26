@@ -280,7 +280,7 @@ unsafe fn refuse_checked_name(name_cell: *const ValueCell) -> u64 {
         match refuse_own_argument(
             EXISTS_FUNCTION,
             1,
-            |_| view_cell(name_cell),
+            &|_| view_cell(name_cell),
             is_call_strict(),
             &NoticeList::default(),
         ) {
@@ -581,7 +581,7 @@ unsafe fn resolve_long_call(
             call_state.function_number,
             call_state.argument_count as usize,
             // Safety: the call state still holds the call's own cells.
-            |argument_index| unsafe { view_cell(argument_cells.add(argument_index)) },
+            &|argument_index| unsafe { view_cell(argument_cells.add(argument_index)) },
             is_strict,
             &notice_list,
         );

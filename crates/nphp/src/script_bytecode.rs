@@ -20,6 +20,8 @@ use crate::array_functions::takes_count;
 use crate::array_items::ItemValue;
 use crate::array_paths::{PathAction, cast_to_array};
 use crate::extension_registry::FunctionIndex;
+#[cfg(not(nphp_runtime))]
+use crate::looked_results::gives_looked;
 use crate::php_messages::{E_NOTICE, E_WARNING, NoticeList};
 use crate::reference_blocks::SpreadSharing;
 use crate::scope_names::{ScopeNames, find_text_key};
@@ -13477,7 +13479,18 @@ impl BlockCompiler {
         other_value: &ScriptExpression,
         target_slot: u32,
     ) {
-        let checked_operand = self.compile_quiet(checked_value);
+        #[cfg(not(nphp_runtime))]
+        let writes_target = (target_slot >= self.variable_count || gives_looked(other_value))
+            && is_look_call(checked_value);
+        // Such code is left as it is.
+        #[cfg(nphp_runtime)]
+        let writes_target = false;
+        let checked_operand = if writes_target {
+            self.compile_into(checked_value, target_slot);
+            ValueOperand::SlotValue(target_slot)
+        } else {
+            self.compile_quiet(checked_value)
+        };
         let ValueOperand::SlotValue(checked_slot) = checked_operand else {
             // A value written in the script: what it gives is known.
             match self.find_constant(checked_operand) {
@@ -16522,6 +16535,20 @@ pub fn find_array_types(function_number: i64) -> TypeSet {
         _ if is_array_look(function_number) => find_look_types(function_number),
         _ => TypeSet::ARRAY_TYPE,
     }
+}
+
+/// Whether an expression is the call of a look (`array_looks.rs`).
+#[cfg(not(nphp_runtime))]
+fn is_look_call(script_expression: &ScriptExpression) -> bool {
+    matches!(
+        script_expression,
+        ScriptExpression::CallByName { name_value, .. }
+            if matches!(
+                **name_value,
+                ScriptExpression::ConstantValue(ScriptConstant::IntegerNumber(look_number))
+                    if is_array_look(look_number)
+            )
+    )
 }
 
 /// [`find_array_types`] of one of the looks (`array_looks.rs`).

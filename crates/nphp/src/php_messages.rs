@@ -241,6 +241,20 @@ pub enum ValueNotice {
     DeprecatedUse(&'static str),
     /// `[$first] = <value>` of what is no array: its type.
     NoArraySource(&'static str),
+    /// One of a function on arrays alone.
+    #[cfg(not(nphp_lacks_arrays))]
+    ArrayCall(ArrayNotice),
+    /// `count($list, COUNT_RECURSIVE)` came to an array it is in: the
+    /// function's name.
+    FoundRecursion(&'static str),
+}
+
+/// What PHP's functions on arrays warn of, but for what others do too. The
+/// pieces of a compiled program that have none of these functions are built
+/// without it.
+#[cfg(not(nphp_lacks_arrays))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ArrayNotice {
     /// A value `array_count_values` leaves out.
     UncountedValue,
     /// A value `array_sum` or, when so, `array_product` takes as no
@@ -249,9 +263,29 @@ pub enum ValueNotice {
     /// An argument of `range` taken in another way than given: what it
     /// must be, and how it is taken.
     RangeText(ArgumentSpot, &'static str),
-    /// `count($list, COUNT_RECURSIVE)` came to an array it is in: the
-    /// function's name.
-    FoundRecursion(&'static str),
+}
+
+#[cfg(not(nphp_lacks_arrays))]
+impl ArrayNotice {
+    fn write_text(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        match self {
+            ArrayNotice::UncountedValue => message_writer.write_str(
+                "array_count_values(): Can only count string and integer values, entry skipped",
+            ),
+            ArrayNotice::RefusedTotal(is_product, type_name) => {
+                message_writer.write_str(if is_product {
+                    "array_product(): Multiplication"
+                } else {
+                    "array_sum(): Addition"
+                })?;
+                write!(message_writer, " is not supported on type {type_name}")
+            }
+            ArrayNotice::RangeText(argument_spot, rule_text) => {
+                argument_spot.write_start(message_writer)?;
+                write!(message_writer, " must {rule_text}")
+            }
+        }
+    }
 }
 
 impl ValueNotice {
@@ -362,21 +396,8 @@ impl ValueNotice {
             ValueNotice::NoArraySource(type_name) => {
                 write!(message_writer, "Cannot use {type_name} as array")
             }
-            ValueNotice::UncountedValue => message_writer.write_str(
-                "array_count_values(): Can only count string and integer values, entry skipped",
-            ),
-            ValueNotice::RefusedTotal(is_product, type_name) => {
-                message_writer.write_str(if is_product {
-                    "array_product(): Multiplication"
-                } else {
-                    "array_sum(): Addition"
-                })?;
-                write!(message_writer, " is not supported on type {type_name}")
-            }
-            ValueNotice::RangeText(argument_spot, rule_text) => {
-                argument_spot.write_start(message_writer)?;
-                write!(message_writer, " must {rule_text}")
-            }
+            #[cfg(not(nphp_lacks_arrays))]
+            ValueNotice::ArrayCall(array_notice) => array_notice.write_text(message_writer),
             ValueNotice::EmptyDecrement => {
                 message_writer.write_str("Decrement on empty string is deprecated as non-numeric")
             }

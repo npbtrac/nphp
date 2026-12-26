@@ -383,7 +383,7 @@ impl<'array> ArrayView<'array> {
         }
         let room_count = array_header.room_count;
         if room_count > MOST_BYTE_ROOM {
-            return self.find_word_place::<IS_TEXT>(key_word).is_ok();
+            return self.has_word_apart::<IS_TEXT>(key_word);
         }
         let TableKey { key_hash, .. } = if IS_TEXT {
             TableKey::hash_word(self.find_seed(), key_word)
@@ -418,7 +418,7 @@ impl<'array> ArrayView<'array> {
         }
         // Two places with one hash make a number that may be no place.
         if found_number > array_header.used_count {
-            return self.find_word_place::<IS_TEXT>(key_word).is_ok();
+            return self.has_word_apart::<IS_TEXT>(key_word);
         }
         let found_number = hide_number(found_number);
         let is_found = found_number != 0;
@@ -430,9 +430,17 @@ impl<'array> ArrayView<'array> {
         };
         // Two keys of one hash, or an element taken out.
         if hide_number(u32::from(is_found & is_other)) != 0 {
-            return self.find_word_place::<IS_TEXT>(key_word).is_ok();
+            return self.has_word_apart::<IS_TEXT>(key_word);
         }
         is_found
+    }
+
+    /// [`Self::has_table_key`] of a large table, of two keys with one hash
+    /// or of an element taken out.
+    #[cold]
+    #[inline(never)]
+    fn has_word_apart<const IS_TEXT: bool>(self, key_word: u64) -> bool {
+        self.find_word_place::<IS_TEXT>(key_word).is_ok()
     }
 
     /// [`Self::find_word_place`] of a packed string, in one copy for a

@@ -4232,7 +4232,7 @@ pub unsafe extern "C" fn nphp_read_argument(
     let converted_result = value_rules::refuse_own_argument(
         value_rules::RAND_FUNCTION,
         if is_strict { 2 } else { 0 },
-        |argument_index| argument_views[argument_index],
+        &|argument_index| argument_views[argument_index],
         is_strict,
         &notice_list,
     )

@@ -4797,14 +4797,9 @@ pub enum FunctionFailure<'name> {
     /// A value of the right type that a number function refuses: what it
     /// must be.
     RefusedValue(ArgumentSpot, &'static str),
-    /// `range($start, $end, 0)`: a value that can't be what is said.
-    ForbiddenValue(ArgumentSpot, &'static str),
-    /// A key of `array_key_exists` that is an array.
-    InvalidKeyType(ArgumentSpot),
-    /// `range` of more numbers than an array of PHP's has room for: the
-    /// two ends, the greater one first, and the step.
-    LongRange(i64, i64, u64),
-    LongFloatRange(f64, f64, f64),
+    /// One of a function on arrays alone.
+    #[cfg(not(nphp_lacks_arrays))]
+    ArrayCall(ArrayCallFailure),
     /// `intdiv(PHP_INT_MIN, -1)`.
     WholeOverflow,
     /// `base_convert` of a number too large for a float: the new base.
@@ -4822,6 +4817,58 @@ pub enum FunctionFailure<'name> {
     ExtraNames(&'static str),
     /// An operation on the value failed.
     OperationFailed(OperationFailure),
+}
+
+/// Why a call of one of PHP's functions on arrays fails, but for what other
+/// functions' calls fail for too. The pieces of a compiled program that
+/// have none of these functions are built without it.
+#[cfg(not(nphp_lacks_arrays))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ArrayCallFailure {
+    /// `range($start, $end, 0)`: a value that can't be what is said.
+    ForbiddenValue(ArgumentSpot, &'static str),
+    /// A key of `array_key_exists` that is an array.
+    InvalidKeyType(ArgumentSpot),
+    /// `range` of more numbers than an array of PHP's has room for: the
+    /// two ends, the greater one first, and the step.
+    LongRange(i64, i64, u64),
+    LongFloatRange(f64, f64, f64),
+}
+
+#[cfg(not(nphp_lacks_arrays))]
+impl ArrayCallFailure {
+    fn write_text(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        match self {
+            ArrayCallFailure::ForbiddenValue(argument_spot, rule_text) => {
+                argument_spot.write_start(message_writer)?;
+                write!(message_writer, " cannot {rule_text}")
+            }
+            ArrayCallFailure::InvalidKeyType(argument_spot) => {
+                argument_spot.write_start(message_writer)?;
+                message_writer.write_str(" must be a valid array offset type")
+            }
+            ArrayCallFailure::LongRange(high_number, low_number, step_number) => {
+                let number_count = high_number.wrapping_sub(low_number) as u64 / step_number;
+                write!(
+                    message_writer,
+                    "The supplied range exceeds the maximum array size by {} elements: \
+                     start={low_number}, end={high_number}, step={step_number}. \
+                     Calculated size: {number_count}. Maximum size: {MOST_RANGE_COUNT}.",
+                    number_count - (MOST_RANGE_COUNT - 1),
+                )
+            }
+            ArrayCallFailure::LongFloatRange(high_float, low_float, step_float) => {
+                let number_count = (high_float - low_float) / step_float + 1.0;
+                write!(
+                    message_writer,
+                    "The supplied range exceeds the maximum array size by {:.1} elements: \
+                     start={low_float:.1}, end={high_float:.1}, step={step_float:.1}. \
+                     Max size: {MOST_RANGE_COUNT}",
+                    number_count - MOST_RANGE_COUNT as f64,
+                )
+            }
+        }
+    }
 }
 
 impl FunctionFailure<'_> {
@@ -4842,14 +4889,16 @@ impl FunctionFailure<'_> {
             | FunctionFailure::ArrayCallback(..)
             | FunctionFailure::MissingCallback(..)
             | FunctionFailure::MissingClass(..) => Some(ThrownClass::TypeError),
-            FunctionFailure::WrongType(..) | FunctionFailure::InvalidKeyType(_) => {
+            #[cfg(not(nphp_lacks_arrays))]
+            FunctionFailure::ArrayCall(ArrayCallFailure::InvalidKeyType(_)) => {
                 Some(ThrownClass::TypeError)
             }
-            FunctionFailure::RefusedValue(..)
-            | FunctionFailure::ForbiddenValue(..)
-            | FunctionFailure::LongRange(..)
-            | FunctionFailure::LongFloatRange(..)
-            | FunctionFailure::InfiniteBase(_) => Some(ThrownClass::ValueError),
+            #[cfg(not(nphp_lacks_arrays))]
+            FunctionFailure::ArrayCall(_) => Some(ThrownClass::ValueError),
+            FunctionFailure::WrongType(..) => Some(ThrownClass::TypeError),
+            FunctionFailure::RefusedValue(..) | FunctionFailure::InfiniteBase(_) => {
+                Some(ThrownClass::ValueError)
+            }
             FunctionFailure::WholeOverflow => Some(ThrownClass::ArithmeticError),
             FunctionFailure::WrongCount(..)
             | FunctionFailure::ArgumentMissing(_)
@@ -5081,34 +5130,8 @@ impl FunctionFailure<'_> {
                 argument_spot.write_start(message_writer)?;
                 write!(message_writer, " must {rule_text}")
             }
-            FunctionFailure::ForbiddenValue(argument_spot, rule_text) => {
-                argument_spot.write_start(message_writer)?;
-                write!(message_writer, " cannot {rule_text}")
-            }
-            FunctionFailure::InvalidKeyType(argument_spot) => {
-                argument_spot.write_start(message_writer)?;
-                message_writer.write_str(" must be a valid array offset type")
-            }
-            FunctionFailure::LongRange(high_number, low_number, step_number) => {
-                let number_count = high_number.wrapping_sub(low_number) as u64 / step_number;
-                write!(
-                    message_writer,
-                    "The supplied range exceeds the maximum array size by {} elements: \
-                     start={low_number}, end={high_number}, step={step_number}. \
-                     Calculated size: {number_count}. Maximum size: {MOST_RANGE_COUNT}.",
-                    number_count - (MOST_RANGE_COUNT - 1),
-                )
-            }
-            FunctionFailure::LongFloatRange(high_float, low_float, step_float) => {
-                let number_count = (high_float - low_float) / step_float + 1.0;
-                write!(
-                    message_writer,
-                    "The supplied range exceeds the maximum array size by {:.1} elements: \
-                     start={low_float:.1}, end={high_float:.1}, step={step_float:.1}. \
-                     Max size: {MOST_RANGE_COUNT}",
-                    number_count - MOST_RANGE_COUNT as f64,
-                )
-            }
+            #[cfg(not(nphp_lacks_arrays))]
+            FunctionFailure::ArrayCall(call_failure) => call_failure.write_text(message_writer),
             FunctionFailure::WholeOverflow => {
                 message_writer.write_str("Division of PHP_INT_MIN by -1 is not an integer")
             }
@@ -5599,7 +5622,7 @@ fn find_own_parameter(
 pub fn refuse_own_argument<'value>(
     function_number: i64,
     argument_count: usize,
-    find_argument: impl Fn(usize) -> ValueView<'value>,
+    find_argument: &dyn Fn(usize) -> ValueView<'value>,
     is_strict: bool,
     notice_list: &NoticeList,
 ) -> Result<(), OperationFailure> {
@@ -5991,7 +6014,7 @@ pub fn check_argument_position(
         refuse_own_argument(
             READ_ARGUMENT_FUNCTION,
             1,
-            |_| position_view,
+            &|_| position_view,
             is_strict,
             notice_list,
         )

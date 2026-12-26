@@ -12,6 +12,8 @@ use super::{ScriptValue, ValueOperand, write_known_number};
 use crate::array_blocks::ArrayView;
 #[cfg(not(nphp_runtime))]
 use crate::array_items::call_with_spare;
+#[cfg(not(nphp_runtime))]
+use crate::array_looks::{has_joined_key, is_number_look, look_at_numbers};
 use crate::number_functions::{
     GivenNumber, NumberCall, call_quick_function, find_usual_float, has_usual_form,
 };
@@ -267,12 +269,45 @@ impl NumberRoutine {
     pub(super) fn find_array_call(
         function_number: i64,
         argument_count: u32,
+        operand_items: &[PackedOperand; MOST_OPERANDS],
     ) -> Option<NumberRoutine> {
+        // The tests of a key, with their values where they mostly are.
+        let is_usual = operand_items[..(argument_count as usize).min(MOST_OPERANDS)]
+            .iter()
+            .enumerate()
+            .all(|(argument_index, packed_operand)| {
+                let usual_mark = if takes_constant(function_number, argument_index) {
+                    CONSTANT_MARK
+                } else {
+                    0
+                };
+                packed_operand.0 & (MOVED_MARK | CONSTANT_MARK) == usual_mark
+            });
+        if is_usual {
+            let test_routine = match (function_number, argument_count) {
+                (HAS_KEY_FUNCTION, 2) => test_key_directly::<HAS_KEY_FUNCTION, 2> as CallRoutine,
+                (KEY_EXISTS_FUNCTION, 2) => test_key_directly::<KEY_EXISTS_FUNCTION, 2>,
+                (NAMED_KEY_FUNCTION, 2) => test_key_directly::<NAMED_KEY_FUNCTION, 2>,
+                (JOINED_KEY_LOOK, 3) => test_key_directly::<JOINED_KEY_LOOK, 3>,
+                _ => return NumberRoutine::find_any_call(function_number, argument_count),
+            };
+            return Some(NumberRoutine(test_routine));
+        }
+        NumberRoutine::find_any_call(function_number, argument_count)
+    }
+
+    /// [`Self::find_array_call`] with the values anywhere.
+    #[cfg(not(nphp_runtime))]
+    fn find_any_call(function_number: i64, argument_count: u32) -> Option<NumberRoutine> {
         macro_rules! pick_routine {
             ($($function_name:ident: $count:literal,)*) => {
                 match (function_number, argument_count) {
                     $(($function_name, $count) => {
-                        call_array_directly::<{ $function_name }, $count> as CallRoutine
+                        if const { is_number_look($function_name) } {
+                            look_directly::<{ $function_name }, $count> as CallRoutine
+                        } else {
+                            call_array_directly::<{ $function_name }, $count> as CallRoutine
+                        }
                     })*
                     _ => return None,
                 }
@@ -340,9 +375,108 @@ impl NumberRoutine {
     }
 }
 
+/// Whether [`test_key_directly`] takes a value from the script's own ones:
+/// the text of [`JOINED_KEY_LOOK`].
+#[cfg(not(nphp_runtime))]
+const fn takes_constant(function_number: i64, argument_index: usize) -> bool {
+    function_number == JOINED_KEY_LOOK && argument_index == 0
+}
+
+/// Whether a value has nothing to let go of.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn is_plain_value(script_value: &ScriptValue) -> bool {
+    matches!(
+        script_value,
+        ScriptValue::NoValue
+            | ScriptValue::NullValue
+            | ScriptValue::BooleanValue(_)
+            | ScriptValue::IntegerNumber(_)
+            | ScriptValue::FloatNumber(_)
+    )
+}
+
+/// The routine of a test whether an array has a key, with each value in a
+/// slot but for one [`takes_constant`] names: anything else in
+/// [`call_array_directly`].
+#[cfg(not(nphp_runtime))]
+fn test_key_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &NumberPlace,
+) -> bool {
+    let read_value = |argument_index: usize| {
+        let packed_operand = call_place.operand_items[argument_index];
+        if takes_constant(FUNCTION_NUMBER, argument_index) {
+            constant_values.get(usize::from(packed_operand.0 ^ CONSTANT_MARK))
+        } else {
+            slot_cells.get(usize::from(packed_operand.0))
+        }
+    };
+    let find_key = || {
+        if FUNCTION_NUMBER == JOINED_KEY_LOOK {
+            has_joined_key(read_value(0)?, read_value(1)?, read_value(2)?)
+        } else {
+            read_value(0)?.is_key_of(read_value(1)?.view_array()?)
+        }
+    };
+    if let Some(has_key) = find_key()
+        && let Some(target_cell) = slot_cells.get_mut(usize::from(call_place.target_slot))
+        && is_plain_value(target_cell)
+    {
+        // Nothing to let go of, which the compiler doesn't see.
+        core::mem::forget(core::mem::replace(
+            target_cell,
+            ScriptValue::BooleanValue(has_key),
+        ));
+        return true;
+    }
+    call_array_directly::<FUNCTION_NUMBER, ARGUMENT_COUNT>(slot_cells, constant_values, call_place)
+}
+
+/// The routine of a look at a range: numbers here, with nothing to keep for
+/// a call and nothing to let go of, anything else in
+/// [`call_array_directly`].
+#[cfg(not(nphp_runtime))]
+fn look_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
+    slot_cells: &mut [ScriptValue],
+    constant_values: &[ScriptValue],
+    call_place: &NumberPlace,
+) -> bool {
+    let has_moved = call_place.operand_items[..ARGUMENT_COUNT as usize]
+        .iter()
+        .any(|packed_operand| packed_operand.0 & MOVED_MARK != 0);
+    if !has_moved
+        && let Some(given_number) = look_at_numbers(
+            FUNCTION_NUMBER,
+            ARGUMENT_COUNT,
+            #[inline(always)]
+            |argument_index| {
+                call_place.operand_items[argument_index as usize]
+                    .find_value(slot_cells, constant_values)
+            },
+        )
+        && let Some(target_cell) = slot_cells.get_mut(usize::from(call_place.target_slot))
+        && is_plain_value(target_cell)
+    {
+        // Nothing to let go of, which the compiler doesn't see.
+        core::mem::forget(match given_number {
+            NumberValue::IntegerNumber(whole_number) => {
+                core::mem::replace(target_cell, ScriptValue::IntegerNumber(whole_number))
+            }
+            NumberValue::FloatNumber(float_number) => {
+                core::mem::replace(target_cell, ScriptValue::FloatNumber(float_number))
+            }
+        });
+        return true;
+    }
+    call_array_directly::<FUNCTION_NUMBER, ARGUMENT_COUNT>(slot_cells, constant_values, call_place)
+}
+
 /// The routine of one function on arrays with that many values, each where
 /// it is.
 #[cfg(not(nphp_runtime))]
+#[inline(never)]
 fn call_array_directly<const FUNCTION_NUMBER: i64, const ARGUMENT_COUNT: u32>(
     slot_cells: &mut [ScriptValue],
     constant_values: &[ScriptValue],

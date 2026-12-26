@@ -465,10 +465,41 @@ can call one, by its name or by a name worked out while it runs.
   message. A call that leaves the quick way does so with the
   old array still whole. Nothing is kept from one call to the next, so
   this is no cache and takes no memory.
+- **A result that is only looked into is not made.** In
+  `$keys = array_keys($items); echo $keys[$place], count($keys);` nothing
+  needs the array: the answers are worked out from `$items`. When a script
+  is compiled, `crates/nphp/src/looked_results.rs` finds such variables:
+  each use is an element read or a `count`, `array_sum` and the like, in
+  the same list of statements as the call and after it, with nothing in
+  between that could change the variable or what the call was given. It
+  does so for `array_keys`, `array_values`, `array_column`, `range` and
+  `array_count_values`, for `count(array_keys($items, 5))` with no
+  variable, and for an array written in the script that only
+  `array_first` and the like read. The call then looks at the array once
+  and says whether it can be left out
+  (`crates/nphp/src/array_looks.rs`); when it can't, for a row without the
+  column or any value that takes a warning, or when a look asks for a key
+  that isn't there, the function is called and the array is made as
+  always, with PHP's messages. A result that is kept, given to another
+  function, walked by `foreach` or read in a loop of its own is always
+  made. Nothing is kept from one call to the next.
+- **Whether an array has a key is found with nothing to guess.** Four
+  places of a table's index are looked at together, and no jump depends on
+  what they hold; `<test> ? 1 : 0` is the test as a number. A key that is
+  a text joined with a number (`array_key_exists('k' . $number, $items)`)
+  is looked for with no string made.
 - **In interpreter mode's loop of numbers** these calls have a routine
   each, as those of the functions on numbers do
   (`crates/nphp/src/direct_calls.rs`): the call finds no function while
-  it runs, and lets go of the values worked out for it.
+  it runs, and lets go of the values worked out for it. What comes after
+  the call is often done in the same step: `if (in_array(...)) { $found++;
+  }` is one step, and so are a remainder or two strings compared and then
+  counted, two numbers added one after the other, a product and what is
+  added to it, `'abc'[$place]`, and `$total += (int) $text`. The steps
+  that were joined stay where they were, for a jump to them and for a
+  value the joined step doesn't know: a float, a number past the largest,
+  or an error goes the usual way from there
+  (`join_step_pair` in `crates/nphp/src/number_steps.rs`).
 - **A key of up to 7 bytes is hashed as the word a table keeps for it**
   (`hash_key_word` in `crates/nphp/src/array_blocks.rs`), in one
   multiplication, as a whole number is. So every lookup by a short
@@ -1971,8 +2002,14 @@ the functions that look into an array (epic 21, story 1:
 `array_lookups.php`; `array_lookup_rows.php` for rows, counts and keys of
 many shapes; `array_lookup_targets.php` for results put where another
 array was; `array_remakes.php` for arrays written with keys over the ones
-their variables held; and `array_lookup_calls.php` with arrays made at
-random once),
+their variables held; `array_lookup_calls.php` with arrays made at
+random once; `array_lookup_references.php` for arrays that hold
+references; `array_looked_results.php` for results that are only looked
+into, and those that have to be made after all; `array_key_tests.php` for
+joined keys and for tables with an element taken out;
+`array_index_numbers.php` for ranges from `-0.0` and columns whose index
+is a float or a boolean; and `array_joined_steps.php` for the steps that
+join a call with what comes after it),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must
 print the same bytes, on the output and on the error output, PHP's
@@ -2167,7 +2204,9 @@ crates/nphp/               the nphp program
                            to convert; item_scans.rs: loops over the
                            places of an array; array_fillers.rs and
                            row_keys.rs, parts of array_blocks.rs: arrays
-                           made at once, and rows with the same key)
+                           made at once, and rows with the same key;
+                           looked_results.rs and array_looks.rs: results
+                           that are only looked into, which are not made)
   src/float_functions.rs   both modes: exp, log, fmod and others, as the
                            C library works them out
   tests/                   tests that run the built program;

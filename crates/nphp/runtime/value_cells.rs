@@ -708,7 +708,10 @@ pub fn find_call_kind(function_failure: crate::value_rules::FunctionFailure<'_>)
     }
 }
 
-/// Writes a failure's message at MESSAGE_ADDRESS; gives its length.
+/// Writes a failure's message at MESSAGE_ADDRESS; gives its length. One
+/// copy for all the callers: it is only written when something fails.
+#[cold]
+#[inline(never)]
 pub fn write_failure(operation_failure: OperationFailure) -> u64 {
     let stop_kind = if operation_failure.is_fatal() {
         FATAL_KIND

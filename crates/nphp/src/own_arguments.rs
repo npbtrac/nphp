@@ -77,6 +77,7 @@ pub struct ArgumentReader<'call, ReadArgument> {
 }
 
 impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, ReadArgument> {
+    #[cfg_attr(nphp_borrows_lists, inline(never))]
     pub fn find_spot(&self, argument_index: u32) -> ArgumentSpot {
         ArgumentSpot {
             function_name: self.own_function.function_name,
@@ -227,7 +228,8 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
     }
 
     /// A value for a parameter of type `array`.
-    #[inline(always)]
+    #[cfg_attr(nphp_borrows_lists, inline(never))]
+    #[cfg_attr(not(nphp_borrows_lists), inline(always))]
     pub fn find_array(
         &self,
         argument_index: u32,

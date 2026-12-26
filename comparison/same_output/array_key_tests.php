@@ -50,4 +50,4 @@ function test_shared($n, $s) {
   unset($a[1]); $k = 1 + $n; echo array_key_exists($k, $a) ? 'yes' : 'no', array_key_exists($s . $k, $a) ? 'yes' : 'no', "\n";
   $b = ['k1' => 1, 'k2' => 2]; $q = &$b['k1']; foreach (['k1','k2','k3'] as $k) echo array_key_exists($k, $b) ? 1 : 0; echo "\n";
 }
-test_shared(0, 'k'); f(0, '');
+test_shared(0, 'k'); test_shared(0, '');

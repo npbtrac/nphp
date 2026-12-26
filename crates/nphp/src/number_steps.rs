@@ -145,6 +145,83 @@ enum NumberStep {
         call_place: NumberPlace,
         next_index: u32,
     },
+    /// A [`NumberStep::CallDirect`], then the [`NumberStep::JumpPresent`]
+    /// after it on what it gave (`<call> ?? <other>`): on at `next_index`
+    /// with a value, and at the jump with none.
+    #[cfg(not(nphp_runtime))]
+    CallThenJump {
+        number_routine: NumberRoutine,
+        call_place: NumberPlace,
+        next_index: u32,
+    },
+    /// The same, or a [`NumberStep::CallDirect`] alone, then the
+    /// [`NumberStep::CastThenAdd`] at `next_index` of what it gave. On at
+    /// the step after the call for a value that isn't counted here.
+    #[cfg(not(nphp_runtime))]
+    CallThenCount {
+        number_routine: NumberRoutine,
+        call_place: NumberPlace,
+        next_index: u32,
+    },
+    /// A [`NumberStep::CompareNumberInto`], then the
+    /// [`NumberStep::CastThenAdd`] after it of what it gave.
+    #[cfg(not(nphp_runtime))]
+    CompareNumberThenCount {
+        true_mask: u8,
+        target_slot: u16,
+        left_slot: u16,
+        right_number: i64,
+    },
+    /// A [`NumberStep::ModuloNumber`], then the
+    /// [`NumberStep::CompareNumberThenCount`] after it of what it gave.
+    #[cfg(not(nphp_runtime))]
+    ModuloThenCount {
+        target_slot: u16,
+        left_slot: u16,
+        divisor_number: u32,
+        divisor_magic: u64,
+    },
+    /// The same of a [`NumberStep::CompareInto`].
+    #[cfg(not(nphp_runtime))]
+    CompareThenCount {
+        true_mask: u8,
+        target_slot: u16,
+        left_slot: u16,
+        right_slot: u16,
+    },
+    /// Two [`NumberStep::AddNumber`], the second one's to what the first
+    /// one gave.
+    #[cfg(not(nphp_runtime))]
+    AddNumberTwice {
+        first_target: u16,
+        left_slot: u16,
+        second_target: u16,
+        first_number: i32,
+        second_number: i32,
+    },
+    /// The same after a [`NumberStep::MultiplyNumber`].
+    #[cfg(not(nphp_runtime))]
+    MultiplyThenAddNumber {
+        first_target: u16,
+        left_slot: u16,
+        second_target: u16,
+        first_number: i32,
+        second_number: i32,
+    },
+    /// `target = '<text>'[$key]`.
+    #[cfg(not(nphp_runtime))]
+    ReadConstantByte {
+        target_slot: u16,
+        key_slot: u16,
+        constant_index: u32,
+    },
+    /// `target = (int) $source; $sum += target;`
+    #[cfg(not(nphp_runtime))]
+    CastThenAdd {
+        target_slot: u16,
+        source_slot: u16,
+        sum_slot: u16,
+    },
     /// Two [`NumberStep::MultiplyNumber`] by small numbers, and on after
     /// them.
     MultiplyTwice {
@@ -1546,22 +1623,26 @@ fn find_direct_call(
                 call_bits,
                 argument_items,
             } => {
-                let number_routine = NumberRoutine::find_array_call(
-                    find_array_number(function_place),
-                    argument_count.into(),
-                )?;
                 let mut operand_items = [PackedOperand::default(); MOST_OPERANDS];
                 for argument_index in 0..usize::from(argument_count) {
                     let argument_operand = argument_items.get(argument_index)?.find_operand()?;
                     let packed_operand = PackedOperand::pack_operand(argument_operand)?;
+                    // A number needs no letting go of.
                     let is_moved = call_bits >> argument_index & 1 != 0
-                        && packed_operand.find_slot().is_some();
+                        && packed_operand.find_slot().is_some_and(|moved_slot| {
+                            !holds_number(&step_items[..step_index], moved_slot)
+                        });
                     *operand_items.get_mut(argument_index)? = if is_moved {
                         packed_operand.mark_moved()
                     } else {
                         packed_operand
                     };
                 }
+                let number_routine = NumberRoutine::find_array_call(
+                    find_array_number(function_place),
+                    argument_count.into(),
+                    &operand_items,
+                )?;
                 return Some(NumberStep::CallDirect {
                     number_routine,
                     call_place: NumberPlace {
@@ -1610,6 +1691,24 @@ fn find_direct_call(
         },
         next_index: next_index.wrapping_add(copied_count + 1),
     })
+}
+
+/// Whether one of the last few steps gives a slot a number, and none after
+/// it writes the slot.
+#[cfg(not(nphp_runtime))]
+fn holds_number(earlier_steps: &[RunInstruction], number_slot: u16) -> bool {
+    let number_slot = u32::from(number_slot);
+    earlier_steps
+        .iter()
+        .rev()
+        .take(MOST_OPERANDS)
+        .map_while(|run_instruction| match *run_instruction {
+            RunInstruction::AddConstant { target_slot, .. }
+            | RunInstruction::ArithmeticConstant { target_slot, .. }
+            | RunInstruction::ModuloNumber { target_slot, .. } => Some(target_slot),
+            _ => None,
+        })
+        .any(|target_slot| target_slot == number_slot)
 }
 
 /// The most places [`NumberStep::RefillArray`] has a bit for.
@@ -2086,6 +2185,22 @@ fn find_number_step(
                     cast_kind: CastKind::IntegerNumber,
                     target_slot,
                     source_slot,
+                });
+            }
+            #[cfg(not(nphp_runtime))]
+            if let Some(RunInstruction::ItemStep(CodeInstruction::ReadOffset {
+                target_slot,
+                container_operand: ValueOperand::ConstantItem(constant_index),
+                key_operand: ValueOperand::SlotValue(key_slot),
+                read_kind: OffsetReadKind::PlainRead,
+                ..
+            })) = step_items.get(step_index)
+                && let Some([target_slot, key_slot]) = find_slots([*target_slot, *key_slot])
+            {
+                return Some(NumberStep::ReadConstantByte {
+                    target_slot,
+                    key_slot,
+                    constant_index: *constant_index,
                 });
             }
             match step_items.get(step_index) {
@@ -3333,7 +3448,8 @@ fn is_wide_step(number_step: &NumberStep) -> bool {
     | NumberStep::TurnPlainWalk { .. }
     | NumberStep::ChangeShared { .. }
     | NumberStep::ReadShared { .. }
-    | NumberStep::WriteShared { .. } = number_step
+    | NumberStep::WriteShared { .. }
+    | NumberStep::ReadConstantByte { .. } = number_step
     {
         return true;
     }
@@ -3755,6 +3871,7 @@ fn skip_jumps(number_steps: &mut [NumberStep], step_index: usize, constant_value
     match &mut joined_step {
         NumberStep::CopyNumber { next_index, .. }
         | NumberStep::CopySlot { next_index, .. }
+        | NumberStep::CallDirect { next_index, .. }
         | NumberStep::StartWalk { next_index, .. } => {
             *next_index = follow_jumps(*next_index, false);
         }
@@ -4170,6 +4287,41 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             right_number,
         })
     };
+    // `target = (int) $source; $sum += target;` at an index: the target and
+    // the sum.
+    #[cfg(not(nphp_runtime))]
+    let find_count = |cast_index: usize, counted_slot: u16| match *number_steps.get(cast_index)? {
+        NumberStep::CastToWhole {
+            target_slot,
+            source_slot,
+        } if source_slot == counted_slot && target_slot != counted_slot => {
+            find_addition(cast_index + 1, target_slot)
+                .filter(|(sum_slot, left_slot)| {
+                    sum_slot == left_slot && ![target_slot, counted_slot].contains(sum_slot)
+                })
+                .map(|(sum_slot, _)| (target_slot, sum_slot))
+        }
+        _ => None,
+    };
+    // A small number added next to what the step gives, when no other step
+    // is better joined with the addition: its target, and both numbers.
+    #[cfg(not(nphp_runtime))]
+    let find_added_number = |first_target: u16, first_number: i64| match number_steps
+        .get(next_index)?
+    {
+        &NumberStep::AddNumber {
+            target_slot,
+            left_slot,
+            right_number,
+        } if left_slot == first_target && find_addition(next_index + 1, target_slot).is_none() => {
+            Some((
+                target_slot,
+                i32::try_from(first_number).ok()?,
+                i32::try_from(right_number).ok()?,
+            ))
+        }
+        _ => None,
+    };
     // Where a jump further on goes.
     let find_jump = |jump_index: usize| match *number_steps.get(jump_index)? {
         NumberStep::GoTo { next_index } if next_index as usize > jump_index => Some(next_index),
@@ -4263,12 +4415,94 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         }
     };
     Some(match number_steps[step_index] {
+        #[cfg(not(nphp_runtime))]
+        NumberStep::CompareInto {
+            true_mask,
+            target_slot,
+            left_slot,
+            right_slot,
+        } => {
+            find_count(next_index, target_slot)?;
+            NumberStep::CompareThenCount {
+                true_mask,
+                target_slot,
+                left_slot,
+                right_slot,
+            }
+        }
+        #[cfg(not(nphp_runtime))]
+        NumberStep::ModuloNumber {
+            target_slot,
+            left_slot,
+            divisor_number,
+            divisor_magic,
+        } if let Some(&NumberStep::CompareNumberInto {
+            target_slot: truth_slot,
+            left_slot: compared_slot,
+            ..
+        }) = number_steps.get(next_index)
+            && compared_slot == target_slot
+            && find_count(next_index + 1, truth_slot).is_some() =>
+        {
+            NumberStep::ModuloThenCount {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+            }
+        }
+        #[cfg(not(nphp_runtime))]
+        NumberStep::CastToWhole { source_slot, .. } => {
+            let (target_slot, sum_slot) = find_count(step_index, source_slot)?;
+            NumberStep::CastThenAdd {
+                target_slot,
+                source_slot,
+                sum_slot,
+            }
+        }
         NumberStep::CallDirect {
             number_routine,
             call_place,
             next_index: after_index,
         } => {
             let target_slot = call_place.target_slot;
+            #[cfg(not(nphp_runtime))]
+            match number_steps.get(next_index) {
+                Some(NumberStep::CastToWhole { .. } | NumberStep::GoTo { .. })
+                    if find_count(after_index as usize, target_slot).is_some() =>
+                {
+                    return Some(NumberStep::CallThenCount {
+                        number_routine,
+                        call_place,
+                        next_index: after_index,
+                    });
+                }
+                Some(&NumberStep::JumpPresent {
+                    checked_slot,
+                    present_index,
+                    ..
+                }) if after_index as usize == next_index
+                    && checked_slot == target_slot
+                    && present_index > after_index =>
+                {
+                    return Some(
+                        if find_count(present_index as usize, target_slot).is_some() {
+                            NumberStep::CallThenCount {
+                                number_routine,
+                                call_place,
+                                next_index: present_index,
+                            }
+                        } else {
+                            NumberStep::CallThenJump {
+                                number_routine,
+                                call_place,
+                                next_index: present_index,
+                            }
+                        },
+                    );
+                }
+                _ => {}
+            }
             if let Some((sum_slot, left_slot)) = find_addition(after_index as usize, target_slot) {
                 (sum_slot == left_slot).then_some(())?;
                 NumberStep::CallThenAdd {
@@ -4752,6 +4986,18 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                     right_number,
                 }
             } else {
+                #[cfg(not(nphp_runtime))]
+                if let Some((second_target, first_number, second_number)) =
+                    find_added_number(target_slot, right_number)
+                {
+                    return Some(NumberStep::AddNumberTwice {
+                        first_target: target_slot,
+                        left_slot,
+                        second_target,
+                        first_number,
+                        second_number,
+                    });
+                }
                 (target_slot == left_slot).then_some(())?;
                 find_step_jump(next_index, target_slot, right_number)?
             }
@@ -4767,6 +5013,18 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
                 right_number,
             ) {
                 return Some(checked_step);
+            }
+            #[cfg(not(nphp_runtime))]
+            if let Some((second_target, first_number, second_number)) =
+                find_added_number(target_slot, right_number)
+            {
+                return Some(NumberStep::MultiplyThenAddNumber {
+                    first_target: target_slot,
+                    left_slot,
+                    second_target,
+                    first_number,
+                    second_number,
+                });
             }
             if let Some(&NumberStep::MultiplyNumber {
                 target_slot: second_target,
@@ -4820,6 +5078,15 @@ fn join_step_pair(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
             left_slot,
             right_number,
         } => {
+            #[cfg(not(nphp_runtime))]
+            if find_count(next_index, target_slot).is_some() {
+                return Some(NumberStep::CompareNumberThenCount {
+                    true_mask,
+                    target_slot,
+                    left_slot,
+                    right_number,
+                });
+            }
             if let Some((second_target, second_left)) = find_addition(next_index, target_slot) {
                 NumberStep::CompareThenAdd {
                     true_mask,
@@ -5561,6 +5828,8 @@ fn starts_with_numbers(
             | NumberStep::AddTwiceTo { .. }
             | NumberStep::CopyTwoSlots { .. } => step_index + 2,
             NumberStep::AddChain { slot_count, .. } => step_index + slot_count as usize - 1,
+            #[cfg(not(nphp_runtime))]
+            NumberStep::ReadConstantByte { .. } => step_index + 1,
             NumberStep::RunItem
             | NumberStep::AppendSlot { .. }
             | NumberStep::ReadPathItem { .. }
@@ -7304,6 +7573,32 @@ fn turn_number_steps<const IS_WIDE: bool>(
             }};
         }
         /// Two joined steps whose first is on two variables.
+        /// The [`NumberStep::CastThenAdd`] that `step_index` is at, of a
+        /// whole number: past it, or on at its addition when the sum is no
+        /// whole number, or gets too large.
+        #[cfg(not(nphp_runtime))]
+        macro_rules! count_number {
+            ($counted_number:expr) => {{
+                let counted_number: i64 = $counted_number;
+                if let Some(&NumberStep::CastThenAdd {
+                    target_slot,
+                    sum_slot,
+                    ..
+                }) = number_steps.get(step_index)
+                {
+                    write_whole!(target_slot, counted_number);
+                    step_index += 1;
+                    if let Some(ScriptValue::IntegerNumber(sum_number)) =
+                        slot_cells.get_mut(usize::from(sum_slot))
+                        && let Some(new_number) = sum_number.checked_add(counted_number)
+                    {
+                        *sum_number = new_number;
+                        step_index += 1;
+                    }
+                }
+                go_on!();
+            }};
+        }
         macro_rules! compute_then_add {
             ($operator:ident, $slots:expr, $second:expr, $compute:expr, $sign:tt) => {{
                 let slot_items: [u16; 3] = $slots;
@@ -7865,6 +8160,206 @@ fn turn_number_steps<const IS_WIDE: bool>(
                 }
                 go_on!();
             }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CallThenJump {
+                number_routine,
+                ref call_place,
+                next_index,
+            } if IS_WIDE => {
+                if !number_routine.run_call(slot_cells, aside_source.constant_values, call_place)
+                    && !call_aside(slot_cells, aside_source, step_index)
+                {
+                    break 'step_loop;
+                }
+                let is_missing = matches!(
+                    slot_cells.get(usize::from(call_place.target_slot)),
+                    None | Some(ScriptValue::NoValue | ScriptValue::NullValue)
+                );
+                step_index = if is_missing {
+                    step_index + 1
+                } else {
+                    next_index as usize
+                };
+                go_on!();
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CallThenCount {
+                number_routine,
+                ref call_place,
+                next_index,
+            } if IS_WIDE => {
+                if !number_routine.run_call(slot_cells, aside_source.constant_values, call_place)
+                    && !call_aside(slot_cells, aside_source, step_index)
+                {
+                    break 'step_loop;
+                }
+                let given_number = match slot_cells.get(usize::from(call_place.target_slot)) {
+                    Some(&ScriptValue::BooleanValue(is_true)) => i64::from(is_true),
+                    Some(&ScriptValue::IntegerNumber(given_number)) => given_number,
+                    _ => {
+                        step_index += 1;
+                        go_on!();
+                    }
+                };
+                step_index = next_index as usize;
+                count_number!(given_number);
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::AddNumberTwice {
+                first_target,
+                left_slot,
+                second_target,
+                first_number,
+                second_number,
+            } if IS_WIDE => {
+                if let Some(&ScriptValue::IntegerNumber(left_number)) =
+                    slot_cells.get(usize::from(left_slot))
+                    && let Some(first_sum) = left_number.checked_add(i64::from(first_number))
+                {
+                    write_whole!(first_target, first_sum);
+                    if let Some(second_sum) = first_sum.checked_add(i64::from(second_number)) {
+                        write_whole!(second_target, second_sum);
+                        step_index += 1;
+                    }
+                } else {
+                    // The first one alone, of a float or to one.
+                    unwrap_number!(compute_aside(
+                        slot_cells,
+                        ArithmeticOperator::AddOperator,
+                        u32::from(first_target),
+                        [Ok(u32::from(left_slot)), Err(i64::from(first_number))]
+                    ));
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::MultiplyThenAddNumber {
+                first_target,
+                left_slot,
+                second_target,
+                first_number,
+                second_number,
+            } if IS_WIDE => {
+                if let Some(&ScriptValue::IntegerNumber(left_number)) =
+                    slot_cells.get(usize::from(left_slot))
+                    && let Some(first_product) = left_number.checked_mul(i64::from(first_number))
+                {
+                    write_whole!(first_target, first_product);
+                    if let Some(second_sum) = first_product.checked_add(i64::from(second_number)) {
+                        write_whole!(second_target, second_sum);
+                        step_index += 1;
+                    }
+                } else {
+                    // The first one alone, of a float or to one.
+                    unwrap_number!(compute_aside(
+                        slot_cells,
+                        ArithmeticOperator::MultiplyOperator,
+                        u32::from(first_target),
+                        [Ok(u32::from(left_slot)), Err(i64::from(first_number))]
+                    ));
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::ReadConstantByte {
+                target_slot,
+                key_slot,
+                constant_index,
+            } if IS_WIDE => {
+                if let Some(ScriptValue::TextString(constant_text)) =
+                    aside_source.constant_values.get(constant_index as usize)
+                    && let Some(&ScriptValue::IntegerNumber(key_number)) =
+                        slot_cells.get(usize::from(key_slot))
+                    && let Some(&text_byte) = constant_text.find_bytes().get(key_number as usize)
+                    && let Some(byte_text) = ScriptValue::create_character(text_byte)
+                    && let Some(target_cell) = slot_cells.get_mut(usize::from(target_slot))
+                {
+                    replace_value(target_cell, byte_text);
+                } else {
+                    run_item!()
+                }
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CompareNumberThenCount {
+                true_mask,
+                target_slot,
+                left_slot,
+                right_number,
+            } if IS_WIDE => {
+                let left_number = read_whole!(left_slot);
+                let is_true = is_jump_taken(true_mask, left_number, right_number);
+                write_truth!(target_slot, is_true);
+                step_index += 1;
+                count_number!(i64::from(is_true));
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::ModuloThenCount {
+                target_slot,
+                left_slot,
+                divisor_number,
+                divisor_magic,
+            } if IS_WIDE => {
+                let left_number = read_whole!(left_slot);
+                let left_over =
+                    unwrap_number!(take_remainder(left_number, divisor_number, divisor_magic));
+                write_whole!(target_slot, left_over);
+                step_index += 1;
+                if let Some(&NumberStep::CompareNumberThenCount {
+                    true_mask,
+                    target_slot: truth_slot,
+                    right_number,
+                    ..
+                }) = number_steps.get(step_index)
+                {
+                    let is_true = is_jump_taken(true_mask, left_over, right_number);
+                    write_truth!(truth_slot, is_true);
+                    step_index += 1;
+                    count_number!(i64::from(is_true));
+                }
+                go_on!();
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CompareThenCount {
+                true_mask,
+                target_slot,
+                left_slot,
+                right_slot,
+            } if IS_WIDE => {
+                let is_true = if let Some(&ScriptValue::IntegerNumber(left_number)) =
+                    slot_cells.get(usize::from(left_slot))
+                    && let Some(&ScriptValue::IntegerNumber(right_number)) =
+                        slot_cells.get(usize::from(right_slot))
+                {
+                    is_jump_taken(true_mask, left_number, right_number)
+                } else if let Some(ScriptValue::TextString(left_text)) =
+                    slot_cells.get(usize::from(left_slot))
+                    && let Some(ScriptValue::TextString(right_text)) =
+                        slot_cells.get(usize::from(right_slot))
+                    && left_text.is_same_block(right_text)
+                {
+                    // Of one string with itself: equal.
+                    is_jump_taken(true_mask, 0, 0)
+                } else {
+                    compare_aside!()
+                };
+                write_truth!(target_slot, is_true);
+                step_index += 1;
+                count_number!(i64::from(is_true));
+            }
+            #[cfg(not(nphp_runtime))]
+            NumberStep::CastThenAdd {
+                target_slot,
+                source_slot,
+                ..
+            } if IS_WIDE => match slot_cells.get(usize::from(source_slot)) {
+                Some(&ScriptValue::IntegerNumber(source_number)) => count_number!(source_number),
+                Some(&ScriptValue::BooleanValue(is_true)) => count_number!(i64::from(is_true)),
+                // Then on at the addition.
+                _ => unwrap_number!(cast_slot_value(
+                    slot_cells,
+                    CastKind::IntegerNumber,
+                    target_slot,
+                    source_slot
+                )),
+            },
             NumberStep::CallThenTest {
                 number_routine,
                 ref call_place,

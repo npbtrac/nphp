@@ -11,7 +11,7 @@
 use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, ListFiller};
 use crate::array_items::{ItemValue, create_text_key};
 use crate::own_arguments::{ArgumentReader, OwnFunction};
-use crate::php_messages::{NoticeList, ValueNotice};
+use crate::php_messages::{ArrayNotice, NoticeList, ValueNotice};
 use crate::random_source::RandomSource;
 use crate::seeded_source::{is_seeded, pick_within, use_seeded};
 use crate::value_rules::*;
@@ -183,12 +183,14 @@ fn run_array_function<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
                     ArrayKey::TextKey(b"")
                 }
                 ValueView::ArrayItems(_) if !is_unshown_call(function_number) => {
-                    return Err(FunctionFailure::InvalidKeyType(reader.find_spot(0)));
+                    return Err(FunctionFailure::ArrayCall(
+                        ArrayCallFailure::InvalidKeyType(reader.find_spot(0)),
+                    ));
                 }
                 key_view => find_array_key(key_view, KeyUse::PlainKey, reader.notice_list)
                     .map_err(FunctionFailure::OperationFailed)?,
             };
-            ItemValue::create_boolean(array_view.find_key_place(array_key).is_some())
+            ItemValue::create_boolean(find_place(array_view, array_key).is_some())
         }
         LIST_KEYS_FUNCTION => {
             let array_view = reader.find_array(0)?;
@@ -232,8 +234,89 @@ fn fail_memory() -> FunctionFailure<'static> {
     FunctionFailure::OperationFailed(crate::script_memory::find_text_failure())
 }
 
-/// The key at a place that has an element, as a value.
+/// The place of a key. (This and those after it are what several
+/// functions need: in one copy in the piece for `eval`, which has all the
+/// functions in few bytes, and with no call anywhere else.)
+#[cfg_attr(nphp_borrows_lists, inline(never))]
+#[cfg_attr(not(nphp_borrows_lists), inline(always))]
+fn find_place(array_view: ArrayView<'_>, array_key: ArrayKey<'_>) -> Option<usize> {
+    array_view.find_key_place(array_key)
+}
+
+/// The element of a key; the value of a reference.
 #[inline(always)]
+fn find_element<'array>(
+    array_view: ArrayView<'array>,
+    array_key: ArrayKey<'_>,
+) -> Option<&'array ItemValue> {
+    find_place(array_view, array_key)
+        .map(|place_index| array_view.read_place_items()[place_index].see_through())
+}
+
+/// Whether a place has an element.
+#[cfg_attr(nphp_borrows_lists, inline(never))]
+#[cfg_attr(not(nphp_borrows_lists), inline(always))]
+fn has_element(array_view: ArrayView<'_>, place_index: usize) -> bool {
+    array_view.find_place_value(place_index).is_some()
+}
+
+/// Gives a table of this file's own an element.
+#[cfg_attr(nphp_borrows_lists, inline(never))]
+#[cfg_attr(not(nphp_borrows_lists), inline(always))]
+fn set_element(
+    array_table: &mut ArrayValue,
+    array_key: ArrayKey<'_>,
+    item_value: ItemValue,
+) -> Result<(), FunctionFailure<'static>> {
+    let create_text = || match array_key {
+        ArrayKey::TextKey(key_bytes) => create_text_key(key_bytes),
+        ArrayKey::WholeNumber(_) => None,
+    };
+    array_table
+        .set_item(array_key, create_text, item_value)
+        .map(|_| ())
+        .map_err(|_| fail_memory())
+}
+
+/// [`ArrayValue::fill_list`].
+#[inline(always)]
+fn fill_list(
+    room_count: usize,
+    mut give_value: impl FnMut() -> Option<ItemValue>,
+) -> Option<ArrayValue> {
+    if cfg!(nphp_borrows_lists) {
+        fill_list_once(room_count, &mut give_value)
+    } else {
+        ArrayValue::fill_list(room_count, give_value)
+    }
+}
+
+/// [`fill_list`], in one copy for every function.
+#[inline(never)]
+fn fill_list_once(
+    room_count: usize,
+    give_value: &mut dyn FnMut() -> Option<ItemValue>,
+) -> Option<ArrayValue> {
+    ArrayValue::fill_list(room_count, give_value)
+}
+
+/// [`ArrayValue::create_list`].
+#[inline(always)]
+fn create_list(
+    value_count: usize,
+    mut give_value: impl FnMut(usize) -> ItemValue,
+) -> Option<ArrayValue> {
+    if cfg!(nphp_borrows_lists) {
+        let mut value_places = 0..value_count;
+        fill_list(value_count, || value_places.next().map(&mut give_value))
+    } else {
+        ArrayValue::create_list(value_count, give_value)
+    }
+}
+
+/// The key at a place that has an element, as a value.
+#[cfg_attr(nphp_borrows_lists, inline(never))]
+#[cfg_attr(not(nphp_borrows_lists), inline(always))]
 fn create_key_item(array_view: ArrayView<'_>, place_index: usize) -> GivenItem {
     if let ArrayKey::WholeNumber(key_number) = array_view.find_place_key(place_index) {
         return Ok(create_whole(key_number));
@@ -263,7 +346,8 @@ fn find_value_place(
 }
 
 /// [`find_value_place`] from a place on.
-#[inline(always)]
+#[cfg_attr(nphp_borrows_lists, inline(never))]
+#[cfg_attr(not(nphp_borrows_lists), inline(always))]
 pub fn find_next_match(
     place_items: &[ItemValue],
     needle_view: ValueView<'_>,
@@ -311,7 +395,8 @@ fn is_same_other(item_value: &ItemValue, needle_view: ValueView<'_>, is_exact: b
 }
 
 /// The place of the first element, or of the last one.
-#[inline(always)]
+#[cfg_attr(nphp_borrows_lists, inline(never))]
+#[cfg_attr(not(nphp_borrows_lists), inline(always))]
 fn find_end_place(array_view: ArrayView<'_>, is_first: bool) -> Option<usize> {
     let place_items = array_view.read_place_items();
     if is_first {
@@ -333,7 +418,7 @@ pub fn has_list_keys(array_view: ArrayView<'_>) -> bool {
     }
     let mut next_key = 0;
     (0..array_view.count_places())
-        .filter(|&place_index| array_view.find_place_value(place_index).is_some())
+        .filter(|&place_index| has_element(array_view, place_index))
         .all(|place_index| {
             let is_next = array_view.find_place_key(place_index) == ArrayKey::WholeNumber(next_key);
             next_key += 1;
@@ -421,7 +506,7 @@ fn collect_places(
 ) -> GivenItem {
     let mut place_items = array_view.read_place_items().iter().enumerate();
     let mut list_failure = None;
-    let value_list = ArrayValue::fill_list(room_count, || {
+    let value_list = fill_list(room_count, || {
         for (place_index, item_value) in place_items.by_ref() {
             if item_value.is_unset() {
                 continue;
@@ -459,25 +544,21 @@ fn count_values<ReadArgument>(
             ValueView::IntegerNumber(key_number) => ArrayKey::WholeNumber(key_number),
             ValueView::TextBytes(key_bytes) => find_text_key(key_bytes),
             _ => {
-                reader.notice_list.add_notice(ValueNotice::UncountedValue);
+                reader
+                    .notice_list
+                    .add_notice(ValueNotice::ArrayCall(ArrayNotice::UncountedValue));
                 give_notices(reader.notice_list);
                 continue;
             }
         };
-        if let Some(place_index) = count_table.find_view().find_key_place(array_key) {
+        if let Some(place_index) = find_place(count_table.find_view(), array_key) {
             // The table is this function's own.
             let counted_item = count_table.find_place_mut(place_index);
             let value_count = counted_item.view_integer().unwrap_or(0);
             *counted_item = create_whole(value_count + 1);
             continue;
         }
-        let create_text = || match array_key {
-            ArrayKey::TextKey(key_bytes) => create_text_key(key_bytes),
-            ArrayKey::WholeNumber(_) => None,
-        };
-        count_table
-            .set_item(array_key, create_text, create_whole(1))
-            .map_err(|_| fail_memory())?;
+        set_element(&mut count_table, array_key, create_whole(1))?;
     }
     Ok(ItemValue::create_array(count_table))
 }
@@ -572,10 +653,10 @@ fn join_other_numbers(
                 {
                     number_total = next_total;
                 }
-                notice_list.add_notice(ValueNotice::RefusedTotal(
+                notice_list.add_notice(ValueNotice::ArrayCall(ArrayNotice::RefusedTotal(
                     is_product,
                     find_type_name(item_view),
-                ));
+                )));
             }
         }
         if notice_list.has_notices() {
@@ -624,14 +705,14 @@ fn collect_column<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
     // A row's value: the row itself with no column.
     let find_value = |row_value: &'value ItemValue| match (column_key, row_value.view_value()) {
         (None, _) => Some(row_value.see_through()),
-        (Some(column_key), ValueView::ArrayItems(row_view)) => row_view.find_item(column_key),
+        (Some(column_key), ValueView::ArrayItems(row_view)) => find_element(row_view, column_key),
         _ => None,
     };
     let element_count = array_view.count_elements();
     let row_items = array_view.read_place_items();
     let Some(index_key) = index_key else {
         let mut row_items = row_items.iter();
-        return ArrayValue::fill_list(element_count, || {
+        return fill_list(element_count, || {
             row_items
                 .by_ref()
                 .filter(|row_value| !row_value.is_unset())
@@ -647,7 +728,7 @@ fn collect_column<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
             continue;
         };
         let key_item = match row_value.view_value() {
-            ValueView::ArrayItems(row_view) => row_view.find_item(index_key),
+            ValueView::ArrayItems(row_view) => find_element(row_view, index_key),
             _ => None,
         };
         let Some(key_item) = key_item else {
@@ -664,20 +745,15 @@ fn collect_column<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
         if reader.notice_list.has_notices() {
             give_notices(reader.notice_list);
         }
-        let create_text = || match array_key {
-            ArrayKey::TextKey(key_bytes) => create_text_key(key_bytes),
-            ArrayKey::WholeNumber(_) => None,
-        };
-        column_table
-            .set_item(array_key, create_text, column_value.clone())
-            .map_err(|_| fail_memory())?;
+        set_element(&mut column_table, array_key, column_value.clone())?;
     }
     Ok(ItemValue::create_array(column_table))
 }
 
 /// A number from 0 to `last_number`, as PHP picks one for its own
 /// functions: the seed's, when the script gave one.
-#[inline(always)]
+#[cfg_attr(nphp_borrows_lists, inline(never))]
+#[cfg_attr(not(nphp_borrows_lists), inline(always))]
 pub fn pick_index(random_source: &mut RandomSource, last_number: usize) -> usize {
     if is_seeded()
         && let Some(picked_index) = use_seeded(|seeded_source| {
@@ -711,7 +787,7 @@ fn pick_keys<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
             // Too many empty places to try some until one has an element.
             let picked_index = pick_index(random_source, element_count - 1);
             let found_place = (0..place_count)
-                .filter(|&place_index| array_view.find_place_value(place_index).is_some())
+                .filter(|&place_index| has_element(array_view, place_index))
                 .nth(picked_index);
             if let Some(found_place) = found_place {
                 return create_key_item(array_view, found_place);
@@ -719,7 +795,7 @@ fn pick_keys<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
         }
         loop {
             let place_index = pick_index(random_source, place_count - 1);
-            if array_view.find_place_value(place_index).is_some() {
+            if has_element(array_view, place_index) {
                 return create_key_item(array_view, place_index);
             }
         }
@@ -755,7 +831,7 @@ pub fn pick_places(
     let mut few_words = [0_u64; PLACE_WORD_COUNT];
     let has_list = word_count > PLACE_WORD_COUNT;
     let mut word_list = if has_list {
-        ArrayValue::create_list(word_count, |_| create_whole(0)).ok_or_else(fail_memory)?
+        create_list(word_count, |_| create_whole(0)).ok_or_else(fail_memory)?
     } else {
         ArrayValue::create_empty()
     };
@@ -792,7 +868,7 @@ pub fn pick_places(
         // The bits that are set, and no element between them.
         let (mut word_index, mut kept_word) = (0, read_kept(0));
         let mut key_failure = None;
-        let key_list = ArrayValue::fill_list(wanted_count, || {
+        let key_list = fill_list(wanted_count, || {
             while kept_word == 0 {
                 word_index += 1;
                 kept_word = read_kept(word_index);
@@ -832,6 +908,23 @@ fn read_word(word_list: &ArrayValue, word_index: usize) -> u64 {
         .unwrap_or(0) as u64
 }
 
+/// PHP's warning for a value of `range` that it reads in another way.
+#[cold]
+#[inline(never)]
+fn add_range_notice<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
+    reader: &ArgumentReader<'_, ReadArgument>,
+    argument_index: u32,
+    rule_text: &'static str,
+) {
+    let argument_spot = reader.find_spot(argument_index);
+    reader
+        .notice_list
+        .add_notice(ValueNotice::ArrayCall(ArrayNotice::RangeText(
+            argument_spot,
+            rule_text,
+        )));
+}
+
 /// An end of `range` (`php_range_process_input`).
 fn find_range_end<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
     reader: &ArgumentReader<'_, ReadArgument>,
@@ -846,10 +939,7 @@ fn find_range_end<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
             RangeEnd::create_number(NumberValue::FloatNumber(float_number))
         }
         ValueView::TextBytes(b"") => {
-            reader.notice_list.add_notice(ValueNotice::RangeText(
-                reader.find_spot(argument_index),
-                "not be empty, casted to 0",
-            ));
+            add_range_notice(reader, argument_index, "not be empty, casted to 0");
             RangeEnd::create_number(NumberValue::IntegerNumber(0))
         }
         ValueView::TextBytes(end_bytes) => match parse_numeric_text(end_bytes) {
@@ -859,10 +949,11 @@ fn find_range_end<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
             },
             _ => {
                 if end_bytes.len() != 1 {
-                    reader.notice_list.add_notice(ValueNotice::RangeText(
-                        reader.find_spot(argument_index),
+                    add_range_notice(
+                        reader,
+                        argument_index,
                         "be a single byte, subsequent bytes are ignored",
-                    ));
+                    );
                 }
                 RangeEnd {
                     end_kind: EndKind::TextByte,
@@ -951,7 +1042,9 @@ fn create_range<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
         ),
     };
     if float_step == 0.0 {
-        return Err(FunctionFailure::ForbiddenValue(reader.find_spot(2), "be 0"));
+        return Err(FunctionFailure::ArrayCall(
+            ArrayCallFailure::ForbiddenValue(reader.find_spot(2), "be 0"),
+        ));
     }
     let start_end = find_range_end(reader, 0, start_view)?;
     let last_end = find_range_end(reader, 1, end_view)?;
@@ -978,31 +1071,34 @@ fn create_range<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
         }
         (true, true) => {
             if start_kind == EndKind::TextByte || last_kind == EndKind::TextByte {
-                reader.notice_list.add_notice(ValueNotice::RangeText(
-                    reader.find_spot(2),
+                add_range_notice(
+                    reader,
+                    2,
                     "be of type int when generating an array of characters, inputs converted to 0",
-                ));
+                );
             }
             start_kind = EndKind::WholeNumber;
             last_kind = EndKind::WholeNumber;
         }
         (false, true) => {
             if last_kind == EndKind::TextByte {
-                reader.notice_list.add_notice(ValueNotice::RangeText(
-                    reader.find_spot(0),
+                add_range_notice(
+                    reader,
+                    0,
                     "be a single byte string if argument #2 ($end) is a single byte string, \
                      argument #2 ($end) converted to 0",
-                ));
+                );
             }
             last_kind = EndKind::WholeNumber;
         }
         (true, false) => {
             if start_kind == EndKind::TextByte {
-                reader.notice_list.add_notice(ValueNotice::RangeText(
-                    reader.find_spot(1),
+                add_range_notice(
+                    reader,
+                    1,
                     "be a single byte string if argument #1 ($start) is a single byte string, \
                      argument #1 ($start) converted to 0",
-                ));
+                );
             }
             start_kind = EndKind::WholeNumber;
         }
@@ -1036,11 +1132,11 @@ fn create_range<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
 fn create_whole_range(start_number: i64, last_number: i64, number_step: u64) -> GivenItem {
     let step_count = start_number.abs_diff(last_number) / number_step;
     if step_count >= MOST_RANGE_COUNT - 1 {
-        return Err(FunctionFailure::LongRange(
+        return Err(FunctionFailure::ArrayCall(ArrayCallFailure::LongRange(
             start_number.max(last_number),
             start_number.min(last_number),
             number_step,
-        ));
+        )));
     }
     let number_count = step_count as usize + 1;
     let number_list = if number_step == 1 && start_number <= last_number {
@@ -1055,7 +1151,7 @@ fn create_whole_range(start_number: i64, last_number: i64, number_step: u64) -> 
         } else {
             number_step.wrapping_neg()
         };
-        ArrayValue::create_list(number_count, |number_index| {
+        create_list(number_count, |number_index| {
             create_whole(
                 start_number.wrapping_add_unsigned(added_step.wrapping_mul(number_index as u64)),
             )
@@ -1068,7 +1164,7 @@ fn create_whole_range(start_number: i64, last_number: i64, number_step: u64) -> 
 
 pub fn create_float_range(start_float: f64, last_float: f64, float_step: f64) -> GivenItem {
     if start_float == last_float {
-        return ArrayValue::create_list(1, |_| {
+        return create_list(1, |_| {
             ItemValue::create_number(NumberValue::FloatNumber(start_float))
         })
         .map(ItemValue::create_array)
@@ -1077,8 +1173,8 @@ pub fn create_float_range(start_float: f64, last_float: f64, float_step: f64) ->
     let (high_float, low_float) = (start_float.max(last_float), start_float.min(last_float));
     let wanted_count = (high_float - low_float) / float_step + 1.0;
     if wanted_count >= MOST_RANGE_COUNT as f64 {
-        return Err(FunctionFailure::LongFloatRange(
-            high_float, low_float, float_step,
+        return Err(FunctionFailure::ArrayCall(
+            ArrayCallFailure::LongFloatRange(high_float, low_float, float_step),
         ));
     }
     // Halves up, as PHP rounds it.
@@ -1086,7 +1182,7 @@ pub fn create_float_range(start_float: f64, last_float: f64, float_step: f64) ->
     let number_count =
         whole_count as usize + usize::from(wanted_count - f64::from(whole_count) >= 0.5);
     let mut number_index = 0;
-    ArrayValue::fill_list(number_count, || {
+    fill_list(number_count, || {
         let step_distance = f64::from(number_index) * float_step;
         // The first is the start as it is, `-0.0` too.
         let range_float = if number_index == 0 {

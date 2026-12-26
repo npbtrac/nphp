@@ -218,3 +218,54 @@ fn refuse_wrong_arguments() {
         );
     }
 }
+
+/// A result that is only looked into takes no memory: the limit has no
+/// room for it, and it is only when a loop goes over it that the call
+/// fails.
+#[test]
+fn leave_looked_results_out() {
+    let script_text = "<?php\nini_set('memory_limit', '6M');\n$items = [];\nfor ($index = 0; $index < 200000; $index++) { $items[] = $index; }\nfunction look_only($items) {\n    $keys = array_keys($items);\n    echo $keys[7], ' ', count($keys), \"\\n\";\n}\nlook_only($items);\nlook_only($items);\n$keys = array_keys($items);\nforeach ($keys as $key) { break; }\necho $key;\n";
+    let run_answer = run_both_modes("looked-results", &[("main.php", script_text)]);
+    assert!(
+        run_answer.output_text.starts_with(
+            "7 200000\n7 200000\n\nFatal error: Allowed memory size of 6291456 bytes exhausted"
+        ),
+        "{run_answer:?}"
+    );
+    assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE));
+}
+
+/// A step of the interpreter that joins a call or a remainder with what
+/// comes after it stops where PHP does: with the counts of the turns
+/// before, and the line of the call.
+#[test]
+fn stop_in_joined_steps() {
+    for (case_name, script_text, output_text) in [
+        (
+            "joined-remainder",
+            "<?php\n$divisor = 2;\n$count = 0;\nfor ($turn = 0; $turn < 5; $turn++) {\n    if ($turn % $divisor === 0) {\n        $count++;\n        $divisor--;\n        echo $count;\n    }\n}\n",
+            "12\nFatal error: Uncaught DivisionByZeroError: Modulo by zero in ROOT/main.php:5\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 5\n",
+        ),
+        (
+            "joined-count",
+            "<?php\nfunction look($list) {\n    $count = 0;\n    for ($turn = 1; $turn < 3; $turn++) {\n        if (in_array($turn, $list, true)) { $count++; }\n    }\n    return $count;\n}\necho look([1, 2]);\necho look('text');\n",
+            "2\nFatal error: Uncaught TypeError: in_array(): Argument #2 ($haystack) must be of type array, string given in ROOT/main.php:5\nStack trace:\n#0 ROOT/main.php(5): in_array(1, 'text', true)\n#1 ROOT/main.php(10): look('text')\n#2 {main}\n  thrown in ROOT/main.php on line 5\n",
+        ),
+        (
+            "joined-key",
+            "<?php\n$table = ['a' => 1];\nforeach (['a', []] as $key) {\n    if (array_key_exists($key, $table)) { echo 'has'; }\n}\n",
+            "has\nFatal error: Uncaught TypeError: Cannot access offset of type array on array in ROOT/main.php:4\nStack trace:\n#0 {main}\n  thrown in ROOT/main.php on line 4\n",
+        ),
+        (
+            "joined-range",
+            "<?php\nforeach ([1, 0] as $step) { echo count(range(0, 10, $step)); }\n",
+            "11\nFatal error: Uncaught ValueError: range(): Argument #3 ($step) cannot be 0 in ROOT/main.php:2\nStack trace:\n#0 ROOT/main.php(2): range(0, 10, 0)\n#1 {main}\n  thrown in ROOT/main.php on line 2\n",
+        ),
+    ] {
+        check_answer(
+            case_name,
+            &[("main.php", script_text)],
+            (FAILURE_EXIT_CODE, output_text, ""),
+        );
+    }
+}
