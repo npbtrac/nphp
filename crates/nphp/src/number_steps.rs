@@ -104,6 +104,17 @@ enum NumberStep {
         function_index: u32,
         other_index: u32,
     },
+    /// [`NumberStep::LookClosure`], then the [`NumberStep::CopyTaken`]
+    /// after it from the same closure, of a whole number.
+    #[cfg(not(nphp_runtime))]
+    LookThenCopy {
+        checked_slot: u16,
+        is_named: bool,
+        target_slot: u16,
+        value_index: u16,
+        function_index: u32,
+        other_index: u32,
+    },
     /// What the closure in `closure_slot` has for a variable of its
     /// function, in the target ([`ClosureStep::CopyTaken`]).
     #[cfg(not(nphp_runtime))]
@@ -3105,7 +3116,13 @@ fn find_number_step(
             function_index,
             is_named,
             target_index,
-        }) if target_index as usize > step_index => NumberStep::LookClosure {
+        })
+        | RunInstruction::LookThenTurn {
+            checked_slot,
+            function_index,
+            is_named,
+            target_index,
+        } if target_index as usize > step_index => NumberStep::LookClosure {
             checked_slot: find_slots([checked_slot])?[0],
             is_named,
             function_index,
@@ -3305,7 +3322,9 @@ fn choose_loop(
         let mut joined_steps = join_number_steps(number_steps, constant_values);
         // From the first on: the step after one is still as it was made.
         for step_index in 0..joined_steps.len() {
-            if let Some(joined_step) = join_slot_ends(&joined_steps, step_index) {
+            if let Some(joined_step) = join_slot_ends(&joined_steps, step_index)
+                .or_else(|| join_taken_copy(&joined_steps, step_index))
+            {
                 joined_steps[step_index] = joined_step;
             }
         }
@@ -5626,6 +5645,25 @@ fn mark_loop_ends(step_items: &mut [RunInstruction], joined_range: &core::ops::R
         {
             *turns_numbers = true;
         }
+        // So does the copy of a closure's function, once the closure is
+        // known to be of it.
+        #[cfg(not(nphp_runtime))]
+        if step_index >= loop_start
+            && let RunInstruction::GeneralStep(CodeInstruction::JumpUnlessClosure {
+                checked_slot,
+                function_index,
+                is_named,
+                target_index,
+            }) = step_items[step_index]
+            && starts_with_numbers(step_items, step_index + 1, LEAST_NUMBER_STEPS)
+        {
+            step_items[step_index] = RunInstruction::LookThenTurn {
+                checked_slot,
+                function_index,
+                is_named,
+                target_index,
+            };
+        }
     }
 }
 
@@ -5673,6 +5711,18 @@ fn starts_with_numbers(
     let mut step_index = start_index;
     let (mut number_count, mut aside_count) = (0, 0);
     let mut has_slow_steps = false;
+    // The copy of a closure's function: what it reads of the closure takes
+    // a call each in the interpreter's loop, and the end of its slots, often
+    // whole numbers, as long in both.
+    #[cfg(not(nphp_runtime))]
+    let is_after_look = matches!(
+        start_index
+            .checked_sub(1)
+            .and_then(|look_index| step_items.get(look_index)),
+        Some(RunInstruction::GeneralStep(
+            CodeInstruction::JumpUnlessClosure { .. }
+        ))
+    );
     for _ in 0..MOST_READ_STEPS {
         if let Some(RunInstruction::AddTwiceLoop { .. }) = step_items.get(step_index) {
             return true;
@@ -5684,8 +5734,15 @@ fn starts_with_numbers(
         if number_count >= least_count && !has_slow_steps {
             return true;
         }
-        has_slow_steps |=
-            is_wide_step(&number_step) && !step_items.get(step_index).is_some_and(is_either_step);
+        #[cfg(not(nphp_runtime))]
+        let is_body_step = is_after_look
+            && (is_closure_step(&number_step)
+                || matches!(number_step, NumberStep::UnsetSlot { .. }));
+        #[cfg(nphp_runtime)]
+        let is_body_step = false;
+        has_slow_steps |= is_wide_step(&number_step)
+            && !is_body_step
+            && !step_items.get(step_index).is_some_and(is_either_step);
         // A look at a switch is gone once the function is on.
         let is_look = matches!(
             step_items.get(step_index),
@@ -6734,6 +6791,9 @@ fn join_slot_ends(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         kept_rooms |= u8::from(keeps_room) << slot_count;
         slot_count += 1;
     }
+    if slot_count == 0 {
+        return None;
+    }
     let after_index = step_index + slot_count;
     let next_index = match number_steps.get(after_index) {
         Some(&NumberStep::GoTo { next_index }) if next_index as usize > after_index => next_index,
@@ -6745,6 +6805,38 @@ fn join_slot_ends(number_steps: &[NumberStep], step_index: usize) -> Option<Numb
         variable_slots,
         next_index,
     })
+}
+
+/// The look at a closure at `step_index` with the copy after it of a value
+/// the closure has.
+#[cfg(not(nphp_runtime))]
+fn join_taken_copy(number_steps: &[NumberStep], step_index: usize) -> Option<NumberStep> {
+    let NumberStep::LookClosure {
+        checked_slot,
+        is_named,
+        function_index,
+        other_index,
+    } = *number_steps.get(step_index)?
+    else {
+        return None;
+    };
+    match *number_steps.get(step_index + 1)? {
+        NumberStep::CopyTaken {
+            target_slot,
+            closure_slot,
+            value_index,
+        } if closure_slot == checked_slot && target_slot != checked_slot => {
+            Some(NumberStep::LookThenCopy {
+                checked_slot,
+                is_named,
+                target_slot,
+                value_index,
+                function_index,
+                other_index,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// [`unset_slot_value`], out of the loop.
@@ -9781,6 +9873,34 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 }
             }
             #[cfg(not(nphp_runtime))]
+            NumberStep::LookThenCopy {
+                checked_slot,
+                is_named,
+                target_slot,
+                value_index,
+                function_index,
+                other_index,
+            } if HAS_CLOSURES => {
+                let ScriptValue::ClosureItem(closure_value) =
+                    unwrap_number!(slot_cells.get(usize::from(checked_slot)))
+                else {
+                    step_index = other_index as usize;
+                    go_on!();
+                };
+                let closure_view = closure_value.find_view();
+                if !closure_view.calls_function(function_index, is_named) {
+                    step_index = other_index as usize;
+                    go_on!();
+                }
+                // Any other value: the copy's own step comes next.
+                if let Some(taken_number) = closure_view.find_value(value_index.into()).read_whole()
+                {
+                    write_whole!(target_slot, taken_number);
+                    step_index += 2;
+                    go_on!();
+                }
+            }
+            #[cfg(not(nphp_runtime))]
             NumberStep::CopyTaken {
                 target_slot,
                 closure_slot,
@@ -9831,7 +9951,15 @@ fn turn_number_steps<const IS_WIDE: bool, const HAS_CLOSURES: bool>(
                 variable_slots,
                 next_index,
             } if HAS_CLOSURES => {
-                unset_body_slots(slot_cells, variable_slots, kept_rooms);
+                // Most often one slot with a whole number.
+                match slot_cells.get_mut(usize::from(variable_slots[0])) {
+                    Some(slot_cell @ ScriptValue::IntegerNumber(_))
+                        if variable_slots[1] == NO_READ_SLOT =>
+                    {
+                        core::mem::forget(core::mem::replace(slot_cell, ScriptValue::NoValue));
+                    }
+                    _ => unset_body_slots(slot_cells, variable_slots, kept_rooms),
+                }
                 step_index = next_index as usize;
                 go_on!();
             }

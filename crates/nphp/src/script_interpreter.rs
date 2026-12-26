@@ -3647,6 +3647,16 @@ enum RunInstruction {
     /// usual cases are done with no other step's work
     /// ([`run_item_quickly`]).
     ItemStep(CodeInstruction),
+    /// [`CodeInstruction::JumpUnlessClosure`] with many steps of
+    /// [`run_number_steps`]'s kinds after it: a closure of the function
+    /// goes on there ([`mark_number_loops`]).
+    #[cfg(not(nphp_runtime))]
+    LookThenTurn {
+        checked_slot: u32,
+        function_index: u32,
+        is_named: bool,
+        target_index: u32,
+    },
     /// A key of the path of the step before it, a string written in the
     /// script.
     KnownPathKey(KnownKey),
@@ -10192,6 +10202,21 @@ impl<'run> ScriptInterpreter<'run> {
                 }) => {
                     unset_slot_value(&mut self.slot_cells[variable_slot as usize], keeps_room);
                     go_next!()
+                }
+                #[cfg(not(nphp_runtime))]
+                RunInstruction::LookThenTurn {
+                    checked_slot,
+                    function_index,
+                    is_named,
+                    target_index,
+                } => {
+                    if !closure_steps::calls_function(
+                        &self.slot_cells[checked_slot as usize],
+                        (function_index, is_named),
+                    ) {
+                        go_to!(target_index)
+                    }
+                    turn_loop!(find_next_index!() as u32, true)
                 }
                 RunInstruction::GeneralStep(code_instruction) => {
                     go_to_found!(self.run_general_step(code_instruction, find_next_index!()))
