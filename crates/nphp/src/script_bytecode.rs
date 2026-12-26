@@ -24,9 +24,10 @@ use crate::reference_blocks::SpreadSharing;
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
     ArgumentName, ArrayElement, AssignShared, AssignTarget, CombineOperator, FixedKind,
-    FoundArgument, FunctionBody, FunctionParameter, IncludeKind, LogicOperator, MatchArm, NameMap,
-    NamedCall, PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction,
-    ScriptProgram, ScriptStatement, SharedCall, SharedUse, SwitchCase, TemplatePart, UnsetScope,
+    FoundArgument, FunctionBody, FunctionParameter, IncludeKind, LinkedPlace, LinkedVariable,
+    LogicOperator, MatchArm, NameMap, NamedCall, PatternElement, ScriptConstant, ScriptExpression,
+    ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement, SharedCall, SharedUse, StaticStart,
+    SwitchCase, TemplatePart, UnsetScope,
 };
 use crate::shared_variables::{
     SharedSlotMap, list_given_slots, list_shared_variables, mark_shared_variables,
@@ -253,9 +254,14 @@ fn find_global_name(name_operand: ValueOperand) -> Option<usize> {
     }
 }
 
+/// The frame of an include whose file has to be the one that was read
+/// ([`ScriptProgram::keeps_files`]).
+pub const NO_CHANGED_FRAME: u32 = u32::MAX;
+
 /// Where an include whose file may be read again is
 /// ([`CodeInstruction::IncludeFile`]): its name as written (a constant of
-/// the program), its frame, its file and its line.
+/// the program), its frame ([`NO_CHANGED_FRAME`] when another file stops
+/// the run), its file and its line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckedPlace {
     pub name_index: u32,
@@ -686,6 +692,17 @@ pub enum CodeInstruction {
     },
     /// `unset($GLOBALS['name'])`.
     UnsetGlobal {
+        global_slot: u32,
+    },
+    /// `global $name`, of a variable that is the script's own for the whole
+    /// function: `null` when it has no value.
+    FillGlobal {
+        global_slot: u32,
+    },
+    /// `global $name` or `static $name`: [`Self::ShareSlot`], with the
+    /// source in the script's own frame.
+    ShareGlobal {
+        target_slot: u32,
         global_slot: u32,
     },
     /// `target = $name`, a variable of the frame used with `&`, which may
@@ -1296,6 +1313,7 @@ impl BytecodeProgram {
                 matches!(
                     instruction,
                     CodeInstruction::ShareSlot { .. }
+                        | CodeInstruction::ShareGlobal { .. }
                         | CodeInstruction::ShareSpread { .. }
                         | CodeInstruction::BindResult { .. }
                         | CodeInstruction::StartSharedWalk { .. }
@@ -1393,6 +1411,8 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
     let mut shared_slot_map = list_shared_variables(script_program);
     let variable_count = script_program.variable_names.count_names() as u32;
     let mut block_compiler = BlockCompiler::create_compiler(variable_count);
+    block_compiler.static_start = variable_count;
+    block_compiler.outside_end = variable_count + script_program.static_count as u32;
     block_compiler.unset_scope = script_program.unset_scope.clone();
     block_compiler.strict_file_items = script_program
         .file_items
@@ -1400,8 +1420,10 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         .map(|script_file| script_file.is_strict)
         .collect();
     block_compiler.uses_eval = script_program.uses_eval;
+    block_compiler.keeps_files = script_program.keeps_files;
     block_compiler.changes_outside =
         script_program.uses_globals || script_program.uses_eval || script_program.is_arriving_code;
+    block_compiler.changes_outside |= script_program.static_count != 0;
     block_compiler.known_types.is_watching = script_program
         .function_items
         .iter()
@@ -1507,7 +1529,8 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
     block_compiler.shared_slot_map = shared_slot_map;
     block_compiler.named_read_slots = script_program.changes_named_items.then(Vec::new);
     block_compiler.is_arriving_code = script_program.is_arriving_code;
-    block_compiler.slot_count = variable_count;
+    block_compiler.slot_count = block_compiler.outside_end;
+    block_compiler.static_start_items = core::mem::take(&mut script_program.static_start_items);
     block_compiler.variable_count = variable_count;
     block_compiler.unset_scope = script_program.unset_scope.clone();
     block_compiler.written_names =
@@ -1608,6 +1631,7 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         )
     };
     let reaches_globals = script_program.uses_globals
+        || script_program.static_count != 0
         || block_items
             .iter()
             .filter(|code_block| code_block.frame_index != 0)
@@ -1689,7 +1713,7 @@ fn find_outside_slots(
         return None;
     }
     let mut outside_slots = Vec::new();
-    if !script_program.uses_globals {
+    if !script_program.uses_globals && script_program.static_count == 0 {
         return Some(outside_slots);
     }
     for code_instruction in block_items
@@ -1700,6 +1724,8 @@ fn find_outside_slots(
         match *code_instruction {
             CodeInstruction::WriteGlobal { global_slot, .. }
             | CodeInstruction::UnsetGlobal { global_slot }
+            | CodeInstruction::FillGlobal { global_slot }
+            | CodeInstruction::ShareGlobal { global_slot, .. }
             | CodeInstruction::ReadGlobal {
                 global_slot,
                 is_taken: true,
@@ -2037,6 +2063,8 @@ impl CompiledValue {
 enum KnownPlace {
     /// One of the script's own, by its slot there (`$GLOBALS['name']`).
     GlobalSlot(u32),
+    /// One that has a value, and may have a reference (`global`, `static`).
+    LinkedSlot(u32),
     /// One of the frame's that is used with `&`.
     SharedSlot(u32),
 }
@@ -2137,6 +2165,13 @@ struct BlockCompiler {
     /// Whether code of another scope may change the variables of the frame
     /// 0: by `$GLOBALS`, or in code that arrives.
     changes_outside: bool,
+    /// [`ScriptProgram::keeps_files`].
+    keeps_files: bool,
+    /// The slots of the script's own frame that functions reach: from here
+    /// on are those of `static` variables, up to `outside_end`.
+    static_start: u32,
+    outside_end: u32,
+    static_start_items: Vec<StaticStart>,
     /// Whether the frame 0 isn't the script's own scope, for sure: it is
     /// that of whatever runs the code that arrived.
     is_arriving_code: bool,
@@ -2540,6 +2575,8 @@ fn list_changed_slots(code_instruction: CodeInstruction) -> Option<[Option<u32>;
         CodeInstruction::ReadGlobal { .. }
         | CodeInstruction::WriteGlobal { .. }
         | CodeInstruction::UnsetGlobal { .. }
+        | CodeInstruction::FillGlobal { .. }
+        | CodeInstruction::ShareGlobal { .. }
         | CodeInstruction::WriteShared { .. }
         | CodeInstruction::ShareSlot { .. }
         | CodeInstruction::ShareSpread { .. }
@@ -3145,6 +3182,7 @@ fn find_inline_bodies(
                         code_instruction,
                         CodeInstruction::ReadGlobal { .. }
                             | CodeInstruction::WriteGlobal { .. }
+                            | CodeInstruction::FillGlobal { .. }
                             | CodeInstruction::UnsetSlot { .. }
                     )
                 })
@@ -3178,6 +3216,7 @@ fn find_inline_bodies(
                 CodeInstruction::ReadShared { .. }
                 | CodeInstruction::WriteShared { .. }
                 | CodeInstruction::ShareSlot { .. }
+                | CodeInstruction::ShareGlobal { .. }
                 | CodeInstruction::ShareSpread { .. }
                 | CodeInstruction::BindResult { .. }
                 | CodeInstruction::StartSharedWalk { .. }
@@ -3189,8 +3228,13 @@ fn find_inline_bodies(
                     function_body.gives_reference
                 }
                 // The script's own variables are the same ones wherever
-                // the copy runs.
-                CodeInstruction::ReadGlobal { .. } | CodeInstruction::WriteGlobal { .. } => true,
+                // the copy runs; where that is the script's own scope, its
+                // steps look for no reference.
+                CodeInstruction::ReadGlobal { global_slot, .. }
+                | CodeInstruction::WriteGlobal { global_slot, .. }
+                | CodeInstruction::FillGlobal { global_slot } => {
+                    !block_compiler.shared_global_slots.contains(&global_slot)
+                }
                 CodeInstruction::ReadByName { frame_index, .. }
                 | CodeInstruction::WriteByName { frame_index, .. } => frame_index == GLOBAL_FRAME,
                 // The end of a temporary value; a variable of the body may
@@ -3342,6 +3386,7 @@ fn find_inline_bodies(
                 matches!(
                     code_instruction,
                     CodeInstruction::WriteGlobal { .. }
+                        | CodeInstruction::FillGlobal { .. }
                         | CodeInstruction::WriteByName { .. }
                         | CodeInstruction::ReadGlobal { is_taken: true, .. }
                         | CodeInstruction::ReadByName { is_taken: true, .. }
@@ -3355,6 +3400,7 @@ fn find_inline_bodies(
                             code_instruction,
                             CodeInstruction::ReadGlobal { .. }
                                 | CodeInstruction::WriteGlobal { .. }
+                                | CodeInstruction::FillGlobal { .. }
                                 | CodeInstruction::ReadByName { .. }
                                 | CodeInstruction::WriteByName { .. }
                         )
@@ -4455,9 +4501,11 @@ fn move_slots(code_instruction: CodeInstruction, copied_call: &CopiedCall) -> Co
             global_slot,
             source_operand: move_named(source_operand),
         },
+        CodeInstruction::FillGlobal { .. } => code_instruction,
         CodeInstruction::ReadShared { .. }
         | CodeInstruction::WriteShared { .. }
         | CodeInstruction::ShareSlot { .. }
+        | CodeInstruction::ShareGlobal { .. }
         | CodeInstruction::ShareSpread { .. }
         | CodeInstruction::BindResult { .. }
         | CodeInstruction::StartSharedWalk { .. }
@@ -4617,6 +4665,10 @@ fn join_global_steps(
             continue;
         }
         match code_instruction {
+            CodeInstruction::FillGlobal { global_slot } if is_surely_set(global_slot) => {
+                step_index += 1;
+                continue;
+            }
             CodeInstruction::WriteGlobal {
                 global_slot,
                 source_operand,
@@ -4889,6 +4941,16 @@ fn flatten_pattern(
         flat_elements.push(array_element.clone());
     }
     is_flattened
+}
+
+/// Whether the value has to be worked out: a variable before it that is
+/// used with `&` is read after, as what works it out may change that
+/// variable, or warn.
+fn has_own_steps(script_expression: &ScriptExpression) -> bool {
+    !matches!(
+        script_expression,
+        ScriptExpression::ConstantValue(_) | ScriptExpression::VariableRead { .. }
+    ) && !is_shared_read(script_expression)
 }
 
 /// Whether working out `script_expression` may change a variable: an
@@ -5397,14 +5459,19 @@ impl BlockCompiler {
             && copied_items.iter().any(|copied_step| {
                 matches!(
                     copied_step.0,
-                    CodeInstruction::ReadGlobal { .. } | CodeInstruction::WriteGlobal { .. }
+                    CodeInstruction::ReadGlobal { .. }
+                        | CodeInstruction::WriteGlobal { .. }
+                        | CodeInstruction::FillGlobal { .. }
                 )
             })
         {
             copied_items = join_global_steps(
                 &copied_items,
                 slot_offset + inline_body.variable_count,
-                |global_slot| self.surely_set_slots.contains(&global_slot),
+                // What a `static` variable keeps is never taken away.
+                |global_slot| {
+                    self.surely_set_slots.contains(&global_slot) || global_slot >= self.static_start
+                },
             );
         }
         // The body lets go of what it read by a name itself.
@@ -6138,6 +6205,7 @@ impl BlockCompiler {
             // No step but these reads a variable used with `&`.
             CodeInstruction::WriteShared { .. }
             | CodeInstruction::ShareSlot { .. }
+            | CodeInstruction::ShareGlobal { .. }
             | CodeInstruction::BindResult { .. } => None,
             CodeInstruction::ShareSpread {
                 array_slot,
@@ -6175,11 +6243,14 @@ impl BlockCompiler {
             }
             // One of the script's own variables, which only the script's own
             // code has in a slot.
-            CodeInstruction::WriteGlobal { .. } | CodeInstruction::UnsetGlobal { .. }
+            CodeInstruction::WriteGlobal { .. }
+            | CodeInstruction::UnsetGlobal { .. }
+            | CodeInstruction::FillGlobal { .. }
                 if self.is_compiling_body || self.current_frame_index != 0 =>
             {
                 None
             }
+            CodeInstruction::FillGlobal { global_slot } => unknown_slot(global_slot),
             CodeInstruction::MoveValue {
                 target_slot,
                 source_slot,
@@ -6316,7 +6387,7 @@ impl BlockCompiler {
             self.changes_outside && !self.is_compiling_body && self.current_frame_index == 0;
         let instruction_index = self.instruction_items.len();
         for (written_slot, slot_types) in [first_write, second_write].into_iter().flatten() {
-            let slot_types = if is_shared_scope && written_slot < self.variable_count {
+            let slot_types = if is_shared_scope && written_slot < self.outside_end {
                 TypeSet::MIXED_TYPE
             } else {
                 slot_types
@@ -7749,6 +7820,10 @@ impl BlockCompiler {
             global_slot_items: Vec::new(),
             shared_global_slots: Vec::new(),
             changes_outside: false,
+            keeps_files: false,
+            static_start: 0,
+            outside_end: 0,
+            static_start_items: Vec::new(),
             is_arriving_code: false,
             named_read_slots: None,
             known_array_items: Vec::new(),
@@ -7808,6 +7883,8 @@ impl BlockCompiler {
                     create_place(source_notice.line_number, [0, 0]),
                 );
             }
+            #[cfg(not(nphp_runtime))]
+            self.start_static_variables(file_index);
             if file_index != 0 {
                 for &(function_index, line_number) in &script_file.declared_function_items {
                     self.emit_instruction(
@@ -7984,9 +8061,12 @@ impl BlockCompiler {
                     instruction_place,
                 );
             }
-            Some(KnownPlace::GlobalSlot(global_slot)) => Some(global_slot),
+            Some(KnownPlace::GlobalSlot(global_slot) | KnownPlace::LinkedSlot(global_slot)) => {
+                Some(global_slot)
+            }
             None => None,
         };
+        let is_linked = matches!(known_place, Some(KnownPlace::LinkedSlot(_)));
         let is_script_frame = self.current_frame_index == 0 && !self.is_arriving_code;
         if known_slot.is_none() {
             instruction_place.operand_lines[0] = inner_name.read_line;
@@ -8003,7 +8083,7 @@ impl BlockCompiler {
             ) => CodeInstruction::ReadGlobal {
                 target_slot,
                 global_slot,
-                is_quiet,
+                is_quiet: is_quiet || is_linked,
                 is_taken,
             },
             (CodeInstruction::WriteByName { source_operand, .. }, Some(target_slot))
@@ -9254,6 +9334,9 @@ impl BlockCompiler {
                     create_place(*line_number, [0, 0]),
                 );
             }
+            ScriptStatement::LinkVariable(linked_variable) => {
+                self.compile_link(linked_variable);
+            }
             ScriptStatement::PlaceLabel(label_index) => {
                 // A `goto` may come from where no variable has a value.
                 self.surely_set_slots.clear();
@@ -9768,6 +9851,144 @@ impl BlockCompiler {
             ),
             NO_RESULT_SLOT,
         );
+    }
+
+    /// The slot in the script's own frame of what `global` or `static`
+    /// links a variable with.
+    #[cfg(not(nphp_runtime))]
+    fn find_linked_slot(&self, linked_place: LinkedPlace) -> u32 {
+        match linked_place {
+            LinkedPlace::GlobalVariable(global_index) => self.global_slot_items[global_index],
+            LinkedPlace::StaticVariable(static_index) => self.static_start + static_index as u32,
+        }
+    }
+
+    /// `global $name;` or `static $name = <value>;`.
+    #[cfg(not(nphp_runtime))]
+    fn compile_link(&mut self, linked_variable: &LinkedVariable) {
+        let global_slot = self.find_linked_slot(linked_variable.linked_place);
+        if let Some(initial_value) = &linked_variable.initial_value {
+            self.compile_first_value(initial_value, global_slot);
+        }
+        let shared_slot = match &linked_variable.shared_target {
+            Some(AssignTarget::SharedTarget(shared_target)) => find_shared_slot(shared_target),
+            _ => None,
+        };
+        let link_instruction = match (shared_slot, linked_variable.linked_place) {
+            (Some(target_slot), _) if self.current_frame_index == 0 => CodeInstruction::ShareSlot {
+                target_slot,
+                source_slot: global_slot,
+            },
+            (Some(target_slot), _) => CodeInstruction::ShareGlobal {
+                target_slot,
+                global_slot,
+            },
+            (None, LinkedPlace::GlobalVariable(_)) => CodeInstruction::FillGlobal { global_slot },
+            (None, LinkedPlace::StaticVariable(_)) => return,
+        };
+        self.emit_instruction(link_instruction, InstructionPlace::default());
+    }
+
+    /// The value a `static` variable starts with, worked out when its
+    /// declaration first runs: the slot after its own says whether it did.
+    #[cfg(not(nphp_runtime))]
+    fn compile_first_value(&mut self, initial_value: &ScriptExpression, global_slot: u32) {
+        let known_jump = self.emit_known_jump(global_slot + 1);
+        let mut branch_start = self.enter_branch();
+        let value_compiled = self.compile_value(initial_value);
+        // A call in it may have run the declaration too: the value that
+        // one worked out stays.
+        let again_jump = self.emit_known_jump(global_slot + 1);
+        for (written_slot, source_compiled) in [
+            (global_slot, value_compiled),
+            (
+                global_slot + 1,
+                CompiledValue {
+                    value_operand: ValueOperand::ConstantValue(1),
+                    read_line: 0,
+                },
+            ),
+        ] {
+            self.emit_instruction(
+                CodeInstruction::WriteGlobal {
+                    global_slot: written_slot,
+                    source_operand: source_compiled.value_operand,
+                },
+                create_place(source_compiled.read_line, [source_compiled.read_line, 0]),
+            );
+        }
+        self.leave_branch(&mut branch_start);
+        self.patch_jump_here(again_jump);
+        self.patch_jump_here(known_jump);
+    }
+
+    /// Jumps when a slot of the script's own frame has a value.
+    #[cfg(not(nphp_runtime))]
+    fn emit_known_jump(&mut self, global_slot: u32) -> usize {
+        let checked_slot = self.allocate_temporary();
+        self.emit_instruction(
+            CodeInstruction::ReadGlobal {
+                target_slot: checked_slot,
+                global_slot,
+                is_quiet: true,
+                is_taken: false,
+            },
+            InstructionPlace::default(),
+        );
+        self.emit_instruction(
+            CodeInstruction::JumpIfPresent {
+                checked_slot,
+                jump_when: true,
+                target_index: 0,
+            },
+            InstructionPlace::default(),
+        )
+    }
+
+    /// What `static` variables have when a file starts: the first file
+    /// gives those of every function their written values, and each file
+    /// makes those of its own code new.
+    #[cfg(not(nphp_runtime))]
+    fn start_static_variables(&mut self, file_index: usize) {
+        let start_items = core::mem::take(&mut self.static_start_items);
+        for static_start in &start_items {
+            if static_start.file_index != file_index {
+                continue;
+            }
+            let global_slot =
+                self.find_linked_slot(LinkedPlace::StaticVariable(static_start.static_index));
+            if static_start.is_fresh && file_index != 0 {
+                for unset_slot in [global_slot, global_slot + 1] {
+                    self.emit_instruction(
+                        CodeInstruction::UnsetGlobal {
+                            global_slot: unset_slot,
+                        },
+                        InstructionPlace::default(),
+                    );
+                }
+            }
+            if let Some(start_value) = &static_start.start_value {
+                let value_compiled = self.compile_value(start_value);
+                self.emit_instruction(
+                    CodeInstruction::WriteGlobal {
+                        global_slot,
+                        source_operand: value_compiled.value_operand,
+                    },
+                    InstructionPlace::default(),
+                );
+            }
+        }
+        self.static_start_items = start_items;
+    }
+
+    #[cfg(nphp_runtime)]
+    fn find_linked_slot(&self, linked_place: LinkedPlace) -> u32 {
+        match linked_place {}
+    }
+
+    #[cfg(nphp_runtime)]
+    fn compile_link(&mut self, linked_variable: &LinkedVariable) {
+        match linked_variable.linked_place {}
     }
 
     /// `&<target>`: its reference into `target_slot`.
@@ -11342,7 +11563,10 @@ impl BlockCompiler {
             // `$name;` alone reads nothing in PHP: no warning.
             ScriptExpression::VariableRead { .. } => {}
             ScriptExpression::VariableByName { name_value, .. }
-                if matches!(**name_value, ScriptExpression::SharedName { .. }) => {}
+                if matches!(
+                    **name_value,
+                    ScriptExpression::SharedName { .. } | ScriptExpression::LinkedName { .. }
+                ) => {}
             _ => {
                 // A value alone still runs: its reads can warn or fail, and
                 // an include or rand() has effects.
@@ -11716,7 +11940,9 @@ impl BlockCompiler {
             ScriptExpression::ShareFound(_) => {
                 unreachable!("only a call by name has such a value")
             }
-            ScriptExpression::GlobalName { .. } | ScriptExpression::SharedName { .. } => {
+            ScriptExpression::GlobalName { .. }
+            | ScriptExpression::SharedName { .. }
+            | ScriptExpression::LinkedName { .. } => {
                 unreachable!("only a variable found by its name has it as its name")
             }
             ScriptExpression::ListGlobals { line_number } => {
@@ -12031,7 +12257,10 @@ impl BlockCompiler {
                     name_index: self.find_constant_index(ScriptConstant::TextBytes(
                         include_name.as_bytes().to_vec(),
                     )),
-                    frame_index: self.current_frame_index,
+                    frame_index: match self.keeps_files {
+                        true => NO_CHANGED_FRAME,
+                        false => self.current_frame_index,
+                    },
                     file_index: self.current_file_index as u32,
                     line_number: *line_number,
                 });
@@ -12203,6 +12432,13 @@ impl BlockCompiler {
                 name_value,
                 global_index,
             } => self.add_global_name(name_value, *global_index),
+            ScriptExpression::LinkedName { linked_place } => self.push_known_name(
+                CompiledValue {
+                    value_operand: ValueOperand::ConstantValue(0),
+                    read_line: 0,
+                },
+                Some(KnownPlace::LinkedSlot(self.find_linked_slot(*linked_place))),
+            ),
             ScriptExpression::SharedName { variable_slot } => self.push_known_name(
                 CompiledValue {
                     value_operand: ValueOperand::ConstantValue(0),
@@ -13437,8 +13673,7 @@ impl BlockCompiler {
             // PHP joins two parts once it has both.
             let late_compiled = match part_items {
                 [_, other_part]
-                    if waiting_items.is_empty()
-                        && is_changing_variables(&other_part.part_value) =>
+                    if waiting_items.is_empty() && has_own_steps(&other_part.part_value) =>
                 {
                     self.compile_late(part_value, false)
                 }
@@ -13522,9 +13757,9 @@ impl BlockCompiler {
         let mut joined_slot = None;
         let mut is_array_first = false;
         let mut waiting_items: Vec<CompiledValue> = Vec::new();
-        let is_second_changing = part_values
+        let is_second_worked_out = part_values
             .get(1)
-            .is_some_and(|second_value| is_changing_variables(second_value));
+            .is_some_and(|second_value| has_own_steps(second_value));
         for (part_index, part_value) in part_values.into_iter().enumerate() {
             let is_variable = matches!(part_value, ScriptExpression::VariableRead { .. });
             let is_waiting_variable = waiting_items.iter().any(|waiting_compiled| {
@@ -13538,7 +13773,11 @@ impl BlockCompiler {
             {
                 self.flush_join_parts(&mut joined_slot, &mut waiting_items, line_number);
             }
-            let late_compiled = match part_index == 0 && is_second_changing {
+            for waiting_compiled in &mut waiting_items {
+                *waiting_compiled =
+                    self.settle_warning(*waiting_compiled, is_shared_read(part_value), line_number);
+            }
+            let late_compiled = match part_index == 0 && is_second_worked_out {
                 true => self.compile_late(part_value, false),
                 false => None,
             };
@@ -14531,7 +14770,12 @@ impl BlockCompiler {
                 let name_compiled = self.compile_value(name_value);
                 let right_compiled = self.compile_value(right_value);
                 let name_operand = self.compile_steady_name(name_value, Some(name_compiled));
-                let value_slot = self.emit_read_by_name(name_operand, *name_line);
+                // A name the reader made for a variable has no line.
+                let read_line = match *name_line {
+                    0 => line_number,
+                    name_line => name_line,
+                };
+                let value_slot = self.emit_read_by_name(name_operand, read_line);
                 (value_slot, right_compiled, name_operand)
             }
             AssignTarget::TextOffset { .. } => {
@@ -14776,7 +15020,7 @@ impl BlockCompiler {
         right_value: &ScriptExpression,
         line_number: u32,
     ) -> (CompiledValue, CompiledValue) {
-        let late_compiled = match is_changing_variables(right_value) {
+        let late_compiled = match has_own_steps(right_value) {
             true => self.compile_late(left_value, false),
             false => None,
         };
@@ -14827,7 +15071,8 @@ impl BlockCompiler {
         }
     }
 
-    /// A variable used with `&` that PHP reads only once it has worked out
+    /// A variable used with `&`, or one that `global` or `static` links,
+    /// that PHP reads only once it has worked out
     /// what comes after it: a temporary value, which has the variable's once
     /// [`Self::settle_late_reads`] is told of it. `None` for any other
     /// expression.
@@ -14843,18 +15088,30 @@ impl BlockCompiler {
         else {
             return None;
         };
-        let ScriptExpression::SharedName { variable_slot } = **name_value else {
-            return None;
+        let known_place = match **name_value {
+            ScriptExpression::SharedName { variable_slot } => Ok(variable_slot as u32),
+            ScriptExpression::LinkedName { linked_place } => {
+                Err(self.find_linked_slot(linked_place))
+            }
+            _ => return None,
         };
         let target_slot = self.allocate_temporary();
         self.late_read_items.push((
             target_slot,
-            CodeInstruction::ReadShared {
-                target_slot,
-                variable_slot: variable_slot as u32,
-                frame_index: self.current_frame_index,
-                is_quiet,
-                is_taken: false,
+            match known_place {
+                Ok(variable_slot) => CodeInstruction::ReadShared {
+                    target_slot,
+                    variable_slot,
+                    frame_index: self.current_frame_index,
+                    is_quiet,
+                    is_taken: false,
+                },
+                Err(global_slot) => CodeInstruction::ReadGlobal {
+                    target_slot,
+                    global_slot,
+                    is_quiet: true,
+                    is_taken: false,
+                },
             },
             create_place(*line_number, [0, 0]),
         ));
@@ -15353,6 +15610,7 @@ fn find_expression_line(script_expression: &ScriptExpression) -> u32 {
         | ScriptExpression::CheckEmpty(inner_value) => find_expression_line(inner_value),
         ScriptExpression::GlobalName { name_value, .. } => find_expression_line(name_value),
         ScriptExpression::SharedName { .. }
+        | ScriptExpression::LinkedName { .. }
         | ScriptExpression::ShareVariable { .. }
         | ScriptExpression::WalkVariable { .. }
         | ScriptExpression::ShareElement { .. } => 0,

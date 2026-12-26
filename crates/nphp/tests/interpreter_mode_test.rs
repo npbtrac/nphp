@@ -238,6 +238,35 @@ fn read_changed_kept_code_again() {
     }
 }
 
+/// Beside `&`, `global` or `static`, a file included by its fixed name that
+/// changed since nphp read it stops the run: its code could make
+/// references nphp didn't see.
+#[test]
+fn stop_at_changed_files_beside_links() {
+    for script_line in [
+        "function f() { static $n = 0; return ++$n; }",
+        "function f() { $n = 1; $m = &$n; return ++$m; }",
+    ] {
+        let script_text = format!(
+            "<?php\n{script_line}\n$a = 1; echo include 'part.php', ' ', include 'part.php', ' ';\ninclude 'gate1.php';\necho include 'part.php';\n"
+        );
+        assert_eq!(
+            run_changing_files(
+                "linked-files",
+                &[
+                    ("main.php", script_text.as_str()),
+                    ("part.php", "<?php return ++$a;"),
+                ],
+                &[|test_folder| {
+                    rewrite_file(&test_folder.join("part.php"), "<?php return --$a;");
+                }],
+                (false, false),
+            ),
+            "2 3 "
+        );
+    }
+}
+
 /// A file included by its fixed name that changes while the script runs
 /// is read again, though nphp read it before the start: written again
 /// with the same size and time, replaced, or removed; in a function, and

@@ -21,6 +21,7 @@ mod extension_calls;
 mod extension_needs;
 mod extension_pieces;
 mod extension_place;
+mod linked_variables;
 mod program_walk;
 #[allow(dead_code)]
 mod reference_blocks;

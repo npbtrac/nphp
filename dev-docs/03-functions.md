@@ -255,7 +255,9 @@ copy.
 Refused, with a message that names it:
 
 - `&` in a script with `eval`, or with an `include` whose name is worked
-  out, and in the code of those;
+  out, and in the code of those. In interpreter mode, which looks at a
+  file again when its `include` runs, a script with `&`, `global` or
+  `static` stops when a file changed since it was read;
 - `&$$name`, `&$GLOBALS['name']` and `$$name = &$value`, and a function
   given `$$name` by reference; `EXTR_REFS`;
 - an element of what a call gives (`f(g()[0])`) for a parameter by
@@ -275,6 +277,41 @@ The differences from PHP that are left:
   with `Nesting level too deep`;
 - a circle of arrays is freed when the script ends, until epic 22 brings
   PHP's collector.
+
+### `global` and `static` variables
+
+Epic 19 (#129), story 4. Both give a function a variable that lives
+outside the call, in the script's own frame: `global $name` the script's
+`$name`, which is `null` from then on if it wasn't there; `static $name`
+a slot after the script's variables, which no name finds and which keeps
+its value until the script ends. `linked_variables.rs` settles, before
+the script runs, how the function reaches it:
+
+- **The variable is that slot.** When the declaration comes before every
+  other use of the variable, in the same list of statements, each use
+  reads or writes the slot (`ReadGlobal`, `WriteGlobal`), as
+  `$GLOBALS['name']` does. Nothing makes a reference, `global` only puts
+  `null` in a variable that isn't there (`FillGlobal`), and a small
+  function is copied into its caller as any other.
+- **The two share a reference**, as in PHP, when that may show: the
+  variable is a parameter, is used before, in another branch or with `&`,
+  is taken out with `unset`, or is found by a name. The declaration then
+  binds it (`ShareGlobal`).
+
+A `static` value written in the script is there from the start. One that
+is worked out is worked out when its declaration first runs, and a second
+slot says that this happened; when a call in it runs the declaration too,
+the value of that inner call stays. The `static` variables of a file's
+own code are new each time the file runs. At the top of the script,
+`global $name` is `$name ??= null`.
+
+A function without `global`, `static` or `&` has the same instructions as
+before.
+
+Refused, with a message that names it: `global $$name`, `static
+$GLOBALS`; and both in the code of `eval` and of a file whose name is
+worked out. `global` is refused anywhere in a script that has one of
+those, `static` only in the function that runs them.
 
 ### Functions that are declared only in some runs
 

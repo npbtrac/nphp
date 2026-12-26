@@ -24,6 +24,8 @@ $item_pair = [1, 2];
 $default_total = 0;
 $default_check = 0;
 $shared_total = 0;
+$counted_calls = 0;
+$global_total = 0;
 $shared_check = 0;
 $changed_total = 0;
 $changed_check = 0;
@@ -172,6 +174,8 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     // By reference: a total a function adds into, and each element of a
     // list of 100 values, in every hundredth turn.
     add_into($shared_total, $given_number);
+    $counted_calls = count_calls();
+    add_global($given_number);
     $shared_check += $given_number;
     $shared_list[] = $given_number;
     if ($turn_index % 100 == 99) {
@@ -219,6 +223,14 @@ function grow_sum($some_number, $base_number = BASE_NUMBER * 2, $number_pair = [
     $number_pair[] = $some_number;
     return $some_number + $base_number + $number_pair[0] + count($number_pair);
 }
+function count_calls() {
+    static $call_count = 0;
+    return ++$call_count;
+}
+function add_global($added_number) {
+    global $global_total;
+    $global_total += $added_number;
+}
 function add_into(&$some_total, $added_number) {
     $some_total += $added_number;
 }
@@ -254,6 +266,8 @@ echo $item_total, ' ', $item_check, "\n";
 echo count($kept_items), " 10\n";
 echo $default_total, ' ', $default_check, "\n";
 echo $shared_total, ' ', $shared_check, "\n";
+echo $counted_calls, ' ', $turn_index, "\n";
+echo $global_total, ' ', $shared_check, "\n";
 echo $changed_total, ' ', $changed_check, "\n";
 echo $math_total, ' ', $math_check, "\n";
 echo $shifted_total, ' ', $shifted_check, "\n";

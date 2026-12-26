@@ -34,6 +34,15 @@ impl ScriptInterpreter<'_> {
                 target_slot,
                 source_slot,
             } => self.share_slot(target_slot, source_slot),
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::ShareGlobal {
+                target_slot,
+                global_slot,
+            } => {
+                let shared_value = share_cell(&mut self.find_script_cells()[global_slot as usize])?;
+                self.slot_cells[target_slot as usize] = shared_value;
+                Ok(())
+            }
             CodeInstruction::ShareSpread {
                 array_slot,
                 source_slot,
@@ -192,22 +201,8 @@ impl ScriptInterpreter<'_> {
     /// `$target = &$source`.
     #[inline(never)]
     fn share_slot(&mut self, target_slot: u32, source_slot: u32) -> Result<(), InstructionFailure> {
-        let source_cell = &mut self.slot_cells[source_slot as usize];
-        let shared_value = match source_cell {
-            ScriptValue::SharedValue(shared_value) => shared_value.clone(),
-            _ => {
-                let held_value = match source_cell.take_value() {
-                    ScriptValue::NoValue => ScriptValue::NullValue,
-                    held_value => held_value,
-                };
-                let shared_value = create_item(held_value)
-                    .and_then(ReferenceValue::create_reference)
-                    .ok_or_else(create_text_failure)?;
-                *source_cell = ScriptValue::SharedValue(shared_value.clone());
-                shared_value
-            }
-        };
-        self.slot_cells[target_slot as usize] = ScriptValue::SharedValue(shared_value);
+        let shared_value = share_cell(&mut self.slot_cells[source_slot as usize])?;
+        self.slot_cells[target_slot as usize] = shared_value;
         Ok(())
     }
 
@@ -429,4 +424,21 @@ pub(super) fn turn_shared_loop(
     let value_item = value_cell.find_item_mut()?;
     // Safety: the slot has the record of the loop, which goes on.
     unsafe { crate::walk_records::turn_quickly(record_number as u64, walked_item, value_item) }
+}
+
+/// The reference of a variable, which is made when it has none: `null`
+/// is in that of one with no value.
+fn share_cell(source_cell: &mut ScriptValue) -> Result<ScriptValue, InstructionFailure> {
+    if let ScriptValue::SharedValue(shared_value) = source_cell {
+        return Ok(ScriptValue::SharedValue(shared_value.clone()));
+    }
+    let held_value = match source_cell.take_value() {
+        ScriptValue::NoValue => ScriptValue::NullValue,
+        held_value => held_value,
+    };
+    let shared_value = create_item(held_value)
+        .and_then(ReferenceValue::create_reference)
+        .ok_or_else(create_text_failure)?;
+    *source_cell = ScriptValue::SharedValue(shared_value.clone());
+    Ok(ScriptValue::SharedValue(shared_value))
 }

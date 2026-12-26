@@ -141,6 +141,9 @@ fn find_slot_effect(
         // It writes only a cell of the place's own.
         | CodeInstruction::KeepDefault { .. } => Vec::new(),
         CodeInstruction::WriteShared { variable_slot, .. } => vec![variable_slot],
+        // In the script's own frame it is a slot of this one.
+        CodeInstruction::FillGlobal { global_slot } => vec![global_slot],
+        CodeInstruction::ShareGlobal { target_slot, .. } => vec![target_slot],
         CodeInstruction::BindResult {
             target_slot,
             source_slot,

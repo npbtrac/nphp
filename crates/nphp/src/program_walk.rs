@@ -69,6 +69,7 @@ pub fn visit_expression_parts(
         | Expression::ListArguments { .. }
         | Expression::ReadConstant { .. }
         | Expression::SharedName { .. }
+        | Expression::LinkedName { .. }
         | Expression::ShareVariable { .. }
         | Expression::WalkVariable { .. }
         | Expression::IncludeFile { .. } => {}
@@ -355,6 +356,14 @@ pub fn visit_statement_parts(
                         visit_part(TreePart::ValueExpression(case_value));
                     }
                     visit_statement_parts(&mut switch_case.body_list, visit_part);
+                }
+            }
+            Statement::LinkVariable(linked_variable) => {
+                if let Some(initial_value) = &mut linked_variable.initial_value {
+                    visit_part(TreePart::ValueExpression(initial_value));
+                }
+                if let Some(shared_target) = &mut linked_variable.shared_target {
+                    visit_part(TreePart::WrittenTarget(shared_target));
                 }
             }
             Statement::ReturnValue { return_value, .. } => {

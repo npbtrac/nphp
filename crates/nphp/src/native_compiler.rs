@@ -5529,6 +5529,27 @@ impl NativeCompiler<'_> {
                     .emit_load_effective(RDI_REGISTER, find_cell_field(SLOTS_FIELD, global_slot));
                 assembler.emit_call_address(NPHP_RELEASE_CELL_ADDRESS);
             }
+            CodeInstruction::FillGlobal { global_slot } => {
+                const _: () = assert!(UNSET_TAG == 0);
+                let tag_field = find_tag_field(SLOTS_FIELD, global_slot);
+                let assembler = &mut self.code_assembler;
+                let done_label = assembler.create_label();
+                assembler.emit_compare_byte_zero(tag_field);
+                assembler.emit_jump_if(NOT_EQUAL_CONDITION, done_label);
+                assembler.emit_store_tag(tag_field, NULL_TAG);
+                assembler.place_label(done_label);
+            }
+            CodeInstruction::ShareGlobal {
+                target_slot,
+                global_slot,
+            } => {
+                let target_field = find_cell_field(self.slot_base, target_slot);
+                let assembler = &mut self.code_assembler;
+                assembler
+                    .emit_load_effective(RSI_REGISTER, find_cell_field(SLOTS_FIELD, global_slot));
+                assembler.emit_load_effective(RDI_REGISTER, target_field);
+                self.emit_offset_call(NPHP_SHARE_VALUE_ADDRESS, block_index, instruction_line);
+            }
             CodeInstruction::ReadShared {
                 target_slot,
                 variable_slot,
@@ -14437,7 +14458,12 @@ pub(crate) fn list_read_slots(
             None,
         ),
         CodeInstruction::ReadGlobal { global_slot, .. }
-        | CodeInstruction::UnsetGlobal { global_slot } => (Some(global_slot), None, None),
+        | CodeInstruction::UnsetGlobal { global_slot }
+        | CodeInstruction::FillGlobal { global_slot } => (Some(global_slot), None, None),
+        CodeInstruction::ShareGlobal {
+            target_slot,
+            global_slot,
+        } => (Some(target_slot), Some(global_slot), None),
         CodeInstruction::ListGlobals { .. } => (None, None, None),
         CodeInstruction::UnsetSlot { variable_slot, .. }
         | CodeInstruction::StepSlot { variable_slot, .. }

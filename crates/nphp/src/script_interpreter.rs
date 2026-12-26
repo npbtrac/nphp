@@ -11336,6 +11336,13 @@ impl<'run> ScriptInterpreter<'run> {
                                 .note_real_path(&script_file.file_path, canonical_path);
                         }
                     }
+                    #[cfg(not(nphp_runtime))]
+                    if checked_place.frame_index == crate::script_bytecode::NO_CHANGED_FRAME {
+                        return Err(InstructionFailure::DescribedFailure(format!(
+                            "{} changed since the script began, which is not supported beside \"&\", global or static",
+                            script_file.file_path
+                        )));
+                    }
                     let name_value =
                         self.constant_values[checked_place.name_index as usize].clone();
                     let file_value = self.run_arriving_code(
@@ -11410,9 +11417,20 @@ impl<'run> ScriptInterpreter<'run> {
                 self.find_script_cells()[global_slot as usize] = ScriptValue::NoValue;
                 Ok(())
             }
+            #[cfg(nphp_runtime)]
+            CodeInstruction::FillGlobal { .. } | CodeInstruction::ShareGlobal { .. } => Ok(()),
+            #[cfg(not(nphp_runtime))]
+            CodeInstruction::FillGlobal { global_slot } => {
+                let global_cell = &mut self.find_script_cells()[global_slot as usize];
+                if matches!(global_cell, ScriptValue::NoValue) {
+                    *global_cell = ScriptValue::NullValue;
+                }
+                Ok(())
+            }
             CodeInstruction::ReadShared { .. }
             | CodeInstruction::WriteShared { .. }
             | CodeInstruction::ShareSlot { .. }
+            | CodeInstruction::ShareGlobal { .. }
             | CodeInstruction::ShareSpread { .. }
             | CodeInstruction::BindResult { .. }
             | CodeInstruction::StartSharedWalk { .. }

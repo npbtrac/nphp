@@ -59,3 +59,11 @@ $a = [1]; $a[$p] = lose($q); foreach ($a as $i => $v) echo "$i=>$v "; echo "\n";
 $c = "$p" . lose($q); echo $c, "\n"; $c = "$p$never"; echo $c, "|\n";
 function inner() { $s = 1; $t = &$s; $g = [1, 2, 3]; $h = &$g; $z = $s + put($s, 5) * $s; echo $z, ' ', $g[$s - 5] + $g[put($s, 2)] + $g[$s], "\n"; $g[$s] = put($s, 0); echo $g[0], $g[2], "\n"; for ($s = 0; $s < put($e, 3); $s++) echo $s . put($s, $s + 1), ' '; echo "\n"; }
 inner(); inner();
+// The first variable with no value warns first, each at its line.
+function warn_apart() { echo cut_text($b . $d), "|\n"; echo $b . $d . $e . $d, "|\n"; $r = &$d; }
+function warn_after() { echo $b . ($q[$d] ?? 'n'), cut_text($b . ($q[$d] ?? 'n')), "\n"; echo $b + ($q[$d] ?? 1), "\n"; $r = &$b; }
+function cut_text($v) { return $v; }
+function add_nothing() { $a .= 'x'; echo $a, "\n"; $b += 2; $c = [&$a, &$b]; echo $c[1], "\n"; }
+warn_apart();
+warn_after();
+add_nothing();

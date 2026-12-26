@@ -431,24 +431,6 @@ fn refuse_before_running() {
             ),
         ),
         (
-            "static",
-            "<?php function add_two() { static $a; }",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: the keyword \"static\" in main.php on line 1\n",
-            ),
-        ),
-        (
-            "global",
-            "<?php function add_two() { global $a; }",
-            (
-                FAILURE_EXIT_CODE,
-                "",
-                "nphp: not supported: the keyword \"global\" in main.php on line 1\n",
-            ),
-        ),
-        (
             "closure",
             "<?php $add_two = function ($a) {};",
             (
