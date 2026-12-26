@@ -3261,8 +3261,7 @@ impl NativeCompiler<'_> {
         self.allows_handing = false;
         self.held_value = None;
         self.held_float = None;
-        self.code_assembler
-            .place_label(instruction_labels[instruction_items.len()]);
+        let past_label = instruction_labels[instruction_items.len()];
         if bytecode_program.block_items[block_index]
             .body_function
             .is_some()
@@ -3280,6 +3279,7 @@ impl NativeCompiler<'_> {
             if ends_returning {
                 assembler.begin_cold_code();
             }
+            assembler.place_label(past_label);
             assembler.emit_store_tag(RETURN_CELL_FIELD + CELL_TAG_OFFSET, NULL_TAG);
             if ends_returning {
                 assembler.emit_jump(function_end_label);
@@ -3289,6 +3289,7 @@ impl NativeCompiler<'_> {
             self.emit_function_end(&bytecode_program.frame_items[frame_index]);
         } else {
             // A file's `return` ends its block.
+            self.code_assembler.place_label(past_label);
             self.code_assembler.place_label(self.function_end_label);
         }
         self.code_assembler.emit_return();
