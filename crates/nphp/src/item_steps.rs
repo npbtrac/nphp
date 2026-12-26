@@ -2697,7 +2697,8 @@ fn spread_items(
 /// holds: when they add the elements with no message, and none reads that
 /// variable.
 #[cfg(not(nphp_runtime))]
-#[inline(always)]
+#[cfg_attr(nphp_borrows_lists, inline(never))]
+#[cfg_attr(not(nphp_borrows_lists), inline(always))]
 fn remake_array(
     slot_cells: &mut [ScriptValue],
     target_slot: u32,

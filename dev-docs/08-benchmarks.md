@@ -3560,6 +3560,17 @@ next, with the same instructions, and `script-epic-34.php` 223 ms or 269
 ms. Each piece now has its own place in those 4 MiB
 (`native_layout.rs`), and these two no longer change from build to build.
 
+**A compiled program that includes files holds less.** CI measured
+`script-epic-12-include.php` at 2,508 KiB, 10.1% of PHP's memory, over
+its goal, and `main` at 9.9% in one of its runs: functions new since the
+list of used functions was written stood alone, each with 64 KiB of the
+program's file. The list was written again until it no longer changed
+(five times), and functions of the piece for `eval` that were copied into
+several others are there once: 1,900 KiB on the Xeon, 2,030 KiB on `main`.
+How much Linux maps depends on how the file came into its cache too. With
+the file written 256 KiB at a time, as much as CI measures is held:
+2,472 KiB before, 1,972 KiB now.
+
 **A program that never ended, on `main` too.** A compiled program that
 looked for a key it didn't find, then added or took out another element
 the quick way, could look for a place of the array's index for ever: the

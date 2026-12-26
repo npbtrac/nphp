@@ -568,7 +568,8 @@ pub fn hash_key_word(hash_seed: (u64, u64), key_word: u64) -> u32 {
 }
 
 /// The hash of a string that is not packed.
-#[inline(always)]
+#[cfg_attr(nphp_borrows_lists, inline(never))]
+#[cfg_attr(not(nphp_borrows_lists), inline(always))]
 fn hash_long_key(hash_seed: (u64, u64), key_bytes: &[u8]) -> u32 {
     (NameHasher::hash_bytes(hash_seed, key_bytes) >> 32) as u32 | TEXT_KEY_FLAG
 }
@@ -3863,7 +3864,8 @@ impl ArrayValue {
     /// gives until it gives none, `room_count` at most. Its next key is
     /// its next place, also with no value (`ZEND_HASH_FILL_PACKED`).
     /// `None` past a memory limit.
-    #[inline(always)]
+    #[cfg_attr(nphp_borrows_lists, inline(never))]
+    #[cfg_attr(not(nphp_borrows_lists), inline(always))]
     pub fn fill_list(
         room_count: usize,
         mut give_value: impl FnMut() -> Option<ItemValue>,

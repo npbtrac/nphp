@@ -19760,7 +19760,8 @@ fn call_number_cells(
 /// A call of a function on numbers whose values need no conversion:
 /// `false`, with nothing done, for others, and for a function with no
 /// quick rules.
-#[inline(always)]
+#[cfg_attr(nphp_borrows_lists, inline(never))]
+#[cfg_attr(not(nphp_borrows_lists), inline(always))]
 fn call_packed_operands(
     slot_cells: &mut [ScriptValue],
     constant_values: &[ScriptValue],

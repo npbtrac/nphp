@@ -168,6 +168,7 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $range_total += $letter_range[$first_number % 10] === 'abcdefghij'[$first_number % 10] ? 1 : 0;
     $range_check += 3 * $first_number + 49 + 50 + 5 + 0.5 + 1;
 }
+echo "\ntotals\n";
 echo $number_total, ' ', $number_check, "\n";
 echo $search_total, ' ', $search_check, "\n";
 echo $name_total, ' ', $name_check, "\n";

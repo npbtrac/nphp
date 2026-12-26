@@ -270,7 +270,7 @@ fn watch_source_files(source_list_path: &Path, output_folder: &Path) {
 
 /// The modules and functions of the piece for `eval` that read and compile
 /// code, as the names in the compiled code have them.
-const READING_NAMES: [&str; 13] = [
+const READING_NAMES: [&str; 14] = [
     "eval_runtime12source_lexer",
     "eval_runtime12direct_lexer",
     "eval_runtime13script_reader",
@@ -285,6 +285,8 @@ const READING_NAMES: [&str; 13] = [
     "16find_number_step",
     "17add_light_program",
     "9PartialEq2eq",
+    // And what it left in variables, once it ran.
+    "17split_left_values",
 ];
 
 /// More for the pieces for `eval` and for names, which are most of a
