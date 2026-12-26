@@ -269,7 +269,14 @@ impl ValueNotice {
     }
 
     /// The message, as PHP gives it.
+    #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        self.write_text(message_writer)
+    }
+
+    /// [`Self::write_message`], in one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut dyn Write) -> core::fmt::Result {
+        let message_writer = &mut message_writer;
         match self {
             ValueNotice::NonNumericValue => {
                 message_writer.write_str("A non-numeric value encountered")

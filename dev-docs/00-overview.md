@@ -429,23 +429,37 @@ can call one, by its name or by a name worked out while it runs.
   whole number or a string where it wants a key, and nothing to convert
   or to warn of. It gives up on any other, with nothing done, and
   `array_functions.rs` then converts, warns or throws as PHP does.
-- **What a loop over the values does at once.** With AVX2, two places of
-  an array are looked at in one step (`crates/nphp/src/item_scans.rs`):
-  to search a whole number, to add, for `min` and `max` of an array, and
-  to see whether an array that is let go of holds any string or array.
+- **What a loop over the values does at once.** With AVX2, up to 16
+  places of an array are looked at in one step
+  (`crates/nphp/src/item_scans.rs`): 16 to search a whole number, eight
+  for `min` and `max` of an array, and fewer to add and to see whether an
+  array that is let go of holds any string or array. A processor without
+  AVX2 looks at them one by one.
   A sum of whole numbers is looked at for 64 bits after each 256 values,
   and added again one by one when it may have passed them. A string is
   compared by its length and its first bytes, then as a whole.
 - **Arrays made at once.** `array_column` and `array_count_values` fill
   their array with nothing else using it
   (`crates/nphp/src/array_fillers.rs`), and write its header last.
-  `array_count_values` counts up to 255 values at a time on the stack,
-  each at the place its bits give among 256, in three passes with
-  nothing to guess; two values that share a place are counted in the
-  table instead. The rows of `array_column` were most often made by the
-  same line, so the element is looked at first where the row before had
-  it
-  (`crates/nphp/src/row_keys.rs`).
+  `array_count_values` counts up to 255 values at a time on the stack
+  (4.3 KiB while it runs), each at the place its bits give among 256, in
+  one pass with nothing to guess; two values that share a place are
+  counted in the table instead. The rows of `array_column` were most
+  often made by the same line, so the element is looked at first where
+  the row before had it (`crates/nphp/src/row_keys.rs`), and with a key
+  for each value 64 rows are read before their values are written (1 KiB
+  of the stack).
+- **A new array takes the block of the one it replaces.** In
+  `$keys = array_keys($items);` the array `$keys` held goes when the call
+  ends. When nothing else uses it, the function doesn't read it, it has
+  the same form and the same room, and it holds no arrays, the new array
+  is written in its block: no block is given back and none is asked for.
+  Interpreter mode moves the old array out of the variable for the call
+  (`call_with_spare` in `crates/nphp/src/array_items.rs`); a compiled
+  program writes the variable's address in a field of its memory
+  (`SPARE_CELL_FIELD`). A call that leaves the quick way does so with the
+  old array still whole. Nothing is kept from one call to the next, so
+  this is no cache and takes no memory.
 - **In interpreter mode's loop of numbers** these calls have a routine
   each, as those of the functions on numbers do
   (`crates/nphp/src/direct_calls.rs`): the call finds no function while
@@ -455,7 +469,9 @@ can call one, by its name or by a name worked out while it runs.
   multiplication, as a whole number is. So every lookup by a short
   string, in these functions and out of them, takes fewer steps.
 - **`array_key_exists` is no call**, as in PHP: its messages show no
-  frame in a stack trace. `array_rand` picks as PHP does after
+  frame in a stack trace. A compiled program looks for a whole number or
+  a short string in its own code, as `isset` does, and calls the function
+  for any other key. `array_rand` picks as PHP does after
   `mt_srand`, and from nphp's own random numbers with no seed.
 
 ## The two modes
@@ -1931,7 +1947,9 @@ declared only in some runs, `strict_numbers.php` for calls under
 `strict_types`, and `number_global_writes.php` for variables that
 functions and an error handler write through `$GLOBALS` meanwhile),
 the functions that look into an array (epic 21, story 1:
-`array_lookups.php`, and `array_lookup_calls.php` with arrays made at
+`array_lookups.php`; `array_lookup_rows.php` for rows, counts and keys of
+many shapes; `array_lookup_targets.php` for results put where another
+array was; and `array_lookup_calls.php` with arrays made at
 random once),
 and every form of `if`, `while`, `for`, comments and `echo`. A test runs
 each with `php -n` 8.5.13 and with nphp in both modes, and nphp must

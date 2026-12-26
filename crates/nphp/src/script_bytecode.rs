@@ -3226,7 +3226,7 @@ pub fn find_set_variables(
                 out_words.fill(0);
             }
             CodeInstruction::IncludeFile { .. } => {
-                for &variable_slot in &unset_scope.slot_items {
+                for &variable_slot in unset_scope.slot_items.iter() {
                     if let Some(out_word) = out_words.get_mut(variable_slot / 64) {
                         *out_word &= !(1 << (variable_slot % 64));
                     }
@@ -3312,7 +3312,7 @@ pub fn find_set_variables(
     if unset_scope.reaches_outside {
         set_variable_map.word_items.fill(0);
     }
-    for &variable_slot in &unset_scope.outside_slots {
+    for &variable_slot in unset_scope.outside_slots.iter() {
         for map_words in set_variable_map.word_items.chunks_exact_mut(word_count) {
             if let Some(map_word) = map_words.get_mut(variable_slot / 64) {
                 *map_word &= !(1 << (variable_slot % 64));

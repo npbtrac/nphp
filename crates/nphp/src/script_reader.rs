@@ -18,7 +18,6 @@
 //! or not, so no script can overflow the stack or loop while it is read.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::rc::Rc;
 use alloc::string::{String, ToString};
@@ -43,7 +42,7 @@ use crate::script_program::{
     ArgumentName, ArrayElement, AssignTarget, CombineOperator, ConditionBranch, FixedKind,
     FunctionBody, FunctionParameter, IncludeKind, LogicOperator, MatchArm, NameMap, NamedCall,
     PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
-    ScriptStatement, SwitchCase, TemplatePart, UnsetScope,
+    ScriptStatement, SmallSet, SwitchCase, TemplatePart, UnsetScope,
 };
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
 use crate::source_lexer::{
@@ -292,7 +291,7 @@ struct ProgramReader {
     /// The first name that each call by name gives a value
     /// (`$name(size: 1)`, `call_user_func('name', size: 1)`): the functions
     /// with such a parameter may be what it calls.
-    found_argument_names: BTreeSet<Box<str>>,
+    found_argument_names: SmallSet<Box<str>>,
     /// Whether the program is code that arrives while the script runs
     /// (from `eval`, or an include with a worked-out path).
     is_eval_code: bool,

@@ -9,7 +9,7 @@ use crate::array_blocks::{ArrayKey, ArrayValue, ArrayView, LastMiss};
 use crate::native_layout::{
     ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, STATIC_COUNT, NULL_TAG,
     KEPT_BLOCKS_ADDRESS, KEPT_KEYS_ADDRESS, KEPT_KEYS_SIZE, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
-    RECENT_PLACES_ADDRESS, SPARE_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
+    RECENT_PLACES_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 pub use crate::native_layout::KEPT_BLOCK_COUNT;
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, MOST_PACKED_KEY, pack_key_bytes};
@@ -327,10 +327,14 @@ impl ItemValue {
     #[allow(dead_code)]
     #[inline(always)]
     pub fn take_spare_item() -> Option<&'static mut ItemValue> {
+        // The other pieces make no array for such a call.
+        #[cfg(not(nphp_takes_spares))]
+        return None;
+        #[cfg(nphp_takes_spares)]
         // Safety: the field is the program's own; its cell is one of the
         // program's that holds a value, which no other code uses while a
         // function on arrays runs, as it is none of the function's own.
-        unsafe { core::mem::take(&mut *(SPARE_CELL_ADDRESS as *mut Option<&'static mut ItemValue>)) }
+        unsafe { core::mem::take(&mut *(crate::native_layout::SPARE_CELL_ADDRESS as *mut Option<&'static mut ItemValue>)) }
     }
 
     /// Its whole number, or anything for another value.

@@ -373,7 +373,29 @@ impl core::fmt::Write for MessageWriter {
 /// address of its bytes at MESSAGE_ADDRESS, then, when they fit, the
 /// bytes after it; else a block of the heap, which stays. Gives its
 /// length.
+#[inline(always)]
 pub fn write_message(write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result) -> u64 {
+    write_message_once(&mut run_once(write_text))
+}
+
+/// A writer of a message as code that isn't copied for each one takes it:
+/// it writes the first time it is called.
+#[inline(always)]
+fn run_once(
+    write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
+) -> impl FnMut(&mut MessageWriter) -> core::fmt::Result {
+    let mut write_text = Some(write_text);
+    move |message_writer| match write_text.take() {
+        Some(write_text) => write_text(message_writer),
+        None => Ok(()),
+    }
+}
+
+/// [`write_message`], in one copy for all the messages.
+#[inline(never)]
+fn write_message_once(
+    write_text: &mut dyn FnMut(&mut MessageWriter) -> core::fmt::Result,
+) -> u64 {
     let mut message_writer = MessageWriter::create_writer(
         (MESSAGE_ADDRESS + 8) as *mut u8,
         MESSAGE_SIZE as usize - 8,
@@ -390,6 +412,7 @@ pub fn write_message(write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::R
 /// Writes a failure's message ([`write_message`]), after the byte of its
 /// kind ([`FATAL_KIND`], [`OWN_LIMIT_KIND`], or the class PHP throws);
 /// gives its length.
+#[inline(always)]
 pub fn write_stop(
     stop_kind: u8,
     write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
@@ -432,15 +455,18 @@ fn append_listed_views<'value>(
     function_name: &str,
     argument_views: &mut dyn Iterator<Item = ValueView<'value>>,
 ) -> u64 {
-    append_frame_text(message_length, |frame_writer| {
-        write_call_frame(function_name.as_bytes(), argument_views, frame_writer)
+    append_frame_text(message_length, &mut |frame_writer| {
+        write_call_frame(function_name.as_bytes(), &mut *argument_views, frame_writer)
     })
 }
 
-/// As [`append_call_frame`], with a frame `write_frame` writes.
+/// As [`append_call_frame`], with a frame `write_frame` writes. One copy
+/// for all the callers: it is only written when the script stops.
+#[cold]
+#[inline(never)]
 pub fn append_frame_text(
     message_length: u64,
-    write_frame: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
+    write_frame: &mut dyn FnMut(&mut MessageWriter) -> core::fmt::Result,
 ) -> u64 {
     // Safety: `message_length` is what write_message gave for the message
     // whose address it left at MESSAGE_ADDRESS.
@@ -479,9 +505,19 @@ pub fn append_frame_text(
 /// block at PENDING_ADDRESS (8 bytes of used length, then entries, each
 /// on 8 bytes: the level, the message's length, and the message), which
 /// grows as needed.
+#[inline(always)]
 pub fn keep_message(
     error_level: i64,
     write_text: impl FnOnce(&mut MessageWriter) -> core::fmt::Result,
+) {
+    keep_message_once(error_level, &mut run_once(write_text));
+}
+
+/// [`keep_message`], in one copy for all the messages.
+#[inline(never)]
+fn keep_message_once(
+    error_level: i64,
+    write_text: &mut dyn FnMut(&mut MessageWriter) -> core::fmt::Result,
 ) {
     // Written by the writer before it is read: not cleared first.
     let mut fixed_bytes = [core::mem::MaybeUninit::<u8>::uninit(); 256];

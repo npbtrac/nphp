@@ -33,6 +33,7 @@ mod native_layout;
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(nphp_runtime)");
     println!("cargo::rustc-check-cfg=cfg(nphp_borrows_lists)");
+    println!("cargo::rustc-check-cfg=cfg(nphp_takes_spares)");
     println!("cargo::rerun-if-changed=used_runtime_functions.txt");
     order_hot_functions();
     let output_folder = PathBuf::from(std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"));
@@ -128,10 +129,10 @@ fn build_runtime_piece(
         .args(["--crate-name", piece_name])
         .args(library_builds::RUNTIME_OPTIONS)
         .args(["-C", "lto=fat"])
-        .args(if borrows_lists {
-            &["--cfg", "nphp_borrows_lists"][..]
-        } else {
-            &[]
+        .args(match piece_name {
+            "eval_runtime" => &["--cfg", "nphp_borrows_lists"][..],
+            "arrays_runtime" => &["--cfg", "nphp_takes_spares"],
+            _ => &[],
         })
         .arg(format!("runtime/{source_name}.rs"))
         .arg(format!("--emit=link={}", library_path.display()))

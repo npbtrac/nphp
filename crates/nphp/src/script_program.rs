@@ -8,7 +8,6 @@
 //! variables of the file that includes it), or a function's.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -846,6 +845,51 @@ impl IncludeKind {
     }
 }
 
+/// A few different values in order: in a program that carries the piece for
+/// `eval`, a tenth of the code of the library's set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmallSet<Item>(Vec<Item>);
+
+impl<Item: Ord> SmallSet<Item> {
+    pub const fn new() -> SmallSet<Item> {
+        SmallSet(Vec::new())
+    }
+
+    pub fn contains<Looked: Ord + ?Sized>(&self, looked_item: &Looked) -> bool
+    where
+        Item: core::borrow::Borrow<Looked>,
+    {
+        self.0
+            .binary_search_by(|held_item| held_item.borrow().cmp(looked_item))
+            .is_ok()
+    }
+
+    /// `false` when it is there already.
+    pub fn insert(&mut self, new_item: Item) -> bool {
+        match self.0.binary_search(&new_item) {
+            Ok(_) => false,
+            Err(item_place) => {
+                self.0.insert(item_place, new_item);
+                true
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> core::slice::Iter<'_, Item> {
+        self.0.iter()
+    }
+}
+
+impl<Item: Ord> Default for SmallSet<Item> {
+    fn default() -> SmallSet<Item> {
+        SmallSet::new()
+    }
+}
+
 /// The variables of a scope that code in it can take the value of away
 /// (`unset`), by name or not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -854,13 +898,13 @@ pub struct UnsetScope {
     /// code that arrives while the script runs.
     pub reaches_any_variable: bool,
     /// The slots of those `unset` names, in order.
-    pub slot_items: BTreeSet<usize>,
+    pub slot_items: SmallSet<usize>,
     /// Whether the scope has labels, which `goto` reaches from places
     /// where fewer variables have a value.
     pub has_labels: bool,
     /// The variables of the script's own scope `unset($GLOBALS['name'])`
     /// names, in any scope: no place in the code surely has them set.
-    pub outside_slots: BTreeSet<usize>,
+    pub outside_slots: SmallSet<usize>,
     /// Whether `unset($GLOBALS[<value>])` can name any of them.
     pub reaches_outside: bool,
     /// Whether the scope changes an array or a string where it is: writes

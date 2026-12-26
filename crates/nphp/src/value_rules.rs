@@ -459,7 +459,14 @@ impl OperationFailure {
     }
 
     /// The message, as PHP gives it (nphp's own words for its limits).
+    #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        self.write_text(message_writer)
+    }
+
+    /// [`Self::write_message`], in one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut dyn Write) -> core::fmt::Result {
+        let message_writer = &mut message_writer;
         match self {
             OperationFailure::DivisionByZero => message_writer.write_str("Division by zero"),
             OperationFailure::ModuloByZero => message_writer.write_str("Modulo by zero"),
@@ -4835,7 +4842,14 @@ impl FunctionFailure<'_> {
     }
 
     /// The message, as PHP gives it (nphp's own words for its limits).
+    #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        self.write_text(message_writer)
+    }
+
+    /// [`Self::write_message`], in one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut dyn Write) -> core::fmt::Result {
+        let message_writer = &mut message_writer;
         match self {
             FunctionFailure::NotCallable(value_type) => {
                 write!(message_writer, "Value of type {value_type} is not callable")
@@ -6158,7 +6172,14 @@ impl NameFailure<'_> {
     }
 
     /// The message, as PHP gives it (nphp's own words for its limits).
+    #[inline(always)]
     pub fn write_message(self, message_writer: &mut impl Write) -> core::fmt::Result {
+        self.write_text(message_writer)
+    }
+
+    /// [`Self::write_message`], in one copy for all it is written to.
+    fn write_text(self, mut message_writer: &mut dyn Write) -> core::fmt::Result {
+        let message_writer = &mut message_writer;
         match self {
             NameFailure::UnsetName(name_bytes) => {
                 message_writer.write_str("Undefined variable $")?;

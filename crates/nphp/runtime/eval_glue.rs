@@ -293,7 +293,7 @@ impl CompiledHost {
 #[derive(Default)]
 pub(crate) struct IncludedStore {
     /// Each with the number of the file among those included.
-    other_paths: alloc::collections::BTreeMap<String, u32>,
+    other_paths: crate::script_program::NameMap<String, u32>,
 }
 
 impl IncludedStore {
