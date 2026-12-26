@@ -1,7 +1,7 @@
 //! `global $name;` and `static $name = <value>;` (epic 19, #129, story 4), in
 //! both modes. What they give is checked against PHP in
-//! `comparison/same_output/{global,static}_variables.php` and
-//! `linked_in_files.php`.
+//! `comparison/same_output/{global,static}_variables.php`,
+//! `copied_linked_calls.php` and `linked_in_files.php`.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 mod common;
@@ -264,4 +264,86 @@ fn hold_many_links() {
         "{:?}",
         run_answer.error_text
     );
+}
+
+/// An error in a small function another small one called, both copied where
+/// they are called: the stack trace names both calls, with the values they
+/// got, and a `global` variable's before it changes.
+#[test]
+fn name_copied_calls() {
+    let function_text = "<?php
+function pass_total($n) { global $total; add_into($total, $n); }
+function add_into(&$t, $n) { $t += $n; }
+function step_total() { global $total; step_it($total); }
+function step_it(&$t) { $t++; }
+function keep_count($n) { static $kept = 10; add_into($kept, $n); return $kept; }
+function twice_both($a, $b) { return add_both($a, $b) * add_both($b, $a); }
+function add_both($x, $y) { return $x + $y; }
+function call_typed($a) { return take_whole($a) + 1; }
+function take_whole(int $x): int { return $x * 2; }
+$total = 5; $list = [1];
+";
+    for (test_name, script_line, (error_text, error_line), call_items) in [
+        (
+            "two-copies",
+            "echo twice_both($list, 5);",
+            ("Unsupported operand types: array + int", 8),
+            [(7, "add_both(Array, 5)"), (12, "twice_both(Array, 5)")],
+        ),
+        (
+            "changed-global",
+            "pass_total($list);",
+            ("Unsupported operand types: int + array", 3),
+            [(2, "add_into(5, Array)"), (12, "pass_total(Array)")],
+        ),
+        (
+            "array-global",
+            "$total = $list; pass_total(5);",
+            ("Unsupported operand types: array + int", 3),
+            [(2, "add_into(Array, 5)"), (12, "pass_total(5)")],
+        ),
+        (
+            "stepped-global",
+            "$total = $list; step_total();",
+            ("Cannot increment array", 5),
+            [(4, "step_it(Array)"), (12, "step_total()")],
+        ),
+        (
+            "changed-static",
+            "keep_count(3); keep_count($list);",
+            ("Unsupported operand types: int + array", 3),
+            [(6, "add_into(13, Array)"), (12, "keep_count(Array)")],
+        ),
+        (
+            "typed-value",
+            "echo call_typed('abc');",
+            (
+                "take_whole(): Argument #1 ($x) must be of type int, string given, \
+                 called in ROOT/main.php on line 9 and defined",
+                10,
+            ),
+            [(9, "take_whole('abc')"), (12, "call_typed('abc')")],
+        ),
+    ] {
+        let run_answer = run_both_modes(
+            test_name,
+            &[("main.php", &format!("{function_text}{script_line}\n"))],
+        );
+        let [(inner_line, inner_call), (outer_line, outer_call)] = call_items;
+        assert_eq!(
+            run_answer,
+            RunAnswer {
+                exit_code: Some(FAILURE_EXIT_CODE),
+                output_text: format!(
+                    "\nFatal error: Uncaught TypeError: {error_text} in ROOT/main.php:{error_line}\n\
+                     Stack trace:\n\
+                     #0 ROOT/main.php({inner_line}): {inner_call}\n\
+                     #1 ROOT/main.php({outer_line}): {outer_call}\n\
+                     #2 {{main}}\n  thrown in ROOT/main.php on line {error_line}\n"
+                ),
+                error_text: String::new(),
+            },
+            "{test_name}"
+        );
+    }
 }

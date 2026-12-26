@@ -175,8 +175,7 @@ impl ScriptInterpreter<'_> {
                 }
             },
         };
-        self.write_slot(target_slot, found_value);
-        self.check_messages()
+        self.give_call_result(target_slot, found_value)
     }
 
     /// `$name = ...` of a variable used with `&`.
