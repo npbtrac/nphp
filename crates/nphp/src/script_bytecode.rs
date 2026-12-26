@@ -4891,6 +4891,16 @@ fn flatten_pattern(
     is_flattened
 }
 
+/// Whether the value has to be worked out: a variable before it that is
+/// used with `&` is read after, as what works it out may change that
+/// variable, or warn.
+fn has_own_steps(script_expression: &ScriptExpression) -> bool {
+    !matches!(
+        script_expression,
+        ScriptExpression::ConstantValue(_) | ScriptExpression::VariableRead { .. }
+    ) && !is_shared_read(script_expression)
+}
+
 /// Whether working out `script_expression` may change a variable: an
 /// assignment, `++` or `--`, an `include` or `eval`, whose code shares
 /// the variables, and, to be safe, anything else that is not a value
@@ -13437,8 +13447,7 @@ impl BlockCompiler {
             // PHP joins two parts once it has both.
             let late_compiled = match part_items {
                 [_, other_part]
-                    if waiting_items.is_empty()
-                        && is_changing_variables(&other_part.part_value) =>
+                    if waiting_items.is_empty() && has_own_steps(&other_part.part_value) =>
                 {
                     self.compile_late(part_value, false)
                 }
@@ -13522,9 +13531,9 @@ impl BlockCompiler {
         let mut joined_slot = None;
         let mut is_array_first = false;
         let mut waiting_items: Vec<CompiledValue> = Vec::new();
-        let is_second_changing = part_values
+        let is_second_worked_out = part_values
             .get(1)
-            .is_some_and(|second_value| is_changing_variables(second_value));
+            .is_some_and(|second_value| has_own_steps(second_value));
         for (part_index, part_value) in part_values.into_iter().enumerate() {
             let is_variable = matches!(part_value, ScriptExpression::VariableRead { .. });
             let is_waiting_variable = waiting_items.iter().any(|waiting_compiled| {
@@ -13538,7 +13547,11 @@ impl BlockCompiler {
             {
                 self.flush_join_parts(&mut joined_slot, &mut waiting_items, line_number);
             }
-            let late_compiled = match part_index == 0 && is_second_changing {
+            for waiting_compiled in &mut waiting_items {
+                *waiting_compiled =
+                    self.settle_warning(*waiting_compiled, is_shared_read(part_value), line_number);
+            }
+            let late_compiled = match part_index == 0 && is_second_worked_out {
                 true => self.compile_late(part_value, false),
                 false => None,
             };
@@ -14531,7 +14544,12 @@ impl BlockCompiler {
                 let name_compiled = self.compile_value(name_value);
                 let right_compiled = self.compile_value(right_value);
                 let name_operand = self.compile_steady_name(name_value, Some(name_compiled));
-                let value_slot = self.emit_read_by_name(name_operand, *name_line);
+                // A name the reader made for a variable has no line.
+                let read_line = match *name_line {
+                    0 => line_number,
+                    name_line => name_line,
+                };
+                let value_slot = self.emit_read_by_name(name_operand, read_line);
                 (value_slot, right_compiled, name_operand)
             }
             AssignTarget::TextOffset { .. } => {
@@ -14776,7 +14794,7 @@ impl BlockCompiler {
         right_value: &ScriptExpression,
         line_number: u32,
     ) -> (CompiledValue, CompiledValue) {
-        let late_compiled = match is_changing_variables(right_value) {
+        let late_compiled = match has_own_steps(right_value) {
             true => self.compile_late(left_value, false),
             false => None,
         };
