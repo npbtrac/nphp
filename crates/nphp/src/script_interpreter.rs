@@ -11280,14 +11280,18 @@ impl<'run> ScriptInterpreter<'run> {
                 }
                 self.check_messages()
             }
-            CodeInstruction::StartSharedWalk { list_slot } => self.start_shared_walk(list_slot),
+            CodeInstruction::StartSharedWalk {
+                list_slot,
+                walked_slot,
+            } => self.start_shared_walk(list_slot, walked_slot),
             CodeInstruction::WalkShared {
                 list_slot,
+                walked_slot,
                 value_slot,
                 key_slot,
                 target_index,
             } => {
-                if self.walk_shared([list_slot, value_slot, key_slot])? {
+                if self.walk_shared([list_slot + 1, walked_slot, value_slot, key_slot])? {
                     *instruction_index = target_index as usize;
                     Ok(())
                 } else {
@@ -12629,7 +12633,28 @@ impl<'run> ScriptInterpreter<'run> {
     /// The start of a `foreach` by reference
     /// ([`CodeInstruction::StartSharedWalk`]).
     #[inline(never)]
-    fn start_shared_walk(&mut self, list_slot: u32) -> Result<(), InstructionFailure> {
+    fn start_shared_walk(
+        &mut self,
+        list_slot: u32,
+        walked_slot: u32,
+    ) -> Result<(), InstructionFailure> {
+        if walked_slot != list_slot {
+            let walked_view =
+                view_value(&self.slot_cells[walked_slot as usize]).unwrap_or(ValueView::NullValue);
+            if !matches!(walked_view, ValueView::ArrayItems(_)) {
+                let mut warning_text = String::new();
+                let _ = write_walk_warning(walked_view, &mut warning_text);
+                self.add_message(E_WARNING, warning_text);
+                return self.check_messages();
+            }
+            let record_address =
+                crate::walk_records::start_walk().ok_or_else(create_text_failure)?;
+            self.write_slot(
+                list_slot + 1,
+                ScriptValue::IntegerNumber(record_address as i64),
+            );
+            return Ok(());
+        }
         let walked_value = match self.take_slot(list_slot) {
             ScriptValue::SharedValue(shared_value) => shared_value,
             walked_value => create_item(walked_value)
@@ -12713,25 +12738,61 @@ impl<'run> ScriptInterpreter<'run> {
     #[inline(never)]
     fn walk_shared(
         &mut self,
-        [list_slot, value_slot, key_slot]: [u32; 3],
+        [record_slot, walked_slot, value_slot, key_slot]: [u32; 4],
     ) -> Result<bool, InstructionFailure> {
-        let (ScriptValue::SharedValue(walked_value), &ScriptValue::IntegerNumber(record_address)) = (
-            &self.slot_cells[list_slot as usize],
-            &self.slot_cells[list_slot as usize + 1],
-        ) else {
+        let ScriptValue::IntegerNumber(record_number) = self.slot_cells[record_slot as usize]
+        else {
             return Ok(false);
         };
-        // The loop's variable may be the array's.
-        let walked_value = walked_value.clone();
+        let record_address = record_number as u64;
+        if let Ok([walked_cell, value_cell]) = self
+            .slot_cells
+            .get_disjoint_mut([walked_slot as usize, value_slot as usize])
+            && let (Some(walked_item), Some(value_item)) = (
+                walked_cell.see_through_mut().find_item_mut(),
+                value_cell.find_item_mut(),
+            )
+            // Safety: the slot has the record of the loop, which goes on.
+            && let Some(item_place) = unsafe {
+                crate::walk_records::turn_quickly(record_address, walked_item, value_item)
+            }
+        {
+            if key_slot != NO_RESULT_SLOT {
+                self.write_walked_key(walked_slot, key_slot, item_place)?;
+            }
+            return Ok(true);
+        }
+        self.walk_slowly(record_address, [walked_slot, value_slot, key_slot])
+    }
+
+    /// [`Self::walk_shared`] for the first turn, the last one, and one
+    /// after something else changed the array or the loop's variable.
+    #[cold]
+    #[inline(never)]
+    fn walk_slowly(
+        &mut self,
+        record_address: u64,
+        [walked_slot, value_slot, key_slot]: [u32; 3],
+    ) -> Result<bool, InstructionFailure> {
+        // The loop's variable may be the array's: the reference is kept.
+        let walked_cell = &mut self.slot_cells[walked_slot as usize];
+        let kept_reference = match walked_cell {
+            ScriptValue::SharedValue(shared_value) => Some(shared_value.clone()),
+            _ => None,
+        };
+        let Some(walked_item) = walked_cell.see_through_mut().find_item_mut() else {
+            return Ok(false);
+        };
         // Safety: the slot has the record of the loop, which goes on.
-        let found_element =
-            unsafe { crate::walk_records::find_next(record_address as u64, &walked_value) };
+        let found_element = unsafe { crate::walk_records::find_next(record_address, walked_item) };
         let (shared_value, item_place) = match found_element {
             Ok(found_element) => found_element,
             Err(crate::walk_records::WalkEnd::LastElement) => return Ok(false),
             Err(crate::walk_records::WalkEnd::OtherValue) => {
                 let mut warning_text = String::new();
-                let _ = write_walk_warning(walked_value.view_value(), &mut warning_text);
+                let walked_view =
+                    view_argument(self.slot_cells[walked_slot as usize].see_through());
+                let _ = write_walk_warning(walked_view, &mut warning_text);
                 self.add_message(E_WARNING, warning_text);
                 return Ok(false);
             }
@@ -12739,29 +12800,48 @@ impl<'run> ScriptInterpreter<'run> {
                 return Err(OperationFailure::from(array_failure).into());
             }
         };
-        let found_key = match walked_value.find_value().view_array() {
-            Some(array_view) if key_slot != NO_RESULT_SLOT => {
-                Some(match array_view.find_place_text(item_place) {
-                    Some(key_text) => ScriptValue::TextString(
-                        read_key_text(item_place, key_text).ok_or_else(create_text_failure)?,
-                    ),
-                    None => match array_view.find_place_key(item_place) {
-                        ArrayKey::WholeNumber(key_number) => ScriptValue::IntegerNumber(key_number),
-                        ArrayKey::TextKey(_) => unreachable!("it has no string"),
-                    },
-                })
-            }
-            _ => None,
-        };
-        self.write_slot(value_slot, ScriptValue::SharedValue(shared_value));
-        // Safety: as above.
-        unsafe {
-            crate::walk_records::settle_last(record_address as u64, &walked_value, item_place);
+        if key_slot != NO_RESULT_SLOT {
+            self.write_walked_key(walked_slot, key_slot, item_place)?;
         }
-        if let Some(found_key) = found_key {
-            self.write_slot(key_slot, found_key);
+        self.write_slot(value_slot, ScriptValue::SharedValue(shared_value));
+        let settle_last = |walked_item: &mut ItemValue| {
+            // Safety: as above.
+            unsafe { crate::walk_records::settle_last(record_address, walked_item, item_place) };
+        };
+        match &kept_reference {
+            // Safety: nothing looks at the reference's value here.
+            Some(shared_value) => settle_last(unsafe { &mut *shared_value.find_value_mut() }),
+            None => {
+                if let Some(walked_item) = self.slot_cells[walked_slot as usize].find_item_mut() {
+                    settle_last(walked_item);
+                }
+            }
         }
         Ok(true)
+    }
+
+    /// The key of the element a `foreach` by reference is at.
+    fn write_walked_key(
+        &mut self,
+        walked_slot: u32,
+        key_slot: u32,
+        item_place: usize,
+    ) -> Result<(), InstructionFailure> {
+        let walked_cell = self.slot_cells[walked_slot as usize].see_through();
+        let ValueView::ArrayItems(array_view) = view_argument(walked_cell) else {
+            return Ok(());
+        };
+        let found_key = match array_view.find_place_text(item_place) {
+            Some(key_text) => ScriptValue::TextString(
+                read_key_text(item_place, key_text).ok_or_else(create_text_failure)?,
+            ),
+            None => match array_view.find_place_key(item_place) {
+                ArrayKey::WholeNumber(key_number) => ScriptValue::IntegerNumber(key_number),
+                ArrayKey::TextKey(_) => unreachable!("it has no string"),
+            },
+        };
+        self.write_slot(key_slot, found_key);
+        Ok(())
     }
 
     /// `$GLOBALS['name'] = ...`, a variable the script names.

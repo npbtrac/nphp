@@ -1959,7 +1959,7 @@ impl<'array> ArrayView<'array> {
     }
 
     #[inline(always)]
-    fn find_items(self) -> *mut ItemValue {
+    pub(crate) fn find_items(self) -> *mut ItemValue {
         // Safety: the values follow the header.
         unsafe {
             (self.header_address.as_ptr() as *mut u8).add(ARRAY_HEADER_SIZE) as *mut ItemValue
@@ -2588,11 +2588,11 @@ impl ArrayValue {
         self.find_view().find_header().collector_marks & WALKED_MARK != 0
     }
 
-    /// Says whether a `foreach` by reference walks an array of the
-    /// caller's own.
+    /// Says whether a `foreach` by reference walks the array, which is no
+    /// constant.
     pub fn mark_walked(&mut self, is_walked: bool) {
-        assert!(self.is_unshared());
-        // Safety: the header of an array of the caller's own.
+        assert!(self.find_view().find_header().use_count != UNCOUNTED_USES);
+        // Safety: the header of an array that can be written.
         unsafe {
             let array_header = self.header_address.as_ptr();
             if is_walked {
@@ -3012,9 +3012,20 @@ impl ArrayValue {
     /// [`Self::insert_item`] gave a reference, if it is none: one use of
     /// it more. `None` past a memory limit.
     pub fn share_place(&mut self, place_index: usize) -> Option<ReferenceValue> {
-        assert!(self.is_unshared() && place_index < self.find_view().count_places());
-        // Safety: the array is the caller's own, and the place is used:
-        // its value goes to the reference, which takes its place.
+        assert!(self.is_unshared());
+        self.share_walked_place(place_index)
+    }
+
+    /// [`Self::share_place`] in an array a `foreach` by reference walks,
+    /// which others may use too: they get the reference with it.
+    pub fn share_walked_place(&mut self, place_index: usize) -> Option<ReferenceValue> {
+        let array_view = self.find_view();
+        assert!(
+            array_view.find_header().use_count != UNCOUNTED_USES
+                && place_index < array_view.count_places()
+        );
+        // Safety: the array is no constant, and the place is used: its
+        // value goes to the reference, which takes its place.
         unsafe {
             let item_address = self.find_view().find_items().add(place_index);
             if let Some(shared_value) = (*item_address).view_reference() {

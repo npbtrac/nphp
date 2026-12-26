@@ -7,7 +7,9 @@
 //! is found first. Both modes compile this file.
 
 use crate::array_blocks::ArrayFailure;
-use crate::array_items::{allocate_bytes, read_walk_record, release_bytes, write_walk_record};
+use crate::array_items::{
+    ItemValue, allocate_bytes, read_walk_record, release_bytes, write_walk_record,
+};
 use crate::reference_blocks::ReferenceValue;
 
 /// One loop that runs.
@@ -58,7 +60,63 @@ pub fn start_walk() -> Option<u64> {
     Some(walk_record as u64)
 }
 
-/// The next element of the array the variable `walked_value` has: a use of
+/// The next turn of a loop whose variable `value_item` and last element
+/// are the only uses of their reference, when nothing happened to the array
+/// since: the reference goes on to the next element, and its value to the
+/// last one. The next element's place; `None`, with nothing done, for
+/// [`find_next`].
+///
+/// # Safety
+/// The address is of [`start_walk`], for a loop that did not end.
+#[inline(always)]
+pub unsafe fn turn_quickly(
+    record_address: u64,
+    held_value: &mut ItemValue,
+    value_item: &ItemValue,
+) -> Option<usize> {
+    // Safety: the caller's promise.
+    let walk_record = unsafe { &mut *(record_address as *mut WalkRecord) };
+    let walked_array = held_value.find_array_mut()?;
+    let array_view = walked_array.find_view();
+    let (last_place, next_place) = (walk_record.last_place, walk_record.next_place);
+    let place_count = array_view.count_places();
+    if array_view.find_address() != walk_record.array_address
+        || walk_record.copy_address != 0
+        || !walked_array.is_unshared()
+        || !walked_array.is_walked()
+        || last_place >= place_count
+        || next_place >= place_count
+    {
+        return None;
+    }
+    let loop_value = value_item.view_reference()?;
+    let place_items = array_view.find_items();
+    // Safety: both places are below the count of an array of the caller's
+    // own, whose values nothing looks at meanwhile: each of the three goes
+    // on whole.
+    unsafe {
+        let last_item = place_items.add(last_place);
+        let next_item = place_items.add(next_place);
+        let is_same = (*last_item)
+            .view_reference()
+            .is_some_and(|last_value| last_value.is_same_reference(loop_value));
+        if !is_same
+            || !loop_value.is_used_twice()
+            || (*next_item).is_unset()
+            || (*next_item).is_reference()
+        {
+            return None;
+        }
+        let reference_item = last_item.read();
+        last_item.write(loop_value.find_value_mut().replace(next_item.read()));
+        next_item.write(reference_item);
+    }
+    walk_record.last_place = next_place;
+    walk_record.next_place = next_place + 1;
+    Some(next_place)
+}
+
+/// The next element of the array `held_value`, the walked variable's: a use of
 /// the reference it is made, and its place. The caller gives it to the
 /// loop's variable, then calls [`settle_last`].
 ///
@@ -66,24 +124,22 @@ pub fn start_walk() -> Option<u64> {
 /// The address is of [`start_walk`], for a loop that did not end.
 pub unsafe fn find_next(
     record_address: u64,
-    walked_value: &ReferenceValue,
+    held_value: &mut ItemValue,
 ) -> Result<(ReferenceValue, usize), WalkEnd> {
-    // Safety: the caller's promise; no one looks at the variable's value
-    // while its array is made its own.
-    let (walk_record, held_value) = unsafe {
-        (
-            &mut *(record_address as *mut WalkRecord),
-            &mut *walked_value.find_value_mut(),
-        )
-    };
+    // Safety: the caller's promise.
+    let walk_record = unsafe { &mut *(record_address as *mut WalkRecord) };
     let Some(walked_array) = held_value.find_array_mut() else {
         return Err(WalkEnd::OtherValue);
     };
     let is_first = walk_record.array_address == 0;
     let old_address = walked_array.find_view().find_address();
-    let is_known = old_address == walk_record.array_address
-        || (walk_record.copy_address != 0 && old_address == walk_record.copy_address);
-    if !is_known || !walked_array.is_walked() {
+    // An array the loop was in stays the same one, as in PHP: a copy the
+    // loop's code made of it gets what the loop changes, until either is
+    // written.
+    let is_known = (old_address == walk_record.array_address
+        || (walk_record.copy_address != 0 && old_address == walk_record.copy_address))
+        && walked_array.is_walked();
+    if !is_known {
         // Another array than the one of the last turn: PHP goes on where
         // that one's own pointer is.
         walk_record.next_place = if is_first {
@@ -94,7 +150,9 @@ pub unsafe fn find_next(
         walk_record.last_place = NO_PLACE;
         walk_record.array_address = old_address;
     }
-    walked_array.make_own().map_err(WalkEnd::ArrayFailed)?;
+    if !is_known {
+        walked_array.make_own().map_err(WalkEnd::ArrayFailed)?;
+    }
     if is_first {
         walked_array.settle_references();
     }
@@ -110,7 +168,7 @@ pub unsafe fn find_next(
     walked_array.mark_walked(true);
     walk_record.next_place = place_index + 1;
     let shared_value = walked_array
-        .share_place(place_index)
+        .share_walked_place(place_index)
         .ok_or(WalkEnd::ArrayFailed(ArrayFailure::MemoryShortage))?;
     Ok((shared_value, place_index))
 }
@@ -123,9 +181,17 @@ fn has_other_walk(walk_record: &WalkRecord) -> bool {
     let mut next_record: *const WalkRecord = read_walk_record();
     while !next_record.is_null() {
         // Safety: the records kept are live, and none is changed here.
-        let (other_address, outer_record) =
-            unsafe { ((*next_record).array_address, (*next_record).outer_record) };
-        if next_record != own_record && other_address == array_address {
+        let (
+            WalkRecord {
+                array_address: other_address,
+                copy_address,
+                ..
+            },
+            outer_record,
+        ) = unsafe { (&*next_record, (*next_record).outer_record) };
+        if next_record != own_record
+            && (*other_address == array_address || *copy_address == array_address)
+        {
             return true;
         }
         next_record = outer_record;
@@ -138,14 +204,9 @@ fn has_other_walk(walk_record: &WalkRecord) -> bool {
 ///
 /// # Safety
 /// As [`find_next`].
-pub unsafe fn settle_last(record_address: u64, walked_value: &ReferenceValue, place_index: usize) {
+pub unsafe fn settle_last(record_address: u64, held_value: &mut ItemValue, place_index: usize) {
     // Safety: as in [`find_next`].
-    let (walk_record, held_value) = unsafe {
-        (
-            &mut *(record_address as *mut WalkRecord),
-            &mut *walked_value.find_value_mut(),
-        )
-    };
+    let walk_record = unsafe { &mut *(record_address as *mut WalkRecord) };
     let last_place = core::mem::replace(&mut walk_record.last_place, place_index);
     if last_place != NO_PLACE
         && last_place != place_index

@@ -1426,12 +1426,32 @@ pub unsafe extern "C" fn nphp_start_walk(list_cell: *mut ValueCell, source_cell:
 /// the length of the message of why it fails.
 ///
 /// # Safety
-/// Two cells at `list_cell`, of a loop that starts.
+/// Two cells at `list_cell`, of a loop that starts; `walked_cell` is the
+/// first of them, or a variable's cell, which then has the array.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nphp_start_shared_walk(list_cell: *mut ValueCell) -> u64 {
+pub unsafe extern "C" fn nphp_start_shared_walk(
+    list_cell: *mut ValueCell,
+    walked_cell: *mut ValueCell,
+) -> u64 {
     // Safety: the caller's promise; the value goes to its reference, and
     // each use is one cell's.
     unsafe {
+        if walked_cell != list_cell {
+            if value_cells::read_tag(walked_cell) != ARRAY_TAG {
+                value_cells::keep_message(E_WARNING, |message_writer| {
+                    value_rules::write_walk_warning(view_cell(walked_cell), message_writer)
+                });
+                return 0;
+            }
+            let Some(record_address) = walk_records::start_walk() else {
+                return write_failure(script_memory::find_text_failure());
+            };
+            *list_cell.add(1) = ValueCell {
+                cell_payload: record_address,
+                cell_tag: u64::from(INTEGER_TAG),
+            };
+            return 0;
+        }
         let given_item = if value_cells::read_tag(list_cell) == UNSET_TAG {
             ItemValue::NULL_VALUE
         } else {
@@ -1480,17 +1500,29 @@ pub unsafe extern "C" fn nphp_walk_shared(
     list_cell: *mut ValueCell,
     value_cell: *mut ValueCell,
     key_cell: *mut ValueCell,
+    walked_cell: *mut ValueCell,
 ) -> u64 {
     // Safety: the caller's promise; the array's reference stays in its
-    // cell while this looks at it, which is no variable's.
+    // cell while this looks at it, or the array in a variable's that is
+    // never a reference: the value's cell is another.
     unsafe {
         let record_cell = list_cell.add(1);
-        let list_item = &*(list_cell as *const ItemValue);
-        let Some(walked_value) = list_item.view_reference() else {
+        if value_cells::read_tag(record_cell) != INTEGER_TAG {
             return 0;
-        };
+        }
         let record_address = (*record_cell).cell_payload;
-        let (shared_value, item_place) = match walk_records::find_next(record_address, walked_value) {
+        let walked_item = (*(walked_cell as *mut ItemValue)).see_through_mut();
+        let turned_place =
+            walk_records::turn_quickly(record_address, walked_item, &*(value_cell as *const ItemValue));
+        if turned_place.is_some() && key_cell.is_null() {
+            return 0;
+        }
+        let found_element = match turned_place {
+            Some(item_place) => Ok((None, item_place)),
+            None => walk_records::find_next(record_address, walked_item)
+                .map(|(shared_value, item_place)| (Some(shared_value), item_place)),
+        };
+        let (shared_value, item_place) = match found_element {
             Ok(found_element) => found_element,
             Err(walk_end) => {
                 walk_records::end_walk(record_address);
@@ -1499,7 +1531,7 @@ pub unsafe extern "C" fn nphp_walk_shared(
                     walk_records::WalkEnd::LastElement => 0,
                     walk_records::WalkEnd::OtherValue => {
                         value_cells::keep_message(E_WARNING, |message_writer| {
-                            value_rules::write_walk_warning(walked_value.view_value(), message_writer)
+                            value_rules::write_walk_warning(walked_item.view_value(), message_writer)
                         });
                         0
                     }
@@ -1507,10 +1539,12 @@ pub unsafe extern "C" fn nphp_walk_shared(
                 };
             }
         };
-        write_item(value_cell, ItemValue::create_shared(shared_value));
-        walk_records::settle_last(record_address, walked_value, item_place);
+        if let Some(shared_value) = shared_value {
+            write_item(value_cell, ItemValue::create_shared(shared_value));
+            walk_records::settle_last(record_address, walked_item, item_place);
+        }
         if !key_cell.is_null()
-            && let Some(array_view) = walked_value.find_value().view_array()
+            && let Some(array_view) = walked_item.view_array()
         {
             let key_item = match array_view.find_place_key(item_place) {
                 ArrayKey::WholeNumber(key_number) => {

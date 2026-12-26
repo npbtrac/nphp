@@ -5613,9 +5613,16 @@ impl NativeCompiler<'_> {
                 assembler.emit_load_constant(RCX_REGISTER, sharing_bytes.len() as i64);
                 self.emit_offset_call(NPHP_SHARE_SPREAD_ADDRESS, block_index, instruction_line);
             }
-            CodeInstruction::StartSharedWalk { list_slot } => {
+            CodeInstruction::StartSharedWalk {
+                list_slot,
+                walked_slot,
+            } => {
                 self.code_assembler
                     .emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
+                self.code_assembler.emit_load_effective(
+                    RSI_REGISTER,
+                    find_cell_field(self.slot_base, walked_slot),
+                );
                 self.emit_offset_call(
                     NPHP_START_SHARED_WALK_ADDRESS,
                     block_index,
@@ -5624,11 +5631,16 @@ impl NativeCompiler<'_> {
             }
             CodeInstruction::WalkShared {
                 list_slot,
+                walked_slot,
                 value_slot,
                 key_slot,
                 target_index,
             } => {
                 let assembler = &mut self.code_assembler;
+                assembler.emit_load_effective(
+                    RCX_REGISTER,
+                    find_cell_field(self.slot_base, walked_slot),
+                );
                 assembler
                     .emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
                 assembler
@@ -13964,17 +13976,21 @@ pub(crate) fn list_read_slots(
         | CodeInstruction::CountArguments { .. } => (None, None, None),
         // The array a `foreach` goes over, and the place it is at.
         CodeInstruction::WalkNext { list_slot, .. }
-        | CodeInstruction::StartSharedWalk { list_slot }
         | CodeInstruction::EndSharedWalk { list_slot } => {
             (Some(list_slot), list_slot.checked_add(1), None)
         }
+        CodeInstruction::StartSharedWalk {
+            list_slot,
+            walked_slot,
+        } => (Some(list_slot), list_slot.checked_add(1), Some(walked_slot)),
         CodeInstruction::WalkShared {
             list_slot,
+            walked_slot,
             value_slot,
             key_slot,
             ..
         } => {
-            let mut slot_items = vec![list_slot, list_slot + 1, value_slot];
+            let mut slot_items = vec![list_slot, list_slot + 1, value_slot, walked_slot];
             if key_slot != NO_RESULT_SLOT {
                 slot_items.push(key_slot);
             }

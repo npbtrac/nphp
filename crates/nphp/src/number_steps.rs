@@ -5199,6 +5199,25 @@ fn split_joined_steps(
                 },
                 5,
             ),
+            RunInstruction::JumpCompareLoopEnd {
+                comparison_operator,
+                jump_when,
+                jump_mask,
+                variable_slot,
+                right_number,
+                loop_end_index,
+                ..
+            } => (
+                RunInstruction::JumpCompareNumber {
+                    comparison_operator,
+                    jump_when,
+                    jump_mask,
+                    variable_slot,
+                    right_number,
+                    target_index: loop_end_index,
+                },
+                1,
+            ),
             RunInstruction::CallOwnNumber {
                 callee_slot,
                 function_number,

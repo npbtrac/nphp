@@ -1382,6 +1382,11 @@ pub enum ScriptExpression {
         /// by reference yet.
         is_argument: bool,
     },
+    /// The variable a `foreach` by reference goes over: it needs no
+    /// reference for that where nothing unsets it.
+    WalkVariable {
+        variable_slot: usize,
+    },
     /// A variable given to a parameter `&$name`: the two have one value from
     /// then on. Also where [`Self::ShareElement`] is.
     ShareVariable {

@@ -70,6 +70,7 @@ pub fn visit_expression_parts(
         | Expression::ReadConstant { .. }
         | Expression::SharedName { .. }
         | Expression::ShareVariable { .. }
+        | Expression::WalkVariable { .. }
         | Expression::IncludeFile { .. } => {}
         Expression::ShareElement { element_target, .. } => {
             visit_part(TreePart::WrittenTarget(element_target));

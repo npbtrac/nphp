@@ -1908,6 +1908,9 @@ impl<'reader> FileParser<'reader> {
         let walked_value = if value_target.has_shared_target() {
             // What a function that gives a reference gives is walked itself.
             match self.share_expression(walked_value, line_number)? {
+                ScriptExpression::ShareVariable { variable_slot } => {
+                    ScriptExpression::WalkVariable { variable_slot }
+                }
                 walked_value if walked_value.is_call_result() && !is_own_call(&walked_value) => {
                     create_shared_call(walked_value, SharedUse::TakenReference, line_number)
                 }

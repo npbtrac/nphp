@@ -158,6 +158,12 @@ impl ScriptValue {
         matches!(self, ScriptValue::SharedValue(_))
     }
 
+    /// The value as an array's element, which it is in this program.
+    #[inline(always)]
+    pub fn find_item_mut(&mut self) -> Option<&mut ItemValue> {
+        Some(self)
+    }
+
     pub fn view_reference(&self) -> Option<&ReferenceValue> {
         match self {
             ScriptValue::SharedValue(shared_value) => Some(shared_value),

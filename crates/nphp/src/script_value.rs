@@ -1416,6 +1416,11 @@ impl ScriptValue {
     }
 
     #[inline(always)]
+    pub fn find_item_mut(&mut self) -> Option<&mut crate::array_items::ItemValue> {
+        None
+    }
+
+    #[inline(always)]
     pub fn is_reference(&self) -> bool {
         false
     }

@@ -148,6 +148,13 @@ impl ReferenceValue {
         unsafe { self.0.as_ref().use_count == 1 }
     }
 
+    /// Whether only two places use it.
+    #[inline(always)]
+    pub fn is_used_twice(&self) -> bool {
+        // Safety: the block is live.
+        unsafe { self.0.as_ref().use_count == 2 }
+    }
+
     #[inline(always)]
     pub fn is_same_reference(&self, other_value: &ReferenceValue) -> bool {
         self.0 == other_value.0

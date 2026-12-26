@@ -6,12 +6,15 @@
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::vec::Vec;
 
 use crate::program_walk::{
     TreePart, visit_expression_parts, visit_statement_parts, visit_target_parts,
 };
 use crate::script_error::{ErrorKind, ScriptError};
-use crate::script_program::{AssignTarget, ScriptExpression, ScriptProgram, ScriptStatement};
+use crate::script_program::{
+    AssignTarget, FunctionParameter, ScriptExpression, ScriptProgram, ScriptStatement,
+};
 use crate::value_rules::FindKind;
 
 /// Gives the parameters `&$name` the variables of their calls. The code of
@@ -105,14 +108,15 @@ fn find_new_element(
 /// Makes `$GLOBALS['name']` in the script's own code the variable itself,
 /// where that is one used with `&`.
 pub fn settle_global_names(script_program: &mut ScriptProgram) {
-    let mut shared_slots = BTreeSet::new();
+    let mut shared_scope = SharedScope::default();
     for script_file in &mut script_program.file_items {
         if script_file.frame_function.is_none() {
             visit_statement_parts(&mut script_file.statement_list, &mut |tree_part| {
-                collect_shared_slots(tree_part, &mut shared_slots);
+                collect_shared_slots(tree_part, false, &mut shared_scope);
             });
         }
     }
+    let shared_slots = shared_scope.shared_slots;
     let global_slots = &script_program.global_slot_items;
     for script_file in &mut script_program.file_items {
         if script_file.frame_function.is_some() {
@@ -161,92 +165,286 @@ fn settle_global_name(
     }
 }
 
-/// The slots of the variables used with `&`, by the function whose scope
-/// they are in (`None` for the script's own).
-pub type SharedSlotMap = BTreeMap<Option<u32>, BTreeSet<usize>>;
+/// The variables used with `&`, by the function whose scope they are in
+/// (`None` for the script's own).
+pub type SharedSlotMap = BTreeMap<Option<u32>, SharedScope>;
 
-/// Changes the uses of the variables used with `&`, in every scope, and
-/// gives which they are. Files share the variables of the scope that
-/// includes them.
-pub fn mark_shared_variables(script_program: &mut ScriptProgram) -> SharedSlotMap {
+/// The variables of one scope that are used with `&`.
+#[derive(Default)]
+pub struct SharedScope {
+    /// Their slots.
+    shared_slots: BTreeSet<usize>,
+    /// The calls that may be copied where they are, with the variables
+    /// they give by reference: those need no reference when they are.
+    call_items: Vec<SharingCall>,
+    /// Those a `foreach` by reference goes over.
+    walked_slots: BTreeSet<usize>,
+}
+
+/// A call of a function of the program that gives it variables by
+/// reference, each once, and everything else it gives as plain values.
+struct SharingCall {
+    function_index: usize,
+    argument_count: usize,
+    given_slots: Vec<usize>,
+}
+
+impl SharedScope {
+    pub fn is_shared(&self, variable_slot: usize) -> bool {
+        self.shared_slots.contains(&variable_slot)
+    }
+
+    /// Whether these parameters' variables are the only ones, and the
+    /// scope gives none to a call.
+    pub fn is_only_shared(&self, parameter_items: &[FunctionParameter]) -> bool {
+        self.call_items.is_empty()
+            && self.shared_slots.iter().all(|&shared_slot| {
+                parameter_items
+                    .get(shared_slot)
+                    .is_some_and(|function_parameter| function_parameter.is_reference)
+            })
+    }
+
+    /// Settles which calls are copied: those of `is_copied` (a function,
+    /// by index, and how many values it is given) whose variables are used
+    /// with `&` nowhere else. Those of the others need references. Gives
+    /// whether some call is copied.
+    pub fn settle_calls(&mut self, is_copied: impl Fn(usize, usize) -> bool) -> bool {
+        loop {
+            let shared_slots = &mut self.shared_slots;
+            let call_count = self.call_items.len();
+            self.call_items.retain(|sharing_call| {
+                let is_kept = is_copied(sharing_call.function_index, sharing_call.argument_count)
+                    && !sharing_call
+                        .given_slots
+                        .iter()
+                        .any(|given_slot| shared_slots.contains(given_slot));
+                if !is_kept {
+                    shared_slots.extend(&sharing_call.given_slots);
+                }
+                is_kept
+            });
+            if self.call_items.len() == call_count {
+                return call_count != 0;
+            }
+        }
+    }
+}
+
+/// The variables a call gives by reference, when the call may be copied.
+fn find_sharing_call(script_expression: &ScriptExpression) -> Option<SharingCall> {
+    let ScriptExpression::CallFunction {
+        function_index,
+        argument_items,
+        ..
+    } = script_expression
+    else {
+        return None;
+    };
+    Some(SharingCall {
+        function_index: *function_index,
+        argument_count: argument_items.len(),
+        given_slots: list_given_slots(argument_items)?,
+    })
+}
+
+/// The slots of the variables a call gives by reference; `None` when it
+/// gives none, one twice, or a value that is neither one nor a plain value.
+pub fn list_given_slots(argument_items: &[ScriptExpression]) -> Option<Vec<usize>> {
+    let mut given_slots = Vec::new();
+    for argument_value in argument_items {
+        match argument_value {
+            ScriptExpression::ShareVariable { variable_slot }
+                if !given_slots.contains(variable_slot) =>
+            {
+                given_slots.push(*variable_slot);
+            }
+            ScriptExpression::ShareVariable { .. }
+            | ScriptExpression::ShareElement { .. }
+            | ScriptExpression::ShareFound(_)
+            | ScriptExpression::ShareResult { .. }
+            | ScriptExpression::SpreadValue { .. } => return None,
+            _ => {}
+        }
+    }
+    (!given_slots.is_empty()).then_some(given_slots)
+}
+
+/// The variables used with `&` in every scope that has some. Files share
+/// the variables of the scope that includes them.
+pub fn list_shared_variables(script_program: &mut ScriptProgram) -> SharedSlotMap {
+    let ScriptProgram {
+        file_items,
+        function_items,
+        unset_scope,
+        ..
+    } = script_program;
     let mut shared_slot_map = SharedSlotMap::new();
+    let find_scope_key =
+        |scope_function: Option<usize>| scope_function.map(|function_index| function_index as u32);
+    for (file_index, script_file) in file_items.iter_mut().enumerate() {
+        let mut shared_scope = SharedScope::default();
+        visit_statement_parts(&mut script_file.statement_list, &mut |tree_part| {
+            collect_shared_slots(tree_part, file_index == 0, &mut shared_scope);
+        });
+        merge_shared_scope(
+            &mut shared_slot_map,
+            find_scope_key(script_file.frame_function),
+            shared_scope,
+        );
+    }
+    for (function_index, script_function) in function_items.iter_mut().enumerate() {
+        let Some(function_body) = &mut script_function.function_body else {
+            continue;
+        };
+        let mut shared_scope = SharedScope::default();
+        // Its parameters are its first variables.
+        shared_scope.shared_slots.extend(
+            function_body
+                .parameter_items
+                .iter()
+                .enumerate()
+                .filter(|(_, function_parameter)| function_parameter.is_reference)
+                .map(|(parameter_slot, _)| parameter_slot),
+        );
+        let is_first_file = function_body.file_index == 0;
+        visit_statement_parts(&mut function_body.statement_list, &mut |tree_part| {
+            collect_shared_slots(tree_part, is_first_file, &mut shared_scope);
+        });
+        merge_shared_scope(
+            &mut shared_slot_map,
+            find_scope_key(Some(function_index)),
+            shared_scope,
+        );
+    }
+    // A loop goes on over the array of a variable that lost it: it has the
+    // variable's reference where one may.
+    for (scope_function, shared_scope) in &mut shared_slot_map {
+        let unset_scope = match scope_function {
+            Some(function_index) => function_items[*function_index as usize]
+                .function_body
+                .as_ref()
+                .map(|function_body| &function_body.unset_scope),
+            None => Some(&*unset_scope),
+        };
+        let walked_slots = core::mem::take(&mut shared_scope.walked_slots);
+        if let Some(unset_scope) = unset_scope {
+            shared_scope
+                .shared_slots
+                .extend(walked_slots.into_iter().filter(|&walked_slot| {
+                    unset_scope.may_unset(walked_slot)
+                        || unset_scope.is_reached_outside(walked_slot)
+                }));
+        }
+    }
+    shared_slot_map
+}
+
+fn merge_shared_scope(
+    shared_slot_map: &mut SharedSlotMap,
+    scope_key: Option<u32>,
+    shared_scope: SharedScope,
+) {
+    let SharedScope {
+        shared_slots,
+        call_items,
+        walked_slots,
+    } = shared_scope;
+    if shared_slots.is_empty() && call_items.is_empty() && walked_slots.is_empty() {
+        return;
+    }
+    let kept_scope = shared_slot_map.entry(scope_key).or_default();
+    kept_scope.shared_slots.extend(shared_slots);
+    kept_scope.call_items.extend(call_items);
+    kept_scope.walked_slots.extend(walked_slots);
+}
+
+/// Changes the uses of the variables of `shared_slot_map`.
+pub fn mark_shared_variables(script_program: &mut ScriptProgram, shared_slot_map: &SharedSlotMap) {
     let ScriptProgram {
         file_items,
         function_items,
         changes_named_items,
         ..
     } = script_program;
-    for scope_function in (0..function_items.len()).map(Some).chain([None]) {
-        let mut shared_slots = BTreeSet::new();
-        // Its parameters are its first variables.
-        if let Some(function_index) = scope_function
-            && let Some(function_body) = &function_items[function_index].function_body
+    let mut change_uses = |scope_function: Option<usize>,
+                           statement_list: &mut [ScriptStatement]| {
+        let shared_scope =
+            shared_slot_map.get(&scope_function.map(|function_index| function_index as u32));
+        if let Some(shared_scope) = shared_scope
+            && !shared_scope.shared_slots.is_empty()
         {
-            shared_slots.extend(
-                function_body
-                    .parameter_items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, function_parameter)| function_parameter.is_reference)
-                    .map(|(parameter_slot, _)| parameter_slot),
-            );
-        }
-        let mut scope_lists: alloc::vec::Vec<&mut [ScriptStatement]> = file_items
-            .iter_mut()
-            .filter(|script_file| script_file.frame_function == scope_function)
-            .map(|script_file| script_file.statement_list.as_mut_slice())
-            .collect();
-        if let Some(function_index) = scope_function
-            && let Some(function_body) = &mut function_items[function_index].function_body
-        {
-            scope_lists.push(&mut function_body.statement_list);
-        }
-        for statement_list in &mut scope_lists {
+            // What is read of one is let go of as soon as it is used, or
+            // an array would be copied when it is written.
+            *changes_named_items = true;
             visit_statement_parts(statement_list, &mut |tree_part| {
-                collect_shared_slots(tree_part, &mut shared_slots);
+                change_shared_uses(tree_part, &shared_scope.shared_slots);
             });
         }
-        if shared_slots.is_empty() {
-            continue;
-        }
-        // What is read of one is let go of as soon as it is used, or an
-        // array would be copied when it is written.
-        *changes_named_items = true;
-        for statement_list in scope_lists {
-            visit_statement_parts(statement_list, &mut |tree_part| {
-                change_shared_uses(tree_part, &shared_slots);
-            });
-        }
-        shared_slot_map.insert(
-            scope_function.map(|function_index| function_index as u32),
-            shared_slots,
-        );
+    };
+    for script_file in file_items {
+        change_uses(script_file.frame_function, &mut script_file.statement_list);
     }
-    shared_slot_map
+    for (function_index, script_function) in function_items.iter_mut().enumerate() {
+        if let Some(function_body) = &mut script_function.function_body {
+            change_uses(Some(function_index), &mut function_body.statement_list);
+        }
+    }
 }
 
-fn collect_shared_slots(tree_part: TreePart<'_>, shared_slots: &mut BTreeSet<usize>) {
-    let mut visit_inner = |inner_part: TreePart<'_>| collect_shared_slots(inner_part, shared_slots);
+/// Adds the variables used with `&`. `copies_calls`: the code is of a file
+/// whose calls may be copied.
+fn collect_shared_slots(
+    tree_part: TreePart<'_>,
+    copies_calls: bool,
+    shared_scope: &mut SharedScope,
+) {
+    // The variables of such a call are its own to add.
+    let mut skips_given = false;
+    if let TreePart::ValueExpression(script_expression) = &tree_part
+        && copies_calls
+        && let Some(sharing_call) = find_sharing_call(script_expression)
+    {
+        shared_scope.call_items.push(sharing_call);
+        skips_given = true;
+    }
+    let mut visit_inner = |inner_part: TreePart<'_>| {
+        let is_given = matches!(
+            &inner_part,
+            TreePart::ValueExpression(ScriptExpression::ShareVariable { .. })
+        );
+        if !(skips_given && is_given) {
+            collect_shared_slots(inner_part, copies_calls, shared_scope);
+        }
+    };
+    // Whose values have names is no call that is copied.
+    if let TreePart::ValueExpression(ScriptExpression::NamedCall(named_call)) = tree_part {
+        visit_expression_parts(&mut named_call.call_expression, &mut visit_inner);
+        return;
+    }
     match tree_part {
         TreePart::WrittenTarget(assign_target) => {
             visit_target_parts(assign_target, &mut visit_inner);
             if let AssignTarget::SharedTarget(inner_target) = assign_target
                 && let AssignTarget::VariableSlot(variable_slot) = **inner_target
             {
-                shared_slots.insert(variable_slot);
+                shared_scope.shared_slots.insert(variable_slot);
             }
         }
         TreePart::ValueExpression(script_expression) => {
             visit_expression_parts(script_expression, &mut visit_inner);
             if let ScriptExpression::ShareVariable { variable_slot } = script_expression {
-                shared_slots.insert(*variable_slot);
+                shared_scope.shared_slots.insert(*variable_slot);
+            }
+            if let ScriptExpression::WalkVariable { variable_slot } = script_expression {
+                shared_scope.walked_slots.insert(*variable_slot);
             }
             if let ScriptExpression::ShareFound(found_argument) = script_expression
                 && !found_argument.is_user_call()
                 && let ScriptExpression::VariableRead { variable_slot, .. } =
                     found_argument.argument_value
             {
-                shared_slots.insert(variable_slot);
+                shared_scope.shared_slots.insert(variable_slot);
             }
             // `name(...$list)` makes its elements references.
             if let ScriptExpression::SpreadCall(spread_call) = script_expression
@@ -257,24 +455,26 @@ fn collect_shared_slots(tree_part: TreePart<'_>, shared_slots: &mut BTreeSet<usi
                     ..
                 } = &spread_call.call_expression
             {
-                shared_slots.extend(argument_items.iter().filter_map(|argument_value| {
-                    match argument_value {
-                        ScriptExpression::SpreadValue { spread_value, .. } => {
-                            match **spread_value {
-                                ScriptExpression::VariableRead { variable_slot, .. } => {
-                                    Some(variable_slot)
+                shared_scope
+                    .shared_slots
+                    .extend(argument_items.iter().filter_map(
+                        |argument_value| match argument_value {
+                            ScriptExpression::SpreadValue { spread_value, .. } => {
+                                match **spread_value {
+                                    ScriptExpression::VariableRead { variable_slot, .. } => {
+                                        Some(variable_slot)
+                                    }
+                                    _ => None,
                                 }
-                                _ => None,
                             }
-                        }
-                        _ => None,
-                    }
-                }));
+                            _ => None,
+                        },
+                    ));
             }
             if let ScriptExpression::AssignShared(assign_shared) = script_expression
                 && let AssignTarget::VariableSlot(variable_slot) = assign_shared.assign_target
             {
-                shared_slots.insert(variable_slot);
+                shared_scope.shared_slots.insert(variable_slot);
             }
             if let ScriptExpression::AssignReference {
                 assign_target,
@@ -284,7 +484,7 @@ fn collect_shared_slots(tree_part: TreePart<'_>, shared_slots: &mut BTreeSet<usi
             {
                 for shared_target in [assign_target, source_target] {
                     if let AssignTarget::VariableSlot(variable_slot) = shared_target {
-                        shared_slots.insert(*variable_slot);
+                        shared_scope.shared_slots.insert(*variable_slot);
                     }
                 }
             }
@@ -309,6 +509,11 @@ fn change_shared_uses(tree_part: TreePart<'_>, shared_slots: &BTreeSet<usize>) {
         TreePart::ValueExpression(script_expression) => {
             visit_expression_parts(script_expression, &mut visit_inner);
             match script_expression {
+                &mut ScriptExpression::WalkVariable { variable_slot }
+                    if shared_slots.contains(&variable_slot) =>
+                {
+                    *script_expression = ScriptExpression::ShareVariable { variable_slot };
+                }
                 &mut ScriptExpression::VariableRead {
                     variable_slot,
                     line_number,
