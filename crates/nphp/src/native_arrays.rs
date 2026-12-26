@@ -26,7 +26,7 @@ use crate::value_rules::{OffsetReadKind, PointerUse, StepDirection, find_text_ke
 /// `mov r64, [base + disp8]` and the like, for
 /// [`CodeAssembler::emit_base_operation`].
 pub(super) const LOAD_WORD: &[u8] = &[0x48, 0x8B];
-const STORE_WORD: &[u8] = &[0x48, 0x89];
+pub(super) const STORE_WORD: &[u8] = &[0x48, 0x89];
 pub(super) const LOAD_HALF: &[u8] = &[0x8B];
 pub(super) const COMPARE_HALF: &[u8] = &[0x3B];
 /// With the operation in the register's place: `inc` 0, `cmp` 7.

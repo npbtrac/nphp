@@ -2418,6 +2418,9 @@ struct InlineBody {
     /// The parameters `&$name`, by index: the copy uses the variables the
     /// call gives, with no reference.
     shared_parameters: Vec<u32>,
+    /// Whether it gives an element of one of those itself
+    /// ([`trim_giving_body`]), by its last [`CodeInstruction::ChangePath`].
+    gives_element: bool,
 }
 
 /// `...$rest` or `func_get_args()` in a body that a call copies, which
@@ -2813,7 +2816,7 @@ fn find_inline_bodies(
                 .get(&Some(function_index as u32))
                 .is_some_and(|shared_scope| !shared_scope.is_only_shared(parameter_items));
             if function_body.is_rest_reference
-                || function_body.gives_reference
+                || (function_body.gives_reference && !gives_returned_value(function_body))
                 || has_others
                 || parameter_items.iter().any(|function_parameter| {
                     function_parameter.is_reference && function_parameter.declared_type.is_some()
@@ -2842,7 +2845,12 @@ fn find_inline_bodies(
             // The body runs in its callers' scopes too.
             block_compiler.unset_scope.changes_in_place = may_change_in_place;
             block_compiler.compile_body((function_index as u32, function_body), true);
-            let code_block = block_compiler.take_block(0, 0);
+            let mut code_block = block_compiler.take_block(0, 0);
+            if function_body.gives_reference
+                && !trim_giving_body(&mut code_block, variable_count, &shared_parameters)
+            {
+                return None;
+            }
             let instruction_count = code_block.instruction_items.len();
             let instruction_items = &code_block.instruction_items;
             // A step on `$GLOBALS['name']` and the end of its temporary
@@ -2894,7 +2902,7 @@ fn find_inline_bodies(
                 | CodeInstruction::WalkShared { .. }
                 | CodeInstruction::EndSharedWalk { .. } => false,
                 CodeInstruction::ChangePath { path_action, .. } if path_action.is_sharing() => {
-                    false
+                    function_body.gives_reference
                 }
                 // The script's own variables are the same ones wherever
                 // the copy runs.
@@ -3111,9 +3119,89 @@ fn find_inline_bodies(
                 listed_arguments,
                 changes_globals,
                 shared_parameters,
+                gives_element: function_body.gives_reference,
             })
         })
         .collect()
+}
+
+/// Whether a `function &name()` ends in a `return` of its own, before the
+/// one the reader puts at the end of each.
+fn gives_returned_value(function_body: &FunctionBody) -> bool {
+    matches!(
+        *function_body.statement_list,
+        [
+            ..,
+            ScriptStatement::ReturnValue { .. },
+            ScriptStatement::ReturnValue { .. }
+        ]
+    ) && function_body.returned_type.is_none()
+}
+
+/// Whether the body of a `function &name()` gives an element of one of its
+/// parameters `&$name` itself, by its last step, and shares nothing else:
+/// that step is its last then. The ends of temporary values it never had
+/// go.
+fn trim_giving_body(
+    code_block: &mut CodeBlock,
+    variable_count: u32,
+    shared_parameters: &[u32],
+) -> bool {
+    let instruction_items = &code_block.instruction_items;
+    let mut sharing_places = (0..)
+        .zip(instruction_items)
+        .filter(|(_, code_instruction)| {
+            matches!(
+                code_instruction,
+                CodeInstruction::ChangePath { path_action, .. } if path_action.is_sharing()
+            )
+        });
+    let (
+        Some((
+            share_index,
+            &CodeInstruction::ChangePath {
+                result_slot,
+                container_slot,
+                path_action: PathAction::TakeReference,
+                key_count,
+                ..
+            },
+        )),
+        None,
+    ) = (sharing_places.next(), sharing_places.next())
+    else {
+        return false;
+    };
+    let end_index = share_index + 1 + key_count as usize;
+    let Some(
+        [
+            ended_items @ ..,
+            CodeInstruction::ReturnValue { return_operand },
+        ],
+    ) = instruction_items.get(end_index..)
+    else {
+        return false;
+    };
+    let written_slots: Vec<u32> = instruction_items[..end_index]
+        .iter()
+        .filter_map(|&code_instruction| find_written_slot(code_instruction))
+        .collect();
+    if *return_operand != ValueOperand::SlotValue(result_slot)
+        || result_slot < variable_count
+        || !shared_parameters.contains(&container_slot)
+        || !ended_items.iter().all(|code_instruction| {
+            matches!(
+                code_instruction,
+                CodeInstruction::UnsetSlot { variable_slot, .. }
+                    if *variable_slot >= variable_count && !written_slots.contains(variable_slot)
+            )
+        })
+    {
+        return false;
+    }
+    code_block.instruction_items.truncate(end_index);
+    code_block.place_items.truncate(end_index);
+    true
 }
 
 /// Adds the blocks for calls that leave out parameters before their last
@@ -4989,6 +5077,24 @@ impl BlockCompiler {
                 CodeInstruction::ReturnValue {
                     return_operand: given_operand,
                 } => return_operand = given_operand,
+                CodeInstruction::ChangePath {
+                    container_slot,
+                    stored_operand,
+                    path_action: path_action @ PathAction::TakeReference,
+                    key_count,
+                    is_moved,
+                    ..
+                } => copied_items.push((
+                    CodeInstruction::ChangePath {
+                        result_slot: target_slot,
+                        container_slot,
+                        stored_operand,
+                        path_action,
+                        key_count,
+                        is_moved,
+                    },
+                    copied_place,
+                )),
                 moved_instruction => copied_items.push((moved_instruction, copied_place)),
             }
         }
@@ -5019,6 +5125,10 @@ impl BlockCompiler {
                 .map(|written_slot| (instruction_index, written_slot));
         }
         self.named_read_slots = caller_read_slots;
+        if inline_body.gives_element {
+            self.release_body_values(&released_slots, None);
+            return;
+        }
         // The body's last value, given back: written where the call's
         // value goes, when it is one of the body's temporary values.
         if let (ValueOperand::SlotValue(return_slot), Some((last_index, written_slot))) =
@@ -5941,7 +6051,12 @@ impl BlockCompiler {
                 function_body.is_rest_reference,
             );
         }
-        self.compile_statement_list(&function_body.statement_list);
+        let mut statement_list = &*function_body.statement_list;
+        if is_copied && function_body.gives_reference {
+            // Never reached ([`gives_returned_value`]).
+            statement_list = &statement_list[..statement_list.len() - 1];
+        }
+        self.compile_statement_list(statement_list);
         self.is_compiling_body = false;
         self.returned_check = None;
         if let Some(returned_type) = function_body.returned_type
@@ -8968,11 +9083,13 @@ impl BlockCompiler {
         let result_slot = self.allocate_temporary();
         self.compile_into(&shared_call.call_expression, result_slot);
         let target_slot = find_shared_slot(assign_target).unwrap_or(NO_RESULT_SLOT);
-        self.bind_result(
-            target_slot,
-            result_slot,
-            (shared_call.shared_use.find_notice(), *line_number),
-        );
+        if target_slot == NO_RESULT_SLOT || !self.retarget_reference(result_slot, target_slot) {
+            self.bind_result(
+                target_slot,
+                result_slot,
+                (shared_call.shared_use.find_notice(), *line_number),
+            );
+        }
         let value_slot = match gives_value {
             true => self.read_reference(match target_slot {
                 NO_RESULT_SLOT => result_slot,
@@ -8989,6 +9106,34 @@ impl BlockCompiler {
             self.release_reference(result_slot);
         }
         value_slot
+    }
+
+    /// Whether the last instruction took an element's reference for
+    /// `result_slot`: it gives it to the variable in `target_slot` itself
+    /// then, as `$target = &$list[$key]` does.
+    fn retarget_reference(&mut self, result_slot: u32, target_slot: u32) -> bool {
+        let Some(share_index) = self.instruction_items.iter().rposition(|code_instruction| {
+            !matches!(code_instruction, CodeInstruction::PathKey { .. })
+        }) else {
+            return false;
+        };
+        let CodeInstruction::ChangePath {
+            result_slot: taken_slot,
+            container_slot,
+            path_action: PathAction::TakeReference,
+            ..
+        } = &mut self.instruction_items[share_index]
+        else {
+            return false;
+        };
+        if *taken_slot != result_slot || *container_slot == target_slot {
+            return false;
+        }
+        *taken_slot = target_slot;
+        if self.known_types.is_watching {
+            self.note_types(self.instruction_items[share_index]);
+        }
+        true
     }
 
     /// A jump to aim later.

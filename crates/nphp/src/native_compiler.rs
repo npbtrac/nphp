@@ -5539,17 +5539,12 @@ impl NativeCompiler<'_> {
                 variable_slot,
                 source_operand,
             } => {
-                self.emit_operand_address(
+                self.emit_write_shared(
                     bytecode_program,
-                    RSI_REGISTER,
+                    (block_index, operand_lines[0]),
+                    variable_slot,
                     source_operand,
-                    block_index,
-                    operand_lines[0],
                 );
-                let variable_field = find_cell_field(self.slot_base, variable_slot);
-                let assembler = &mut self.code_assembler;
-                assembler.emit_load_effective(RDI_REGISTER, variable_field);
-                assembler.emit_call_address(NPHP_WRITE_SHARED_ADDRESS);
             }
             CodeInstruction::ShareSlot {
                 target_slot,
@@ -6330,6 +6325,34 @@ impl NativeCompiler<'_> {
         let assembler = &mut self.code_assembler;
         let unset_label = assembler.create_label();
         let done_label = assembler.create_label();
+        if !is_taken {
+            // A reference's value that is no string or array: copied here.
+            let general_label = assembler.create_label();
+            let target_tag = find_tag_field(self.slot_base, target_slot);
+            assembler.emit_compare_byte(tag_field, crate::native_layout::REFERENCE_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_load_memory(RDX_REGISTER, variable_field);
+            assembler.emit_base_operation(
+                native_arrays::LOAD_WORD,
+                RCX_REGISTER,
+                RDX_REGISTER,
+                HELD_TAG_PLACE,
+            );
+            assembler.emit_compare_constant(RCX_REGISTER, i32::from(FLOAT_TAG));
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            assembler.emit_compare_byte(target_tag, FLOAT_TAG);
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            assembler.emit_base_operation(
+                native_arrays::LOAD_WORD,
+                RAX_REGISTER,
+                RDX_REGISTER,
+                HELD_VALUE_PLACE,
+            );
+            assembler.emit_store_memory(target_field, RAX_REGISTER);
+            assembler.emit_store_memory(target_tag, RCX_REGISTER);
+            assembler.begin_cold_code();
+            assembler.place_label(general_label);
+        }
         assembler.emit_compare_byte(tag_field, UNSET_TAG);
         assembler.emit_jump_if(EQUAL_CONDITION, unset_label);
         assembler.emit_load_effective(RSI_REGISTER, variable_field);
@@ -6353,7 +6376,85 @@ impl NativeCompiler<'_> {
             assembler.emit_load_constant(RDX_REGISTER, error_message.len() as i64);
             self.emit_value_routine(NPHP_GIVE_NOTICE_ADDRESS, block_index);
         }
-        self.code_assembler.place_label(done_label);
+        let assembler = &mut self.code_assembler;
+        if is_taken {
+            assembler.place_label(done_label);
+        } else {
+            assembler.emit_jump(done_label);
+            assembler.end_cold_code();
+            assembler.place_label(done_label);
+        }
+    }
+
+    /// `$name = source`, a variable used with `&`.
+    fn emit_write_shared(
+        &mut self,
+        bytecode_program: &BytecodeProgram,
+        (block_index, line_number): (usize, u32),
+        variable_slot: u32,
+        source_operand: ValueOperand,
+    ) {
+        let variable_field = find_cell_field(self.slot_base, variable_slot);
+        let done_label = self.code_assembler.create_label();
+        let source_slot = match source_operand {
+            ValueOperand::SlotValue(source_slot) => Some(source_slot),
+            _ => None,
+        };
+        if let Some(source_slot) = source_slot {
+            // Over a value that is no string or array, another that is
+            // none: copied here.
+            let tag_field = find_tag_field(self.slot_base, variable_slot);
+            let source_field = find_cell_field(self.slot_base, source_slot);
+            let assembler = &mut self.code_assembler;
+            let general_label = assembler.create_label();
+            assembler.emit_compare_byte(tag_field, crate::native_layout::REFERENCE_TAG);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_load_memory(RDX_REGISTER, variable_field);
+            assembler.emit_load_byte(RCX_REGISTER, find_tag_field(self.slot_base, source_slot));
+            assembler.emit_base_operation(
+                native_arrays::LOAD_WORD,
+                RAX_REGISTER,
+                RDX_REGISTER,
+                HELD_TAG_PLACE,
+            );
+            assembler.emit_compare_constant(RAX_REGISTER, i32::from(FLOAT_TAG));
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            // No value is a warning's; it goes the long way too.
+            assembler.emit_register_operation(MOV_OPCODE, RAX_REGISTER, RCX_REGISTER);
+            assembler.emit_add_constant(RAX_REGISTER, 1, true);
+            assembler.emit_compare_constant(RAX_REGISTER, i32::from(FLOAT_TAG) - 1);
+            assembler.emit_jump_if(ABOVE_CONDITION, general_label);
+            assembler.emit_load_memory(RAX_REGISTER, source_field);
+            assembler.emit_base_operation(
+                native_arrays::STORE_WORD,
+                RAX_REGISTER,
+                RDX_REGISTER,
+                HELD_VALUE_PLACE,
+            );
+            assembler.emit_base_operation(
+                native_arrays::STORE_WORD,
+                RCX_REGISTER,
+                RDX_REGISTER,
+                HELD_TAG_PLACE,
+            );
+            assembler.begin_cold_code();
+            assembler.place_label(general_label);
+        }
+        self.emit_operand_address(
+            bytecode_program,
+            RSI_REGISTER,
+            source_operand,
+            block_index,
+            line_number,
+        );
+        let assembler = &mut self.code_assembler;
+        assembler.emit_load_effective(RDI_REGISTER, variable_field);
+        assembler.emit_call_address(NPHP_WRITE_SHARED_ADDRESS);
+        if source_slot.is_some() {
+            assembler.emit_jump(done_label);
+            assembler.end_cold_code();
+        }
+        assembler.place_label(done_label);
     }
 
     /// Calls a routine of the runtime's piece for names, which the program
@@ -14315,6 +14416,11 @@ fn emit_unset_frame(assembler: &mut CodeAssembler, frame_size: u32) {
 fn find_cell_field(slot_base: u32, slot_index: u32) -> u32 {
     slot_base + CELL_SIZE * slot_index
 }
+
+/// Where the value of a reference, and its type, are in the block that a
+/// variable's cell points to.
+const HELD_VALUE_PLACE: u8 = crate::reference_blocks::HELD_VALUE_OFFSET as u8;
+const HELD_TAG_PLACE: u8 = HELD_VALUE_PLACE + CELL_TAG_OFFSET as u8;
 
 /// Where a slot's type byte is.
 fn find_tag_field(slot_base: u32, slot_index: u32) -> u32 {

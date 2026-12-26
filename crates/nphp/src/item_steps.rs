@@ -3162,6 +3162,20 @@ pub(super) fn change_path_at(
             .is_ok();
     }
     if path_action.is_sharing() {
+        // `$name = &$container[<whole number>]`, of an element there.
+        #[cfg(not(nphp_runtime))]
+        if path_action == PathAction::TakeReference
+            && let [path_step] = path_steps
+            && let Some(key_number) = find_step_number(slot_cells, path_step)
+            && let ScriptValue::ArrayItems(array_value) =
+                slot_cells[container_slot as usize].see_through_mut()
+            && let Ok(Some(place_index)) =
+                array_value.find_own_place(ArrayKey::WholeNumber(key_number))
+            && let Some(shared_value) = array_value.share_place(place_index)
+        {
+            slot_cells[result_slot as usize] = ScriptValue::SharedValue(shared_value);
+            return true;
+        }
         return false;
     }
     // A variable with no value is made an array by what is stored in it.
