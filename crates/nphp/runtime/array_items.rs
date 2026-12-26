@@ -11,7 +11,7 @@ use crate::native_layout::{
     RECENT_PLACES_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 pub use crate::native_layout::KEPT_BLOCK_COUNT;
-use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, pack_key_bytes};
+use crate::key_texts::{KEPT_KEY_COUNT, KeptKey, MOST_PACKED_KEY, join_key_word, pack_key_bytes};
 use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell,
@@ -21,6 +21,16 @@ use crate::value_rules::{NumberValue, ValueView};
 /// A value in an array: a cell, which holds its string or its array.
 #[repr(transparent)]
 pub struct ItemValue(ValueCell);
+
+/// Where in a value the byte is that says which one it is, and what it is
+/// for a whole number and for the first of those with a block of their own
+/// (`src/item_scans.rs`): a whole number's 8 bytes are the value's first.
+#[allow(dead_code)]
+pub const MARK_OFFSET: usize = crate::native_layout::CELL_TAG_OFFSET as usize;
+#[allow(dead_code)]
+pub const INTEGER_MARK: u8 = INTEGER_TAG;
+#[allow(dead_code)]
+pub const FIRST_BLOCK_MARK: u8 = TEXT_TAG;
 
 impl ItemValue {
     pub const NO_VALUE: ItemValue = ItemValue(ValueCell {
@@ -153,6 +163,57 @@ impl ItemValue {
     pub fn write_over(&mut self, new_value: ItemValue) {
         let old_value = core::mem::replace(self, new_value);
         drop(old_value);
+    }
+
+    #[inline(always)]
+    pub fn create_integer(whole_number: i64) -> ItemValue {
+        ItemValue(ValueCell {
+            cell_payload: whole_number as u64,
+            cell_tag: u64::from(INTEGER_TAG),
+        })
+    }
+
+    /// Adds 1 to a whole number, whose count is far from the largest.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn add_one(&mut self) {
+        self.0.cell_payload += 1;
+    }
+
+    /// The word a string of at most 7 bytes has as a key
+    /// (`src/key_texts.rs`), when it starts with a letter or any other byte
+    /// past the digits, so that it is no whole number.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn read_letter_word(&self) -> Option<u64> {
+        if read_tag(&self.0) != TEXT_TAG {
+            return None;
+        }
+        // Safety: the tag says that the payload is a live block: 8 bytes
+        // follow its header when it has one, as its memory is a whole
+        // number of times 8 bytes, and more of the program's data is after
+        // a string written in it.
+        unsafe {
+            let text_block = self.0.cell_payload as *const TextBlock;
+            let text_length = (*text_block).text_length;
+            if text_length.wrapping_sub(1) >= MOST_PACKED_KEY as u32 {
+                return None;
+            }
+            let first_word = *(text_block.add(1) as *const u64);
+            if first_word as u8 <= b'9' {
+                return None;
+            }
+            // What is past its last byte is not the string's.
+            let key_number = first_word & (u64::MAX >> (64 - 8 * text_length));
+            Some(join_key_word(key_number, text_length as usize))
+        }
+    }
+
+    /// Its whole number, or anything for another value.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn read_number_bits(&self) -> i64 {
+        self.0.cell_payload as i64
     }
 
     #[inline(always)]
@@ -333,6 +394,62 @@ impl Drop for ItemValue {
 }
 
 pub use crate::key_texts::KeyText;
+
+/// How a string that is looked for starts: its first 8 bytes, those it has.
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+pub struct TextStart {
+    first_word: u64,
+    used_bits: u64,
+    text_length: u32,
+}
+
+#[allow(dead_code)]
+impl TextStart {
+    /// `None` for an empty string, whose block may have nothing after its
+    /// header.
+    #[inline(always)]
+    pub fn read_start(needle_item: &ItemValue) -> Option<TextStart> {
+        let text_length = needle_item.view_text()?.len() as u32;
+        if text_length == 0 {
+            return None;
+        }
+        let used_bits = u64::MAX >> (64 - 8 * text_length.min(8));
+        // Safety: as in [`ItemValue::read_letter_word`].
+        let first_word = unsafe {
+            let text_block = needle_item.0.cell_payload as *const TextBlock;
+            *(text_block.add(1) as *const u64) & used_bits
+        };
+        Some(TextStart {
+            first_word,
+            used_bits,
+            text_length,
+        })
+    }
+
+    /// The first place that has a string of the same length that starts as
+    /// this one does, or that has no string at all; how many there are when
+    /// none does.
+    #[inline(always)]
+    pub fn find_text_stop(self, place_items: &[ItemValue]) -> usize {
+        place_items
+            .iter()
+            .position(|item_value| {
+                if read_tag(&item_value.0) != TEXT_TAG {
+                    return true;
+                }
+                // Safety: as in [`ItemValue::read_letter_word`]; one of
+                // this length has a byte.
+                unsafe {
+                    let text_block = item_value.0.cell_payload as *const TextBlock;
+                    (*text_block).text_length == self.text_length
+                        && (*(text_block.add(1) as *const u64) ^ self.first_word) & self.used_bits
+                            == 0
+                }
+            })
+            .unwrap_or(place_items.len())
+    }
+}
 
 /// A string of a compiled program: one use of its block, which an array's
 /// key that is no short string is too.

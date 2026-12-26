@@ -30,6 +30,7 @@ mod native_compiler;
 // Shared with the runtime, which uses some of it alone.
 mod eval_code_store;
 mod included_code;
+mod item_scans;
 mod key_texts;
 mod name_hasher;
 mod name_lists;
@@ -41,6 +42,7 @@ mod path_store;
 mod php_messages;
 mod php_name_catalogue;
 mod php_settings;
+mod quick_arrays;
 mod random_source;
 mod request_protocol;
 mod scope_names;

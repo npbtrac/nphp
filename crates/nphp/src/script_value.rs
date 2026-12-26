@@ -25,7 +25,10 @@ use crate::value_rules::{
 };
 
 /// A variable's or a temporary value's value.
+/// (The numbers of its forms and where its parts are is what the loops of
+/// `item_scans.rs` read.)
 #[derive(Debug, Clone, Default)]
+#[repr(u8)]
 pub enum ScriptValue {
     /// A variable that has not been given a value yet.
     #[default]
@@ -1170,6 +1173,22 @@ impl TextValue {
         let form_word = unsafe { self.0.as_ref() }.form_word;
         let text_length = usize::from(form_word as u8);
         (text_length <= PackedText::MOST_BYTES).then_some(((form_word >> 8) as u8, text_length))
+    }
+
+    /// The form of the string's block with the 7 bytes after it: the
+    /// length and the first 7 bytes of a string that is not long, and what
+    /// two equal strings always have the same.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn read_start_word(&self) -> u64 {
+        // Safety: the block is live while this uses it, and has a head,
+        // whose last 12 bytes these are the first 8 of.
+        unsafe {
+            (self.0.as_ptr() as *const u8)
+                .add(FORM_OFFSET)
+                .cast::<u64>()
+                .read_unaligned()
+        }
     }
 
     /// The word an array has for the string as its key when it is one of

@@ -69,6 +69,9 @@ mod key_texts;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/item_scans.rs"]
+#[allow(dead_code)]
+mod item_scans;
 #[path = "../src/array_paths.rs"]
 #[allow(dead_code)]
 mod array_paths;

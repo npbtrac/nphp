@@ -12,6 +12,7 @@
 use crate::array_blocks::ArrayView;
 use crate::array_items::ItemValue;
 use crate::float_functions::*;
+use crate::item_scans::find_end_number;
 use crate::own_arguments::{ANY_COUNT, ArgumentReader, OwnFunction};
 use crate::php_messages::{NoticeList, TextBuffer, ValueNotice};
 use crate::random_source::{RandomSource, measure_range};
@@ -144,6 +145,13 @@ fn call_quick_single(function_number: i64, first_view: ValueView<'_>) -> Option<
             };
             return read_plain_digits(digit_text, 1 << base_shift)
                 .map(|whole_number| GivenNumber::NumberValue(IntegerNumber(whole_number)));
+        }
+        ValueView::ArrayItems(array_view)
+            if matches!(function_number, LEAST_FUNCTION | GREATEST_FUNCTION) =>
+        {
+            let place_items = array_view.read_place_items();
+            return find_end_number(place_items, function_number == LEAST_FUNCTION)
+                .map(|end_number| GivenNumber::NumberValue(IntegerNumber(end_number)));
         }
         _ => return None,
     };

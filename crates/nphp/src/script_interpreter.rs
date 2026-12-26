@@ -19,6 +19,8 @@ use core::cell::RefCell;
 use core::ops::Range;
 
 use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView};
+#[cfg(not(nphp_runtime))]
+use crate::array_functions::pick_index;
 use crate::array_functions::{ArrayCall, call_array_function, convert_shown_number};
 #[cfg(nphp_runtime)]
 use crate::array_items::ItemValue;
@@ -52,6 +54,8 @@ use crate::php_settings::{
     OwnSetting, SettingChange, SettingPlace, change_setting, find_setting_value, read_quantity,
     restore_setting, write_failed_limit, write_limit_warning,
 };
+#[cfg(not(nphp_runtime))]
+use crate::quick_arrays::call_quick_array;
 use crate::random_source::{RandomSource, measure_range};
 use crate::scope_names::{ScopeNames, find_name_key, sort_by_order};
 use crate::scope_rules::{
@@ -108,6 +112,14 @@ use crate::value_rules::{
     raise_whole_number, read_digit_text, read_plain_number, refuse_call_values,
     refuse_own_argument, step_value, test_condition, warn_other_container, warn_other_source,
     write_missing_argument, write_walk_warning,
+};
+#[cfg(not(nphp_runtime))]
+use crate::value_rules::{
+    COLUMN_FUNCTION, COUNT_VALUES_FUNCTION, FIRST_KEY_FUNCTION, FIRST_VALUE_FUNCTION,
+    HAS_KEY_FUNCTION, IN_ARRAY_FUNCTION, IS_LIST_FUNCTION, KEY_EXISTS_FUNCTION, LAST_KEY_FUNCTION,
+    LAST_VALUE_FUNCTION, LIST_KEYS_FUNCTION, LIST_VALUES_FUNCTION, NAMED_KEY_FUNCTION,
+    NAMED_SEARCH_FUNCTION, PICK_KEYS_FUNCTION, PRODUCT_FUNCTION, RANGE_FUNCTION, SEARCH_FUNCTION,
+    SUM_FUNCTION,
 };
 use crate::value_types::{
     CallPlace, CallRule, PlainConversion, RefusedValue, StrictRule, TypeOutcome, TypeSet,
@@ -14446,6 +14458,18 @@ impl<'run> ScriptInterpreter<'run> {
             argument_count: u32::from(argument_count),
             is_strict: call_bits & crate::script_bytecode::STRICT_CALL_BIT != 0,
         };
+        #[cfg(not(nphp_runtime))]
+        if let Some(given_value) = call_quick_operands(
+            array_call,
+            &self.slot_cells,
+            &self.constant_values,
+            argument_items,
+            self.random_source,
+        ) {
+            self.release_call_operands(argument_items, call_bits);
+            self.write_slot(target_slot, given_value);
+            return Ok(());
+        }
         let slot_cells = &self.slot_cells;
         let constant_values = &self.constant_values;
         let given_value = give_array_value(
@@ -14460,7 +14484,14 @@ impl<'run> ScriptInterpreter<'run> {
             self.random_source,
             &mut self.pending_message_items,
         )?;
-        // The temporary values it was given.
+        self.release_call_operands(argument_items, call_bits);
+        self.give_call_result(target_slot, given_value)
+    }
+
+    /// Lets go of the temporary values a call was given: those of
+    /// `call_bits`.
+    #[inline(always)]
+    fn release_call_operands(&mut self, argument_items: &[PartOperand], call_bits: u8) {
         for (argument_index, argument_operand) in argument_items.iter().enumerate() {
             if call_bits >> argument_index & 1 != 0
                 && let Some(slot_index) = argument_operand.find_slot()
@@ -14468,7 +14499,6 @@ impl<'run> ScriptInterpreter<'run> {
                 release_given_value(&mut self.slot_cells[slot_index as usize]);
             }
         }
-        self.give_call_result(target_slot, given_value)
     }
 
     /// Calls a function of an extension with the values of these slots,
@@ -19146,6 +19176,60 @@ fn give_number_value(
         }
     }
     Ok(given_value)
+}
+
+/// [`call_quick_array`] with the values of a call's operands, which have
+/// one each. The functions that take a few steps are apart from the others,
+/// whose code uses more registers.
+#[cfg(not(nphp_runtime))]
+#[inline(always)]
+fn call_quick_operands(
+    array_call: ArrayCall,
+    slot_cells: &[ScriptValue],
+    constant_values: &[ScriptValue],
+    argument_items: &[PartOperand],
+    random_source: &mut RandomSource,
+) -> Option<ScriptValue> {
+    let read_item = |argument_index: u32| {
+        let argument_operand = &argument_items[argument_index as usize];
+        match argument_operand.find_slot() {
+            Some(slot_index) => &slot_cells[slot_index as usize],
+            None => &constant_values[argument_operand.find_constant_index()],
+        }
+    };
+    macro_rules! call_listed {
+        ($array_call:ident, $read_item:ident, $random_source:ident;
+            $($function_number:ident)*) => {
+            match $array_call.function_number {
+                $($function_number => call_quick_array(
+                    $function_number,
+                    $array_call.argument_count,
+                    $read_item,
+                    |last_number| pick_index($random_source, last_number),
+                ),)*
+                _ => None,
+            }
+        };
+    }
+    #[inline(never)]
+    fn call_long_function<'value>(
+        array_call: ArrayCall,
+        read_item: impl Fn(u32) -> &'value ScriptValue,
+        random_source: &mut RandomSource,
+    ) -> Option<ScriptValue> {
+        call_listed!(array_call, read_item, random_source; LIST_KEYS_FUNCTION LIST_VALUES_FUNCTION COUNT_VALUES_FUNCTION
+            SUM_FUNCTION PRODUCT_FUNCTION COLUMN_FUNCTION PICK_KEYS_FUNCTION RANGE_FUNCTION
+            IN_ARRAY_FUNCTION NAMED_SEARCH_FUNCTION SEARCH_FUNCTION)
+    }
+    match array_call.function_number {
+        FIRST_KEY_FUNCTION | LAST_KEY_FUNCTION | FIRST_VALUE_FUNCTION | LAST_VALUE_FUNCTION
+        | IS_LIST_FUNCTION | HAS_KEY_FUNCTION | KEY_EXISTS_FUNCTION | NAMED_KEY_FUNCTION => {
+            call_listed!(array_call, read_item, random_source; FIRST_KEY_FUNCTION LAST_KEY_FUNCTION FIRST_VALUE_FUNCTION
+                LAST_VALUE_FUNCTION IS_LIST_FUNCTION HAS_KEY_FUNCTION KEY_EXISTS_FUNCTION
+                NAMED_KEY_FUNCTION)
+        }
+        _ => call_long_function(array_call, read_item, random_source),
+    }
 }
 
 /// What a function on arrays gives, whose values are looked at where they

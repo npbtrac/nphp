@@ -23,11 +23,17 @@ use crate::array_items::{
     find_recent_places, forget_last_miss, read_kept_block, read_miss_numbers, release_bytes,
     resize_bytes, swap_kept_block, write_miss_numbers,
 };
+use crate::item_scans::{has_block_items, write_number_run};
 use crate::key_texts::pack_key_bytes;
 use crate::name_hasher::NameHasher;
 #[cfg(not(nphp_runtime))]
 use crate::script_value::TextValue;
-use crate::value_rules::{NumberValue, PointerUse, ValueView};
+use crate::value_rules::{PointerUse, ValueView};
+
+#[path = "table_filler.rs"]
+mod table_filler;
+#[allow(unused_imports)]
+pub use table_filler::{TableFiller, TableKey};
 
 /// The use count of an array that is never freed: the empty one, and
 /// those written in the script of a compiled program.
@@ -1771,6 +1777,13 @@ impl<'array> ArrayView<'array> {
         );
     }
 
+    /// [`Self::has_text_key`] of a string's bytes, in a table.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn has_text_at(self, place_index: usize, byte_key: ByteKey<'_>) -> bool {
+        self.has_text_key(place_index, byte_key)
+    }
+
     /// Whether a place of this table has a string of these bytes as its
     /// key, and a value.
     #[inline(always)]
@@ -2039,7 +2052,13 @@ unsafe fn release_block_chain(first_header: *mut ArrayHeader) {
             };
             let used_count = array_view.count_places();
             let item_start = array_view.find_items();
-            for place_index in 0..used_count {
+            // Of numbers alone, as many a list is, nothing is let go of.
+            let block_count = if has_block_items(array_view.read_place_items()) {
+                used_count
+            } else {
+                0
+            };
+            for place_index in 0..block_count {
                 let item_address = item_start.add(place_index);
                 if !(*item_address).is_block() {
                     continue;
@@ -3034,11 +3053,7 @@ impl ArrayValue {
             let free_count = ((*array_header).room_count - used_count) as usize;
             let added_count = wanted_count.min(free_count).min(most_count);
             let item_start = self.find_view().find_items().add(used_count as usize);
-            for added_index in 0..added_count {
-                item_start.add(added_index).write(ItemValue::create_number(
-                    NumberValue::IntegerNumber(first_number.wrapping_add(added_index as i64)),
-                ));
-            }
+            write_number_run(item_start, added_count, first_number, 1);
             // At most the room of an array, which a `u32` counts.
             let new_count = used_count + added_count as u32;
             (*array_header).used_count = new_count;
@@ -3160,19 +3175,80 @@ impl ArrayValue {
         room_count: usize,
         mut give_value: impl FnMut() -> Option<ItemValue>,
     ) -> Option<ArrayValue> {
-        let mut array_value = if room_count == 0 {
+        let array_value = if room_count == 0 {
             ArrayValue::create_first_room(false)?
         } else {
             ArrayValue::create_with_room(false, room_count)?
         };
-        // Safety: the header of an array of ours.
-        unsafe { (*array_value.header_address.as_ptr()).next_key = 0 };
-        for _ in 0..room_count {
-            let Some(item_value) = give_value() else {
-                break;
-            };
-            // There is room for it.
-            array_value.append_quickly(item_value);
+        let mut used_count = 0;
+        // Safety: a list of ours, with room for as many places; it has them
+        // only once all are written.
+        unsafe {
+            let item_start = array_value.find_view().find_items();
+            while used_count < room_count {
+                let Some(item_value) = give_value() else {
+                    break;
+                };
+                item_start.add(used_count).write(item_value);
+                used_count += 1;
+            }
+            let array_header = array_value.header_address.as_ptr();
+            (*array_header).used_count = used_count as u32;
+            (*array_header).element_count = used_count as u32;
+            (*array_header).next_key = used_count as i64;
+        }
+        Some(array_value)
+    }
+
+    /// A list of the values of another array's places, one at least, each
+    /// with a value; `None` past a memory limit.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn copy_items(place_items: &[ItemValue]) -> Option<ArrayValue> {
+        if has_block_items(place_items) {
+            return ArrayValue::create_list(place_items.len(), |place_index| {
+                place_items[place_index].clone()
+            });
+        }
+        let array_value = ArrayValue::create_with_room(false, place_items.len())?;
+        // Safety: a list of ours with room for them; a value with no block
+        // of its own is its bytes.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                place_items.as_ptr(),
+                array_value.find_view().find_items(),
+                place_items.len(),
+            );
+            let array_header = array_value.header_address.as_ptr();
+            (*array_header).used_count = place_items.len() as u32;
+            (*array_header).element_count = place_items.len() as u32;
+            (*array_header).next_key = place_items.len() as i64;
+        }
+        Some(array_value)
+    }
+
+    /// A list of `number_count` whole numbers, one at least, each
+    /// `number_step` more than the one before. `None` past a memory limit.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn create_number_list(
+        first_number: i64,
+        number_count: usize,
+        number_step: i64,
+    ) -> Option<ArrayValue> {
+        let array_value = ArrayValue::create_with_room(false, number_count)?;
+        // Safety: a list of ours, with room for them.
+        unsafe {
+            write_number_run(
+                array_value.find_view().find_items(),
+                number_count,
+                first_number,
+                number_step,
+            );
+            let array_header = array_value.header_address.as_ptr();
+            (*array_header).used_count = number_count as u32;
+            (*array_header).element_count = number_count as u32;
+            (*array_header).next_key = number_count as i64;
         }
         Some(array_value)
     }

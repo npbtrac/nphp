@@ -32,6 +32,8 @@ mod value_types;
 mod float_functions;
 #[path = "../src/array_functions.rs"]
 mod array_functions;
+#[path = "../src/quick_arrays.rs"]
+mod quick_arrays;
 #[path = "../src/number_functions.rs"]
 #[allow(dead_code)]
 mod number_functions;
@@ -73,6 +75,9 @@ mod key_texts;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/item_scans.rs"]
+#[allow(dead_code)]
+mod item_scans;
 #[path = "../src/array_paths.rs"]
 #[allow(dead_code)]
 mod array_paths;
@@ -94,9 +99,12 @@ mod number_cells;
 mod runtime_support;
 
 use array_cells::call_with_cells;
-use array_functions::ArrayCall;
-use native_layout::CALL_RULE_ADDRESS;
+use array_functions::{ArrayCall, pick_index};
+use native_layout::{CALL_RULE_ADDRESS, DATA_ADDRESS};
 use number_cells::NumberPair;
+use quick_arrays::call_quick_array;
+use random_source::RandomSource;
+use array_items::ItemValue;
 use value_cells::{ValueCell, view_cell};
 use value_types::CallRule;
 
@@ -128,6 +136,83 @@ pub unsafe extern "C" fn nphp_call_array(
             view_cell(argument_cells[argument_index as usize % 3])
         })
     }
+}
+
+/// An entry of its own for each function: most calls are done here, with
+/// nothing to tell the functions apart ([`call_quick_array`]).
+macro_rules! create_array_entries {
+    ($(extern "C" fn $entry_name:ident($function_number:ident);)*) => {
+        $(
+            /// As [`nphp_call_array`], of one function.
+            ///
+            /// # Safety
+            /// As [`nphp_call_array`]'s.
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $entry_name(
+                first_cell: *const ValueCell,
+                second_cell: *const ValueCell,
+                third_cell: *const ValueCell,
+                call_facts: u64,
+            ) -> NumberPair {
+                let argument_cells = [first_cell, second_cell, third_cell];
+                let given_item = call_quick_array(
+                    value_rules::$function_number,
+                    call_facts as u8 as u32,
+                    // Safety: a function reads only the values it got, and
+                    // a value of an array is a cell.
+                    |argument_index| unsafe {
+                        &*(argument_cells[argument_index as usize % 3] as *const ItemValue)
+                    },
+                    |last_number| {
+                        // Safety: the first field of the program's memory:
+                        // what the compiled code's own numbers come from.
+                        unsafe {
+                            let random_state = DATA_ADDRESS as *mut u64;
+                            let mut random_source = RandomSource::create_from_seed(*random_state);
+                            let picked_index = pick_index(&mut random_source, last_number);
+                            *random_state = random_source.find_state();
+                            picked_index
+                        }
+                    },
+                );
+                match given_item {
+                    Some(given_item) => {
+                        let given_cell = given_item.into_cell();
+                        number_cells::give_pair(given_cell.cell_payload, given_cell.cell_tag as u8)
+                    }
+                    // Safety: as this function's contract.
+                    None => unsafe {
+                        nphp_call_array(
+                            first_cell,
+                            second_cell,
+                            third_cell,
+                            call_facts,
+                            value_rules::$function_number,
+                        )
+                    },
+                }
+            }
+        )*
+    };
+}
+
+create_array_entries! {
+    extern "C" fn nphp_search_array(NAMED_SEARCH_FUNCTION);
+    extern "C" fn nphp_find_array_key(SEARCH_FUNCTION);
+    extern "C" fn nphp_has_array_key(NAMED_KEY_FUNCTION);
+    extern "C" fn nphp_list_array_keys(LIST_KEYS_FUNCTION);
+    extern "C" fn nphp_list_array_values(LIST_VALUES_FUNCTION);
+    extern "C" fn nphp_find_first_key(FIRST_KEY_FUNCTION);
+    extern "C" fn nphp_find_last_key(LAST_KEY_FUNCTION);
+    extern "C" fn nphp_find_first_value(FIRST_VALUE_FUNCTION);
+    extern "C" fn nphp_find_last_value(LAST_VALUE_FUNCTION);
+    extern "C" fn nphp_check_array_list(IS_LIST_FUNCTION);
+    extern "C" fn nphp_count_array_values(COUNT_VALUES_FUNCTION);
+    extern "C" fn nphp_add_array_values(SUM_FUNCTION);
+    extern "C" fn nphp_multiply_array_values(PRODUCT_FUNCTION);
+    extern "C" fn nphp_collect_array_column(COLUMN_FUNCTION);
+    extern "C" fn nphp_pick_array_keys(PICK_KEYS_FUNCTION);
+    extern "C" fn nphp_create_number_range(RANGE_FUNCTION);
 }
 
 /// The same function with its values in cells one after the other, however

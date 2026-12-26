@@ -114,6 +114,24 @@ pub fn find_recent_places() -> &'static [AtomicU64; RECENT_PLACE_COUNT] {
     &RECENT_KEY_PLACES
 }
 
+/// Where in a value the byte is that says which one it is, and what it is
+/// for a whole number and for the first of those with a block of their own
+/// (`item_scans.rs`): a `repr(u8)` enum starts with the number of its form,
+/// and a whole number's 8 bytes come after it on their own alignment.
+pub const MARK_OFFSET: usize = 0;
+pub const INTEGER_MARK: u8 = 3;
+pub const FIRST_BLOCK_MARK: u8 = 5;
+const _: () = {
+    // Safety: a whole number's form is one byte, and its number written.
+    let integer_parts = unsafe {
+        let integer_value = core::mem::ManuallyDrop::new(ScriptValue::IntegerNumber(7));
+        let value_address = &raw const integer_value as *const u8;
+        (*value_address, *(value_address.add(8) as *const i64))
+    };
+    assert!(integer_parts.0 == INTEGER_MARK && integer_parts.1 == 7);
+    assert!(size_of::<Option<ScriptValue>>() == size_of::<ScriptValue>());
+};
+
 impl ScriptValue {
     pub const NO_VALUE: ScriptValue = ScriptValue::NoValue;
     pub const NULL_VALUE: ScriptValue = ScriptValue::NullValue;
@@ -165,6 +183,39 @@ impl ScriptValue {
 
     pub fn create_array(array_value: ArrayValue) -> ScriptValue {
         ScriptValue::ArrayItems(array_value)
+    }
+
+    #[inline(always)]
+    pub fn create_integer(whole_number: i64) -> ScriptValue {
+        ScriptValue::IntegerNumber(whole_number)
+    }
+
+    /// Adds 1 to a whole number, whose count is far from the largest.
+    #[inline(always)]
+    pub fn add_one(&mut self) {
+        if let ScriptValue::IntegerNumber(whole_number) = self {
+            *whole_number += 1;
+        }
+    }
+
+    /// The word a string of at most 7 bytes has as a key
+    /// ([`crate::key_texts`]), when it starts with a letter or any other
+    /// byte past the digits, so that it is no whole number.
+    #[inline(always)]
+    pub fn read_letter_word(&self) -> Option<u64> {
+        match self {
+            ScriptValue::TextString(text_value) => {
+                let key_word = text_value.pack_word();
+                ((key_word >> 8) as u8 > b'9').then_some(key_word)
+            }
+            _ => None,
+        }
+    }
+
+    /// Its whole number, or anything for another value.
+    #[inline(always)]
+    pub fn read_number_bits(&self) -> i64 {
+        self.read_whole().unwrap_or(0)
     }
 
     #[inline(always)]
@@ -241,6 +292,33 @@ impl ScriptValue {
             ScriptValue::ArrayItems(array_value) => Some(array_value),
             _ => None,
         }
+    }
+}
+
+/// How a string that is looked for starts ([`TextValue::read_start_word`]).
+#[derive(Clone, Copy)]
+pub struct TextStart(u64);
+
+impl TextStart {
+    #[inline(always)]
+    pub fn read_start(needle_item: &ScriptValue) -> Option<TextStart> {
+        match needle_item {
+            ScriptValue::TextString(text_value) => Some(TextStart(text_value.read_start_word())),
+            _ => None,
+        }
+    }
+
+    /// The first place that has a string that starts as this one does, or
+    /// that has no string at all; how many there are when none does.
+    #[inline(always)]
+    pub fn find_text_stop(self, place_items: &[ScriptValue]) -> usize {
+        place_items
+            .iter()
+            .position(|item_value| match item_value {
+                ScriptValue::TextString(text_value) => text_value.read_start_word() == self.0,
+                _ => true,
+            })
+            .unwrap_or(place_items.len())
     }
 }
 

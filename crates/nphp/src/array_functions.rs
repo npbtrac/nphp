@@ -254,18 +254,17 @@ fn find_value_place(
     needle_view: ValueView<'_>,
     is_exact: bool,
 ) -> Option<usize> {
-    find_next_match(array_view, needle_view, is_exact, 0)
+    find_next_match(array_view.read_place_items(), needle_view, is_exact, 0)
 }
 
 /// [`find_value_place`] from a place on.
 #[inline(always)]
-fn find_next_match(
-    array_view: ArrayView<'_>,
+pub fn find_next_match(
+    place_items: &[ItemValue],
     needle_view: ValueView<'_>,
     is_exact: bool,
     first_place: usize,
 ) -> Option<usize> {
-    let place_items = array_view.read_place_items();
     let later_items = place_items.get(first_place..)?;
     match needle_view {
         ValueView::IntegerNumber(needle_number) => {
@@ -321,7 +320,7 @@ fn find_end_place(array_view: ArrayView<'_>, is_first: bool) -> Option<usize> {
 
 /// Whether the keys are 0, 1, 2 and so on, in this order.
 #[inline(always)]
-fn has_list_keys(array_view: ArrayView<'_>) -> bool {
+pub fn has_list_keys(array_view: ArrayView<'_>) -> bool {
     if array_view.is_list() {
         return array_view.is_filled_whole();
     }
@@ -365,7 +364,8 @@ fn list_matching_keys(
     }
     let mut key_list = ArrayValue::create_empty();
     let mut next_place = 0;
-    while let Some(found_place) = find_next_match(array_view, needle_view, is_exact, next_place) {
+    let place_items = array_view.read_place_items();
+    while let Some(found_place) = find_next_match(place_items, needle_view, is_exact, next_place) {
         key_list
             .append_item(create_key_item(array_view, found_place)?)
             .map_err(|_| fail_memory())?;
@@ -660,7 +660,7 @@ fn collect_column<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
 /// A number from 0 to `last_number`, as PHP picks one for its own
 /// functions: the seed's, when the script gave one.
 #[inline(always)]
-fn pick_index(random_source: &mut RandomSource, last_number: usize) -> usize {
+pub fn pick_index(random_source: &mut RandomSource, last_number: usize) -> usize {
     if is_seeded()
         && let Some(picked_index) = use_seeded(|seeded_source| {
             pick_within(last_number as u64, || seeded_source.produce_word())
@@ -712,14 +712,17 @@ fn pick_keys<'value, ReadArgument: Fn(u32) -> ValueView<'value>>(
             "be between 1 and the number of elements in argument #1 ($array)",
         ));
     }
-    pick_places(array_view, wanted_count as usize, random_source)
+    pick_places(array_view, wanted_count as usize, |last_number| {
+        pick_index(random_source, last_number)
+    })
 }
 
 /// The keys of `wanted_count` elements picked at random, in their order.
-fn pick_places(
+#[inline(always)]
+pub fn pick_places(
     array_view: ArrayView<'_>,
     wanted_count: usize,
-    random_source: &mut RandomSource,
+    mut pick_element: impl FnMut(usize) -> usize,
 ) -> GivenItem {
     let element_count = array_view.count_elements();
     // Those left out are picked when they are fewer.
@@ -732,14 +735,14 @@ fn pick_places(
     // One bit for each element: in a list of numbers for a large array.
     let word_count = element_count.div_ceil(64);
     let mut few_words = [0_u64; PLACE_WORD_COUNT];
-    let mut word_list = if word_count > PLACE_WORD_COUNT {
+    let has_list = word_count > PLACE_WORD_COUNT;
+    let mut word_list = if has_list {
         ArrayValue::create_list(word_count, |_| create_whole(0)).ok_or_else(fail_memory)?
     } else {
         ArrayValue::create_empty()
     };
-    let has_list = word_count > PLACE_WORD_COUNT;
     while left_count > 0 {
-        let picked_index = pick_index(random_source, element_count - 1);
+        let picked_index = pick_element(element_count - 1);
         let picked_bit = 1_u64 << (picked_index % 64);
         let word_index = picked_index / 64;
         let old_word = if has_list {
@@ -747,26 +750,55 @@ fn pick_places(
         } else {
             few_words[word_index]
         };
-        if old_word & picked_bit != 0 {
-            continue;
-        }
+        // One picked before is picked again, and not counted twice.
+        left_count -= usize::from(old_word & picked_bit == 0);
         if has_list {
             *word_list.find_place_mut(word_index) = create_whole((old_word | picked_bit) as i64);
         } else {
             few_words[word_index] = old_word | picked_bit;
         }
-        left_count -= 1;
+    }
+    let read_kept = |word_index: usize| {
+        let picked_word = if has_list {
+            read_word(&word_list, word_index)
+        } else {
+            few_words[word_index]
+        };
+        if picks_kept {
+            picked_word
+        } else {
+            !picked_word
+        }
+    };
+    if array_view.is_filled_whole() {
+        // The bits that are set, and no element between them.
+        let (mut word_index, mut kept_word) = (0, read_kept(0));
+        let mut key_failure = None;
+        let key_list = ArrayValue::fill_list(wanted_count, || {
+            while kept_word == 0 {
+                word_index += 1;
+                kept_word = read_kept(word_index);
+            }
+            let place_index = 64 * word_index + kept_word.trailing_zeros() as usize;
+            kept_word &= kept_word - 1;
+            match create_key_item(array_view, place_index) {
+                Ok(key_item) => Some(key_item),
+                Err(function_failure) => {
+                    key_failure = Some(function_failure);
+                    None
+                }
+            }
+        });
+        return match (key_list, key_failure) {
+            (Some(key_list), None) => Ok(ItemValue::create_array(key_list)),
+            (_, key_failure) => Err(key_failure.unwrap_or_else(fail_memory)),
+        };
     }
     let mut element_index = 0;
     collect_places(array_view, wanted_count, |place_index, _| {
-        let place_word = if has_list {
-            read_word(&word_list, element_index / 64)
-        } else {
-            few_words[element_index / 64]
-        };
-        let is_picked = place_word >> (element_index % 64) & 1 != 0;
+        let is_kept = read_kept(element_index / 64) >> (element_index % 64) & 1 != 0;
         element_index += 1;
-        if is_picked == picks_kept {
+        if is_kept {
             create_key_item(array_view, place_index).map(Some)
         } else {
             Ok(None)
@@ -1016,7 +1048,7 @@ fn create_whole_range(start_number: i64, last_number: i64, number_step: u64) -> 
         .ok_or_else(fail_memory)
 }
 
-fn create_float_range(start_float: f64, last_float: f64, float_step: f64) -> GivenItem {
+pub fn create_float_range(start_float: f64, last_float: f64, float_step: f64) -> GivenItem {
     if start_float == last_float {
         return ArrayValue::create_list(1, |_| {
             ItemValue::create_number(NumberValue::FloatNumber(start_float))
@@ -1053,7 +1085,7 @@ fn create_float_range(start_float: f64, last_float: f64, float_step: f64) -> Giv
 }
 
 /// The strings of one byte from one to the other, up or down.
-fn create_byte_range(start_byte: u8, last_byte: u8, byte_step: u8) -> GivenItem {
+pub fn create_byte_range(start_byte: u8, last_byte: u8, byte_step: u8) -> GivenItem {
     let byte_count = usize::from(start_byte.abs_diff(last_byte) / byte_step) + 1;
     let mut has_memory = true;
     let mut byte_index = 0;
