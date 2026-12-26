@@ -6020,37 +6020,37 @@ impl<'run> ScriptInterpreter<'run> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn write_unset(&mut self, slot_index: u32) {
         self.slot_cells[slot_index as usize].put_unset();
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn write_null(&mut self, slot_index: u32) {
         self.slot_cells[slot_index as usize].put_null();
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn write_boolean(&mut self, slot_index: u32, boolean_value: bool) {
         self.slot_cells[slot_index as usize].put_boolean(boolean_value);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn write_integer(&mut self, slot_index: u32, whole_number: i64) {
         self.slot_cells[slot_index as usize].put_whole(whole_number);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn write_float(&mut self, slot_index: u32, float_value: f64) {
         self.slot_cells[slot_index as usize].put_float(float_value);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn write_text(&mut self, slot_index: u32, text_value: TextValue) {
         self.slot_cells[slot_index as usize].put_text(text_value);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn write_array(&mut self, slot_index: u32, array_value: ArrayValue) {
         self.slot_cells[slot_index as usize].put_array(array_value);
     }
@@ -25723,19 +25723,18 @@ echo $even_count, ' ', $float_total, ' ', $last_label, "\n";
                 },
             ]
         );
-        // `elseif ($loop_value < 10)` jumps to the loop's end: one step.
+        // `elseif ($loop_value < 10)` jumps to the loop's end: the loop of
+        // numbers, which takes the turns, has a step for the comparison
+        // alone (`split_joined_steps`).
         assert_eq!(
             run_instruction_items[12],
-            RunInstruction::JumpCompareLoopEnd {
+            RunInstruction::JumpCompareNumber {
                 comparison_operator: ComparisonOperator::IsLess,
                 jump_when: false,
                 jump_mask: 0b110,
                 variable_slot: 4,
                 right_number: 10,
-                loop_end_index: 15,
-                loop_slot: 3,
-                limit_value: 1_000_000,
-                loop_start_index: 5,
+                target_index: 15,
             }
         );
         assert_eq!(

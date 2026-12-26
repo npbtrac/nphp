@@ -54,7 +54,7 @@ impl Clone for ScriptValue {
     /// in parts and read from there at once whole, for which the processor
     /// waits until every part is in its cache; one load of both halves
     /// waits just so for a number written right before.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn clone(&self) -> ScriptValue {
         self.count_use();
         // Safety: the use of its block that the copy is was counted.
@@ -73,19 +73,19 @@ const _: () = assert!(size_of::<ScriptValue>() == 16 && align_of::<ScriptValue>(
 /// as a step of the interpreter takes. These write the two halves from its
 /// registers, and let go of the old value last.
 impl ScriptValue {
-    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(not(any(debug_assertions, nphp_runtime)), inline(always))]
     #[cfg_attr(nphp_runtime, inline(never))]
     pub fn put_unset(&mut self) {
         self.put_halves([MaybeUninit::new(0); 2]);
     }
 
-    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(not(any(debug_assertions, nphp_runtime)), inline(always))]
     #[cfg_attr(nphp_runtime, inline(never))]
     pub fn put_null(&mut self) {
         self.put_halves([MaybeUninit::new(1), MaybeUninit::new(0)]);
     }
 
-    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(not(any(debug_assertions, nphp_runtime)), inline(always))]
     #[cfg_attr(nphp_runtime, inline(never))]
     pub fn put_boolean(&mut self, boolean_value: bool) {
         let type_half = 2 | u64::from(boolean_value) << 8;
@@ -94,7 +94,7 @@ impl ScriptValue {
 
     /// Over another whole number, which most are written over, only its 8
     /// bytes.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn put_whole(&mut self, whole_number: i64) {
         if let ScriptValue::IntegerNumber(held_number) = self {
             *held_number = whole_number;
@@ -103,7 +103,7 @@ impl ScriptValue {
         self.put_halves([MaybeUninit::new(3), MaybeUninit::new(whole_number as u64)]);
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn put_float(&mut self, float_value: f64) {
         if let ScriptValue::FloatNumber(held_float) = self {
             *held_float = float_value;
@@ -112,7 +112,7 @@ impl ScriptValue {
         self.put_halves([MaybeUninit::new(4), MaybeUninit::new(float_value.to_bits())]);
     }
 
-    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(not(any(debug_assertions, nphp_runtime)), inline(always))]
     #[cfg_attr(nphp_runtime, inline(never))]
     pub fn put_text(&mut self, text_value: TextValue) {
         let block_address = text_value.0.as_ptr() as u64;
@@ -120,7 +120,7 @@ impl ScriptValue {
         self.put_halves([MaybeUninit::new(5), MaybeUninit::new(block_address)]);
     }
 
-    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(not(any(debug_assertions, nphp_runtime)), inline(always))]
     #[cfg_attr(nphp_runtime, inline(never))]
     pub fn put_array(&mut self, array_value: ArrayValue) {
         let block_address = array_value.into_address();
@@ -128,7 +128,7 @@ impl ScriptValue {
     }
 
     /// Any value.
-    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(not(any(debug_assertions, nphp_runtime)), inline(always))]
     #[cfg_attr(nphp_runtime, inline(never))]
     pub fn write_over(&mut self, new_value: ScriptValue) {
         match new_value {
@@ -144,7 +144,7 @@ impl ScriptValue {
 
     /// One use more of its block, when it has one: that of a copy of its
     /// bytes.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn count_use(&self) {
         match self {
             ScriptValue::TextString(text_value) => core::mem::forget(text_value.clone()),
@@ -162,14 +162,14 @@ impl ScriptValue {
     ///
     /// # Safety
     /// The place holds a value, whose use of its block goes with it.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub unsafe fn take_from(value_place: *const ScriptValue) -> ScriptValue {
         // Safety: the caller's promise.
         unsafe { core::mem::transmute::<ValueHalves, ScriptValue>((*value_place).read_halves()) }
     }
 
     /// The value, with [`ScriptValue::NoValue`] left in its place.
-    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(not(any(debug_assertions, nphp_runtime)), inline(always))]
     #[cfg_attr(nphp_runtime, inline(never))]
     pub fn take_value(&mut self) -> ScriptValue {
         let value_halves = self.read_halves();
@@ -186,7 +186,7 @@ impl ScriptValue {
     /// # Safety
     /// The place is the caller's to write, and what it holds needs no
     /// letting go of.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub unsafe fn write_new(self, value_place: *mut ScriptValue) {
         let value_halves = self.read_halves();
         core::mem::forget(self);
@@ -195,7 +195,7 @@ impl ScriptValue {
     }
 
     /// A copy of another value: one use more of its block.
-    #[cfg_attr(not(nphp_runtime), inline(always))]
+    #[cfg_attr(not(any(debug_assertions, nphp_runtime)), inline(always))]
     #[cfg_attr(nphp_runtime, inline(never))]
     pub fn put_copy(&mut self, source_value: &ScriptValue) {
         source_value.count_use();
@@ -206,7 +206,7 @@ impl ScriptValue {
     /// may have been written as that byte or as a half, and a load of the
     /// byte waits for neither. Volatile only keeps the compiler from making
     /// one load of the two.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn read_halves(&self) -> ValueHalves {
         let value_start = core::ptr::from_ref(self);
         // Safety: the type is the first byte (`repr(u8)`), and the second
@@ -231,7 +231,7 @@ impl ScriptValue {
 
     /// The halves are a value's, one use of whose block is the caller's to
     /// give.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn put_halves(&mut self, new_halves: ValueHalves) {
         let is_counted = matches!(
             self,
@@ -545,7 +545,7 @@ impl TextValue {
 }
 
 impl Clone for TextValue {
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn clone(&self) -> TextValue {
         // Safety: the block is live while this uses it.
         let use_count = unsafe { &self.0.as_ref().use_count };

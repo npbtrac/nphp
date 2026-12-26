@@ -368,13 +368,19 @@ fn refuse_what_is_not_on_the_list() {
         &[("main.php", "<?php\n$a = 1;\necho $a -> b;")],
         "nphp: not supported: the operator \"->\" in main.php on line 3",
     );
-    // Arrays taken apart by reference, objects, classes, user functions, constants and the forms
-    // the list leaves out.
+    // References to what a call gives and to variables found by their
+    // names, objects, classes, constants and the forms the list leaves
+    // out.
     for (test_name, script_text, refusal_text) in [
         (
             "array",
-            "<?php [&$a, $b] = $c;",
-            "taking an array apart by reference",
+            "<?php function f() { return [1]; } [&$a, $b] = f();",
+            "a reference (\"&\") to an element of what a call gives",
+        ),
+        (
+            "named-reference",
+            "<?php $a = 'b'; $c = &$$a;",
+            "a reference (\"&\") to a variable found by its name",
         ),
         ("new", "<?php $a = new Foo();", "the keyword \"new\""),
         ("class", "<?php class A {}", "the keyword \"class\""),
@@ -404,11 +410,6 @@ fn refuse_what_is_not_on_the_list() {
             &format!("nphp: not supported: {refusal_text} in main.php on line 1"),
         );
     }
-    check_refusal(
-        "foreach",
-        &[("main.php", "<?php foreach ($a as &$b) { }")],
-        "nphp: not supported: foreach by reference in main.php on line 1",
-    );
     check_refusal(
         "strlen",
         &[("main.php", "<?php echo strlen(1);")],
