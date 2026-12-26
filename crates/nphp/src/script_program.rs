@@ -537,6 +537,19 @@ pub struct ScriptProgram {
     /// `$GLOBALS['name']` names in the script, by the index
     /// [`ScriptExpression::GlobalName`] gives.
     pub global_slot_items: Vec<u32>,
+    /// Whether the files it includes have to be the ones that were read:
+    /// with `&`, `global` or `static`, one that changed since stops the
+    /// run (interpreter mode).
+    pub keeps_files: bool,
+    /// Whether the program has a `global` or a `static` variable.
+    pub links_variables: bool,
+    /// The script's own variables that share a reference with one of a
+    /// function, by slot: `global` made it.
+    pub linked_global_slots: Vec<u32>,
+    /// How many slots after the script's variables its `static` variables
+    /// have.
+    pub static_count: usize,
+    pub static_start_items: Vec<StaticStart>,
     /// Whether the program has `$GLOBALS`: a call to one of its functions
     /// may then read or change the script's own variables.
     pub uses_globals: bool,
@@ -1062,6 +1075,110 @@ pub enum ScriptStatement {
         return_value: Option<ScriptExpression>,
         line_number: u32,
     },
+    /// `global $name;` or `static $name = <value>;` (`linked_variables.rs`).
+    LinkVariable(LinkedBox),
+}
+
+#[cfg(not(nphp_runtime))]
+type LinkedBox = Box<LinkedVariable>;
+/// Code that arrives while the script runs has none.
+#[cfg(nphp_runtime)]
+type LinkedBox = LinkedVariable;
+
+/// None, so that the program's runtime is built without what links one.
+#[cfg(nphp_runtime)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedPlace {}
+
+/// What a variable of a scope is linked with, in the script's own frame.
+#[cfg(not(nphp_runtime))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedPlace {
+    /// The script's variable of that name, by its place in
+    /// [`ScriptProgram::global_slot_items`].
+    GlobalVariable(usize),
+    /// The slot of that number after the script's variables, which keeps
+    /// what a `static` variable has. One whose first value is worked out
+    /// when its declaration first runs has the slot after it too, which
+    /// says whether that happened.
+    StaticVariable(usize),
+}
+
+/// One variable of a `global` or `static` statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkedVariable {
+    pub variable_slot: usize,
+    pub linked_place: LinkedPlace,
+    /// The value a `static` variable starts with; none for a `global`, and
+    /// for one that has it from the start ([`StaticStart`]).
+    pub initial_value: Option<ScriptExpression>,
+    /// The variable, when the declaration makes it and the linked one
+    /// share a reference; none when each use is one of the linked slot, or
+    /// the variable is the script's own.
+    pub shared_target: Option<AssignTarget>,
+}
+
+/// What a `static` variable has when the file `file_index` starts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaticStart {
+    pub file_index: usize,
+    /// Its slot, as [`LinkedPlace::StaticVariable`] has it.
+    pub static_index: usize,
+    /// The value written for it; none when it is worked out later.
+    pub start_value: Option<ScriptExpression>,
+    /// Whether it is one of a file's own code, which is new each time the
+    /// file runs.
+    pub is_fresh: bool,
+}
+
+#[cfg(not(nphp_runtime))]
+impl ScriptStatement {
+    /// The lists of statements inside it, in the order they are written:
+    /// they are not there until [`Self::give_inner_lists`] has them back.
+    pub fn take_inner_lists(&mut self) -> Vec<Vec<ScriptStatement>> {
+        self.list_inner_lists()
+            .into_iter()
+            .map(core::mem::take)
+            .collect()
+    }
+
+    pub fn give_inner_lists(&mut self, inner_lists: Vec<Vec<ScriptStatement>>) {
+        for (own_list, inner_list) in self.list_inner_lists().into_iter().zip(inner_lists) {
+            *own_list = inner_list;
+        }
+    }
+
+    fn list_inner_lists(&mut self) -> Vec<&mut Vec<ScriptStatement>> {
+        match self {
+            ScriptStatement::IfBranch {
+                branch_items,
+                else_list,
+            } => branch_items
+                .iter_mut()
+                .map(|condition_branch| &mut condition_branch.body_list)
+                .chain([else_list])
+                .collect(),
+            ScriptStatement::WhileLoop { body_list, .. }
+            | ScriptStatement::DoLoop { body_list, .. }
+            | ScriptStatement::ForLoop { body_list, .. }
+            | ScriptStatement::WalkArray { body_list, .. } => vec![body_list],
+            ScriptStatement::SwitchBranch { case_items, .. } => case_items
+                .iter_mut()
+                .map(|switch_case| &mut switch_case.body_list)
+                .collect(),
+            ScriptStatement::PrintText(_)
+            | ScriptStatement::EchoValue { .. }
+            | ScriptStatement::UnsetVariable { .. }
+            | ScriptStatement::EvaluateExpression(_)
+            | ScriptStatement::LeaveLoop { .. }
+            | ScriptStatement::ContinueLoop { .. }
+            | ScriptStatement::DeclareFunction { .. }
+            | ScriptStatement::PlaceLabel(_)
+            | ScriptStatement::JumpToLabel { .. }
+            | ScriptStatement::ReturnValue { .. }
+            | ScriptStatement::LinkVariable(_) => Vec::new(),
+        }
+    }
 }
 
 /// The program's runtime compares prepared code only, whose statements are
@@ -1373,6 +1490,12 @@ pub enum ScriptExpression {
         assign_target: AssignTarget,
         source_target: AssignTarget,
         line_number: u32,
+    },
+    /// The name of a variable that is a slot of the script's own frame for
+    /// the whole function, as `global` and `static` make it: only where
+    /// [`ScriptExpression::SharedName`] can be.
+    LinkedName {
+        linked_place: LinkedPlace,
     },
     /// The name of a variable of the scope that is used with `&`, by its
     /// slot: only as the name of a [`ScriptExpression::VariableByName`] or

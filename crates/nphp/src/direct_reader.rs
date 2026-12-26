@@ -124,6 +124,11 @@ pub fn read_direct_program(
         gives_new_elements: false,
         global_slot_items: Vec::new(),
         uses_globals: false,
+        keeps_files: false,
+        links_variables: false,
+        linked_global_slots: Vec::new(),
+        static_count: 0,
+        static_start_items: Vec::new(),
         changes_named_items: false,
         is_arriving_code: true,
         shared_slot_items: (!reaches_any_variable).then(|| {

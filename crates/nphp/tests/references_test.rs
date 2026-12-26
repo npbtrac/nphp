@@ -103,11 +103,15 @@ fn refuse_beside_named_variables() {
         let run_answer = run_both_modes(test_name, &[("main.php", &script_text)]);
         assert_eq!(run_answer.exit_code, Some(FAILURE_EXIT_CODE), "{test_name}");
         assert_eq!(run_answer.output_text, "", "{test_name}");
+        let is_named = ["a reference", "\"&\", global or static beside"]
+            .iter()
+            .any(|refusal_text| {
+                run_answer
+                    .error_text
+                    .starts_with(&format!("nphp: not supported: {refusal_text}"))
+            });
         assert!(
-            run_answer
-                .error_text
-                .starts_with("nphp: not supported: a reference")
-                && run_answer.error_text.ends_with(" in main.php on line 2\n"),
+            is_named && run_answer.error_text.ends_with(" in main.php on line 2\n"),
             "{test_name}: {run_answer:?}"
         );
     }

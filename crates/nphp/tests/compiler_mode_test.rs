@@ -787,7 +787,7 @@ fn refuse_like_interpreter_mode() {
         ),
         (
             "<?php $a = &$b; eval('$a = 1;');",
-            "a reference (\"&\") beside eval, or a file whose name is worked out",
+            "\"&\", global or static beside eval, or a file whose name is worked out",
         ),
         ("<?php $a = new Foo();", "the keyword \"new\""),
         ("<?php class A {}", "the keyword \"class\""),

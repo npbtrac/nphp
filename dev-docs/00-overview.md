@@ -44,6 +44,7 @@ the file, the line and what is not supported.
 | Variables as an array | `$GLOBALS['name']` and `$GLOBALS[$name]`, read, written, asked about and taken out from anywhere, and `$GLOBALS` itself, a copy; `compact(names, ...)`, `extract(array, flags, prefix)` with every flag but `EXTR_REFS` (in a file with `strict_types` a prefix that is no string stops the script, as in PHP), and `get_defined_vars()`, on the variables of the scope that calls them; `get_included_files()`, `get_required_files()`, `get_defined_functions()` and `get_defined_constants(categorize)`, which list what nphp has. The superglobals, `$argv` and `$argc` are in none of them yet. Only a function that uses one of these can have its variables found by name; the others are as fast as before | epic 18 (#128), story 6 |
 | `foreach` | `foreach ($list as $value)` and `foreach ($list as $key => $value)`, with `{ }`, one statement or `endforeach;`, over the array as it was when the loop began, in the order its keys came in; the value and the key go into a variable, an element (`$list['key']`, `$list[]`) or a variable by its name; `break`, `continue` and `goto` out of it; of anything but an array, PHP's warning and no turn; an array of each turn taken apart (`foreach ($pair_items as [$first, $second])`); by reference (`foreach ($list as &$value)`) | epic 18 (#128), stories 4 and 5; by reference from epic 19 (#129), story 3 |
 | References | `$second = &$first`, also of elements (`$name = &$list['key']`, `$list[] = &$value`, `[&$first, 'key' => &$second]`), which are made when they aren't there, and of arrays taken apart (`[&$first, , &$third] = $list`); `foreach` by reference; `function name(&$value)`, also with a type, a default value and as `&...$rest`, given any argument: a variable, an element, the values of an array (`name(...$list)`), or a value, with PHP's error or notice; `function &name()`; `unset` ends the sharing; an array that is copied shares its references, as in PHP; an array can hold itself. [What is refused](03-functions.md#references) | epic 19 (#129), story 3 |
+| `global` and `static` variables | `global $name, $other;` in a function, and `static $count = 0, $list;` with any value to start with, kept between the calls, in a function that calls itself too; in an included file and at the top of a file as well. [How, and what is refused](03-functions.md#global-and-static-variables) | epic 19 (#129), story 4 |
 | Variables | `$name`, and `=` to give one a value; `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `.=`, `&=`, `\|=`, `^=`, `<<=` and `>>=`, which work on the value it has, and `??=`, which gives one only to a variable with none or `null`; giving a value is itself a value, anywhere in an expression (`$a = $b = 1`, `if (!$found = find_item())`); a variable found by its name, `$$name` and `${expression}`, which can make a variable, with all of these and `++` and `--`; `isset($a, $b)`, `empty($a)` and `unset($a, $b)`, of a variable, one found by its name and a character of a string ([below](02-values.md#casts-isset-empty-and-unset)) | all; `$$name` from epic 15, story 2; all but `=` from epic 17 (#127), story 3; `isset`, `empty` and `unset` from story 6 |
 | Operators | `+`, `-`, `*`, `/`, `%`, `**`, `-`, `+` and `~` before a value, the casts `(int)`, `(float)`, `(string)`, `(bool)`, `(array)` and `(void)` (and the old names `(integer)`, `(double)`, `(boolean)` and `(binary)`, with PHP's deprecation), `&`, `\|`, `^`, `<<`, `>>`, `.` to join, `==`, `!=`, `<>`, `===`, `!==`, `<`, `<=`, `>`, `>=`, `<=>`, `!`, `&&`, `\|\|`, `and`, `or`, `xor`, `? :`, `?:`, `??`, `++` and `--` before and after a variable, with PHP's order of operators (`**` groups from the right and binds tighter than a sign before it: `-2 ** 2` is `-4`; `and`, `or` and `xor` bind less than `=`; two `? :` in a row need parentheses, or PHP's fatal error stops the script before it runs); `??` gives no warning for a variable with no value; `&`, `\|`, `^` and `~` on strings work byte by byte, as in PHP; INF, NAN and -0.0 print as PHP prints them; `**` on floats gives glibc's `pow()` to the bit, as PHP gets it | epic 14; `**`, `~`, `&`, `\|`, `^`, `<<`, `>>` and `+` before a value from epic 17 (#127), story 2; casts from story 6; `++` and `--` before a variable from story 3; `<=>`, `<>`, `and`, `or`, `xor`, `? :`, `?:` and `??` from story 4 |
 | Conditions | `if (...) { ... }`, then any number of `elseif (...) { ... }` or `else if (...) { ... }`, and one `else { ... }`; any value is a condition (`false`, `0`, `0.0`, `''`, `'0'`, `null` and an array with no element are false); `switch` with `case` and `default`, which compares with `==` and falls through; `match`, which compares with `===`, gives a value and stops with PHP's `UnhandledMatchError` when nothing is identical; `if (...): ... elseif (...): ... else: ... endif;` and `switch (...): ... endswitch;` ([below](02-values.md#switch-match-and-jumps)) | epic 13; `switch`, `match` and the forms with `:` from epic 17 (#127), story 7 |
@@ -684,7 +685,7 @@ long loop: the loop would show only how fast a file is the second time.
 | `script-epic-16.php` | everything epic 16 built, in many cases: PHP's own warning (a variable with no value) read with `@` and without, `trigger_error` and `user_error` at a level from `rand()`, `display_errors` set and read, deprecations printed, `error_reporting` read and changed, `set_error_handler` with and without a mask, `get_error_handler`, `restore_error_handler`, `register_shutdown_function`, `ini_get`, `ini_set`, `ini_alter`, `ini_restore`, `ini_parse_quantity`, `set_time_limit`, `memory_limit`, `memory_get_usage` and `memory_get_peak_usage`. What it prints after its totals is the function for the end's line |
 | `script-epic-17.php` | everything epic 17 built, in many cases: numbers in hex, binary, octal and with `_`, the operators on bits, `**`, every way to give a value, `? :`, `?:`, `??`, `<=>`, `xor`, strings with variables in them, heredoc, one character of a string read and changed, casts, `isset`, `empty`, `unset`, `switch`, `match`, `do ... while`, `break 2`, `continue 2`, `goto`, the forms with a colon, `print`, `<?=`, `const` and `__FUNCTION__` |
 | `script-epic-18.php` | what epic 18 has built, in many cases: arrays written with `[...]` and `array(...)`, a small array of labels written and read by its key, a list that grows, arrays in arrays made on the way, `isset`, `empty`, `??` and `unset` of a key, elements in a string, `count`, `sizeof`, an array as a condition, `(array)`, an array in a constant, an array given to a function that gives back a changed copy, `foreach` over the keys and values of a small array, `next`, `end` and `key`, and two values a function returns, taken apart, swapped and given to a function with `...$rest`, `compact` and `extract` once in each pass, and a total kept in `$GLOBALS`. Its 1,000,000 turns are 10,000 passes of a `foreach` over a list of 100 values from `rand()`, made anew for each pass. Its time and its memory meet the limits ([08-benchmarks.md](08-benchmarks.md)) |
-| `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, names given to a function found by its name, to `call_user_func` and to `count`, default values worked out at the call (a constant, and an array the function changes), a function declared inside `if (!function_exists(...))`, functions with a body in each branch, most with types of parameters and of the returned value, a loop by reference over a list, and functions that change a list and a number they are given by reference |
+| `script-epic-19.php` | what epic 19 has built: a function with a default value, called with and without it, arguments given by name, out of order and with one left out, names given to a function found by its name, to `call_user_func` and to `count`, default values worked out at the call (a constant, and an array the function changes), a function declared inside `if (!function_exists(...))`, functions with a body in each branch, most with types of parameters and of the returned value, a loop by reference over a list, functions that change a list and a number they are given by reference, a counter in a `static` variable, and a total of the script's own that a function adds into with `global` |
 | `script-epic-20.php` | what epic 20 built so far, the functions on numbers (story 6), in many cases: whole division, rounding, the least and the greatest value, functions on floats, numbers in other bases, and a row of numbers made twice from one seed |
 | `script-epic-34.php` | what epic 34 has built: the 11 functions of `ctype`, each on a string of its own put together from two random pieces (digits, letters, both, spaces, punctuation, control characters, or nothing) |
 | `script-overall.php` | some of what each epic built, together; each epic adds its lines |
@@ -733,7 +734,7 @@ listed here, and in the pull request that changes it:
 
 | What is kept | Where | Memory | When it looks again |
 |---|---|---|---|
-| A file the script includes by a written name, read before the script starts | interpreter mode (`runtime/source_files.rs`) | its instructions; its bytes only if it changed less than 2 seconds before it was read | at each `include`: one `stat` call, about 0.46 µs; a file that changed is read again |
+| A file the script includes by a written name, read before the script starts | interpreter mode (`runtime/source_files.rs`) | its instructions; its bytes only if it changed less than 2 seconds before it was read | at each `include`: one `stat` call, about 0.46 µs; a file that changed is read again, or stops a script that uses `&`, `global` or `static` |
 | The code of a file included again by a worked-out path, from its second include on (a file included once is not kept) | both modes (`included_code.rs`) | its instructions, for at most 256 pieces of code from at most 128 KiB of files (up to about 1.2 MiB); when it is full, one newcomer in 16 takes the oldest's place | at each `include`: one `stat` call, as above; a file that changed is read again |
 | The real paths of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds, PHP's `realpath_cache_ttl` |
 | The real paths of the folders of included files | both modes (`path_store.rs`), as PHP's `realpath_cache` | a path each, at most 4,096 | after 120 seconds |
@@ -1000,8 +1001,18 @@ What makes calls cheaper since improvement 14.2:
   the copy, and the body's end gives `null`. A body is copied only when
   every variable it reads surely has a value whichever way it went
   there (`find_set_variables`): a copy in a loop would find a variable
-  of an earlier turn set where PHP warns. `isset` and `??` in a body,
-  and calls in it, keep it a call;
+  of an earlier turn set where PHP warns. `isset` and `??` in a body
+  keep it a call, but for those of a `static` variable;
+- since epic 19, story 4, a function that is a call only for its own
+  calls of such short functions is copied too, with theirs in it
+  (`create_inline_body`, once all others are known). A stack trace still
+  names each call: an `InlineSite` names the one it is in
+  (`outer_site`), and a compiled program's record of a copied call the
+  record of that one (`write_inline_frame`);
+- a function whose `static` variable starts with a value that is worked
+  out is copied for every call after the first: the copy starts with a
+  look at whether that value is there, and calls the function when it
+  isn't (`compile_later_call`);
 - since story 3 of epic 18, a body that writes an element of a
   variable (`$given_list[$place] = $value; return $given_list;`) is
   copied too, when it has no `if` or loop and the variable surely has a
@@ -1348,8 +1359,11 @@ What makes finding by name fast (improvement 15.1):
   (`AddGlobalJoined`, `nphp_add_by_joined_name`); a short function
   whose body reads or writes `$GLOBALS['name']` is copied into its
   calls as other short bodies are, and where the copy runs in the
-  script's own scope its steps are the script's own on that variable
-  (`join_global_steps`); a body that changes the script's variables is
+  script's own scope its steps are the script's own on that variable,
+  and so are those on the variables of `global` and `static`
+  (`join_global_steps`, `joined_globals.rs`: `$total += $size;` is one
+  step, with no value
+  read out and written back); a body that changes the script's variables is
   given a copy of each variable passed to it, as a call gives; see
   "What nphp keeps" for what these steps keep;
 - `eval`'s interpreter ends where it is, with no copy of it first;
@@ -1789,7 +1803,9 @@ Epic 19 (#129) brings the rest of functions.
    PHP](03-functions.md#types-of-parameters-and-of-returned-values))*
 3. **References.** *(done, but beside `eval` and names that are worked
    out: [references](03-functions.md#references))*
-4. **`global` and `static` variables.**
+4. **`global` and `static` variables.** *(done, but beside `eval` and
+   names that are worked out: [`global` and `static`
+   variables](03-functions.md#global-and-static-variables))*
 5. **Closures, arrow functions and functions as values.**
 6. **Functions that are declared only in some runs.** *(done:
    [functions declared only in some
@@ -1891,11 +1907,13 @@ A script added to the folder is checked from then on.
 From epic 17 on, PHP's own tests (the `.phpt` files of php-src at the
 tag of 8.5.13) say how much of PHP nphp matches. Of the 14,029 tests of
 the core's folders, PHP 8.5.13 passes **12,967** here, and nphp passes
-**262** of them in both modes (60 after epic 17, story 1; 131 at its end;
+**271** of them in both modes (60 after epic 17, story 1; 131 at its end;
 146 after epic 18, stories 2 and 3; 150 after epic 19, stories 1 and 6;
 214 after its story 2 and epic 18's story 4; 217 after epic 18's story
-5; 229 after epic 20's story 6; 262 after epic 19's story 3). Most of the others it refuses (`not supported`): they use classes or
-functions nphp doesn't have yet. Every later epic makes the 262 more.
+5; 229 after epic 20's story 6; 262 after epic 19's story 3, 271 after
+its story 4). Most of the others it refuses (`not supported`): they use
+classes or functions nphp doesn't have yet. Every later epic makes the 271
+more.
 [PHP's own tests](07-php-tests.md) says how they run, how each ends,
 and the counts for each folder; CI fails when a test of the list of
 passing tests stops passing.
@@ -1976,6 +1994,9 @@ crates/nphp/               the nphp program
                            with "&"
   src/quick_shared.rs      interpreter mode: the quick ways of those steps,
                            where the values are numbers
+  src/linked_variables.rs  settles `global` and `static` variables
+  src/joined_globals.rs    both modes: the steps of a copied body on the
+                           script's own variables
   src/shared_variables.rs  both modes: finds the variables used with "&"
   src/reference_blocks.rs  both modes: a reference's block of memory
   src/walk_records.rs      both modes: where a foreach by reference is

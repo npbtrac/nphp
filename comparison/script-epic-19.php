@@ -4,8 +4,9 @@
 // function found by its name too, default values worked out when the call
 // needs them, a function declared inside an if, and functions with a body
 // in each branch, most with types of parameters and of the returned value,
-// a function that adds into a total it gets by reference, and in every
-// hundredth turn a foreach by reference over a list of 100 values.
+// a function that adds into a total it gets by reference, in every
+// hundredth turn a foreach by reference over a list of 100 values, a
+// counter in a static variable and a total reached with global.
 // Every value comes from rand(), so no turn can use what another worked
 // out. Totals that must be the same are counted in two ways and printed in
 // pairs.
@@ -41,6 +42,9 @@ $shared_check = 0;
 $changed_total = 0;
 $changed_check = 0;
 $changed_list = [];
+$counted_calls = 0;
+$global_total = 0;
+$global_check = 0;
 $turn_count = 0;
 for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
     $turn_count++;
@@ -99,6 +103,11 @@ for ($turn_index = 0; $turn_index < 1000000; $turn_index++) {
         $changed_check += $changed_list[0] + $shared_number + $scale_factor;
         $changed_list = [];
     }
+
+    // A counter the function keeps, and a total of the script's own.
+    $counted_calls = count_calls();
+    add_global($shared_number);
+    $global_check += $shared_number;
 }
 
 function add_step(int $some_number, int $step_number = 3): int {
@@ -117,6 +126,14 @@ function grow_sum($some_number, $base_number = BASE_NUMBER * 2, $number_pair = [
 function add_into(&$some_total, $added_number) {
     $some_total += $added_number;
 }
+function count_calls() {
+    static $call_count = 0;
+    return ++$call_count;
+}
+function add_global($added_number) {
+    global $global_total;
+    $global_total += $added_number;
+}
 echo "\ntotals\n";
 echo $default_total, ' ', $default_check, "\n";
 echo $named_total, ' ', $named_check, "\n";
@@ -126,4 +143,6 @@ echo $found_total, ' ', $found_check, "\n";
 echo $worked_total, ' ', $worked_check, "\n";
 echo $shared_total, ' ', $shared_check, "\n";
 echo $changed_total, ' ', $changed_check, "\n";
+echo $counted_calls, ' ', $turn_index, "\n";
+echo $global_total, ' ', $global_check, "\n";
 echo $turn_count, ' ', $turn_index, "\n";
