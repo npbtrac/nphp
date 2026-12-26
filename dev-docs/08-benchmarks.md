@@ -3305,6 +3305,15 @@ What it took. The first build had that script at 58.9% interpreted:
   loop of numbers. The look at the closure goes back there. With the two
   above, 53.1% became 51.5%.
 
+**`script-epic-12-include.php` compiled** missed its memory limit in this
+story's first run in CI (2,608 KiB, 10.5%; story 4 had 2,455 KiB, 9.9%,
+and in single rounds 2,560). On one machine, "alone" as above: story 4
+2,012 KiB, that build 2,084, and **1,895 KiB** after
+`write_used_functions.py --keep-parts` ran twice more, with a build after
+each: two functions of 46 and 65 bytes stood far from the rest and held
+64 KiB each. To measure it, the program needs `--root`: without it, it
+finds none of its files and holds 1,620 KiB.
+
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 
 Measured on Dec 25, 2026 on the Xeon, PHP 8.5.13 as `php -n`, 10 rounds,

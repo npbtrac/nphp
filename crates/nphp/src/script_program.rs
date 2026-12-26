@@ -1908,6 +1908,7 @@ impl ScriptExpression {
             | ScriptExpression::IncludeFile { .. }
             | ScriptExpression::IncludePath { .. }
             | ScriptExpression::EvalCode { .. } => true,
+            ScriptExpression::PipeValue { piped_call, .. } => piped_call.is_call_result(),
             ScriptExpression::CallByName {
                 name_value,
                 argument_items,
