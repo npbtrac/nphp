@@ -4,6 +4,7 @@
 
 use crate::array_blocks::{ArrayFailure, ArrayKey, ArrayValue, ArrayView, WalkStack, WalkedPair};
 use crate::array_items::{ItemValue, KeyText, create_text_key, find_number_hints};
+use crate::name_lists;
 use crate::php_messages::{NoticeList, ValueNotice, find_level_constant};
 use crate::value_rules::{
     ArgumentSpot, FunctionFailure, GLOBALS_NAME, NameFailure, NumberValue, OperationFailure,
@@ -832,11 +833,16 @@ pub fn create_text_item(text_bytes: &[u8]) -> Option<ItemValue> {
 pub fn list_functions(
     add_own_names: impl FnOnce(&mut ArrayValue) -> Result<(), ArrayFailure>,
 ) -> Result<ArrayValue, ArrayFailure> {
-    let internal_names = include_str!("php_function_names.txt");
-    let mut internal_list = ArrayValue::create_with_room(false, internal_names.lines().count())
-        .ok_or(ArrayFailure::MemoryShortage)?;
-    for function_name in internal_names.lines() {
-        add_listed_text(&mut internal_list, function_name.as_bytes())?;
+    // One a line, each with its line's end.
+    let internal_names = name_lists::view_function_names();
+    let is_line_end = |name_byte: &u8| *name_byte == b'\n';
+    let name_count = internal_names.split(is_line_end).count();
+    let mut internal_list =
+        ArrayValue::create_with_room(false, name_count).ok_or(ArrayFailure::MemoryShortage)?;
+    for function_name in internal_names.split(is_line_end) {
+        if !function_name.is_empty() {
+            add_listed_text(&mut internal_list, function_name)?;
+        }
     }
     let mut own_list = ArrayValue::create_empty();
     add_own_names(&mut own_list)?;

@@ -16,12 +16,14 @@ pub const RUNTIME_ADDRESS: u64 = CODE_ADDRESS + 0x1000;
 pub const DATA_ADDRESS: u64 = 0x4000_0000;
 /// Where the runtime's piece for variables found by name
 /// (`runtime/names_runtime.rs`) is loaded, in a program that has one:
-/// 1 MiB below the program's memory.
-pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000;
+/// 1 MiB below the program's memory, but for 16 KiB: of its 88 KiB of
+/// constant data, what most programs read is in the last 40 (`build.rs`),
+/// and Linux maps 64 KiB at a time, from a multiple of 64 KiB on.
+pub const NAMES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x10_0000 + 0x4000;
 /// Where the runtime's piece for PHP's functions on numbers
 /// (`runtime/numbers_runtime.rs`) is loaded, in a program that can call
 /// one: the 1 MiB below the piece for names.
-pub const NUMBERS_RUNTIME_ADDRESS: u64 = NAMES_RUNTIME_ADDRESS - 0x10_0000;
+pub const NUMBERS_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x20_0000;
 /// Where the runtime's piece for types (`runtime/types_runtime.rs`) is
 /// loaded, in a program that has one: the last 256 KiB there.
 pub const TYPES_RUNTIME_ADDRESS: u64 = DATA_ADDRESS - 0x4_0000;

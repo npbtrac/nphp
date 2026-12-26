@@ -3306,13 +3306,23 @@ What it took. The first build had that script at 58.9% interpreted:
   above, 53.1% became 51.5%.
 
 **`script-epic-12-include.php` compiled** missed its memory limit in this
-story's first run in CI (2,608 KiB, 10.5%; story 4 had 2,455 KiB, 9.9%,
-and in single rounds 2,560). On one machine, "alone" as above: story 4
-2,012 KiB, that build 2,084, and **1,895 KiB** after
-`write_used_functions.py --keep-parts` ran twice more, with a build after
-each: two functions of 46 and 65 bytes stood far from the rest and held
-64 KiB each. To measure it, the program needs `--root`: without it, it
-finds none of its files and holds 1,620 KiB.
+story's first two runs in CI (2,608 and 2,573 KiB, 10.5% and 10.4%; story
+4 had 2,455 KiB, 9.9%, and in single rounds 2,560). In CI all the code of a
+program counts ("Why CI counts more", above) when the script runs long
+enough to be read whole, so any program with `eval` was over the limit on
+a slow machine. What it holds besides its code is smaller now:
+
+| `script-epic-12-include.php`, compiled, on one machine | KiB |
+|---|---:|
+| story 4 | 2,000 |
+| this story, first run in CI | 2,080 |
+| the used functions put in order again (`--keep-parts`, twice) | 1,895 |
+| room for one file and one function in the lists of an included file, not for four, and no spare room in what is kept of it | 1,832 |
+| PHP's 16 KiB of function names once, not three times | 1,816 |
+| the tables this script reads together at the end of the constant data of each piece (the line `# far` in `used_runtime_functions.txt`), and the piece for names 16 KiB further on | 1,692 |
+
+To measure it by hand, the program needs `--root`: without it, it finds
+none of its files.
 
 ### Epic 20, story 6: functions on numbers (`comparison/parts-epic-20/`)
 

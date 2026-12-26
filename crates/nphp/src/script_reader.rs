@@ -513,6 +513,11 @@ impl ProgramReader {
     /// One more function, with no declaration yet; gives its index.
     fn add_function(&mut self, function_name: &str) -> usize {
         let function_index = self.function_items.len();
+        // Room for one, not for four: most included files declare one or
+        // none, and keep it (240 bytes each).
+        if function_index == 0 {
+            self.function_items.reserve_exact(1);
+        }
         self.function_items.push(ScriptFunction {
             function_name: function_name.to_string(),
             first_name: None,
@@ -593,6 +598,9 @@ impl ProgramReader {
             .unwrap_or_else(|| find_canonical_path(file_path));
         let file_index = self.file_items.len();
         let frame_function = self.find_scope_function();
+        if self.file_items.is_empty() {
+            self.file_items.reserve_exact(1);
+        }
         self.file_items.push(None);
         self.file_index_map
             .insert((file_path.to_string(), frame_function), file_index);

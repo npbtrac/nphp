@@ -582,6 +582,12 @@ impl PreparedProgram {
             code_block.place_items.shrink_to_fit();
         }
         self.constant_values.shrink_to_fit();
+        // A list's first item makes room for four.
+        self.bytecode_program.block_items.shrink_to_fit();
+        self.bytecode_program.frame_items.shrink_to_fit();
+        self.bytecode_program.inline_site_items.shrink_to_fit();
+        self.bytecode_program.constant_items.shrink_to_fit();
+        self.bytecode_program.text_items.shrink_to_fit();
     }
 
     /// Frees the steps of its files' own code, which ran and won't again:
