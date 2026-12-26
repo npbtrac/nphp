@@ -1183,7 +1183,7 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
                 TextNumber::WholeText(number_value) => number_value,
                 _ => return Err(self.refuse_type(argument_index, type_name, value_view)),
             },
-            ValueView::ArrayItems(_) => {
+            ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => {
                 return Err(self.refuse_type(argument_index, type_name, value_view));
             }
         })
@@ -1225,7 +1225,7 @@ impl<'value, ReadArgument: Fn(u32) -> ValueView<'value>> ArgumentReader<'_, Read
         let argument_spot = self.find_spot(argument_index);
         let is_refused = match value_view {
             ValueView::TextBytes(_) => false,
-            ValueView::ArrayItems(_) => true,
+            ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => true,
             _ => self.is_strict,
         };
         if is_refused {

@@ -62,6 +62,10 @@ pub fn find_level_constant(constant_name: &[u8]) -> Option<i64> {
         .map(|&(_, level_value)| level_value)
 }
 
+/// Not a level of PHP's: a message that is an `Error` PHP throws, which
+/// stops the script where the messages that wait are given.
+pub const THROWN_LEVEL: i64 = 0;
+
 /// The word PHP puts before a message of this level.
 pub fn find_level_label(error_level: i64) -> &'static str {
     match error_level {
@@ -230,6 +234,13 @@ pub enum ValueNotice {
     FirstByteOnly,
     /// An array made a string.
     ArrayText,
+    /// A closure made a string, which stops the script: PHP throws.
+    ClosureText,
+    /// A closure used as an array, which stops it too.
+    ClosureContainer,
+    /// A closure made a number: the type's name.
+    ClosureNumber(&'static str),
+
     /// `$list[null]`.
     NullArrayKey,
     /// `unset($name[0])` where `$name` is `false`.
@@ -259,6 +270,7 @@ impl ValueNotice {
             | ValueNotice::DeprecatedUse(_)
             | ValueNotice::NullArrayKey
             | ValueNotice::ZeroNegativePower => E_DEPRECATED,
+            ValueNotice::ClosureText | ValueNotice::ClosureContainer => THROWN_LEVEL,
             _ => E_WARNING,
         }
     }
@@ -329,6 +341,16 @@ impl ValueNotice {
             ValueNotice::FirstByteOnly => message_writer
                 .write_str("Only the first byte will be assigned to the string offset"),
             ValueNotice::ArrayText => message_writer.write_str("Array to string conversion"),
+            ValueNotice::ClosureText => {
+                message_writer.write_str("Object of class Closure could not be converted to string")
+            }
+            ValueNotice::ClosureContainer => {
+                message_writer.write_str("Cannot use object of type Closure as array")
+            }
+            ValueNotice::ClosureNumber(type_name) => write!(
+                message_writer,
+                "Object of class Closure could not be converted to {type_name}"
+            ),
             ValueNotice::NullArrayKey => message_writer.write_str(
                 "Using null as an array offset is deprecated, use an empty string instead",
             ),
@@ -545,6 +567,7 @@ pub fn write_trace_value(
     match value_view {
         ValueView::NullValue => trace_writer.write_str("NULL"),
         ValueView::ArrayItems(_) => trace_writer.write_str("Array"),
+        ValueView::ClosureItem(_) => trace_writer.write_str("Object(Closure)"),
         ValueView::BooleanValue(true) => trace_writer.write_str("true"),
         ValueView::BooleanValue(false) => trace_writer.write_str("false"),
         ValueView::IntegerNumber(integer_value) => write!(trace_writer, "{integer_value}"),

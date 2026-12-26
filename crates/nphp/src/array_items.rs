@@ -8,6 +8,7 @@ use crate::array_blocks::{
     ARRAY_HEADER_SIZE, ArrayValue, ArrayView, LastMiss, TABLE_PLACE_SIZE, fill_table_index,
     find_block_size,
 };
+use crate::closure_blocks::ClosureValue;
 use crate::key_texts::{KEPT_KEY_COUNT, KeptKey};
 use crate::reference_blocks::ReferenceValue;
 use crate::script_value::{ScriptValue, TextValue, release_block_bytes, reserve_block_bytes};
@@ -144,12 +145,16 @@ impl ScriptValue {
         matches!(self, ScriptValue::NoValue | ScriptValue::NullValue)
     }
 
-    /// Whether it is a string, an array or a reference: what is counted.
+    /// Whether it is a string, an array, a reference or a closure: what is
+    /// counted.
     #[inline(always)]
     pub fn is_block(&self) -> bool {
         matches!(
             self,
-            ScriptValue::TextString(_) | ScriptValue::ArrayItems(_) | ScriptValue::SharedValue(_)
+            ScriptValue::TextString(_)
+                | ScriptValue::ArrayItems(_)
+                | ScriptValue::SharedValue(_)
+                | ScriptValue::ClosureItem(_)
         )
     }
 
@@ -216,6 +221,11 @@ impl ScriptValue {
             ScriptValue::ArrayItems(array_value) => Ok(array_value),
             other_value => Err(other_value),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn create_closure(closure_value: ClosureValue) -> ScriptValue {
+        ScriptValue::ClosureItem(closure_value)
     }
 
     pub fn create_array(array_value: ArrayValue) -> ScriptValue {

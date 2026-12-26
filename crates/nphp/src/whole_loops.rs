@@ -13,7 +13,7 @@
 //! each can go on where the other stopped.
 
 use crate::script_bytecode::{
-    BytecodeProgram, CodeInstruction, NO_RESULT_SLOT, ValueOperand, find_jump_target,
+    BytecodeProgram, ClosureStep, CodeInstruction, NO_RESULT_SLOT, ValueOperand, find_jump_target,
 };
 use crate::value_rules::{ArithmeticOperator, CastKind, ScopeUse};
 
@@ -164,6 +164,19 @@ fn find_slot_effect(
             scope_use: ScopeUse::CollectNames | ScopeUse::ListVariables,
             ..
         } => vec![target_slot],
+        CodeInstruction::UseClosure {
+            target_slot,
+            closure_step,
+        } => match closure_step {
+            ClosureStep::CreateClosure {
+                first_slot,
+                value_count,
+                ..
+            } => core::iter::once(target_slot)
+                .chain(first_slot..first_slot + value_count)
+                .collect(),
+            _ => vec![target_slot],
+        },
         CodeInstruction::CopyValue { target_slot, .. }
         | CodeInstruction::CheckType { target_slot, .. }
         | CodeInstruction::ArithmeticValue { target_slot, .. }

@@ -392,6 +392,13 @@ pub fn list_shared_variables(script_program: &mut ScriptProgram) -> SharedSlotMa
                 .filter(|(_, function_parameter)| function_parameter.is_reference)
                 .map(|(parameter_slot, _)| parameter_slot),
         );
+        shared_scope.shared_slots.insert_items(
+            function_body
+                .captured_items
+                .iter()
+                .filter(|captured_variable| captured_variable.is_reference)
+                .map(|captured_variable| captured_variable.variable_slot),
+        );
         let is_first_file = function_body.file_index == 0;
         visit_statement_parts(&mut function_body.statement_list, &mut |tree_part| {
             collect_shared_slots(tree_part, is_first_file, &mut shared_scope);

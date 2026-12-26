@@ -375,6 +375,7 @@ fn create_viewed_value(value_view: ValueView<'_>) -> ItemValue {
         })
         .unwrap_or(ItemValue::NULL_VALUE),
         ValueView::ArrayItems(array_view) => ItemValue::create_array(array_view.share_array()),
+        ValueView::ClosureItem(closure_view) => ItemValue::create_closure(closure_view.share_closure()),
     }
 }
 

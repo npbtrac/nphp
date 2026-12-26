@@ -26,6 +26,8 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::fmt::Write;
 
+use crate::closure_blocks::ClosureView;
+use crate::value_rules::{find_closure_address, number_closure};
 use crate::array_blocks::{ArrayFailure, ArrayValue};
 use crate::error_handlers::{HandlerEntry, create_handler_state, find_handler_state};
 use crate::function_names::{
@@ -37,7 +39,7 @@ use crate::included_files::{
 use crate::named_arguments::check_required_arguments;
 use crate::scope_rules::add_listed_text;
 use crate::native_layout::{
-    ARRAY_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
+    ARRAY_TAG, CLOSURE_TAG, DATA_ADDRESS, EVAL_CALL_ADDRESS, EVAL_CLOSURE_ADDRESS, EVAL_FIND_ADDRESS, EVAL_LINKS_ADDRESS, EVAL_LIST_ADDRESS, EVAL_PARAMETER_ADDRESS, EVAL_PLACE_ADDRESS, EVAL_SPOT_ADDRESS, EVAL_STATE_ADDRESS, FALSE_TAG, FLOAT_TAG, GLOBAL_USE_ADDRESS, INTEGER_TAG, NULL_TAG, RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
 use crate::number_cells::{NumberPair, call_number};
 use crate::number_functions::NumberCall;
@@ -1004,6 +1006,29 @@ fn find_eval_index(lower_name: Vec<u8>) -> i64 {
     found_index as i64
 }
 
+/// For a closure with a program's mark (`is_naming` 0): the number of its
+/// function, as a call by name finds it. For the function code from
+/// `eval` declared that has a number (`is_naming` 1): the mark closures
+/// of it have.
+#[unsafe(no_mangle)]
+pub extern "C" fn nphp_settle_eval_closure(given_number: u64, is_naming: u64) -> i64 {
+    let eval_state = find_eval_state();
+    if is_naming != 0 {
+        let function_name = eval_state.found_name_items.borrow()[given_number as usize].clone();
+        return i64::from(eval_state.shared_world.borrow_mut().mark_closure_name(&function_name));
+    }
+    let (closure_name, is_eval_function) = {
+        let shared_world = eval_state.shared_world.borrow();
+        let closure_name = shared_world
+            .find_closure_name(given_number as u32)
+            .expect("a mark is one of the list")
+            .to_vec();
+        let is_eval_function = shared_world.has_eval_function(&closure_name);
+        (closure_name, is_eval_function)
+    };
+    find_handler_number(&closure_name, is_eval_function).expect("a function that was found stays")
+}
+
 /// Calls the function code from `eval` declared that
 /// [`nphp_find_eval_function`] gave `eval_number` for, with these
 /// values; what it gives goes in `given_cell`, which has none. Gives 0,
@@ -1111,8 +1136,18 @@ pub(crate) fn read_error_handler() -> Option<ErrorHandler> {
     if !current_handler.is_handler() {
         return None;
     }
+    let handler_value = match find_closure_address(current_handler.function_number) {
+        // Safety: the handler keeps its closure.
+        Some(closure_address) => ScriptValue::ClosureItem(
+            unsafe { ClosureView::from_address(closure_address) }.share_closure(),
+        ),
+        None => ScriptValue::TextString(crate::script_value::TextValue::create_joined(
+            current_handler.view_name(),
+            b"",
+        )?),
+    };
     Some(ErrorHandler {
-        handler_name: crate::script_value::TextValue::create_joined(current_handler.view_name(), b"")?,
+        handler_value,
         level_mask: current_handler.level_mask,
         // Found again by its name: no program has this key.
         function_number: 0,
@@ -1130,13 +1165,17 @@ pub(crate) fn push_error_handler(
     let old_handler = read_error_handler();
     let new_entry = error_handler
         .and_then(|error_handler| {
-            let function_number =
-                find_handler_number(error_handler.handler_name.find_bytes(), is_eval_function)?;
-            HandlerEntry::create_entry(
-                function_number,
-                error_handler.level_mask,
-                error_handler.handler_name.find_bytes(),
-            )
+            let level_mask = error_handler.level_mask;
+            let handler_name = match &error_handler.handler_value {
+                ScriptValue::ClosureItem(closure_value) => {
+                    let function_number = number_closure(closure_value.find_view());
+                    return Some(HandlerEntry::create_closure(function_number, level_mask));
+                }
+                ScriptValue::TextString(handler_name) => handler_name.find_bytes(),
+                _ => return None,
+            };
+            let function_number = find_handler_number(handler_name, is_eval_function)?;
+            HandlerEntry::create_entry(function_number, level_mask, handler_name)
         })
         .unwrap_or(HandlerEntry::create_empty());
     let is_pushed = match create_handler_state() {
@@ -1178,9 +1217,16 @@ pub(crate) fn restore_error_handler() {
 /// `register_shutdown_function(...)` for the program: false when there
 /// is no memory for it.
 pub(crate) fn add_shutdown_call(shutdown_call: ShutdownCall, is_eval_function: bool) -> bool {
-    let Some(function_number) =
-        find_handler_number(&shutdown_call.function_name, is_eval_function)
-    else {
+    let function_number = match &shutdown_call.function_value {
+        ScriptValue::ClosureItem(closure_value) => {
+            Some(number_closure(closure_value.find_view()))
+        }
+        ScriptValue::TextString(function_name) => {
+            find_handler_number(function_name.find_bytes(), is_eval_function)
+        }
+        _ => None,
+    };
+    let Some(function_number) = function_number else {
         return true;
     };
     let mut argument_cells = Vec::with_capacity(shutdown_call.argument_values.len());
@@ -1287,6 +1333,7 @@ fn find_eval_state() -> &'static EvalState {
             *(EVAL_PARAMETER_ADDRESS as *mut u64) = nphp_find_eval_parameter as crate::named_arguments::EvalParameterRoutine as usize as u64;
             *(EVAL_CALL_ADDRESS as *mut u64) = nphp_call_eval_function as crate::function_names::EvalCallRoutine as usize as u64;
             *(EVAL_LIST_ADDRESS as *mut u64) = nphp_list_eval_texts as EvalListRoutine as usize as u64;
+            *(EVAL_CLOSURE_ADDRESS as *mut u64) = nphp_settle_eval_closure as crate::closure_calls::EvalClosureRoutine as usize as u64;
             *(EVAL_PLACE_ADDRESS as *mut u64) = nphp_find_eval_place as crate::function_names::EvalPlaceRoutine as usize as u64;
         }
         &**state_field
@@ -1296,6 +1343,10 @@ fn find_eval_state() -> &'static EvalState {
 /// The number of the script's function of this name, when it can be
 /// called now.
 fn find_script_function(lower_name: &[u8]) -> Option<i64> {
+    // One a closure of the script calls.
+    if let Some(function_number) = crate::script_interpreter::read_number_name(lower_name) {
+        return Some(function_number);
+    }
     let program_links = find_links();
     // Safety: the table and the switches are the program's.
     unsafe {
@@ -1682,6 +1733,7 @@ unsafe fn read_cell_value(value_cell: *const ValueCell) -> Result<ScriptValue, I
         ),
         // The program's own block in both.
         ValueView::ArrayItems(array_view) => ScriptValue::ArrayItems(array_view.share_array()),
+        ValueView::ClosureItem(closure_view) => ScriptValue::ClosureItem(closure_view.share_closure()),
     })
 }
 
@@ -1737,6 +1789,7 @@ unsafe fn write_cell_value(
             (text_block as u64, TEXT_TAG)
         }
         ScriptValue::ArrayItems(array_value) => (array_value.clone().into_address(), ARRAY_TAG),
+        ScriptValue::ClosureItem(closure_value) => (closure_value.clone().into_address(), CLOSURE_TAG),
         ScriptValue::SharedValue(shared_value) => {
             // Safety: both are cells, and the reference's has a value.
             unsafe { crate::value_cells::copy_cell(target_cell, shared_value.find_value().find_cell()) };

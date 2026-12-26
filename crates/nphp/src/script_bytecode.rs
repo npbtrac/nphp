@@ -23,11 +23,11 @@ use crate::php_messages::{E_NOTICE, E_WARNING, NoticeList};
 use crate::reference_blocks::SpreadSharing;
 use crate::scope_names::{ScopeNames, find_text_key};
 use crate::script_program::{
-    ArgumentName, ArrayElement, AssignShared, AssignTarget, CombineOperator, FixedKind,
-    FoundArgument, FunctionBody, FunctionParameter, IncludeKind, LinkedPlace, LinkedVariable,
-    LogicOperator, MatchArm, NameMap, NamedCall, PatternElement, ScriptConstant, ScriptExpression,
-    ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement, SharedCall, SharedUse, StaticStart,
-    SwitchCase, TemplatePart, UnsetScope,
+    ArgumentName, ArrayElement, AssignShared, AssignTarget, CapturedValue, ClosureCreation,
+    CombineOperator, FixedKind, FoundArgument, FunctionBody, FunctionParameter, IncludeKind,
+    LinkedPlace, LinkedVariable, LogicOperator, MatchArm, NameMap, NamedCall, PatternElement,
+    ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement,
+    SharedCall, SharedUse, StaticStart, SwitchCase, TemplatePart, UnsetScope,
 };
 use crate::shared_variables::{
     SharedSlotMap, list_given_slots, list_shared_variables, mark_shared_variables,
@@ -832,6 +832,12 @@ pub enum CodeInstruction {
         argument_slot: u32,
         argument_count: u32,
     },
+    /// A step of a closure (epic 19, story 5), whose value goes into
+    /// `target_slot`.
+    UseClosure {
+        target_slot: u32,
+        closure_step: ClosureStep,
+    },
     /// `target = function_exists(<value>)` or `is_callable(<value>)`.
     CheckFunction {
         target_slot: u32,
@@ -1082,11 +1088,39 @@ impl CodeInstruction {
             | CodeInstruction::CallFound { target_slot, .. }
             | CodeInstruction::CallNamed { target_slot, .. }
             | CodeInstruction::CheckFunction { target_slot, .. }
+            | CodeInstruction::UseClosure { target_slot, .. }
             | CodeInstruction::ReadConstant { target_slot, .. }
             | CodeInstruction::LoadPlacePath { target_slot, .. } => *target_slot = wanted_slot,
             _ => unreachable!("the instruction gives no value"),
         }
     }
+}
+
+/// What a [`CodeInstruction::UseClosure`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClosureStep {
+    /// Makes a closure of the function `function_index` with the values
+    /// of the `value_count` slots from `first_slot`, which it takes: one
+    /// may have none.
+    CreateClosure {
+        function_index: u32,
+        first_slot: u32,
+        value_count: u32,
+    },
+    /// `name(...)`: a closure of the function whose number is in
+    /// `callee_slot`, or the closure itself that it is.
+    GiveFunction { callee_slot: u32 },
+    /// A copy of the variable in `source_slot`, or no value when it has
+    /// none.
+    CopyIfSet { source_slot: u32 },
+    /// Makes the value in the target one with a reference of its own.
+    WrapValue,
+    /// The number of the program's function that the number in
+    /// `callee_slot` calls: a closure's has one of its own.
+    ReadNumber { callee_slot: u32 },
+    /// The start of a closure's function: the value `value_index` of the
+    /// closure that is called. `is_set`: it has one for sure.
+    TakeValue { value_index: u32, is_set: bool },
 }
 
 impl CallFailure {
@@ -1420,6 +1454,9 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         .map(|script_file| script_file.is_strict)
         .collect();
     block_compiler.uses_eval = script_program.uses_eval;
+    block_compiler.has_closures = script_program.makes_closures
+        || script_program.uses_eval
+        || script_program.is_arriving_code;
     block_compiler.keeps_files = script_program.keeps_files;
     block_compiler.changes_outside =
         script_program.uses_globals || script_program.uses_eval || script_program.is_arriving_code;
@@ -1456,7 +1493,11 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         .function_items
         .iter()
         .map(|script_function| {
-            let function_body = script_function.function_body.as_ref()?;
+            // A closure's is never one a call names.
+            let function_body = script_function
+                .function_body
+                .as_ref()
+                .filter(|_| !script_function.is_unnamed)?;
             Some(CalledFunction {
                 parameter_names: function_body
                     .list_parameter_names()
@@ -1570,6 +1611,8 @@ pub fn compile_bytecode(script_program: &mut ScriptProgram) -> BytecodeProgram {
         block_compiler.current_file_index = function_body.file_index;
         block_compiler.current_frame_index = frame_index as u32;
         block_compiler.current_function = Some(function_index as u32);
+        // Before a check of a parameter can call another closure.
+        block_compiler.take_captured(function_body);
         block_compiler.compile_parameters(function_index as u32, &function_body.parameter_items);
         block_compiler.compile_body((function_index as u32, function_body), false);
         let mut body_block = block_compiler.take_block(function_body.file_index, frame_index);
@@ -2184,6 +2227,11 @@ struct BlockCompiler {
     /// Whether code that arrives while the script runs can call its
     /// functions.
     uses_eval: bool,
+    /// Whether a value called may be a closure.
+    has_closures: bool,
+    /// The slots of the values given with `|>` that are being passed,
+    /// innermost last.
+    piped_slots: Vec<u32>,
     /// Whether some function has a parameter by reference.
     has_references: bool,
     /// What a call with `...` that is compiled next takes by reference
@@ -3127,6 +3175,10 @@ fn find_inline_bodies(
         .enumerate()
         .map(|(function_index, script_function)| {
             let function_body = script_function.function_body.as_ref()?;
+            // Only a closure calls it, found when the call runs.
+            if script_function.is_unnamed {
+                return None;
+            }
             // Its variables that are its caller's are changed where they
             // are. Not one whose value has a type, which is checked apart,
             // and no others used with `&`.
@@ -3708,6 +3760,10 @@ fn list_read_slots(code_instruction: CodeInstruction) -> [Option<u32>; JOINED_PA
         } => (read_slot(condition_operand), None),
         CodeInstruction::StepSlot { variable_slot, .. }
         | CodeInstruction::StepInto { variable_slot, .. } => (Some(variable_slot), None),
+        CodeInstruction::UseClosure {
+            closure_step: ClosureStep::CopyIfSet { source_slot },
+            ..
+        } => (Some(source_slot), None),
         _ => (None, None),
     };
     let mut read_slots = [None; JOINED_PART_COUNT];
@@ -3789,7 +3845,11 @@ pub fn find_set_variables(
             find_written_slot(code_instruction),
             match code_instruction {
                 CodeInstruction::StepInto { variable_slot, .. } => Some(variable_slot),
-                CodeInstruction::MoveValue { target_slot, .. }
+                CodeInstruction::UseClosure {
+                    target_slot,
+                    closure_step: ClosureStep::TakeValue { is_set: true, .. },
+                }
+                | CodeInstruction::MoveValue { target_slot, .. }
                 | CodeInstruction::ListArguments { target_slot, .. } => Some(target_slot),
                 CodeInstruction::FillParameter { parameter_slot, .. }
                 | CodeInstruction::KeepDefault { parameter_slot, .. }
@@ -4846,6 +4906,18 @@ fn is_shared_read(script_expression: &ScriptExpression) -> bool {
         if matches!(**name_value, ScriptExpression::SharedName { .. }))
 }
 
+/// The slot of a variable read, used with `&` or not.
+fn find_taken_slot(taken_variable: &ScriptExpression) -> Option<u32> {
+    match taken_variable {
+        ScriptExpression::VariableRead { variable_slot, .. } => Some(*variable_slot as u32),
+        ScriptExpression::VariableByName { name_value, .. } => match **name_value {
+            ScriptExpression::SharedName { variable_slot } => Some(variable_slot as u32),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The slot of a variable used with `&`.
 fn find_shared_slot(shared_target: &AssignTarget) -> Option<u32> {
     match shared_target {
@@ -5758,11 +5830,12 @@ impl BlockCompiler {
         (parameter_slot, is_left_out): (u32, bool),
     ) {
         let new_index = self.constant_site_count;
-        let cache_index = *self.called_function_items[function_index as usize]
+        // A closure's function is called one way only: its place is new.
+        let cache_index = self.called_function_items[function_index as usize]
             .as_mut()
-            .expect("a function with a parameter has a body")
-            .cache_items[parameter_index]
-            .get_or_insert(new_index);
+            .map_or(new_index, |called_function| {
+                *called_function.cache_items[parameter_index].get_or_insert(new_index)
+            });
         if cache_index == new_index {
             self.constant_site_count += 1;
         }
@@ -5798,13 +5871,19 @@ impl BlockCompiler {
         } else {
             self.compile_into(default_value, parameter_slot);
         }
-        self.emit_instruction(
-            CodeInstruction::KeepDefault {
-                parameter_slot,
-                cache_index,
-            },
-            InstructionPlace::default(),
-        );
+        // Each call that gives none has a closure of its own.
+        let makes_closure = self.instruction_items[start_index..]
+            .iter()
+            .any(|code_instruction| matches!(code_instruction, CodeInstruction::UseClosure { .. }));
+        if !makes_closure {
+            self.emit_instruction(
+                CodeInstruction::KeepDefault {
+                    parameter_slot,
+                    cache_index,
+                },
+                InstructionPlace::default(),
+            );
+        }
         let next_index = self.instruction_items.len() as u32;
         self.patch_jump(start_index, next_index);
     }
@@ -5818,6 +5897,70 @@ impl BlockCompiler {
             self.fill_parameter(function_index, (parameter_index, function_parameter));
             self.check_parameter((function_index, parameter_slot), function_parameter);
         }
+    }
+
+    /// The values a closure's function has from the closure that is
+    /// called.
+    fn take_captured(&mut self, function_body: &FunctionBody) {
+        for (value_index, captured_variable) in (0..).zip(&function_body.captured_items) {
+            self.emit_instruction(
+                CodeInstruction::UseClosure {
+                    target_slot: captured_variable.variable_slot as u32,
+                    closure_step: ClosureStep::TakeValue {
+                        value_index,
+                        is_set: captured_variable.is_set,
+                    },
+                },
+                InstructionPlace::default(),
+            );
+        }
+    }
+
+    /// `function (...) use (...) { ... }`: the values it takes along are
+    /// worked out one after the other, then it is made with them.
+    #[cold]
+    #[inline(never)]
+    fn compile_closure(&mut self, closure_creation: &ClosureCreation, target_slot: u32) {
+        let first_slot = self.slot_count;
+        for _ in &closure_creation.value_items {
+            self.allocate_temporary();
+        }
+        for (value_slot, captured_value) in (first_slot..).zip(&closure_creation.value_items) {
+            let closure_step = match captured_value {
+                CapturedValue::GivenValue(given_value) => {
+                    self.compile_into(given_value, value_slot);
+                    continue;
+                }
+                CapturedValue::ValueIfSet(taken_variable) => ClosureStep::CopyIfSet {
+                    source_slot: find_taken_slot(taken_variable)
+                        .expect("an arrow function takes variables along"),
+                },
+                CapturedValue::NewReference(start_value) => {
+                    self.compile_into(start_value, value_slot);
+                    ClosureStep::WrapValue
+                }
+            };
+            self.emit_closure_step(value_slot, closure_step, 0);
+        }
+        self.emit_closure_step(
+            target_slot,
+            ClosureStep::CreateClosure {
+                function_index: closure_creation.function_index as u32,
+                first_slot,
+                value_count: closure_creation.value_items.len() as u32,
+            },
+            closure_creation.line_number,
+        );
+    }
+
+    fn emit_closure_step(&mut self, target_slot: u32, closure_step: ClosureStep, line_number: u32) {
+        self.emit_instruction(
+            CodeInstruction::UseClosure {
+                target_slot,
+                closure_step,
+            },
+            create_place(line_number, [0, 0]),
+        );
     }
 
     /// The check of a parameter's type, when it has one. The value of one by
@@ -6280,6 +6423,15 @@ impl BlockCompiler {
             | CodeInstruction::SilenceStart {
                 saved_slot: target_slot,
             } => known_slot(target_slot, TypeSet::INTEGER_TYPE),
+            CodeInstruction::UseClosure {
+                target_slot,
+                closure_step,
+            } => {
+                if let ClosureStep::CreateClosure { first_slot, .. } = closure_step {
+                    second_write = unknown_slot(first_slot);
+                }
+                unknown_slot(target_slot)
+            }
             CodeInstruction::CompareValues { target_slot, .. }
             | CodeInstruction::NotValue { target_slot, .. }
             | CodeInstruction::CheckFunction { target_slot, .. } => {
@@ -6962,8 +7114,13 @@ impl BlockCompiler {
         {
             return;
         }
-        let callee_slot =
-            self.compile_callee(name_value, FindKind::VariableCall, line_number, None);
+        let callee_slot = self.compile_callee(
+            name_value,
+            FindKind::VariableCall,
+            line_number,
+            None,
+            argument_items,
+        );
         let positional_count = argument_items.len() - name_items.len();
         let known_jumps = if own_number.is_none() {
             self.compile_likely_calls(
@@ -7581,6 +7738,7 @@ impl BlockCompiler {
         find_kind: FindKind,
         line_number: u32,
         argument_count: Option<u32>,
+        argument_items: &[ScriptExpression],
     ) -> u32 {
         let callee_slot = self.allocate_temporary();
         let own_number = find_own_number(name_value).or_else(|| {
@@ -7607,7 +7765,7 @@ impl BlockCompiler {
                 callee_slot,
             );
         } else {
-            let name_compiled = self.compile_value(name_value);
+            let name_compiled = self.compile_called_value(name_value, argument_items);
             self.emit_instruction(
                 CodeInstruction::FindFunction {
                     target_slot: callee_slot,
@@ -7619,6 +7777,53 @@ impl BlockCompiler {
             self.refuse_found_callers(callee_slot, line_number);
         }
         callee_slot
+    }
+
+    /// Whether working out these values may change the variable that holds
+    /// the function to call: at the top of a file, an error handler may,
+    /// for any value that isn't written out.
+    fn is_name_changing(&self, argument_items: &[ScriptExpression]) -> bool {
+        argument_items.iter().any(|argument_value| {
+            is_changing_variables(argument_value)
+                || self.current_frame_index == 0
+                    && !matches!(argument_value, ScriptExpression::ConstantValue(_))
+        })
+    }
+
+    /// The value a call finds its function by. A closure is kept until the
+    /// call: a value the call works out may give its variable another.
+    fn compile_called_value(
+        &mut self,
+        name_value: &ScriptExpression,
+        argument_items: &[ScriptExpression],
+    ) -> CompiledValue {
+        let name_compiled = self.compile_value(name_value);
+        let ValueOperand::SlotValue(name_slot) = name_compiled.value_operand else {
+            return name_compiled;
+        };
+        if !self.has_closures
+            || name_slot >= self.variable_count
+            || !self.is_name_changing(argument_items)
+        {
+            return name_compiled;
+        }
+        match name_compiled.read_line {
+            0 => {
+                let kept_slot = self.allocate_temporary();
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot: kept_slot,
+                        source_operand: name_compiled.value_operand,
+                    },
+                    InstructionPlace::default(),
+                );
+                CompiledValue {
+                    value_operand: ValueOperand::SlotValue(kept_slot),
+                    read_line: 0,
+                }
+            }
+            read_line => self.copy_read_value(name_compiled, read_line),
+        }
     }
 
     /// Stops where the function found in `callee_slot` is one of PHP's that
@@ -7804,6 +8009,8 @@ impl BlockCompiler {
             shared_slot_map: SharedSlotMap::create_empty(),
             strict_file_items: Vec::new(),
             uses_eval: false,
+            has_closures: false,
+            piped_slots: Vec::new(),
             has_references: false,
             spread_sharing: None,
             returned_check: None,
@@ -10738,6 +10945,12 @@ impl BlockCompiler {
         function_index: usize,
         jump_when: bool,
     ) -> usize {
+        let mut callee_slot = callee_slot;
+        if self.has_closures {
+            let number_slot = self.allocate_temporary();
+            self.emit_closure_step(number_slot, ClosureStep::ReadNumber { callee_slot }, 0);
+            callee_slot = number_slot;
+        }
         self.emit_instruction(
             CodeInstruction::JumpIfCompare {
                 comparison_operator: ComparisonOperator::IsIdentical,
@@ -10770,7 +10983,7 @@ impl BlockCompiler {
         match found_name {
             Some((name_value, find_kind)) => {
                 is_array_call = find_kind == FindKind::ArrayCall;
-                let name_compiled = self.compile_value(name_value);
+                let name_compiled = self.compile_called_value(name_value, argument_items);
                 self.emit_instruction(
                     CodeInstruction::FindFunction {
                         target_slot: callee_slot,
@@ -12162,7 +12375,13 @@ impl BlockCompiler {
                 let callee_slot = if late_number.is_some() {
                     self.allocate_temporary()
                 } else {
-                    self.compile_callee(name_value, *find_kind, *line_number, Some(argument_count))
+                    self.compile_callee(
+                        name_value,
+                        *find_kind,
+                        *line_number,
+                        Some(argument_count),
+                        argument_items,
+                    )
                 };
                 let argument_slot = self.slot_count;
                 for _ in argument_items {
@@ -12200,6 +12419,46 @@ impl BlockCompiler {
                         argument_count: argument_items.len() as u32,
                     },
                     create_place(*line_number, [0, 0]),
+                );
+            }
+            ScriptExpression::CreateClosure(closure_creation) => {
+                self.compile_closure(closure_creation, target_slot);
+            }
+            ScriptExpression::FunctionValue {
+                name_value,
+                line_number,
+            } => {
+                let callee_slot = self.compile_callee(
+                    name_value,
+                    FindKind::VariableCall,
+                    *line_number,
+                    None,
+                    &[],
+                );
+                self.emit_closure_step(
+                    target_slot,
+                    ClosureStep::GiveFunction { callee_slot },
+                    *line_number,
+                );
+            }
+            ScriptExpression::PipeValue {
+                left_value,
+                piped_call,
+            } => {
+                let piped_slot = self.allocate_temporary();
+                self.compile_into(left_value, piped_slot);
+                self.piped_slots.push(piped_slot);
+                self.compile_into(piped_call, target_slot);
+                self.piped_slots.pop();
+            }
+            ScriptExpression::PipedValue => {
+                let piped_compiled = self.compile_value(script_expression);
+                self.emit_instruction(
+                    CodeInstruction::CopyValue {
+                        target_slot,
+                        source_operand: piped_compiled.value_operand,
+                    },
+                    InstructionPlace::default(),
                 );
             }
             ScriptExpression::CheckFunction {
@@ -12428,6 +12687,15 @@ impl BlockCompiler {
             };
         }
         match script_expression {
+            ScriptExpression::PipedValue => CompiledValue {
+                value_operand: ValueOperand::SlotValue(
+                    *self
+                        .piped_slots
+                        .last()
+                        .expect("it is only in the call of its `|>`"),
+                ),
+                read_line: 0,
+            },
             ScriptExpression::GlobalName {
                 name_value,
                 global_index,
@@ -12623,6 +12891,9 @@ impl BlockCompiler {
             | ScriptExpression::ShareElement { .. }
             | ScriptExpression::ShareResult { .. }
             | ScriptExpression::ShareFound(_)
+            | ScriptExpression::CreateClosure(_)
+            | ScriptExpression::FunctionValue { .. }
+            | ScriptExpression::PipeValue { .. }
             | ScriptExpression::CallFunction { .. }
             | ScriptExpression::NamedCall(_)
             | ScriptExpression::SpreadCall(_)

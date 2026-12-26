@@ -235,8 +235,12 @@ fn find_linked_items(
     let shared_scope = shared_slot_map.find_scope(Some(function_index as u32));
     let given_count =
         function_body.parameter_items.len() + usize::from(function_body.rest_line.is_some());
+    let captured_items = &function_body.captured_items;
     use_counter.list_linked(|variable_slot, linked_place| {
         variable_slot >= given_count
+            && !captured_items
+                .iter()
+                .any(|captured_variable| captured_variable.variable_slot == variable_slot)
             && !function_body.unset_scope.may_unset(variable_slot)
             && !shared_scope.is_some_and(|shared_scope| shared_scope.may_share(variable_slot))
             && !is_unset_outside(linked_place)
@@ -309,7 +313,7 @@ impl LinkSettler<'_> {
 
 /// Whether the value is written in the script, and working it out does
 /// nothing else: it is the same whenever that happens.
-fn is_written_value(script_expression: &ScriptExpression) -> bool {
+pub fn is_written_value(script_expression: &ScriptExpression) -> bool {
     match script_expression {
         ScriptExpression::ConstantValue(_) => true,
         // `-1`.

@@ -31,33 +31,35 @@ use crate::array_blocks::{
     WRITTEN_SEED, hash_array_key, is_text_hash,
 };
 use crate::array_items::create_table_index;
+use crate::closure_blocks::{FIRST_VALUE_OFFSET, FUNCTION_NUMBER_OFFSET, PROGRAM_MARK_OFFSET};
 use crate::extension_pieces::{CarriedExtension, CarriedExtensions, CompiledPiece};
 use crate::extension_registry::{FunctionIndex, find_lower_function};
 use crate::key_texts::{is_packed_word, pack_key_bytes};
 use crate::native_layout::{
-    ARRAY_TAG, BUILT_IN_MEMORY_LIMIT, CALL_RULE_FIELD, CALL_TRACE_SIZE, CELL_SIZE, CELL_TAG_OFFSET,
-    CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD, EVAL_LINKS_FIELD,
-    EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD, EXTENSION_NAME_INDEX,
-    EXTENSION_RECORD_LINE, EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG, FLOAT_TAG,
-    FUNCTION_ENTRIES_START, FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, GIVEN_COUNT_SLOT,
+    ARRAY_TAG, BUILT_IN_MEMORY_LIMIT, CALL_RULE_FIELD, CALL_TRACE_SIZE, CALLED_CLOSURE_FIELD,
+    CELL_SIZE, CELL_TAG_OFFSET, CODE_ADDRESS, CODE_END_ADDRESS, DATA_ADDRESS, ERROR_LEVEL_FIELD,
+    EVAL_LINKS_FIELD, EVAL_LINKS_SIZE, EVAL_RUNTIME_ADDRESS, EXIT_STATUS_FIELD,
+    EXTENSION_NAME_INDEX, EXTENSION_RECORD_LINE, EXTENSION_TABLE_FIELD, FAILED_CALL_TAG, FALSE_TAG,
+    FLOAT_TAG, FUNCTION_ENTRIES_START, FUNCTION_ENTRY_SIZE, FUNCTION_FILTER_SIZE, GIVEN_COUNT_SLOT,
     GLOBAL_BASE_FIELD, GLOBAL_TABLE_FIELD, GLOBAL_USE_FIELD, HANDLER_CALL_FIELD, HEAP_STATE_FIELD,
-    HEAP_STATE_SIZE, INCLUDE_COUNT_FIELD, INCLUDE_MARKS_FIELD, INCLUDE_TABLE_FIELD,
-    INCLUDE_TOP_FIELD, INTEGER_TAG, INTERNAL_PLACE_FLAG, MEMORY_LIMIT_FIELD, MESSAGE_FIELD,
-    NAMES_RUNTIME_ADDRESS, NULL_TAG, NUMBER_CALL_FIELD, NUMBERS_RUNTIME_ADDRESS, OUTPUT_LINK_FIELD,
-    PENDING_FIELD, POWER_PATH_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE, RUNTIME_ADDRESS,
-    SEEDED_STATE_FIELD, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE, STATIC_COUNT,
-    STORE_TAG, STRICT_PLACE_FLAG, STRICT_SCOPE_USE, TEXT_HEADER_SIZE, TEXT_LENGTH_OFFSET, TEXT_TAG,
-    TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG, TYPES_RUNTIME_ADDRESS, UNSET_TAG,
+    HEAP_STATE_SIZE, HIDDEN_NAME_LENGTH, INCLUDE_COUNT_FIELD, INCLUDE_MARKS_FIELD,
+    INCLUDE_TABLE_FIELD, INCLUDE_TOP_FIELD, INTEGER_TAG, INTERNAL_PLACE_FLAG, MEMORY_LIMIT_FIELD,
+    MESSAGE_FIELD, NAMES_RUNTIME_ADDRESS, NULL_TAG, NUMBER_CALL_FIELD, NUMBERS_RUNTIME_ADDRESS,
+    OUTPUT_LINK_FIELD, PENDING_FIELD, POWER_PATH_FIELD, RETURN_CELL_FIELD, ROOT_BUFFER_SIZE,
+    RUNTIME_ADDRESS, SEEDED_STATE_FIELD, SETTINGS_BLOCK_FIELD, SHOW_RULE_FIELD, STACK_MARGIN_SIZE,
+    STATIC_COUNT, STORE_TAG, STRICT_PLACE_FLAG, STRICT_SCOPE_USE, TEXT_HEADER_SIZE,
+    TEXT_LENGTH_OFFSET, TEXT_TAG, TIME_PENDING_FIELD, TRACE_TABLE_FIELD, TRUE_TAG,
+    TYPES_RUNTIME_ADDRESS, UNSET_TAG,
 };
 use crate::number_functions::BELOW_HALF_BITS;
 use crate::php_messages::{E_ALL, E_WARNING, SILENCE_MASK, ThrownClass};
 use crate::request_protocol::find_script_name;
 use crate::scope_names::ScopeNames;
 use crate::script_bytecode::{
-    BytecodeProgram, CallFailure, ChangedCopy, CodeInstruction, FRAME_MEMORY_SIZE, FrameLayout,
-    GLOBAL_FRAME, InlineSite, InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH, NO_RESULT_SLOT,
-    PartOperand, PlaceItem, SHORT_ARGUMENT_COUNT, STRICT_CALL_BIT, SetVariableMap, StoredOperand,
-    ValueOperand, WholeCast, compile_bytecode, find_array_refill, find_changed_copy,
+    BytecodeProgram, CallFailure, ChangedCopy, ClosureStep, CodeInstruction, FRAME_MEMORY_SIZE,
+    FrameLayout, GLOBAL_FRAME, InlineSite, InstructionPlace, JOINED_PART_COUNT, MAX_CALL_DEPTH,
+    NO_RESULT_SLOT, PartOperand, PlaceItem, SHORT_ARGUMENT_COUNT, STRICT_CALL_BIT, SetVariableMap,
+    StoredOperand, ValueOperand, WholeCast, compile_bytecode, find_array_refill, find_changed_copy,
     find_character_jump, find_jump_target, find_once_read_texts, find_set_variables,
     find_whole_cast, find_written_slot, list_operands, list_shown_slots, replace_operand,
     view_constant,
@@ -69,6 +71,7 @@ use crate::script_program::{
 use crate::script_reader::is_php_function;
 use crate::seeded_source::{NEXT_INDEX_OFFSET, READY_WORD_COUNT, READY_WORDS_OFFSET};
 use crate::slot_types::{SlotFact, SlotKinds, SlotTypes};
+use crate::value_rules::CLOSURE_NUMBER_BASE;
 use crate::value_rules::float_power::PATH_FUSED;
 use crate::value_rules::{
     ABSOLUTE_FUNCTION, ARRAY_CALL_FUNCTION, ArithmeticOperator, COMMON_LOG_FUNCTION,
@@ -144,41 +147,43 @@ use native_runtime_symbols::{
     NPHP_CODE_START_EVAL_RUNTIME, NPHP_CODE_START_NAMES_RUNTIME, NPHP_CODE_START_NATIVE_RUNTIME,
     NPHP_CODE_START_NUMBERS_RUNTIME, NPHP_CODE_START_TYPES_RUNTIME, NPHP_COMPACT_SLOT_ADDRESS,
     NPHP_COMPARE_NUMBER_JOIN_ADDRESS, NPHP_COMPARE_PARTS_ADDRESS, NPHP_COMPARE_VALUES_ADDRESS,
-    NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_VALUE_ADDRESS,
-    NPHP_COUNT_VARIABLES_ADDRESS, NPHP_DECLARE_FUNCTION_ADDRESS, NPHP_EMPTY_LIST_ADDRESS,
-    NPHP_END_PLAIN_WALK_ADDRESS, NPHP_END_SHARED_WALK_ADDRESS, NPHP_EXTRACT_SLOT_ADDRESS,
-    NPHP_FIND_COMMON_LOG_ADDRESS, NPHP_FIND_EXPONENTIAL_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS,
-    NPHP_FIND_HYPOTENUSE_ADDRESS, NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_JOINED_ITEM_ADDRESS,
+    NPHP_COMPARE_WITH_ADDRESS, NPHP_COMPUTE_ARITHMETIC_ADDRESS, NPHP_COPY_IF_SET_ADDRESS,
+    NPHP_COPY_VALUE_ADDRESS, NPHP_COUNT_VARIABLES_ADDRESS, NPHP_CREATE_CLOSURE_ADDRESS,
+    NPHP_DECLARE_FUNCTION_ADDRESS, NPHP_EMPTY_LIST_ADDRESS, NPHP_END_PLAIN_WALK_ADDRESS,
+    NPHP_END_SHARED_WALK_ADDRESS, NPHP_EXTRACT_SLOT_ADDRESS, NPHP_FIND_COMMON_LOG_ADDRESS,
+    NPHP_FIND_EXPONENTIAL_ADDRESS, NPHP_FIND_FUNCTION_ADDRESS, NPHP_FIND_HYPOTENUSE_ADDRESS,
+    NPHP_FIND_JOINED_FUNCTION_ADDRESS, NPHP_FIND_JOINED_ITEM_ADDRESS,
     NPHP_FIND_NATURAL_LOG_ADDRESS, NPHP_FIND_NUMBER_ITEM_ADDRESS, NPHP_FIND_REMAINDER_ADDRESS,
     NPHP_FIND_SITE_ROOT_ADDRESS, NPHP_FIND_TEXT_ITEM_ADDRESS, NPHP_FIND_WRITTEN_ITEM_ADDRESS,
-    NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS, NPHP_IS_IDENTICAL_ADDRESS,
-    NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS, NPHP_JOIN_VALUES_ADDRESS,
-    NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_LIST_ARGUMENTS_ADDRESS, NPHP_LIST_GLOBALS_ADDRESS,
-    NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS, NPHP_MARK_USER_CALL_ADDRESS,
-    NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS, NPHP_PICK_EVAL_SEEDED_ADDRESS,
-    NPHP_PICK_SEEDED_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS, NPHP_PRINT_NOTICES_ADDRESS,
-    NPHP_PRINT_WARNING_ADDRESS, NPHP_RAISE_FLOAT_ADDRESS, NPHP_READ_ARGUMENT_ADDRESS,
-    NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS, NPHP_READ_BY_NAME_ADDRESS,
-    NPHP_READ_CONSTANT_ADDRESS, NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS,
-    NPHP_READ_PATH_ADDRESS, NPHP_READ_SHARED_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS,
-    NPHP_REFILL_LIST_ADDRESS, NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS,
-    NPHP_REFUSE_REFERENCE_ADDRESS, NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS,
-    NPHP_RELEASE_PLACES_ADDRESS, NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS,
-    NPHP_REPLACE_TEXT_ADDRESS, NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS,
-    NPHP_ROUND_DOWN_ADDRESS, NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS,
-    NPHP_RUN_EVAL_ADDRESS, NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS,
-    NPHP_SHARE_SPREAD_ADDRESS, NPHP_SHARE_VALUE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS,
-    NPHP_START_ARRAY_ADDRESS, NPHP_START_PLAIN_WALK_ADDRESS, NPHP_START_SHARED_WALK_ADDRESS,
-    NPHP_START_TIME_LIMIT_ADDRESS, NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS,
+    NPHP_GIVE_FUNCTION_ADDRESS, NPHP_GIVE_NOTICE_ADDRESS, NPHP_IS_EQUAL_ADDRESS,
+    NPHP_IS_IDENTICAL_ADDRESS, NPHP_JOIN_NUMBER_ADDRESS, NPHP_JOIN_PARTS_ADDRESS,
+    NPHP_JOIN_VALUES_ADDRESS, NPHP_KEEP_ARGUMENT_ADDRESS, NPHP_LIST_ARGUMENTS_ADDRESS,
+    NPHP_LIST_GLOBALS_ADDRESS, NPHP_MAKE_LIST_ROOM_ADDRESS, NPHP_MAKE_PLACE_TEXTS_ADDRESS,
+    NPHP_MARK_USER_CALL_ADDRESS, NPHP_OPEN_ITEM_ADDRESS, NPHP_PASS_ARGUMENTS_ADDRESS,
+    NPHP_PICK_EVAL_SEEDED_ADDRESS, NPHP_PICK_SEEDED_ADDRESS, NPHP_PLACE_ARGUMENTS_ADDRESS,
+    NPHP_PRINT_NOTICES_ADDRESS, NPHP_PRINT_WARNING_ADDRESS, NPHP_RAISE_FLOAT_ADDRESS,
+    NPHP_READ_ARGUMENT_ADDRESS, NPHP_READ_ARGUMENT_AT_ADDRESS, NPHP_READ_BY_JOINED_NAME_ADDRESS,
+    NPHP_READ_BY_NAME_ADDRESS, NPHP_READ_CALLEE_ADDRESS, NPHP_READ_CONSTANT_ADDRESS,
+    NPHP_READ_CONSTANT_NAMED_ADDRESS, NPHP_READ_OFFSET_ADDRESS, NPHP_READ_PATH_ADDRESS,
+    NPHP_READ_SHARED_ADDRESS, NPHP_REFILL_ARRAY_ADDRESS, NPHP_REFILL_LIST_ADDRESS,
+    NPHP_REFUSE_COUNT_ADDRESS, NPHP_REFUSE_FEW_ADDRESS, NPHP_REFUSE_REFERENCE_ADDRESS,
+    NPHP_RELEASE_ARGUMENTS_ADDRESS, NPHP_RELEASE_CELL_ADDRESS, NPHP_RELEASE_PLACES_ADDRESS,
+    NPHP_RELEASE_STORE_ADDRESS, NPHP_REMOVE_OWN_ITEM_ADDRESS, NPHP_REPLACE_TEXT_ADDRESS,
+    NPHP_REPORT_STOP_ADDRESS, NPHP_RESOLVE_CALL_ADDRESS, NPHP_ROUND_DOWN_ADDRESS,
+    NPHP_ROUND_FLOAT_ADDRESS, NPHP_ROUND_UP_ADDRESS, NPHP_RUN_EVAL_ADDRESS,
+    NPHP_RUN_SHUTDOWN_CALLS_ADDRESS, NPHP_SET_PLACE_ADDRESS, NPHP_SHARE_SPREAD_ADDRESS,
+    NPHP_SHARE_VALUE_ADDRESS, NPHP_SPREAD_ARRAY_ADDRESS, NPHP_START_ARRAY_ADDRESS,
+    NPHP_START_PLAIN_WALK_ADDRESS, NPHP_START_SHARED_WALK_ADDRESS, NPHP_START_TIME_LIMIT_ADDRESS,
+    NPHP_START_WALK_ADDRESS, NPHP_STEP_VALUE_ADDRESS, NPHP_TAKE_CAPTURED_ADDRESS,
     NPHP_TEST_VALUE_ADDRESS, NPHP_UNSET_BY_NAME_ADDRESS, NPHP_USE_POINTER_ADDRESS,
     NPHP_USE_SCOPE_ADDRESS, NPHP_VALUES_END_EVAL_RUNTIME, NPHP_VALUES_END_NAMES_RUNTIME,
     NPHP_VALUES_END_NATIVE_RUNTIME, NPHP_VALUES_END_NUMBERS_RUNTIME, NPHP_VALUES_END_TYPES_RUNTIME,
     NPHP_VIEW_TEXT_ADDRESS, NPHP_WALK_SHARED_ADDRESS, NPHP_WALK_TURNS_ADDRESS,
-    NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS, NPHP_WRITE_CHANGED_COPY_ADDRESS,
-    NPHP_WRITE_CHANGED_NUMBER_ADDRESS, NPHP_WRITE_FEW_ARGUMENTS_ADDRESS,
-    NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS, NPHP_WRITE_OFFSET_ADDRESS,
-    NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS, NPHP_WRITE_TIME_STOP_ADDRESS,
-    NPHP_WRITE_UNMATCHED_ADDRESS,
+    NPHP_WRAP_VALUE_ADDRESS, NPHP_WRITE_BY_NAME_ADDRESS, NPHP_WRITE_CALL_FAILURE_ADDRESS,
+    NPHP_WRITE_CHANGED_COPY_ADDRESS, NPHP_WRITE_CHANGED_NUMBER_ADDRESS,
+    NPHP_WRITE_FEW_ARGUMENTS_ADDRESS, NPHP_WRITE_FRAMES_STOP_ADDRESS, NPHP_WRITE_KEY_ADDRESS,
+    NPHP_WRITE_OFFSET_ADDRESS, NPHP_WRITE_OWN_STOP_ADDRESS, NPHP_WRITE_SHARED_ADDRESS,
+    NPHP_WRITE_TIME_STOP_ADDRESS, NPHP_WRITE_UNMATCHED_ADDRESS,
 };
 
 /// The bits of an infinite float shifted left by one, which loses its
@@ -1259,6 +1264,7 @@ pub fn compile_native_program(
     site_root: &str,
     start_settings: &crate::setting_files::StartSettings,
 ) -> Result<CompiledProgram, ScriptError> {
+    mark_closure_names(script_program, site_root);
     let mut bytecode_program = compile_bytecode(script_program);
     let extra_room_items = add_extra_rooms(&mut bytecode_program, script_program);
     let script_program = &*script_program;
@@ -5786,6 +5792,10 @@ impl NativeCompiler<'_> {
                     .emit_load_effective(RDI_REGISTER, find_cell_field(self.slot_base, list_slot));
                 self.emit_value_routine(NPHP_END_SHARED_WALK_ADDRESS, block_index);
             }
+            CodeInstruction::UseClosure {
+                target_slot,
+                closure_step,
+            } => self.emit_closure_step((block_index, instruction_line), target_slot, closure_step),
             CodeInstruction::ListGlobals { target_slot } => {
                 self.code_assembler.emit_load_effective(
                     RDI_REGISTER,
@@ -7599,6 +7609,92 @@ impl NativeCompiler<'_> {
         }
     }
 
+    /// One step of making a closure or of calling one.
+    fn emit_closure_step(
+        &mut self,
+        (block_index, line_number): (usize, u32),
+        target_slot: u32,
+        closure_step: ClosureStep,
+    ) {
+        let slot_base = self.slot_base;
+        let target_field = find_cell_field(slot_base, target_slot);
+        let assembler = &mut self.code_assembler;
+        match closure_step {
+            ClosureStep::CreateClosure {
+                function_index,
+                first_slot,
+                value_count,
+            } => {
+                assembler.emit_load_constant(RDI_REGISTER, i64::from(function_index));
+                if value_count == 0 {
+                    assembler.emit_load_constant(RSI_REGISTER, 0);
+                } else {
+                    assembler
+                        .emit_load_effective(RSI_REGISTER, find_cell_field(slot_base, first_slot));
+                }
+                assembler.emit_load_constant(RDX_REGISTER, i64::from(value_count));
+                assembler.emit_load_effective(RCX_REGISTER, target_field);
+                self.emit_names_routine(NPHP_CREATE_CLOSURE_ADDRESS);
+                self.emit_names_check(block_index, line_number);
+            }
+            ClosureStep::GiveFunction { callee_slot } => {
+                assembler.emit_load_memory(RDI_REGISTER, find_cell_field(slot_base, callee_slot));
+                assembler.emit_load_effective(RSI_REGISTER, target_field);
+                self.emit_names_routine(NPHP_GIVE_FUNCTION_ADDRESS);
+                self.emit_names_check(block_index, line_number);
+            }
+            ClosureStep::CopyIfSet { source_slot } => {
+                assembler
+                    .emit_load_effective(RDI_REGISTER, find_cell_field(slot_base, source_slot));
+                assembler.emit_load_effective(RSI_REGISTER, target_field);
+                self.emit_names_routine(NPHP_COPY_IF_SET_ADDRESS);
+            }
+            ClosureStep::WrapValue => {
+                assembler.emit_load_effective(RDI_REGISTER, target_field);
+                self.emit_names_routine(NPHP_WRAP_VALUE_ADDRESS);
+                self.emit_names_check(block_index, line_number);
+            }
+            ClosureStep::ReadNumber { callee_slot } => {
+                assembler.emit_load_memory(RDI_REGISTER, find_cell_field(slot_base, callee_slot));
+                self.emit_names_routine(NPHP_READ_CALLEE_ADDRESS);
+                self.emit_store_slot(target_slot, RAX_REGISTER);
+            }
+            // The first instruction of a closure's function, whose variable
+            // has no value yet.
+            ClosureStep::TakeValue { value_index, .. } => {
+                let counted_label = assembler.create_label();
+                let done_label = assembler.create_label();
+                let value_offset = FIRST_VALUE_OFFSET as u32 + CELL_SIZE * value_index;
+                let is_near = value_offset + CELL_TAG_OFFSET < 0x80;
+                if is_near {
+                    assembler.emit_load_memory(RDX_REGISTER, CALLED_CLOSURE_FIELD);
+                    // mov rcx, [rdx + tag]; mov rax, [rdx + value]
+                    for (register_code, field_offset) in [
+                        (RCX_REGISTER, value_offset + CELL_TAG_OFFSET),
+                        (RAX_REGISTER, value_offset),
+                    ] {
+                        assembler.emit_base_operation(
+                            &[0x48, 0x8B],
+                            register_code,
+                            RDX_REGISTER,
+                            field_offset as u8,
+                        );
+                    }
+                    assembler.emit_bytes(&[0x80, 0xF9, TEXT_TAG]); // cmp cl, TEXT
+                    assembler.emit_jump_if(ABOVE_EQUAL_CONDITION, counted_label);
+                    assembler.emit_store_memory(target_field, RAX_REGISTER);
+                    assembler.emit_store_memory(target_field + CELL_TAG_OFFSET, RCX_REGISTER);
+                    assembler.emit_jump(done_label);
+                    assembler.place_label(counted_label);
+                }
+                assembler.emit_load_constant(RDI_REGISTER, i64::from(value_index));
+                assembler.emit_load_effective(RSI_REGISTER, target_field);
+                self.emit_names_routine(NPHP_TAKE_CAPTURED_ADDRESS);
+                self.code_assembler.place_label(done_label);
+            }
+        }
+    }
+
     /// `target = $name(value, size: value)`: the runtime puts the values
     /// in the order of the function's parameters, then the call is as one
     /// with no names ([`Self::emit_call_found`]).
@@ -7747,6 +7843,34 @@ impl NativeCompiler<'_> {
         let extension_count = self.carried_extensions.count_functions() as i32;
         assembler.emit_compare_constant(RAX_REGISTER, function_count + extension_count);
         assembler.emit_jump_if(BELOW_CONDITION, direct_label);
+        // A closure of the program: noted for its function, which takes
+        // its values from there, and called by its function's number.
+        if self.script_program.makes_closures {
+            let general_label = assembler.create_label();
+            assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RAX_REGISTER);
+            assembler.emit_shift_right(RCX_REGISTER, CLOSURE_NUMBER_BASE.trailing_zeros() as u8);
+            assembler.emit_compare_constant(RCX_REGISTER, 1);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            // The address: the bits below.
+            assembler.emit_register_operation(MOV_OPCODE, RCX_REGISTER, RAX_REGISTER);
+            // btr rcx, 60
+            let base_bit = CLOSURE_NUMBER_BASE.trailing_zeros() as u8;
+            assembler.emit_bytes(&[0x48, 0x0F, 0xBA, 0xF1, base_bit]);
+            // cmp dword [rcx + mark], 0: a closure of code from `eval` has one.
+            assembler.emit_base_operation(&[0x83], 7, RCX_REGISTER, PROGRAM_MARK_OFFSET as u8);
+            assembler.emit_bytes(&[0]);
+            assembler.emit_jump_if(NOT_EQUAL_CONDITION, general_label);
+            assembler.emit_store_memory(CALLED_CLOSURE_FIELD, RCX_REGISTER);
+            // mov rax, [rcx + number]
+            assembler.emit_base_operation(
+                &[0x48, 0x8B],
+                RAX_REGISTER,
+                RCX_REGISTER,
+                FUNCTION_NUMBER_OFFSET as u8,
+            );
+            assembler.emit_jump(routine_label);
+            assembler.place_label(general_label);
+        }
         // The call's state, which the runtime works out, on the stack
         // (which is then aligned for calls).
         assembler.emit_move_stack(24, false);
@@ -12599,6 +12723,9 @@ impl NativeCompiler<'_> {
                 ValueView::ArrayItems(inner_view) => {
                     (ARRAY_TAG, u64::from(self.add_static_array(inner_view)))
                 }
+                ValueView::ClosureItem(_) => {
+                    unreachable!("an array written in the script holds no closure")
+                }
             });
             if !array_view.is_list() {
                 let array_key = array_view.find_place_key(found_index);
@@ -13681,6 +13808,28 @@ pub fn find_site_part(canonical_path: &str, site_root: &str) -> String {
     }
 }
 
+/// Marks the path in the closures' names (`{closure:/site/file.php:3}`),
+/// which a report writes with the root of the place the program runs in.
+fn mark_closure_names(script_program: &mut ScriptProgram, site_root: &str) {
+    for function_index in 0..script_program.function_items.len() {
+        if !script_program.function_items[function_index].is_unnamed {
+            continue;
+        }
+        let Some((file_index, _)) = script_program.find_declared_spot(function_index) else {
+            continue;
+        };
+        let canonical_path = &script_program.file_items[file_index].canonical_path;
+        let site_part = find_site_part(canonical_path, site_root);
+        let written_head = format!("{{closure:{canonical_path}:");
+        let marked_head = format!("{{closure:{PATH_START}{site_part}{PATH_END}:");
+        let script_function = &mut script_program.function_items[function_index];
+        script_function.function_name =
+            script_function
+                .function_name
+                .replacen(&written_head, &marked_head, 1);
+    }
+}
+
 /// The parts below the site's root of the texts `__FILE__` and
 /// `__DIR__` give, for `nphp_make_place_texts` (`runtime/site_places.rs`):
 /// how many, 4 unused bytes, then for each where its bytes are from the
@@ -13768,7 +13917,13 @@ fn create_function_table(
             .function_name
             .to_ascii_lowercase();
         table_bytes.extend_from_slice(&((names_start + name_bytes.len()) as u32).to_le_bytes());
-        table_bytes.extend_from_slice(&(lower_name.len() as u32).to_le_bytes());
+        // No name finds a closure's function.
+        let is_unnamed = script_program.function_items[function_index as usize].is_unnamed;
+        let found_length = match is_unnamed {
+            true => HIDDEN_NAME_LENGTH,
+            false => lower_name.len() as u32,
+        };
+        table_bytes.extend_from_slice(&found_length.to_le_bytes());
         table_bytes.extend_from_slice(&function_index.to_le_bytes());
         let is_on = bytecode_program.function_start_items[function_index as usize];
         table_bytes.extend_from_slice(&u32::from(is_on).to_le_bytes());
@@ -14137,6 +14292,23 @@ pub(crate) fn list_read_slots(
         _ => None,
     };
     let (first_slot, second_slot, third_slot) = match code_instruction {
+        CodeInstruction::UseClosure {
+            target_slot,
+            closure_step,
+        } => {
+            return match closure_step {
+                ClosureStep::CreateClosure {
+                    first_slot,
+                    value_count,
+                    ..
+                } => (first_slot..first_slot.saturating_add(value_count)).collect(),
+                ClosureStep::GiveFunction { callee_slot }
+                | ClosureStep::ReadNumber { callee_slot } => vec![callee_slot],
+                ClosureStep::CopyIfSet { source_slot } => vec![source_slot],
+                ClosureStep::WrapValue => vec![target_slot],
+                ClosureStep::TakeValue { .. } => Vec::new(),
+            };
+        }
         CodeInstruction::JoinParts { part_items, .. } => {
             return part_items
                 .into_iter()

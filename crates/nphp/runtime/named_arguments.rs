@@ -14,6 +14,7 @@
 
 use core::fmt::Write;
 
+use crate::closure_calls::{enter_closure, resolve_closure};
 use crate::native_layout::CALL_RULE_ADDRESS;
 use crate::value_types::CallRule;
 use crate::function_names::{find_function_number, find_function_record};
@@ -51,6 +52,7 @@ unsafe fn find_parameter_place(
     function_number: i64,
     argument_name: &[u8],
 ) -> Option<ParameterPlace> {
+    let function_number = resolve_closure(function_number);
     if function_number < 0 {
         return find_own_place(function_number, argument_name);
     }
@@ -201,7 +203,7 @@ pub unsafe extern "C" fn nphp_place_arguments(
     let named_state = unsafe { &mut *named_state };
     let name_list = NameList { list_start };
     let first_cell = named_state.argument_cells as *const ValueCell;
-    let mut function_number = named_state.function_number;
+    let mut function_number = enter_closure(named_state.function_number);
     named_state.place_block = 0;
     named_state.user_cells = 0;
     named_state.user_names = 0;
@@ -220,7 +222,7 @@ pub unsafe extern "C" fn nphp_place_arguments(
         // Safety: as this function's contract.
         match unsafe { find_user_function(&mut left_values, function_table, switch_base) } {
             Ok(found_places) => {
-                function_number = found_places.function_number;
+                function_number = enter_closure(found_places.function_number);
                 user_places = Some(found_places);
             }
             Err(message_length) => return message_length,

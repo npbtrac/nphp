@@ -51,6 +51,7 @@ fn main() {
             &[
                 "variable_names",
                 "scope_uses",
+                "closure_calls",
                 "function_names",
                 "named_arguments",
                 "constant_names",

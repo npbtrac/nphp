@@ -125,6 +125,7 @@ pub fn read_direct_program(
         global_slot_items: Vec::new(),
         uses_globals: false,
         keeps_files: false,
+        makes_closures: false,
         links_variables: false,
         linked_global_slots: Vec::new(),
         static_count: 0,
@@ -2484,6 +2485,7 @@ impl DirectReader<'_> {
                 is_spread_called: false,
                 call_index: self.function_items.len(),
                 is_contested: true,
+                is_unnamed: false,
             });
         }
         let name_operand = self.block_compiler.add_text(function_name.as_bytes());

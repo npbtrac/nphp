@@ -8,8 +8,9 @@
 //! script's own string, shared, as PHP keeps it.
 
 use crate::value_types::CallRule;
+use crate::closure_blocks::ClosureView;
 use crate::native_layout::{
-    CALL_RULE_ADDRESS, INTERNAL_PLACE_FLAG, PLACE_LENGTH_MASK, STRICT_PLACE_FLAG,
+    CALLED_CLOSURE_ADDRESS, CLOSURE_TAG,    CALL_RULE_ADDRESS, INTERNAL_PLACE_FLAG, PLACE_LENGTH_MASK, STRICT_PLACE_FLAG,
     FALSE_TAG, HANDLER_CALL_ADDRESS, HANDLER_STATE_ADDRESS, INTEGER_TAG, PENDING_SIZE,
     RETURN_CELL_ADDRESS, TEXT_TAG, UNSET_TAG,
 };
@@ -19,7 +20,7 @@ use crate::value_cells::{
     FATAL_KIND, ValueCell, allocate_uncounted, copy_cell, find_heap_state, find_stop_kind,
     release_uncounted, release_value, write_failure, write_stop,
 };
-use crate::value_rules::{MAX_HANDLER_DEPTH, OperationFailure, STACK_LIMIT_MESSAGE};
+use crate::value_rules::{find_closure_address, MAX_HANDLER_DEPTH, OperationFailure, STACK_LIMIT_MESSAGE};
 
 /// The function number of no handler.
 pub const NO_HANDLER: i64 = i64::MIN;
@@ -165,6 +166,24 @@ impl HandlerEntry {
         }
     }
 
+    /// The closure `function_number` is of, as a handler: the entry takes
+    /// one use of it.
+    pub fn create_closure(function_number: i64, level_mask: i64) -> HandlerEntry {
+        if let Some(closure_address) = find_closure_address(function_number) {
+            retain_closure(closure_address);
+        }
+        HandlerEntry {
+            function_number,
+            level_mask,
+            ..HandlerEntry::create_empty()
+        }
+    }
+
+    /// Where the handler's closure is, when it is one.
+    pub fn find_closure(&self) -> Option<u64> {
+        find_closure_address(self.function_number)
+    }
+
     /// Whether this is a handler.
     pub fn is_handler(&self) -> bool {
         self.function_number != NO_HANDLER
@@ -185,14 +204,34 @@ impl HandlerEntry {
         }
     }
 
-    /// Lets go of the name.
+    /// Lets go of the name, or of the closure.
     pub fn release_entry(self) {
+        release_function(self.function_number);
         if !self.name_block.is_null() {
             // Safety: the entry is taken by value, and the state keeps
             // each entry in one place only, so its use of the name is let
             // go of once.
             unsafe { text_heap::release_text(find_heap_state(), self.name_block) };
         }
+    }
+}
+
+/// One more use of a closure.
+pub fn retain_closure(closure_address: u64) {
+    // Safety: whoever gives the address has a use of the closure.
+    let closure_view = unsafe { ClosureView::from_address(closure_address) };
+    let _ = closure_view.share_closure().into_address();
+}
+
+/// Lets go of the closure that `function_number` is of, if it is of one.
+fn release_function(function_number: i64) {
+    if let Some(closure_address) = find_closure_address(function_number) {
+        let mut closure_cell = ValueCell {
+            cell_payload: closure_address,
+            cell_tag: u64::from(CLOSURE_TAG),
+        };
+        // Safety: the entry had a use of it, let go of once.
+        unsafe { release_value(&raw mut closure_cell) };
     }
 }
 
@@ -206,8 +245,9 @@ impl ShutdownEntry {
         unsafe { find_text_bytes(self.argument_block) as *const ValueCell }
     }
 
-    /// Lets go of the values.
+    /// Lets go of the values, and of the function when it is a closure.
     pub fn release_entry(self) {
+        release_function(self.function_number);
         if self.argument_block.is_null() {
             return;
         }
@@ -329,6 +369,9 @@ impl HandlerState {
             }
             argument_block
         };
+        if let Some(closure_address) = find_closure_address(function_number) {
+            retain_closure(closure_address);
+        }
         let shutdown_entry = ShutdownEntry {
             function_number,
             argument_block,
@@ -814,6 +857,9 @@ pub unsafe fn call_level_handler(
             },
         ];
         change_handler_depth(1);
+        // A closure whose function starts gets its values after this.
+        // Safety: a field of the program's memory.
+        let called_closure = unsafe { *(CALLED_CLOSURE_ADDRESS as *const u64) };
         // Safety: four cells with values, which this keeps until after
         // the call; the record and the frame are the caller's.
         let failure_length = unsafe {
@@ -826,6 +872,8 @@ pub unsafe fn call_level_handler(
             )
         };
         change_handler_depth(-1);
+        // Safety: as above.
+        unsafe { *(CALLED_CLOSURE_ADDRESS as *mut u64) = called_closure };
         failure_length
     };
     if !path_block.is_null() {

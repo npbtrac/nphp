@@ -319,6 +319,18 @@ pub const WALK_RECORD_ADDRESS: u64 = DATA_ADDRESS + WALK_RECORD_FIELD as u64;
 /// (`UserCall` in `runtime/value_cells.rs`): right only until something
 /// else is called, so the extension's piece reads it first.
 pub const USER_CALL_FIELD: u32 = WALK_RECORD_FIELD + 8;
+/// In place of the length of a name in the table of the script's
+/// functions: that of a closure, which no name finds.
+pub const HIDDEN_NAME_LENGTH: u32 = u32::MAX;
+/// The address of the closure called last, whose values its function
+/// takes when it starts (epic 19, story 5).
+pub const CALLED_CLOSURE_FIELD: u32 = USER_CALL_FIELD + 8;
+pub const CALLED_CLOSURE_ADDRESS: u64 = DATA_ADDRESS + CALLED_CLOSURE_FIELD as u64;
+/// The routine of the piece for `eval` that finds the functions of the
+/// closures of code from `eval`; 0 until that piece starts.
+pub const EVAL_CLOSURE_FIELD: u32 = CALLED_CLOSURE_FIELD + 8;
+pub const EVAL_CLOSURE_ADDRESS: u64 = DATA_ADDRESS + EVAL_CLOSURE_FIELD as u64;
+const _: () = assert!(EVAL_CLOSURE_FIELD + 8 <= HEAP_STATE_FIELD + HEAP_STATE_SIZE);
 #[allow(dead_code)]
 pub const USER_CALL_ADDRESS: u64 = DATA_ADDRESS + USER_CALL_FIELD as u64;
 /// The fields of the heap, of arrays, of scopes, of the piece for
@@ -409,13 +421,16 @@ pub const FLOAT_TAG: u8 = 5;
 pub const TEXT_TAG: u8 = 6;
 /// An array (epic 18): its payload is its block ([`crate::array_blocks`]).
 /// The types whose payload is a counted block are those from [`TEXT_TAG`]
-/// to [`REFERENCE_TAG`], so one comparison finds them.
+/// to [`CLOSURE_TAG`], so one comparison finds them.
 pub const ARRAY_TAG: u8 = 7;
 /// A reference (`&`, epic 19): its payload is its block
 /// ([`crate::reference_blocks`]). Only a variable used with `&` has it.
 pub const REFERENCE_TAG: u8 = ARRAY_TAG + 1;
+/// A closure (epic 19): its payload is its block
+/// ([`crate::closure_blocks`]).
+pub const CLOSURE_TAG: u8 = REFERENCE_TAG + 1;
 /// The first tag past those of values.
-pub const FIRST_OTHER_TAG: u8 = REFERENCE_TAG + 1;
+pub const FIRST_OTHER_TAG: u8 = CLOSURE_TAG + 1;
 /// Not a value: the hidden cell of a scope that has made variables by
 /// name (`$$name = ...`), whose payload is where they are kept.
 pub const STORE_TAG: u8 = 0x40;

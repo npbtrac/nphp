@@ -2246,7 +2246,9 @@ fn list_plain_values(array_value: &ArrayValue) -> Option<Vec<(u8, u64)>> {
                     ValueView::BooleanValue(true) => (TRUE_TAG, 0),
                     ValueView::IntegerNumber(whole_number) => (INTEGER_TAG, whole_number as u64),
                     ValueView::FloatNumber(float_number) => (FLOAT_TAG, float_number.to_bits()),
-                    ValueView::TextBytes(_) | ValueView::ArrayItems(_) => return None,
+                    ValueView::TextBytes(_)
+                    | ValueView::ArrayItems(_)
+                    | ValueView::ClosureItem(_) => return None,
                 },
             )
         })

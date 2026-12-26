@@ -24,22 +24,26 @@ impl TypeSet {
     pub const FLOAT_TYPE: TypeSet = TypeSet(1 << 4);
     pub const TEXT_TYPE: TypeSet = TypeSet(1 << 5);
     pub const ARRAY_TYPE: TypeSet = TypeSet(1 << 6);
-    /// A value that can be called: a string or an array that names a
-    /// function.
-    pub const CALLABLE_TYPE: TypeSet = TypeSet(1 << 7);
+    /// A closure, an object of the class `Closure`. (The bit of a type is
+    /// that of its tag in a compiled program, one lower; the one before
+    /// is a reference's, which no value has.)
+    pub const CLOSURE_TYPE: TypeSet = TypeSet(1 << 8);
+    /// A value that can be called: a closure, or a string or an array that
+    /// names a function.
+    pub const CALLABLE_TYPE: TypeSet = TypeSet(1 << 9);
     /// `Traversable`, which PHP writes for `iterable` beside `array`: no
     /// value is one yet.
-    const TRAVERSABLE_TYPE: TypeSet = TypeSet(1 << 8);
-    pub const VOID_TYPE: TypeSet = TypeSet(1 << 9);
-    pub const NEVER_TYPE: TypeSet = TypeSet(1 << 10);
+    const TRAVERSABLE_TYPE: TypeSet = TypeSet(1 << 10);
+    pub const VOID_TYPE: TypeSet = TypeSet(1 << 11);
+    pub const NEVER_TYPE: TypeSet = TypeSet(1 << 12);
     pub const BOOLEAN_TYPE: TypeSet = TypeSet(1 << 1 | 1 << 2);
     pub const NUMBER_TYPE: TypeSet = TypeSet(1 << 3 | 1 << 4);
-    pub const ITERABLE_TYPE: TypeSet = TypeSet(1 << 6 | 1 << 8);
+    pub const ITERABLE_TYPE: TypeSet = TypeSet(1 << 6 | 1 << 10);
     /// Every value there is.
-    pub const MIXED_TYPE: TypeSet = TypeSet((1 << 7) - 1);
-    /// The word `mixed`: an object too, which no value is yet. PHP writes
-    /// it so, and `string|int|...` for the types of every other value.
-    pub const WRITTEN_MIXED_TYPE: TypeSet = TypeSet(((1 << 7) - 1) | (1 << 11));
+    pub const MIXED_TYPE: TypeSet = TypeSet(((1 << 7) - 1) | (1 << 8));
+    /// The word `mixed`: any object too. PHP writes it so, and
+    /// `string|int|...` for the types of every other value.
+    pub const WRITTEN_MIXED_TYPE: TypeSet = TypeSet(((1 << 7) - 1) | (1 << 8) | (1 << 13));
 
     /// A bit for each kind of value that surely has one of the types: from
     /// the lowest `null`, a boolean, a whole number, a float, a string and
@@ -85,6 +89,7 @@ impl TypeSet {
             ("never", TypeSet::NEVER_TYPE),
             ("callable", TypeSet::CALLABLE_TYPE),
             ("iterable", TypeSet::ITERABLE_TYPE),
+            ("closure", TypeSet::CLOSURE_TYPE),
         ]
         .into_iter()
         .find(|(known_name, _)| type_name.eq_ignore_ascii_case(known_name))
@@ -120,10 +125,10 @@ impl TypeSet {
         self.0 & SCALAR_TYPES != 0
     }
 
-    /// Whether a value of these types may be an array or a string, which
-    /// are blocks of memory that several slots can hold.
+    /// Whether a value of these types may be an array, a string or a
+    /// closure, which are blocks of memory that several slots can hold.
     pub const fn can_hold_block(self) -> bool {
-        self.0 & (TypeSet::ARRAY_TYPE.0 | TypeSet::TEXT_TYPE.0) != 0
+        self.0 & (TypeSet::ARRAY_TYPE.0 | TypeSet::TEXT_TYPE.0 | TypeSet::CLOSURE_TYPE.0) != 0
     }
 
     /// Whether each type of `other_set` is in this one.
@@ -136,7 +141,12 @@ impl TypeSet {
     pub const fn find_value_types(self) -> TypeSet {
         let value_types = TypeSet(self.0 & TypeSet::MIXED_TYPE.0);
         if self.0 & TypeSet::CALLABLE_TYPE.0 != 0 {
-            return TypeSet(value_types.0 | TypeSet::TEXT_TYPE.0 | TypeSet::ARRAY_TYPE.0);
+            return TypeSet(
+                value_types.0
+                    | TypeSet::TEXT_TYPE.0
+                    | TypeSet::ARRAY_TYPE.0
+                    | TypeSet::CLOSURE_TYPE.0,
+            );
         }
         value_types
     }
@@ -152,6 +162,7 @@ impl TypeSet {
             ValueView::FloatNumber(_) => TypeSet::FLOAT_TYPE,
             ValueView::TextBytes(_) => TypeSet::TEXT_TYPE,
             ValueView::ArrayItems(_) => TypeSet::ARRAY_TYPE,
+            ValueView::ClosureItem(_) => TypeSet::CLOSURE_TYPE,
         }
     }
 
@@ -217,6 +228,7 @@ impl TypeSet {
         }
         let has_null = self.has_types(TypeSet::NULL_TYPE);
         let named_items = [
+            ("Closure", TypeSet::CLOSURE_TYPE),
             ("Traversable", TypeSet::TRAVERSABLE_TYPE),
             ("callable", TypeSet::CALLABLE_TYPE),
             ("array", TypeSet::ARRAY_TYPE),
@@ -334,7 +346,8 @@ pub fn convert_typed_value<'value>(
     value_buffer: &'value mut ValueBuffer,
     notice_list: &NoticeList,
 ) -> TypeOutcome<'value> {
-    if let ValueView::NullValue | ValueView::ArrayItems(_) = value_view {
+    if let ValueView::NullValue | ValueView::ArrayItems(_) | ValueView::ClosureItem(_) = value_view
+    {
         return TypeOutcome::IsRefused;
     }
     if is_strict

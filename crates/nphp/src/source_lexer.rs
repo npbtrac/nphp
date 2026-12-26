@@ -193,7 +193,7 @@ const OPERATOR_ITEMS: &[(&str, Option<MarkKind>)] = &[
     ("`", None),
     ("{", Some(mark!("{"))),
     ("|=", Some(mark!("|="))),
-    ("|>", None),
+    ("|>", Some(mark!("|>"))),
     ("||", Some(mark!("||"))),
     ("|", Some(mark!("|"))),
     ("}", Some(mark!("}"))),
@@ -1944,7 +1944,7 @@ mod source_lexer_tests {
                 TokenKind::PunctuationMark(mark!("&")),
                 TokenKind::PunctuationMark(mark!("|")),
                 TokenKind::PunctuationMark(mark!("^")),
-                TokenKind::UnknownOperator("|>"),
+                TokenKind::PunctuationMark(mark!("|>")),
                 TokenKind::FileEnd,
             ]
         );

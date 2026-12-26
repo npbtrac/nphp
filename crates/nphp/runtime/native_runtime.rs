@@ -48,6 +48,9 @@ mod error_handlers;
 #[path = "../src/array_blocks.rs"]
 #[allow(dead_code)]
 mod array_blocks;
+#[path = "../src/closure_blocks.rs"]
+#[allow(dead_code)]
+mod closure_blocks;
 #[path = "../src/reference_blocks.rs"]
 #[allow(dead_code)]
 mod reference_blocks;
@@ -610,6 +613,9 @@ pub unsafe extern "C" fn nphp_step_value(
             StepOutcome::KeptValue => {}
             StepOutcome::RefusedArray => {
                 return write_failure(OperationFailure::ArrayStep(step_direction));
+            }
+            StepOutcome::RefusedClosure => {
+                return write_failure(OperationFailure::ClosureStep(step_direction));
             }
             StepOutcome::IncrementedText => {
                 let value_rules::ValueView::TextBytes(text_bytes) = view_cell(variable_cell) else {
@@ -1391,6 +1397,18 @@ pub extern "C" fn nphp_refuse_reference(use_number: u64) -> u64 {
     })
 }
 
+/// PHP's warning for a `foreach` over a value that is no array; a closure
+/// is an object with nothing to walk, and no warning.
+#[cold]
+#[inline(never)]
+fn keep_walk_warning(value_view: value_rules::ValueView<'_>) {
+    if !matches!(value_view, value_rules::ValueView::ClosureItem(_)) {
+        value_cells::keep_message(E_WARNING, |message_writer| {
+            value_rules::write_walk_warning(value_view, message_writer)
+        });
+    }
+}
+
 /// The start of a `foreach` over the source: its array in `list_cell`,
 /// or an empty one, with PHP's warning kept, when it has none; and the
 /// first place to look at in the cell after it.
@@ -1404,9 +1422,7 @@ pub unsafe extern "C" fn nphp_start_walk(list_cell: *mut ValueCell, source_cell:
         if value_cells::read_tag(source_cell) == ARRAY_TAG {
             copy_cell(list_cell, source_cell);
         } else {
-            value_cells::keep_message(E_WARNING, |message_writer| {
-                value_rules::write_walk_warning(view_cell(source_cell), message_writer)
-            });
+            keep_walk_warning(view_cell(source_cell));
             release_value(list_cell);
             *list_cell = ValueCell {
                 cell_payload: array_blocks::ArrayValue::create_empty().into_address(),
@@ -1438,9 +1454,7 @@ pub unsafe extern "C" fn nphp_start_shared_walk(
     unsafe {
         if walked_cell != list_cell {
             if value_cells::read_tag(walked_cell) != ARRAY_TAG {
-                value_cells::keep_message(E_WARNING, |message_writer| {
-                    value_rules::write_walk_warning(view_cell(walked_cell), message_writer)
-                });
+                keep_walk_warning(view_cell(walked_cell));
                 return 0;
             }
             let Some(record_address) = walk_records::start_walk() else {
@@ -1465,9 +1479,7 @@ pub unsafe extern "C" fn nphp_start_shared_walk(
         if let Some(shared_value) = &shared_result
             && shared_value.find_value().view_array().is_none()
         {
-            value_cells::keep_message(E_WARNING, |message_writer| {
-                value_rules::write_walk_warning(shared_value.view_value(), message_writer)
-            });
+            keep_walk_warning(shared_value.view_value());
             shared_result = reference_blocks::ReferenceValue::create_reference(
                 ItemValue::create_array(array_blocks::ArrayValue::create_empty()),
             );
@@ -1530,9 +1542,7 @@ pub unsafe extern "C" fn nphp_walk_shared(
                 return match walk_end {
                     walk_records::WalkEnd::LastElement => 0,
                     walk_records::WalkEnd::OtherValue => {
-                        value_cells::keep_message(E_WARNING, |message_writer| {
-                            value_rules::write_walk_warning(walked_item.view_value(), message_writer)
-                        });
+                        keep_walk_warning(walked_item.view_value());
                         0
                     }
                     walk_records::WalkEnd::ArrayFailed(array_failure) => write_failure(array_failure.into()),

@@ -3,7 +3,9 @@
 //! read (epic 19, story 3). No arm takes "anything else": a new kind of
 //! expression or statement says here what it holds.
 
-use crate::script_program::{AssignTarget, PatternElement, ScriptExpression, ScriptStatement};
+use crate::script_program::{
+    AssignTarget, CapturedValue, PatternElement, ScriptExpression, ScriptStatement,
+};
 
 /// Something in the tree that names a variable, or holds what does.
 pub enum TreePart<'tree> {
@@ -72,7 +74,16 @@ pub fn visit_expression_parts(
         | Expression::LinkedName { .. }
         | Expression::ShareVariable { .. }
         | Expression::WalkVariable { .. }
+        | Expression::PipedValue
         | Expression::IncludeFile { .. } => {}
+        Expression::CreateClosure(closure_creation) => {
+            for captured_value in &mut closure_creation.value_items {
+                let (CapturedValue::GivenValue(given_value)
+                | CapturedValue::ValueIfSet(given_value)
+                | CapturedValue::NewReference(given_value)) = captured_value;
+                visit_part(TreePart::ValueExpression(given_value));
+            }
+        }
         Expression::ShareElement { element_target, .. } => {
             visit_part(TreePart::WrittenTarget(element_target));
         }
@@ -102,6 +113,10 @@ pub fn visit_expression_parts(
         }
         | Expression::CheckFunction {
             checked_value: inner_value,
+            ..
+        }
+        | Expression::FunctionValue {
+            name_value: inner_value,
             ..
         }
         | Expression::SpreadValue {
@@ -222,6 +237,10 @@ pub fn visit_expression_parts(
         | Expression::FallbackValue {
             checked_value: first_value,
             other_value: second_value,
+        }
+        | Expression::PipeValue {
+            left_value: first_value,
+            piped_call: second_value,
         }
         | Expression::ArithmeticValue {
             left_value: first_value,

@@ -128,7 +128,7 @@ pub unsafe extern "C" fn nphp_check_type(
             // Safety: the text is in the buffer, not in the target.
             return unsafe { write_text(target_cell, text_bytes) };
         }
-        ValueView::NullValue | ValueView::ArrayItems(_) => {
+        ValueView::NullValue | ValueView::ArrayItems(_) | ValueView::ClosureItem(_) => {
             unreachable!("a conversion gives a number, a boolean or a string")
         }
     };

@@ -1226,6 +1226,7 @@ fn find_target_slot(code_instruction: CodeInstruction) -> Option<u32> {
         | CodeInstruction::ListArguments { target_slot, .. }
         | CodeInstruction::FindFunction { target_slot, .. }
         | CodeInstruction::CheckFunction { target_slot, .. }
+        | CodeInstruction::UseClosure { target_slot, .. }
         | CodeInstruction::CountArguments { target_slot, .. }
         | CodeInstruction::ReadArgument { target_slot, .. }
         | CodeInstruction::StepInto { target_slot, .. }

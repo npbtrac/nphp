@@ -40,11 +40,12 @@ use crate::script_bytecode::{
 };
 use crate::script_error::{ErrorKind, ScriptError};
 use crate::script_program::{
-    ArgumentName, ArrayElement, AssignShared, AssignTarget, CombineOperator, ConditionBranch,
-    FixedKind, FunctionBody, FunctionParameter, IncludeKind, LinkedPlace, LinkedVariable,
-    LogicOperator, MatchArm, NameMap, NamedCall, PatternElement, ScriptConstant, ScriptExpression,
-    ScriptFile, ScriptFunction, ScriptProgram, ScriptStatement, SharedCall, SharedUse, SwitchCase,
-    TemplatePart, UnsetScope, has_shared_pattern,
+    ArgumentName, ArrayElement, AssignShared, AssignTarget, CapturedValue, CapturedVariable,
+    ClosureCreation, CombineOperator, ConditionBranch, FixedKind, FunctionBody, FunctionParameter,
+    IncludeKind, LinkedPlace, LinkedVariable, LogicOperator, MatchArm, NameMap, NamedCall,
+    PatternElement, ScriptConstant, ScriptExpression, ScriptFile, ScriptFunction, ScriptProgram,
+    ScriptStatement, SharedCall, SharedUse, SwitchCase, TemplatePart, UnsetScope,
+    has_shared_pattern,
 };
 use crate::shared_variables::{settle_global_names, share_arguments};
 use crate::source_files::{FileCheck, OpenedFile, read_file_second};
@@ -54,8 +55,9 @@ use crate::source_lexer::{
 use crate::source_words::{MarkKind, WordKind, mark, word};
 use crate::value_rules::{
     ArithmeticOperator, CastKind, ComparisonOperator, FindKind, GLOBALS_NAME, NameFilter,
-    OwnDefault, ScopeUse, StepDirection, ValueBuffer, ValueView, check_special_name,
-    find_own_parameters, find_text_key, find_type_name, format_value, has_php_function,
+    OwnDefault, SUPERGLOBAL_NAMES, ScopeUse, StepDirection, ValueBuffer, ValueView,
+    check_special_name, find_own_parameters, find_text_key, find_type_name, format_value,
+    has_php_function,
 };
 use crate::value_types::TypeSet;
 
@@ -237,6 +239,13 @@ struct VariableScope {
     includes_checked: bool,
     /// Where it first uses `&`: the file's name and the line.
     reference_place: Option<CallPlace>,
+    /// The variables an arrow function names, which it takes along: not
+    /// those only `compact('name')` does. `None` in every other scope.
+    arrow_slots: Option<Vec<usize>>,
+    /// The references of its own a closure keeps its `static` variables
+    /// in, each with the slot its function has it in and its first value;
+    /// `None` in every other scope.
+    closure_statics: Option<Vec<(usize, ScriptExpression)>>,
     /// A function's `static` variables, by slot.
     #[cfg(not(nphp_runtime))]
     static_slot_items: BTreeSet<usize>,
@@ -313,6 +322,8 @@ struct ProgramReader {
     checks_files: bool,
     /// Whether anything uses `&`, `global` or `static`.
     uses_references: bool,
+    /// [`ScriptProgram::makes_closures`].
+    makes_closures: bool,
     /// The functions that include a file that is looked at again.
     checked_function_items: Vec<usize>,
     /// Whether `__FILE__` and `__DIR__` are texts written in the code,
@@ -400,10 +411,11 @@ impl ProgramReader {
         }
         let uses_eval = self.uses_eval || self.is_eval_code;
         for script_function in &mut self.function_items {
-            script_function.is_contested = script_function.is_contested
-                || uses_eval
-                || (script_function.function_body.is_some()
-                    && is_php_function(&script_function.function_name));
+            script_function.is_contested = !script_function.is_unnamed
+                && (script_function.is_contested
+                    || uses_eval
+                    || (script_function.function_body.is_some()
+                        && is_php_function(&script_function.function_name)));
         }
         if !self.found_argument_names.is_empty() {
             for script_function in &mut self.function_items {
@@ -463,6 +475,7 @@ impl ProgramReader {
             gives_new_elements: self.gives_new_elements,
             global_slot_items,
             keeps_files,
+            makes_closures: self.makes_closures,
             links_variables: self.links_variables,
             linked_global_slots: Vec::new(),
             static_count: self.static_count,
@@ -508,6 +521,7 @@ impl ProgramReader {
             is_spread_called: false,
             call_index: function_index,
             is_contested: false,
+            is_unnamed: false,
         });
         self.first_call_items.push(None);
         self.declared_line_items.push(None);
@@ -536,6 +550,26 @@ impl ProgramReader {
             self.function_items[function_index].is_contested = true;
             function_index
         };
+        self.declaration_index_map
+            .insert(declaration_key, function_index);
+        (function_index, false)
+    }
+
+    /// The function of a closure, by its place, as
+    /// [`Self::find_declared_index`] has those with a name.
+    fn find_closure_index(
+        &mut self,
+        function_name: &str,
+        (file_path, declaration_token): (&str, usize),
+    ) -> (usize, bool) {
+        let declaration_key = (file_path.to_string(), declaration_token);
+        if let Some(&function_index) = self.declaration_index_map.get(&declaration_key) {
+            return (function_index, true);
+        }
+        let function_index = self.add_function(function_name);
+        let script_function = &mut self.function_items[function_index];
+        script_function.is_unnamed = true;
+        script_function.is_called = true;
         self.declaration_index_map
             .insert(declaration_key, function_index);
         (function_index, false)
@@ -721,6 +755,17 @@ impl ProgramReader {
 
     /// A variable's slot in the scope being read.
     fn find_variable_slot(&mut self, variable_name: &str) -> usize {
+        let variable_slot = self.find_named_slot(variable_name);
+        if let Some(arrow_slots) = &mut self.find_scope().arrow_slots
+            && !arrow_slots.contains(&variable_slot)
+        {
+            arrow_slots.push(variable_slot);
+        }
+        variable_slot
+    }
+
+    /// [`Self::find_variable_slot`] of a name in a string (`compact`).
+    fn find_named_slot(&mut self, variable_name: &str) -> usize {
         let variable_scope = self
             .scope_items
             .last_mut()
@@ -1318,8 +1363,7 @@ impl<'reader> FileParser<'reader> {
                 Ok(())
             }
             TokenKind::NameWord(_)
-                if word_kind == word!("function")
-                    && !self.peek_next_token().is_mark(mark!("(")) =>
+                if word_kind == word!("function") && !self.is_closure_next(1) =>
             {
                 self.skip_token();
                 statement_list.extend(self.parse_function_declaration(source_token.line_number)?);
@@ -1528,6 +1572,18 @@ impl<'reader> FileParser<'reader> {
                     line_number,
                 ));
             }
+            if self.program_reader.find_scope().closure_statics.is_some() {
+                statement_list.extend(self.create_closure_static(
+                    variable_slot,
+                    initial_value,
+                    line_number,
+                ));
+                if !self.is_mark_next(mark!(",")) {
+                    return self.expect_list_end();
+                }
+                self.skip_token();
+                continue;
+            }
             // One slot for its value, and one for whether it has its first.
             let static_index = self.program_reader.static_count;
             self.program_reader.static_count += 2;
@@ -1544,6 +1600,77 @@ impl<'reader> FileParser<'reader> {
             }
             self.skip_token();
         }
+    }
+
+    /// `static $name = <value>;` in a closure, which has one of its own
+    /// for each closure made: the closure takes along a reference that
+    /// keeps it.
+    #[cfg(not(nphp_runtime))]
+    fn create_closure_static(
+        &mut self,
+        variable_slot: usize,
+        initial_value: ScriptExpression,
+        line_number: u32,
+    ) -> Vec<ScriptStatement> {
+        let mut statement_list = Vec::new();
+        let value_slot = match crate::linked_variables::is_written_value(&initial_value) {
+            true => self.add_closure_static(initial_value),
+            false => {
+                // Its first value is worked out once, by the first call
+                // that comes here.
+                let value_slot = self
+                    .add_closure_static(ScriptExpression::ConstantValue(ScriptConstant::NullValue));
+                let ready_slot = self.add_closure_static(ScriptExpression::ConstantValue(
+                    ScriptConstant::BooleanValue(false),
+                ));
+                let create_step = |assigned_slot, assigned_value| {
+                    ScriptStatement::EvaluateExpression(ScriptExpression::AssignVariable {
+                        variable_slot: assigned_slot,
+                        assigned_value: Box::new(assigned_value),
+                        line_number,
+                    })
+                };
+                statement_list.push(ScriptStatement::IfBranch {
+                    branch_items: vec![ConditionBranch {
+                        condition_value: ScriptExpression::NotValue(Box::new(
+                            ScriptExpression::VariableRead {
+                                variable_slot: ready_slot,
+                                line_number,
+                            },
+                        )),
+                        body_list: vec![
+                            create_step(value_slot, initial_value),
+                            create_step(
+                                ready_slot,
+                                ScriptExpression::ConstantValue(ScriptConstant::BooleanValue(true)),
+                            ),
+                        ],
+                    }],
+                    else_list: Vec::new(),
+                });
+                value_slot
+            }
+        };
+        statement_list.push(ScriptStatement::EvaluateExpression(
+            ScriptExpression::AssignReference {
+                assign_target: AssignTarget::VariableSlot(variable_slot),
+                source_target: AssignTarget::VariableSlot(value_slot),
+                line_number,
+            },
+        ));
+        statement_list
+    }
+
+    /// One more reference the closure being read has of its own; gives its
+    /// slot, whose name no script can write.
+    #[cfg(not(nphp_runtime))]
+    fn add_closure_static(&mut self, start_value: ScriptExpression) -> usize {
+        let function_scope = self.program_reader.find_scope();
+        let closure_statics = function_scope.closure_statics.get_or_insert_default();
+        let static_name = format!("\0static {}", closure_statics.len());
+        let static_slot = function_scope.variable_names.add_name(&static_name);
+        closure_statics.push((static_slot, start_value));
+        static_slot
     }
 
     #[cfg(not(nphp_runtime))]
@@ -2942,8 +3069,9 @@ impl<'reader> FileParser<'reader> {
             };
             self.expect_mark(mark!("="))?;
             let mut constant_value = self.parse_expression()?;
-            let error_message = if !constant_value.settle_constant_form(line_number) {
-                Some("Constant expression contains invalid operations".to_string())
+            let settled_form = constant_value.settle_constant_form(line_number);
+            let error_message = if let Err(refusal_text) = settled_form {
+                Some(refusal_text.to_string())
             } else if find_constant_word(name_token.word_kind).is_some() {
                 Some(format!("Cannot redeclare constant '{constant_name}'"))
             } else {
@@ -3270,6 +3398,8 @@ impl<'reader> FileParser<'reader> {
                 self.nesting_depth = start_depth;
                 return Err(nesting_error);
             }
+            let right_line = self.peek_token().line_number;
+            let is_arrow_next = self.is_arrow_next();
             let right_value = self.parse_binary(operator_level + 1)?;
             // PHP places the operation where its right side ends.
             let operator_line = self.find_value_end_line().max(operator_line);
@@ -3299,6 +3429,17 @@ impl<'reader> FileParser<'reader> {
                     }
                 }
                 BinaryOperator::JoinMark => join_place_text(left_value, right_value, operator_line),
+                BinaryOperator::PipeMark => {
+                    if is_arrow_next {
+                        return Err(self.create_error(
+                            ErrorKind::DeclarationMistake,
+                            "Arrow functions on the right hand side of |> must be parenthesized"
+                                .to_string(),
+                            right_line,
+                        ));
+                    }
+                    self.create_pipe(left_value, right_value, operator_line)?
+                }
                 BinaryOperator::ComparisonOperation(comparison_operator) => {
                     ScriptExpression::CompareValues {
                         comparison_operator,
@@ -3360,6 +3501,7 @@ impl<'reader> FileParser<'reader> {
             mark!("^") => arithmetic_sign(ArithmeticOperator::BitXorOperator, BIT_XOR_LEVEL),
             mark!("&") => arithmetic_sign(ArithmeticOperator::BitAndOperator, BIT_AND_LEVEL),
             mark!(".") => Some((BinaryOperator::JoinMark, JOIN_LEVEL)),
+            mark!("|>") => Some((BinaryOperator::PipeMark, PIPE_LEVEL)),
             mark!("<<") => arithmetic_sign(ArithmeticOperator::ShiftLeftOperator, SHIFT_LEVEL),
             mark!(">>") => arithmetic_sign(ArithmeticOperator::ShiftRightOperator, SHIFT_LEVEL),
             mark!("+") => arithmetic_sign(ArithmeticOperator::AddOperator, ADDITION_LEVEL),
@@ -3494,7 +3636,10 @@ impl<'reader> FileParser<'reader> {
                 | TokenKind::FloatLiteral(_)
                 | TokenKind::PunctuationMark(mark!("++") | mark!("--"))
         ) && !self.is_word_next(word!("isset"))
-            && !self.is_word_next(word!("empty"));
+            && !self.is_word_next(word!("empty"))
+            && !self.is_word_next(word!("function"))
+            && !self.is_word_next(word!("fn"))
+            && !self.is_word_next(word!("static"));
         let primary_value = self.parse_primary()?;
         let key_items = if takes_offset {
             self.parse_key_list()?
@@ -3545,7 +3690,10 @@ impl<'reader> FileParser<'reader> {
             StepDirection::StepDown
         } else {
             let read_value = self.read_key_list(primary_value, key_items)?;
-            return self.parse_value_tail(read_value);
+            return match takes_offset {
+                true => self.parse_value_tail(read_value),
+                false => Ok(read_value),
+            };
         };
         self.refuse_whole_globals(&primary_value, start_line)?;
         let step_token = self.take_token();
@@ -3572,19 +3720,17 @@ impl<'reader> FileParser<'reader> {
         })
     }
 
-    /// The offsets and calls after a value: `$name(...)`, `$name(...)[0]`,
-    /// `$$name(...)`. A call by name is of what a variable holds.
+    /// The offsets and calls after a value: `$name(1)`, `$name(1)[0](2)`,
+    /// `$$name(1)`, `(<value>)(1)`, `$name(...)`.
     fn parse_value_tail(
         &mut self,
         mut inner_value: ScriptExpression,
     ) -> Result<ScriptExpression, ScriptError> {
-        if matches!(
-            inner_value,
-            ScriptExpression::VariableRead { .. }
-                | ScriptExpression::VariableByName { .. }
-                | ScriptExpression::ReadOffset { .. }
-        ) && self.is_mark_next(mark!("("))
-        {
+        while self.is_mark_next(mark!("(")) {
+            if self.is_function_value_next() {
+                inner_value = self.parse_function_value(inner_value)?;
+                continue;
+            }
             let argument_list = self.parse_argument_list()?;
             if let Some(first_name) = argument_list.name_items.first() {
                 self.program_reader
@@ -4123,9 +4269,9 @@ impl<'reader> FileParser<'reader> {
             {
                 self.parse_match(line_number)
             }
-            TokenKind::NameWord(_) if word_kind == word!("__function__") => Ok(
-                create_text_constant(self.running_function.as_deref().unwrap_or_default()),
-            ),
+            TokenKind::NameWord(_) if word_kind == word!("__function__") => {
+                Ok(self.create_function_text(line_number))
+            }
             TokenKind::NameWord(_) if word_kind == word!("rand") => {
                 self.parse_rand_call(line_number)
             }
@@ -4156,13 +4302,26 @@ impl<'reader> FileParser<'reader> {
             }
             TokenKind::NameWord(_)
                 if (word_kind == word!("function") || word_kind == word!("fn"))
-                    && self.peek_token().is_mark(mark!("(")) =>
+                    && self.is_closure_next(0) =>
             {
-                Err(self.create_error(
-                    ErrorKind::NotSupported,
-                    "a function without a name".to_string(),
-                    line_number,
-                ))
+                self.parse_closure((word_kind == word!("fn"), false), line_number)
+            }
+            TokenKind::NameWord(_)
+                if word_kind == word!("static")
+                    && (self.is_word_next(word!("function")) || self.is_word_next(word!("fn")))
+                    && self.is_closure_next(1) =>
+            {
+                let function_token = self.take_token();
+                self.parse_closure(
+                    (function_token.word_kind == word!("fn"), true),
+                    function_token.line_number,
+                )
+            }
+            TokenKind::NameWord(name_word)
+                if self.is_function_value_next()
+                    && (word_kind.is_own_call() || !word_kind.is_reserved()) =>
+            {
+                self.parse_function_value(create_text_constant(name_word))
             }
             TokenKind::NameWord(_)
                 if self.peek_token().is_mark(mark!("(")) && word_kind.is_own_call() =>
@@ -4239,7 +4398,8 @@ impl<'reader> FileParser<'reader> {
                         }
                         ValueView::NullValue
                         | ValueView::BooleanValue(_)
-                        | ValueView::ArrayItems(_) => {
+                        | ValueView::ArrayItems(_)
+                        | ValueView::ClosureItem(_) => {
                             unreachable!("no constant of numbers is one")
                         }
                     }));
@@ -4700,6 +4860,40 @@ impl<'reader> FileParser<'reader> {
             self.declared_function_items
                 .push((function_index, line_number));
         }
+        let (function_body, _) = self.parse_function_body(
+            (function_index, &function_name),
+            line_number,
+            (gives_reference, BodyForm::StatementList),
+            is_top_level,
+        )?;
+        let declare_statement = (!is_top_level).then_some(ScriptStatement::DeclareFunction {
+            function_index,
+            line_number,
+        });
+        if is_read_again {
+            return Ok(declare_statement);
+        }
+        let script_function = &mut self.program_reader.function_items[function_index];
+        // The name as the declaration writes it.
+        if script_function.function_name != function_name {
+            script_function.first_name = Some(core::mem::replace(
+                &mut script_function.function_name,
+                function_name.into_owned(),
+            ));
+        }
+        script_function.function_body = Some(function_body);
+        Ok(declare_statement)
+    }
+
+    /// A function from its parameters to its end, and the values a closure
+    /// takes along.
+    fn parse_function_body(
+        &mut self,
+        (function_index, function_name): (usize, &str),
+        line_number: u32,
+        (gives_reference, body_form): (bool, BodyForm),
+        is_top_level: bool,
+    ) -> Result<(FunctionBody, Vec<CapturedValue>), ScriptError> {
         // `__FUNCTION__` in a default value is this function's name.
         let outer_function = self.running_function.replace(function_name.to_string());
         let ParameterList {
@@ -4709,25 +4903,46 @@ impl<'reader> FileParser<'reader> {
             is_rest_reference,
             first_mistake,
         } = self.parse_parameter_list()?;
+        let use_items = match body_form {
+            BodyForm::ClosureStatements => self.parse_use_list()?,
+            BodyForm::StatementList | BodyForm::ArrowValue => Vec::new(),
+        };
         let returned_type = self.parse_returned_type(line_number)?;
         // PHP looks at the type of what the function returns first.
         if let Some(first_mistake) = first_mistake {
             return Err(first_mistake);
         }
-        self.expect_mark(mark!("{"))?;
+        let mut value_items = self.create_captured(&parameter_names, &use_items)?;
+        self.expect_mark(match body_form {
+            BodyForm::ArrowValue => mark!("=>"),
+            BodyForm::StatementList | BodyForm::ClosureStatements => mark!("{"),
+        })?;
         self.enter_nesting(line_number)?;
         let mut function_scope = VariableScope {
             scope_function: Some(function_index),
             // The rest is made of the values the call keeps.
             keeps_argument_list: rest_line.is_some(),
+            arrow_slots: (body_form == BodyForm::ArrowValue).then(Vec::new),
+            closure_statics: (body_form == BodyForm::ClosureStatements).then(Vec::new),
             ..VariableScope::default()
         };
         for parameter_name in &parameter_names {
             function_scope.variable_names.add_name(parameter_name);
         }
+        let mut captured_items: Vec<CapturedVariable> = use_items
+            .iter()
+            .map(|use_item| CapturedVariable {
+                variable_slot: function_scope
+                    .variable_names
+                    .add_name(&use_item.variable_name),
+                is_reference: use_item.is_reference,
+                is_set: true,
+            })
+            .collect();
         if parameter_items
             .iter()
             .any(|function_parameter| function_parameter.is_reference)
+            || use_items.iter().any(|use_item| use_item.is_reference)
         {
             self.program_reader.uses_references = true;
             function_scope.reference_place = Some(CallPlace {
@@ -4739,16 +4954,22 @@ impl<'reader> FileParser<'reader> {
         let outer_scope = core::mem::take(&mut self.control_scope);
         let outer_type = core::mem::replace(&mut self.returned_type, returned_type);
         let outer_giving = core::mem::replace(&mut self.gives_reference, gives_reference);
-        let mut body_result = self
-            .parse_statement_list(ListEnd::CloseBrace)
-            .and_then(|statement_list| self.check_labels().map(|()| statement_list));
+        let mut body_result = match body_form {
+            BodyForm::ArrowValue => self.parse_arrow_value(),
+            BodyForm::StatementList | BodyForm::ClosureStatements => self
+                .parse_statement_list(ListEnd::CloseBrace)
+                .and_then(|statement_list| self.check_labels().map(|()| statement_list)),
+        };
         self.gives_reference = outer_giving;
         self.control_scope = outer_scope;
         self.returned_type = outer_type;
         // The body's end is the last token taken.
         let last_line = self.token_items[self.token_offset.saturating_sub(1)].line_number;
         // It gives `null` at its end, with the notice for that.
-        if gives_reference && let Ok(statement_list) = &mut body_result {
+        if gives_reference
+            && body_form != BodyForm::ArrowValue
+            && let Ok(statement_list) = &mut body_result
+        {
             statement_list.push(ScriptStatement::ReturnValue {
                 return_value: Some(create_shared_call(
                     ScriptExpression::ConstantValue(ScriptConstant::NullValue),
@@ -4771,26 +4992,41 @@ impl<'reader> FileParser<'reader> {
             checked_function_items.push(function_index);
         }
         self.leave_nesting();
-        let declare_statement = (!is_top_level).then_some(ScriptStatement::DeclareFunction {
-            function_index,
-            line_number,
-        });
-        if is_read_again {
-            return Ok(declare_statement);
+        for (static_slot, start_value) in function_scope.closure_statics.take().unwrap_or_default()
+        {
+            captured_items.push(CapturedVariable {
+                variable_slot: static_slot,
+                is_reference: true,
+                is_set: true,
+            });
+            value_items.push(CapturedValue::NewReference(start_value));
         }
-        let script_function = &mut self.program_reader.function_items[function_index];
-        // The name as the declaration writes it.
-        if script_function.function_name != function_name {
-            script_function.first_name = Some(core::mem::replace(
-                &mut script_function.function_name,
-                function_name.into_owned(),
-            ));
+        // An arrow function takes along what it names, but for its
+        // parameters.
+        let given_count = parameter_names.len();
+        for arrow_slot in function_scope.arrow_slots.take().unwrap_or_default() {
+            if arrow_slot < given_count {
+                continue;
+            }
+            let Some(variable_name) = function_scope.variable_names.find_name(arrow_slot) else {
+                continue;
+            };
+            captured_items.push(CapturedVariable {
+                variable_slot: arrow_slot,
+                is_reference: false,
+                is_set: false,
+            });
+            value_items.push(CapturedValue::ValueIfSet(ScriptExpression::VariableRead {
+                variable_slot: self.program_reader.find_variable_slot(variable_name),
+                line_number,
+            }));
         }
-        script_function.function_body = Some(FunctionBody {
+        let function_body = FunctionBody {
             file_index: self.file_index,
             declared_line: line_number,
             is_top_level,
             parameter_items,
+            captured_items,
             returned_type,
             last_line,
             finds_variables_by_name: function_scope.finds_variables_by_name,
@@ -4801,8 +5037,257 @@ impl<'reader> FileParser<'reader> {
             rest_line,
             is_rest_reference,
             gives_reference,
-        });
-        Ok(declare_statement)
+        };
+        Ok((function_body, value_items))
+    }
+
+    /// Whether the token `token_distance` from the next one is the `(` of
+    /// a function with no name, or the `&` before it.
+    fn is_closure_next(&self, token_distance: usize) -> bool {
+        let is_mark_at = |token_index: usize, mark_kind: MarkKind| {
+            self.token_items
+                .get(token_index)
+                .is_some_and(|source_token| source_token.is_mark(mark_kind))
+        };
+        let mark_index = self.token_offset + token_distance;
+        is_mark_at(mark_index, mark!("("))
+            || is_mark_at(mark_index, mark!("&")) && is_mark_at(mark_index + 1, mark!("("))
+    }
+
+    /// Whether an arrow function is next.
+    fn is_arrow_next(&self) -> bool {
+        self.is_word_next(word!("fn")) && self.is_closure_next(1)
+            || self.is_word_next(word!("static"))
+                && self.peek_next_token().word_kind == word!("fn")
+                && self.is_closure_next(2)
+    }
+
+    /// Whether `(...)` is next: the function itself is the value.
+    fn is_function_value_next(&self) -> bool {
+        self.is_mark_next(mark!("("))
+            && self.peek_next_token().token_kind == TokenKind::UnknownOperator("...")
+            && self
+                .token_items
+                .get(self.token_offset + 2)
+                .is_some_and(|source_token| source_token.is_mark(mark!(")")))
+    }
+
+    /// `(...)` after what names a function.
+    fn parse_function_value(
+        &mut self,
+        name_value: ScriptExpression,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let line_number = self.token_items[self.token_offset.saturating_sub(1)].line_number;
+        for _ in 0..3 {
+            self.skip_token();
+        }
+        self.program_reader.makes_closures = true;
+        Ok(ScriptExpression::FunctionValue {
+            name_value: Box::new(name_value),
+            line_number,
+        })
+    }
+
+    /// `__FUNCTION__`: the path in a closure's name is that of the place a
+    /// compiled program runs in.
+    fn create_function_text(&self, line_number: u32) -> ScriptExpression {
+        let function_name = self.running_function.as_deref().unwrap_or_default();
+        let path_offset = function_name
+            .find(self.canonical_path)
+            .filter(|_| function_name.starts_with("{closure:"))
+            .filter(|_| !self.program_reader.fixes_place_paths);
+        let Some(path_offset) = path_offset else {
+            return create_text_constant(function_name);
+        };
+        let (name_head, path_rest) = function_name.split_at(path_offset);
+        let path_text = ScriptExpression::PlacePath {
+            place_text: self.canonical_path.to_string(),
+            added_bytes: path_rest[self.canonical_path.len()..].as_bytes().to_vec(),
+        };
+        join_place_text(create_text_constant(name_head), path_text, line_number)
+    }
+
+    /// After `function` or `fn`, of a function with no name.
+    fn parse_closure(
+        &mut self,
+        (is_arrow, is_static): (bool, bool),
+        line_number: u32,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let declaration_token = self.token_offset;
+        let gives_reference = self.is_mark_next(mark!("&"));
+        if gives_reference {
+            self.skip_token();
+        }
+        // PHP's name for it, which its messages show.
+        let function_name = match &self.running_function {
+            Some(outer_name) if outer_name.starts_with("{closure:") => {
+                format!("{{closure:{outer_name}:{line_number}}}")
+            }
+            Some(outer_name) => format!("{{closure:{outer_name}():{line_number}}}"),
+            None => format!("{{closure:{}:{line_number}}}", self.canonical_path),
+        };
+        let (function_index, is_read_again) = self
+            .program_reader
+            .find_closure_index(&function_name, (self.file_path, declaration_token));
+        let body_form = match is_arrow {
+            true => BodyForm::ArrowValue,
+            false => BodyForm::ClosureStatements,
+        };
+        self.enter_nesting(line_number)?;
+        let (function_body, value_items) = self.parse_function_body(
+            (function_index, &function_name),
+            line_number,
+            (gives_reference, body_form),
+            false,
+        )?;
+        self.leave_nesting();
+        if !is_read_again {
+            self.program_reader.function_items[function_index].function_body = Some(function_body);
+        }
+        self.program_reader.makes_closures = true;
+        Ok(ScriptExpression::CreateClosure(Box::new(ClosureCreation {
+            function_index,
+            value_items,
+            line_number,
+            is_arrow,
+            is_static,
+        })))
+    }
+
+    /// The value after `=>` of an arrow function, which it returns.
+    fn parse_arrow_value(&mut self) -> Result<Vec<ScriptStatement>, ScriptError> {
+        let return_value = self.parse_expression()?;
+        let line_number = self.token_items[self.token_offset.saturating_sub(1)].line_number;
+        let return_value = match self.returned_type {
+            // It gives nothing: its value is only worked out.
+            Some(TypeSet::VOID_TYPE | TypeSet::NEVER_TYPE) => {
+                return Ok(vec![ScriptStatement::EvaluateExpression(return_value)]);
+            }
+            _ if self.gives_reference => self.share_returned(Some(return_value), line_number)?,
+            _ => return_value,
+        };
+        Ok(vec![ScriptStatement::ReturnValue {
+            return_value: Some(return_value),
+            line_number,
+        }])
+    }
+
+    /// `use ($name, &$other)` after a closure's parameters, if it is next.
+    fn parse_use_list(&mut self) -> Result<Vec<UseItem>, ScriptError> {
+        let mut use_items: Vec<UseItem> = Vec::new();
+        if !self.is_word_next(word!("use")) {
+            return Ok(use_items);
+        }
+        self.skip_token();
+        self.expect_mark(mark!("("))?;
+        loop {
+            let is_reference = self.is_mark_next(mark!("&"));
+            if is_reference {
+                self.skip_token();
+            }
+            let variable_token = self.take_token();
+            let TokenKind::VariableName(variable_name) = &variable_token.token_kind else {
+                return Err(self.create_unexpected_error(variable_token, "a variable"));
+            };
+            use_items.push(UseItem {
+                variable_name: variable_name.to_string(),
+                is_reference,
+                line_number: variable_token.line_number,
+            });
+            if self.is_mark_next(mark!(",")) {
+                self.skip_token();
+                if !self.is_mark_next(mark!(")")) {
+                    continue;
+                }
+            }
+            self.expect_mark(mark!(")"))?;
+            return Ok(use_items);
+        }
+    }
+
+    /// The values a closure takes along by `use`, in the scope it is made
+    /// in.
+    fn create_captured(
+        &mut self,
+        parameter_names: &[String],
+        use_items: &[UseItem],
+    ) -> Result<Vec<CapturedValue>, ScriptError> {
+        let mut value_items = Vec::with_capacity(use_items.len());
+        for (use_index, use_item) in use_items.iter().enumerate() {
+            let UseItem {
+                variable_name,
+                is_reference,
+                line_number,
+            } = use_item;
+            let use_mistake = if variable_name == "this" {
+                Some("Cannot use $this as lexical variable".to_string())
+            } else if SUPERGLOBAL_NAMES.contains(&variable_name.as_bytes()) {
+                Some("Cannot use auto-global as lexical variable".to_string())
+            } else if parameter_names.contains(variable_name) {
+                Some(format!(
+                    "Cannot use lexical variable ${variable_name} as a parameter name"
+                ))
+            } else if use_items[..use_index]
+                .iter()
+                .any(|earlier_item| earlier_item.variable_name == *variable_name)
+            {
+                Some(format!("Cannot use variable ${variable_name} twice"))
+            } else {
+                None
+            };
+            if let Some(error_message) = use_mistake {
+                return Err(self.create_error(
+                    ErrorKind::DeclarationMistake,
+                    error_message,
+                    *line_number,
+                ));
+            }
+            let variable_slot = self.program_reader.find_variable_slot(variable_name);
+            value_items.push(CapturedValue::GivenValue(if *is_reference {
+                self.note_reference(*line_number);
+                ScriptExpression::ShareVariable { variable_slot }
+            } else {
+                ScriptExpression::VariableRead {
+                    variable_slot,
+                    line_number: *line_number,
+                }
+            }));
+        }
+        Ok(value_items)
+    }
+
+    /// `<left> |> <right>`: a call of the right side with the left one.
+    fn create_pipe(
+        &mut self,
+        left_value: ScriptExpression,
+        right_value: ScriptExpression,
+        line_number: u32,
+    ) -> Result<ScriptExpression, ScriptError> {
+        let argument_list = ArgumentList {
+            argument_items: vec![ScriptExpression::PipedValue],
+            line_number,
+            ..ArgumentList::default()
+        };
+        // `name(...)` there makes no closure: it is a call of `name`.
+        let called_value = match right_value {
+            ScriptExpression::FunctionValue { name_value, .. } => *name_value,
+            other_value => other_value,
+        };
+        let piped_call = match &called_value {
+            ScriptExpression::ConstantValue(ScriptConstant::TextBytes(name_bytes))
+                if let Ok(function_name) = core::str::from_utf8(name_bytes)
+                    && find_function_name(function_name).is_none()
+                    && !WordKind::find_kind(function_name).is_own_call()
+                    && !function_name.contains(['\\', ':']) =>
+            {
+                self.create_function_call(function_name, argument_list)
+            }
+            _ => argument_list.create_found_call(called_value),
+        };
+        Ok(ScriptExpression::PipeValue {
+            left_value: Box::new(left_value),
+            piped_call: Box::new(piped_call),
+        })
     }
 
     /// Two names PHP's compiler refuses to declare, wherever they are.
@@ -5176,10 +5661,10 @@ impl<'reader> FileParser<'reader> {
         let value_line = last_constant
             .or(value_tokens.first())
             .map_or(parameter_line, |source_token| source_token.line_number);
-        if !default_value.settle_constant_form(value_line) {
+        if let Err(refusal_text) = default_value.settle_constant_form(value_line) {
             return Err(self.create_error(
                 ErrorKind::DeclarationMistake,
-                "Constant expression contains invalid operations".to_string(),
+                refusal_text.to_string(),
                 parameter_line,
             ));
         }
@@ -5301,14 +5786,6 @@ impl<'reader> FileParser<'reader> {
             let argument_token = self.peek_token();
             if argument_token.token_kind == TokenKind::UnknownOperator("...") {
                 self.skip_token();
-                // `name(...)`: the function itself, as a value.
-                if self.is_mark_next(mark!(")")) && argument_list.argument_items.is_empty() {
-                    return Err(self.create_error(
-                        ErrorKind::NotSupported,
-                        "a function as a value (\"...\")".to_string(),
-                        argument_token.line_number,
-                    ));
-                }
                 if let Some(last_name) = argument_list.name_items.last() {
                     return Err(self.create_error(
                         ErrorKind::DeclarationMistake,
@@ -5656,7 +6133,7 @@ impl<'reader> FileParser<'reader> {
                 name_items: written_names
                     .into_iter()
                     .map(|variable_name| {
-                        let variable_slot = self.program_reader.find_variable_slot(&variable_name);
+                        let variable_slot = self.program_reader.find_named_slot(&variable_name);
                         (variable_name, variable_slot)
                     })
                     .collect(),
@@ -5686,12 +6163,22 @@ impl<'reader> FileParser<'reader> {
         &mut self,
         function_name: &str,
     ) -> Result<ScriptExpression, ScriptError> {
+        let argument_list = self.parse_argument_list()?;
+        Ok(self.create_function_call(function_name, argument_list))
+    }
+
+    /// A call of a function of the script's, with these values.
+    fn create_function_call(
+        &mut self,
+        function_name: &str,
+        argument_list: ArgumentList,
+    ) -> ScriptExpression {
         let ArgumentList {
             argument_items,
             argument_lines,
             name_items,
             line_number,
-        } = self.parse_argument_list()?;
+        } = argument_list;
         let function_index = self.program_reader.find_function_index(function_name);
         let script_function = &mut self.program_reader.function_items[function_index];
         script_function.is_called = true;
@@ -5708,7 +6195,7 @@ impl<'reader> FileParser<'reader> {
                 line_number,
             });
         }
-        Ok(add_argument_names(
+        add_argument_names(
             ScriptExpression::CallFunction {
                 function_index,
                 written_name,
@@ -5717,8 +6204,26 @@ impl<'reader> FileParser<'reader> {
                 line_number,
             },
             name_items,
-        ))
+        )
     }
+}
+
+/// What a function's code is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyForm {
+    /// `function name() { ... }`
+    StatementList,
+    /// `function () use ($name) { ... }`
+    ClosureStatements,
+    /// `fn () => <value>`
+    ArrowValue,
+}
+
+/// A variable of `use (...)`.
+struct UseItem {
+    variable_name: String,
+    is_reference: bool,
+    line_number: u32,
 }
 
 /// What a call gives: its values, `(value, name: value)`.
@@ -5855,10 +6360,11 @@ const BIT_XOR_LEVEL: u8 = 4;
 const BIT_AND_LEVEL: u8 = 5;
 const EQUALITY_LEVEL: u8 = 6;
 const ORDER_LEVEL: u8 = 7;
-const JOIN_LEVEL: u8 = 8;
-const SHIFT_LEVEL: u8 = 9;
-const ADDITION_LEVEL: u8 = 10;
-const MULTIPLICATION_LEVEL: u8 = 11;
+const PIPE_LEVEL: u8 = 8;
+const JOIN_LEVEL: u8 = 9;
+const SHIFT_LEVEL: u8 = 10;
+const ADDITION_LEVEL: u8 = 11;
+const MULTIPLICATION_LEVEL: u8 = 12;
 
 /// An operator written as a word.
 #[derive(Debug, Clone, Copy)]
@@ -5894,6 +6400,8 @@ enum BinaryOperator {
     ArithmeticOperation(ArithmeticOperator),
     /// `.`
     JoinMark,
+    /// `|>`
+    PipeMark,
     ComparisonOperation(ComparisonOperator),
     LogicOperation(LogicOperator),
 }

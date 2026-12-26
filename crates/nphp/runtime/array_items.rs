@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicU16, AtomicU64};
 
 use crate::array_blocks::{ArrayValue, ArrayView, LastMiss};
 use crate::native_layout::{
-    ARRAY_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG,
+    ARRAY_TAG, CLOSURE_TAG, FALSE_TAG, FLOAT_TAG, HASH_SEED_ADDRESS, INTEGER_TAG, MAX_TEXT_TOTAL, NULL_TAG,
     KEPT_BLOCKS_ADDRESS, KEPT_KEYS_ADDRESS, KEPT_KEYS_SIZE, LAST_MISS_ADDRESS, LAST_MISS_SIZE, NUMBER_HINT_COUNT, NUMBER_HINTS_ADDRESS, RECENT_PLACE_COUNT,
     RECENT_PLACES_ADDRESS, REFERENCE_TAG, TEXT_TAG, UNSET_TAG, WALK_RECORD_ADDRESS,
 };
@@ -16,6 +16,7 @@ use crate::text_heap::{self, TextBlock};
 use crate::value_cells::{
     ValueCell, copy_cell, find_heap_state, read_tag, release_value, view_cell,
 };
+use crate::closure_blocks::ClosureValue;
 use crate::reference_blocks::ReferenceValue;
 use crate::value_rules::{NumberValue, ValueView};
 use crate::walk_records::WalkRecord;
@@ -182,6 +183,14 @@ impl ItemValue {
         ItemValue(ValueCell {
             cell_payload: array_value.into_address(),
             cell_tag: u64::from(ARRAY_TAG),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn create_closure(closure_value: ClosureValue) -> ItemValue {
+        ItemValue(ValueCell {
+            cell_payload: closure_value.into_address(),
+            cell_tag: u64::from(CLOSURE_TAG),
         })
     }
 

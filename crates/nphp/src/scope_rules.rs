@@ -804,6 +804,9 @@ pub fn list_constants(
 fn create_plain_item(value_view: ValueView<'_>) -> Option<ItemValue> {
     Some(match value_view {
         ValueView::NullValue | ValueView::ArrayItems(_) => ItemValue::NULL_VALUE,
+        ValueView::ClosureItem(closure_view) => {
+            ItemValue::create_closure(closure_view.share_closure())
+        }
         ValueView::BooleanValue(boolean_value) => ItemValue::create_boolean(boolean_value),
         ValueView::IntegerNumber(integer_value) => {
             ItemValue::create_number(NumberValue::IntegerNumber(integer_value))

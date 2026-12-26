@@ -18,6 +18,7 @@ use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
 use crate::array_blocks::ArrayValue;
+use crate::closure_blocks::ClosureValue;
 use crate::key_texts::{MOST_PACKED_KEY, join_key_word};
 use crate::native_layout::MAX_TEXT_TOTAL;
 use crate::reference_blocks::ReferenceValue;
@@ -46,6 +47,8 @@ pub enum ScriptValue {
     /// A value other variables or elements have too (`&`, epic 19): in a
     /// variable or an element only, never in a temporary value.
     SharedValue(ReferenceValue) = 7,
+    /// A closure (epic 19, story 5), shared as a string is.
+    ClosureItem(ClosureValue) = 8,
 }
 
 impl Clone for ScriptValue {
@@ -150,6 +153,7 @@ impl ScriptValue {
             ScriptValue::TextString(text_value) => core::mem::forget(text_value.clone()),
             ScriptValue::ArrayItems(array_value) => core::mem::forget(array_value.clone()),
             ScriptValue::SharedValue(shared_value) => core::mem::forget(shared_value.clone()),
+            ScriptValue::ClosureItem(closure_value) => core::mem::forget(closure_value.clone()),
             ScriptValue::NoValue
             | ScriptValue::NullValue
             | ScriptValue::BooleanValue(_)
@@ -282,6 +286,9 @@ impl ScriptValue {
             ScriptValue::TextString(text_value) => ValueView::TextBytes(text_value.find_bytes()),
             ScriptValue::ArrayItems(array_value) => ValueView::ArrayItems(array_value.find_view()),
             ScriptValue::SharedValue(shared_value) => shared_value.view_value(),
+            ScriptValue::ClosureItem(closure_value) => {
+                ValueView::ClosureItem(closure_value.find_view())
+            }
         }
     }
 

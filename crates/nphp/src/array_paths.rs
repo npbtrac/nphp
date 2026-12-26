@@ -530,6 +530,7 @@ fn step_item(
         StepOutcome::SteppedNumber(number_value) => ItemValue::create_number(number_value),
         StepOutcome::KeptValue => return Ok(()),
         StepOutcome::RefusedArray => return Err(OperationFailure::ArrayStep(step_direction)),
+        StepOutcome::RefusedClosure => return Err(OperationFailure::ClosureStep(step_direction)),
         StepOutcome::IncrementedText => {
             let ValueView::TextBytes(text_bytes) = changed_item.view_value() else {
                 return Ok(());
